@@ -10,6 +10,7 @@ build it. It needs a nightly toolchain and `cargo install cargo-fuzz --locked`.
 | `canon_host` | a host name | `canonical_host` accepts only the byte-exact lowercase DNS spelling, never something `url` reads as an IP |
 | `canon_origin` | byte 0 bit 0 = HTTP/2, line 1 = target, later lines = Host values | `check_origin_form`: an accepted request has one Host equal to the route authority |
 | `canon_headers` | one `name:value` per line | caller key, surrogate and framing rules over raw header bytes |
+| `raw_head` | arbitrary raw HTTP/1.1 head bytes | no-panic, accepted-input invariants, and split-position invariance for `RawHeadGate` (`crates/ap-proxy/src/raw_head.rs`) |
 
 The invariants are in `crates/ap-core/tests/common/invariants.rs`, shared with the cargo tests
 (`canon_differential`, `canon_regression`), so a fuzz crash and a test failure name the same input.

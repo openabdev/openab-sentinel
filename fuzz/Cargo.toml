@@ -15,6 +15,9 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 ap-core = { path = "../crates/ap-core" }
 http = "1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+tokio = { version = "1", features = ["rt", "time", "io-util"] }
 url = "2"
 
 [[bin]]
@@ -41,6 +44,13 @@ bench = false
 [[bin]]
 name = "canon_headers"
 path = "fuzz_targets/canon_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raw_head"
+path = "fuzz_targets/raw_head.rs"
 test = false
 doc = false
 bench = false

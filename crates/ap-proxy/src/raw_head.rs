@@ -190,10 +190,21 @@ impl fmt::Display for RawHeadServeError {
     }
 }
 
-impl std::error::Error for RawHeadServeError {}
+impl std::error::Error for RawHeadServeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Rejected(e) => Some(e),
+            Self::Hyper(e) => Some(e),
+        }
+    }
+}
 
 /// Async stream wrapper that validates the HTTP/1.1 request head before exposing any bytes to
 /// `hyper`, then replays the exact unmodified buffered bytes followed by the underlying stream.
+///
+/// Structural single-request invariant: construction via [`Self::accept`] is `pub(crate)`, so
+/// [`Self::serve_one_http1`] is the **only** public entry point for serving a connection. External
+/// callers cannot unwrap the gated stream or attach `hyper::server::conn::http1::Builder::keep_alive(true)`.
 pub struct RawHeadGate<S> {
     head: Vec<u8>,
     cursor: usize,
@@ -208,7 +219,10 @@ where
     ///
     /// On rejection, sends a minimal HTTP error response (`400`, `408`, or `431`) with
     /// `Connection: close`, shuts down the stream best-effort, and returns the [`RawHeadError`].
-    pub async fn accept(mut stream: S, limits: RawHeadLimits) -> Result<Self, RawHeadError> {
+    ///
+    /// Restricted to `pub(crate)` so external callers must use [`Self::serve_one_http1`], which
+    /// unconditionally enforces `keep_alive(false)`.
+    pub(crate) async fn accept(mut stream: S, limits: RawHeadLimits) -> Result<Self, RawHeadError> {
         let result = read_and_validate_head(&mut stream, limits).await;
         match result {
             Ok(head) => Ok(Self {
@@ -235,7 +249,11 @@ where
     /// Read and validate a single request head, then hand the unmodified stream to `hyper` with
     /// `keep_alive(false)` so at most one request head is processed per connection.
     ///
-    /// Ready for the direct-bind listener (`#110`) to call directly after TLS handshake.
+    /// Timeout ownership: `RawHeadGate` solely owns the wall-clock `limits.header_read` deadline
+    /// up to `\r\n\r\n`. Because the entire head is already buffered before `hyper` reads a
+    /// single byte and `keep_alive(false)` forbids a second head on the same connection,
+    /// `header_read` is intentionally not double-fed into `hyper`; post-head / body read deadlines
+    /// are owned separately by the direct-bind listener (`#110`) and handler.
     pub async fn serve_one_http1<Sv, B>(
         stream: S,
         limits: RawHeadLimits,
@@ -259,24 +277,9 @@ where
         let io = hyper_util::rt::TokioIo::new(gated);
         hyper::server::conn::http1::Builder::new()
             .keep_alive(false)
-            .header_read_timeout(limits.header_read)
-            .timer(hyper_util::rt::TokioTimer::new())
             .serve_connection(io, service)
             .await
             .map_err(RawHeadServeError::Hyper)
-    }
-}
-
-impl<S> RawHeadGate<S> {
-    /// Returns the buffered bytes read during [`RawHeadGate::accept`] (including any trailing body
-    /// or pipelined bytes that arrived in the same read as the head).
-    pub fn buffered_head(&self) -> &[u8] {
-        &self.head
-    }
-
-    /// Unwraps this gate, returning the underlying stream.
-    pub fn into_inner(self) -> S {
-        self.inner
     }
 }
 
@@ -321,6 +324,90 @@ where
     }
 }
 
+/// Incremental CRLF head-boundary scanner shared by `read_and_validate_head` and the
+/// `raw_head` fuzz/property tests so split-position invariance is checked against the exact
+/// production state machine.
+pub(crate) struct HeadScanner {
+    buf: Vec<u8>,
+    scan_pos: usize,
+    crlf_run: u8,
+    max_head_bytes: usize,
+}
+
+impl HeadScanner {
+    pub(crate) fn new(max_head_bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(max_head_bytes.min(4096)),
+            scan_pos: 0,
+            crlf_run: 0,
+            max_head_bytes,
+        }
+    }
+
+    pub(crate) fn max_next_chunk(&self, cap: usize) -> Result<usize, RawHeadError> {
+        let allowed = self.max_head_bytes.saturating_add(1);
+        if self.buf.len() >= allowed {
+            return Err(RawHeadError::HeadTooLarge);
+        }
+        Ok((allowed - self.buf.len()).min(cap))
+    }
+
+    /// Feed `chunk` into the scanner. Returns `Ok(Some(head_end))` once `\r\n\r\n` is complete
+    /// within `max_head_bytes`, `Ok(None)` when more bytes are needed, or `Err(...)` immediately
+    /// on bare CR, bare LF, or exceeding `max_head_bytes`.
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<Option<usize>, RawHeadError> {
+        self.buf.extend_from_slice(chunk);
+
+        let mut found_end = None;
+        while self.scan_pos < self.buf.len() {
+            let b = self.buf[self.scan_pos];
+            match b {
+                b'\r' => {
+                    if self.scan_pos + 1 >= self.buf.len() {
+                        // Need the next byte to distinguish `\r\n` from bare `\r`.
+                        break;
+                    }
+                    if self.buf[self.scan_pos + 1] != b'\n' {
+                        return Err(RawHeadError::BareCr);
+                    }
+                    self.scan_pos += 2;
+                    self.crlf_run = self.crlf_run.saturating_add(1);
+                    if self.crlf_run == 2 {
+                        found_end = Some(self.scan_pos);
+                        break;
+                    }
+                }
+                b'\n' => {
+                    return Err(RawHeadError::BareLf);
+                }
+                _ => {
+                    self.crlf_run = 0;
+                    self.scan_pos += 1;
+                }
+            }
+        }
+
+        if let Some(end) = found_end {
+            if end > self.max_head_bytes {
+                return Err(RawHeadError::HeadTooLarge);
+            }
+            return Ok(Some(end));
+        }
+        if self.buf.len() > self.max_head_bytes {
+            return Err(RawHeadError::HeadTooLarge);
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn into_buf(self) -> Vec<u8> {
+        self.buf
+    }
+
+    pub(crate) fn buf(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
 async fn read_and_validate_head<S>(
     stream: &mut S,
     limits: RawHeadLimits,
@@ -329,73 +416,28 @@ where
     S: AsyncRead + Unpin,
 {
     let deadline = Instant::now() + limits.header_read;
-    let mut buf = Vec::with_capacity(limits.max_head_bytes.min(4096));
+    let mut scanner = HeadScanner::new(limits.max_head_bytes);
     let mut tmp = [0u8; 2048];
-    let mut scan_pos = 0usize;
-    let mut crlf_run = 0u8;
 
     let head_end = loop {
-        // Compute remaining allowance so we never buffer an unbounded amount while scanning.
-        let allowed = limits.max_head_bytes.saturating_add(1);
-        if buf.len() >= allowed {
-            return Err(RawHeadError::HeadTooLarge);
-        }
-        let max_chunk = (allowed - buf.len()).min(tmp.len());
+        let max_chunk = scanner.max_next_chunk(tmp.len())?;
         let n = match timeout_at(deadline, stream.read(&mut tmp[..max_chunk])).await {
             Err(_) => return Err(RawHeadError::HeaderReadTimeout),
             Ok(Err(e)) => return Err(RawHeadError::Io(e.kind())),
             Ok(Ok(0)) => return Err(RawHeadError::UnexpectedEof),
             Ok(Ok(n)) => n,
         };
-        buf.extend_from_slice(&tmp[..n]);
-
-        // Incremental CRLF scan so bare CR/LF are rejected immediately without waiting for EOF.
-        let mut found_end = None;
-        while scan_pos < buf.len() {
-            let b = buf[scan_pos];
-            match b {
-                b'\r' => {
-                    if scan_pos + 1 >= buf.len() {
-                        // Need the next byte to distinguish `\r\n` from bare `\r`.
-                        break;
-                    }
-                    if buf[scan_pos + 1] != b'\n' {
-                        return Err(RawHeadError::BareCr);
-                    }
-                    scan_pos += 2;
-                    crlf_run = crlf_run.saturating_add(1);
-                    if crlf_run == 2 {
-                        found_end = Some(scan_pos);
-                        break;
-                    }
-                }
-                b'\n' => {
-                    return Err(RawHeadError::BareLf);
-                }
-                _ => {
-                    crlf_run = 0;
-                    scan_pos += 1;
-                }
-            }
-        }
-
-        if let Some(end) = found_end {
-            if end > limits.max_head_bytes {
-                return Err(RawHeadError::HeadTooLarge);
-            }
+        if let Some(end) = scanner.push(&tmp[..n])? {
             break end;
-        }
-        if buf.len() > limits.max_head_bytes {
-            return Err(RawHeadError::HeadTooLarge);
         }
     };
 
-    validate_raw_head(&buf[..head_end], limits)?;
-    Ok(buf)
+    validate_raw_head(&scanner.buf()[..head_end], limits)?;
+    Ok(scanner.into_buf())
 }
 
 /// Pure validator for a complete raw HTTP/1.1 head ending in `\r\n\r\n`.
-pub fn validate_raw_head(head: &[u8], limits: RawHeadLimits) -> Result<(), RawHeadError> {
+pub(crate) fn validate_raw_head(head: &[u8], limits: RawHeadLimits) -> Result<(), RawHeadError> {
     if head.len() > limits.max_head_bytes {
         return Err(RawHeadError::HeadTooLarge);
     }
@@ -819,5 +861,42 @@ mod tests {
         let mut resp = Vec::new();
         client.read_to_end(&mut resp).await.unwrap();
         assert!(resp.starts_with(b"HTTP/1.1 431 Request Header Fields Too Large\r\n"));
+    }
+
+    #[test]
+    fn serve_error_exposes_source() {
+        let err = RawHeadServeError::Rejected(RawHeadError::BareLf);
+        let src = std::error::Error::source(&err).expect("source present");
+        assert_eq!(src.to_string(), "bare_lf");
+    }
+
+    #[test]
+    fn scanner_split_position_invariance() {
+        let limits = RawHeadLimits::default();
+        let cases: &[&[u8]] = &[
+            b"GET / HTTP/1.1\r\nHost: h\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello",
+            b"GET / HTTP/1.1\nHost: h\r\n\r\n",
+            b"GET / HTTP/1.1\rHost: h\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: h\r\n",
+        ];
+
+        for &input in cases {
+            let mut whole = HeadScanner::new(limits.max_head_bytes);
+            let expected = whole.push(input);
+            for split in 0..=input.len() {
+                let mut s = HeadScanner::new(limits.max_head_bytes);
+                let first = s.push(&input[..split]);
+                let actual = match first {
+                    Ok(None) => s.push(&input[split..]),
+                    other => other,
+                };
+                assert_eq!(
+                    actual, expected,
+                    "split mismatch at offset {split} for {:?}",
+                    input
+                );
+            }
+        }
     }
 }

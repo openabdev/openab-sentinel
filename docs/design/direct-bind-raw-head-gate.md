@@ -44,7 +44,7 @@ TCP accept
 
 ### B11 Compliance (Unvalidated Input Isolation)
 
-`RawHeadGate::accept` runs **before** `hyper` reads a single byte from the decrypted stream:
+`RawHeadGate::accept` (invoked internally by `RawHeadGate::serve_one_http1`) runs **before** `hyper` reads a single byte from the decrypted stream:
 - On any rejection, `RawHeadGate` writes a minimal static response:
   - `HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n` (syntax / framing / smuggling rejections)
   - `HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n` (`head_too_large`, `too_many_headers`)
@@ -54,14 +54,20 @@ TCP accept
 - **`RawHeadError` carries no raw header names or values** — only static `reason_code()` strings — so logging rejections can never leak untrusted bytes or credentials.
 - On pass, `RawHeadGate<S>` implements `AsyncRead + AsyncWrite` and replays the **exact unmodified buffered bytes** (including any body or pipelined bytes read in the same chunk) followed by the underlying stream.
 
-The existing loopback listener behavior is intentionally unchanged. `RawHeadGate<S>`, `RawHeadLimits`, `RawHeadError`, and `RawHeadGate::serve_one_http1` are exported from `ap_proxy::raw_head` for `#110` to plug straight in.
+The existing loopback listener behavior is intentionally unchanged. `RawHeadGate<S>`, `RawHeadLimits`, `RawHeadError`, `RawHeadServeError` (implementing `std::error::Error::source()`), and `RawHeadGate::serve_one_http1` are exported from `ap_proxy::raw_head`.
+
+### Structural Single-Request API Invariant & `#110` Integration Contract
+
+- `RawHeadGate::accept` and `validate_raw_head` are `pub(crate)`, and `RawHeadGate<S>` keeps its fields private with no `into_inner` or `buffered_head` escape hatches. **`RawHeadGate::serve_one_http1` is the only public entry point** for serving a connection, and it unconditionally enforces `hyper::server::conn::http1::Builder::new().keep_alive(false)`. Callers cannot accidentally attach `keep_alive(true)`.
+- **No `axum::serve` bypass**: the direct-bind listener (`#110`) must **never** call `axum::serve(...)`, which would hand the raw TLS stream directly to `hyper` and bypass `RawHeadGate`. Instead, after the TLS handshake completes, `#110` adapts the handler into a `hyper::service::Service` (e.g., `hyper::service::service_fn(|req| passthrough::handle(Arc::clone(&app), req.map(Body::new)))`, matching `crates/ap-proxy/src/listener/public.rs`, or an `axum::Router` adapted via `service_fn` / `TowerToHyperService`) and passes it directly to `RawHeadGate::serve_one_http1(tls_stream, limits, svc)`.
+- **Graceful shutdown contract**: `#110` stops accepting new sockets when its `watch::Receiver<bool>` shutdown signal fires (using `tokio::select!` on `listener.accept()`). For already-accepted connections, each task holds a semaphore permit (`OwnedSemaphorePermit`) until `RawHeadGate::serve_one_http1` returns; because `keep_alive(false)` caps every connection at a single request, in-flight requests drain naturally when the handler finishes without needing a keep-alive idle-close signal (and `#110` can bound total drain time with its existing `request_deadline_secs` wait on `permits.acquire_many(max_connections)`).
 
 ## 3. Slowloris & Resource Limits
 
 | Control | Default | Behavior | Owner |
 |---|---|---|---|
 | TLS handshake deadline | `5s` | Handshake aborted and socket dropped before `RawHeadGate` runs. | Direct listener (`#110`) |
-| `RawHeadLimits::header_read` | `10s` | Single **wall-clock** deadline (`tokio::time::timeout_at`) covering the entire head read up to `\r\n\r\n`. Byte-drip Slowloris clients cannot reset the timer. Returns `408` and closes. | `RawHeadGate` (`#109`) |
+| `RawHeadLimits::header_read` | `10s` | Single **wall-clock** deadline (`tokio::time::timeout_at`) covering the entire head read up to `\r\n\r\n`. Byte-drip Slowloris clients cannot reset the timer. Returns `408` and closes. **Not double-fed into `hyper`**: because `RawHeadGate` buffers the full head before `hyper` reads a byte and `keep_alive(false)` forbids a second head, `RawHeadGate` solely owns the raw-head deadline. | `RawHeadGate` (`#109`) |
 | `RawHeadLimits::max_head_bytes` | `16 KiB` (`16384`) | Hard cap on head length through `\r\n\r\n` (a valid head of exactly `16384` bytes followed by body bytes is accepted). Exceeding returns `431` and closes. | `RawHeadGate` (`#109`) |
 | `RawHeadLimits::max_headers` | `64` | Hard cap on header lines (excluding the request line). Exceeding returns `431` and closes. | `RawHeadGate` (`#109`) |
 | Error response write timeout | `2s` | Bounds flush/shutdown on rejection so a peer that stops reading cannot pin a task. | `RawHeadGate` (`#109`) |
@@ -118,3 +124,10 @@ Implemented in `crates/ap-proxy/tests/raw_head_matrix.rs` over real loopback TCP
 | **F22** | Oversized head (`> 16 KiB`) and too many headers (`> 64`) | `431` | `0` |
 | **F23** | Happy-path `GET` and `POST` with `Content-Length` | `200` | `1` |
 | **F24** | Happy-path `POST` with `Transfer-Encoding: chunked` | `200` | `1` |
+
+## 6. Fuzz Target (`fuzz/fuzz_targets/raw_head.rs`)
+
+Matches the existing `canon_*` cargo-fuzz targets outside the root workspace:
+- **No-panic on arbitrary bytes**: feeds raw bytes into both `HeadScanner` and `validate_raw_head`.
+- **Accepted-input invariant**: independently verifies every accepted head satisfies strict CRLF framing, size/header caps, RFC 9110 `tchar` names, allowed value bytes, single `Host`, and non-ambiguous `Content-Length` / `Transfer-Encoding: chunked`.
+- **Split-position invariance**: splits the input across every byte offset `0..=data.len()` and asserts `HeadScanner` yields the exact same `Result<Option<usize>, RawHeadError>` as feeding the input in a single chunk.
