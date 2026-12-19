@@ -3,9 +3,11 @@
 //! Checks:
 //! - No panic on arbitrary byte sequences.
 //! - Accepted-input invariant: every head accepted by `validate_raw_head` satisfies strict CRLF,
-//!   request-line, header-syntax, size/count, and framing-header rules.
-//! - Split-position invariance: feeding the input through `HeadScanner` split at any byte offset
-//!   yields the exact same accept/reject result as feeding it in a single chunk.
+//!   request-line (including RFC 9110 `tchar` method), header-syntax (including RFC 9110 `tchar`
+//!   header names), size/count, and framing-header rules.
+//! - Split-position invariance: feeding the input through `HeadScanner` split across two chunks
+//!   (exhaustive for `<= 512` bytes) or deterministic multi-chunk patterns (up to and past the
+//!   `16 KiB` boundary) yields the exact same accept/reject result as feeding it in a single chunk.
 #![no_main]
 
 #[allow(dead_code)]
@@ -14,6 +16,30 @@ mod raw_head;
 
 use libfuzzer_sys::fuzz_target;
 use raw_head::{HeadScanner, RawHeadError, RawHeadLimits};
+
+/// Independent RFC 9110 §5.6.2 `tchar` oracle (deliberately separate from production `is_tchar`).
+fn is_rfc_tchar(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+            | b'0'..=b'9'
+            | b'A'..=b'Z'
+            | b'a'..=b'z'
+    )
+}
 
 fn assert_accepted_invariants(head: &[u8], limits: RawHeadLimits) {
     assert!(head.len() <= limits.max_head_bytes);
@@ -46,6 +72,10 @@ fn assert_accepted_invariants(head: &[u8], limits: RawHeadLimits) {
     let target = parts.next().unwrap();
     let version = parts.next().unwrap();
     assert!(!method.is_empty());
+    assert!(
+        method.iter().all(|&b| is_rfc_tchar(b)),
+        "non-tchar byte accepted in method: {method:?}"
+    );
     assert!(target.starts_with(b"/"));
     assert_eq!(version, b"HTTP/1.1");
 
@@ -61,7 +91,10 @@ fn assert_accepted_invariants(head: &[u8], limits: RawHeadLimits) {
         let name = &line[..colon];
         let value = &line[colon + 1..];
         assert!(!name.is_empty());
-        assert!(!name.iter().any(|&b| matches!(b, b' ' | b'\t')));
+        assert!(
+            name.iter().all(|&b| is_rfc_tchar(b)),
+            "non-tchar byte accepted in header name: {name:?}"
+        );
         assert!(value.iter().all(|&b| b == b'\t' || (0x20..=0x7e).contains(&b)));
 
         if name.eq_ignore_ascii_case(b"content-length") {
@@ -102,6 +135,39 @@ fn scan_in_two(data: &[u8], split: usize, max_head_bytes: usize) -> Result<Optio
     }
 }
 
+fn scan_in_chunks(data: &[u8], chunk_size: usize, max_head_bytes: usize) -> Result<Option<usize>, RawHeadError> {
+    let mut s = HeadScanner::new(max_head_bytes);
+    let mut res = Ok(None);
+    for chunk in data.chunks(chunk_size.max(1)) {
+        res = s.push(chunk);
+        if !matches!(res, Ok(None)) {
+            break;
+        }
+    }
+    res
+}
+
+fn scan_with_boundaries(data: &[u8], cuts: &[usize], max_head_bytes: usize) -> Result<Option<usize>, RawHeadError> {
+    let mut s = HeadScanner::new(max_head_bytes);
+    let mut pos = 0usize;
+    let mut res = Ok(None);
+    for &cut in cuts {
+        let end = cut.min(data.len());
+        if end < pos {
+            continue;
+        }
+        res = s.push(&data[pos..end]);
+        pos = end;
+        if !matches!(res, Ok(None)) {
+            return res;
+        }
+    }
+    if pos < data.len() {
+        res = s.push(&data[pos..]);
+    }
+    res
+}
+
 fuzz_target!(|data: &[u8]| {
     let limits = RawHeadLimits::default();
 
@@ -120,11 +186,34 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // 3. Split-position invariance (cap at 512 bytes for fast fuzzing throughput).
+    // 3. Exhaustive 2-chunk split-position invariance for smaller inputs.
     if data.len() <= 512 {
         for split in 0..=data.len() {
             let actual = scan_in_two(data, split, limits.max_head_bytes);
             assert_eq!(actual, expected, "split-position mismatch at {split}");
         }
+    } else {
+        // 4. Multi-chunk & 16 KiB boundary split-position invariance for large inputs.
+        for &chunk_size in &[1usize, 3, 17, 128, 2048, 4096] {
+            let actual = scan_in_chunks(data, chunk_size, limits.max_head_bytes);
+            assert_eq!(actual, expected, "chunked mismatch for chunk_size={chunk_size}");
+        }
+
+        let len = data.len();
+        let m = limits.max_head_bytes;
+        let cuts = [
+            1,
+            len / 4,
+            len / 2,
+            (len * 3) / 4,
+            m.saturating_sub(3),
+            m.saturating_sub(1),
+            m,
+            m.saturating_add(1),
+        ];
+        let mut sorted = cuts;
+        sorted.sort_unstable();
+        let actual = scan_with_boundaries(data, &sorted, limits.max_head_bytes);
+        assert_eq!(actual, expected, "boundary split mismatch for len={len}");
     }
 });

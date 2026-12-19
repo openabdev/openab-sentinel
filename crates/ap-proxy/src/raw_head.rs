@@ -202,9 +202,10 @@ impl std::error::Error for RawHeadServeError {
 /// Async stream wrapper that validates the HTTP/1.1 request head before exposing any bytes to
 /// `hyper`, then replays the exact unmodified buffered bytes followed by the underlying stream.
 ///
-/// Structural single-request invariant: construction via [`Self::accept`] is `pub(crate)`, so
-/// [`Self::serve_one_http1`] is the **only** public entry point for serving a connection. External
-/// callers cannot unwrap the gated stream or attach `hyper::server::conn::http1::Builder::keep_alive(true)`.
+/// Structural single-request invariant: construction via [`Self::accept`] is private to this
+/// module, so [`Self::serve_one_http1`] is the **only** entry point (internal or external) for
+/// serving a connection. No caller can unwrap the gated stream or attach
+/// `hyper::server::conn::http1::Builder::keep_alive(true)`.
 pub struct RawHeadGate<S> {
     head: Vec<u8>,
     cursor: usize,
@@ -220,9 +221,9 @@ where
     /// On rejection, sends a minimal HTTP error response (`400`, `408`, or `431`) with
     /// `Connection: close`, shuts down the stream best-effort, and returns the [`RawHeadError`].
     ///
-    /// Restricted to `pub(crate)` so external callers must use [`Self::serve_one_http1`], which
-    /// unconditionally enforces `keep_alive(false)`.
-    pub(crate) async fn accept(mut stream: S, limits: RawHeadLimits) -> Result<Self, RawHeadError> {
+    /// Private to this module so all callers (including sibling modules in `ap-proxy`) must use
+    /// [`Self::serve_one_http1`], which unconditionally enforces `keep_alive(false)`.
+    async fn accept(mut stream: S, limits: RawHeadLimits) -> Result<Self, RawHeadError> {
         let result = read_and_validate_head(&mut stream, limits).await;
         match result {
             Ok(head) => Ok(Self {
