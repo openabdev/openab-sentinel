@@ -122,6 +122,7 @@ fn audit_rec(decision: &'static str, code: Option<&str>, status: u16) -> AuditRe
         status,
         duration_ms: 12,
         bytes_sent: None,
+        peer: None,
     }
 }
 

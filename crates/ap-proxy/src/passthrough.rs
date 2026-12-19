@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use ap_broker::clock::{Clock, SystemClock};
 use ap_broker::registry::sha256_hex;
-use ap_core::audit::{path_only, AuditRec, HoldRec};
+use ap_core::audit::{path_only, AuditRec, HoldRec, PeerAudit};
 use ap_core::canon;
 use ap_core::config::{Config, HoldMode, Identity};
 use ap_core::error::Code;
@@ -326,6 +326,7 @@ pub(crate) struct Trail {
     route: Option<String>,
     path: String,
     evidence: Option<Evidence>,
+    peer: Option<PeerAudit>,
 }
 
 impl Trail {
@@ -337,6 +338,7 @@ impl Trail {
             route: None,
             path: String::new(),
             evidence: None,
+            peer: None,
         }
     }
 
@@ -354,6 +356,7 @@ impl Trail {
             status,
             duration_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             bytes_sent: None,
+            peer: self.peer.clone(),
         }
     }
 
@@ -661,8 +664,26 @@ where
 
 /// Handle one request on the public listener.
 pub async fn handle(app: Arc<PtApp>, req: Request<Body>) -> Result<Response<Body>, ConnAbort> {
+    handle_inner(app, req, None).await
+}
+
+/// Handle one request on the direct-bind listener with transport-verified tailnet peer identity.
+pub async fn handle_with_peer(
+    app: Arc<PtApp>,
+    req: Request<Body>,
+    peer: PeerAudit,
+) -> Result<Response<Body>, ConnAbort> {
+    handle_inner(app, req, Some(peer)).await
+}
+
+async fn handle_inner(
+    app: Arc<PtApp>,
+    req: Request<Body>,
+    peer: Option<PeerAudit>,
+) -> Result<Response<Body>, ConnAbort> {
     let (mut parts, body) = req.into_parts();
     let mut trail = Trail::new(parts.method.as_str());
+    trail.peer = peer;
 
     // 1. CONNECT and Upgrade.
     if parts.method == Method::CONNECT {

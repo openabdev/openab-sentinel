@@ -48,6 +48,7 @@ fn deny(path_len: usize) -> Record {
             status: 423,
             duration_ms: 1,
             bytes_sent: None,
+            peer: None,
         },
         Pipeline::Passthrough,
     )

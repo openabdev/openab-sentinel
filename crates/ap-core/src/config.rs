@@ -79,6 +79,9 @@ pub struct Config {
     /// stdout, exactly as before the table existed.
     #[serde(default)]
     pub audit: Audit,
+    /// Optional direct-bind tailnet TLS listener (passthrough profile only).
+    #[serde(default)]
+    pub direct_bind: Option<DirectBind>,
 }
 
 /// How a route treats the request credential.
@@ -403,6 +406,118 @@ best_effort writes to stdout",
 #[serde(deny_unknown_fields)]
 pub struct Listen {
     pub proxy: SocketAddr,
+}
+
+/// Mode for the direct-bind listener alongside `listen.proxy`.
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectBindMode {
+    /// Direct-bind only: `listen.proxy`, if bound, is health/smoke only and cannot reach route
+    /// classification, credential selection, or hold creation.
+    #[default]
+    DirectOnly,
+    /// Migration mode: run both the legacy loopback passthrough listener and the direct-bind
+    /// listener in the same process, sharing policy and hold state.
+    Dual,
+}
+
+/// WhoIs enforcement mode for the direct-bind listener.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectWhoIsMode {
+    Enforce,
+    AuditOnly,
+    Off,
+}
+
+fn default_tls_handshake_secs() -> u64 {
+    5
+}
+
+/// Optional tailnet direct-bind TLS listener configuration (passthrough profile only).
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DirectBind {
+    /// Explicit opt-in flag.
+    #[serde(default)]
+    pub enabled: bool,
+    /// `direct_only` (default) or `dual` (migration).
+    #[serde(default)]
+    pub mode: DirectBindMode,
+    /// Tailnet IPv4 address + port to bind (must be inside 100.64.0.0/10, never wildcard/LAN).
+    pub listen: SocketAddr,
+    /// Directory holding managed TLS certificate/key generations.
+    pub cert_dir: String,
+    /// WhoIs enforcement mode. Must be `enforce` when `enabled = true`.
+    pub whois_mode: DirectWhoIsMode,
+    /// Optional explicit allowlist of tailnet user logins.
+    #[serde(default)]
+    pub require_users: Vec<String>,
+    /// Optional explicit allowlist of tailnet tags.
+    #[serde(default)]
+    pub require_tags: Vec<String>,
+    /// TLS handshake timeout in seconds, 1..=30.
+    #[serde(default = "default_tls_handshake_secs")]
+    pub tls_handshake_secs: u64,
+}
+
+fn is_tailnet_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (64..=127).contains(&o[1])
+}
+
+fn validate_direct_bind(
+    d: &DirectBind,
+    is_passthrough_only: bool,
+    proxy: SocketAddr,
+) -> Result<(), ConfigError> {
+    if !is_passthrough_only {
+        return Err(invalid(
+            "[direct_bind] is only valid for a passthrough-only deployment",
+        ));
+    }
+    if !d.enabled {
+        return Ok(());
+    }
+    if d.whois_mode != DirectWhoIsMode::Enforce {
+        return Err(invalid(
+            "direct_bind.whois_mode must be \"enforce\" when direct_bind is enabled",
+        ));
+    }
+    match d.listen.ip() {
+        std::net::IpAddr::V4(v4) if is_tailnet_ipv4(v4) => {}
+        _ => {
+            return Err(invalid(
+                "direct_bind.listen must be a tailnet IPv4 address in 100.64.0.0/10",
+            ));
+        }
+    }
+    if d.listen == proxy {
+        return Err(invalid("direct_bind.listen must differ from listen.proxy"));
+    }
+    if d.cert_dir.trim().is_empty() || d.cert_dir.contains('\0') {
+        return Err(invalid(
+            "direct_bind.cert_dir must be a non-empty path without NUL bytes",
+        ));
+    }
+    if !(1..=30).contains(&d.tls_handshake_secs) {
+        return Err(invalid("direct_bind.tls_handshake_secs must be in 1..=30"));
+    }
+    for u in &d.require_users {
+        if u.trim().is_empty() {
+            return Err(invalid(
+                "direct_bind.require_users entries must not be blank",
+            ));
+        }
+    }
+    for t in &d.require_tags {
+        if t.trim().is_empty() {
+            return Err(invalid(
+                "direct_bind.require_tags entries must not be blank",
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -1104,6 +1219,11 @@ impl Config {
         !self.routes.is_empty() && self.routes.iter().all(|r| r.mode == RouteMode::Passthrough)
     }
 
+    /// True when the explicit direct-bind listener is configured and enabled.
+    pub fn direct_bind_enabled(&self) -> bool {
+        self.direct_bind.as_ref().is_some_and(|d| d.enabled)
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         if self.version != 1 {
             return Err(invalid("version must be 1"));
@@ -1336,6 +1456,9 @@ impl Config {
             return Err(invalid(
                 "[approval] and [notify] need a passthrough deployment",
             ));
+        }
+        if let Some(d) = &self.direct_bind {
+            validate_direct_bind(d, self.is_passthrough_only(), self.listen.proxy)?;
         }
         if let Some(a) = &self.approval {
             validate_approval(a, self.listen.proxy)?;
@@ -3534,5 +3657,156 @@ body_predicates = [{ pointer = "/state", op = "eq", value = "closed" }]
             r#"path_patterns = ["/repos/*/*/issues/*/"]"#,
         );
         assert!(load(&trailing_slash).is_err());
+    }
+    fn pt_with_direct_bind(extra: &str) -> String {
+        format!(
+            r#"version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "muse-pilot"
+caller_key_sha256 = "{}"
+[[route]]
+name = "discord"
+host = "discord.example.test"
+port = 443
+mode = "passthrough"
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["GET"]
+paths = ["/api/"]
+{extra}
+"#,
+            "a".repeat(64)
+        )
+    }
+
+    #[test]
+    fn direct_bind_accepts_valid_direct_only_and_dual() {
+        let direct_only = load(&pt_with_direct_bind(
+            r#"[direct_bind]
+enabled = true
+mode = "direct_only"
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+require_users = ["alice@example.com"]
+require_tags = ["tag:agent"]
+"#,
+        ))
+        .expect("valid direct_only config");
+        assert!(direct_only.direct_bind_enabled());
+        assert_eq!(
+            direct_only.direct_bind.as_ref().unwrap().mode,
+            DirectBindMode::DirectOnly
+        );
+
+        let dual = load(&pt_with_direct_bind(
+            r#"[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.100.100.1:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+"#,
+        ))
+        .expect("valid dual config");
+        assert_eq!(
+            dual.direct_bind.as_ref().unwrap().mode,
+            DirectBindMode::Dual
+        );
+    }
+
+    #[test]
+    fn direct_bind_refuses_without_whois_enforce() {
+        for mode in ["audit_only", "off"] {
+            let err = load(&pt_with_direct_bind(&format!(
+                r#"[direct_bind]
+enabled = true
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "{mode}"
+"#
+            )))
+            .expect_err("non-enforce whois_mode must fail");
+            assert!(
+                err.to_string().contains("whois_mode"),
+                "unexpected error for {mode}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_bind_refuses_non_tailnet_bind_ip() {
+        for addr in [
+            "127.0.0.1:8444",
+            "0.0.0.0:8444",
+            "192.168.1.10:8444",
+            "10.0.0.1:8444",
+            "[::1]:8444",
+            "[fd7a:115c:a1e0::1]:8444",
+        ] {
+            let err = load(&pt_with_direct_bind(&format!(
+                r#"[direct_bind]
+enabled = true
+listen = "{addr}"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+"#
+            )))
+            .expect_err("non-tailnet bind IP must fail");
+            assert!(
+                err.to_string().contains("tailnet IPv4"),
+                "unexpected error for {addr}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_mode_still_refuses_non_loopback_proxy_bind() {
+        let text = pt_with_direct_bind("")
+            .replace("proxy = \"127.0.0.1:8443\"", "proxy = \"100.64.0.10:8443\"");
+        let err = load(&text).expect_err("non-loopback listen.proxy must fail");
+        assert!(
+            err.to_string().contains("loopback"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn direct_bind_refuses_blank_allowlist_entries() {
+        let err = load(&pt_with_direct_bind(
+            r#"[direct_bind]
+enabled = true
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+require_users = ["   "]
+"#,
+        ))
+        .expect_err("blank require_users entry must fail");
+        assert!(err.to_string().contains("require_users"));
+    }
+
+    #[test]
+    fn direct_bind_refuses_sidecar_profile() {
+        let mut text = base();
+        text.push_str(
+            r#"
+[direct_bind]
+enabled = true
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+"#,
+        );
+        let err = load(&text).expect_err("direct_bind on sidecar profile must fail");
+        assert!(
+            err.to_string().contains("passthrough-only"),
+            "unexpected error: {err}"
+        );
     }
 }

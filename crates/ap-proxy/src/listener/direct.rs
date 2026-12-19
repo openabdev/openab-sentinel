@@ -1,0 +1,955 @@
+//! Direct-bind tailnet TLS listener for the passthrough profile (`#110`).
+//!
+//! Pipeline order per accepted TCP connection:
+//!   TCP accept
+//!   -> Semaphore (`max_connections`)
+//!   -> Source IP check (`100.64.0.0/10` tailnet IPv4 only)
+//!   -> First-hand WhoIs lookup (bounded timeout, cached via `oab_tailnet_identity::WhoIs`)
+//!   -> Fail closed on lookup failure, timeout, missing `Node.StableID`, self-connect, or policy mismatch
+//!   -> TLS handshake (`tokio_rustls::TlsAcceptor` from `TlsHolder`, bounded timeout)
+//!   -> `RawHeadGate::serve_one_http1` (single request per connection, `keep_alive(false)`)
+//!   -> Strip untrusted identity headers
+//!   -> `passthrough::handle_with_peer` (caller key remains required)
+//!
+//! This module does not relax `listener::bind_loopback`.
+
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ap_core::audit::{AuditRec, PeerAudit};
+use axum::body::Body;
+use axum::http::StatusCode;
+use axum::routing::get;
+use axum::Router;
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use oab_tailnet_identity::tls_cert::TlsHolder;
+use oab_tailnet_identity::{
+    binding_decision, is_identity_header_to_strip, is_tailnet_ipv4, BindingPolicy,
+    PreAuthAuditLimiter, SelfIdentity, WhoIs, WHOIS_TIMEOUT,
+};
+use serde_json::Value;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Semaphore};
+use tokio_rustls::TlsAcceptor;
+
+use crate::listener::public::PublicLimits;
+use crate::passthrough::{self, PtApp};
+use crate::raw_head::{RawHeadGate, RawHeadLimits};
+
+/// Default wall-clock timeout for the server-side TLS handshake.
+pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Safety margin added on top of `WHOIS_TIMEOUT` for the async wrapper around blocking WhoIs.
+const WHOIS_ASYNC_MARGIN: Duration = Duration::from_millis(500);
+
+/// Bind the direct-bind listener. Only a tailnet IPv4 address (`100.64.0.0/10`) is accepted;
+/// wildcard, loopback, LAN, and IPv6 addresses are refused before binding.
+pub async fn bind_tailnet(addr: SocketAddr) -> io::Result<TcpListener> {
+    match addr.ip() {
+        IpAddr::V4(v4) if is_tailnet_ipv4(v4) => TcpListener::bind(addr).await,
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "direct-bind listener address must be a tailnet IPv4 address in 100.64.0.0/10",
+        )),
+    }
+}
+
+/// Parse `tailscale status --json` into a [`SelfIdentity`].
+///
+/// Direct-bind requires both at least one tailnet IP and a non-empty node StableID (`Self.ID` or
+/// `Self.StableID`) so self-connect refusal works reliably.
+pub fn parse_self_identity(status_json: &str) -> Result<SelfIdentity, String> {
+    let v: Value =
+        serde_json::from_str(status_json).map_err(|e| format!("invalid status json: {e}"))?;
+    let ips: Vec<IpAddr> = v
+        .pointer("/Self/TailscaleIPs")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter_map(|s| s.parse::<IpAddr>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let node_id = v
+        .pointer("/Self/StableID")
+        .or_else(|| v.pointer("/Self/ID"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if ips.is_empty() {
+        return Err("tailscale status Self.TailscaleIPs is empty".to_string());
+    }
+    if node_id.is_none() {
+        return Err("tailscale status Self.ID / Self.StableID is missing".to_string());
+    }
+    Ok(SelfIdentity { ips, node_id })
+}
+
+/// Runtime dependencies and limits for the direct-bind listener.
+#[derive(Clone)]
+pub struct DirectListenerConfig {
+    pub limits: PublicLimits,
+    pub tls_handshake_timeout: Duration,
+    pub self_id: SelfIdentity,
+    pub binding_policy: BindingPolicy,
+    pub whois: Arc<WhoIs>,
+    pub tls: TlsHolder,
+    pub preauth_audit: Arc<PreAuthAuditLimiter>,
+}
+
+async fn closed(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|down| *down).await;
+}
+
+/// Serve the direct-bind tailnet TLS listener until `shutdown` becomes `true`.
+pub async fn serve_direct_until(
+    listener: TcpListener,
+    app: Arc<PtApp>,
+    cfg: DirectListenerConfig,
+    permits: Arc<Semaphore>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        let accepted = tokio::select! {
+            r = listener.accept() => r,
+            () = closed(&mut shutdown) => return,
+        };
+        let (stream, peer_addr) = match accepted {
+            Ok(c) => c,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let app = Arc::clone(&app);
+        let cfg = cfg.clone();
+        let down = shutdown.clone();
+        tokio::spawn(async move {
+            handle_accepted_stream(stream, peer_addr, app, cfg, down).await;
+            drop(permit);
+        });
+    }
+}
+
+/// Emit a pre-auth / transport-layer denial audit record, rate-limited per peer IP.
+fn audit_transport_deny(
+    app: &PtApp,
+    limiter: &PreAuthAuditLimiter,
+    peer_ip: IpAddr,
+    peer: PeerAudit,
+    code: &'static str,
+) {
+    if !limiter.allow(peer_ip) {
+        return;
+    }
+    let rec = AuditRec {
+        identity: String::new(),
+        session: None,
+        generation: None,
+        route: None,
+        method: String::new(),
+        path: String::new(),
+        aws_target: None,
+        decision: "deny",
+        code: Some(code.to_string()),
+        status: 403,
+        duration_ms: 0,
+        bytes_sent: None,
+        peer: Some(peer),
+    };
+    app.audit.write_rec(&rec);
+}
+
+/// Handle one accepted TCP stream using the provided `peer_addr`.
+///
+/// In production `serve_direct_until` always passes the real peer address returned by
+/// `TcpListener::accept()`. Tests invoke this directly over loopback sockets with simulated
+/// tailnet / self / non-tailnet peer addresses so production has zero test backdoors.
+async fn handle_accepted_stream(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    app: Arc<PtApp>,
+    cfg: DirectListenerConfig,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let peer_ip = peer_addr.ip();
+    let peer_port = peer_addr.port();
+
+    // 1. Source IP must be tailnet IPv4 (100.64.0.0/10).
+    let is_tailnet = match peer_ip {
+        IpAddr::V4(v4) => is_tailnet_ipv4(v4),
+        IpAddr::V6(_) => false,
+    };
+    if !is_tailnet {
+        audit_transport_deny(
+            &app,
+            &cfg.preauth_audit,
+            peer_ip,
+            PeerAudit {
+                ip: peer_ip.to_string(),
+                port: peer_port,
+                node_id: None,
+                tags: Vec::new(),
+                user: None,
+            },
+            "non_tailnet_peer",
+        );
+        return;
+    }
+
+    // 2. First-hand WhoIs lookup with bounded timeout.
+    let whois = Arc::clone(&cfg.whois);
+    let lookup_res = tokio::time::timeout(
+        WHOIS_TIMEOUT.saturating_add(WHOIS_ASYNC_MARGIN),
+        tokio::task::spawn_blocking(move || whois.lookup(peer_ip)),
+    )
+    .await;
+    let peer = match lookup_res {
+        Ok(Ok(Some(p))) => p,
+        _ => {
+            audit_transport_deny(
+                &app,
+                &cfg.preauth_audit,
+                peer_ip,
+                PeerAudit {
+                    ip: peer_ip.to_string(),
+                    port: peer_port,
+                    node_id: None,
+                    tags: Vec::new(),
+                    user: None,
+                },
+                "whois_unavailable",
+            );
+            return;
+        }
+    };
+
+    let peer_audit = PeerAudit {
+        ip: peer_ip.to_string(),
+        port: peer_port,
+        node_id: peer.node_id.clone(),
+        tags: peer.tags.clone(),
+        user: peer.user.clone(),
+    };
+
+    // 3. Require non-empty Node.StableID before proceeding.
+    if peer
+        .node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        audit_transport_deny(
+            &app,
+            &cfg.preauth_audit,
+            peer_ip,
+            peer_audit,
+            "missing_node_id",
+        );
+        return;
+    }
+
+    // 4. Binding decision (includes mandatory self-connect refusal by IP and StableID).
+    let (allowed, reason) = binding_decision(
+        peer_ip,
+        Some(&peer),
+        &cfg.binding_policy,
+        Some(&cfg.self_id),
+    );
+    if !allowed {
+        audit_transport_deny(&app, &cfg.preauth_audit, peer_ip, peer_audit, reason);
+        return;
+    }
+
+    // 5. Terminate TLS using the current published certificate.
+    let server_cfg = match cfg.tls.read() {
+        Ok(guard) => guard.clone(),
+        Err(_) => {
+            audit_transport_deny(
+                &app,
+                &cfg.preauth_audit,
+                peer_ip,
+                peer_audit,
+                "tls_unavailable",
+            );
+            return;
+        }
+    };
+    let Some(server_cfg) = server_cfg else {
+        audit_transport_deny(
+            &app,
+            &cfg.preauth_audit,
+            peer_ip,
+            peer_audit,
+            "tls_unavailable",
+        );
+        return;
+    };
+    let acceptor = TlsAcceptor::from(server_cfg);
+    let tls_stream =
+        match tokio::time::timeout(cfg.tls_handshake_timeout, acceptor.accept(stream)).await {
+            Ok(Ok(s)) => s,
+            _ => return,
+        };
+
+    // 6. Pre-hyper raw-head gate + single HTTP/1 request (keep_alive = false) -> passthrough.
+    let raw_limits = RawHeadLimits {
+        header_read: cfg.limits.header_read,
+        ..RawHeadLimits::default()
+    };
+    let svc = service_fn(move |mut req: hyper::Request<Incoming>| {
+        let app = Arc::clone(&app);
+        let peer_audit = peer_audit.clone();
+        async move {
+            strip_identity_headers(req.headers_mut());
+            passthrough::handle_with_peer(app, req.map(Body::new), peer_audit).await
+        }
+    });
+    tokio::select! {
+        _ = RawHeadGate::serve_one_http1(tls_stream, raw_limits, svc) => {}
+        () = closed(&mut shutdown) => {}
+    }
+}
+
+/// Remove untrusted forwarded/identity headers before entering the passthrough handler.
+fn strip_identity_headers(headers: &mut http::HeaderMap) {
+    let to_remove: Vec<http::HeaderName> = headers
+        .keys()
+        .filter(|name| is_identity_header_to_strip(name.as_str()))
+        .cloned()
+        .collect();
+    for name in to_remove {
+        headers.remove(name);
+    }
+}
+
+/// Minimal health/smoke-only loopback listener used in `direct_only` mode.
+///
+/// It holds no reference to `PtApp`, policy, classifier, credentials, or hold table, so a local
+/// process can never reach the passthrough data plane through loopback.
+pub async fn serve_health_only_until(listener: TcpListener, mut shutdown: watch::Receiver<bool>) {
+    let router = Router::new().route(
+        "/healthz",
+        get(|| async { (StatusCode::OK, r#"{"ok":true,"mode":"direct_only"}"#) }),
+    );
+    let _ = axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            closed(&mut shutdown).await;
+        })
+        .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{buffer_sink, caller_key, client_for, start_upstream, Scratch, HOST};
+    use ap_broker::registry::sha256_hex;
+    use oab_tailnet_identity::{CliFn, WhoIsConfig, WhoIsMode};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::RwLock;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    fn make_self_signed_tls() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+        let cert = rcgen::generate_simple_self_signed(vec!["gate.example.test".into()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)
+        .unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(cert_der.to_vec())).unwrap();
+        let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+
+        (Arc::new(server_cfg), Arc::new(client_cfg))
+    }
+
+    fn whois_json(name: &str, stable_id: &str, user: Option<&str>, tags: &[&str]) -> String {
+        let user_profile = match user {
+            Some(login) => serde_json::json!({ "LoginName": login }),
+            None => serde_json::json!({}),
+        };
+        serde_json::json!({
+            "Node": {
+                "Name": format!("{name}.tailnet.ts.net."),
+                "StableID": stable_id,
+                "Tags": tags,
+            },
+            "UserProfile": user_profile
+        })
+        .to_string()
+    }
+
+    fn mock_whois(response: Result<String, String>, delay: Duration) -> Arc<WhoIs> {
+        let cli: Arc<CliFn> = Arc::new(move |args: &[&str], _timeout: Duration| {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            assert_eq!(args[0], "whois");
+            response.clone()
+        });
+        Arc::new(WhoIs::with_config(
+            cli,
+            WhoIsConfig {
+                timeout: Duration::from_millis(200),
+                ..WhoIsConfig::default()
+            },
+        ))
+    }
+
+    async fn setup_app() -> (
+        Arc<PtApp>,
+        Arc<std::sync::Mutex<Vec<u8>>>,
+        String,
+        Scratch,
+        crate::test_support::Upstream,
+    ) {
+        let up = start_upstream().await;
+        let s = Scratch::new("direct");
+        let key = caller_key();
+        let text = format!(
+            r#"version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[passthrough]
+public_authority = "gate.example.test"
+body_read_secs = 1
+[[identity]]
+name = "muse-pilot"
+caller_key_sha256 = "{}"
+[[route]]
+name = "discord"
+host = "{HOST}"
+port = {}
+mode = "passthrough"
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["GET"]
+paths = ["/api/"]
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["POST"]
+path_patterns = ["/channels/*/messages"]
+decision = "hold"
+"#,
+            sha256_hex(&key),
+            up.addr.port()
+        );
+        let path = s.path().join("policy.toml");
+        std::fs::write(&path, &text).unwrap();
+        let cfg = ap_core::config::load(&text).unwrap();
+        let (sink, audit) = buffer_sink();
+        let app = PtApp::new(path, cfg, &text, sink, client_for(&up));
+        (app, audit, key, s, up)
+    }
+
+    fn audit_lines(buf: &Arc<std::sync::Mutex<Vec<u8>>>) -> Vec<String> {
+        let bytes = buf.lock().unwrap().clone();
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn base_self_id() -> SelfIdentity {
+        SelfIdentity {
+            ips: vec!["100.64.0.1".parse().unwrap()],
+            node_id: Some("nSELF".into()),
+        }
+    }
+
+    async fn run_one_direct(
+        app: Arc<PtApp>,
+        cfg: DirectListenerConfig,
+        peer_addr: SocketAddr,
+        client_tls: Arc<rustls::ClientConfig>,
+        raw_req: &str,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_accepted_stream(stream, peer_addr, app, cfg, rx).await;
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let connector = tokio_rustls::TlsConnector::from(client_tls);
+        let name = ServerName::try_from("gate.example.test").unwrap();
+        let resp = match connector.connect(name, tcp).await {
+            Ok(mut tls) => {
+                let _ = tls.write_all(raw_req.as_bytes()).await;
+                let mut buf = vec![0u8; 4096];
+                match tokio::time::timeout(Duration::from_secs(3), tls.read(&mut buf)).await {
+                    Ok(Ok(n)) => String::from_utf8_lossy(&buf[..n]).into_owned(),
+                    _ => String::new(),
+                }
+            }
+            Err(_) => String::new(),
+        };
+        let _ = server.await;
+        resp
+    }
+
+    #[tokio::test]
+    async fn bind_tailnet_refuses_non_tailnet_addresses() {
+        for addr in ["127.0.0.1:0", "0.0.0.0:0", "192.168.1.1:0", "[::1]:0"] {
+            let err = bind_tailnet(addr.parse().unwrap())
+                .await
+                .expect_err("non-tailnet bind must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn parse_self_identity_requires_ips_and_stable_id() {
+        let ok = parse_self_identity(
+            r#"{"Self":{"ID":"nSELF123","TailscaleIPs":["100.64.0.1","fd7a::1"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(ok.node_id.as_deref(), Some("nSELF123"));
+        assert_eq!(ok.ips.len(), 2);
+
+        assert!(parse_self_identity(r#"{"Self":{"TailscaleIPs":["100.64.0.1"]}}"#).is_err());
+        assert!(parse_self_identity(r#"{"Self":{"ID":"nSELF123","TailscaleIPs":[]}}"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_node_with_valid_key_and_binding_is_allowed_and_audited_without_raw_key() {
+        let (app, audit, key, _s, _up) = setup_app().await;
+        let (server_tls, client_tls) = make_self_signed_tls();
+        let cfg = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 8,
+                header_read: Duration::from_secs(5),
+            },
+            tls_handshake_timeout: Duration::from_secs(5),
+            self_id: base_self_id(),
+            binding_policy: BindingPolicy::new(
+                WhoIsMode::Enforce,
+                true,
+                vec!["alice@example.com"],
+                Vec::<&str>::new(),
+            ),
+            whois: mock_whois(
+                Ok(whois_json(
+                    "laptop",
+                    "nREMOTE1",
+                    Some("alice@example.com"),
+                    &[],
+                )),
+                Duration::ZERO,
+            ),
+            tls: Arc::new(RwLock::new(Some(server_tls))),
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+        let req = format!(
+            "GET /discord/api/x HTTP/1.1\r\nHost: gate.example.test\r\nx-ap-caller-key: {key}\r\nauthorization: Bot t\r\n\r\n"
+        );
+        let resp = run_one_direct(
+            app,
+            cfg,
+            "100.64.0.42:54321".parse().unwrap(),
+            client_tls,
+            &req,
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "got: {resp}");
+
+        let lines = audit_lines(&audit);
+        let raw = lines.join("\n");
+        assert!(
+            !raw.contains(&key),
+            "audit must never contain raw caller key"
+        );
+        let rec: Value = lines
+            .iter()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v.get("decision").is_some())
+            .expect("audit record present");
+        assert_eq!(rec["decision"], "allow");
+        assert_eq!(rec["identity"], "muse-pilot");
+        assert_eq!(rec["peer"]["ip"], "100.64.0.42");
+        assert_eq!(rec["peer"]["port"], 54321);
+        assert_eq!(rec["peer"]["node_id"], "nREMOTE1");
+        assert_eq!(rec["peer"]["user"], "alice@example.com");
+        assert_eq!(rec["peer"]["tags"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn self_connect_by_stable_id_is_refused_before_hold() {
+        let (app, audit, key, _s, _up) = setup_app().await;
+        let (server_tls, client_tls) = make_self_signed_tls();
+        let cfg = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 8,
+                header_read: Duration::from_secs(5),
+            },
+            tls_handshake_timeout: Duration::from_secs(5),
+            self_id: base_self_id(),
+            binding_policy: BindingPolicy::new(
+                WhoIsMode::Enforce,
+                true,
+                Vec::<&str>::new(),
+                Vec::<&str>::new(),
+            ),
+            whois: mock_whois(
+                Ok(whois_json(
+                    "self-box",
+                    "nSELF",
+                    Some("alice@example.com"),
+                    &[],
+                )),
+                Duration::ZERO,
+            ),
+            tls: Arc::new(RwLock::new(Some(server_tls))),
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+        let req = format!(
+            "POST /discord/channels/1/messages HTTP/1.1\r\nHost: gate.example.test\r\nx-ap-caller-key: {key}\r\nauthorization: Bot t\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{{}}"
+        );
+        let resp = run_one_direct(
+            Arc::clone(&app),
+            cfg,
+            "100.64.0.99:44444".parse().unwrap(),
+            client_tls,
+            &req,
+        )
+        .await;
+        assert_eq!(resp, "", "self-connect must be refused before TLS/response");
+        assert_eq!(app.hold.pending_len(), 0, "no hold may be created");
+        let rec: Value = serde_json::from_str(&audit_lines(&audit)[0]).unwrap();
+        assert_eq!(rec["decision"], "deny");
+        assert_eq!(rec["code"], "self-peer");
+        assert_eq!(rec["peer"]["node_id"], "nSELF");
+    }
+
+    #[tokio::test]
+    async fn whois_failure_and_non_tailnet_ip_refused_before_hold() {
+        let (app, audit, key, _s, _up) = setup_app().await;
+        let (server_tls, client_tls) = make_self_signed_tls();
+        let cfg = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 8,
+                header_read: Duration::from_secs(5),
+            },
+            tls_handshake_timeout: Duration::from_secs(5),
+            self_id: base_self_id(),
+            binding_policy: BindingPolicy::new(
+                WhoIsMode::Enforce,
+                true,
+                vec!["alice@example.com"],
+                Vec::<&str>::new(),
+            ),
+            whois: mock_whois(Err("lookup failed".into()), Duration::ZERO),
+            tls: Arc::new(RwLock::new(Some(server_tls))),
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+        let req = format!(
+            "POST /discord/channels/1/messages HTTP/1.1\r\nHost: gate.example.test\r\nx-ap-caller-key: {key}\r\nauthorization: Bot t\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{{}}"
+        );
+
+        let r1 = run_one_direct(
+            Arc::clone(&app),
+            cfg.clone(),
+            "100.64.0.42:50001".parse().unwrap(),
+            Arc::clone(&client_tls),
+            &req,
+        )
+        .await;
+        assert_eq!(r1, "");
+
+        let r2 = run_one_direct(
+            Arc::clone(&app),
+            cfg,
+            "192.168.1.50:50002".parse().unwrap(),
+            client_tls,
+            &req,
+        )
+        .await;
+        assert_eq!(r2, "");
+        assert_eq!(app.hold.pending_len(), 0);
+        let lines = audit_lines(&audit);
+        assert_eq!(lines.len(), 2);
+        let a1: Value = serde_json::from_str(&lines[0]).unwrap();
+        let a2: Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(a1["code"], "whois_unavailable");
+        assert_eq!(a2["code"], "non_tailnet_peer");
+    }
+
+    #[tokio::test]
+    async fn valid_caller_key_from_non_allowlisted_node_is_refused() {
+        let (app, audit, key, _s, _up) = setup_app().await;
+        let (server_tls, client_tls) = make_self_signed_tls();
+        let cfg = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 8,
+                header_read: Duration::from_secs(5),
+            },
+            tls_handshake_timeout: Duration::from_secs(5),
+            self_id: base_self_id(),
+            binding_policy: BindingPolicy::new(
+                WhoIsMode::Enforce,
+                true,
+                vec!["alice@example.com"],
+                vec!["tag:allowed"],
+            ),
+            whois: mock_whois(
+                Ok(whois_json(
+                    "rogue",
+                    "nROGUE",
+                    Some("mallory@example.com"),
+                    &[],
+                )),
+                Duration::ZERO,
+            ),
+            tls: Arc::new(RwLock::new(Some(server_tls))),
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+        let req = format!(
+            "GET /discord/api/x HTTP/1.1\r\nHost: gate.example.test\r\nx-ap-caller-key: {key}\r\nauthorization: Bot t\r\n\r\n"
+        );
+        let resp = run_one_direct(
+            Arc::clone(&app),
+            cfg,
+            "100.64.0.77:55555".parse().unwrap(),
+            client_tls,
+            &req,
+        )
+        .await;
+        assert_eq!(resp, "");
+        assert_eq!(app.hold.pending_len(), 0);
+        let rec: Value = serde_json::from_str(&audit_lines(&audit)[0]).unwrap();
+        assert_eq!(rec["decision"], "deny");
+        assert_eq!(rec["code"], "binding-not-matched");
+        assert_eq!(rec["peer"]["user"], "mallory@example.com");
+        assert!(!audit_lines(&audit)[0].contains(&key));
+    }
+
+    #[tokio::test]
+    async fn tagged_node_uses_none_user_semantics_and_matches_tag() {
+        let (app, audit, key, _s, _up) = setup_app().await;
+        let (server_tls, client_tls) = make_self_signed_tls();
+        let cfg = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 8,
+                header_read: Duration::from_secs(5),
+            },
+            tls_handshake_timeout: Duration::from_secs(5),
+            self_id: base_self_id(),
+            binding_policy: BindingPolicy::new(
+                WhoIsMode::Enforce,
+                true,
+                vec!["alice@example.com"],
+                vec!["tag:agent"],
+            ),
+            whois: mock_whois(
+                Ok(whois_json(
+                    "bot-node",
+                    "nTAGGED1",
+                    Some("alice@example.com"),
+                    &["tag:agent"],
+                )),
+                Duration::ZERO,
+            ),
+            tls: Arc::new(RwLock::new(Some(server_tls))),
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+        let req = format!(
+            "GET /discord/api/x HTTP/1.1\r\nHost: gate.example.test\r\nx-ap-caller-key: {key}\r\nauthorization: Bot t\r\n\r\n"
+        );
+        let resp = run_one_direct(
+            app,
+            cfg,
+            "100.64.0.88:55556".parse().unwrap(),
+            client_tls,
+            &req,
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "got: {resp}");
+        let rec: Value = audit_lines(&audit)
+            .iter()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v.get("decision").is_some())
+            .unwrap();
+        assert!(rec["peer"]["user"].is_null());
+        assert_eq!(rec["peer"]["tags"], serde_json::json!(["tag:agent"]));
+    }
+
+    #[tokio::test]
+    async fn health_only_loopback_cannot_reach_passthrough_routes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(serve_health_only_until(listener, rx));
+
+        let mut c1 = TcpStream::connect(addr).await.unwrap();
+        c1.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 1024];
+        let n = c1.read(&mut buf).await.unwrap();
+        let r1 = String::from_utf8_lossy(&buf[..n]);
+        assert!(r1.starts_with("HTTP/1.1 200"), "got: {r1}");
+
+        let mut c2 = TcpStream::connect(addr).await.unwrap();
+        c2.write_all(
+            b"GET /discord/api/x HTTP/1.1\r\nHost: gate.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let n2 = c2.read(&mut buf).await.unwrap();
+        let r2 = String::from_utf8_lossy(&buf[..n2]);
+        assert!(r2.starts_with("HTTP/1.1 404"), "got: {r2}");
+
+        let _ = tx.send(true);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn dual_listener_shares_same_policy_and_hold_state() {
+        let (app, _audit, key, _s, _up) = setup_app().await;
+        let (server_tls, client_tls) = make_self_signed_tls();
+        let direct_cfg = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 8,
+                header_read: Duration::from_secs(5),
+            },
+            tls_handshake_timeout: Duration::from_secs(5),
+            self_id: base_self_id(),
+            binding_policy: BindingPolicy::new(
+                WhoIsMode::Enforce,
+                true,
+                vec!["alice@example.com"],
+                Vec::<&str>::new(),
+            ),
+            whois: mock_whois(
+                Ok(whois_json(
+                    "laptop",
+                    "nREMOTE2",
+                    Some("alice@example.com"),
+                    &[],
+                )),
+                Duration::ZERO,
+            ),
+            tls: Arc::new(RwLock::new(Some(server_tls))),
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+
+        // Start legacy loopback listener sharing the exact same Arc<PtApp>.
+        let legacy_l = crate::listener::bind_loopback("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let legacy_addr = legacy_l.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let permits = Arc::new(Semaphore::new(16));
+        let legacy_task = tokio::spawn(crate::listener::public::serve_public_until(
+            legacy_l,
+            Arc::clone(&app),
+            PublicLimits {
+                max_connections: 8,
+                header_read: Duration::from_secs(5),
+            },
+            Arc::clone(&permits),
+            shutdown_rx.clone(),
+        ));
+
+        // Submit a held request on the direct listener (in background because it blocks on hold).
+        let direct_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_l.local_addr().unwrap();
+        let app_for_direct = Arc::clone(&app);
+        let direct_task = tokio::spawn(async move {
+            let (stream, _) = direct_l.accept().await.unwrap();
+            handle_accepted_stream(
+                stream,
+                "100.64.0.42:54321".parse().unwrap(),
+                app_for_direct,
+                direct_cfg,
+                shutdown_rx,
+            )
+            .await;
+        });
+
+        let hold_req = format!(
+            "POST /discord/channels/123/messages HTTP/1.1\r\nHost: gate.example.test\r\nx-ap-caller-key: {key}\r\nauthorization: Bot t\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{{}}"
+        );
+        let client_done = Arc::new(AtomicBool::new(false));
+        let client_done_bg = Arc::clone(&client_done);
+        let client_task = tokio::spawn(async move {
+            let tcp = TcpStream::connect(direct_addr).await.unwrap();
+            let connector = tokio_rustls::TlsConnector::from(client_tls);
+            let name = ServerName::try_from("gate.example.test").unwrap();
+            let mut tls = connector.connect(name, tcp).await.unwrap();
+            tls.write_all(hold_req.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            client_done_bg.store(true, Ordering::Release);
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+
+        // Wait until the hold created via the direct listener is visible in the shared HoldTable.
+        let mut seen = false;
+        for _ in 0..50 {
+            if app.hold.pending_len() == 1 {
+                seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            seen,
+            "hold created on direct listener must be visible in shared app.hold; audit={:?}",
+            audit_lines(&_audit)
+        );
+
+        // Legacy loopback listener still serves allowed requests concurrently using the same app.
+        let mut leg = TcpStream::connect(legacy_addr).await.unwrap();
+        let allow_req = format!(
+            "GET /discord/api/x HTTP/1.1\r\nHost: gate.example.test\r\nx-ap-caller-key: {key}\r\nauthorization: Bot t\r\nConnection: close\r\n\r\n"
+        );
+        leg.write_all(allow_req.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = leg.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"));
+
+        // Drain the shared hold table and confirm the direct request completes cleanly.
+        assert!(!client_done.load(Ordering::Acquire));
+        app.hold.drain_pending();
+        let resp = client_task.await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 503"), "got: {resp}");
+
+        let _ = shutdown_tx.send(true);
+        let _ = legacy_task.await;
+        let _ = direct_task.await;
+    }
+}

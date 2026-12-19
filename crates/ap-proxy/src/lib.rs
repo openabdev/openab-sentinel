@@ -360,6 +360,10 @@ a passthrough-only config has no per-UID rules"
             return 1;
         }
     };
+    let direct_cfg = cfg.direct_bind.clone().filter(|d| d.enabled);
+    let direct_only = direct_cfg
+        .as_ref()
+        .is_some_and(|d| d.mode == ap_core::config::DirectBindMode::DirectOnly);
     let listen = cfg.listen.proxy;
     let listener = match listener::bind_loopback(listen).await {
         Ok(l) => l,
@@ -367,6 +371,90 @@ a passthrough-only config has no per-UID rules"
             eprintln!("auth-proxy: cannot bind the public listener: {e}");
             return 2;
         }
+    };
+    let direct_setup = if let Some(d) = &direct_cfg {
+        let cli: Arc<oab_tailnet_identity::CliFn> = Arc::new(oab_tailnet_identity::tailscale_cli);
+        let tailnet_ip = match oab_tailnet_identity::tailnet_ipv4(cli.as_ref()) {
+            Ok(ip) => ip,
+            Err(e) => {
+                eprintln!("auth-proxy: direct-bind tailnet address not ready: {e}");
+                return 2;
+            }
+        };
+        if d.listen.ip() != std::net::IpAddr::V4(tailnet_ip) {
+            eprintln!(
+                "auth-proxy: direct-bind listen IP {} does not match node tailnet IPv4 {tailnet_ip}",
+                d.listen.ip()
+            );
+            return 2;
+        }
+        let status_json = match cli(&["status", "--json"], oab_tailnet_identity::CLI_TIMEOUT) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("auth-proxy: direct-bind tailscale status failed: {e}");
+                return 2;
+            }
+        };
+        let self_id = match listener::direct::parse_self_identity(&status_json) {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!("auth-proxy: direct-bind self identity not ready: {e}");
+                return 2;
+            }
+        };
+        let tls_holder: oab_tailnet_identity::tls_cert::TlsHolder =
+            Arc::new(std::sync::RwLock::new(None));
+        let cert_cfg = oab_tailnet_identity::tls_cert::CertConfig::new(&d.cert_dir);
+        let mut cached_fqdn: Option<String> = None;
+        if let Err(e) = oab_tailnet_identity::tls_cert::renew_once_with_config(
+            cli.as_ref(),
+            &cert_cfg,
+            &mut cached_fqdn,
+            &tls_holder,
+        ) {
+            eprintln!("auth-proxy: direct-bind TLS certificate not ready: {e}");
+            return 2;
+        }
+        if tls_holder.read().ok().and_then(|g| g.clone()).is_none() {
+            eprintln!("auth-proxy: direct-bind TLS holder empty after initial load");
+            return 2;
+        }
+        let direct_listener = match listener::direct::bind_tailnet(d.listen).await {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("auth-proxy: cannot bind the direct-bind listener: {e}");
+                return 2;
+            }
+        };
+        let _renewal = oab_tailnet_identity::tls_cert::spawn_renewal_with_config(
+            Arc::clone(&tls_holder),
+            Arc::clone(&cli),
+            cert_cfg,
+        );
+        let binding_policy = oab_tailnet_identity::BindingPolicy::new(
+            oab_tailnet_identity::WhoIsMode::Enforce,
+            true,
+            d.require_users.iter(),
+            d.require_tags.iter(),
+        );
+        let whois = Arc::new(oab_tailnet_identity::WhoIs::new(Arc::clone(&cli)));
+        Some((
+            direct_listener,
+            listener::direct::DirectListenerConfig {
+                limits: listener::public::PublicLimits {
+                    max_connections: pt.max_connections,
+                    header_read: std::time::Duration::from_secs(pt.header_read_secs),
+                },
+                tls_handshake_timeout: std::time::Duration::from_secs(d.tls_handshake_secs),
+                self_id,
+                binding_policy,
+                whois,
+                tls: tls_holder,
+                preauth_audit: Arc::new(oab_tailnet_identity::PreAuthAuditLimiter::new()),
+            },
+        ))
+    } else {
+        None
     };
     // The approval listener is a second socket (design 3.6). Without an `[approval]` block there
     // is none, and holds simply expire.
@@ -486,14 +574,37 @@ a passthrough-only config has no per-UID rules"
     tokio::pin!(approval);
     let permits = Arc::new(tokio::sync::Semaphore::new(pt.max_connections));
     let (shutdown, down) = tokio::sync::watch::channel(false);
-    let public = listener::public::serve_public_until(
-        listener,
-        Arc::clone(&app),
-        limits,
-        Arc::clone(&permits),
-        down,
-    );
+    let public = async {
+        if direct_only {
+            listener::direct::serve_health_only_until(listener, down.clone()).await;
+        } else {
+            listener::public::serve_public_until(
+                listener,
+                Arc::clone(&app),
+                limits,
+                Arc::clone(&permits),
+                down.clone(),
+            )
+            .await;
+        }
+    };
     tokio::pin!(public);
+    let direct = async {
+        match direct_setup {
+            Some((dl, dcfg)) => {
+                listener::direct::serve_direct_until(
+                    dl,
+                    Arc::clone(&app),
+                    dcfg,
+                    Arc::clone(&permits),
+                    down.clone(),
+                )
+                .await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(direct);
     // Held requests notice a reload within a second (design 3.9).
     let mut reload = tokio::time::interval(std::time::Duration::from_secs(1));
     reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -502,6 +613,10 @@ a passthrough-only config has no per-UID rules"
         tokio::select! {
             () = &mut public => {
                 eprintln!("auth-proxy: public listener stopped");
+                return 1;
+            }
+            () = &mut direct => {
+                eprintln!("auth-proxy: direct-bind listener stopped");
                 return 1;
             }
             () = &mut approval => {

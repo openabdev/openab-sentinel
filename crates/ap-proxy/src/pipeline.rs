@@ -168,6 +168,7 @@ impl Trail {
             status,
             duration_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             bytes_sent: None,
+            peer: None,
         }
     }
 }
