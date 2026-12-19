@@ -40,10 +40,38 @@ commit. Revoke it by deleting the identity and its grants from the policy file (
 
 ## 3. Policy
 
-Start from `deploy/muse/pilot-policy.example.toml`. Set `public_authority` to the `Host` the front
-passes to the loopback listener (a request whose `Host` differs is refused 400 `host_rejected` and audited without an identity). The proxy refuses a
-non-loopback `listen.proxy`; the TLS front (for example `tailscale serve --bg --https=443 http://127.0.0.1:8443`)
-exposes it to the tailnet only. Do not use Funnel.
+Start from `deploy/muse/pilot-policy.example.toml`.
+
+### Target shape: direct-bind tailnet TLS (requires PR `#115` / `#110`)
+
+The `#107` owner ruling sets **direct-bind** as the target deployment shape: `ap-proxy` binds the gate
+host's tailnet IPv4 address (`100.64.0.0/10`) directly under `[direct_bind]`, terminates TLS using
+`oab-tailnet-identity` (`cert_dir`), and enforces first-hand WhoIs peer verification (with mandatory
+self-connect refusal) **before** requests reach classification, policy, or hold machinery.
+
+- Set `public_authority` to the `Host` header clients send (keep the gate's MagicDNS hostname).
+- Configure `[direct_bind]` with `enabled = true`, `mode = "direct_only"` (or `"dual"` during migration),
+  `listen = "100.x.y.z:8444"`, `cert_dir`, `whois_mode = "enforce"`, and `require_users` / `require_tags`.
+- In `direct_only` mode, the loopback listener serves `/healthz` only and cannot reach policy/hold state.
+- For dual-listener cutover, Telegram URL continuity, rollback, and `#107` residual risks, see
+  [`docs/runbooks/direct-bind-migration.md`](direct-bind-migration.md).
+- For the approval/view plane exception and self-connect policy, see
+  [`docs/design/direct-bind-approval-plane.md`](../design/direct-bind-approval-plane.md).
+
+Muse base URL (direct-bind): `https://<public-host>:8444/discord` with the header, or
+`https://<public-host>:8444/ap/<key>/discord` with the path form (the Discord path after `/discord` goes
+upstream unchanged).
+
+### Legacy shape: `tailscale serve` → loopback (deprecated)
+
+Before PR `#115` is deployed (or during migration fallback), `ap-proxy` binds loopback only
+(`[listen] proxy = "127.0.0.1:8443"`) behind a TLS front (for example
+`tailscale serve --bg --https=443 http://127.0.0.1:8443`). Set `public_authority` to the `Host` the front
+passes to the loopback listener (a request whose `Host` differs is refused 400 `host_rejected` and audited
+without an identity). The proxy refuses a non-loopback `listen.proxy`. Do not use Funnel.
+
+Muse base URL (legacy `tailscale serve`): `https://<public-host>/discord` with the header, or
+`https://<public-host>/ap/<key>/discord` with the path form.
 
 Run:
 
@@ -52,9 +80,6 @@ auth-proxy --config /etc/auth-proxy/policy.toml
 ```
 
 No expiry store, session socket, admin socket or secret root is needed or read for a passthrough-only config.
-
-Muse base URL: `https://<public-host>/discord` with the header, or `https://<public-host>/ap/<key>/discord` with the
-path form (the Discord path after `/discord` goes upstream unchanged).
 Whether the connector accepts a path prefix is open question 4.
 
 ## 4. Gate behaviour to expect
