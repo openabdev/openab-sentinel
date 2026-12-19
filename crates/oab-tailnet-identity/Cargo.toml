@@ -1,0 +1,12 @@
+[package]
+name = "oab-tailnet-identity"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = "1"
+
+[features]
+default = []

@@ -1,0 +1,887 @@
+//! First-hand Tailscale peer identity resolution, bounded coalesced WhoIs cache,
+//! self-peer denial, binding decision, and identity-header stripping.
+//!
+//! Ported from `openabdev/openab-computer/poc/reverse-attach-linux/src/direct_bind.rs`
+//! (PR 1 of `openab-sentinel#107`). Default features have zero TLS/rustls dependencies.
+//!
+//! The Tailscale CLI is behind [`CliFn`] so tests never touch the host's Tailscale state.
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+pub const CLI_TIMEOUT: Duration = Duration::from_secs(60);
+pub const WHOIS_TIMEOUT: Duration = Duration::from_secs(2);
+pub const WHOIS_TTL: Duration = Duration::from_secs(5);
+pub const WHOIS_NEGATIVE_TTL: Duration = Duration::from_secs(2);
+pub const WHOIS_CACHE_CAP: usize = 1024;
+pub const WHOIS_MAX_INFLIGHT: usize = 4;
+pub const PREAUTH_AUDIT_WINDOW: Duration = Duration::from_secs(60);
+pub const PREAUTH_AUDIT_BURST: u32 = 10;
+pub const PREAUTH_AUDIT_PEERS_CAP: usize = 1024;
+
+/// Untrusted proxy/identity headers that must be stripped before applying first-hand identity.
+pub const IDENTITY_HEADERS_TO_STRIP: &[&str] = &[
+    "tailscale-user-login",
+    "tailscale-user-name",
+    "tailscale-user-profile-pic",
+    "x-forwarded-for",
+    "x-real-ip",
+    "forwarded",
+];
+
+/// Returns `true` if `name` is an untrusted identity/forwarding header (including any
+/// `tailscale-user-*` header, matched case-insensitively).
+pub fn is_identity_header_to_strip(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.starts_with("tailscale-user-") || IDENTITY_HEADERS_TO_STRIP.contains(&lower.as_str())
+}
+
+pub type CliFn = dyn Fn(&[&str], Duration) -> Result<String, String> + Send + Sync;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhoIsMode {
+    /// Log the first-hand identity and what would happen, but do not use it in authorization.
+    Audit,
+    /// Reject callers that do not satisfy the configured user/tag binding (or self-deny).
+    Enforce,
+}
+
+/// The local node's own identity, used by [`is_self_peer`] to reject self-originated requests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelfIdentity {
+    pub ip: Option<IpAddr>,
+    pub node_id: Option<String>,
+}
+
+/// First-hand binding policy evaluated by [`binding_decision`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindingPolicy {
+    pub mode: WhoIsMode,
+    /// When `true` and `self_id` is supplied, reject peers matching [`is_self_peer`].
+    pub deny_self: bool,
+    /// Lowercased logins allowed by first-hand WhoIs.
+    pub require_users: Vec<String>,
+    /// Lowercased tags allowed by first-hand WhoIs.
+    pub require_tags: Vec<String>,
+}
+
+/// Configuration for [`WhoIs`] lookup caching, timeout, and concurrency limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WhoIsConfig {
+    pub positive_ttl: Duration,
+    pub negative_ttl: Duration,
+    pub timeout: Duration,
+    pub cache_cap: usize,
+    pub max_inflight: usize,
+}
+
+impl Default for WhoIsConfig {
+    fn default() -> Self {
+        Self {
+            positive_ttl: WHOIS_TTL,
+            negative_ttl: WHOIS_NEGATIVE_TTL,
+            timeout: WHOIS_TIMEOUT,
+            cache_cap: WHOIS_CACHE_CAP,
+            max_inflight: WHOIS_MAX_INFLIGHT,
+        }
+    }
+}
+
+/// The production Tailscale CLI runner. Stderr is dropped; stdout is returned to the caller. A
+/// runaway command is killed at `timeout`.
+pub fn tailscale_cli(args: &[&str], timeout: Duration) -> Result<String, String> {
+    let name = args.first().copied().unwrap_or("");
+    let mut child = Command::new("tailscale")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("tailscale {name}: cannot run: {e}"))?;
+    let Some(mut out) = child.stdout.take() else {
+        return Err(format!("tailscale {name}: no stdout pipe"));
+    };
+    let reader = thread::spawn(move || {
+        let mut text = String::new();
+        let _ = out.read_to_string(&mut text);
+        text
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let text = reader.join().unwrap_or_default();
+                return if status.success() {
+                    Ok(text)
+                } else {
+                    Err(format!("tailscale {name} exited with {status}"))
+                };
+            }
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("tailscale {name} timed out"));
+            }
+            Err(e) => return Err(format!("tailscale {name}: wait: {e}")),
+        }
+    }
+}
+
+/// `100.64.0.0/10`, the address range Tailscale assigns to nodes.
+pub fn is_tailnet_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (o[1] & 0xC0) == 64
+}
+
+/// Parse the node's tailnet IPv4 address from `tailscale ip -4` output, refusing LAN, loopback,
+/// and wildcard answers.
+pub fn tailnet_ipv4_from_cli(output: &str) -> Result<Ipv4Addr, String> {
+    let ip: Ipv4Addr = output
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .parse()
+        .map_err(|_| "tailscale ip -4 printed no IPv4 address".to_string())?;
+    if is_tailnet_ipv4(ip) {
+        Ok(ip)
+    } else {
+        Err("tailscale ip -4 is outside the tailnet range 100.64.0.0/10".to_string())
+    }
+}
+
+/// The node's tailnet IPv4 address, refusing LAN, loopback and wildcard answers.
+pub fn tailnet_ipv4(cli: &CliFn) -> Result<Ipv4Addr, String> {
+    let out = cli(&["ip", "-4"], CLI_TIMEOUT)?;
+    tailnet_ipv4_from_cli(&out)
+}
+
+/// First-hand caller identity returned by local tailscaled WhoIs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerIdentity {
+    /// Peer IP address when resolved via [`WhoIs::lookup`].
+    pub ip: Option<IpAddr>,
+    /// Stable node id, when Tailscale reports one.
+    pub node_id: Option<String>,
+    /// First DNS label of the machine name.
+    pub node_name: String,
+    /// Lowercased user login. Tagged machines have no user login for authorization purposes.
+    pub user: Option<String>,
+    pub tags: Vec<String>,
+}
+
+/// Parse `tailscale whois --json <ip>` output into a [`PeerIdentity`].
+///
+/// Tagged nodes are machine principals: `user` is always `None` when `tags` is non-empty.
+pub fn parse_whois(text: &str) -> Option<PeerIdentity> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let full = v.pointer("/Node/Name")?.as_str()?.trim_end_matches('.');
+    let node_name = full.split('.').next().filter(|s| !s.is_empty())?;
+    let node_id = v
+        .pointer("/Node/StableID")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let tags: Vec<String> = v
+        .pointer("/Node/Tags")
+        .and_then(Value::as_array)
+        .map(|tags| {
+            tags.iter()
+                .filter_map(|t| t.as_str().map(|s| s.to_lowercase()))
+                .collect()
+        })
+        .unwrap_or_default();
+    // A tagged machine is a machine principal, not the user profile Tailscale may still expose.
+    let user = if tags.is_empty() {
+        v.pointer("/UserProfile/LoginName")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    Some(PeerIdentity {
+        ip: None,
+        node_id,
+        node_name: node_name.to_string(),
+        user,
+        tags,
+    })
+}
+
+/// Returns `true` when the peer matches `self_id` by IP (fast path) or StableID (`node_id`).
+pub fn is_self_peer(peer_ip: IpAddr, peer: Option<&PeerIdentity>, self_id: &SelfIdentity) -> bool {
+    if self_id.ip == Some(peer_ip) {
+        return true;
+    }
+    if let (Some(self_node_id), Some(peer_node_id)) = (
+        self_id.node_id.as_deref().filter(|s| !s.is_empty()),
+        peer.and_then(|p| p.node_id.as_deref())
+            .filter(|s| !s.is_empty()),
+    ) {
+        if self_node_id == peer_node_id {
+            return true;
+        }
+    }
+    false
+}
+
+/// The first-hand binding decision.
+///
+/// When `policy.deny_self` is set and `self_id` matches the caller via [`is_self_peer`], the
+/// caller is rejected with `"self-peer"`. With no user/tag binding configured there is nothing
+/// else to enforce; the bearer token remains the door. Otherwise any one configured user or tag
+/// match is enough (a tagged machine has no user, so requiring both kinds at once would be
+/// impossible).
+pub fn binding_decision(
+    peer_ip: IpAddr,
+    id: Option<&PeerIdentity>,
+    policy: &BindingPolicy,
+    self_id: Option<&SelfIdentity>,
+) -> (bool, &'static str) {
+    if policy.deny_self {
+        if let Some(self_id) = self_id {
+            if is_self_peer(peer_ip, id, self_id) {
+                return (false, "self-peer");
+            }
+        }
+    }
+    if policy.require_users.is_empty() && policy.require_tags.is_empty() {
+        return (true, "no-binding");
+    }
+    let Some(id) = id else {
+        return (false, "no-whois");
+    };
+    if let Some(user) = &id.user {
+        if policy.require_users.iter().any(|u| u == user) {
+            return (true, "user-matched");
+        }
+    }
+    if id.tags.iter().any(|t| policy.require_tags.contains(t)) {
+        return (true, "tag-matched");
+    }
+    if !policy.require_users.is_empty() && id.user.is_none() && policy.require_tags.is_empty() {
+        return (false, "tagged-node-no-user");
+    }
+    (false, "binding-not-matched")
+}
+
+struct InflightGuard<'a>(&'a AtomicUsize);
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct InflightEntry {
+    state: Mutex<Option<Option<PeerIdentity>>>,
+    cv: Condvar,
+}
+
+impl InflightEntry {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) -> Option<PeerIdentity> {
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        while g.is_none() {
+            g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
+        g.as_ref().and_then(|res| res.clone())
+    }
+
+    fn finish(&self, result: Option<PeerIdentity>) {
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        *g = Some(result);
+        self.cv.notify_all();
+    }
+}
+
+/// Ensures an in-flight leader entry is always removed and waiters notified even on early return or panic.
+struct LeaderGuard<'a> {
+    inflight_ips: &'a Mutex<HashMap<IpAddr, Arc<InflightEntry>>>,
+    ip: IpAddr,
+    entry: Arc<InflightEntry>,
+    completed: bool,
+}
+
+impl LeaderGuard<'_> {
+    fn complete(mut self, result: Option<PeerIdentity>) {
+        self.completed = true;
+        {
+            let mut map = self.inflight_ips.lock().unwrap_or_else(|p| p.into_inner());
+            map.remove(&self.ip);
+        }
+        self.entry.finish(result);
+    }
+}
+
+impl Drop for LeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut map = self.inflight_ips.lock().unwrap_or_else(|p| p.into_inner());
+                map.remove(&self.ip);
+            }
+            self.entry.finish(None);
+        }
+    }
+}
+
+/// Bounded lookup cache for positive and failed WhoIs lookups, with per-IP in-flight coalescing
+/// and an overall in-flight concurrency cap. Fail-closed: errors and saturation return `None`.
+pub struct WhoIs {
+    cli: Arc<CliFn>,
+    cache: Mutex<HashMap<IpAddr, (Instant, Option<PeerIdentity>)>>,
+    inflight_ips: Mutex<HashMap<IpAddr, Arc<InflightEntry>>>,
+    config: WhoIsConfig,
+    inflight: AtomicUsize,
+}
+
+impl WhoIs {
+    pub fn new(cli: Arc<CliFn>) -> WhoIs {
+        Self::with_config(cli, WhoIsConfig::default())
+    }
+
+    pub fn with_config(cli: Arc<CliFn>, config: WhoIsConfig) -> WhoIs {
+        WhoIs {
+            cli,
+            cache: Mutex::new(HashMap::new()),
+            inflight_ips: Mutex::new(HashMap::new()),
+            config,
+            inflight: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn with_limits(
+        cli: Arc<CliFn>,
+        positive_ttl: Duration,
+        negative_ttl: Duration,
+        max_inflight: usize,
+    ) -> WhoIs {
+        Self::with_config(
+            cli,
+            WhoIsConfig {
+                positive_ttl,
+                negative_ttl,
+                max_inflight,
+                ..WhoIsConfig::default()
+            },
+        )
+    }
+
+    /// Return a valid positive cache entry without spawning `tailscale whois`.
+    pub fn lookup_cached(&self, ip: IpAddr) -> Option<PeerIdentity> {
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let (at, entry) = cache.get(&ip)?;
+        let id = entry.as_ref()?;
+        (at.elapsed() < self.config.positive_ttl).then(|| id.clone())
+    }
+
+    fn cached_entry(&self, ip: IpAddr) -> Option<Option<PeerIdentity>> {
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let (at, entry) = cache.get(&ip)?;
+        match entry {
+            Some(id) if at.elapsed() < self.config.positive_ttl => Some(Some(id.clone())),
+            None if at.elapsed() < self.config.negative_ttl => Some(None),
+            _ => None,
+        }
+    }
+
+    pub fn lookup(&self, ip: IpAddr) -> Option<PeerIdentity> {
+        if let Some(hit) = self.cached_entry(ip) {
+            return hit;
+        }
+        let entry = {
+            let mut inflight_ips = self.inflight_ips.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = inflight_ips.get(&ip).cloned() {
+                drop(inflight_ips);
+                return existing.wait();
+            }
+            // Re-check the cache under `inflight_ips` so a miss just populated by a finishing
+            // leader is served from cache instead of starting a redundant lookup.
+            if let Some(hit) = self.cached_entry(ip) {
+                return hit;
+            }
+            let entry = Arc::new(InflightEntry::new());
+            inflight_ips.insert(ip, Arc::clone(&entry));
+            entry
+        };
+        let leader = LeaderGuard {
+            inflight_ips: &self.inflight_ips,
+            ip,
+            entry,
+            completed: false,
+        };
+        let mut cur = self.inflight.load(Ordering::Acquire);
+        loop {
+            if cur >= self.config.max_inflight {
+                leader.complete(None);
+                return None;
+            }
+            match self.inflight.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+        let _guard = InflightGuard(&self.inflight);
+        let ip_text = ip.to_string();
+        let id = (*self.cli)(&["whois", "--json", ip_text.as_str()], self.config.timeout)
+            .ok()
+            .and_then(|out| parse_whois(&out))
+            .map(|mut p| {
+                p.ip = Some(ip);
+                p
+            });
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.len() >= self.config.cache_cap {
+                cache.clear();
+            }
+            cache.insert(ip, (Instant::now(), id.clone()));
+        }
+        leader.complete(id.clone());
+        id
+    }
+}
+
+/// Per-peer fixed-window budget for pre-auth and unknown-path audit entries.
+pub struct PreAuthAuditLimiter {
+    peers: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    burst: u32,
+    window: Duration,
+    peers_cap: usize,
+}
+
+impl Default for PreAuthAuditLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PreAuthAuditLimiter {
+    pub fn new() -> Self {
+        Self::with_limits(PREAUTH_AUDIT_BURST, PREAUTH_AUDIT_WINDOW)
+    }
+
+    pub fn with_limits(burst: u32, window: Duration) -> Self {
+        Self::with_cap(burst, window, PREAUTH_AUDIT_PEERS_CAP)
+    }
+
+    pub fn with_cap(burst: u32, window: Duration, peers_cap: usize) -> Self {
+        Self {
+            peers: Mutex::new(HashMap::new()),
+            burst,
+            window,
+            peers_cap,
+        }
+    }
+
+    pub fn allow(&self, ip: IpAddr) -> bool {
+        if self.burst == 0 || self.peers_cap == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if !peers.contains_key(&ip) && peers.len() >= self.peers_cap {
+            peers.retain(|_, (started, _)| now.duration_since(*started) < self.window);
+            if peers.len() >= self.peers_cap {
+                if let Some((&oldest_ip, _)) = peers.iter().min_by_key(|(_, (started, _))| *started)
+                {
+                    peers.remove(&oldest_ip);
+                }
+            }
+        }
+        let entry = peers.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= self.window {
+            *entry = (now, 1);
+            true
+        } else if entry.1 < self.burst {
+            entry.1 += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WHOIS_USER: &str = r#"{"Node":{"Name":"node.example.ts.net.","StableID":"n1","Tags":[]},"UserProfile":{"LoginName":"User@Example.com"}}"#;
+    const WHOIS_TAGGED: &str = r#"{"Node":{"Name":"box.example.ts.net.","StableID":"n2","Tags":["tag:example"]},"UserProfile":{"LoginName":"tagged-devices"}}"#;
+    const PEER_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 7));
+    const SELF_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1));
+
+    fn policy(users: &[&str], tags: &[&str], mode: WhoIsMode, deny_self: bool) -> BindingPolicy {
+        BindingPolicy {
+            mode,
+            deny_self,
+            require_users: users.iter().map(|s| s.to_string()).collect(),
+            require_tags: tags.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn tailnet_address_is_restricted_to_cgnat() {
+        assert!(is_tailnet_ipv4(Ipv4Addr::new(100, 64, 0, 7)));
+        let upper: Ipv4Addr = format!("100.{}.255.1", 127).parse().unwrap();
+        assert!(is_tailnet_ipv4(upper));
+        for ip in ["100.128.0.1", "192.0.2.5", "0.0.0.0", "127.0.0.1"] {
+            assert!(!is_tailnet_ipv4(ip.parse().unwrap()));
+        }
+    }
+
+    #[test]
+    fn tailnet_ipv4_from_cli_accepts_cgnat_and_rejects_others() {
+        assert_eq!(
+            tailnet_ipv4_from_cli("100.64.0.7\n100.64.0.8\n"),
+            Ok(Ipv4Addr::new(100, 64, 0, 7))
+        );
+        assert!(tailnet_ipv4_from_cli("127.0.0.1\n").is_err());
+        assert!(tailnet_ipv4_from_cli("192.168.1.10\n").is_err());
+        assert!(tailnet_ipv4_from_cli("0.0.0.0\n").is_err());
+        assert!(tailnet_ipv4_from_cli("").is_err());
+        assert!(tailnet_ipv4_from_cli("not-an-ip\n").is_err());
+    }
+
+    #[test]
+    fn whois_identity_treats_tagged_nodes_as_machine_principals() {
+        let user = parse_whois(WHOIS_USER).unwrap();
+        assert_eq!(user.ip, None);
+        assert_eq!(user.node_name, "node");
+        assert_eq!(user.node_id.as_deref(), Some("n1"));
+        assert_eq!(user.user.as_deref(), Some("user@example.com"));
+        let tagged = parse_whois(WHOIS_TAGGED).unwrap();
+        assert_eq!(tagged.ip, None);
+        assert_eq!(tagged.node_name, "box");
+        assert_eq!(tagged.node_id.as_deref(), Some("n2"));
+        assert_eq!(tagged.user, None);
+        assert_eq!(tagged.tags, ["tag:example"]);
+    }
+
+    #[test]
+    fn binding_is_user_or_tag_and_open_when_unconfigured() {
+        let user = parse_whois(WHOIS_USER).unwrap();
+        let tagged = parse_whois(WHOIS_TAGGED).unwrap();
+        assert_eq!(
+            binding_decision(
+                PEER_IP,
+                Some(&user),
+                &policy(&[], &[], WhoIsMode::Enforce, false),
+                None,
+            ),
+            (true, "no-binding")
+        );
+        assert_eq!(
+            binding_decision(
+                PEER_IP,
+                Some(&user),
+                &policy(&["user@example.com"], &[], WhoIsMode::Enforce, false),
+                None,
+            ),
+            (true, "user-matched")
+        );
+        assert_eq!(
+            binding_decision(
+                PEER_IP,
+                Some(&tagged),
+                &policy(&["user@example.com"], &[], WhoIsMode::Enforce, false),
+                None,
+            ),
+            (false, "tagged-node-no-user")
+        );
+        assert_eq!(
+            binding_decision(
+                PEER_IP,
+                Some(&tagged),
+                &policy(&[], &["tag:example"], WhoIsMode::Enforce, false),
+                None,
+            ),
+            (true, "tag-matched")
+        );
+        assert_eq!(
+            binding_decision(
+                PEER_IP,
+                None,
+                &policy(&["user@example.com"], &[], WhoIsMode::Enforce, false),
+                None,
+            ),
+            (false, "no-whois")
+        );
+    }
+
+    #[test]
+    fn self_peer_check_matches_ip_or_stable_node_id() {
+        let peer_n1 = parse_whois(WHOIS_USER).unwrap();
+        let peer_n2 = parse_whois(WHOIS_TAGGED).unwrap();
+
+        let self_by_ip = SelfIdentity {
+            ip: Some(SELF_IP),
+            node_id: Some("n-self".to_string()),
+        };
+        // Fast-path IP match works even without a WhoIs result.
+        assert!(is_self_peer(SELF_IP, None, &self_by_ip));
+        assert!(is_self_peer(SELF_IP, Some(&peer_n2), &self_by_ip));
+        assert!(!is_self_peer(PEER_IP, Some(&peer_n2), &self_by_ip));
+
+        // StableID match catches self even if peer IP differs.
+        let self_by_id = SelfIdentity {
+            ip: Some(SELF_IP),
+            node_id: Some("n1".to_string()),
+        };
+        assert!(is_self_peer(PEER_IP, Some(&peer_n1), &self_by_id));
+        assert!(!is_self_peer(PEER_IP, Some(&peer_n2), &self_by_id));
+        assert!(!is_self_peer(PEER_IP, None, &self_by_id));
+
+        // Empty self identity never matches.
+        let empty = SelfIdentity::default();
+        assert!(!is_self_peer(SELF_IP, Some(&peer_n1), &empty));
+        assert!(!is_self_peer(PEER_IP, None, &empty));
+    }
+
+    #[test]
+    fn binding_decision_enforces_deny_self_and_handles_missing_self_id() {
+        let user = parse_whois(WHOIS_USER).unwrap();
+        let tagged = parse_whois(WHOIS_TAGGED).unwrap();
+        let self_id = SelfIdentity {
+            ip: Some(SELF_IP),
+            node_id: Some("n1".to_string()),
+        };
+        let deny_policy = policy(&["user@example.com"], &[], WhoIsMode::Enforce, true);
+
+        // Self IP match is denied immediately even without WhoIs.
+        assert_eq!(
+            binding_decision(SELF_IP, None, &deny_policy, Some(&self_id)),
+            (false, "self-peer")
+        );
+        // Self StableID match is denied even when user matches.
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&user), &deny_policy, Some(&self_id)),
+            (false, "self-peer")
+        );
+        // Self-deny takes precedence even when no user/tag binding is configured.
+        let open_deny_self = policy(&[], &[], WhoIsMode::Enforce, true);
+        assert_eq!(
+            binding_decision(SELF_IP, Some(&tagged), &open_deny_self, Some(&self_id)),
+            (false, "self-peer")
+        );
+        // Missing self_id does not fail or falsely match self.
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&user), &deny_policy, None),
+            (true, "user-matched")
+        );
+        // deny_self = false allows self when user matches.
+        let allow_self = policy(&["user@example.com"], &[], WhoIsMode::Enforce, false);
+        assert_eq!(
+            binding_decision(SELF_IP, Some(&user), &allow_self, Some(&self_id)),
+            (true, "user-matched")
+        );
+    }
+
+    #[test]
+    fn identity_headers_to_strip_matches_tailscale_and_forwarding_headers() {
+        for h in [
+            "tailscale-user-login",
+            "Tailscale-User-Login",
+            "tailscale-user-name",
+            "tailscale-user-profile-pic",
+            "tailscale-user-custom",
+            "X-Forwarded-For",
+            "x-real-ip",
+            "Forwarded",
+        ] {
+            assert!(
+                is_identity_header_to_strip(h),
+                "expected {h} to be stripped"
+            );
+        }
+        for h in ["authorization", "content-type", "host", "x-request-id"] {
+            assert!(
+                !is_identity_header_to_strip(h),
+                "expected {h} not to be stripped"
+            );
+        }
+    }
+
+    #[test]
+    fn whois_caches_failed_lookups_for_negative_ttl() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cli: Arc<CliFn> = {
+            let calls = Arc::clone(&calls);
+            Arc::new(move |_: &[&str], _: Duration| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err("tailscaled unavailable".into())
+            })
+        };
+        let whois = WhoIs::with_limits(cli, Duration::from_secs(5), Duration::from_millis(60), 4);
+        let ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 9));
+        assert!(whois.lookup_cached(ip).is_none());
+        assert!(whois.lookup(ip).is_none());
+        assert!(whois.lookup(ip).is_none());
+        assert!(whois.lookup(ip).is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        thread::sleep(Duration::from_millis(80));
+        assert!(whois.lookup(ip).is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn whois_caps_concurrent_inflight_lookups() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let rx = Arc::new(Mutex::new(rx));
+        let entered = Arc::new(std::sync::Barrier::new(3));
+        let cli: Arc<CliFn> = {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            let calls = Arc::clone(&calls);
+            let rx = Arc::clone(&rx);
+            let entered = Arc::clone(&entered);
+            Arc::new(move |_: &[&str], _: Duration| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                entered.wait();
+                let _ = rx.lock().unwrap().recv();
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(WHOIS_USER.to_string())
+            })
+        };
+        let whois = Arc::new(WhoIs::with_limits(
+            cli,
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            2,
+        ));
+        let mut blocked = Vec::new();
+        for i in 1..=2u8 {
+            let w = Arc::clone(&whois);
+            blocked.push(thread::spawn(move || {
+                w.lookup(IpAddr::V4(Ipv4Addr::new(100, 64, 0, i)))
+            }));
+        }
+        entered.wait();
+        assert!(whois
+            .lookup(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 99)))
+            .is_none());
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        tx.send(()).unwrap();
+        tx.send(()).unwrap();
+        for h in blocked {
+            assert!(h.join().unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn whois_coalesces_concurrent_misses_for_same_ip() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+        let unblock_rx = Arc::new(Mutex::new(unblock_rx));
+        let cli: Arc<CliFn> = {
+            let calls = Arc::clone(&calls);
+            let unblock_rx = Arc::clone(&unblock_rx);
+            Arc::new(move |_: &[&str], _: Duration| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let _ = started_tx.send(());
+                let _ = unblock_rx.lock().unwrap().recv();
+                Ok(WHOIS_USER.to_string())
+            })
+        };
+        let whois = Arc::new(WhoIs::with_limits(
+            cli,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            4,
+        ));
+        let ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 42));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let w = Arc::clone(&whois);
+            handles.push(thread::spawn(move || w.lookup(ip)));
+        }
+        started_rx.recv().unwrap();
+        // Give the remaining threads a moment to enter lookup and wait on the leader.
+        thread::sleep(Duration::from_millis(50));
+        unblock_tx.send(()).unwrap();
+        for h in handles {
+            let id = h.join().unwrap().expect("expected coalesced identity");
+            assert_eq!(id.ip, Some(ip));
+            assert_eq!(id.user.as_deref(), Some("user@example.com"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn preauth_audit_limiter_bounds_burst_per_window() {
+        let limiter = PreAuthAuditLimiter::with_limits(3, Duration::from_secs(60));
+        let ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10));
+        let other = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 11));
+        assert!(limiter.allow(ip));
+        assert!(limiter.allow(ip));
+        assert!(limiter.allow(ip));
+        assert!(!limiter.allow(ip));
+        assert!(limiter.allow(other));
+    }
+
+    #[test]
+    fn preauth_audit_limiter_evicts_expired_then_oldest_without_clearing_table() {
+        // 1. Active peer windows: hitting cap evicts only the oldest entry, keeping newer peer blocked.
+        let active_cap = PreAuthAuditLimiter::with_cap(1, Duration::from_secs(60), 2);
+        let peer_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        let peer_b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+        let peer_c = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3));
+        assert!(active_cap.allow(peer_a));
+        assert!(!active_cap.allow(peer_a));
+        thread::sleep(Duration::from_millis(2));
+        assert!(active_cap.allow(peer_b));
+        assert!(!active_cap.allow(peer_b));
+
+        assert!(active_cap.allow(peer_c));
+        assert_eq!(active_cap.peers.lock().unwrap().len(), 2);
+        assert!(
+            !active_cap.allow(peer_b),
+            "peer_b budget must remain exhausted when peer_c arrives"
+        );
+
+        // 2. Expired window gets reclaimed before active peers.
+        let expiring = PreAuthAuditLimiter::with_cap(1, Duration::from_millis(20), 2);
+        assert!(expiring.allow(peer_a));
+        thread::sleep(Duration::from_millis(30));
+        assert!(expiring.allow(peer_b));
+        assert!(!expiring.allow(peer_b));
+        assert!(expiring.allow(peer_c));
+        let guard = expiring.peers.lock().unwrap();
+        assert_eq!(guard.len(), 2);
+        assert!(!guard.contains_key(&peer_a));
+        assert!(guard.contains_key(&peer_b));
+        assert!(guard.contains_key(&peer_c));
+        drop(guard);
+        assert!(!expiring.allow(peer_b));
+    }
+}
