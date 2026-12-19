@@ -11,6 +11,13 @@
 //!   -> Strip untrusted identity headers
 //!   -> `passthrough::handle_with_peer` (caller key remains required)
 //!
+//! WhoIs transport note (`#107` condition 2): production uses
+//! `oab_tailnet_identity::tailscale_cli` (subprocess `tailscale whois --json` with bounded
+//! timeout, coalescing, and positive/negative caching) rather than tailscaled's LocalAPI Unix
+//! socket. Compared to LocalAPI, the CLI path adds fork/exec latency on cache misses and relies
+//! on the `tailscale` binary being in `PATH`, while keeping the crate surface minimal and
+//! consistent with `oab-computer`.
+//!
 //! This module does not relax `listener::bind_loopback`.
 
 use std::io;

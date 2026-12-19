@@ -409,12 +409,11 @@ pub struct Listen {
 }
 
 /// Mode for the direct-bind listener alongside `listen.proxy`.
-#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectBindMode {
     /// Direct-bind only: `listen.proxy`, if bound, is health/smoke only and cannot reach route
     /// classification, credential selection, or hold creation.
-    #[default]
     DirectOnly,
     /// Migration mode: run both the legacy loopback passthrough listener and the direct-bind
     /// listener in the same process, sharing policy and hold state.
@@ -435,28 +434,36 @@ fn default_tls_handshake_secs() -> u64 {
 }
 
 /// Optional tailnet direct-bind TLS listener configuration (passthrough profile only).
+///
+/// When `enabled = false` (the default), the table is completely inert: all other fields may be
+/// omitted and validation short-circuits immediately. When `enabled = true`, `mode`, `listen`,
+/// `cert_dir`, and `whois_mode = "enforce"` are all required explicitly (no implicit default for
+/// `mode` to avoid accidentally cutting loopback over to health-only).
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DirectBind {
-    /// Explicit opt-in flag.
+    /// Explicit opt-in flag. When `false`, the entire table is ignored.
     #[serde(default)]
     pub enabled: bool,
-    /// `direct_only` (default) or `dual` (migration).
+    /// Required when `enabled = true`: `"direct_only"` or `"dual"`.
     #[serde(default)]
-    pub mode: DirectBindMode,
-    /// Tailnet IPv4 address + port to bind (must be inside 100.64.0.0/10, never wildcard/LAN).
-    pub listen: SocketAddr,
-    /// Directory holding managed TLS certificate/key generations.
-    pub cert_dir: String,
-    /// WhoIs enforcement mode. Must be `enforce` when `enabled = true`.
-    pub whois_mode: DirectWhoIsMode,
+    pub mode: Option<DirectBindMode>,
+    /// Required when `enabled = true`: tailnet IPv4 address + port in `100.64.0.0/10`.
+    #[serde(default)]
+    pub listen: Option<SocketAddr>,
+    /// Required when `enabled = true`: directory holding managed TLS certificate/key generations.
+    #[serde(default)]
+    pub cert_dir: Option<String>,
+    /// Required when `enabled = true`: must be `"enforce"`.
+    #[serde(default)]
+    pub whois_mode: Option<DirectWhoIsMode>,
     /// Optional explicit allowlist of tailnet user logins.
     #[serde(default)]
     pub require_users: Vec<String>,
     /// Optional explicit allowlist of tailnet tags.
     #[serde(default)]
     pub require_tags: Vec<String>,
-    /// TLS handshake timeout in seconds, 1..=30.
+    /// TLS handshake timeout in seconds, 1..=30 (default 5).
     #[serde(default = "default_tls_handshake_secs")]
     pub tls_handshake_secs: u64,
 }
@@ -471,20 +478,31 @@ fn validate_direct_bind(
     is_passthrough_only: bool,
     proxy: SocketAddr,
 ) -> Result<(), ConfigError> {
+    // Fully inert when disabled so configs can land safely before enabling.
+    if !d.enabled {
+        return Ok(());
+    }
     if !is_passthrough_only {
         return Err(invalid(
             "[direct_bind] is only valid for a passthrough-only deployment",
         ));
     }
-    if !d.enabled {
-        return Ok(());
+    if d.mode.is_none() {
+        return Err(invalid(
+            "direct_bind.mode must be explicitly set to \"dual\" or \"direct_only\" when direct_bind is enabled",
+        ));
     }
-    if d.whois_mode != DirectWhoIsMode::Enforce {
+    if d.whois_mode != Some(DirectWhoIsMode::Enforce) {
         return Err(invalid(
             "direct_bind.whois_mode must be \"enforce\" when direct_bind is enabled",
         ));
     }
-    match d.listen.ip() {
+    let Some(listen) = d.listen else {
+        return Err(invalid(
+            "direct_bind.listen must be set when direct_bind is enabled",
+        ));
+    };
+    match listen.ip() {
         std::net::IpAddr::V4(v4) if is_tailnet_ipv4(v4) => {}
         _ => {
             return Err(invalid(
@@ -492,10 +510,15 @@ fn validate_direct_bind(
             ));
         }
     }
-    if d.listen == proxy {
+    if listen == proxy {
         return Err(invalid("direct_bind.listen must differ from listen.proxy"));
     }
-    if d.cert_dir.trim().is_empty() || d.cert_dir.contains('\0') {
+    let Some(cert_dir) = d.cert_dir.as_deref() else {
+        return Err(invalid(
+            "direct_bind.cert_dir must be set when direct_bind is enabled",
+        ));
+    };
+    if cert_dir.trim().is_empty() || cert_dir.contains('\0') {
         return Err(invalid(
             "direct_bind.cert_dir must be a non-empty path without NUL bytes",
         ));
@@ -3701,7 +3724,7 @@ require_tags = ["tag:agent"]
         assert!(direct_only.direct_bind_enabled());
         assert_eq!(
             direct_only.direct_bind.as_ref().unwrap().mode,
-            DirectBindMode::DirectOnly
+            Some(DirectBindMode::DirectOnly)
         );
 
         let dual = load(&pt_with_direct_bind(
@@ -3716,7 +3739,7 @@ whois_mode = "enforce"
         .expect("valid dual config");
         assert_eq!(
             dual.direct_bind.as_ref().unwrap().mode,
-            DirectBindMode::Dual
+            Some(DirectBindMode::Dual)
         );
     }
 
@@ -3726,6 +3749,7 @@ whois_mode = "enforce"
             let err = load(&pt_with_direct_bind(&format!(
                 r#"[direct_bind]
 enabled = true
+mode = "dual"
 listen = "100.64.0.10:8444"
 cert_dir = "/var/lib/auth-proxy/certs"
 whois_mode = "{mode}"
@@ -3752,6 +3776,7 @@ whois_mode = "{mode}"
             let err = load(&pt_with_direct_bind(&format!(
                 r#"[direct_bind]
 enabled = true
+mode = "dual"
 listen = "{addr}"
 cert_dir = "/var/lib/auth-proxy/certs"
 whois_mode = "enforce"
@@ -3781,6 +3806,7 @@ whois_mode = "enforce"
         let err = load(&pt_with_direct_bind(
             r#"[direct_bind]
 enabled = true
+mode = "dual"
 listen = "100.64.0.10:8444"
 cert_dir = "/var/lib/auth-proxy/certs"
 whois_mode = "enforce"
@@ -3798,6 +3824,7 @@ require_users = ["   "]
             r#"
 [direct_bind]
 enabled = true
+mode = "dual"
 listen = "100.64.0.10:8444"
 cert_dir = "/var/lib/auth-proxy/certs"
 whois_mode = "enforce"
@@ -3808,5 +3835,63 @@ whois_mode = "enforce"
             err.to_string().contains("passthrough-only"),
             "unexpected error: {err}"
         );
+    }
+    #[test]
+    fn direct_bind_disabled_is_fully_inert_on_both_profiles() {
+        let pt = load(&pt_with_direct_bind("[direct_bind]\nenabled = false\n"))
+            .expect("disabled direct_bind on passthrough must pass");
+        assert!(!pt.direct_bind_enabled());
+
+        let mut sidecar_text = base();
+        sidecar_text.push_str("\n[direct_bind]\nenabled = false\n");
+        let sc = load(&sidecar_text).expect("disabled direct_bind on sidecar must pass");
+        assert!(!sc.direct_bind_enabled());
+    }
+
+    #[test]
+    fn direct_bind_enabled_requires_explicit_mode_listen_cert_dir_and_whois_mode() {
+        let missing_mode = load(&pt_with_direct_bind(
+            r#"[direct_bind]
+enabled = true
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+"#,
+        ))
+        .expect_err("missing mode must fail");
+        assert!(missing_mode.to_string().contains("mode"));
+
+        let missing_listen = load(&pt_with_direct_bind(
+            r#"[direct_bind]
+enabled = true
+mode = "dual"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+"#,
+        ))
+        .expect_err("missing listen must fail");
+        assert!(missing_listen.to_string().contains("listen"));
+
+        let missing_cert_dir = load(&pt_with_direct_bind(
+            r#"[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.10:8444"
+whois_mode = "enforce"
+"#,
+        ))
+        .expect_err("missing cert_dir must fail");
+        assert!(missing_cert_dir.to_string().contains("cert_dir"));
+
+        let missing_whois = load(&pt_with_direct_bind(
+            r#"[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+"#,
+        ))
+        .expect_err("missing whois_mode must fail");
+        assert!(missing_whois.to_string().contains("whois_mode"));
     }
 }
