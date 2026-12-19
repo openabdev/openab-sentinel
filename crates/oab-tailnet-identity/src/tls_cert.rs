@@ -1,0 +1,989 @@
+//! Optional TLS certificate lifecycle and renewal (`tls-cert` feature).
+//!
+//! Ported from `openabdev/openab-computer/poc/reverse-attach-linux/src/direct_bind.rs`
+//! (PR 2 of `openab-sentinel#107`). Default features of `oab-tailnet-identity` remain
+//! zero-`rustls`.
+
+use std::fmt;
+use std::fs;
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::ServerConfig;
+use serde_json::Value;
+
+use crate::{CliFn, CLI_TIMEOUT};
+
+/// Default interval between certificate renewal checks (12 hours).
+pub const RENEW_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
+/// Default retry interval after a failed renewal attempt.
+pub const RETRY_EVERY: Duration = Duration::from_secs(30);
+/// Renew when the certificate has less than this much validity left. `tailscale cert` returns
+/// the unchanged certificate while it still has this validity, so the normal 12-hourly check is
+/// not a new Let's Encrypt issuance.
+pub const MIN_VALIDITY: &str = "720h";
+
+pub type TlsHolder = Arc<RwLock<Option<Arc<ServerConfig>>>>;
+
+/// Error returned by TLS certificate loading, validation, staging, publication, or renewal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertError(pub String);
+
+impl CertError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for CertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CertError {}
+
+impl From<String> for CertError {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for CertError {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+/// Configuration for certificate storage and renewal scheduling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertConfig {
+    pub dir: PathBuf,
+    pub renew_every: Duration,
+    pub retry_every: Duration,
+    pub min_validity: String,
+}
+
+impl CertConfig {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            renew_every: RENEW_EVERY,
+            retry_every: RETRY_EVERY,
+            min_validity: MIN_VALIDITY.to_string(),
+        }
+    }
+}
+
+/// Certificate and private key file paths for a given FQDN.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertPaths {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+/// `Self.DNSName` without its trailing dot.
+pub fn fqdn_from_status(text: &str) -> Result<String, CertError> {
+    let v: Value = serde_json::from_str(text)
+        .map_err(|e| CertError::new(format!("tailscale status: invalid JSON: {e}")))?;
+    let name = v
+        .pointer("/Self/DNSName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim_end_matches('.');
+    if valid_fqdn(name) {
+        Ok(name.to_string())
+    } else {
+        Err(CertError::new(
+            "tailscale status has no usable Self.DNSName",
+        ))
+    }
+}
+
+pub fn fqdn(cli: &CliFn) -> Result<String, CertError> {
+    let text = cli(&["status", "--json"], CLI_TIMEOUT).map_err(CertError::new)?;
+    fqdn_from_status(&text)
+}
+
+/// Dot-separated labels of ASCII letters, digits and hyphens, safe as a file name.
+pub fn valid_fqdn(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn pair_paths(base: &Path, fqdn: &str) -> CertPaths {
+    CertPaths {
+        cert: base.join(format!("{fqdn}.crt")),
+        key: base.join(format!("{fqdn}.key")),
+    }
+}
+
+fn resolve_current_dir(dir: &Path) -> Option<PathBuf> {
+    let target = fs::read_link(dir.join("current")).ok()?;
+    let resolved = if target.is_absolute() {
+        target
+    } else {
+        dir.join(target)
+    };
+    resolved.is_dir().then_some(resolved)
+}
+
+fn selected_generation_name(dir: &Path) -> Option<String> {
+    let target = fs::read_link(dir.join("current")).ok()?;
+    let is_gen = target
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == "generations");
+    if !is_gen {
+        return None;
+    }
+    target.file_name()?.to_str().map(str::to_string)
+}
+
+pub fn cert_paths(dir: &Path, fqdn: &str) -> CertPaths {
+    match resolve_current_dir(dir) {
+        Some(gen_dir) => pair_paths(&gen_dir, fqdn),
+        None => pair_paths(dir, fqdn),
+    }
+}
+
+fn ensure_private_dir(path: &Path) -> Result<(), CertError> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| CertError::new(format!("create {}: {e}", path.display())))?;
+    let mode = fs::metadata(path)
+        .map_err(|e| CertError::new(format!("stat {}: {e}", path.display())))?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .map_err(|e| CertError::new(format!("chmod {}: {e}", path.display())))?;
+    }
+    Ok(())
+}
+
+fn set_private(path: &Path) -> Result<(), CertError> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| CertError::new(format!("chmod {}: {e}", path.display())))
+}
+
+fn path_str(path: &Path) -> Result<&str, CertError> {
+    path.to_str()
+        .ok_or_else(|| CertError::new("non-UTF-8 path"))
+}
+
+pub fn load_pem(
+    crt: &[u8],
+    key: &[u8],
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), CertError> {
+    let certs = rustls_pemfile::certs(&mut &crt[..])
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| CertError::new(format!("certificate PEM: {e}")))?;
+    if certs.is_empty() {
+        return Err(CertError::new("certificate PEM holds no certificate"));
+    }
+    let key = rustls_pemfile::private_key(&mut &key[..])
+        .map_err(|e| CertError::new(format!("key PEM: {e}")))?
+        .ok_or_else(|| CertError::new("key PEM holds no private key"))?;
+    Ok((certs, key))
+}
+
+static GEN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_generation_name() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = GEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("gen-{millis}-{}-{seq}", std::process::id())
+}
+
+fn acquire_cert_lock(dir: &Path) -> Result<fs::File, CertError> {
+    let lock_path = dir.join(".renew.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| CertError::new(format!("open certificate lock: {e}")))?;
+    set_private(&lock_path)?;
+    let fd = file.as_raw_fd();
+    loop {
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(CertError::new(format!("lock certificate directory: {err}")));
+    }
+}
+
+fn sync_path(path: &Path, label: &str) -> Result<(), CertError> {
+    fs::File::open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| CertError::new(format!("sync {label}: {e}")))
+}
+
+fn write_private_marker(path: &Path, content: &[u8]) -> Result<(), CertError> {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| CertError::new(format!("write {}: {e}", path.display())))?;
+    set_private(path)?;
+    file.write_all(content)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| CertError::new(format!("sync {}: {e}", path.display())))
+}
+
+pub fn build_server_config(crt: &[u8], key: &[u8]) -> Result<Arc<ServerConfig>, CertError> {
+    let (certs, key) = load_pem(crt, key)?;
+    let cfg = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| CertError::new(format!("TLS server config: {e}")))?;
+    Ok(Arc::new(cfg))
+}
+
+pub fn publish_generation(dir: &Path, gen_name: &str, fqdn: &str) -> Result<(), CertError> {
+    let gens_dir = dir.join("generations");
+    let gen_dir = gens_dir.join(gen_name);
+    let paths = pair_paths(&gen_dir, fqdn);
+    sync_path(&paths.cert, "certificate file")?;
+    sync_path(&paths.key, "key file")?;
+    sync_path(&gen_dir, "generation directory")?;
+    sync_path(&gens_dir, "generations directory")?;
+    let tmp_link = dir.join(format!(".current.tmp.{gen_name}"));
+    let _ = fs::remove_file(&tmp_link);
+    let target = Path::new("generations").join(gen_name);
+    symlink(&target, &tmp_link)
+        .map_err(|e| CertError::new(format!("stage generation symlink: {e}")))?;
+    // Ensure `generations/`, `.publish.pending`, and the staged symlink are durable in `dir` before
+    // moving `current` onto `generations/<gen_name>`.
+    if let Err(e) = sync_path(dir, "certificate directory before rename") {
+        let _ = fs::remove_file(&tmp_link);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_link, dir.join("current")) {
+        let _ = fs::remove_file(&tmp_link);
+        return Err(CertError::new(format!(
+            "publish certificate generation: {e}"
+        )));
+    }
+    sync_path(dir, "certificate directory")?;
+    Ok(())
+}
+
+fn prune_old_generations(dir: &Path, gens_dir: &Path, keep: &str, prev_keep: Option<&str>) {
+    let live_keep = selected_generation_name(dir);
+    let Ok(entries) = fs::read_dir(gens_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_str();
+        if name_str == Some(keep)
+            || (live_keep.is_some() && name_str == live_keep.as_deref())
+            || (prev_keep.is_some() && name_str == prev_keep)
+        {
+            continue;
+        }
+        let _ = fs::remove_dir_all(entry.path());
+    }
+}
+
+/// Runs `tailscale cert` under an exclusive cross-process flock into a new `generations/<gen>`
+/// directory, validates the staged bytes by constructing a complete `ServerConfig`, persists the
+/// files and parent directories via an ordered fsync durability chain (`generations/` creation sync
+/// on `dir` -> cert/key files -> generation dir -> `generations/` -> `dir` pre-rename sync -> atomic
+/// `current` symlink rename -> `dir` post-rename sync, failing publication on any sync error), and
+/// retains an unresolved `.publish.pending` marker across post-rename failures so subsequent renewals
+/// never silently short-circuit past a failed durability sync. Prunes older generations only after a
+/// successful changed publication while keeping the selected generation and the immediate previous
+/// generation so concurrent readers resolving `current` within that one-previous-generation retention
+/// window finish cleanly without `ENOENT`.
+pub fn issue_or_renew(cli: &CliFn, dir: &Path, fqdn: &str) -> Result<bool, CertError> {
+    issue_or_renew_with_publisher(cli, dir, fqdn, MIN_VALIDITY, publish_generation)
+}
+
+pub fn issue_or_renew_with_min_validity(
+    cli: &CliFn,
+    dir: &Path,
+    fqdn: &str,
+    min_validity: &str,
+) -> Result<bool, CertError> {
+    issue_or_renew_with_publisher(cli, dir, fqdn, min_validity, publish_generation)
+}
+
+fn issue_or_renew_with_publisher<F>(
+    cli: &CliFn,
+    dir: &Path,
+    fqdn: &str,
+    min_validity: &str,
+    publish: F,
+) -> Result<bool, CertError>
+where
+    F: FnOnce(&Path, &str, &str) -> Result<(), CertError>,
+{
+    if !valid_fqdn(fqdn) {
+        return Err(CertError::new("invalid certificate FQDN"));
+    }
+    ensure_private_dir(dir)?;
+    let _lock = acquire_cert_lock(dir)?;
+    let gens_dir = dir.join("generations");
+    let gens_dir_created = !gens_dir.exists();
+    ensure_private_dir(&gens_dir)?;
+    if gens_dir_created {
+        sync_path(dir, "certificate directory")?;
+    }
+    let pending_path = dir.join(".publish.pending");
+    let had_pending = pending_path.exists();
+    let gen_name = next_generation_name();
+    let gen_dir = gens_dir.join(&gen_name);
+    ensure_private_dir(&gen_dir)?;
+    let stage = pair_paths(&gen_dir, fqdn);
+    let prev_gen = selected_generation_name(dir);
+    let live_dir = resolve_current_dir(dir);
+    let has_current = live_dir.is_some();
+    let live = match &live_dir {
+        Some(d) => pair_paths(d, fqdn),
+        None => pair_paths(dir, fqdn),
+    };
+    let outcome =
+        issue_into(cli, &stage.cert, &stage.key, fqdn, min_validity).and_then(|(crt, key)| {
+            let changed = !has_current
+                || fs::read(&live.cert).ok().as_deref() != Some(&crt[..])
+                || fs::read(&live.key).ok().as_deref() != Some(&key[..]);
+            if !changed && !had_pending {
+                return Ok(false);
+            }
+            write_private_marker(&pending_path, gen_name.as_bytes())?;
+            publish(dir, &gen_name, fqdn)?;
+            Ok(true)
+        });
+    match outcome {
+        Ok(true) => {
+            let _ = fs::remove_file(&pending_path);
+            prune_old_generations(dir, &gens_dir, &gen_name, prev_gen.as_deref());
+            Ok(true)
+        }
+        Ok(false) => {
+            let _ = fs::remove_dir_all(&gen_dir);
+            Ok(false)
+        }
+        Err(e) => {
+            let published_this_gen =
+                selected_generation_name(dir).as_deref() == Some(gen_name.as_str());
+            if !published_this_gen {
+                let _ = fs::remove_dir_all(&gen_dir);
+                if !had_pending {
+                    let _ = fs::remove_file(&pending_path);
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+fn issue_into(
+    cli: &CliFn,
+    crt: &Path,
+    key: &Path,
+    fqdn: &str,
+    min_validity: &str,
+) -> Result<(Vec<u8>, Vec<u8>), CertError> {
+    let _ = fs::remove_file(crt);
+    let _ = fs::remove_file(key);
+    let crt_s = path_str(crt)?;
+    let key_s = path_str(key)?;
+    let min_validity_arg = format!("--min-validity={min_validity}");
+    cli(
+        &[
+            "cert",
+            "--cert-file",
+            crt_s,
+            "--key-file",
+            key_s,
+            min_validity_arg.as_str(),
+            fqdn,
+        ],
+        CLI_TIMEOUT,
+    )
+    .map_err(|e| CertError::new(format!("tailscale cert: {e}")))?;
+    set_private(crt)?;
+    set_private(key)?;
+    let crt_bytes = fs::read(crt).map_err(|e| CertError::new(format!("read certificate: {e}")))?;
+    let key_bytes = fs::read(key).map_err(|e| CertError::new(format!("read key: {e}")))?;
+    let _ = build_server_config(&crt_bytes, &key_bytes)?;
+    Ok((crt_bytes, key_bytes))
+}
+
+pub fn load_server_config(dir: &Path, fqdn: &str) -> Result<Arc<ServerConfig>, CertError> {
+    load_server_config_with_hook(dir, fqdn, || {})
+}
+
+fn load_server_config_with_hook<F>(
+    dir: &Path,
+    fqdn: &str,
+    between_reads: F,
+) -> Result<Arc<ServerConfig>, CertError>
+where
+    F: FnOnce(),
+{
+    let paths = cert_paths(dir, fqdn);
+    let crt =
+        fs::read(&paths.cert).map_err(|e| CertError::new(format!("read certificate: {e}")))?;
+    between_reads();
+    let key = fs::read(&paths.key).map_err(|e| CertError::new(format!("read key: {e}")))?;
+    build_server_config(&crt, &key)
+}
+
+pub fn renew_once(
+    cli: &CliFn,
+    dir: &Path,
+    cached_fqdn: &mut Option<String>,
+    holder: &TlsHolder,
+) -> Result<bool, CertError> {
+    renew_once_with_config(cli, &CertConfig::new(dir), cached_fqdn, holder)
+}
+
+pub fn renew_once_with_config(
+    cli: &CliFn,
+    config: &CertConfig,
+    cached_fqdn: &mut Option<String>,
+    holder: &TlsHolder,
+) -> Result<bool, CertError> {
+    let name = match cached_fqdn {
+        Some(name) => name.clone(),
+        None => {
+            let name = fqdn(cli)?;
+            *cached_fqdn = Some(name.clone());
+            name
+        }
+    };
+    let changed = issue_or_renew_with_min_validity(cli, &config.dir, &name, &config.min_validity)?;
+    let cfg = load_server_config(&config.dir, &name)?;
+    let mut slot = holder.write().unwrap_or_else(|p| p.into_inner());
+    if changed || slot.is_none() {
+        *slot = Some(cfg);
+    }
+    Ok(changed)
+}
+
+/// Renew at startup and then twice a day. Failures keep the installed identity and retry sooner.
+pub fn spawn_renewal(holder: TlsHolder, cli: Arc<CliFn>, dir: PathBuf) -> thread::JoinHandle<()> {
+    spawn_renewal_with_config(holder, cli, CertConfig::new(dir))
+}
+
+/// Renew at startup and then on `config.renew_every`. Failures keep the installed identity and
+/// retry after `config.retry_every`.
+pub fn spawn_renewal_with_config(
+    holder: TlsHolder,
+    cli: Arc<CliFn>,
+    config: CertConfig,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut cached_fqdn = None;
+        loop {
+            let wait = match renew_once_with_config(&*cli, &config, &mut cached_fqdn, &holder) {
+                Ok(true) => {
+                    eprintln!("oab-tailnet-identity: certificate installed or renewed");
+                    config.renew_every
+                }
+                Ok(false) => config.renew_every,
+                Err(e) => {
+                    eprintln!("oab-tailnet-identity: certificate not updated: {e}");
+                    config.retry_every
+                }
+            };
+            thread::sleep(wait);
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STATUS: &str = r#"{"Self":{"DNSName":"node.example.ts.net."}}"#;
+
+    fn self_signed_pem(name: &str) -> (Vec<u8>, Vec<u8>) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec![name.to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        (
+            pem_block("CERTIFICATE", cert.der()),
+            pem_block("PRIVATE KEY", &key.serialize_der()),
+        )
+    }
+
+    fn pem_block(label: &str, der: &[u8]) -> Vec<u8> {
+        use base64::Engine;
+        format!(
+            "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+            base64::engine::general_purpose::STANDARD.encode(der)
+        )
+        .into_bytes()
+    }
+
+    fn write_pem_cli(
+        pem: (Vec<u8>, Vec<u8>),
+    ) -> impl Fn(&[&str], Duration) -> Result<String, String> + Send + Sync {
+        move |args: &[&str], _: Duration| {
+            let crt = Path::new(args[2]);
+            let key = Path::new(args[4]);
+            fs::write(crt, &pem.0).unwrap();
+            fs::write(key, &pem.1).unwrap();
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn fqdn_is_validated_before_it_becomes_a_file_name() {
+        assert_eq!(fqdn_from_status(STATUS), Ok("node.example.ts.net".into()));
+        assert!(fqdn_from_status(r#"{"Self":{"DNSName":"../etc/passwd"}}"#).is_err());
+        assert!(fqdn_from_status(r#"{"Self":{"DNSName":""}}"#).is_err());
+        assert!(valid_fqdn("node-1.example.ts.net"));
+        assert!(!valid_fqdn("bad/name.ts.net"));
+        assert!(!valid_fqdn(""));
+    }
+
+    #[test]
+    fn load_pem_rejects_empty_and_invalid_inputs() {
+        assert!(load_pem(b"", b"").is_err());
+        assert!(load_pem(b"not a pem", b"not a key").is_err());
+        let (crt, key) = self_signed_pem("node.example.ts.net");
+        assert!(load_pem(&crt, b"").is_err());
+        assert!(load_pem(b"", &key).is_err());
+        let (certs, _key) = load_pem(&crt, &key).unwrap();
+        assert_eq!(certs.len(), 1);
+    }
+
+    #[test]
+    fn cert_issue_installs_private_files_and_failed_reissue_keeps_live_pair() {
+        let root = std::env::temp_dir().join(format!("oab-tid-cert-test-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let pem = self_signed_pem("node.example.ts.net");
+        let cli = write_pem_cli(pem);
+        let fqdn = "node.example.ts.net";
+        assert_eq!(issue_or_renew(&cli, &dir, fqdn), Ok(true));
+        let paths = cert_paths(&dir, fqdn);
+        let gens_dir = dir.join("generations");
+        let gen1 = fs::read_link(dir.join("current")).unwrap();
+        for path in [&dir, &gens_dir, &dir.join(&gen1), &paths.cert, &paths.key] {
+            let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            if path == &paths.cert || path == &paths.key {
+                assert_eq!(mode, 0o600);
+            } else {
+                assert_eq!(mode, 0o700);
+            }
+        }
+        assert_eq!(issue_or_renew(&cli, &dir, fqdn), Ok(false));
+        assert_eq!(fs::read_link(dir.join("current")).unwrap(), gen1);
+        let before = fs::read(&paths.cert).unwrap();
+        let bad = |_: &[&str], _: Duration| -> Result<String, String> { Err("boom".into()) };
+        assert!(issue_or_renew(&bad, &dir, fqdn).is_err());
+        assert_eq!(fs::read_link(dir.join("current")).unwrap(), gen1);
+        assert_eq!(fs::read(&paths.cert).unwrap(), before);
+        let _ = load_server_config(&dir, fqdn).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renew_once_keeps_existing_live_cert_on_failure() {
+        let root = std::env::temp_dir().join(format!("oab-tid-renew-once-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let pem = self_signed_pem("node.example.ts.net");
+        let holder: TlsHolder = Arc::new(RwLock::new(None));
+        let mut cached_fqdn = None;
+
+        let ok_cli = move |args: &[&str], _: Duration| -> Result<String, String> {
+            if args == ["status", "--json"] {
+                return Ok(STATUS.to_string());
+            }
+            let crt = Path::new(args[2]);
+            let key = Path::new(args[4]);
+            fs::write(crt, &pem.0).unwrap();
+            fs::write(key, &pem.1).unwrap();
+            Ok(String::new())
+        };
+        assert_eq!(
+            renew_once(&ok_cli, &dir, &mut cached_fqdn, &holder),
+            Ok(true)
+        );
+        let installed = holder.read().unwrap().clone().expect("live cert installed");
+
+        let failing_cli = |_: &[&str], _: Duration| -> Result<String, String> {
+            Err("tailscale cert failed".into())
+        };
+        assert!(renew_once(&failing_cli, &dir, &mut cached_fqdn, &holder).is_err());
+        let still_live = holder
+            .read()
+            .unwrap()
+            .clone()
+            .expect("live cert must remain installed");
+        assert!(Arc::ptr_eq(&installed, &still_live));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mismatched_cert_and_key_keeps_previous_generation_selected_and_loadable() {
+        let root =
+            std::env::temp_dir().join(format!("oab-tid-cert-mismatch-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.ts.net";
+        let pem1 = self_signed_pem(fqdn);
+        let pem2 = self_signed_pem(fqdn);
+        // Both halves parse independently as PEM, but cert2 does not match key1.
+        assert!(load_pem(&pem2.0, &pem1.1).is_ok());
+
+        let cli1 = write_pem_cli(pem1.clone());
+        assert_eq!(issue_or_renew(&cli1, &dir, fqdn), Ok(true));
+        let gen1 = fs::read_link(dir.join("current")).unwrap();
+
+        let cli_mismatch = write_pem_cli((pem2.0, pem1.1));
+        assert!(issue_or_renew(&cli_mismatch, &dir, fqdn).is_err());
+        assert_eq!(fs::read_link(dir.join("current")).unwrap(), gen1);
+        let paths = cert_paths(&dir, fqdn);
+        assert_eq!(fs::read(&paths.cert).unwrap(), pem1.0);
+        let gens: Vec<_> = fs::read_dir(dir.join("generations"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(gens.len(), 1);
+        assert!(paths.cert.starts_with(dir.join(&gen1)));
+        assert!(paths.key.starts_with(dir.join(&gen1)));
+        let _ = load_server_config(&dir, fqdn).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn publication_failure_keeps_previous_generation_selected_and_loadable() {
+        let root =
+            std::env::temp_dir().join(format!("oab-tid-cert-pubfail-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.ts.net";
+        let pem1 = self_signed_pem(fqdn);
+        let pem2 = self_signed_pem(fqdn);
+
+        let cli1 = write_pem_cli(pem1.clone());
+        assert_eq!(issue_or_renew(&cli1, &dir, fqdn), Ok(true));
+        let gen1 = fs::read_link(dir.join("current")).unwrap();
+
+        let cli2 = write_pem_cli(pem2);
+        let err = issue_or_renew_with_publisher(&cli2, &dir, fqdn, MIN_VALIDITY, |_, _, _| {
+            Err(CertError::new("simulated publish error"))
+        })
+        .unwrap_err();
+        assert!(err.as_str().contains("simulated publish error"));
+        assert_eq!(fs::read_link(dir.join("current")).unwrap(), gen1);
+        let paths = cert_paths(&dir, fqdn);
+        assert_eq!(fs::read(&paths.cert).unwrap(), pem1.0);
+        let gens: Vec<_> = fs::read_dir(dir.join("generations"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(gens.len(), 1);
+        let _ = load_server_config(&dir, fqdn).unwrap();
+
+        // Also confirm real publish_generation cleans its temp symlink on rename failure.
+        let blocked = root.join("blocked");
+        let blocked_gen = blocked.join("generations").join("gen-test");
+        ensure_private_dir(&blocked_gen).unwrap();
+        let bpaths = pair_paths(&blocked_gen, fqdn);
+        fs::write(bpaths.cert, &pem1.0).unwrap();
+        fs::write(bpaths.key, &pem1.1).unwrap();
+        ensure_private_dir(&blocked.join("current")).unwrap();
+        fs::write(blocked.join("current/nonempty"), b"x").unwrap();
+        assert!(publish_generation(&blocked, "gen-test", fqdn).is_err());
+        assert!(!blocked.join(".current.tmp.gen-test").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_publish_prune_never_deletes_selected_generation() {
+        let root = std::env::temp_dir().join(format!(
+            "oab-tid-cert-concurrent-prune-{}",
+            std::process::id()
+        ));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.ts.net";
+        let pem1 = self_signed_pem(fqdn);
+        let pem2 = self_signed_pem(fqdn);
+
+        // Part 1: Deterministic A/B interleaving where writer A pauses after publishing genA,
+        // writer B publishes genB and prunes, then A resumes and calls prune_old_generations(..., genA).
+        let gens_dir = dir.join("generations");
+        let gen_0 = "gen-0".to_string();
+        let gen_a = "gen-a".to_string();
+        let gen_b = "gen-b".to_string();
+        ensure_private_dir(&gens_dir.join(&gen_0)).unwrap();
+        ensure_private_dir(&gens_dir.join(&gen_a)).unwrap();
+        ensure_private_dir(&gens_dir.join(&gen_b)).unwrap();
+        let z = pair_paths(&gens_dir.join(&gen_0), fqdn);
+        let a = pair_paths(&gens_dir.join(&gen_a), fqdn);
+        let b = pair_paths(&gens_dir.join(&gen_b), fqdn);
+        fs::write(&z.cert, &pem1.0).unwrap();
+        fs::write(&z.key, &pem1.1).unwrap();
+        fs::write(&a.cert, &pem1.0).unwrap();
+        fs::write(&a.key, &pem1.1).unwrap();
+        fs::write(&b.cert, &pem2.0).unwrap();
+        fs::write(&b.key, &pem2.1).unwrap();
+
+        publish_generation(&dir, &gen_a, fqdn).unwrap();
+        publish_generation(&dir, &gen_b, fqdn).unwrap();
+        prune_old_generations(&dir, &gens_dir, &gen_b, Some(&gen_a));
+        assert!(!gens_dir.join(&gen_0).exists());
+        // Paused writer A now runs prune expecting only gen_a to survive.
+        prune_old_generations(&dir, &gens_dir, &gen_a, None);
+        assert_eq!(selected_generation_name(&dir).as_deref(), Some("gen-b"));
+        assert!(gens_dir.join(&gen_b).is_dir());
+        let _ = load_server_config(&dir, fqdn).unwrap();
+        let live = cert_paths(&dir, fqdn);
+        assert_eq!(fs::read(&live.cert).unwrap(), pem2.0);
+
+        // Part 2: Real concurrent issue_or_renew writers under exclusive flock.
+        let _ = fs::remove_dir_all(&dir);
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let d = dir.clone();
+            let pair_a = pem1.clone();
+            let pair_b = pem2.clone();
+            handles.push(thread::spawn(move || {
+                for step in 0..5usize {
+                    let pem = if (tid + step) % 2 == 0 {
+                        pair_a.clone()
+                    } else {
+                        pair_b.clone()
+                    };
+                    let cli = write_pem_cli(pem);
+                    issue_or_renew(&cli, &d, fqdn).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(resolve_current_dir(&dir).is_some());
+        let remaining_gens = fs::read_dir(dir.join("generations"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .count();
+        assert!(
+            (1..=2).contains(&remaining_gens),
+            "expected <= 2 generations, got {remaining_gens}"
+        );
+        let _ = load_server_config(&dir, fqdn).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn issue_or_renew_blocks_on_flock_until_holder_releases() {
+        let root =
+            std::env::temp_dir().join(format!("oab-tid-cert-flock-blocks-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        ensure_private_dir(&dir).unwrap();
+        let fqdn = "node.example.ts.net";
+        let pem = self_signed_pem(fqdn);
+
+        let guard = acquire_cert_lock(&dir).unwrap();
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_clone = Arc::clone(&entered);
+        let dir_clone = dir.clone();
+        let pem_clone = pem.clone();
+        let handle = thread::spawn(move || {
+            let cli: Box<CliFn> = Box::new(move |args, _| {
+                entered_clone.store(true, Ordering::SeqCst);
+                let crt = Path::new(args[2]);
+                let key = Path::new(args[4]);
+                fs::write(crt, &pem_clone.0).unwrap();
+                fs::write(key, &pem_clone.1).unwrap();
+                Ok(String::new())
+            });
+            issue_or_renew(&cli, &dir_clone, fqdn)
+        });
+
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            !entered.load(Ordering::SeqCst),
+            "issue_or_renew must block on flock before invoking tailscale cli"
+        );
+        drop(guard);
+        assert_eq!(handle.join().unwrap(), Ok(true));
+        assert!(entered.load(Ordering::SeqCst));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn post_rename_publication_error_does_not_silently_drop_durability_retry() {
+        let root = std::env::temp_dir().join(format!(
+            "oab-tid-cert-post-rename-retry-{}",
+            std::process::id()
+        ));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.ts.net";
+        let pem = self_signed_pem(fqdn);
+        let cli = write_pem_cli(pem.clone());
+
+        let err = issue_or_renew_with_publisher(&cli, &dir, fqdn, MIN_VALIDITY, |d, g, f| {
+            publish_generation(d, g, f)?;
+            Err(CertError::new("injected post-rename directory sync error"))
+        })
+        .unwrap_err();
+        assert!(err.as_str().contains("injected post-rename"));
+        let selected_after_fail = selected_generation_name(&dir).unwrap();
+        assert!(dir.join(".publish.pending").exists());
+        assert!(dir.join("generations").join(&selected_after_fail).is_dir());
+
+        // Subsequent identical-bytes renewal must still retry durability (not silently return Ok(false)).
+        let err2 = issue_or_renew_with_publisher(&cli, &dir, fqdn, MIN_VALIDITY, |d, g, f| {
+            publish_generation(d, g, f)?;
+            Err(CertError::new("still failing sync"))
+        })
+        .unwrap_err();
+        assert!(err2.as_str().contains("still failing"));
+        assert!(dir.join(".publish.pending").exists());
+
+        // Once the real publisher succeeds, the retry completes with Ok(true) and clears the marker.
+        assert_eq!(issue_or_renew(&cli, &dir, fqdn), Ok(true));
+        assert!(!dir.join(".publish.pending").exists());
+        // Now an unchanged renewal cleanly short-circuits to Ok(false).
+        assert_eq!(issue_or_renew(&cli, &dir, fqdn), Ok(false));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_server_config_reads_one_generation_during_swap() {
+        let root =
+            std::env::temp_dir().join(format!("oab-tid-cert-swap-read-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.ts.net";
+        let pem1 = self_signed_pem(fqdn);
+        let pem2 = self_signed_pem(fqdn);
+
+        let cli1 = write_pem_cli(pem1.clone());
+        assert_eq!(issue_or_renew(&cli1, &dir, fqdn), Ok(true));
+        let gen1 = selected_generation_name(&dir).unwrap();
+
+        // Stage gen2 cleanly, then swap current + prune between reading crt and reading key.
+        let gens_dir = dir.join("generations");
+        let gen2 = "gen-2".to_string();
+        let gen2_dir = gens_dir.join(&gen2);
+        ensure_private_dir(&gen2_dir).unwrap();
+        let p2 = pair_paths(&gen2_dir, fqdn);
+        fs::write(p2.cert, &pem2.0).unwrap();
+        fs::write(p2.key, &pem2.1).unwrap();
+
+        let _ = load_server_config_with_hook(&dir, fqdn, || {
+            publish_generation(&dir, &gen2, fqdn).unwrap();
+            prune_old_generations(&dir, &gens_dir, &gen2, Some(&gen1));
+        })
+        .unwrap();
+        assert_eq!(
+            selected_generation_name(&dir).as_deref(),
+            Some(gen2.as_str())
+        );
+        let _ = load_server_config(&dir, fqdn).unwrap();
+
+        // Concurrent reader/writer loop while rotating between distinct cert/key pairs.
+        let dir_w = dir.clone();
+        let pair_a = pem1.clone();
+        let pair_b = pem2.clone();
+        let writer = thread::spawn(move || {
+            for step in 0..16usize {
+                let pem = if step % 2 == 0 {
+                    pair_a.clone()
+                } else {
+                    pair_b.clone()
+                };
+                let cli = write_pem_cli(pem);
+                issue_or_renew(&cli, &dir_w, fqdn).unwrap();
+            }
+        });
+        for _ in 0..40 {
+            let _ = load_server_config(&dir, fqdn).unwrap();
+        }
+        writer.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dangling_current_falls_back_to_legacy_pair_and_heals_on_renew() {
+        let root =
+            std::env::temp_dir().join(format!("oab-tid-cert-dangling-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        ensure_private_dir(&dir).unwrap();
+        let fqdn = "node.example.ts.net";
+        let pem1 = self_signed_pem(fqdn);
+        let pem2 = self_signed_pem(fqdn);
+
+        let legacy = pair_paths(&dir, fqdn);
+        fs::write(&legacy.cert, &pem1.0).unwrap();
+        fs::write(&legacy.key, &pem1.1).unwrap();
+        symlink(Path::new("generations/missing"), dir.join("current")).unwrap();
+
+        let _ = load_server_config(&dir, fqdn).unwrap();
+        // Identical bytes still heal a dangling `current` symlink into `generations/`.
+        let cli1 = write_pem_cli(pem1.clone());
+        assert_eq!(issue_or_renew(&cli1, &dir, fqdn), Ok(true));
+        let healed_dir_1 = resolve_current_dir(&dir).expect("current healed on identical bytes");
+        assert!(healed_dir_1.starts_with(dir.join("generations")));
+        let p1 = cert_paths(&dir, fqdn);
+        assert!(p1.cert.starts_with(dir.join("generations")));
+        assert_eq!(fs::read(&p1.cert).unwrap(), pem1.0);
+        assert_eq!(fs::read(&p1.key).unwrap(), pem1.1);
+        let _ = load_server_config(&dir, fqdn).unwrap();
+
+        // Changed bytes also publish and update `cert_paths` to the new generation.
+        let cli2 = write_pem_cli(pem2.clone());
+        assert_eq!(issue_or_renew(&cli2, &dir, fqdn), Ok(true));
+        let healed_dir_2 = resolve_current_dir(&dir).expect("current updated on changed bytes");
+        assert!(healed_dir_2.starts_with(dir.join("generations")));
+        assert_ne!(healed_dir_2, healed_dir_1);
+        let p2 = cert_paths(&dir, fqdn);
+        assert!(p2.cert.starts_with(dir.join("generations")));
+        assert_eq!(fs::read(&p2.cert).unwrap(), pem2.0);
+        assert_eq!(fs::read(&p2.key).unwrap(), pem2.1);
+        let _ = load_server_config(&dir, fqdn).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+}

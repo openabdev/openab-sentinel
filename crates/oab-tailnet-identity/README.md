@@ -27,7 +27,7 @@ intentionally **not** part of `oab-tailnet-identity`:
 
 - Environment/config parsing (`Config::from_env`)
 - Audit log record formatting and emission (`audit_record`)
-- TLS certificate loading/renewal (tracked separately in PR 2)
+- TLS certificate loading/renewal is opt-in behind `--features tls-cert` (see `tls_cert` module below)
 - Request-path wiring and enforcement hooks (tracked separately in PR 3)
 
 ## Policy Semantics
@@ -49,3 +49,24 @@ intentionally **not** part of `oab-tailnet-identity`:
   `tailscale-*`).
 - `SelfIdentity.ips` holds one or more local node IPs (dual-stack IPv4 + IPv6); `node_id`
   (StableID) matches when peer IPs differ.
+
+## Optional `tls-cert` Feature
+
+Enable TLS certificate lifecycle and renewal explicitly with `--features tls-cert`:
+
+```toml
+oab-tailnet-identity = { git = "https://github.com/openabdev/openab-sentinel.git", rev = "<commit-sha>", features = ["tls-cert"] }
+```
+
+This adds optional `rustls`, `tokio-rustls`, `rustls-pemfile`, and `libc` dependencies and
+exposes `oab_tailnet_identity::tls_cert`:
+
+- `CertConfig`, `CertPaths`, `CertError`, `TlsHolder`
+- `fqdn`, `fqdn_from_status`, `valid_fqdn`, `cert_paths`
+- `load_pem`, `build_server_config`, `load_server_config`
+- `publish_generation`, `issue_or_renew`, `issue_or_renew_with_min_validity` (atomic symlink swap,
+  ordered fsync durability chain, `.publish.pending` marker, and exclusive `flock`)
+- `renew_once`, `renew_once_with_config`, `spawn_renewal`, `spawn_renewal_with_config`
+  (12-hour `RENEW_EVERY`, `MIN_VALIDITY = "720h"`, keeps the live certificate on failure)
+
+Default features (`default = []`) remain strictly zero-`rustls` and depend only on `serde_json`.

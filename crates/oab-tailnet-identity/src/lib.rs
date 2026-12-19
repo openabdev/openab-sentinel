@@ -31,6 +31,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+#[cfg(feature = "tls-cert")]
+pub mod tls_cert;
+
 pub const CLI_TIMEOUT: Duration = Duration::from_secs(60);
 pub const WHOIS_TIMEOUT: Duration = Duration::from_secs(2);
 pub const WHOIS_TTL: Duration = Duration::from_secs(5);
