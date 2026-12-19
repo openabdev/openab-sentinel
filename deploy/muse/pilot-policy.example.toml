@@ -9,8 +9,8 @@ version = 1
 proxy = "127.0.0.1:8443"
 
 # Target direct-bind tailnet TLS listener (requires PR #115 / #110).
-# For zero-flag-day migration from legacy `tailscale serve`, start with mode = "dual" and follow
-# docs/runbooks/direct-bind-migration.md.
+# For migration from legacy `tailscale serve` using mode = "dual", note the public_authority
+# exact-match blocker for :443 + :8444 in docs/runbooks/direct-bind-migration.md (Prerequisite 6).
 [direct_bind]
 enabled = true
 mode = "direct_only"
@@ -24,7 +24,9 @@ require_users = ["<caller-user@example.com>"]
 tls_handshake_secs = 5
 
 [passthrough]
-# The Host header clients send (keep the gate's MagicDNS hostname).
+# Exact Host header clients send (canon::check_origin_form matches a single value exactly).
+# Include ":8444" if direct-bind listens on a non-443 port (e.g., "<public-host>:8444").
+# Dual mode serving :443 + :8444 simultaneously requires multi-value/port-aware public_authority support.
 # LEGACY: the Host header the `tailscale serve` front passes to the loopback listener.
 public_authority = "<public-host>"
 
