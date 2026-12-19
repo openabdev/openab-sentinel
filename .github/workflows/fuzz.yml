@@ -10,6 +10,7 @@ on:
     paths:
       - crates/ap-core/src/canon.rs
       - crates/ap-core/tests/common/**
+      - crates/ap-proxy/src/raw_head.rs
       - fuzz/**
       - .github/workflows/fuzz.yml
   schedule:
@@ -30,9 +31,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [canon_path, canon_host, canon_origin, canon_headers]
+        target: [canon_path, canon_host, canon_origin, canon_headers, raw_head]
     env:
       SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '45' || github.event.inputs.seconds || '300' }}
+      MAX_LEN: ${{ matrix.target == 'raw_head' && '16400' || '4096' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -46,7 +48,7 @@ jobs:
         shell: bash
         run: |
           cargo +nightly fuzz run ${{ matrix.target }} -- \
-            -max_total_time="$SECONDS_PER_TARGET" -timeout=10 -rss_limit_mb=2048 -max_len=4096 \
+            -max_total_time="$SECONDS_PER_TARGET" -timeout=10 -rss_limit_mb=2048 -max_len="$MAX_LEN" \
             2>&1 | tee fuzz.log
           # libFuzzer exits non-zero on a crash; the summary line is the evidence either way.
           grep -E "^#[0-9]+.*(DONE|pulse)" fuzz.log | tail -1 || true

@@ -27,6 +27,7 @@ pub mod pipeline;
 mod policy_store;
 #[cfg(feature = "stage1-probe")]
 mod probe;
+pub mod raw_head;
 pub mod session_http;
 
 use std::future::IntoFuture;
