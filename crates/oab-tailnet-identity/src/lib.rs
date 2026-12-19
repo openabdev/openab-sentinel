@@ -87,16 +87,14 @@ pub struct SelfIdentity {
     pub node_id: Option<String>,
 }
 
+fn trimmed_non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
 impl SelfIdentity {
     /// Returns `true` when at least one IP or a non-empty `node_id` is populated.
     pub fn is_known(&self) -> bool {
-        !self.ips.is_empty()
-            || self
-                .node_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_some()
+        !self.ips.is_empty() || trimmed_non_empty(self.node_id.as_deref()).is_some()
     }
 }
 
@@ -115,6 +113,10 @@ pub struct BindingPolicy {
     pub require_users: Vec<String>,
     /// Tags allowed by first-hand WhoIs (trimmed and lowercased before matching).
     pub require_tags: Vec<String>,
+    /// Set by [`BindingPolicy::new`] when a non-empty `require_users` or `require_tags`
+    /// input normalized to empty (e.g. all blank entries), so [`binding_decision`] still
+    /// fails closed with `"invalid-binding"` after normalization drops those entries.
+    pub has_invalid_binding: bool,
 }
 
 fn normalize_entries<I, S>(entries: I) -> Vec<String>
@@ -144,11 +146,24 @@ impl BindingPolicy {
         SU: AsRef<str>,
         ST: AsRef<str>,
     {
+        let raw_users: Vec<String> = require_users
+            .into_iter()
+            .map(|s| s.as_ref().to_string())
+            .collect();
+        let raw_tags: Vec<String> = require_tags
+            .into_iter()
+            .map(|s| s.as_ref().to_string())
+            .collect();
+        let normalized_users = normalize_entries(&raw_users);
+        let normalized_tags = normalize_entries(&raw_tags);
+        let has_invalid_binding = (!raw_users.is_empty() && normalized_users.is_empty())
+            || (!raw_tags.is_empty() && normalized_tags.is_empty());
         Self {
             mode,
             deny_self,
-            require_users: normalize_entries(require_users),
-            require_tags: normalize_entries(require_tags),
+            require_users: normalized_users,
+            require_tags: normalized_tags,
+            has_invalid_binding,
         }
     }
 }
@@ -304,9 +319,8 @@ pub fn is_self_peer(peer_ip: IpAddr, peer: Option<&PeerIdentity>, self_id: &Self
         return true;
     }
     if let (Some(self_node_id), Some(peer_node_id)) = (
-        self_id.node_id.as_deref().filter(|s| !s.is_empty()),
-        peer.and_then(|p| p.node_id.as_deref())
-            .filter(|s| !s.is_empty()),
+        trimmed_non_empty(self_id.node_id.as_deref()),
+        trimmed_non_empty(peer.and_then(|p| p.node_id.as_deref())),
     ) {
         if self_node_id == peer_node_id {
             return true;
@@ -360,10 +374,14 @@ pub fn binding_decision(
             }
         }
     }
-    let has_raw_rules = !policy.require_users.is_empty() || !policy.require_tags.is_empty();
+    let raw_users_nonempty = !policy.require_users.is_empty();
+    let raw_tags_nonempty = !policy.require_tags.is_empty();
     let users = normalize_entries(&policy.require_users);
     let tags = normalize_entries(&policy.require_tags);
-    if has_raw_rules && users.is_empty() && tags.is_empty() {
+    if policy.has_invalid_binding
+        || (raw_users_nonempty && users.is_empty())
+        || (raw_tags_nonempty && tags.is_empty())
+    {
         return apply_mode(policy.mode, false, "invalid-binding");
     }
     if users.is_empty() && tags.is_empty() {
@@ -638,6 +656,7 @@ mod tests {
             deny_self,
             require_users: users.iter().map(|s| s.to_string()).collect(),
             require_tags: tags.iter().map(|s| s.to_string()).collect(),
+            has_invalid_binding: false,
         }
     }
 
@@ -768,6 +787,46 @@ mod tests {
         assert!(!empty.is_known());
         assert!(!is_self_peer(SELF_IP, Some(&peer_n1), &empty));
         assert!(!is_self_peer(PEER_IP, None, &empty));
+    }
+
+    #[test]
+    fn is_self_peer_trims_node_id_consistently_with_is_known() {
+        let peer_clean = PeerIdentity {
+            ip: Some(PEER_IP),
+            node_id: Some("n12345".to_string()),
+            node_name: "peer.example.ts.net".to_string(),
+            user: Some("user@example.com".to_string()),
+            tags: vec![],
+        };
+        let peer_padded = PeerIdentity {
+            node_id: Some("  n12345  ".to_string()),
+            ..peer_clean.clone()
+        };
+        let peer_blank = PeerIdentity {
+            node_id: Some("   ".to_string()),
+            ..peer_clean.clone()
+        };
+
+        let self_padded = SelfIdentity {
+            ips: vec![],
+            node_id: Some("  n12345  ".to_string()),
+        };
+        assert!(self_padded.is_known());
+        assert!(is_self_peer(PEER_IP, Some(&peer_clean), &self_padded));
+
+        let self_clean = SelfIdentity {
+            ips: vec![],
+            node_id: Some("n12345".to_string()),
+        };
+        assert!(self_clean.is_known());
+        assert!(is_self_peer(PEER_IP, Some(&peer_padded), &self_clean));
+
+        let self_blank = SelfIdentity {
+            ips: vec![],
+            node_id: Some("   ".to_string()),
+        };
+        assert!(!self_blank.is_known());
+        assert!(!is_self_peer(PEER_IP, Some(&peer_blank), &self_blank));
     }
 
     #[test]
@@ -1139,6 +1198,53 @@ mod tests {
         let raw_blank_audit = policy(&["   "], &[], WhoIsMode::Audit, false);
         assert_eq!(
             binding_decision(PEER_IP, Some(&user), &raw_blank_audit, None),
+            (true, "invalid-binding")
+        );
+    }
+
+    #[test]
+    fn binding_policy_new_all_blank_rules_fail_closed_with_invalid_binding() {
+        let user = parse_whois(WHOIS_USER).unwrap();
+
+        let enforce_blank_users = BindingPolicy::new(
+            WhoIsMode::Enforce,
+            false,
+            vec!["  ".to_string()],
+            Vec::<String>::new(),
+        );
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&user), &enforce_blank_users, None),
+            (false, "invalid-binding")
+        );
+        let audit_blank_users = BindingPolicy::new(
+            WhoIsMode::Audit,
+            false,
+            vec!["  ".to_string()],
+            Vec::<String>::new(),
+        );
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&user), &audit_blank_users, None),
+            (true, "invalid-binding")
+        );
+
+        let enforce_blank_tags = BindingPolicy::new(
+            WhoIsMode::Enforce,
+            false,
+            Vec::<String>::new(),
+            vec!["\t".to_string()],
+        );
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&user), &enforce_blank_tags, None),
+            (false, "invalid-binding")
+        );
+        let audit_blank_tags = BindingPolicy::new(
+            WhoIsMode::Audit,
+            false,
+            Vec::<String>::new(),
+            vec!["\t".to_string()],
+        );
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&user), &audit_blank_tags, None),
             (true, "invalid-binding")
         );
     }
