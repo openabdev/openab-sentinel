@@ -50,8 +50,8 @@ host's tailnet IPv4 address (`100.64.0.0/10`) directly under `[direct_bind]`, te
 self-connect refusal) **before** requests reach classification, policy, or hold machinery.
 
 - Set `public_authority` to the `Host` header clients send (keep the gate's MagicDNS hostname).
-- Configure `[direct_bind]` with `enabled = true`, `mode = "direct_only"` (or `"dual"` during migration),
-  `listen = "100.x.y.z:8444"`, `cert_dir`, `whois_mode = "enforce"`, and `require_users` / `require_tags`.
+- Use the canonical `[direct_bind]` block in [`deploy/muse/pilot-policy.example.toml`](../../deploy/muse/pilot-policy.example.toml)
+  (`mode = "direct_only"`, or `mode = "dual"` during migration).
 - In `direct_only` mode, the loopback listener serves `/healthz` only and cannot reach policy/hold state.
 - For dual-listener cutover, Telegram URL continuity, rollback, and `#107` residual risks, see
   [`docs/runbooks/direct-bind-migration.md`](direct-bind-migration.md).

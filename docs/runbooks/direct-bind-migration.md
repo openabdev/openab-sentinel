@@ -2,7 +2,8 @@
 
 - **Issues:** `Refs #111`, `Refs #107`
 - **Prerequisite:** PR `#115` (`#110`, passthrough `[direct_bind]` mode) must be merged and deployed before executing the dual-listener steps below.
-- **Approval plane decision:** See [`docs/design/direct-bind-approval-plane.md`](../design/direct-bind-approval-plane.md) (explicit, bounded exception keeping `[approval]` on loopback + `tailscale serve` during migration; self-connect allowed on approval plane only).
+- **Canonical policy example:** [`deploy/muse/pilot-policy.example.toml`](../../deploy/muse/pilot-policy.example.toml) (single source of truth for the `[direct_bind]` TOML block).
+- **Approval plane decision:** See [`docs/design/direct-bind-approval-plane.md`](../design/direct-bind-approval-plane.md) (explicit, time-bounded exception keeping `[approval]` on loopback + `tailscale serve` during migration, with sunset rule; self-connect permitted on approval plane only with an approval-specific allowlist once Option (a) lands).
 
 All host names, IP addresses, and allowlist entries below are placeholders. Do not commit real tailnet names, addresses, or key hashes.
 
@@ -14,8 +15,9 @@ Before enabling `[direct_bind]`:
 2. Confirm the gate host's tailnet IPv4 address (`100.64.0.0/10`) and `SelfIdentity` (`StableID`) via Tailscale.
 3. Create `cert_dir` owned by the `auth-proxy` service user (mode `0700`) so `oab-tailnet-identity` (`tls-cert`) can store and renew TLS certificates for the gate's MagicDNS hostname.
 4. Determine the exact caller peer allowlist (`require_users` and/or `require_tags`; no blank entries). Tagged nodes resolve with `user = None`, so match tagged caller nodes via `require_tags`.
-5. Keep `public_authority` aligned with the `Host` header clients send (keep the same MagicDNS hostname where possible for continuity).
-6. Note that restarting `auth-proxy` clears the in-memory `HoldTable`. Schedule each config restart when no pending holds require preservation, or resolve pending holds first.
+5. **Tailscale ACL pre-flight (L3/L4 only):** Confirm Tailscale ACLs allow the caller host(s) to reach the gate host's direct-bind **IP and port** (e.g., `:8444`), and confirm caller hosts **cannot** reach the approval listener's host/port. (Tailscale ACLs enforce host/port boundaries, **not** HTTP paths.)
+6. Keep `public_authority` aligned with the `Host` header clients send (keep the same MagicDNS hostname where possible for continuity).
+7. **Pending-hold drain rule:** Restarting `auth-proxy` clears the in-memory `HoldTable` (callers receive `503 shutdown` and pending holds are lost). Before any config restart, verify there are zero active pending holds (`GET /pending` or Telegram notifications).
 
 ## 2. Dual-Listener Transition (No Flag Day)
 
@@ -23,34 +25,18 @@ PR `#115` supports running the legacy loopback listener and the direct-bind tail
 
 ### Step 1: Enable `mode = "dual"`
 
-Keep the legacy `[listen] proxy = "127.0.0.1:8443"` and its `tailscale serve` mapping intact, and add `[direct_bind]`:
+Keep the legacy `[listen] proxy = "127.0.0.1:8443"` and its `tailscale serve` mapping intact. Copy the `[direct_bind]` block from [`deploy/muse/pilot-policy.example.toml`](../../deploy/muse/pilot-policy.example.toml) and set:
 
-```toml
-[listen]
-# Legacy loopback listener (kept active during dual-listener migration).
-proxy = "127.0.0.1:8443"
+- `mode = "dual"` (instead of `"direct_only"`)
 
-[direct_bind]
-enabled = true
-mode = "dual"
-# Must be the gate host's tailnet IPv4 address (100.64.0.0/10).
-listen = "100.x.y.z:8444"
-cert_dir = "/var/lib/auth-proxy/certs"
-whois_mode = "enforce"
-# At least one allowlist constraint (users and/or tags).
-require_users = ["<caller-user@example.com>"]
-# require_tags = ["tag:muse-caller"]
-tls_handshake_secs = 5
-```
-
-Validation rules enforced at startup (fail-closed):
+Startup validation rules (fail-closed):
 - Passthrough profile only (sidecar profile is rejected).
 - `whois_mode` must be `"enforce"` when enabled.
 - `listen` must be a tailnet IPv4 address (`100.64.0.0/10`), never wildcard, loopback, LAN, or IPv6.
 - `cert_dir` must be non-empty and NUL-free; `tls_handshake_secs` must be in `1..=30`.
 - Initial certificate acquisition must succeed and `SelfIdentity` must match `listen.ip()` with a non-empty `StableID`.
 
-Restart `auth-proxy` and verify both listeners are healthy:
+Confirm zero active pending holds, restart `auth-proxy`, and verify both listeners are healthy:
 - Legacy `tailscale serve` front still answers requests via `127.0.0.1:8443`.
 - Direct-bind TLS listener answers on `https://<public-host>:8444` (with valid caller key **and** allowlisted remote tailnet peer).
 - Self-connect from the gate host itself to `https://<public-host>:8444` is refused (`StableID == Self`) before reaching policy/classification/hold.
@@ -63,26 +49,15 @@ For each caller host:
 2. Confirm requests succeed and audit records include the `peer` object (`ip`, `port`, `node_id`, `tags`, `user` — `null` for tagged nodes) and caller-key identity, **never** the raw key.
 3. Confirm a non-allowlisted tailnet node presenting a valid caller key is refused before reaching policy/hold.
 
-### Step 3: Remove legacy `tailscale serve` and switch to `mode = "direct_only"`
+### Step 3: Drain legacy traffic, remove legacy `tailscale serve` mapping, and switch to `mode = "direct_only"`
 
 Once all caller hosts are cut over and verified:
 
-1. Remove the `tailscale serve` mapping that forwards to `127.0.0.1:8443` (do **not** remove the approval/view `tailscale serve` mapping if the approval plane is still under the Stage 1 exception).
-2. Wait for any in-flight legacy requests to drain.
-3. Update `[direct_bind]`:
-
-```toml
-[direct_bind]
-enabled = true
-mode = "direct_only"
-listen = "100.x.y.z:8444"
-cert_dir = "/var/lib/auth-proxy/certs"
-whois_mode = "enforce"
-require_users = ["<caller-user@example.com>"]
-tls_handshake_secs = 5
-```
-
-4. Restart `auth-proxy`. In `direct_only` mode, the loopback listener serves `/healthz` **only** and holds no reference to `PtApp`, policy, classifier, credentials, or the hold table.
+1. Confirm zero requests are still arriving via the legacy loopback front (no new passthrough audit records missing the `peer` object).
+2. Remove **only** the `tailscale serve` mapping forwarding to `127.0.0.1:8443`. Do **not** run a global reset (`tailscale serve reset`) if the approval/view listener still depends on its own `tailscale serve` mapping under the Option (b) exception.
+3. Wait for any in-flight legacy requests to finish and verify zero active pending holds.
+4. Change `mode = "direct_only"` in `[direct_bind]` (matching [`deploy/muse/pilot-policy.example.toml`](../../deploy/muse/pilot-policy.example.toml)).
+5. Restart `auth-proxy`. In `direct_only` mode, the loopback listener serves `/healthz` **only** and holds no reference to `PtApp`, policy, classifier, credentials, or the hold table.
 
 ## 3. Telegram Notification URL Continuity
 
@@ -93,24 +68,22 @@ How URLs are constructed (`crates/ap-proxy/src/passthrough/hold_path.rs`):
 - With `buttons = true`: `{view_base_url}/view/{token}`
 
 Continuity rules during cutover:
-1. **Keep the same MagicDNS hostname, TLS scheme, and port** for `approval_url_base` (and `view_base_url` when `buttons = true`). Do not rename or move the approval URL during a passthrough cutover.
-2. **During `mode = "dual"`**, both the legacy and direct-bind passthrough listeners share the exact same `HoldTable` and approval listener, so a hold created via the legacy front can be decided via its existing Telegram link after the caller host cuts over to direct-bind.
+1. **Keep the same MagicDNS hostname, TLS scheme, and port** in `[approval].public_base_url`, `[notify].approval_url_base`, and (when `buttons = true`) `[notify].view_base_url`. Do not change these URLs during a passthrough cutover.
+2. **During `mode = "dual"`**, both the legacy and direct-bind passthrough listeners share the exact same `HoldTable` and approval listener, so a hold created via the legacy front remains decidable via its existing Telegram link after the caller host cuts over to direct-bind (with no `auth-proxy` restart).
 3. **Do not remove or re-point the approval/view `tailscale serve` mapping** while any hold created before the change is still `Pending` (maximum hold window: `hold_secs` / `async_hold_secs`, up to 600 s).
-4. **Rehearsal check (acceptance criterion):** On a test deployment, create a hold before cutover (while on `mode = "dual"`), cut over the caller connector to the direct-bind listener, and verify the pre-cutover Telegram link (or button) still loads and decides that exact hold.
+4. **Rehearsal check (acceptance criterion):** On a test deployment running `mode = "dual"`, create a hold via the legacy front, cut over the caller connector to the direct-bind listener (without restarting `auth-proxy`), and verify the pre-cutover Telegram link (or button) still loads and decides that exact hold.
 
 ## 4. Rollback
 
-If direct-bind fails during or after cutover:
-
-1. **Connector rollback:** Re-point the affected caller connector(s) back to the legacy `tailscale serve` URL (`https://<public-host>/...`).
-2. **Listener rollback (if already in `direct_only`):**
+1. **Connector-only rollback (no restart, preserves pending holds):** While in `mode = "dual"`, re-point the affected caller connector(s) back to the legacy `tailscale serve` URL (`https://<public-host>/...`). In-memory pending holds are unaffected.
+2. **Listener rollback (from `direct_only`):**
    - Set `[direct_bind] mode = "dual"` (or `enabled = false` to revert fully to legacy loopback).
-   - Restore the `tailscale serve` mapping for the passthrough listener:
+   - Restore the passthrough `tailscale serve` mapping:
      ```
      tailscale serve --bg --https=443 http://127.0.0.1:8443
      ```
-   - Restart `auth-proxy` (note: restart clears in-memory pending holds).
-3. **Approval/view rollback:** If the approval/view `tailscale serve` mapping was modified, restore its mapping to `[approval].listen` (and `/view/` path when `buttons = true`) and keep `approval_url_base` / `view_base_url` unchanged.
+   - Restart `auth-proxy`. **Note:** restarting `auth-proxy` **clears** any in-memory pending holds.
+3. **Approval/view rollback:** If the approval/view `tailscale serve` mapping was modified, restore its mapping to `[approval].listen` (including `/view/` when `buttons = true`) and keep `approval_url_base` / `view_base_url` unchanged.
 
 ## 5. Residual Risks (from `#107` Owner Ruling)
 
