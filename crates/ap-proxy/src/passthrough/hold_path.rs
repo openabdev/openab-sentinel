@@ -71,6 +71,7 @@ struct Ctx {
     path: String,
     auth_present: bool,
     started: Instant,
+    peer: Option<ap_core::audit::PeerAudit>,
 }
 
 impl Ctx {
@@ -98,6 +99,7 @@ impl Ctx {
             auth_present: self.auth_present,
             upstream: None,
             policy_generation: None,
+            peer: self.peer.clone(),
         }
     }
 }
@@ -589,6 +591,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
         path: trail.path.clone(),
         auth_present: req.auth_present(),
         started: trail.started,
+        peer: trail.peer.clone(),
     };
 
     if route.hold_mode == HoldMode::Async {
@@ -904,7 +907,7 @@ async fn forward_approved(f: Forward<'_>) -> Result<Response<Body>, ConnAbort> {
         trail,
         status: status.as_u16(),
         reset: false,
-        end: End::Held(end),
+        end: End::Held(Box::new(end)),
     };
     let idle = Duration::from_secs(pt.upstream_idle_secs);
     let stream = audited(upstream.bytes_stream(), audit, deadline, idle);

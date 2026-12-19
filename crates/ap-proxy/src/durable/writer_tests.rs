@@ -59,6 +59,7 @@ pub(super) fn hold_rec(transition: &'static str) -> Record {
         auth_present: true,
         upstream: None,
         policy_generation: None,
+        peer: None,
     })
     .unwrap()
 }
@@ -931,6 +932,7 @@ fn deny_rec() -> Record {
             status: 423,
             duration_ms: 1,
             bytes_sent: None,
+            peer: None,
         },
         record::Pipeline::Passthrough,
     )

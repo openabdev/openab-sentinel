@@ -79,6 +79,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "oab-tailnet-identity",
  "rcgen",
  "reqwest",
  "rustls",

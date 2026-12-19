@@ -5,6 +5,17 @@
 
 use serde::Serialize;
 
+/// Transport-layer tailnet peer identity recorded on direct-bind audit lines.
+/// Never carries a caller key or credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PeerAudit {
+    pub ip: String,
+    pub port: u16,
+    pub node_id: Option<String>,
+    pub tags: Vec<String>,
+    pub user: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuditRec {
     /// Identity name from config.
@@ -30,6 +41,9 @@ pub struct AuditRec {
     /// Present only on the `upstream_reset` line, omitted everywhere else.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes_sent: Option<u64>,
+    /// Tailnet peer identity, present only on direct-bind listener records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerAudit>,
 }
 
 /// Drop the query string and fragment from a route-relative path.
@@ -93,6 +107,9 @@ pub struct HoldRec {
     pub upstream: Option<String>,
     /// The policy generation the request was admitted under, on the `held` record only.
     pub policy_generation: Option<u64>,
+    /// Tailnet peer identity, present only on direct-bind listener records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerAudit>,
 }
 
 impl HoldRec {
@@ -162,6 +179,7 @@ mod tests {
             status: 200,
             duration_ms: 12,
             bytes_sent: None,
+            peer: None,
         }
     }
 
@@ -187,6 +205,27 @@ mod tests {
                 "status",
             ]
         );
+    }
+
+    #[test]
+    fn peer_is_omitted_unless_set_and_preserves_null_user() {
+        let v: serde_json::Value =
+            serde_json::from_str(sample().to_json_line().trim_end()).unwrap();
+        assert!(v.get("peer").is_none());
+        let mut r = sample();
+        r.peer = Some(PeerAudit {
+            ip: "100.64.0.42".into(),
+            port: 54321,
+            node_id: Some("n12345".into()),
+            tags: vec!["tag:agent".into()],
+            user: None,
+        });
+        let v: serde_json::Value = serde_json::from_str(r.to_json_line().trim_end()).unwrap();
+        assert_eq!(v["peer"]["ip"], "100.64.0.42");
+        assert_eq!(v["peer"]["port"], 54321);
+        assert_eq!(v["peer"]["node_id"], "n12345");
+        assert_eq!(v["peer"]["tags"], serde_json::json!(["tag:agent"]));
+        assert!(v["peer"]["user"].is_null());
     }
 
     #[test]
@@ -249,6 +288,7 @@ mod tests {
             auth_present: true,
             upstream: Some("https://discord.example.test:443".into()),
             policy_generation: Some(1),
+            peer: None,
         }
     }
 

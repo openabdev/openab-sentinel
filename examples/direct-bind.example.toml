@@ -1,0 +1,70 @@
+# Example [direct_bind] configuration for passthrough deployments (#110 / #107).
+#
+# ENABLE GATE (binding):
+# Do NOT set `enabled = true` in production until a real two-node tailnet E2E
+# run has verified WhoIs fields, StableID vs ID comparison, real `tailscale cert`
+# + `TlsHolder` file behavior, and real CGNAT peer IPs on the target OS.
+# Issue #110 stays open until that E2E passes.
+#
+# WhoIs transport note (#107 condition 2):
+# This implementation currently uses `oab_tailnet_identity::tailscale_cli`
+# (subprocess `tailscale whois --json` with bounded timeout, coalescing, and
+# positive/negative caching) rather than tailscaled's LocalAPI Unix socket.
+# Compared to LocalAPI, the CLI path adds fork/exec overhead on cache misses
+# and requires `tailscale` in PATH. At startup, a bounded WhoIs smoke check
+# against the node's tailnet IPv4 fails closed if the WhoIs path is not ready.
+#
+# Hot-reload vs restart:
+# - Hot-reloaded per connection from the policy snapshot:
+#   `require_users`, `require_tags`, `public_authority`, and disabling
+#   `enabled = false` (fails closed for new connections until restart).
+# - Startup-owned (require process restart to change):
+#   `listen`, `mode`, `cert_dir`, `whois_mode`, `tls_handshake_secs`.
+
+# ---------------------------------------------------------------------------
+# 1. Inert / staged config (default-safe)
+# ---------------------------------------------------------------------------
+# When `enabled = false`, validation short-circuits immediately and all other
+# fields may be omitted. Safe on both passthrough and sidecar configs.
+#
+# [direct_bind]
+# enabled = false
+
+# ---------------------------------------------------------------------------
+# 2. Migration: dual-listener mode (recommended first step)
+# ---------------------------------------------------------------------------
+# Runs both the legacy loopback listener (`listen.proxy`, exact Host pinned to
+# `passthrough.public_authority`) and the direct-bind tailnet TLS listener
+# (`direct_bind.listen`, exact Host pinned to `direct_bind.public_authority`
+# when set) in the same process, sharing policy and hold state (`Arc<PtApp>` /
+# `HoldTable`), with SEPARATE connection permit semaphores so unverified/slow
+# tailnet connections cannot starve loopback (or vice versa).
+[direct_bind]
+enabled = true                   # required (bool, default: false)
+mode = "dual"                    # required when enabled: "dual" | "direct_only" (no default)
+listen = "100.64.0.10:8444"      # required when enabled: tailnet IPv4 in 100.64.0.0/10
+cert_dir = "/var/lib/auth-proxy/certs"  # required when enabled: managed TLS cert dir
+whois_mode = "enforce"           # required when enabled: must be "enforce"
+
+# Optional exact `Host` header expected on the direct-bind listener (byte-exact
+# equality, never hostname-only). When omitted, falls back to
+# `passthrough.public_authority`.
+public_authority = "gate.example.test:8444"  # optional (recommended in dual mode)
+
+# Optional allowlists (empty = allow any non-self tailnet peer with valid WhoIs
+# + StableID; caller key remains required in all cases). Hot-reloaded.
+require_users = ["alice@example.com"]  # optional (default: [])
+require_tags = ["tag:agent"]           # optional (default: [])
+
+# Optional server-side TLS handshake timeout in seconds (1..=30, default: 5).
+tls_handshake_secs = 5           # optional (default: 5)
+
+# ---------------------------------------------------------------------------
+# 3. Cutover: direct_only mode (after all callers cut over)
+# ---------------------------------------------------------------------------
+# Once all callers reach `direct_bind.listen` directly, change `mode` to:
+#
+#   mode = "direct_only"
+#
+# In `direct_only` mode, `listen.proxy` serves ONLY `GET /healthz` and holds
+# no reference to `PtApp`, policy, classifier, credentials, or hold table.

@@ -360,6 +360,10 @@ a passthrough-only config has no per-UID rules"
             return 1;
         }
     };
+    let direct_cfg = cfg.direct_bind.clone().filter(|d| d.enabled);
+    let direct_only = direct_cfg
+        .as_ref()
+        .is_some_and(|d| d.mode == Some(ap_core::config::DirectBindMode::DirectOnly));
     let listen = cfg.listen.proxy;
     let listener = match listener::bind_loopback(listen).await {
         Ok(l) => l,
@@ -367,6 +371,119 @@ a passthrough-only config has no per-UID rules"
             eprintln!("auth-proxy: cannot bind the public listener: {e}");
             return 2;
         }
+    };
+    let direct_setup = if let Some(d) = &direct_cfg {
+        let Some(listen_addr) = d.listen else {
+            eprintln!("auth-proxy: direct-bind listen address is missing");
+            return 2;
+        };
+        let Some(cert_dir) = d.cert_dir.as_deref() else {
+            eprintln!("auth-proxy: direct-bind cert_dir is missing");
+            return 2;
+        };
+        // WhoIs transport (#107 condition 2): currently uses `oab_tailnet_identity::tailscale_cli`
+        // (subprocess invocation with bounded timeout, coalescing, and positive/negative caching)
+        // rather than talking directly to tailscaled's LocalAPI Unix socket. That keeps crate
+        // reuse exact and simple at the cost of fork/exec overhead on cache misses and requiring
+        // `tailscale` in PATH. LocalAPI transport can be swapped in behind `CliFn`/trait later
+        // if profiling shows subprocess latency matters.
+        let cli: Arc<oab_tailnet_identity::CliFn> = Arc::new(oab_tailnet_identity::tailscale_cli);
+        let tailnet_ip = match oab_tailnet_identity::tailnet_ipv4(cli.as_ref()) {
+            Ok(ip) => ip,
+            Err(e) => {
+                eprintln!("auth-proxy: direct-bind tailnet address not ready: {e}");
+                return 2;
+            }
+        };
+        if listen_addr.ip() != std::net::IpAddr::V4(tailnet_ip) {
+            eprintln!(
+                "auth-proxy: direct-bind listen IP {} does not match node tailnet IPv4 {tailnet_ip}",
+                listen_addr.ip()
+            );
+            return 2;
+        }
+        let status_json = match cli(&["status", "--json"], oab_tailnet_identity::CLI_TIMEOUT) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("auth-proxy: direct-bind tailscale status failed: {e}");
+                return 2;
+            }
+        };
+        let self_id = match listener::direct::parse_self_identity(&status_json) {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!("auth-proxy: direct-bind self identity not ready: {e}");
+                return 2;
+            }
+        };
+        let tls_holder: oab_tailnet_identity::tls_cert::TlsHolder =
+            Arc::new(std::sync::RwLock::new(None));
+        let cert_cfg = oab_tailnet_identity::tls_cert::CertConfig::new(cert_dir);
+        let mut cached_fqdn: Option<String> = None;
+        if let Err(e) = oab_tailnet_identity::tls_cert::renew_once_with_config(
+            cli.as_ref(),
+            &cert_cfg,
+            &mut cached_fqdn,
+            &tls_holder,
+        ) {
+            eprintln!("auth-proxy: direct-bind TLS certificate not ready: {e}");
+            return 2;
+        }
+        if tls_holder.read().ok().and_then(|g| g.clone()).is_none() {
+            eprintln!("auth-proxy: direct-bind TLS holder empty after initial load");
+            return 2;
+        }
+        let direct_listener = match listener::direct::bind_tailnet(listen_addr).await {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("auth-proxy: cannot bind the direct-bind listener: {e}");
+                return 2;
+            }
+        };
+        let _renewal = oab_tailnet_identity::tls_cert::spawn_renewal_with_config(
+            Arc::clone(&tls_holder),
+            Arc::clone(&cli),
+            cert_cfg,
+        );
+        let whois = Arc::new(oab_tailnet_identity::WhoIs::new(Arc::clone(&cli)));
+        // F5 (#110): fail closed at startup if the WhoIs path itself is not ready.
+        let whois_smoke = Arc::clone(&whois);
+        let smoke_ip = std::net::IpAddr::V4(tailnet_ip);
+        let smoke_res = tokio::time::timeout(
+            oab_tailnet_identity::WHOIS_TIMEOUT
+                .saturating_add(std::time::Duration::from_millis(500)),
+            tokio::task::spawn_blocking(move || whois_smoke.lookup(smoke_ip)),
+        )
+        .await;
+        match smoke_res {
+            Ok(Ok(Some(peer)))
+                if peer
+                    .node_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some() => {}
+            _ => {
+                eprintln!("auth-proxy: direct-bind WhoIs smoke check failed; refusing to start");
+                return 2;
+            }
+        }
+        Some((
+            direct_listener,
+            listener::direct::DirectListenerConfig {
+                limits: listener::public::PublicLimits {
+                    max_connections: pt.max_connections,
+                    header_read: std::time::Duration::from_secs(pt.header_read_secs),
+                },
+                tls_handshake_timeout: std::time::Duration::from_secs(d.tls_handshake_secs),
+                self_id,
+                whois,
+                tls: tls_holder,
+                preauth_audit: Arc::new(oab_tailnet_identity::PreAuthAuditLimiter::new()),
+            },
+        ))
+    } else {
+        None
     };
     // The approval listener is a second socket (design 3.6). Without an `[approval]` block there
     // is none, and holds simply expire.
@@ -485,15 +602,42 @@ a passthrough-only config has no per-UID rules"
     };
     tokio::pin!(approval);
     let permits = Arc::new(tokio::sync::Semaphore::new(pt.max_connections));
+    // Give the direct-bind listener its own connection semaphore so unverified/slow tailnet
+    // connections cannot starve the legacy loopback listener (or vice versa) in `dual` mode.
+    let direct_permits = Arc::new(tokio::sync::Semaphore::new(pt.max_connections));
+    let has_direct = direct_setup.is_some();
     let (shutdown, down) = tokio::sync::watch::channel(false);
-    let public = listener::public::serve_public_until(
-        listener,
-        Arc::clone(&app),
-        limits,
-        Arc::clone(&permits),
-        down,
-    );
+    let public = async {
+        if direct_only {
+            listener::direct::serve_health_only_until(listener, down.clone()).await;
+        } else {
+            listener::public::serve_public_until(
+                listener,
+                Arc::clone(&app),
+                limits,
+                Arc::clone(&permits),
+                down.clone(),
+            )
+            .await;
+        }
+    };
     tokio::pin!(public);
+    let direct = async {
+        match direct_setup {
+            Some((dl, dcfg)) => {
+                listener::direct::serve_direct_until(
+                    dl,
+                    Arc::clone(&app),
+                    dcfg,
+                    Arc::clone(&direct_permits),
+                    down.clone(),
+                )
+                .await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(direct);
     // Held requests notice a reload within a second (design 3.9).
     let mut reload = tokio::time::interval(std::time::Duration::from_secs(1));
     reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -502,6 +646,10 @@ a passthrough-only config has no per-UID rules"
         tokio::select! {
             () = &mut public => {
                 eprintln!("auth-proxy: public listener stopped");
+                return 1;
+            }
+            () = &mut direct => {
+                eprintln!("auth-proxy: direct-bind listener stopped");
                 return 1;
             }
             () = &mut approval => {
@@ -538,6 +686,9 @@ a passthrough-only config has no per-UID rules"
     // Detached async forwards count too: the 202 released their connection permit already.
     let ended = async {
         let _ = permits.acquire_many(pt.max_connections as u32).await;
+        if has_direct {
+            let _ = direct_permits.acquire_many(pt.max_connections as u32).await;
+        }
         app.async_tasks.idle().await;
     };
     tokio::select! {

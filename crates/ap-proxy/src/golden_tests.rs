@@ -122,6 +122,7 @@ fn audit_rec(decision: &'static str, code: Option<&str>, status: u16) -> AuditRe
         status,
         duration_ms: 12,
         bytes_sent: None,
+        peer: None,
     }
 }
 
@@ -172,6 +173,7 @@ fn hold_rec(transition: &'static str) -> HoldRec {
         auth_present: true,
         upstream: None,
         policy_generation: None,
+        peer: None,
     }
 }
 

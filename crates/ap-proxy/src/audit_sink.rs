@@ -154,6 +154,7 @@ mod tests {
             auth_present: true,
             upstream: None,
             policy_generation: None,
+            peer: None,
         }
     }
 
