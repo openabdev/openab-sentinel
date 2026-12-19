@@ -4,6 +4,20 @@
 //! Ported from `openabdev/openab-computer/poc/reverse-attach-linux/src/direct_bind.rs`
 //! (PR 1 of `openab-sentinel#107`). Default features have zero TLS/rustls dependencies.
 //!
+//! # Policy Semantics
+//!
+//! - [`WhoIsMode::Enforce`] returns `false` on any denied condition (self-peer, missing
+//!   self identity when `deny_self` is set, missing WhoIs, unmatched user/tag, or invalid
+//!   all-blank binding rules).
+//! - [`WhoIsMode::Audit`] never rejects: it always returns `true` paired with the exact
+//!   reason string that `Enforce` would have produced, so callers can log/audit decisions
+//!   without blocking traffic.
+//! - `require_users` and `require_tags` are trimmed, lowercased, and stripped of blank
+//!   entries inside [`BindingPolicy::new`] and again inside [`binding_decision`], so callers
+//!   cannot accidentally pass mixed-case or blank rules.
+//! - When `deny_self` is `true` and `self_id` is `None` or has neither any IP in `ips` nor a non-empty
+//!   `node_id`, [`binding_decision`] fails closed with reason `"self-identity-unavailable"`.
+//!
 //! The Tailscale CLI is behind [`CliFn`] so tests never touch the host's Tailscale state.
 
 use std::collections::HashMap;
@@ -27,50 +41,116 @@ pub const PREAUTH_AUDIT_WINDOW: Duration = Duration::from_secs(60);
 pub const PREAUTH_AUDIT_BURST: u32 = 10;
 pub const PREAUTH_AUDIT_PEERS_CAP: usize = 1024;
 
-/// Untrusted proxy/identity headers that must be stripped before applying first-hand identity.
+/// Untrusted proxy/identity header rules (exact names and trailing-`*` prefixes) aligned with
+/// `ap-core`'s `default_front_strip_headers()` that must be stripped before applying first-hand
+/// identity.
 pub const IDENTITY_HEADERS_TO_STRIP: &[&str] = &[
-    "tailscale-user-login",
-    "tailscale-user-name",
-    "tailscale-user-profile-pic",
-    "x-forwarded-for",
-    "x-real-ip",
     "forwarded",
+    "x-forwarded-*",
+    "x-real-ip",
+    "via",
+    "cf-*",
+    "tailscale-*",
 ];
 
-/// Returns `true` if `name` is an untrusted identity/forwarding header (including any
-/// `tailscale-user-*` header, matched case-insensitively).
+/// Returns `true` if `name` matches any rule in [`IDENTITY_HEADERS_TO_STRIP`] (case-insensitive,
+/// trimmed). Rules ending in `*` match by prefix.
 pub fn is_identity_header_to_strip(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
-    lower.starts_with("tailscale-user-") || IDENTITY_HEADERS_TO_STRIP.contains(&lower.as_str())
+    IDENTITY_HEADERS_TO_STRIP.iter().any(|rule| {
+        if let Some(prefix) = rule.strip_suffix('*') {
+            lower.starts_with(prefix)
+        } else {
+            lower == *rule
+        }
+    })
 }
 
 pub type CliFn = dyn Fn(&[&str], Duration) -> Result<String, String> + Send + Sync;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WhoIsMode {
-    /// Log the first-hand identity and what would happen, but do not use it in authorization.
+    /// Log/audit the first-hand identity decision without blocking: [`binding_decision`]
+    /// always returns `(true, reason)` where `reason` is what `Enforce` would have produced.
     Audit,
-    /// Reject callers that do not satisfy the configured user/tag binding (or self-deny).
+    /// Enforce the policy: [`binding_decision`] returns `(false, reason)` on any missing,
+    /// mismatched, invalid, or self-denied identity.
     Enforce,
 }
 
 /// The local node's own identity, used by [`is_self_peer`] to reject self-originated requests.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SelfIdentity {
-    pub ip: Option<IpAddr>,
+    /// Local node IP addresses (IPv4 and/or IPv6, e.g. from `tailscale ip`).
+    pub ips: Vec<IpAddr>,
+    /// Local node StableID, used as fallback/authoritative match when IPs differ.
     pub node_id: Option<String>,
 }
 
+impl SelfIdentity {
+    /// Returns `true` when at least one IP or a non-empty `node_id` is populated.
+    pub fn is_known(&self) -> bool {
+        !self.ips.is_empty()
+            || self
+                .node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some()
+    }
+}
+
 /// First-hand binding policy evaluated by [`binding_decision`].
+///
+/// Prefer [`BindingPolicy::new`] so `require_users` and `require_tags` are trimmed,
+/// lowercased, and filtered of blank entries on construction. [`binding_decision`] also
+/// normalizes both lists on every call, so direct struct-literal construction is safe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BindingPolicy {
     pub mode: WhoIsMode,
-    /// When `true` and `self_id` is supplied, reject peers matching [`is_self_peer`].
+    /// When `true`, reject peers matching [`is_self_peer`], and fail closed with
+    /// `"self-identity-unavailable"` when `self_id` is `None` or has no known IP/node ID.
     pub deny_self: bool,
-    /// Lowercased logins allowed by first-hand WhoIs.
+    /// Logins allowed by first-hand WhoIs (trimmed and lowercased before matching).
     pub require_users: Vec<String>,
-    /// Lowercased tags allowed by first-hand WhoIs.
+    /// Tags allowed by first-hand WhoIs (trimmed and lowercased before matching).
     pub require_tags: Vec<String>,
+}
+
+fn normalize_entries<I, S>(entries: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    entries
+        .into_iter()
+        .map(|s| s.as_ref().trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+impl BindingPolicy {
+    /// Construct a [`BindingPolicy`] with normalized (trimmed, lowercased, non-blank)
+    /// `require_users` and `require_tags`.
+    pub fn new<U, T, SU, ST>(
+        mode: WhoIsMode,
+        deny_self: bool,
+        require_users: U,
+        require_tags: T,
+    ) -> Self
+    where
+        U: IntoIterator<Item = SU>,
+        T: IntoIterator<Item = ST>,
+        SU: AsRef<str>,
+        ST: AsRef<str>,
+    {
+        Self {
+            mode,
+            deny_self,
+            require_users: normalize_entries(require_users),
+            require_tags: normalize_entries(require_tags),
+        }
+    }
 }
 
 /// Configuration for [`WhoIs`] lookup caching, timeout, and concurrency limits.
@@ -220,7 +300,7 @@ pub fn parse_whois(text: &str) -> Option<PeerIdentity> {
 
 /// Returns `true` when the peer matches `self_id` by IP (fast path) or StableID (`node_id`).
 pub fn is_self_peer(peer_ip: IpAddr, peer: Option<&PeerIdentity>, self_id: &SelfIdentity) -> bool {
-    if self_id.ip == Some(peer_ip) {
+    if self_id.ips.contains(&peer_ip) {
         return true;
     }
     if let (Some(self_node_id), Some(peer_node_id)) = (
@@ -235,13 +315,33 @@ pub fn is_self_peer(peer_ip: IpAddr, peer: Option<&PeerIdentity>, self_id: &Self
     false
 }
 
+fn apply_mode(mode: WhoIsMode, would_allow: bool, reason: &'static str) -> (bool, &'static str) {
+    match mode {
+        WhoIsMode::Enforce => (would_allow, reason),
+        WhoIsMode::Audit => (true, reason),
+    }
+}
+
 /// The first-hand binding decision.
 ///
-/// When `policy.deny_self` is set and `self_id` matches the caller via [`is_self_peer`], the
-/// caller is rejected with `"self-peer"`. With no user/tag binding configured there is nothing
-/// else to enforce; the bearer token remains the door. Otherwise any one configured user or tag
-/// match is enough (a tagged machine has no user, so requiring both kinds at once would be
-/// impossible).
+/// Mode semantics:
+/// - In [`WhoIsMode::Enforce`], returns `(false, reason)` on any denial condition.
+/// - In [`WhoIsMode::Audit`], always returns `(true, reason)` (never rejects) with the exact
+///   `reason` that `Enforce` would have produced, so callers can log/audit without blocking.
+///
+/// Evaluation order:
+/// 1. If `policy.deny_self` is `true`:
+///    - If `self_id` is `None` or has neither any IP in `ips` nor a non-empty `node_id` (`!is_known()`),
+///      fails closed with `"self-identity-unavailable"`.
+///    - If `self_id` matches the caller via [`is_self_peer`], denies with `"self-peer"`.
+/// 2. `policy.require_users` and `policy.require_tags` are trimmed, lowercased, and filtered
+///    of blank entries before evaluation. If raw entries were supplied but all normalized to
+///    empty, fails closed with `"invalid-binding"` instead of treating the rule as open.
+/// 3. With no user/tag binding configured, allows with `"no-binding"`; the bearer token
+///    remains the door.
+/// 4. Missing WhoIs denies with `"no-whois"`. Otherwise any one configured user or tag match
+///    is enough (a tagged machine has no user, so requiring both kinds at once would be
+///    impossible).
 pub fn binding_decision(
     peer_ip: IpAddr,
     id: Option<&PeerIdentity>,
@@ -249,30 +349,46 @@ pub fn binding_decision(
     self_id: Option<&SelfIdentity>,
 ) -> (bool, &'static str) {
     if policy.deny_self {
-        if let Some(self_id) = self_id {
-            if is_self_peer(peer_ip, id, self_id) {
-                return (false, "self-peer");
+        match self_id {
+            Some(self_id) if self_id.is_known() => {
+                if is_self_peer(peer_ip, id, self_id) {
+                    return apply_mode(policy.mode, false, "self-peer");
+                }
+            }
+            _ => {
+                return apply_mode(policy.mode, false, "self-identity-unavailable");
             }
         }
     }
-    if policy.require_users.is_empty() && policy.require_tags.is_empty() {
+    let has_raw_rules = !policy.require_users.is_empty() || !policy.require_tags.is_empty();
+    let users = normalize_entries(&policy.require_users);
+    let tags = normalize_entries(&policy.require_tags);
+    if has_raw_rules && users.is_empty() && tags.is_empty() {
+        return apply_mode(policy.mode, false, "invalid-binding");
+    }
+    if users.is_empty() && tags.is_empty() {
         return (true, "no-binding");
     }
     let Some(id) = id else {
-        return (false, "no-whois");
+        return apply_mode(policy.mode, false, "no-whois");
     };
     if let Some(user) = &id.user {
-        if policy.require_users.iter().any(|u| u == user) {
+        let user_lower = user.trim().to_lowercase();
+        if users.iter().any(|u| u == &user_lower) {
             return (true, "user-matched");
         }
     }
-    if id.tags.iter().any(|t| policy.require_tags.contains(t)) {
+    if id
+        .tags
+        .iter()
+        .any(|t| tags.contains(&t.trim().to_lowercase()))
+    {
         return (true, "tag-matched");
     }
-    if !policy.require_users.is_empty() && id.user.is_none() && policy.require_tags.is_empty() {
-        return (false, "tagged-node-no-user");
+    if !users.is_empty() && id.user.is_none() && tags.is_empty() {
+        return apply_mode(policy.mode, false, "tagged-node-no-user");
     }
-    (false, "binding-not-matched")
+    apply_mode(policy.mode, false, "binding-not-matched")
 }
 
 struct InflightGuard<'a>(&'a AtomicUsize);
@@ -365,23 +481,6 @@ impl WhoIs {
             config,
             inflight: AtomicUsize::new(0),
         }
-    }
-
-    pub fn with_limits(
-        cli: Arc<CliFn>,
-        positive_ttl: Duration,
-        negative_ttl: Duration,
-        max_inflight: usize,
-    ) -> WhoIs {
-        Self::with_config(
-            cli,
-            WhoIsConfig {
-                positive_ttl,
-                negative_ttl,
-                max_inflight,
-                ..WhoIsConfig::default()
-            },
-        )
     }
 
     /// Return a valid positive cache entry without spawning `tailscale whois`.
@@ -637,7 +736,7 @@ mod tests {
         let peer_n2 = parse_whois(WHOIS_TAGGED).unwrap();
 
         let self_by_ip = SelfIdentity {
-            ip: Some(SELF_IP),
+            ips: vec![SELF_IP],
             node_id: Some("n-self".to_string()),
         };
         // Fast-path IP match works even without a WhoIs result.
@@ -647,15 +746,26 @@ mod tests {
 
         // StableID match catches self even if peer IP differs.
         let self_by_id = SelfIdentity {
-            ip: Some(SELF_IP),
+            ips: vec![SELF_IP],
             node_id: Some("n1".to_string()),
         };
         assert!(is_self_peer(PEER_IP, Some(&peer_n1), &self_by_id));
         assert!(!is_self_peer(PEER_IP, Some(&peer_n2), &self_by_id));
         assert!(!is_self_peer(PEER_IP, None, &self_by_id));
 
+        // Dual-stack IPv4 + IPv6 self identity matches either address without WhoIs.
+        let self_v6: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let dual_stack = SelfIdentity {
+            ips: vec![SELF_IP, self_v6],
+            node_id: Some("n-self".to_string()),
+        };
+        assert!(is_self_peer(SELF_IP, None, &dual_stack));
+        assert!(is_self_peer(self_v6, None, &dual_stack));
+        assert!(!is_self_peer(PEER_IP, None, &dual_stack));
+
         // Empty self identity never matches.
         let empty = SelfIdentity::default();
+        assert!(!empty.is_known());
         assert!(!is_self_peer(SELF_IP, Some(&peer_n1), &empty));
         assert!(!is_self_peer(PEER_IP, None, &empty));
     }
@@ -665,7 +775,7 @@ mod tests {
         let user = parse_whois(WHOIS_USER).unwrap();
         let tagged = parse_whois(WHOIS_TAGGED).unwrap();
         let self_id = SelfIdentity {
-            ip: Some(SELF_IP),
+            ips: vec![SELF_IP],
             node_id: Some("n1".to_string()),
         };
         let deny_policy = policy(&["user@example.com"], &[], WhoIsMode::Enforce, true);
@@ -686,10 +796,23 @@ mod tests {
             binding_decision(SELF_IP, Some(&tagged), &open_deny_self, Some(&self_id)),
             (false, "self-peer")
         );
-        // Missing self_id does not fail or falsely match self.
+        // Missing or empty self_id fails closed when deny_self is enabled.
         assert_eq!(
             binding_decision(PEER_IP, Some(&user), &deny_policy, None),
-            (true, "user-matched")
+            (false, "self-identity-unavailable")
+        );
+        let empty_self = SelfIdentity::default();
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&user), &deny_policy, Some(&empty_self)),
+            (false, "self-identity-unavailable")
+        );
+        let blank_node_self = SelfIdentity {
+            ips: vec![],
+            node_id: Some("   ".to_string()),
+        };
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&user), &deny_policy, Some(&blank_node_self)),
+            (false, "self-identity-unavailable")
         );
         // deny_self = false allows self when user matches.
         let allow_self = policy(&["user@example.com"], &[], WhoIsMode::Enforce, false);
@@ -700,23 +823,39 @@ mod tests {
     }
 
     #[test]
-    fn identity_headers_to_strip_matches_tailscale_and_forwarding_headers() {
+    fn identity_headers_to_strip_matches_ap_core_front_strip_families() {
         for h in [
+            "Forwarded",
+            "forwarded",
+            "X-Forwarded-For",
+            "x-forwarded-proto",
+            "X-Forwarded-Host",
+            "x-real-ip",
+            "X-Real-IP",
+            "Via",
+            "via",
+            "CF-Connecting-IP",
+            "cf-ray",
             "tailscale-user-login",
             "Tailscale-User-Login",
             "tailscale-user-name",
             "tailscale-user-profile-pic",
             "tailscale-user-custom",
-            "X-Forwarded-For",
-            "x-real-ip",
-            "Forwarded",
+            "Tailscale-Headers-Info",
+            "  x-forwarded-port  ",
         ] {
             assert!(
                 is_identity_header_to_strip(h),
                 "expected {h} to be stripped"
             );
         }
-        for h in ["authorization", "content-type", "host", "x-request-id"] {
+        for h in [
+            "authorization",
+            "content-type",
+            "host",
+            "x-request-id",
+            "x-custom",
+        ] {
             assert!(
                 !is_identity_header_to_strip(h),
                 "expected {h} not to be stripped"
@@ -734,7 +873,15 @@ mod tests {
                 Err("tailscaled unavailable".into())
             })
         };
-        let whois = WhoIs::with_limits(cli, Duration::from_secs(5), Duration::from_millis(60), 4);
+        let whois = WhoIs::with_config(
+            cli,
+            WhoIsConfig {
+                positive_ttl: Duration::from_secs(5),
+                negative_ttl: Duration::from_millis(60),
+                max_inflight: 4,
+                ..WhoIsConfig::default()
+            },
+        );
         let ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 9));
         assert!(whois.lookup_cached(ip).is_none());
         assert!(whois.lookup(ip).is_none());
@@ -771,11 +918,14 @@ mod tests {
                 Ok(WHOIS_USER.to_string())
             })
         };
-        let whois = Arc::new(WhoIs::with_limits(
+        let whois = Arc::new(WhoIs::with_config(
             cli,
-            Duration::from_secs(5),
-            Duration::from_secs(2),
-            2,
+            WhoIsConfig {
+                positive_ttl: Duration::from_secs(5),
+                negative_ttl: Duration::from_secs(2),
+                max_inflight: 2,
+                ..WhoIsConfig::default()
+            },
         ));
         let mut blocked = Vec::new();
         for i in 1..=2u8 {
@@ -813,11 +963,14 @@ mod tests {
                 Ok(WHOIS_USER.to_string())
             })
         };
-        let whois = Arc::new(WhoIs::with_limits(
+        let whois = Arc::new(WhoIs::with_config(
             cli,
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            4,
+            WhoIsConfig {
+                positive_ttl: Duration::from_secs(5),
+                negative_ttl: Duration::from_secs(5),
+                max_inflight: 4,
+                ..WhoIsConfig::default()
+            },
         ));
         let ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 42));
         let mut handles = Vec::new();
@@ -883,5 +1036,110 @@ mod tests {
         assert!(guard.contains_key(&peer_c));
         drop(guard);
         assert!(!expiring.allow(peer_b));
+    }
+
+    #[test]
+    fn binding_decision_audit_mode_allows_with_reason_and_enforce_denies() {
+        let user = parse_whois(WHOIS_USER).unwrap();
+        let tagged = parse_whois(WHOIS_TAGGED).unwrap();
+        let self_id = SelfIdentity {
+            ips: vec![SELF_IP],
+            node_id: Some("n1".to_string()),
+        };
+
+        // Self-peer: Audit allows with reason, Enforce denies.
+        let audit_self = BindingPolicy::new(WhoIsMode::Audit, true, ["user@example.com"], [""; 0]);
+        assert_eq!(
+            binding_decision(SELF_IP, Some(&user), &audit_self, Some(&self_id)),
+            (true, "self-peer")
+        );
+        // Unavailable self identity: Audit allows with reason, Enforce denies.
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&user), &audit_self, None),
+            (true, "self-identity-unavailable")
+        );
+        // Missing WhoIs: Audit allows with reason.
+        assert_eq!(
+            binding_decision(PEER_IP, None, &audit_self, Some(&self_id)),
+            (true, "no-whois")
+        );
+        // Tagged node when only user is required: Audit allows with reason.
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&tagged), &audit_self, Some(&self_id)),
+            (true, "tagged-node-no-user")
+        );
+        // Mismatched user/tag: Audit allows with reason, Enforce denies.
+        let audit_mismatch = BindingPolicy::new(
+            WhoIsMode::Audit,
+            false,
+            ["other@example.com"],
+            ["tag:other"],
+        );
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&user), &audit_mismatch, None),
+            (true, "binding-not-matched")
+        );
+        let enforce_mismatch = BindingPolicy::new(
+            WhoIsMode::Enforce,
+            false,
+            ["other@example.com"],
+            ["tag:other"],
+        );
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&user), &enforce_mismatch, None),
+            (false, "binding-not-matched")
+        );
+    }
+
+    #[test]
+    fn binding_policy_normalizes_rules_and_rejects_all_blank_rules() {
+        let user = parse_whois(WHOIS_USER).unwrap();
+        let tagged = parse_whois(WHOIS_TAGGED).unwrap();
+
+        // Constructor trims, lowercases, and drops blank entries.
+        let constructed = BindingPolicy::new(
+            WhoIsMode::Enforce,
+            false,
+            ["  User@Example.COM ", "   ", ""],
+            ["  TAG:Example  ", "	"],
+        );
+        assert_eq!(constructed.require_users, ["user@example.com"]);
+        assert_eq!(constructed.require_tags, ["tag:example"]);
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&user), &constructed, None),
+            (true, "user-matched")
+        );
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&tagged), &constructed, None),
+            (true, "tag-matched")
+        );
+
+        // Direct struct literal with mixed-case / whitespace is still normalized in binding_decision.
+        let raw_mixed = policy(
+            &["  USER@EXAMPLE.COM  "],
+            &["  TAG:EXAMPLE "],
+            WhoIsMode::Enforce,
+            false,
+        );
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&user), &raw_mixed, None),
+            (true, "user-matched")
+        );
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&tagged), &raw_mixed, None),
+            (true, "tag-matched")
+        );
+
+        // Raw struct literal with only blank rules fails closed in Enforce (never open "no-binding").
+        let raw_blank = policy(&["   "], &["	"], WhoIsMode::Enforce, false);
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&user), &raw_blank, None),
+            (false, "invalid-binding")
+        );
+        let raw_blank_audit = policy(&["   "], &[], WhoIsMode::Audit, false);
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&user), &raw_blank_audit, None),
+            (true, "invalid-binding")
+        );
     }
 }
