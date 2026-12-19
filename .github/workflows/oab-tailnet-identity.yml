@@ -26,11 +26,17 @@ jobs:
       - name: Format
         run: cargo fmt -p oab-tailnet-identity --check
 
-      - name: Clippy
+      - name: Clippy (default features)
         run: cargo clippy -p oab-tailnet-identity --all-targets -- -D warnings
 
-      - name: Unit tests
+      - name: Clippy (tls-cert feature)
+        run: cargo clippy -p oab-tailnet-identity --all-targets --features tls-cert -- -D warnings
+
+      - name: Unit tests (default features)
         run: cargo test -p oab-tailnet-identity
+
+      - name: Unit tests (tls-cert feature)
+        run: cargo test -p oab-tailnet-identity --features tls-cert
 
       - name: Assert default features carry no TLS/rustls or Sentinel-internal deps
         run: |
