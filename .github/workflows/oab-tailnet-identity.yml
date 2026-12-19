@@ -1,0 +1,44 @@
+name: oab-tailnet-identity
+
+on:
+  pull_request:
+    paths:
+      - "crates/oab-tailnet-identity/**"
+      - ".github/workflows/oab-tailnet-identity.yml"
+  push:
+    paths:
+      - "crates/oab-tailnet-identity/**"
+      - ".github/workflows/oab-tailnet-identity.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format
+        run: cargo fmt -p oab-tailnet-identity --check
+
+      - name: Clippy
+        run: cargo clippy -p oab-tailnet-identity --all-targets -- -D warnings
+
+      - name: Unit tests
+        run: cargo test -p oab-tailnet-identity
+
+      - name: Assert default features carry no TLS/rustls or Sentinel-internal deps
+        run: |
+          tree_out="$(cargo tree -p oab-tailnet-identity)"
+          echo "$tree_out"
+          for forbidden in rustls tokio-rustls rustls-pemfile ap-core ap-proxy; do
+            if echo "$tree_out" | grep -Eq "(^|[[:space:]])${forbidden}[[:space:]]"; then
+              echo "ERROR: forbidden dependency '${forbidden}' found in oab-tailnet-identity default dependency graph"
+              exit 1
+            fi
+          done
