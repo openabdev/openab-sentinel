@@ -59,6 +59,7 @@ pub(super) fn hold_rec(transition: &'static str) -> Record {
         auth_present: true,
         upstream: None,
         policy_generation: None,
+        peer: None,
     })
     .unwrap()
 }

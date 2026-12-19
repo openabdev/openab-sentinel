@@ -107,6 +107,9 @@ pub struct HoldRec {
     pub upstream: Option<String>,
     /// The policy generation the request was admitted under, on the `held` record only.
     pub policy_generation: Option<u64>,
+    /// Tailnet peer identity, present only on direct-bind listener records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerAudit>,
 }
 
 impl HoldRec {
@@ -285,6 +288,7 @@ mod tests {
             auth_present: true,
             upstream: Some("https://discord.example.test:443".into()),
             policy_generation: Some(1),
+            peer: None,
         }
     }
 

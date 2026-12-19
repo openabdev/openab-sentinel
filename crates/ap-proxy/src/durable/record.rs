@@ -216,6 +216,8 @@ impl Record {
             auth_present: bool,
             #[serde(skip_serializing_if = "std::ops::Not::not")]
             trunc: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            peer: Option<&'a ap_core::audit::PeerAudit>,
         }
         Record::from_body(
             kind,
@@ -233,6 +235,7 @@ impl Record {
                 duration_ms: rec.duration_ms,
                 auth_present: rec.auth_present,
                 trunc,
+                peer: rec.peer.as_ref(),
             },
         )
     }
@@ -491,6 +494,7 @@ mod tests {
             auth_present: true,
             upstream: None,
             policy_generation: None,
+            peer: None,
         }
     }
 

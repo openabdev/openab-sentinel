@@ -445,13 +445,29 @@ a passthrough-only config has no per-UID rules"
             Arc::clone(&cli),
             cert_cfg,
         );
-        let binding_policy = oab_tailnet_identity::BindingPolicy::new(
-            oab_tailnet_identity::WhoIsMode::Enforce,
-            true,
-            d.require_users.iter(),
-            d.require_tags.iter(),
-        );
         let whois = Arc::new(oab_tailnet_identity::WhoIs::new(Arc::clone(&cli)));
+        // F5 (#110): fail closed at startup if the WhoIs path itself is not ready.
+        let whois_smoke = Arc::clone(&whois);
+        let smoke_ip = std::net::IpAddr::V4(tailnet_ip);
+        let smoke_res = tokio::time::timeout(
+            oab_tailnet_identity::WHOIS_TIMEOUT
+                .saturating_add(std::time::Duration::from_millis(500)),
+            tokio::task::spawn_blocking(move || whois_smoke.lookup(smoke_ip)),
+        )
+        .await;
+        match smoke_res {
+            Ok(Ok(Some(peer)))
+                if peer
+                    .node_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some() => {}
+            _ => {
+                eprintln!("auth-proxy: direct-bind WhoIs smoke check failed; refusing to start");
+                return 2;
+            }
+        }
         Some((
             direct_listener,
             listener::direct::DirectListenerConfig {
@@ -461,7 +477,6 @@ a passthrough-only config has no per-UID rules"
                 },
                 tls_handshake_timeout: std::time::Duration::from_secs(d.tls_handshake_secs),
                 self_id,
-                binding_policy,
                 whois,
                 tls: tls_holder,
                 preauth_audit: Arc::new(oab_tailnet_identity::PreAuthAuditLimiter::new()),

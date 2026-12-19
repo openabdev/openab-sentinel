@@ -595,7 +595,7 @@ enum End {
     /// An allowed request: the single `allow` line.
     Allow,
     /// An approved request: a `completed` transition, unless the upstream reset.
-    Held(hold_path::HeldEnd),
+    Held(Box<hold_path::HeldEnd>),
 }
 
 /// Writes the final line when the response body ends, or when the client drops it.
@@ -724,11 +724,24 @@ async fn handle_inner(
     }
 
     // 3. Canonical request target, host and path.
+    // On the direct-bind listener, pin to `direct_bind.public_authority` when configured (e.g.
+    // `gate.example.test:8444`), falling back to `passthrough.public_authority`. Legacy loopback
+    // always pins to `passthrough.public_authority`. Both checks remain byte-exact.
+    let expected_authority = if trail.peer.is_some() {
+        policy
+            .cfg
+            .direct_bind
+            .as_ref()
+            .and_then(|d| d.public_authority.as_deref())
+            .unwrap_or(&pt.public_authority)
+    } else {
+        &pt.public_authority
+    };
     if let Err(code) = canon::check_origin_form(
         &parts.uri,
         &parts.headers,
         parts.version,
-        &pt.public_authority,
+        expected_authority,
     ) {
         return Ok(refuse(&app, &trail, code));
     }

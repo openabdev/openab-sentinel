@@ -29,6 +29,7 @@ fn long_path_rec(transition: &'static str, path_len: usize) -> Record {
         auth_present: true,
         upstream: None,
         policy_generation: None,
+        peer: None,
     })
     .unwrap()
 }

@@ -35,7 +35,7 @@ use hyper::service::service_fn;
 use oab_tailnet_identity::tls_cert::TlsHolder;
 use oab_tailnet_identity::{
     binding_decision, is_identity_header_to_strip, is_tailnet_ipv4, BindingPolicy,
-    PreAuthAuditLimiter, SelfIdentity, WhoIs, WHOIS_TIMEOUT,
+    PreAuthAuditLimiter, SelfIdentity, WhoIs, WhoIsMode, WHOIS_TIMEOUT,
 };
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
@@ -103,7 +103,6 @@ pub struct DirectListenerConfig {
     pub limits: PublicLimits,
     pub tls_handshake_timeout: Duration,
     pub self_id: SelfIdentity,
-    pub binding_policy: BindingPolicy,
     pub whois: Arc<WhoIs>,
     pub tls: TlsHolder,
     pub preauth_audit: Arc<PreAuthAuditLimiter>,
@@ -187,7 +186,7 @@ async fn handle_accepted_stream(
     peer_addr: SocketAddr,
     app: Arc<PtApp>,
     cfg: DirectListenerConfig,
-    mut shutdown: watch::Receiver<bool>,
+    _shutdown: watch::Receiver<bool>,
 ) {
     let peer_ip = peer_addr.ip();
     let peer_port = peer_addr.port();
@@ -267,13 +266,41 @@ async fn handle_accepted_stream(
         return;
     }
 
-    // 4. Binding decision (includes mandatory self-connect refusal by IP and StableID).
-    let (allowed, reason) = binding_decision(
-        peer_ip,
-        Some(&peer),
-        &cfg.binding_policy,
-        Some(&cfg.self_id),
-    );
+    // 4. Read binding policy from the current policy snapshot so allowlist changes (and
+    // disabling `[direct_bind]`) hot-reload without restarting. Listener address and TLS cert
+    // stay startup-owned.
+    let binding_policy = match app.policy.current() {
+        Some(snap) => match snap.cfg.direct_bind.as_ref() {
+            Some(d) if d.enabled => BindingPolicy::new(
+                WhoIsMode::Enforce,
+                true,
+                d.require_users.iter(),
+                d.require_tags.iter(),
+            ),
+            _ => {
+                audit_transport_deny(
+                    &app,
+                    &cfg.preauth_audit,
+                    peer_ip,
+                    peer_audit,
+                    "direct_bind_disabled",
+                );
+                return;
+            }
+        },
+        None => {
+            audit_transport_deny(
+                &app,
+                &cfg.preauth_audit,
+                peer_ip,
+                peer_audit,
+                "policy_unavailable",
+            );
+            return;
+        }
+    };
+    let (allowed, reason) =
+        binding_decision(peer_ip, Some(&peer), &binding_policy, Some(&cfg.self_id));
     if !allowed {
         audit_transport_deny(&app, &cfg.preauth_audit, peer_ip, peer_audit, reason);
         return;
@@ -323,10 +350,10 @@ async fn handle_accepted_stream(
             passthrough::handle_with_peer(app, req.map(Body::new), peer_audit).await
         }
     });
-    tokio::select! {
-        _ = RawHeadGate::serve_one_http1(tls_stream, raw_limits, svc) => {}
-        () = closed(&mut shutdown) => {}
-    }
+    // F3: once accepted, let the single HTTP/1 request finish cleanly (bounded by its own
+    // `header_read` / handler deadlines and `app.hold.drain_pending()`) instead of racing it
+    // against shutdown and dropping the response mid-flight.
+    let _ = RawHeadGate::serve_one_http1(tls_stream, raw_limits, svc).await;
 }
 
 /// Remove untrusted forwarded/identity headers before entering the passthrough handler.
@@ -362,7 +389,7 @@ mod tests {
     use super::*;
     use crate::test_support::{buffer_sink, caller_key, client_for, start_upstream, Scratch, HOST};
     use ap_broker::registry::sha256_hex;
-    use oab_tailnet_identity::{CliFn, WhoIsConfig, WhoIsMode};
+    use oab_tailnet_identity::{CliFn, WhoIsConfig};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::RwLock;
@@ -429,7 +456,11 @@ mod tests {
         ))
     }
 
-    async fn setup_app() -> (
+    async fn setup_app_with(
+        require_users: &[&str],
+        require_tags: &[&str],
+        direct_authority: Option<&str>,
+    ) -> (
         Arc<PtApp>,
         Arc<std::sync::Mutex<Vec<u8>>>,
         String,
@@ -439,6 +470,12 @@ mod tests {
         let up = start_upstream().await;
         let s = Scratch::new("direct");
         let key = caller_key();
+        let users_toml = serde_json::to_string(require_users).unwrap();
+        let tags_toml = serde_json::to_string(require_tags).unwrap();
+        let auth_line = match direct_authority {
+            Some(a) => format!("public_authority = \"{a}\"\n"),
+            None => String::new(),
+        };
         let text = format!(
             r#"version = 1
 [listen]
@@ -446,7 +483,15 @@ proxy = "127.0.0.1:8443"
 [passthrough]
 public_authority = "gate.example.test"
 body_read_secs = 1
-[[identity]]
+[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.1:8444"
+cert_dir = "/tmp/direct-bind-test-certs"
+whois_mode = "enforce"
+require_users = {users_toml}
+require_tags = {tags_toml}
+{auth_line}[[identity]]
 name = "muse-pilot"
 caller_key_sha256 = "{}"
 [[route]]
@@ -475,6 +520,16 @@ decision = "hold"
         let (sink, audit) = buffer_sink();
         let app = PtApp::new(path, cfg, &text, sink, client_for(&up));
         (app, audit, key, s, up)
+    }
+
+    async fn setup_app() -> (
+        Arc<PtApp>,
+        Arc<std::sync::Mutex<Vec<u8>>>,
+        String,
+        Scratch,
+        crate::test_support::Upstream,
+    ) {
+        setup_app_with(&["alice@example.com"], &["tag:allowed"], None).await
     }
 
     fn audit_lines(buf: &Arc<std::sync::Mutex<Vec<u8>>>) -> Vec<String> {
@@ -559,12 +614,6 @@ decision = "hold"
             },
             tls_handshake_timeout: Duration::from_secs(5),
             self_id: base_self_id(),
-            binding_policy: BindingPolicy::new(
-                WhoIsMode::Enforce,
-                true,
-                vec!["alice@example.com"],
-                Vec::<&str>::new(),
-            ),
             whois: mock_whois(
                 Ok(whois_json(
                     "laptop",
@@ -621,12 +670,6 @@ decision = "hold"
             },
             tls_handshake_timeout: Duration::from_secs(5),
             self_id: base_self_id(),
-            binding_policy: BindingPolicy::new(
-                WhoIsMode::Enforce,
-                true,
-                Vec::<&str>::new(),
-                Vec::<&str>::new(),
-            ),
             whois: mock_whois(
                 Ok(whois_json(
                     "self-box",
@@ -669,12 +712,6 @@ decision = "hold"
             },
             tls_handshake_timeout: Duration::from_secs(5),
             self_id: base_self_id(),
-            binding_policy: BindingPolicy::new(
-                WhoIsMode::Enforce,
-                true,
-                vec!["alice@example.com"],
-                Vec::<&str>::new(),
-            ),
             whois: mock_whois(Err("lookup failed".into()), Duration::ZERO),
             tls: Arc::new(RwLock::new(Some(server_tls))),
             preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
@@ -722,12 +759,6 @@ decision = "hold"
             },
             tls_handshake_timeout: Duration::from_secs(5),
             self_id: base_self_id(),
-            binding_policy: BindingPolicy::new(
-                WhoIsMode::Enforce,
-                true,
-                vec!["alice@example.com"],
-                vec!["tag:allowed"],
-            ),
             whois: mock_whois(
                 Ok(whois_json(
                     "rogue",
@@ -762,7 +793,8 @@ decision = "hold"
 
     #[tokio::test]
     async fn tagged_node_uses_none_user_semantics_and_matches_tag() {
-        let (app, audit, key, _s, _up) = setup_app().await;
+        let (app, audit, key, _s, _up) =
+            setup_app_with(&["alice@example.com"], &["tag:agent"], None).await;
         let (server_tls, client_tls) = make_self_signed_tls();
         let cfg = DirectListenerConfig {
             limits: PublicLimits {
@@ -771,12 +803,6 @@ decision = "hold"
             },
             tls_handshake_timeout: Duration::from_secs(5),
             self_id: base_self_id(),
-            binding_policy: BindingPolicy::new(
-                WhoIsMode::Enforce,
-                true,
-                vec!["alice@example.com"],
-                vec!["tag:agent"],
-            ),
             whois: mock_whois(
                 Ok(whois_json(
                     "bot-node",
@@ -851,12 +877,6 @@ decision = "hold"
             },
             tls_handshake_timeout: Duration::from_secs(5),
             self_id: base_self_id(),
-            binding_policy: BindingPolicy::new(
-                WhoIsMode::Enforce,
-                true,
-                vec!["alice@example.com"],
-                Vec::<&str>::new(),
-            ),
             whois: mock_whois(
                 Ok(whois_json(
                     "laptop",
@@ -956,6 +976,357 @@ decision = "hold"
         assert!(resp.starts_with("HTTP/1.1 503"), "got: {resp}");
 
         let _ = shutdown_tx.send(true);
+        let _ = legacy_task.await;
+        let _ = direct_task.await;
+    }
+    #[tokio::test]
+    async fn dual_mode_enforces_exact_per_listener_authority() {
+        let (app, _audit, key, _s, _up) =
+            setup_app_with(&["alice@example.com"], &[], Some("gate.example.test:8444")).await;
+        let (server_tls, client_tls) = make_self_signed_tls();
+        let direct_cfg = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 8,
+                header_read: Duration::from_secs(5),
+            },
+            tls_handshake_timeout: Duration::from_secs(5),
+            self_id: base_self_id(),
+            whois: mock_whois(
+                Ok(whois_json(
+                    "laptop",
+                    "nREMOTE1",
+                    Some("alice@example.com"),
+                    &[],
+                )),
+                Duration::ZERO,
+            ),
+            tls: Arc::new(RwLock::new(Some(server_tls))),
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+
+        // Direct listener accepts exact :8444 authority and rejects portless legacy authority.
+        let direct_ok = format!(
+            "GET /discord/api/x HTTP/1.1\r\nHost: gate.example.test:8444\r\nx-ap-caller-key: {key}\r\nauthorization: Bot t\r\n\r\n"
+        );
+        let direct_wrong = format!(
+            "GET /discord/api/x HTTP/1.1\r\nHost: gate.example.test\r\nx-ap-caller-key: {key}\r\nauthorization: Bot t\r\n\r\n"
+        );
+        let r_d_ok = run_one_direct(
+            Arc::clone(&app),
+            direct_cfg.clone(),
+            "100.64.0.42:54321".parse().unwrap(),
+            Arc::clone(&client_tls),
+            &direct_ok,
+        )
+        .await;
+        assert!(
+            r_d_ok.starts_with("HTTP/1.1 200"),
+            "direct :8444 failed: {r_d_ok}"
+        );
+        let r_d_bad = run_one_direct(
+            Arc::clone(&app),
+            direct_cfg,
+            "100.64.0.42:54322".parse().unwrap(),
+            client_tls,
+            &direct_wrong,
+        )
+        .await;
+        assert!(
+            r_d_bad.starts_with("HTTP/1.1 400"),
+            "direct portless must fail: {r_d_bad}"
+        );
+
+        // Legacy loopback listener accepts portless authority and rejects :8444 authority.
+        let legacy_l = crate::listener::bind_loopback("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let legacy_addr = legacy_l.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let legacy_task = tokio::spawn(crate::listener::public::serve_public_until(
+            legacy_l,
+            Arc::clone(&app),
+            PublicLimits {
+                max_connections: 8,
+                header_read: Duration::from_secs(5),
+            },
+            Arc::new(Semaphore::new(8)),
+            rx,
+        ));
+
+        let mut c1 = TcpStream::connect(legacy_addr).await.unwrap();
+        let leg_ok = format!(
+            "GET /discord/api/x HTTP/1.1\r\nHost: gate.example.test\r\nx-ap-caller-key: {key}\r\nauthorization: Bot t\r\nConnection: close\r\n\r\n"
+        );
+        c1.write_all(leg_ok.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n1 = c1.read(&mut buf).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&buf[..n1]).starts_with("HTTP/1.1 200"),
+            "legacy portless failed"
+        );
+
+        let mut c2 = TcpStream::connect(legacy_addr).await.unwrap();
+        let leg_bad = format!(
+            "GET /discord/api/x HTTP/1.1\r\nHost: gate.example.test:8444\r\nx-ap-caller-key: {key}\r\nauthorization: Bot t\r\nConnection: close\r\n\r\n"
+        );
+        c2.write_all(leg_bad.as_bytes()).await.unwrap();
+        let n2 = c2.read(&mut buf).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&buf[..n2]).starts_with("HTTP/1.1 400"),
+            "legacy :8444 must fail"
+        );
+
+        let _ = tx.send(true);
+        let _ = legacy_task.await;
+    }
+
+    #[tokio::test]
+    async fn direct_hold_transitions_carry_peer_in_best_effort_and_durable_modes() {
+        use crate::durable::fault::MemFs;
+        use crate::durable::{DurableSink, Params};
+
+        async fn run_mode(durable_mode: bool) {
+            let (mut app, best_effort_buf, key, _s, _up) = setup_app().await;
+            let fs = if durable_mode {
+                let fs = MemFs::new();
+                let params = Params {
+                    channel_capacity: 64,
+                    write_timeout: Duration::from_millis(1500),
+                    retry: Duration::from_millis(50),
+                    max_record_bytes: 4096,
+                    max_total_bytes: 1 << 30,
+                    group_commit: false,
+                    group_commit_max_ms: 5,
+                    max_segment_bytes: 67_108_864,
+                    shutdown_grace: Duration::from_millis(500),
+                    ready_writes: 3,
+                    ready_after: Duration::from_millis(200),
+                };
+                let sink = DurableSink::start(Box::new(fs.clone()), params, Arc::new(|_| {}))
+                    .expect("durable sink starts");
+                PtApp::set_durable(&mut app, Arc::clone(&sink));
+                Some((fs, sink))
+            } else {
+                None
+            };
+
+            let (server_tls, client_tls) = make_self_signed_tls();
+            let direct_cfg = DirectListenerConfig {
+                limits: PublicLimits {
+                    max_connections: 8,
+                    header_read: Duration::from_secs(5),
+                },
+                tls_handshake_timeout: Duration::from_secs(5),
+                self_id: base_self_id(),
+                whois: mock_whois(
+                    Ok(whois_json(
+                        "laptop",
+                        "nHOLD1",
+                        Some("alice@example.com"),
+                        &[],
+                    )),
+                    Duration::ZERO,
+                ),
+                tls: Arc::new(RwLock::new(Some(server_tls))),
+                preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+            };
+
+            let direct_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let direct_addr = direct_l.local_addr().unwrap();
+            let (_tx, rx) = watch::channel(false);
+            let app_for_direct = Arc::clone(&app);
+            let server_task = tokio::spawn(async move {
+                let (stream, _) = direct_l.accept().await.unwrap();
+                handle_accepted_stream(
+                    stream,
+                    "100.64.0.42:54321".parse().unwrap(),
+                    app_for_direct,
+                    direct_cfg,
+                    rx,
+                )
+                .await;
+            });
+
+            let hold_req = format!(
+                "POST /discord/channels/123/messages HTTP/1.1\r\nHost: gate.example.test\r\nx-ap-caller-key: {key}\r\nauthorization: Bot t\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{{}}"
+            );
+            let client_task = tokio::spawn(async move {
+                let tcp = TcpStream::connect(direct_addr).await.unwrap();
+                let connector = tokio_rustls::TlsConnector::from(client_tls);
+                let name = ServerName::try_from("gate.example.test").unwrap();
+                let mut tls = connector.connect(name, tcp).await.unwrap();
+                tls.write_all(hold_req.as_bytes()).await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                String::from_utf8_lossy(&buf[..n]).into_owned()
+            });
+
+            let mut hold_id = None;
+            for _ in 0..50 {
+                if let Some(first) = app.hold.list().into_iter().next() {
+                    hold_id = Some(first.id);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let hold_id = hold_id.expect("hold must appear in shared table");
+            assert_eq!(
+                app.hold.approve(&hold_id, "alice").await,
+                crate::hold::ApproveResult::Success
+            );
+
+            let resp = client_task.await.unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200"), "got: {resp}");
+            let _ = server_task.await;
+
+            if let Some((fs, sink)) = fs {
+                assert!(sink.shutdown().await);
+                let raw = fs.lines().join("\n");
+                assert!(
+                    !raw.contains(&key),
+                    "durable audit must never contain raw key"
+                );
+                let recs = fs.records();
+                for expected in ["held", "approved", "forward_started", "completed"] {
+                    let rec = recs
+                        .iter()
+                        .find(|v| {
+                            v.get("request_id").and_then(Value::as_str) == Some(hold_id.as_str())
+                                && v.get("kind").and_then(Value::as_str) == Some(expected)
+                        })
+                        .unwrap_or_else(|| panic!("missing durable {expected} record: {recs:?}"));
+                    assert_eq!(rec["peer"]["ip"], "100.64.0.42");
+                    assert_eq!(rec["peer"]["port"], 54321);
+                    assert_eq!(rec["peer"]["node_id"], "nHOLD1");
+                    assert_eq!(rec["peer"]["user"], "alice@example.com");
+                    assert_eq!(rec["peer"]["tags"], serde_json::json!([]));
+                }
+            } else {
+                let lines = audit_lines(&best_effort_buf);
+                let raw = lines.join("\n");
+                assert!(
+                    !raw.contains(&key),
+                    "best-effort audit must never contain raw key"
+                );
+                let recs: Vec<Value> = lines
+                    .iter()
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                    .filter(|v| {
+                        v.get("request_id").and_then(Value::as_str) == Some(hold_id.as_str())
+                    })
+                    .collect();
+                for expected in ["held", "approved", "forward_started", "completed"] {
+                    let rec = recs
+                        .iter()
+                        .find(|v| v.get("transition").and_then(Value::as_str) == Some(expected))
+                        .unwrap_or_else(|| {
+                            panic!("missing best-effort {expected} record: {recs:?}")
+                        });
+                    assert_eq!(rec["peer"]["ip"], "100.64.0.42");
+                    assert_eq!(rec["peer"]["port"], 54321);
+                    assert_eq!(rec["peer"]["node_id"], "nHOLD1");
+                    assert_eq!(rec["peer"]["user"], "alice@example.com");
+                    assert_eq!(rec["peer"]["tags"], serde_json::json!([]));
+                }
+            }
+        }
+
+        run_mode(false).await;
+        run_mode(true).await;
+    }
+
+    #[tokio::test]
+    async fn dual_mode_permits_are_isolated_across_listeners() {
+        let (app, _audit, key, _s, _up) = setup_app().await;
+        let (server_tls, client_tls) = make_self_signed_tls();
+        let legacy_permits = Arc::new(Semaphore::new(1));
+        let direct_permits = Arc::new(Semaphore::new(1));
+
+        let legacy_l = crate::listener::bind_loopback("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let legacy_addr = legacy_l.local_addr().unwrap();
+        let direct_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_l.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+
+        let legacy_task = tokio::spawn(crate::listener::public::serve_public_until(
+            legacy_l,
+            Arc::clone(&app),
+            PublicLimits {
+                max_connections: 1,
+                header_read: Duration::from_secs(5),
+            },
+            Arc::clone(&legacy_permits),
+            rx.clone(),
+        ));
+
+        let direct_cfg = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 1,
+                header_read: Duration::from_secs(5),
+            },
+            tls_handshake_timeout: Duration::from_secs(5),
+            self_id: base_self_id(),
+            whois: mock_whois(
+                Ok(whois_json(
+                    "laptop",
+                    "nISO1",
+                    Some("alice@example.com"),
+                    &[],
+                )),
+                Duration::ZERO,
+            ),
+            tls: Arc::new(RwLock::new(Some(server_tls))),
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+
+        // 1. Exhaust direct_permits; legacy loopback still answers 200.
+        let held_direct = Arc::clone(&direct_permits).acquire_owned().await.unwrap();
+        assert!(Arc::clone(&direct_permits).try_acquire_owned().is_err());
+        let mut leg = TcpStream::connect(legacy_addr).await.unwrap();
+        let req_leg = format!(
+            "GET /discord/api/x HTTP/1.1\r\nHost: gate.example.test\r\nx-ap-caller-key: {key}\r\nauthorization: Bot t\r\nConnection: close\r\n\r\n"
+        );
+        leg.write_all(req_leg.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = leg.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"));
+        drop(held_direct);
+
+        // 2. Exhaust legacy_permits; direct listener still acquires its permit and answers 200.
+        let held_legacy = Arc::clone(&legacy_permits).acquire_owned().await.unwrap();
+        assert!(Arc::clone(&legacy_permits).try_acquire_owned().is_err());
+        let direct_permit = Arc::clone(&direct_permits).try_acquire_owned().unwrap();
+        let app_d = Arc::clone(&app);
+        let direct_task = tokio::spawn(async move {
+            let (stream, _) = direct_l.accept().await.unwrap();
+            handle_accepted_stream(
+                stream,
+                "100.64.0.42:54321".parse().unwrap(),
+                app_d,
+                direct_cfg,
+                rx,
+            )
+            .await;
+            drop(direct_permit);
+        });
+        let tcp = TcpStream::connect(direct_addr).await.unwrap();
+        let connector = tokio_rustls::TlsConnector::from(client_tls);
+        let name = ServerName::try_from("gate.example.test").unwrap();
+        let mut tls = connector.connect(name, tcp).await.unwrap();
+        let req_dir = format!(
+            "GET /discord/api/x HTTP/1.1\r\nHost: gate.example.test\r\nx-ap-caller-key: {key}\r\nauthorization: Bot t\r\n\r\n"
+        );
+        tls.write_all(req_dir.as_bytes()).await.unwrap();
+        let n2 = tls.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n2]).starts_with("HTTP/1.1 200"));
+        drop(held_legacy);
+
+        let _ = tx.send(true);
         let _ = legacy_task.await;
         let _ = direct_task.await;
     }

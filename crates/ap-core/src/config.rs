@@ -463,6 +463,11 @@ pub struct DirectBind {
     /// Optional explicit allowlist of tailnet tags.
     #[serde(default)]
     pub require_tags: Vec<String>,
+    /// Optional exact `Host` authority expected on the direct-bind listener (e.g.
+    /// `"gate.example.test:8444"`). When omitted, falls back to `passthrough.public_authority`.
+    /// Checked with byte-exact equality (never hostname-only).
+    #[serde(default)]
+    pub public_authority: Option<String>,
     /// TLS handshake timeout in seconds, 1..=30 (default 5).
     #[serde(default = "default_tls_handshake_secs")]
     pub tls_handshake_secs: u64,
@@ -522,6 +527,18 @@ fn validate_direct_bind(
         return Err(invalid(
             "direct_bind.cert_dir must be a non-empty path without NUL bytes",
         ));
+    }
+    if let Some(a) = d.public_authority.as_deref() {
+        if a.is_empty()
+            || a.len() > 255
+            || a.contains('@')
+            || a.contains('/')
+            || a.chars().any(char::is_whitespace)
+        {
+            return Err(invalid(
+                "direct_bind.public_authority must be a non-empty host[:port] without @, / or whitespace",
+            ));
+        }
     }
     if !(1..=30).contains(&d.tls_handshake_secs) {
         return Err(invalid("direct_bind.tls_handshake_secs must be in 1..=30"));
@@ -3893,5 +3910,36 @@ cert_dir = "/var/lib/auth-proxy/certs"
         ))
         .expect_err("missing whois_mode must fail");
         assert!(missing_whois.to_string().contains("whois_mode"));
+    }
+    #[test]
+    fn direct_bind_validates_optional_public_authority() {
+        let ok = load(&pt_with_direct_bind(
+            r#"[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+public_authority = "gate.example.test:8444"
+"#,
+        ))
+        .expect("valid direct_bind.public_authority");
+        assert_eq!(
+            ok.direct_bind.as_ref().unwrap().public_authority.as_deref(),
+            Some("gate.example.test:8444")
+        );
+
+        let bad = load(&pt_with_direct_bind(
+            r#"[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+public_authority = "https://gate.example.test:8444"
+"#,
+        ))
+        .expect_err("scheme in public_authority must fail");
+        assert!(bad.to_string().contains("direct_bind.public_authority"));
     }
 }

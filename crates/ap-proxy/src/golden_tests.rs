@@ -173,6 +173,7 @@ fn hold_rec(transition: &'static str) -> HoldRec {
         auth_present: true,
         upstream: None,
         policy_generation: None,
+        peer: None,
     }
 }
 

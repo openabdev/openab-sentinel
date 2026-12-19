@@ -134,6 +134,7 @@ fn side_record(transition: &'static str) -> crate::durable::record::Record {
         auth_present: false,
         upstream: None,
         policy_generation: None,
+        peer: None,
     })
     .unwrap()
 }
