@@ -359,13 +359,17 @@ impl HeadScanner {
     pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<Option<usize>, RawHeadError> {
         self.buf.extend_from_slice(chunk);
 
+        // Never scan past `max_head_bytes` so single-buffer and chunked feeds always agree on
+        // `HeadTooLarge` vs a syntax error occurring beyond the head-size boundary.
+        let scan_limit = self.buf.len().min(self.max_head_bytes);
         let mut found_end = None;
-        while self.scan_pos < self.buf.len() {
+        while self.scan_pos < scan_limit {
             let b = self.buf[self.scan_pos];
             match b {
                 b'\r' => {
-                    if self.scan_pos + 1 >= self.buf.len() {
-                        // Need the next byte to distinguish `\r\n` from bare `\r`.
+                    if self.scan_pos + 1 >= scan_limit {
+                        // Need the next byte (within `max_head_bytes`) to distinguish `\r\n` from
+                        // bare `\r`; if `buf.len() > max_head_bytes`, we return `HeadTooLarge` below.
                         break;
                     }
                     if self.buf[self.scan_pos + 1] != b'\n' {
@@ -897,6 +901,61 @@ mod tests {
                     "split mismatch at offset {split} for {:?}",
                     input
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn scanner_over_limit_split_invariance() {
+        let limits = RawHeadLimits::default();
+        let max = limits.max_head_bytes;
+
+        // 1. Over-limit input with bare LF strictly past max_head_bytes: must always be HeadTooLarge.
+        let mut bare_lf_past = vec![b'a'; max + 1];
+        bare_lf_past[max] = b'\n';
+
+        // 2. Over-limit input with CR at max_head_bytes - 1 and non-LF at max_head_bytes.
+        let mut cr_at_edge = vec![b'a'; max + 1];
+        cr_at_edge[max - 1] = b'\r';
+        cr_at_edge[max] = b'x';
+
+        // 3. Valid terminator completing exactly at max_head_bytes with 1 trailing byte.
+        let mut exact_end = vec![b'a'; max + 1];
+        exact_end[max - 4..max].copy_from_slice(b"\r\n\r\n");
+        exact_end[max] = b'\n';
+
+        let cases = [
+            (bare_lf_past.as_slice(), Err(RawHeadError::HeadTooLarge)),
+            (cr_at_edge.as_slice(), Err(RawHeadError::HeadTooLarge)),
+            (exact_end.as_slice(), Ok(Some(max))),
+        ];
+
+        for (input, expected) in cases {
+            let mut whole = HeadScanner::new(max);
+            assert_eq!(whole.push(input), expected, "single-buffer mismatch");
+
+            for &chunk_size in &[1usize, 3, 17, 128, 2048, 4096] {
+                let mut s = HeadScanner::new(max);
+                let mut actual = Ok(None);
+                for chunk in input.chunks(chunk_size) {
+                    actual = s.push(chunk);
+                    if !matches!(actual, Ok(None)) {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    actual, expected,
+                    "chunked mismatch for chunk_size={chunk_size}"
+                );
+            }
+
+            for split in [max - 4, max - 3, max - 2, max - 1, max] {
+                let mut s = HeadScanner::new(max);
+                let actual = match s.push(&input[..split]) {
+                    Ok(None) => s.push(&input[split..]),
+                    other => other,
+                };
+                assert_eq!(actual, expected, "2-chunk mismatch at split={split}");
             }
         }
     }
