@@ -446,24 +446,46 @@ fn issue_into(
     Ok((crt_bytes, key_bytes))
 }
 
+/// Maximum attempts for [`load_server_config`] to re-resolve `current` after `ENOENT`
+/// during concurrent generation rotation/pruning.
+const LOAD_MAX_ATTEMPTS: usize = 3;
+
 pub fn load_server_config(dir: &Path, fqdn: &str) -> Result<Arc<ServerConfig>, CertError> {
-    load_server_config_with_hook(dir, fqdn, || {})
+    load_server_config_with_hook(dir, fqdn, |_| {})
 }
 
 fn load_server_config_with_hook<F>(
     dir: &Path,
     fqdn: &str,
-    between_reads: F,
+    mut between_reads: F,
 ) -> Result<Arc<ServerConfig>, CertError>
 where
-    F: FnOnce(),
+    F: FnMut(usize),
 {
-    let paths = cert_paths(dir, fqdn);
-    let crt =
-        fs::read(&paths.cert).map_err(|e| CertError::new(format!("read certificate: {e}")))?;
-    between_reads();
-    let key = fs::read(&paths.key).map_err(|e| CertError::new(format!("read key: {e}")))?;
-    build_server_config(&crt, &key)
+    for attempt in 0..LOAD_MAX_ATTEMPTS {
+        let paths = cert_paths(dir, fqdn);
+        let crt = match fs::read(&paths.cert) {
+            Ok(bytes) => bytes,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound && attempt + 1 < LOAD_MAX_ATTEMPTS =>
+            {
+                continue;
+            }
+            Err(e) => return Err(CertError::new(format!("read certificate: {e}"))),
+        };
+        between_reads(attempt);
+        let key = match fs::read(&paths.key) {
+            Ok(bytes) => bytes,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound && attempt + 1 < LOAD_MAX_ATTEMPTS =>
+            {
+                continue;
+            }
+            Err(e) => return Err(CertError::new(format!("read key: {e}"))),
+        };
+        return build_server_config(&crt, &key);
+    }
+    unreachable!("LOAD_MAX_ATTEMPTS >= 1 always returns inside the loop")
 }
 
 pub fn renew_once(
@@ -475,21 +497,48 @@ pub fn renew_once(
     renew_once_with_config(cli, &CertConfig::new(dir), cached_fqdn, holder)
 }
 
+/// Re-resolves `Self.DNSName` on every renewal so a Tailscale machine rename takes effect on
+/// the next check (falling back to `cached_fqdn` only if `tailscale status --json` transiently
+/// fails). When `holder` is empty (e.g. immediately after process restart), best-effort loads
+/// the existing on-disk certificate pair into `holder` before attempting issuance so a transient
+/// `tailscale cert` failure leaves the installed identity serving while still returning `Err`.
 pub fn renew_once_with_config(
     cli: &CliFn,
     config: &CertConfig,
     cached_fqdn: &mut Option<String>,
     holder: &TlsHolder,
 ) -> Result<bool, CertError> {
-    let name = match cached_fqdn {
-        Some(name) => name.clone(),
-        None => {
-            let name = fqdn(cli)?;
+    let name = match fqdn(cli) {
+        Ok(name) => {
             *cached_fqdn = Some(name.clone());
             name
         }
+        Err(e) => match cached_fqdn.clone() {
+            Some(existing) => existing,
+            None => return Err(e),
+        },
     };
-    let changed = issue_or_renew_with_min_validity(cli, &config.dir, &name, &config.min_validity)?;
+    {
+        let mut slot = holder.write().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            if let Ok(existing_cfg) = load_server_config(&config.dir, &name) {
+                *slot = Some(existing_cfg);
+            }
+        }
+    }
+    let changed =
+        match issue_or_renew_with_min_validity(cli, &config.dir, &name, &config.min_validity) {
+            Ok(changed) => changed,
+            Err(e) => {
+                let mut slot = holder.write().unwrap_or_else(|p| p.into_inner());
+                if slot.is_none() {
+                    if let Ok(existing_cfg) = load_server_config(&config.dir, &name) {
+                        *slot = Some(existing_cfg);
+                    }
+                }
+                return Err(e);
+            }
+        };
     let cfg = load_server_config(&config.dir, &name)?;
     let mut slot = holder.write().unwrap_or_else(|p| p.into_inner());
     if changed || slot.is_none() {
@@ -912,7 +961,7 @@ mod tests {
         fs::write(p2.cert, &pem2.0).unwrap();
         fs::write(p2.key, &pem2.1).unwrap();
 
-        let _ = load_server_config_with_hook(&dir, fqdn, || {
+        let _ = load_server_config_with_hook(&dir, fqdn, |_| {
             publish_generation(&dir, &gen2, fqdn).unwrap();
             prune_old_generations(&dir, &gens_dir, &gen2, Some(&gen1));
         })
@@ -984,6 +1033,130 @@ mod tests {
         assert_eq!(fs::read(&p2.cert).unwrap(), pem2.0);
         assert_eq!(fs::read(&p2.key).unwrap(), pem2.1);
         let _ = load_server_config(&dir, fqdn).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renew_once_loads_existing_pair_after_restart_even_when_cert_fails() {
+        let root =
+            std::env::temp_dir().join(format!("oab-tid-renew-restart-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.ts.net";
+        let pem = self_signed_pem(fqdn);
+        let install_cli = write_pem_cli(pem);
+        assert_eq!(issue_or_renew(&install_cli, &dir, fqdn), Ok(true));
+
+        // Simulate process restart: fresh empty TlsHolder and no cached FQDN.
+        let holder: TlsHolder = Arc::new(RwLock::new(None));
+        let mut cached_fqdn = None;
+        let cli = |args: &[&str], _: Duration| -> Result<String, String> {
+            if args == ["status", "--json"] {
+                return Ok(STATUS.to_string());
+            }
+            Err("tailscale cert temporarily unavailable".into())
+        };
+        assert!(renew_once(&cli, &dir, &mut cached_fqdn, &holder).is_err());
+        assert!(
+            holder.read().unwrap().is_some(),
+            "empty holder must be populated from existing on-disk pair when issuance fails"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_server_config_retries_after_two_rapid_rotations_prune_first_gen() {
+        let root =
+            std::env::temp_dir().join(format!("oab-tid-cert-two-rotations-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.ts.net";
+        let pem1 = self_signed_pem(fqdn);
+        let pem2 = self_signed_pem(fqdn);
+        let pem3 = self_signed_pem(fqdn);
+
+        let cli1 = write_pem_cli(pem1);
+        assert_eq!(issue_or_renew(&cli1, &dir, fqdn), Ok(true));
+        let gen1 = selected_generation_name(&dir).unwrap();
+
+        let gens_dir = dir.join("generations");
+        let gen2 = "gen-2".to_string();
+        let gen3 = "gen-3".to_string();
+        let stage_gen = |g: &str, pem: &(Vec<u8>, Vec<u8>)| {
+            let gdir = gens_dir.join(g);
+            ensure_private_dir(&gdir).unwrap();
+            let p = pair_paths(&gdir, fqdn);
+            fs::write(p.cert, &pem.0).unwrap();
+            fs::write(p.key, &pem.1).unwrap();
+        };
+
+        // Between reading gen1's cert and gen1's key, rotate twice and prune gen1 so gen1's key
+        // returns ENOENT on attempt 0. The reader must re-resolve `current` and succeed with gen3.
+        let mut rotated = false;
+        let _ = load_server_config_with_hook(&dir, fqdn, |attempt| {
+            if attempt == 0 && !rotated {
+                rotated = true;
+                stage_gen(&gen2, &pem2);
+                publish_generation(&dir, &gen2, fqdn).unwrap();
+                prune_old_generations(&dir, &gens_dir, &gen2, Some(&gen1));
+                stage_gen(&gen3, &pem3);
+                publish_generation(&dir, &gen3, fqdn).unwrap();
+                prune_old_generations(&dir, &gens_dir, &gen3, Some(&gen2));
+                assert!(!gens_dir.join(&gen1).exists());
+            }
+        })
+        .expect("bounded retry must recover after gen1 is pruned by two rapid rotations");
+        assert!(rotated);
+        assert_eq!(
+            selected_generation_name(&dir).as_deref(),
+            Some(gen3.as_str())
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renew_once_reresolves_fqdn_after_machine_rename() {
+        let root =
+            std::env::temp_dir().join(format!("oab-tid-renew-rename-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let old_fqdn = "node.example.ts.net";
+        let new_fqdn = "renamed.example.ts.net";
+        let pem_old = self_signed_pem(old_fqdn);
+        let pem_new = self_signed_pem(new_fqdn);
+        let pem_new_expected = pem_new.0.clone();
+        let holder: TlsHolder = Arc::new(RwLock::new(None));
+        let mut cached_fqdn = None;
+
+        let cli_old = move |args: &[&str], _: Duration| -> Result<String, String> {
+            if args == ["status", "--json"] {
+                return Ok(STATUS.to_string());
+            }
+            fs::write(Path::new(args[2]), &pem_old.0).unwrap();
+            fs::write(Path::new(args[4]), &pem_old.1).unwrap();
+            Ok(String::new())
+        };
+        assert_eq!(
+            renew_once(&cli_old, &dir, &mut cached_fqdn, &holder),
+            Ok(true)
+        );
+        assert_eq!(cached_fqdn.as_deref(), Some(old_fqdn));
+
+        let cli_new = move |args: &[&str], _: Duration| -> Result<String, String> {
+            if args == ["status", "--json"] {
+                return Ok(r#"{"Self":{"DNSName":"renamed.example.ts.net."}}"#.to_string());
+            }
+            fs::write(Path::new(args[2]), &pem_new.0).unwrap();
+            fs::write(Path::new(args[4]), &pem_new.1).unwrap();
+            Ok(String::new())
+        };
+        assert_eq!(
+            renew_once(&cli_new, &dir, &mut cached_fqdn, &holder),
+            Ok(true)
+        );
+        assert_eq!(cached_fqdn.as_deref(), Some(new_fqdn));
+        let paths = cert_paths(&dir, new_fqdn);
+        assert_eq!(fs::read(&paths.cert).unwrap(), pem_new_expected);
         let _ = fs::remove_dir_all(&root);
     }
 }

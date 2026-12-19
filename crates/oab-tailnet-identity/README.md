@@ -58,7 +58,8 @@ Enable TLS certificate lifecycle and renewal explicitly with `--features tls-cer
 oab-tailnet-identity = { git = "https://github.com/openabdev/openab-sentinel.git", rev = "<commit-sha>", features = ["tls-cert"] }
 ```
 
-This adds optional `rustls`, `tokio-rustls`, `rustls-pemfile`, and `libc` dependencies and
+This adds optional `rustls`, `rustls-pemfile`, and `libc` dependencies (Unix-only: uses
+`std::os::unix` mode bits, symlinks, and `libc::flock`) and
 exposes `oab_tailnet_identity::tls_cert`:
 
 - `CertConfig`, `CertPaths`, `CertError`, `TlsHolder`
@@ -67,6 +68,17 @@ exposes `oab_tailnet_identity::tls_cert`:
 - `publish_generation`, `issue_or_renew`, `issue_or_renew_with_min_validity` (atomic symlink swap,
   ordered fsync durability chain, `.publish.pending` marker, and exclusive `flock`)
 - `renew_once`, `renew_once_with_config`, `spawn_renewal`, `spawn_renewal_with_config`
-  (12-hour `RENEW_EVERY`, `MIN_VALIDITY = "720h"`, keeps the live certificate on failure)
+  (12-hour `RENEW_EVERY`, `MIN_VALIDITY = "720h"`, re-resolves `Self.DNSName` on each renewal so
+  Tailscale machine renames take effect automatically, loads any existing on-disk pair into an
+  empty `TlsHolder` on restart before/when issuance fails, and keeps the live certificate on
+  failure)
 
 Default features (`default = []`) remain strictly zero-`rustls` and depend only on `serde_json`.
+
+**Design notes (`tls-cert`)**:
+- `tls-cert` is **Unix-only** because generation staging relies on `std::os::unix` permissions,
+  symlinks, and `libc::flock`.
+- `spawn_renewal` / `spawn_renewal_with_config` are kept as a small `std::thread` loop so
+  `ap-proxy` (#110) and `oab-computer` can share the renewal loop without pulling any async
+  runtime (`tokio`) into `oab-tailnet-identity`. Callers that prefer their own scheduler/logging
+  can call `renew_once_with_config` directly.
