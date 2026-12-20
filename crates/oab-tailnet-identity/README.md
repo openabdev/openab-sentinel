@@ -39,7 +39,10 @@ intentionally **not** part of `oab-tailnet-identity`:
   the exact reason `Enforce` would have produced, allowing callers to log/audit decisions
   without blocking traffic.
 - `require_users` and `require_tags` are trimmed, lowercased, and stripped of blank entries in
-  both `BindingPolicy::new` and `binding_decision`. Raw struct literals containing only blank
+  both `BindingPolicy::new` and `binding_decision`. `has_invalid_binding` is private
+  (construction-only via `BindingPolicy::new`, readable via
+  `BindingPolicy::has_invalid_binding()`) so external callers cannot construct inconsistent
+  flag/vector combinations. Inputs (or post-construction mutations) containing only blank
   entries fail closed with `"invalid-binding"` instead of falling through to open
   `"no-binding"`.
 - When `deny_self` is `true` and `self_id` is `None` or has neither any IP in `ips` nor a
