@@ -16,16 +16,17 @@ Before enabling `[direct_bind]`:
 3. Create `cert_dir` owned by the `auth-proxy` service user (mode `0700`) so `oab-tailnet-identity` (`tls-cert`) can store and renew TLS certificates for the gate's MagicDNS hostname.
 4. Determine the exact caller peer allowlist (`require_users` and/or `require_tags`; no blank entries). Tagged nodes resolve with `user = None`, so match tagged caller nodes via `require_tags`.
 5. **Tailscale ACL pre-flight (L3/L4 only):** Confirm Tailscale ACLs allow the caller host(s) to reach the gate host's direct-bind **IP and port** (e.g., `:8444`), and confirm caller hosts **cannot** reach the approval listener's host/port. (Tailscale ACLs enforce host/port boundaries, **not** HTTP paths.)
-6. **Pre-`dual` blocker — `public_authority` exact-match constraint:** `canon::check_origin_form` compares the incoming `Host` header for an **exact match** against the single-value `[passthrough].public_authority` string. Under current `main` / PR `#115`, `:443` (legacy `tailscale serve`, `Host: <public-host>`) and `:8444` (direct-bind, `Host: <public-host>:8444`) **cannot both succeed simultaneously** with a single `public_authority` value — requests to the non-matching authority fail with `400 host_rejected`. Before running `mode = "dual"` across `:443` and `:8444`:
-   - **Required blocker:** land multi-value or port-aware `public_authority` support (allowing both `<public-host>` and `<public-host>:8444`), **or**
-   - **Alternative (coordinated port cutover):** bind direct-bind on `:443` after `tailscale serve` releases `:443` so `Host: <public-host>` stays unchanged. Note: if the approval plane is still on Option (b) (`tailscale serve` on the same MagicDNS host's `:443`), releasing `:443` for direct-bind requires moving the approval/view `tailscale serve` front to a separate port or hostname first.
+6. **Per-listener exact `Host` authority (`direct_bind.public_authority`):** Since PR `#115`, authority matching is **per-listener and byte-exact** (never hostname-only):
+   - Legacy loopback requests always match `[passthrough].public_authority` (e.g., `<public-host>` for `:443`).
+   - Direct-bind requests match `[direct_bind].public_authority` when set (falling back to `[passthrough].public_authority` when omitted).
+   - In the standard `mode = "dual"` layout (legacy `:443` + direct `:8444`), setting `direct_bind.public_authority = "<public-host>:8444"` is **effectively mandatory** — omitting it fails closed with `400 host_rejected` for normal `:8444` clients that send `Host: <public-host>:8444`.
 7. **Pending-hold drain rule:** Restarting `auth-proxy` clears the in-memory `HoldTable` (callers receive `503 shutdown` and pending holds are lost). Before any config restart, verify there are zero active pending holds (`GET /pending` or Telegram notifications).
 
 ## 2. Dual-Listener Transition
 
-PR `#115` supports running the legacy loopback listener and the direct-bind tailnet TLS listener **in the same process**, sharing the same `Arc<PtApp>`, `HoldTable`, policy snapshot, audit sink, and shutdown permits.
+PR `#115` supports running the legacy loopback listener and the direct-bind tailnet TLS listener **in the same process**, sharing the same `Arc<PtApp>`, `HoldTable`, policy snapshot, and audit sink, with **separate** connection permit semaphores so one listener cannot starve the other.
 
-> **Blocker for `:443` + `:8444` simultaneously:** Because `canon::check_origin_form` enforces an exact match against single-value `[passthrough].public_authority`, running legacy `tailscale serve` on `:443` (`Host: <public-host>`) and direct-bind on `:8444` (`Host: <public-host>:8444`) at the same time is **blocked** until multi-value / port-aware `public_authority` support lands (otherwise `:8444` requests return `400 host_rejected`). The steps below assume either that prerequisite is in place or that direct-bind takes `:443` in a coordinated cutover (see Prerequisite 6).
+> **Per-listener authority in `dual` mode:** Set `[passthrough].public_authority = "<public-host>"` for the legacy `:443` listener and `[direct_bind].public_authority = "<public-host>:8444"` for the direct `:8444` listener (both byte-exact; see Prerequisite 6). Omitting `direct_bind.public_authority` falls back to `[passthrough].public_authority`, which fails closed (`400 host_rejected`) for standard `:8444` clients.
 
 ### Step 1: Enable `mode = "dual"`
 
