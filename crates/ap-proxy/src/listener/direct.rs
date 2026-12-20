@@ -112,7 +112,44 @@ async fn closed(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|down| *down).await;
 }
 
+/// O(1) source-IP pre-filter run **before** acquiring a `direct_permits` slot so non-tailnet TCP
+/// floods cannot consume direct-listener capacity. Rejections are rate-limited via
+/// `PreAuthAuditLimiter`.
+fn allow_source_or_audit(
+    app: &PtApp,
+    limiter: &PreAuthAuditLimiter,
+    peer_addr: SocketAddr,
+) -> bool {
+    let peer_ip = peer_addr.ip();
+    let is_tailnet = match peer_ip {
+        IpAddr::V4(v4) => is_tailnet_ipv4(v4),
+        IpAddr::V6(_) => false,
+    };
+    if !is_tailnet {
+        audit_transport_deny(
+            app,
+            limiter,
+            peer_ip,
+            PeerAudit {
+                ip: peer_ip.to_string(),
+                port: peer_addr.port(),
+                node_id: None,
+                tags: Vec::new(),
+                user: None,
+            },
+            "non_tailnet_peer",
+        );
+        return false;
+    }
+    true
+}
+
 /// Serve the direct-bind tailnet TLS listener until `shutdown` becomes `true`.
+///
+/// Flood-control note (`#117`): non-tailnet TCP connections are rejected by the O(1)
+/// [`allow_source_or_audit`] check **before** acquiring a `permits` slot. Remaining tailnet-peer
+/// WhoIs/TLS work is still gated by `permits` + `WHOIS_TIMEOUT` + `tls_handshake_timeout`, and
+/// legacy loopback traffic is isolated by its own separate semaphore in `dual` mode.
 pub async fn serve_direct_until(
     listener: TcpListener,
     app: Arc<PtApp>,
@@ -132,6 +169,10 @@ pub async fn serve_direct_until(
                 continue;
             }
         };
+        if !allow_source_or_audit(&app, &cfg.preauth_audit, peer_addr) {
+            drop(stream);
+            continue;
+        }
         let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
             drop(stream);
             continue;
@@ -192,24 +233,7 @@ async fn handle_accepted_stream(
     let peer_port = peer_addr.port();
 
     // 1. Source IP must be tailnet IPv4 (100.64.0.0/10).
-    let is_tailnet = match peer_ip {
-        IpAddr::V4(v4) => is_tailnet_ipv4(v4),
-        IpAddr::V6(_) => false,
-    };
-    if !is_tailnet {
-        audit_transport_deny(
-            &app,
-            &cfg.preauth_audit,
-            peer_ip,
-            PeerAudit {
-                ip: peer_ip.to_string(),
-                port: peer_port,
-                node_id: None,
-                tags: Vec::new(),
-                user: None,
-            },
-            "non_tailnet_peer",
-        );
+    if !allow_source_or_audit(&app, &cfg.preauth_audit, peer_addr) {
         return;
     }
 
@@ -1329,5 +1353,140 @@ decision = "hold"
         let _ = tx.send(true);
         let _ = legacy_task.await;
         let _ = direct_task.await;
+    }
+    #[tokio::test]
+    async fn hot_reload_revokes_removed_user_and_disabled_direct_bind_without_restart() {
+        let (app, audit, key, s, _up) = setup_app_with(&["alice@example.com"], &[], None).await;
+        let policy_path = s.path().join("policy.toml");
+        let (server_tls, client_tls) = make_self_signed_tls();
+        let cfg_alice = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 8,
+                header_read: Duration::from_secs(5),
+            },
+            tls_handshake_timeout: Duration::from_secs(5),
+            self_id: base_self_id(),
+            whois: mock_whois(
+                Ok(whois_json(
+                    "laptop",
+                    "nALICE",
+                    Some("alice@example.com"),
+                    &[],
+                )),
+                Duration::ZERO,
+            ),
+            tls: Arc::new(RwLock::new(Some(Arc::clone(&server_tls)))),
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+        let req = format!(
+            "GET /discord/api/x HTTP/1.1\r\nHost: gate.example.test\r\nx-ap-caller-key: {key}\r\nauthorization: Bot t\r\n\r\n"
+        );
+
+        // 1. Initially allowed.
+        let r1 = run_one_direct(
+            Arc::clone(&app),
+            cfg_alice.clone(),
+            "100.64.0.42:54321".parse().unwrap(),
+            Arc::clone(&client_tls),
+            &req,
+        )
+        .await;
+        assert!(r1.starts_with("HTTP/1.1 200"), "initial allow failed: {r1}");
+
+        // 2. Rewrite policy removing alice@example.com; reload without restart.
+        let orig = std::fs::read_to_string(&policy_path).unwrap();
+        let revoked = orig.replace(
+            "require_users = [\"alice@example.com\"]",
+            "require_users = [\"bob@example.com\"]",
+        );
+        assert_ne!(orig, revoked);
+        std::fs::write(&policy_path, &revoked).unwrap();
+        app.reload_tick();
+
+        let r2 = run_one_direct(
+            Arc::clone(&app),
+            cfg_alice,
+            "100.64.0.42:54322".parse().unwrap(),
+            Arc::clone(&client_tls),
+            &req,
+        )
+        .await;
+        assert_eq!(r2, "", "revoked user must be denied after hot reload");
+        assert!(
+            audit_lines(&audit)
+                .iter()
+                .any(|l| l.contains("\"code\":\"binding-not-matched\"")),
+            "expected binding-not-matched deny in audit"
+        );
+
+        // 3. Rewrite policy setting enabled = false; reload without restart.
+        let disabled = revoked.replace("enabled = true", "enabled = false");
+        assert_ne!(revoked, disabled);
+        std::fs::write(&policy_path, &disabled).unwrap();
+        app.reload_tick();
+
+        let cfg_bob = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 8,
+                header_read: Duration::from_secs(5),
+            },
+            tls_handshake_timeout: Duration::from_secs(5),
+            self_id: base_self_id(),
+            whois: mock_whois(
+                Ok(whois_json("bob-box", "nBOB", Some("bob@example.com"), &[])),
+                Duration::ZERO,
+            ),
+            tls: Arc::new(RwLock::new(Some(server_tls))),
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+        let r3 = run_one_direct(
+            Arc::clone(&app),
+            cfg_bob,
+            "100.64.0.43:54323".parse().unwrap(),
+            client_tls,
+            &req,
+        )
+        .await;
+        assert_eq!(r3, "", "disabled direct_bind must deny new connections");
+        assert!(
+            audit_lines(&audit)
+                .iter()
+                .any(|l| l.contains("\"code\":\"direct_bind_disabled\"")),
+            "expected direct_bind_disabled deny in audit"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_tailnet_source_rejected_before_acquiring_permit() {
+        let (app, audit, _key, _s, _up) = setup_app().await;
+        let limiter = PreAuthAuditLimiter::new();
+        let permits = Arc::new(Semaphore::new(1));
+        let _held = Arc::clone(&permits).acquire_owned().await.unwrap();
+        assert_eq!(permits.available_permits(), 0);
+
+        // Non-tailnet IPv4 and IPv6 are rejected without needing any permit slot.
+        assert!(!allow_source_or_audit(
+            &app,
+            &limiter,
+            "192.168.1.50:54321".parse().unwrap()
+        ));
+        assert!(!allow_source_or_audit(
+            &app,
+            &limiter,
+            "[::1]:54322".parse().unwrap()
+        ));
+        // Tailnet IPv4 passes the O(1) source check.
+        assert!(allow_source_or_audit(
+            &app,
+            &limiter,
+            "100.64.0.42:54323".parse().unwrap()
+        ));
+
+        let lines = audit_lines(&audit);
+        assert_eq!(lines.len(), 2);
+        let a1: Value = serde_json::from_str(&lines[0]).unwrap();
+        let a2: Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(a1["code"], "non_tailnet_peer");
+        assert_eq!(a2["code"], "non_tailnet_peer");
     }
 }

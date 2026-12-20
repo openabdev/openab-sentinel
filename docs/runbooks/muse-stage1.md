@@ -49,11 +49,10 @@ host's tailnet IPv4 address (`100.64.0.0/10`) directly under `[direct_bind]`, te
 `oab-tailnet-identity` (`cert_dir`), and enforces first-hand WhoIs peer verification (with mandatory
 self-connect refusal) **before** requests reach classification, policy, or hold machinery.
 
-- Set `public_authority` to the exact `Host` header clients send (`canon::check_origin_form` does an exact
-  string match against the single-value `public_authority` — e.g., `<public-host>` for `:443`, or
-  `<public-host>:8444` for `:8444`). Running `:443` and `:8444` simultaneously in `mode = "dual"` requires
-  multi-value / port-aware `public_authority` support first; otherwise the non-matching port fails with
-  `400 host_rejected` (see migration runbook Prerequisite 6).
+- Set `[passthrough].public_authority` to the exact `Host` header for the legacy `:443` listener
+  (e.g., `<public-host>`), and set `[direct_bind].public_authority` to the exact `Host` header for the
+  direct listener (e.g., `<public-host>:8444`). Both checks are byte-exact; omitting
+  `direct_bind.public_authority` falls back to `passthrough.public_authority` (see migration runbook Prerequisite 6).
 - Use the canonical `[direct_bind]` block in [`deploy/muse/pilot-policy.example.toml`](../../deploy/muse/pilot-policy.example.toml)
   (`mode = "direct_only"`, or `mode = "dual"` during migration).
 - In `direct_only` mode, the loopback listener serves `/healthz` only and cannot reach policy/hold state.
