@@ -1717,4 +1717,154 @@ Reuses Discord gate.",
             bind_graphql_merge_expected_head_oid(bad_query.to_string().as_bytes(), sha1).is_err()
         );
     }
+
+    #[test]
+    fn exhaustive_unicode_scalar_card_char_filtering() {
+        let is_expected_disallowed = |c: char| -> bool {
+            let code = c as u32;
+            c.is_control()
+                || (code & 0xFFFE) == 0xFFFE
+                || matches!(
+                    code,
+                    0x00AD
+                        | 0x034F
+                        | 0x0600..=0x0605
+                        | 0x061C
+                        | 0x06DD
+                        | 0x070F
+                        | 0x0890..=0x0891
+                        | 0x08E2
+                        | 0x115F..=0x1160
+                        | 0x17B4..=0x17B5
+                        | 0x180B..=0x180F
+                        | 0x200B..=0x200F
+                        | 0x2028..=0x202E
+                        | 0x2060..=0x206F
+                        | 0x2800
+                        | 0x3164
+                        | 0xE000..=0xF8FF
+                        | 0xFDD0..=0xFDEF
+                        | 0xFE00..=0xFE0F
+                        | 0xFEFF
+                        | 0xFFA0
+                        | 0xFFF0..=0xFFFB
+                        | 0x110BD
+                        | 0x110CD
+                        | 0x13430..=0x1343F
+                        | 0x1BCA0..=0x1BCA3
+                        | 0x1D173..=0x1D17A
+                        | 0xE0000..=0xE0FFF
+                        | 0xF0000..=0xFFFFD
+                        | 0x100000..=0x10FFFD
+                )
+        };
+
+        for c in '\0'..=char::MAX {
+            let expected = is_expected_disallowed(c);
+            assert_eq!(
+                is_disallowed_card_char(c),
+                expected,
+                "card char filter mismatch at U+{:04X}: expected disallowed={expected}",
+                c as u32
+            );
+        }
+
+        // Explicitly confirm the full Plane-14 default-ignorable block is rejected.
+        for code in 0xE0000u32..=0xE0FFFu32 {
+            let c = char::from_u32(code).expect("Plane-14 scalar value");
+            assert!(
+                is_disallowed_card_char(c),
+                "Plane-14 default-ignorable U+{code:04X} must be disallowed"
+            );
+        }
+        assert!(
+            is_disallowed_card_char('\u{DFFFF}'),
+            "U+DFFFF is a noncharacter and must be disallowed"
+        );
+        assert!(
+            !is_disallowed_card_char('\u{E1000}'),
+            "U+E1000 is outside Plane-14 default-ignorable block"
+        );
+
+        // Safe printable ASCII, CJK, and common punctuation must be accepted.
+        for c in ' '..='~' {
+            assert!(
+                !is_disallowed_card_char(c),
+                "printable ASCII U+{:04X} ({c:?}) must be allowed",
+                c as u32
+            );
+        }
+        for c in [
+            '中', '文', '日', '本', '語', '한', '글', '—', '…', '。', '，', '「', '」', '：', '；',
+        ] {
+            assert!(
+                !is_disallowed_card_char(c),
+                "safe char U+{:04X} ({c:?}) must be allowed",
+                c as u32
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_single_line_output_is_clean_and_idempotent() {
+        let cases = [
+            "",
+            "   \t\n\r  ",
+            "plain ASCII, punctuation!?.:;()[]{} -_+=/*&^%$#",
+            "中文測試 日本語 한국어 — 標題…",
+            "a\x1b[31mred\x1b[0mb\x1b]0;title\x07c\x1b]8;;https://e.x\x1b\\d\x1bXe\x1b",
+            "\u{202E}rtl\u{2066}iso\u{2069}\u{200B}\u{FEFF}\u{00AD}\u{E0001}\u{E0080}\u{E0FFF}",
+            "@owner ping @team\nline2\r\tline3",
+            "nested\x1b[31m@user\x1b[0m\u{115F}\u{3164}\u{E000}\u{F0000}\u{10FFFD}\u{FFFF}",
+            "\u{E0000}\u{E00FF}\u{E01F0}\u{E0FFF} ok",
+        ];
+
+        for input in cases {
+            let once = sanitize_single_line(input);
+            assert!(
+                once.chars().all(|c| !is_disallowed_card_char(c)),
+                "disallowed char leaked in sanitize_single_line({input:?}) -> {once:?}"
+            );
+            assert!(
+                !once.contains('@'),
+                "raw '@' leaked in sanitize_single_line({input:?}) -> {once:?}"
+            );
+            let twice = sanitize_single_line(&once);
+            assert_eq!(
+                twice, once,
+                "sanitize_single_line is not idempotent for {input:?}"
+            );
+        }
+
+        // Sweep every Unicode scalar value in chunks through sanitize_single_line.
+        let mut chunk = String::with_capacity(256 * 4);
+        let mut count = 0usize;
+        for c in '\0'..=char::MAX {
+            chunk.push(c);
+            count += 1;
+            if count == 256 {
+                let once = sanitize_single_line(&chunk);
+                assert!(
+                    once.chars().all(|ch| !is_disallowed_card_char(ch)),
+                    "disallowed char leaked in chunk ending at U+{:04X}",
+                    c as u32
+                );
+                assert!(!once.contains('@'));
+                assert_eq!(
+                    sanitize_single_line(&once),
+                    once,
+                    "not idempotent for chunk ending at U+{:04X}",
+                    c as u32
+                );
+                chunk.clear();
+                count = 0;
+            }
+        }
+        if !chunk.is_empty() {
+            let once = sanitize_single_line(&chunk);
+            assert!(once.chars().all(|ch| !is_disallowed_card_char(ch)));
+            assert!(!once.contains('@'));
+            assert_eq!(sanitize_single_line(&once), once);
+        }
+    }
 }
