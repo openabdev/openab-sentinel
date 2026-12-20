@@ -103,9 +103,12 @@ impl SelfIdentity {
 
 /// First-hand binding policy evaluated by [`binding_decision`].
 ///
-/// Prefer [`BindingPolicy::new`] so `require_users` and `require_tags` are trimmed,
-/// lowercased, and filtered of blank entries on construction. [`binding_decision`] also
-/// normalizes both lists on every call, so direct struct-literal construction is safe.
+/// Construct via [`BindingPolicy::new`] so `require_users` and `require_tags` are trimmed,
+/// lowercased, and filtered of blank entries on construction. `has_invalid_binding` is private
+/// so external callers cannot construct an inconsistent flag/vector combination; use
+/// [`BindingPolicy::has_invalid_binding`] to inspect it. [`binding_decision`] also normalizes
+/// both lists on every call, so post-construction mutation to all-blank entries still fails
+/// closed with `"invalid-binding"`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BindingPolicy {
     pub mode: WhoIsMode,
@@ -119,7 +122,7 @@ pub struct BindingPolicy {
     /// Set by [`BindingPolicy::new`] when a non-empty `require_users` or `require_tags`
     /// input normalized to empty (e.g. all blank entries), so [`binding_decision`] still
     /// fails closed with `"invalid-binding"` after normalization drops those entries.
-    pub has_invalid_binding: bool,
+    has_invalid_binding: bool,
 }
 
 fn normalize_entries<I, S>(entries: I) -> Vec<String>
@@ -168,6 +171,25 @@ impl BindingPolicy {
             require_tags: normalized_tags,
             has_invalid_binding,
         }
+    }
+
+    /// Returns `true` if [`BindingPolicy::new`] received a non-empty `require_users` or
+    /// `require_tags` input that normalized to empty (e.g. all blank entries).
+    ///
+    /// This flag is construction-only and cannot be set directly by external callers:
+    ///
+    /// ```compile_fail
+    /// use oab_tailnet_identity::{BindingPolicy, WhoIsMode};
+    /// let _ = BindingPolicy {
+    ///     mode: WhoIsMode::Enforce,
+    ///     deny_self: false,
+    ///     require_users: vec!["user@example.com".to_string()],
+    ///     require_tags: vec![],
+    ///     has_invalid_binding: true,
+    /// };
+    /// ```
+    pub fn has_invalid_binding(&self) -> bool {
+        self.has_invalid_binding
     }
 }
 
@@ -1167,6 +1189,7 @@ mod tests {
         );
         assert_eq!(constructed.require_users, ["user@example.com"]);
         assert_eq!(constructed.require_tags, ["tag:example"]);
+        assert!(!constructed.has_invalid_binding());
         assert_eq!(
             binding_decision(PEER_IP, Some(&user), &constructed, None),
             (true, "user-matched")
@@ -1209,12 +1232,25 @@ mod tests {
     fn binding_policy_new_all_blank_rules_fail_closed_with_invalid_binding() {
         let user = parse_whois(WHOIS_USER).unwrap();
 
+        let empty_rules = BindingPolicy::new(
+            WhoIsMode::Enforce,
+            false,
+            Vec::<String>::new(),
+            Vec::<String>::new(),
+        );
+        assert!(!empty_rules.has_invalid_binding());
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&user), &empty_rules, None),
+            (true, "no-binding")
+        );
+
         let enforce_blank_users = BindingPolicy::new(
             WhoIsMode::Enforce,
             false,
             vec!["  ".to_string()],
             Vec::<String>::new(),
         );
+        assert!(enforce_blank_users.has_invalid_binding());
         assert_eq!(
             binding_decision(PEER_IP, Some(&user), &enforce_blank_users, None),
             (false, "invalid-binding")
@@ -1225,6 +1261,7 @@ mod tests {
             vec!["  ".to_string()],
             Vec::<String>::new(),
         );
+        assert!(audit_blank_users.has_invalid_binding());
         assert_eq!(
             binding_decision(PEER_IP, Some(&user), &audit_blank_users, None),
             (true, "invalid-binding")
@@ -1236,6 +1273,7 @@ mod tests {
             Vec::<String>::new(),
             vec!["\t".to_string()],
         );
+        assert!(enforce_blank_tags.has_invalid_binding());
         assert_eq!(
             binding_decision(PEER_IP, Some(&user), &enforce_blank_tags, None),
             (false, "invalid-binding")
@@ -1246,6 +1284,7 @@ mod tests {
             Vec::<String>::new(),
             vec!["\t".to_string()],
         );
+        assert!(audit_blank_tags.has_invalid_binding());
         assert_eq!(
             binding_decision(PEER_IP, Some(&user), &audit_blank_tags, None),
             (true, "invalid-binding")
