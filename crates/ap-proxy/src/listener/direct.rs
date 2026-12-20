@@ -112,9 +112,9 @@ async fn closed(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|down| *down).await;
 }
 
-/// O(1) source-IP pre-filter run **before** acquiring a `direct_permits` slot so non-tailnet TCP
-/// floods cannot consume direct-listener capacity. Rejections are rate-limited via
-/// `PreAuthAuditLimiter`.
+/// Source-IP pre-filter run **before** acquiring a `direct_permits` slot so non-tailnet TCP
+/// floods cannot consume direct-listener capacity. On rejection it writes a synchronous audit line
+/// (mutex + flush) rate-limited per peer IP via `PreAuthAuditLimiter` — not zero-cost O(1) I/O.
 fn allow_source_or_audit(
     app: &PtApp,
     limiter: &PreAuthAuditLimiter,
@@ -1524,5 +1524,35 @@ decision = "hold"
 
         let _ = tx.send(true);
         let _ = server.await;
+    }
+    #[tokio::test]
+    async fn allow_source_or_audit_rejects_ipv6_and_allows_tailnet_ipv4() {
+        let (app, audit, _key, _s, _up) = setup_app().await;
+        let limiter = PreAuthAuditLimiter::new();
+
+        assert!(!allow_source_or_audit(
+            &app,
+            &limiter,
+            "[::1]:54321".parse().unwrap()
+        ));
+        assert!(!allow_source_or_audit(
+            &app,
+            &limiter,
+            "[fd7a:115c:a1e0::1]:54322".parse().unwrap()
+        ));
+        assert!(allow_source_or_audit(
+            &app,
+            &limiter,
+            "100.64.0.42:54323".parse().unwrap()
+        ));
+
+        let lines = audit_lines(&audit);
+        assert_eq!(lines.len(), 2);
+        let a1: Value = serde_json::from_str(&lines[0]).unwrap();
+        let a2: Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(a1["code"], "non_tailnet_peer");
+        assert_eq!(a1["peer"]["ip"], "::1");
+        assert_eq!(a2["code"], "non_tailnet_peer");
+        assert_eq!(a2["peer"]["ip"], "fd7a:115c:a1e0::1");
     }
 }
