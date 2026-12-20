@@ -146,10 +146,16 @@ fn allow_source_or_audit(
 
 /// Serve the direct-bind tailnet TLS listener until `shutdown` becomes `true`.
 ///
-/// Flood-control note (`#117`): non-tailnet TCP connections are rejected by the O(1)
-/// [`allow_source_or_audit`] check **before** acquiring a `permits` slot. Remaining tailnet-peer
-/// WhoIs/TLS work is still gated by `permits` + `WHOIS_TIMEOUT` + `tls_handshake_timeout`, and
-/// legacy loopback traffic is isolated by its own separate semaphore in `dual` mode.
+/// Flood-control note (`#117`):
+/// - Non-tailnet peers are rejected by [`allow_source_or_audit`] **before** acquiring a `permits`
+///   slot, so they cannot consume `direct_permits`.
+/// - Tailnet peers can still exhaust `direct_permits` (legacy loopback traffic remains isolated by
+///   its own separate semaphore in `dual` mode).
+/// - A permit is held for the full `handle_accepted_stream` lifecycle (WhoIs lookup, TLS
+///   handshake, raw-head gate, and one full request lifecycle, where `request_deadline` can reach
+///   3600s).
+/// - The pre-permit rejection path writes its audit line synchronously (mutex + flush) inside the
+///   accept loop; it is per-IP rate-limited by `PreAuthAuditLimiter`, not zero-cost O(1) I/O.
 pub async fn serve_direct_until(
     listener: TcpListener,
     app: Arc<PtApp>,
@@ -1459,34 +1465,64 @@ decision = "hold"
     #[tokio::test]
     async fn non_tailnet_source_rejected_before_acquiring_permit() {
         let (app, audit, _key, _s, _up) = setup_app().await;
-        let limiter = PreAuthAuditLimiter::new();
-        let permits = Arc::new(Semaphore::new(1));
-        let _held = Arc::clone(&permits).acquire_owned().await.unwrap();
-        assert_eq!(permits.available_permits(), 0);
+        let (server_tls, _client_tls) = make_self_signed_tls();
+        let cfg = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 1,
+                header_read: Duration::from_secs(5),
+            },
+            tls_handshake_timeout: Duration::from_secs(5),
+            self_id: base_self_id(),
+            whois: mock_whois(
+                Err("must not be called for non-tailnet peer".into()),
+                Duration::ZERO,
+            ),
+            tls: Arc::new(RwLock::new(Some(server_tls))),
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
 
-        // Non-tailnet IPv4 and IPv6 are rejected without needing any permit slot.
-        assert!(!allow_source_or_audit(
-            &app,
-            &limiter,
-            "192.168.1.50:54321".parse().unwrap()
-        ));
-        assert!(!allow_source_or_audit(
-            &app,
-            &limiter,
-            "[::1]:54322".parse().unwrap()
-        ));
-        // Tailnet IPv4 passes the O(1) source check.
-        assert!(allow_source_or_audit(
-            &app,
-            &limiter,
-            "100.64.0.42:54323".parse().unwrap()
+        // Run the real accept loop on loopback with 0 available permits.
+        // Loopback (127.0.0.1) is non-tailnet, so it must be rejected by the pre-permit filter
+        // and emit a `non_tailnet_peer` audit record even though the semaphore is empty.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let permits = Arc::new(Semaphore::new(0));
+        let (tx, rx) = watch::channel(false);
+        let server = tokio::spawn(serve_direct_until(
+            listener,
+            Arc::clone(&app),
+            cfg,
+            permits,
+            rx,
         ));
 
-        let lines = audit_lines(&audit);
-        assert_eq!(lines.len(), 2);
-        let a1: Value = serde_json::from_str(&lines[0]).unwrap();
-        let a2: Value = serde_json::from_str(&lines[1]).unwrap();
-        assert_eq!(a1["code"], "non_tailnet_peer");
-        assert_eq!(a2["code"], "non_tailnet_peer");
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(3), client.read(&mut buf))
+            .await
+            .expect("connection should close promptly")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "non-tailnet connection must be closed with EOF");
+
+        // Wait briefly for the accept loop to finish flushing the audit line.
+        let mut saw_deny = false;
+        for _ in 0..50 {
+            if audit_lines(&audit)
+                .iter()
+                .any(|l| l.contains("\"code\":\"non_tailnet_peer\""))
+            {
+                saw_deny = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            saw_deny,
+            "expected non_tailnet_peer audit record under 0 permits; got {:?}",
+            audit_lines(&audit)
+        );
+
+        let _ = tx.send(true);
+        let _ = server.await;
     }
 }
