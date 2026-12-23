@@ -25,4 +25,18 @@ final class AppIconBundleTests: XCTestCase {
         let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
         XCTAssertGreaterThan(size, 0, "Assets.car must be non-empty")
     }
+
+    func testAlternateAppIconPushouDeclaredInInfoPlist() throws {
+        let info = try XCTUnwrap(Bundle.main.infoDictionary, "Bundle.main.infoDictionary missing")
+        let icons = try XCTUnwrap(info["CFBundleIcons"] as? [String: Any], "CFBundleIcons missing from Info.plist")
+        let alternates = try XCTUnwrap(
+            icons["CFBundleAlternateIcons"] as? [String: Any],
+            "CFBundleAlternateIcons missing from Info.plist"
+        )
+        let pushou = try XCTUnwrap(
+            alternates["AppIconPushou"] as? [String: Any],
+            "AppIconPushou missing from CFBundleAlternateIcons"
+        )
+        XCTAssertFalse(pushou.isEmpty, "AppIconPushou dictionary must not be empty")
+    }
 }
