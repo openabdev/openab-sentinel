@@ -43,6 +43,9 @@ final class AppState: ObservableObject {
     }
 
     @Published var events: [GateEvent] = []
+    /// Monotonically incremented when signing fails or is canceled so `SentinelWebView`
+    /// forces a re-push and restores any swiped-off card back into view for retry.
+    @Published private(set) var cardRenderRevision: Int = 0
     @Published var decisionHistory: [SignedDecision] = []
     @Published var identityStatus: IdentityLayerStatus = IdentityLayerStatus(
         deviceLayerTailnetConnected: false,
@@ -205,6 +208,7 @@ final class AppState: ObservableObject {
             let decisionLabel = request.decision == .approve ? "准" : "駁"
             setStatusBanner("已記錄「\(decisionLabel)」\(request.eventId)（\(signed.authMethodLabel) · \(signed.keySource.displayLabel)）", isError: false)
         } catch {
+            cardRenderRevision &+= 1
             setStatusBanner("簽署取消或失敗：\(error.localizedDescription)", isError: true)
         }
     }

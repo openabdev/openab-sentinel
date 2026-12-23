@@ -107,6 +107,7 @@ struct RootView: View {
                                     events: appState.events,
                                     themeID: appState.themeID,
                                     swapSwipeDirection: appState.swapSwipeDirection,
+                                    cardRenderRevision: appState.cardRenderRevision,
                                     onSignDecision: { request in
                                         Task {
                                             await appState.signDecision(request: request)
@@ -499,6 +500,7 @@ struct SentinelWebView: UIViewRepresentable {
     let events: [GateEvent]
     let themeID: ThemeID
     let swapSwipeDirection: Bool
+    let cardRenderRevision: Int
     let onSignDecision: (SignDecisionRequest) -> Void
     let onOpenEvent: (OpenEventRequest) -> Void
     let onRejectMessage: (BridgeError, String) -> Void
@@ -528,6 +530,7 @@ struct SentinelWebView: UIViewRepresentable {
         context.coordinator.lastThemeID = themeID
         context.coordinator.lastSwapSwipeDirection = swapSwipeDirection
         context.coordinator.lastEvents = events
+        context.coordinator.lastCardRenderRevision = cardRenderRevision
 
         if let url = Bundle.main.url(forResource: "placeholder-card", withExtension: "html") {
             webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
@@ -538,14 +541,17 @@ struct SentinelWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
-        let eventsChanged = context.coordinator.lastEvents != events
-        let themeChanged = context.coordinator.lastThemeID != themeID
-        let swipeChanged = context.coordinator.lastSwapSwipeDirection != swapSwipeDirection
+        let needsPush = context.coordinator.shouldPushState(
+            events: events,
+            themeID: themeID,
+            swapSwipeDirection: swapSwipeDirection,
+            cardRenderRevision: cardRenderRevision
+        )
         context.coordinator.lastThemeID = themeID
         context.coordinator.lastSwapSwipeDirection = swapSwipeDirection
         context.coordinator.lastEvents = events
-        guard context.coordinator.didFinishLoading,
-              eventsChanged || themeChanged || swipeChanged else { return }
+        context.coordinator.lastCardRenderRevision = cardRenderRevision
+        guard context.coordinator.didFinishLoading, needsPush else { return }
         context.coordinator.pushState(to: webView)
     }
 
@@ -563,6 +569,19 @@ struct SentinelWebView: UIViewRepresentable {
         var lastThemeID: ThemeID = .default
         var lastSwapSwipeDirection = false
         var lastEvents: [GateEvent] = []
+        var lastCardRenderRevision: Int = 0
+
+        func shouldPushState(
+            events: [GateEvent],
+            themeID: ThemeID,
+            swapSwipeDirection: Bool,
+            cardRenderRevision: Int
+        ) -> Bool {
+            lastEvents != events
+                || lastThemeID != themeID
+                || lastSwapSwipeDirection != swapSwipeDirection
+                || lastCardRenderRevision != cardRenderRevision
+        }
 
         init(
             onSignDecision: @escaping (SignDecisionRequest) -> Void,
