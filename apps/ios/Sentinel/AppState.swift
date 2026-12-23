@@ -74,6 +74,7 @@ final class AppState: ObservableObject {
 
     private(set) var signingService: SigningServiceProtocol
     let pairingClient: PairingClientProtocol
+    let keyStore: DeviceKeyStoring
     let apnsService: APNsServiceProtocol
     let decisionQueue: OfflineDecisionQueue
     private let userDefaults: UserDefaults
@@ -87,15 +88,37 @@ final class AppState: ObservableObject {
         return nil
     }
 
+    var activePairedDeviceId: String? {
+        if let id = pairedRecord?.deviceId, !id.isEmpty, id != LocalAuthSigningService.unpairedDeviceID {
+            return id
+        }
+        if let saved = userDefaults.string(forKey: DefaultsKeys.pairedDeviceID),
+           !saved.isEmpty,
+           saved != LocalAuthSigningService.unpairedDeviceID {
+            return saved
+        }
+        return nil
+    }
+
+    var canUnpair: Bool {
+        activePairedDeviceId != nil
+    }
+
     init(
-        signingService: SigningServiceProtocol = LocalAuthSigningService(),
-        pairingClient: PairingClientProtocol = PairingClient(),
+        signingService: SigningServiceProtocol? = nil,
+        pairingClient: PairingClientProtocol? = nil,
+        keyStore: DeviceKeyStoring? = nil,
         apnsService: APNsServiceProtocol = MockAPNsService(),
         decisionQueue: OfflineDecisionQueue = OfflineDecisionQueue(),
         userDefaults: UserDefaults = .standard
     ) {
-        self.signingService = signingService
-        self.pairingClient = pairingClient
+        let resolvedKeyStore: DeviceKeyStoring = keyStore
+            ?? (signingService as? LocalAuthSigningService)?.keyStore
+            ?? (pairingClient as? PairingClient)?.keyStore
+            ?? DeviceKeyStore.defaultStore()
+        self.keyStore = resolvedKeyStore
+        self.signingService = signingService ?? LocalAuthSigningService(keyStore: resolvedKeyStore)
+        self.pairingClient = pairingClient ?? PairingClient(keyStore: resolvedKeyStore)
         self.apnsService = apnsService
         self.decisionQueue = decisionQueue
         self.userDefaults = userDefaults
@@ -127,14 +150,31 @@ final class AppState: ObservableObject {
            let savedRPId = userDefaults.string(forKey: DefaultsKeys.pairedRPID),
            !savedRPId.isEmpty {
             let savedKeyId = userDefaults.string(forKey: DefaultsKeys.pairedKeyID)
-            let savedTimestamp = userDefaults.object(forKey: DefaultsKeys.pairedAt) as? TimeInterval
-            let pairedAt = savedTimestamp.map(Date.init(timeIntervalSince1970:)) ?? Date()
-            let record = PairingRecord(deviceId: savedDeviceId, rpId: savedRPId, keyId: savedKeyId, pairedAt: pairedAt)
-            self.pairingState = .paired(record)
-            self.identityStatus.deviceLayerEnrolledKey = true
-            self.identityStatus.deviceLayerTailnetConnected = true
-            if let localSigning = signingService as? LocalAuthSigningService, !localSigning.isPaired {
-                self.signingService = localSigning.withPairing(deviceId: savedDeviceId, rpId: savedRPId)
+            if let savedKeyId,
+               !savedKeyId.isEmpty,
+               let actualKey = try? resolvedKeyStore.loadExistingKeyInfo(),
+               actualKey.keyID == savedKeyId {
+                let savedTimestamp = userDefaults.object(forKey: DefaultsKeys.pairedAt) as? TimeInterval
+                let pairedAt = savedTimestamp.map(Date.init(timeIntervalSince1970:)) ?? Date()
+                let record = PairingRecord(deviceId: savedDeviceId, rpId: savedRPId, keyId: savedKeyId, pairedAt: pairedAt)
+                self.pairingState = .paired(record)
+                self.identityStatus.deviceLayerEnrolledKey = true
+                self.identityStatus.deviceLayerTailnetConnected = true
+                if let localSigning = self.signingService as? LocalAuthSigningService, !localSigning.isPaired {
+                    self.signingService = localSigning.withPairing(
+                        deviceId: savedDeviceId,
+                        rpId: savedRPId,
+                        expectedKeyId: savedKeyId
+                    )
+                }
+            } else {
+                // Fail-closed: persisted pairing record does not match the actual device key.
+                clearPairingRecord()
+                self.pairingState = .unpaired
+                self.identityStatus.deviceLayerEnrolledKey = false
+                self.identityStatus.deviceLayerTailnetConnected = false
+                self.statusBanner = "本機配對金鑰遺失或與紀錄不一致，已恢復未配對狀態，請重新配對。"
+                self.statusBannerIsError = true
             }
         }
 
@@ -149,6 +189,13 @@ final class AppState: ObservableObject {
     }
 
     func pairDevice(deviceName: String? = nil) async {
+        // F1: Never silently overwrite or delete an active paired key. Require explicit unpair first.
+        if activePairedDeviceId != nil {
+            let message = "裝置已配對，請先解除配對（Unpair）後再重新配對。"
+            setStatusBanner(message, isError: true)
+            return
+        }
+
         let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             pairingState = .failed("請先輸入 self-hosted Sentinel endpoint URL。")
@@ -166,14 +213,18 @@ final class AppState: ObservableObject {
             )
             persistPairingRecord(record)
             if let localSigning = signingService as? LocalAuthSigningService {
-                signingService = localSigning.withPairing(deviceId: record.deviceId, rpId: record.rpId)
+                signingService = localSigning.withPairing(
+                    deviceId: record.deviceId,
+                    rpId: record.rpId,
+                    expectedKeyId: record.keyId
+                )
             }
             pairingState = .paired(record)
             identityStatus.deviceLayerEnrolledKey = true
             identityStatus.deviceLayerTailnetConnected = true
             setStatusBanner("已完成配對：\(record.deviceId)", isError: false)
         } catch {
-            // Fail-closed: keep local pairing state unchanged if enrollment fails.
+            // Fail-closed: do not persist a half-paired state on error.
             let message = error.localizedDescription
             pairingState = .failed(message)
             setStatusBanner("配對失敗：\(message)", isError: true)
@@ -181,28 +232,45 @@ final class AppState: ObservableObject {
     }
 
     func unpairDevice() async {
-        let existingDeviceId = pairedRecord?.deviceId ?? userDefaults.string(forKey: DefaultsKeys.pairedDeviceID)
+        let existingDeviceId = activePairedDeviceId
         let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        var remoteRevokeError: Error?
 
-        // Best-effort remote revoke; local state always resets to fail-closed unpaired.
-        if let deviceId = existingDeviceId,
-           !deviceId.isEmpty,
-           deviceId != LocalAuthSigningService.unpairedDeviceID,
-           !trimmedEndpoint.isEmpty {
-            try? await pairingClient.revokeDevice(endpoint: trimmedEndpoint, deviceId: deviceId)
+        if let deviceId = existingDeviceId, !trimmedEndpoint.isEmpty {
+            do {
+                try await pairingClient.revokeDevice(endpoint: trimmedEndpoint, deviceId: deviceId)
+            } catch {
+                remoteRevokeError = error
+            }
+        }
+
+        // Delete local key material and clear pairing state regardless of remote revoke outcome.
+        var keyDeleteError: Error?
+        do {
+            try keyStore.deleteKey()
+        } catch {
+            keyDeleteError = error
         }
 
         clearPairingRecord()
         if let localSigning = signingService as? LocalAuthSigningService {
             signingService = localSigning.withPairing(
                 deviceId: LocalAuthSigningService.unpairedDeviceID,
-                rpId: LocalAuthSigningService.defaultRPID
+                rpId: LocalAuthSigningService.defaultRPID,
+                expectedKeyId: nil
             )
         }
         pairingState = .unpaired
         identityStatus.deviceLayerEnrolledKey = false
         identityStatus.deviceLayerTailnetConnected = false
-        setStatusBanner("已解除裝置配對並恢復未配對狀態", isError: false)
+
+        if let remoteRevokeError {
+            setStatusBanner("已清除本機配對與金鑰，但遠端撤銷失敗：\(remoteRevokeError.localizedDescription)", isError: true)
+        } else if let keyDeleteError {
+            setStatusBanner("已解除配對，但本機金鑰清除失敗：\(keyDeleteError.localizedDescription)", isError: true)
+        } else {
+            setStatusBanner("已解除配對（遠端已撤銷，本機金鑰已清除）", isError: false)
+        }
     }
 
     private func persistPairingRecord(_ record: PairingRecord) {

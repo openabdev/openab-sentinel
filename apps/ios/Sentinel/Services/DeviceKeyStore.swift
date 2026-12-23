@@ -104,6 +104,8 @@ protocol DeviceKeyStoring {
     func enrollNewKey() throws -> DeviceKeyInfo
     /// Produces an ECDSA-P256-SHA256 ASN.1 DER signature over `preimage`.
     func sign(preimage: Data) throws -> Data
+    /// Explicitly deletes enrolled key material (used on unpair).
+    func deleteKey() throws
 }
 
 /// Hardware Secure Enclave P-256 device key store persisted by application tag in Keychain.
@@ -120,6 +122,20 @@ final class SecureEnclaveDeviceKeyStore: DeviceKeyStoring {
     func loadExistingKeyInfo() throws -> DeviceKeyInfo {
         let privateKey = try copyExistingPrivateKey()
         return try buildKeyInfo(from: privateKey)
+    }
+
+    func deleteKey() throws {
+        let deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassKey,
+            kSecAttrApplicationTag as String: keyTag,
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+            kSecAttrTokenID as String: kSecAttrTokenIDSecureEnclave
+        ]
+        let status = SecItemDelete(deleteQuery as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw SigningError.signingFailed("Failed to delete device signing key (OSStatus \(status))")
+        }
     }
 
     func enrollNewKey() throws -> DeviceKeyInfo {
@@ -241,6 +257,10 @@ final class SoftwareDeviceKeyStore: DeviceKeyStoring {
         let key = P256.Signing.PrivateKey()
         self.privateKey = key
         return Self.keyInfo(for: key)
+    }
+
+    func deleteKey() throws {
+        self.privateKey = nil
     }
 
     func sign(preimage: Data) throws -> Data {

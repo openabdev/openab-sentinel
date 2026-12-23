@@ -16,15 +16,27 @@ struct SentinelApp: App {
 
     init() {
         Self.configureDarkShellAppearance()
+        let sharedKeyStore = DeviceKeyStore.defaultStore()
+        let sharedPairingClient = PairingClient(keyStore: sharedKeyStore)
         #if DEBUG && targetEnvironment(simulator)
         let allowFallback = ProcessInfo.processInfo.arguments.contains("--allow-biometrics-fallback")
         let signingService = LocalAuthSigningService(
             allowUnavailableFallback: allowFallback,
+            keyStore: sharedKeyStore,
             deviceId: "ios-simulator-preview"
         )
-        _appState = StateObject(wrappedValue: AppState(signingService: signingService))
+        _appState = StateObject(wrappedValue: AppState(
+            signingService: signingService,
+            pairingClient: sharedPairingClient,
+            keyStore: sharedKeyStore
+        ))
         #else
-        _appState = StateObject(wrappedValue: AppState())
+        let signingService = LocalAuthSigningService(keyStore: sharedKeyStore)
+        _appState = StateObject(wrappedValue: AppState(
+            signingService: signingService,
+            pairingClient: sharedPairingClient,
+            keyStore: sharedKeyStore
+        ))
         #endif
     }
 

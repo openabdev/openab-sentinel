@@ -152,6 +152,7 @@ struct PairingResult: Equatable {
 enum PairingError: LocalizedError, Equatable {
     case invalidEndpoint(String)
     case insecureScheme(String)
+    case redirectRejected(statusCode: Int, location: String?)
     case invalidPreimageField(String)
     case httpError(statusCode: Int, code: String?, message: String)
     case invalidResponse(String)
@@ -166,6 +167,11 @@ enum PairingError: LocalizedError, Equatable {
             return "Sentinel endpoint URL 無效：\(raw)"
         case .insecureScheme(let scheme):
             return "Sentinel endpoint 必須使用 HTTPS（目前為 \(scheme)）。"
+        case .redirectRejected(let statusCode, let location):
+            if let location, !location.isEmpty {
+                return "伺服器回傳非預期的重新導向（HTTP \(statusCode) → \(location)），已基於安全考量拒絕。"
+            }
+            return "伺服器回傳非預期的重新導向（HTTP \(statusCode)），已基於安全考量拒絕。"
         case .invalidPreimageField(let field):
             return "配對簽章欄位 '\(field)' 為空或包含不允許的換行字元。"
         case .httpError(let statusCode, let code, let message):
@@ -184,6 +190,20 @@ enum PairingError: LocalizedError, Equatable {
         case .transportError(let detail):
             return "網路連線失敗：\(detail)"
         }
+    }
+}
+
+/// Refuses all HTTP 3xx redirects so PoP signatures and pairing payloads are never forwarded
+/// to a downgraded scheme or alternate origin.
+private final class RejectRedirectsDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }
 
@@ -213,12 +233,14 @@ extension PairingClientProtocol {
 }
 
 /// Live HTTP client implementing `#138` `/api/v1/pairing/options`, PoP signing (`sentinel-gate-pairing-v1`),
-/// `/api/v1/pairing/complete`, and best-effort `DELETE /api/v1/devices/{device_id}`.
+/// `/api/v1/pairing/complete`, and `DELETE /api/v1/devices/{device_id}`.
 /// Strictly fail-closed on malformed URLs, non-HTTPS endpoints (except loopback in DEBUG),
-/// HTTP errors, malformed JSON, missing fields, or mismatched enrollment profiles.
+/// 3xx redirects, HTTP errors (including non-201 on complete), malformed JSON, missing fields,
+/// or mismatched enrollment/revoke responses.
 final class PairingClient: PairingClientProtocol {
+    let keyStore: DeviceKeyStoring
     private let session: URLSession
-    private let keyStore: DeviceKeyStoring
+    private let redirectDelegate = RejectRedirectsDelegate()
     private let deviceIdGenerator: () -> String
     private let now: () -> Date
     private let encoder = JSONEncoder()
@@ -276,6 +298,10 @@ final class PairingClient: PairingClientProtocol {
         return url
     }
 
+    private static func normalizeTailnetIdentity(_ identity: String) -> String {
+        identity.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
     func pair(
         endpoint: String,
         deviceName: String? = nil,
@@ -292,7 +318,7 @@ final class PairingClient: PairingClientProtocol {
             url: optionsURL,
             method: "POST",
             body: optionsReq,
-            expectedStatusCodes: 200...299
+            expectedStatusCodes: 200...200
         )
 
         try requireNonEmpty("rp_id", options.rpId)
@@ -316,7 +342,7 @@ final class PairingClient: PairingClientProtocol {
         let signatureDER = try keyStore.sign(preimage: preimage)
         let simulated = keyInfo.keySource != .secureEnclave
 
-        // Step 4: POST /api/v1/pairing/complete
+        // Step 4: POST /api/v1/pairing/complete (strict HTTP 201 Created required).
         let completeURL = baseURL.appendingPathComponent("api/v1/pairing/complete")
         let completeReq = PairingCompleteRequest(
             deviceId: deviceId,
@@ -333,12 +359,13 @@ final class PairingClient: PairingClientProtocol {
             url: completeURL,
             method: "POST",
             body: completeReq,
-            expectedStatusCodes: 200...299
+            expectedStatusCodes: 201...201
         )
 
         try requireNonEmpty("device_id", profile.deviceId)
         try requireNonEmpty("key_id", profile.keyId)
         try requireNonEmpty("tailnet_identity", profile.tailnetIdentity)
+        try requireNonEmpty("public_key_x963_b64", profile.publicKeyX963B64)
         guard !profile.revoked else {
             throw PairingError.deviceRevoked
         }
@@ -347,6 +374,14 @@ final class PairingClient: PairingClientProtocol {
         }
         guard profile.keyId == keyInfo.keyID else {
             throw PairingError.enrollmentMismatch("key_id mismatch")
+        }
+        guard Self.normalizeTailnetIdentity(profile.tailnetIdentity)
+                == Self.normalizeTailnetIdentity(options.tailnetIdentity) else {
+            throw PairingError.enrollmentMismatch("tailnet_identity mismatch")
+        }
+        guard profile.publicKeyX963B64.trimmingCharacters(in: .whitespacesAndNewlines)
+                == keyInfo.publicKeyX963Base64.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            throw PairingError.enrollmentMismatch("public_key_x963_b64 mismatch")
         }
 
         return PairingResult(
@@ -369,19 +404,18 @@ final class PairingClient: PairingClientProtocol {
         request.httpMethod = "DELETE"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        let data: Data
-        let response: URLResponse
+        let data = try await performRequest(request, expectedStatusCodes: 200...200)
+        let revokeResponse: RevokeDeviceResponse
         do {
-            (data, response) = try await session.data(for: request)
+            revokeResponse = try decoder.decode(RevokeDeviceResponse.self, from: data)
         } catch {
-            throw PairingError.transportError(error.localizedDescription)
+            throw PairingError.invalidResponse(error.localizedDescription)
         }
-
-        guard let http = response as? HTTPURLResponse else {
-            throw PairingError.invalidResponse("non-HTTP response")
+        guard revokeResponse.deviceId == deviceId else {
+            throw PairingError.enrollmentMismatch("revoke device_id mismatch")
         }
-        guard (200...299).contains(http.statusCode) else {
-            throw makeHTTPError(statusCode: http.statusCode, data: data)
+        guard revokeResponse.revoked else {
+            throw PairingError.enrollmentMismatch("server did not confirm revoked=true")
         }
     }
 
@@ -397,10 +431,22 @@ final class PairingClient: PairingClientProtocol {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpBody = try encoder.encode(body)
 
+        let data = try await performRequest(request, expectedStatusCodes: expectedStatusCodes)
+        do {
+            return try decoder.decode(Resp.self, from: data)
+        } catch {
+            throw PairingError.invalidResponse(error.localizedDescription)
+        }
+    }
+
+    private func performRequest(
+        _ request: URLRequest,
+        expectedStatusCodes: ClosedRange<Int>
+    ) async throws -> Data {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, delegate: redirectDelegate)
         } catch {
             throw PairingError.transportError(error.localizedDescription)
         }
@@ -409,15 +455,18 @@ final class PairingClient: PairingClientProtocol {
             throw PairingError.invalidResponse("non-HTTP response")
         }
 
+        if (300...399).contains(http.statusCode) {
+            throw PairingError.redirectRejected(
+                statusCode: http.statusCode,
+                location: http.value(forHTTPHeaderField: "Location")
+            )
+        }
+
         guard expectedStatusCodes.contains(http.statusCode) else {
             throw makeHTTPError(statusCode: http.statusCode, data: data)
         }
 
-        do {
-            return try decoder.decode(Resp.self, from: data)
-        } catch {
-            throw PairingError.invalidResponse(error.localizedDescription)
-        }
+        return data
     }
 
     private func makeHTTPError(statusCode: Int, data: Data) -> PairingError {

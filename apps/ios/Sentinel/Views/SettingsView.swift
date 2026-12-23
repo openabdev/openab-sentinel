@@ -47,45 +47,51 @@ struct SettingsView: View {
                     }
                 }
 
-                Button {
-                    let trimmed = appState.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if trimmed.isEmpty {
-                        pairingMessage = "請先輸入 self-hosted Sentinel endpoint URL。"
-                        return
-                    }
-                    pairingMessage = "正在連線至 \(trimmed) 執行配對…"
-                    Task {
-                        await appState.pairDevice()
-                        switch appState.pairingState {
-                        case .paired(let record):
-                            pairingMessage = "已成功配對裝置 \(record.deviceId)（RP: \(record.rpId)）。"
-                        case .failed(let message):
-                            pairingMessage = "配對失敗：\(message)"
-                        case .pairing:
-                            pairingMessage = "配對中…"
-                        case .unpaired:
-                            pairingMessage = nil
+                if !appState.canUnpair {
+                    Button {
+                        let trimmed = appState.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmed.isEmpty {
+                            pairingMessage = "請先輸入 self-hosted Sentinel endpoint URL。"
+                            return
+                        }
+                        pairingMessage = "正在連線至 \(trimmed) 執行配對…"
+                        Task {
+                            await appState.pairDevice()
+                            switch appState.pairingState {
+                            case .paired(let record):
+                                pairingMessage = "已成功配對裝置 \(record.deviceId)（RP: \(record.rpId)）。"
+                            case .failed(let message):
+                                pairingMessage = "配對失敗：\(message)"
+                            case .pairing:
+                                pairingMessage = "配對中…"
+                            case .unpaired:
+                                pairingMessage = nil
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if case .pairing = appState.pairingState {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "link.badge.plus")
+                            }
+                            Text("配對裝置（Pair Device）")
                         }
                     }
-                } label: {
-                    HStack(spacing: 8) {
-                        if case .pairing = appState.pairingState {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "link.badge.plus")
-                        }
-                        Text(appState.pairedRecord == nil ? "配對裝置（Pair Device）" : "重新配對裝置（Re-pair Device）")
-                    }
+                    .disabled(appState.pairingState == .pairing)
+                    .accessibilityIdentifier("pairDeviceButton")
+                } else {
+                    Text("若要重新配對，請先解除目前裝置配對（避免覆寫使用中的裝置金鑰）。")
+                        .font(.caption)
+                        .foregroundStyle(SentinelShellPalette.secondaryText)
                 }
-                .disabled(appState.pairingState == .pairing)
-                .accessibilityIdentifier("pairDeviceButton")
 
-                if appState.pairedRecord != nil {
+                if appState.canUnpair {
                     Button(role: .destructive) {
                         Task {
                             await appState.unpairDevice()
-                            pairingMessage = "已解除配對，裝置簽章已恢復 fail-closed。"
+                            pairingMessage = appState.statusBanner
                         }
                     } label: {
                         Label("解除配對（Unpair Device）", systemImage: "link.badge.minus")
