@@ -1,0 +1,206 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// Top-level risk tier on `GateEvent`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RiskLevel {
+    None,
+    Orange,
+    Red,
+}
+
+/// Deterministic scan summary attached to a `GateEvent`.
+/// Raw matched values are never stored here—only category counts and escalation status.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanSummary {
+    pub hits: BTreeMap<String, u64>,
+    pub escalated: bool,
+}
+
+/// Wire enum for a gate decision. Strictly `"approve"` | `"deny"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionKind {
+    Approve,
+    Deny,
+}
+
+impl DecisionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+/// Lifecycle status of a `GateEvent`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EventStatus {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+}
+
+/// Structured gate event per the frozen v1 API contract.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateEvent {
+    pub id: String,
+    pub cursor: u64,
+    pub caller: String,
+    pub target: String,
+    pub action: String,
+    pub title: String,
+    pub payload_ref: String,
+    pub reason: String,
+    pub risk: RiskLevel,
+    pub scan: ScanSummary,
+    pub expiry: String,
+    pub status: EventStatus,
+    pub resolved_decision: Option<DecisionKind>,
+    pub resolved_decision_id: Option<String>,
+    pub resolved_at: Option<String>,
+}
+
+/// Input used by Sentinel internals to publish a new gate event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishEventInput {
+    pub id: String,
+    pub caller: String,
+    pub target: String,
+    pub action: String,
+    pub title: String,
+    pub payload_ref: String,
+    pub reason: String,
+    pub risk: RiskLevel,
+    pub scan: ScanSummary,
+    pub expiry: String,
+}
+
+/// Enrolled device profile keyed by `device_id` and bound to a `tailnet_identity`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceProfile {
+    pub device_id: String,
+    pub tailnet_identity: String,
+    pub key_id: String,
+    pub public_key_x963_b64: String,
+    pub passkey_credential_id: Option<String>,
+    pub apns_token: Option<String>,
+    pub apns_environment: Option<String>,
+    pub enrolled_at: String,
+    pub revoked: bool,
+}
+
+/// Response for `GET /.well-known/sentinel-gate`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WellKnownConfig {
+    pub protocol_version: String,
+    pub rp_id: String,
+    pub rp_name: String,
+    pub server_public_key_b64: Option<String>,
+    pub supported_modes: Vec<String>,
+    pub default_theme: String,
+    /// Reserved for versioned auth extensions (e.g. future Passkey session bearer).
+    pub auth_extensions: Vec<String>,
+}
+
+/// Request for `POST /api/v1/pairing/options`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingOptionsRequest {
+    #[serde(default)]
+    pub device_name: Option<String>,
+}
+
+/// Response for `POST /api/v1/pairing/options`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingOptionsResponse {
+    pub rp_id: String,
+    pub rp_name: String,
+    pub challenge: String,
+    pub tailnet_identity: String,
+    pub expires_at: String,
+}
+
+/// Request for `POST /api/v1/pairing/complete`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingCompleteRequest {
+    pub device_id: String,
+    pub key_id: String,
+    pub public_key_x963_b64: String,
+    /// Single-use challenge issued by `POST /api/v1/pairing/options`, bound to `tailnet_identity`.
+    pub challenge: String,
+    /// ECDSA-P256-SHA256 ASN.1 DER signature (Base64) over `canonical_pairing_preimage`.
+    pub challenge_signature_der_b64: String,
+    #[serde(default)]
+    pub passkey_credential_id: Option<String>,
+    #[serde(default)]
+    pub apns_token: Option<String>,
+    #[serde(default)]
+    pub apns_environment: Option<String>,
+    #[serde(default)]
+    pub simulated: bool,
+}
+
+/// Request for `PATCH /api/v1/devices/{device_id}/apns`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateApnsRequest {
+    pub apns_token: String,
+    #[serde(default)]
+    pub apns_environment: Option<String>,
+}
+
+/// Response for `DELETE /api/v1/devices/{device_id}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeDeviceResponse {
+    pub device_id: String,
+    pub revoked: bool,
+}
+
+/// Request for `POST /api/v1/decisions`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedDecisionRequest {
+    pub rp_id: String,
+    pub device_id: String,
+    pub key_id: String,
+    pub decision_id: String,
+    pub event_id: String,
+    pub decision: DecisionKind,
+    pub signed_at: String,
+    pub signature_der_b64: String,
+    /// **Unauthenticated client claim** in v1 (not covered by the canonical signed preimage).
+    /// Sentinel never treats this boolean as cryptographic proof of owner presence.
+    #[serde(default)]
+    pub owner_presence_verified: bool,
+    #[serde(default)]
+    pub simulated: bool,
+}
+
+/// Response for `POST /api/v1/decisions`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionOutcome {
+    pub decision_id: String,
+    pub event_id: String,
+    pub decision: DecisionKind,
+    pub status: EventStatus,
+    pub idempotent_replay: bool,
+    /// Echoed unauthenticated client claim (not cryptographically verified in v1).
+    pub owner_presence_verified: bool,
+    pub resolved_at: String,
+}
+
+/// Structured audit record for pairing, decision intake, and verification failures.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditRecord {
+    pub timestamp: String,
+    pub kind: String,
+    pub tailnet_identity: Option<String>,
+    pub device_id: Option<String>,
+    pub event_id: Option<String>,
+    pub decision_id: Option<String>,
+    pub outcome: String,
+    pub reason: Option<String>,
+}

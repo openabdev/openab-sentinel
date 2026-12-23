@@ -1,0 +1,881 @@
+use std::collections::{BTreeMap, HashSet};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::{Extension, Router};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use futures_util::StreamExt;
+use http_body_util::BodyExt;
+use libnearpush::{
+    build_router, canonical_decision_preimage, canonical_pairing_preimage, format_rfc3339,
+    validate_signed_at, verify_decision_signature, verify_whois_enforce, DecisionKind, EventStatus,
+    GateConfig, GateEvent, GateStore, PairingCompleteRequest, PeerIdentity, PublishEventInput,
+    RiskLevel, ScanSummary, SignedDecisionRequest, PAIRING_COMPLETE_MAX_BYTES,
+};
+use oab_tailnet_identity::{BindingPolicy, PeerIdentity as TailnetPeer, SelfIdentity, WhoIsMode};
+use ring::rand::SystemRandom;
+use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+use serde_json::{json, Value};
+use time::{Duration, OffsetDateTime};
+use tokio::net::TcpListener;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tower::ServiceExt;
+
+const RP_ID: &str = "sentinel.tailnet.ts.net";
+const ALICE: &str = "alice@example.com";
+const BOB: &str = "bob@example.com";
+const DEVICE_ID: &str = "dev_iphone_1";
+const KEY_ID: &str = "key_se_1";
+
+struct TestKey {
+    pair: EcdsaKeyPair,
+    pub_x963_b64: String,
+    rng: SystemRandom,
+}
+
+impl TestKey {
+    fn generate() -> Self {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+            .expect("generate pkcs8");
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .expect("load keypair");
+        let pub_bytes = pair.public_key().as_ref();
+        assert_eq!(pub_bytes.len(), 65);
+        assert_eq!(pub_bytes[0], 0x04);
+        let pub_x963_b64 = STANDARD.encode(pub_bytes);
+        Self {
+            pair,
+            pub_x963_b64,
+            rng,
+        }
+    }
+
+    fn sign_der_b64(&self, msg: &[u8]) -> String {
+        let sig = self.pair.sign(&self.rng, msg).expect("sign");
+        STANDARD.encode(sig.as_ref())
+    }
+}
+
+fn make_store() -> GateStore {
+    GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"))
+}
+
+fn make_app(store: GateStore, peer: Option<PeerIdentity>) -> Router {
+    let router = build_router(store);
+    if let Some(p) = peer {
+        router.layer(Extension(p))
+    } else {
+        router
+    }
+}
+
+async fn send_raw(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    raw_body: Option<Vec<u8>>,
+) -> (StatusCode, Value) {
+    let req_builder = Request::builder().method(method).uri(uri);
+    let req = if let Some(bytes) = raw_body {
+        req_builder
+            .header("content-type", "application/json")
+            .body(Body::from(bytes))
+            .unwrap()
+    } else {
+        req_builder.body(Body::empty()).unwrap()
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, val)
+}
+
+async fn send_json(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    send_raw(
+        app,
+        method,
+        uri,
+        body.map(|v| serde_json::to_vec(&v).unwrap()),
+    )
+    .await
+}
+
+fn sample_event_input(id: &str, expiry: OffsetDateTime, risk: RiskLevel) -> PublishEventInput {
+    let mut hits = BTreeMap::new();
+    hits.insert("infra_ip".to_string(), 2);
+    hits.insert("infra_node_name".to_string(), 1);
+    PublishEventInput {
+        id: id.to_string(),
+        caller: "agent-muse".to_string(),
+        target: "openabdev/example-public-repo".to_string(),
+        action: "open_issue".to_string(),
+        title: "Investigate P1 timeout".to_string(),
+        payload_ref: "sha256:deadbeef".to_string(),
+        reason: "Track intermittent health-check latency.".to_string(),
+        risk,
+        scan: ScanSummary {
+            hits,
+            escalated: matches!(risk, RiskLevel::Red),
+        },
+        expiry: format_rfc3339(expiry),
+    }
+}
+
+fn build_pairing_req(
+    store: &GateStore,
+    key: &TestKey,
+    tailnet_identity: &str,
+    device_id: &str,
+    key_id: &str,
+) -> PairingCompleteRequest {
+    let opts = store
+        .issue_pairing_challenge(tailnet_identity, OffsetDateTime::now_utc())
+        .expect("issue challenge");
+    let preimage = canonical_pairing_preimage(
+        RP_ID,
+        &tailnet_identity.to_ascii_lowercase(),
+        device_id,
+        key_id,
+        &opts.challenge,
+    )
+    .unwrap();
+    PairingCompleteRequest {
+        device_id: device_id.to_string(),
+        key_id: key_id.to_string(),
+        public_key_x963_b64: key.pub_x963_b64.clone(),
+        challenge: opts.challenge,
+        challenge_signature_der_b64: key.sign_der_b64(preimage.as_bytes()),
+        passkey_credential_id: Some("cred_123".to_string()),
+        apns_token: Some("apns_tok_1".to_string()),
+        apns_environment: Some("production".to_string()),
+        simulated: false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_decision(
+    key: &TestKey,
+    device_id: &str,
+    key_id: &str,
+    decision_id: &str,
+    event_id: &str,
+    decision: DecisionKind,
+    signed_at: &str,
+    owner_presence_verified: bool,
+) -> SignedDecisionRequest {
+    let preimage = canonical_decision_preimage(
+        RP_ID,
+        device_id,
+        key_id,
+        decision_id,
+        event_id,
+        decision,
+        signed_at,
+    )
+    .unwrap();
+    SignedDecisionRequest {
+        rp_id: RP_ID.to_string(),
+        device_id: device_id.to_string(),
+        key_id: key_id.to_string(),
+        decision_id: decision_id.to_string(),
+        event_id: event_id.to_string(),
+        decision,
+        signed_at: signed_at.to_string(),
+        signature_der_b64: key.sign_der_b64(preimage.as_bytes()),
+        owner_presence_verified,
+        simulated: false,
+    }
+}
+
+fn enroll_alice(store: &GateStore, key: &TestKey) {
+    let req = build_pairing_req(store, key, ALICE, DEVICE_ID, KEY_ID);
+    store
+        .enroll_device(&req, ALICE, OffsetDateTime::now_utc())
+        .expect("enroll alice");
+}
+
+#[test]
+fn canonical_preimage_crypto_and_exact_clock_boundaries() {
+    let key = TestKey::generate();
+    let other_key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+    let ts = format_rfc3339(now);
+
+    let preimage = canonical_decision_preimage(
+        RP_ID,
+        DEVICE_ID,
+        KEY_ID,
+        "dec_1",
+        "evt_1",
+        DecisionKind::Approve,
+        &ts,
+    )
+    .unwrap();
+
+    let expected = format!(
+        "sentinel-gate-decision-v1\n{RP_ID}\n{DEVICE_ID}\n{KEY_ID}\ndec_1\nevt_1\napprove\n{ts}\n"
+    );
+    assert_eq!(preimage, expected);
+
+    let sig = key.sign_der_b64(preimage.as_bytes());
+    verify_decision_signature(&key.pub_x963_b64, preimage.as_bytes(), &sig).unwrap();
+
+    // Tampered field fails verification
+    let tampered = preimage.replace("approve", "deny");
+    assert_eq!(
+        verify_decision_signature(&key.pub_x963_b64, tampered.as_bytes(), &sig)
+            .unwrap_err()
+            .code,
+        "invalid_signature"
+    );
+
+    // Wrong key fails verification
+    assert_eq!(
+        verify_decision_signature(&other_key.pub_x963_b64, preimage.as_bytes(), &sig)
+            .unwrap_err()
+            .code,
+        "invalid_signature"
+    );
+
+    // Bad DER fails verification
+    assert_eq!(
+        verify_decision_signature(
+            &key.pub_x963_b64,
+            preimage.as_bytes(),
+            &STANDARD.encode(b"not-a-der-signature")
+        )
+        .unwrap_err()
+        .code,
+        "invalid_signature"
+    );
+
+    // Invalid X9.63 length & prefix fail
+    assert_eq!(
+        verify_decision_signature(&STANDARD.encode([0x04u8; 33]), preimage.as_bytes(), &sig)
+            .unwrap_err()
+            .code,
+        "invalid_public_key"
+    );
+    let mut bad_prefix = [0x02u8; 65];
+    bad_prefix[0] = 0x02;
+    assert_eq!(
+        verify_decision_signature(&STANDARD.encode(bad_prefix), preimage.as_bytes(), &sig)
+            .unwrap_err()
+            .code,
+        "invalid_public_key"
+    );
+
+    // Off-curve P-256 point rejected (65 bytes, 0x04 prefix, NOT on secp256r1)
+    let mut off_curve = [0u8; 65];
+    off_curve[0] = 0x04;
+    off_curve[32] = 1; // x = 1
+    off_curve[64] = 2; // y = 2 (not a valid curve point)
+    assert_eq!(
+        verify_decision_signature(&STANDARD.encode(off_curve), preimage.as_bytes(), &sig)
+            .unwrap_err()
+            .code,
+        "invalid_public_key"
+    );
+
+    // Empty preimage fields rejected
+    for field_idx in 0..6 {
+        let mut fields = [RP_ID, DEVICE_ID, KEY_ID, "dec_1", "evt_1", ts.as_str()];
+        fields[field_idx] = "";
+        let err = canonical_decision_preimage(
+            fields[0],
+            fields[1],
+            fields[2],
+            fields[3],
+            fields[4],
+            DecisionKind::Approve,
+            fields[5],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_preimage_field");
+    }
+
+    // Newline injection rejected
+    assert_eq!(
+        canonical_decision_preimage(
+            RP_ID,
+            DEVICE_ID,
+            KEY_ID,
+            "dec\n1",
+            "evt_1",
+            DecisionKind::Approve,
+            &ts
+        )
+        .unwrap_err()
+        .code,
+        "invalid_preimage_field"
+    );
+    assert_eq!(
+        canonical_decision_preimage(
+            RP_ID,
+            DEVICE_ID,
+            KEY_ID,
+            "dec_1",
+            "evt\r1",
+            DecisionKind::Deny,
+            &ts
+        )
+        .unwrap_err()
+        .code,
+        "invalid_preimage_field"
+    );
+
+    // Exact clock-window boundaries (+60s / -300s inclusive)
+    assert!(validate_signed_at(&format_rfc3339(now + Duration::seconds(60)), now).is_ok());
+    assert!(validate_signed_at(&format_rfc3339(now - Duration::seconds(300)), now).is_ok());
+    assert_eq!(
+        validate_signed_at(&format_rfc3339(now + Duration::seconds(61)), now)
+            .unwrap_err()
+            .code,
+        "clock_skew"
+    );
+    assert_eq!(
+        validate_signed_at(&format_rfc3339(now - Duration::seconds(301)), now)
+            .unwrap_err()
+            .code,
+        "clock_skew"
+    );
+}
+
+#[test]
+fn gate_event_json_schema_and_decision_enum_contract() {
+    let expiry = OffsetDateTime::now_utc() + Duration::minutes(10);
+    let store = make_store();
+    let event = store
+        .publish_event(
+            sample_event_input("evt_schema", expiry, RiskLevel::Red),
+            OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+
+    let v = serde_json::to_value(&event).unwrap();
+    assert_eq!(v["risk"], json!("red"));
+    assert!(v["scan"].get("risk").is_none());
+    assert_eq!(v["scan"]["hits"]["infra_ip"], json!(2));
+    assert_eq!(v["scan"]["escalated"], json!(true));
+    assert_eq!(v["status"], json!("pending"));
+
+    assert_eq!(
+        serde_json::to_value(DecisionKind::Approve).unwrap(),
+        json!("approve")
+    );
+    assert_eq!(
+        serde_json::to_value(DecisionKind::Deny).unwrap(),
+        json!("deny")
+    );
+    assert!(serde_json::from_value::<DecisionKind>(json!("reject")).is_err());
+
+    let _parsed: GateEvent = serde_json::from_value(v).unwrap();
+}
+
+#[test]
+fn whois_enforce_helper_fails_closed() {
+    let ip = "100.64.0.10".parse().unwrap();
+    let self_id = SelfIdentity {
+        ips: vec!["100.64.0.1".parse().unwrap()],
+        node_id: Some("nSelf".to_string()),
+    };
+    let policy = BindingPolicy::new(
+        WhoIsMode::Enforce,
+        true,
+        vec![ALICE.to_string()],
+        Vec::<String>::new(),
+    );
+
+    assert_eq!(
+        verify_whois_enforce(ip, None, &policy, Some(&self_id))
+            .unwrap_err()
+            .code,
+        "untrusted_peer"
+    );
+
+    let peer = TailnetPeer {
+        ip: Some(ip),
+        user: Some(ALICE.to_string()),
+        node_name: "alice-iphone".to_string(),
+        node_id: Some("nAlice".to_string()),
+        tags: Vec::new(),
+    };
+    let verified = verify_whois_enforce(ip, Some(&peer), &policy, Some(&self_id)).unwrap();
+    assert_eq!(verified.tailnet_identity, ALICE);
+
+    let bob = TailnetPeer {
+        ip: Some(ip),
+        user: Some(BOB.to_string()),
+        node_name: "bob-iphone".to_string(),
+        node_id: Some("nBob".to_string()),
+        tags: Vec::new(),
+    };
+    assert_eq!(
+        verify_whois_enforce(ip, Some(&bob), &policy, Some(&self_id))
+            .unwrap_err()
+            .code,
+        "untrusted_peer"
+    );
+}
+
+#[tokio::test]
+async fn pairing_validation_error_envelope_and_challenge_binding() {
+    let store = make_store();
+    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let key1 = TestKey::generate();
+    let key2 = TestKey::generate();
+
+    // 1. Oversized body -> 413 payload_too_large JSON envelope
+    let oversized = vec![b'x'; PAIRING_COMPLETE_MAX_BYTES + 128];
+    let (status, val) = send_raw(&app, "POST", "/api/v1/pairing/complete", Some(oversized)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(val["error"]["code"], json!("payload_too_large"));
+
+    // 2. Malformed JSON (small body) -> 400 invalid_request (NOT 413!)
+    let (status, val) = send_raw(
+        &app,
+        "POST",
+        "/api/v1/pairing/complete",
+        Some(b"{not valid json".to_vec()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(val["error"]["code"], json!("invalid_request"));
+
+    // 3. Invalid query params -> 400 invalid_request JSON envelope
+    let opts = store
+        .issue_pairing_challenge(ALICE, OffsetDateTime::now_utc())
+        .unwrap();
+    let bob_opts = store
+        .issue_pairing_challenge(BOB, OffsetDateTime::now_utc())
+        .unwrap();
+
+    // 4. Off-curve P-256 point rejected at enrollment -> 400 invalid_public_key
+    let mut off_curve = [0u8; 65];
+    off_curve[0] = 0x04;
+    off_curve[32] = 1;
+    off_curve[64] = 2;
+    let (status, val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/pairing/complete",
+        Some(json!({
+            "device_id": DEVICE_ID,
+            "key_id": KEY_ID,
+            "public_key_x963_b64": STANDARD.encode(off_curve),
+            "challenge": opts.challenge,
+            "challenge_signature_der_b64": STANDARD.encode(b"sig")
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(val["error"]["code"], json!("invalid_public_key"));
+
+    // 5. Challenge bound to another peer (Bob) rejected -> 401 invalid_challenge
+    let bob_preimage =
+        canonical_pairing_preimage(RP_ID, ALICE, DEVICE_ID, KEY_ID, &bob_opts.challenge).unwrap();
+    let (status, val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/pairing/complete",
+        Some(json!({
+            "device_id": DEVICE_ID,
+            "key_id": KEY_ID,
+            "public_key_x963_b64": key1.pub_x963_b64,
+            "challenge": bob_opts.challenge,
+            "challenge_signature_der_b64": key1.sign_der_b64(bob_preimage.as_bytes())
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(val["error"]["code"], json!("invalid_challenge"));
+
+    // 6. Wrong proof-of-possession signature rejected -> 401 invalid_signature
+    let bad_pop = build_pairing_req(&store, &key1, ALICE, DEVICE_ID, KEY_ID);
+    let mut bad_pop_val = serde_json::to_value(&bad_pop).unwrap();
+    bad_pop_val["challenge_signature_der_b64"] = json!(key2.sign_der_b64(b"wrong"));
+    let (status, val) =
+        send_json(&app, "POST", "/api/v1/pairing/complete", Some(bad_pop_val)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(val["error"]["code"], json!("invalid_signature"));
+
+    // 7. simulated: true rejected -> 403
+    let mut sim_req = build_pairing_req(&store, &key1, ALICE, DEVICE_ID, KEY_ID);
+    sim_req.simulated = true;
+    let (status, val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/pairing/complete",
+        Some(serde_json::to_value(&sim_req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(val["error"]["code"], json!("simulated_rejected"));
+
+    // 8. Valid pairing succeeds (201)
+    let ok_req = build_pairing_req(&store, &key1, ALICE, DEVICE_ID, KEY_ID);
+    let ok_challenge = ok_req.challenge.clone();
+    let (status, val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/pairing/complete",
+        Some(serde_json::to_value(&ok_req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(val["tailnet_identity"], json!(ALICE));
+
+    // 9. Replaying the consumed challenge fails closed -> 401 invalid_challenge
+    let (status, val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/pairing/complete",
+        Some(serde_json::to_value(&ok_req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(val["error"]["code"], json!("invalid_challenge"));
+    assert_eq!(ok_challenge, ok_req.challenge);
+
+    // 10. Silent overwrite with new challenge & different key rejected -> 409 device_already_enrolled
+    let overwrite_req = build_pairing_req(&store, &key2, ALICE, DEVICE_ID, "key_se_2");
+    let (status, val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/pairing/complete",
+        Some(serde_json::to_value(&overwrite_req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(val["error"]["code"], json!("device_already_enrolled"));
+
+    // 11. Invalid query params on enrolled peer return 400 invalid_request JSON envelope
+    let (status, val) = send_json(&app, "GET", "/api/v1/events?since=notanumber", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(val["error"]["code"], json!("invalid_request"));
+}
+
+#[tokio::test]
+async fn fail_closed_decision_matrix_and_concurrent_replay() {
+    let store = make_store();
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+    let ts = format_rfc3339(now);
+
+    // Untrusted peer -> 403
+    let untrusted_app = make_app(store.clone(), None);
+    let (status, val) = send_json(&untrusted_app, "GET", "/api/v1/events", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(val["error"]["code"], json!("untrusted_peer"));
+
+    // Unenrolled peer -> 403 unenrolled_device
+    let unenrolled_app = make_app(store.clone(), Some(PeerIdentity::new(BOB, None)));
+    let (status, val) = send_json(&unenrolled_app, "GET", "/api/v1/events", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(val["error"]["code"], json!("unenrolled_device"));
+
+    enroll_alice(&store, &key);
+    store
+        .publish_event(
+            sample_event_input(
+                "evt_approve",
+                now + Duration::minutes(10),
+                RiskLevel::Orange,
+            ),
+            now,
+        )
+        .unwrap();
+    store
+        .publish_event(
+            sample_event_input("evt_deny", now + Duration::minutes(10), RiskLevel::None),
+            now,
+        )
+        .unwrap();
+    store
+        .publish_event(
+            sample_event_input("evt_expired", now - Duration::seconds(10), RiskLevel::Red),
+            now,
+        )
+        .unwrap();
+
+    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+
+    // Unknown device_id -> 403 unenrolled_device
+    let unk_dev = sign_decision(
+        &key,
+        "dev_unknown",
+        KEY_ID,
+        "dec_unk_dev",
+        "evt_approve",
+        DecisionKind::Approve,
+        &ts,
+        true,
+    );
+    let (status, val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/decisions",
+        Some(serde_json::to_value(&unk_dev).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(val["error"]["code"], json!("unenrolled_device"));
+
+    // key_id_mismatch -> 401
+    let bad_key_id = sign_decision(
+        &key,
+        DEVICE_ID,
+        "key_wrong",
+        "dec_bad_kid",
+        "evt_approve",
+        DecisionKind::Approve,
+        &ts,
+        true,
+    );
+    let (status, val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/decisions",
+        Some(serde_json::to_value(&bad_key_id).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(val["error"]["code"], json!("key_id_mismatch"));
+
+    // Expired event -> 410
+    let exp_req = sign_decision(
+        &key,
+        DEVICE_ID,
+        KEY_ID,
+        "dec_exp",
+        "evt_expired",
+        DecisionKind::Approve,
+        &ts,
+        true,
+    );
+    let (status, val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/decisions",
+        Some(serde_json::to_value(&exp_req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(val["error"]["code"], json!("event_expired"));
+
+    // Concurrent duplicate decision_id: 1 fresh + 7 idempotent replays, zero errors!
+    let approve_req = sign_decision(
+        &key,
+        DEVICE_ID,
+        KEY_ID,
+        "dec_concurrent",
+        "evt_approve",
+        DecisionKind::Approve,
+        &ts,
+        true,
+    );
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let s = store.clone();
+        let r = approve_req.clone();
+        handles.push(tokio::spawn(async move {
+            s.submit_decision(&r, ALICE, OffsetDateTime::now_utc())
+        }));
+    }
+    let mut fresh = 0usize;
+    let mut replays = 0usize;
+    for h in handles {
+        let out = h.await.unwrap().expect("concurrent decision succeeds");
+        assert_eq!(out.status, EventStatus::Approved);
+        if out.idempotent_replay {
+            replays += 1;
+        } else {
+            fresh += 1;
+        }
+    }
+    assert_eq!(fresh, 1);
+    assert_eq!(replays, 7);
+
+    // Changing owner_presence_verified on same decision_id -> 409 replay_conflict!
+    let mut altered_claim = approve_req.clone();
+    altered_claim.owner_presence_verified = false;
+    let (status, val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/decisions",
+        Some(serde_json::to_value(&altered_claim).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(val["error"]["code"], json!("replay_conflict"));
+
+    // Already resolved (new decision_id) -> 409 already_resolved
+    let second_req = sign_decision(
+        &key,
+        DEVICE_ID,
+        KEY_ID,
+        "dec_second",
+        "evt_approve",
+        DecisionKind::Deny,
+        &ts,
+        false,
+    );
+    let (status, val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/decisions",
+        Some(serde_json::to_value(&second_req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(val["error"]["code"], json!("already_resolved"));
+
+    // Deny accepted with owner_presence_verified: false -> 200
+    let deny_req = sign_decision(
+        &key,
+        DEVICE_ID,
+        KEY_ID,
+        "dec_deny",
+        "evt_deny",
+        DecisionKind::Deny,
+        &ts,
+        false,
+    );
+    let (status, val) = send_json(
+        &app,
+        "POST",
+        "/api/v1/decisions",
+        Some(serde_json::to_value(&deny_req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(val["status"], json!("denied"));
+    assert_eq!(val["owner_presence_verified"], json!(false));
+
+    // Revoke device -> feed returns 403 device_revoked (DISTINCT from unenrolled_device!)
+    let (status, _) = send_json(
+        &app,
+        "DELETE",
+        &format!("/api/v1/devices/{DEVICE_ID}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, val) = send_json(&app, "GET", "/api/v1/events", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(val["error"]["code"], json!("device_revoked"));
+}
+
+#[tokio::test]
+async fn ws_atomic_catchup_no_duplicates_and_revoke_terminates_stream() {
+    let store = make_store();
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+    enroll_alice(&store, &key);
+
+    // Offline => atomic publish sets should_send_apns[DEVICE_ID] = true
+    let p1 = store
+        .publish_event_atomic(
+            sample_event_input("evt_1", now + Duration::minutes(10), RiskLevel::None),
+            now,
+        )
+        .unwrap();
+    assert_eq!(p1.should_send_apns.get(DEVICE_ID), Some(&true));
+
+    let p2 = store
+        .publish_event_atomic(
+            sample_event_input("evt_2", now + Duration::minutes(10), RiskLevel::Orange),
+            now,
+        )
+        .unwrap();
+    assert!(p2.event.cursor > p1.event.cursor);
+
+    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Connect with ?since=1 to catch up only evt_2
+    let url = format!("ws://{addr}/api/v1/events/stream?since={}", p1.event.cursor);
+    let (mut ws, _) = connect_async(&url).await.expect("ws connect");
+
+    let msg = ws.next().await.unwrap().unwrap();
+    let evt: GateEvent = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+    assert_eq!(evt.id, "evt_2");
+
+    // Online => atomic publish sets should_send_apns[DEVICE_ID] = false
+    let mut seen = HashSet::new();
+    seen.insert(evt.id);
+    let p3 = store
+        .publish_event_atomic(
+            sample_event_input("evt_3", now + Duration::minutes(10), RiskLevel::Red),
+            now,
+        )
+        .unwrap();
+    assert_eq!(p3.should_send_apns.get(DEVICE_ID), Some(&false));
+
+    let msg3 = ws.next().await.unwrap().unwrap();
+    let evt3: GateEvent = serde_json::from_str(&msg3.into_text().unwrap()).unwrap();
+    assert_eq!(evt3.id, "evt_3");
+    assert!(seen.insert(evt3.id)); // strictly no duplicates
+
+    // Revoke device while WS is open -> server immediately sends Close frame and closes socket!
+    store
+        .revoke_device(DEVICE_ID, ALICE, OffsetDateTime::now_utc())
+        .unwrap();
+
+    let closed_frame = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("ws should close promptly on revoke");
+    match closed_frame {
+        Some(Ok(WsMessage::Close(Some(frame)))) => {
+            assert_eq!(frame.reason.as_str(), "device_revoked");
+        }
+        Some(Ok(WsMessage::Close(None))) | None => {}
+        other => panic!("expected close frame on revoke, got {other:?}"),
+    }
+
+    // Presence guard must be dropped so device no longer shows online
+    for _ in 0..50 {
+        if !store.is_device_online(DEVICE_ID) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!store.is_device_online(DEVICE_ID));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_well_known_and_spa() {
+    let store = make_store();
+    let app = make_app(store, None);
+
+    let (status, val) = send_json(&app, "GET", "/.well-known/sentinel-gate", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(val["rp_id"], json!(RP_ID));
+    assert_eq!(val["default_theme"], json!("style-b"));
+    assert_eq!(val["protocol_version"], json!("1"));
+
+    let resp = app
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8(body.to_vec()).unwrap();
+    assert!(html.contains("data-theme=\"style-b\""));
+}

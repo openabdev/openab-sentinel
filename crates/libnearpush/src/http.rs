@@ -1,0 +1,340 @@
+use std::time::Duration;
+
+use axum::body::{to_bytes, Body};
+use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, patch, post};
+use axum::{Extension, Json, Router};
+use futures_util::StreamExt;
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::json;
+use time::OffsetDateTime;
+use tokio::time::Instant;
+
+use crate::auth::{require_trusted_peer, PeerIdentity};
+use crate::error::GateError;
+use crate::store::GateStore;
+use crate::types::{
+    EventStatus, PairingCompleteRequest, PairingOptionsRequest, PairingOptionsResponse,
+    RevokeDeviceResponse, SignedDecisionRequest, UpdateApnsRequest,
+};
+
+/// Maximum body size allowed on `POST /api/v1/pairing/complete` (16 KiB).
+pub const PAIRING_COMPLETE_MAX_BYTES: usize = 16 * 1024;
+
+/// Maximum body size for other JSON API endpoints (64 KiB).
+const DEFAULT_JSON_MAX_BYTES: usize = 64 * 1024;
+
+/// Server WebSocket ping interval.
+pub const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Server WebSocket idle timeout before closing a zombie connection.
+pub const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+const PLACEHOLDER_SPA_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Sentinel Gate</title></head>
+<body data-theme="style-b">
+  <main id="sentinel-gate-app">
+    <h1>Sentinel Gate</h1>
+    <p>Card web app placeholder (Style B default).</p>
+  </main>
+</body>
+</html>"#;
+
+/// Builds the Axum router mounting all frozen v1 Sentinel Gate endpoints.
+///
+/// Callers must attach a `PeerIdentity` request extension via their tailnet
+/// `oab-tailnet-identity` WhoIs Enforce middleware. Requests without a verified
+/// `PeerIdentity` fail closed with `403 untrusted_peer` on all `/api/v1/*` routes.
+pub fn build_router(store: GateStore) -> Router {
+    Router::new()
+        .route("/", get(spa_index))
+        .route("/.well-known/sentinel-gate", get(well_known))
+        .route("/api/v1/pairing/options", post(pairing_options))
+        .route("/api/v1/pairing/complete", post(pairing_complete))
+        .route("/api/v1/devices/{device_id}/apns", patch(update_apns))
+        .route("/api/v1/devices/{device_id}", delete(revoke_device))
+        .route("/api/v1/events/stream", get(events_stream))
+        .route("/api/v1/events", get(list_events))
+        .route("/api/v1/events/{event_id}", get(get_event))
+        .route("/api/v1/decisions", post(submit_decision))
+        .with_state(store)
+}
+
+async fn read_json_body<T: DeserializeOwned>(body: Body, max_bytes: usize) -> Result<T, GateError> {
+    let bytes = to_bytes(body, max_bytes).await.map_err(|err| {
+        if err.into_inner().is::<http_body_util::LengthLimitError>() {
+            GateError::payload_too_large(format!("request body exceeds {max_bytes} bytes"))
+        } else {
+            GateError::invalid_request("failed to read request body")
+        }
+    })?;
+    serde_json::from_slice(&bytes)
+        .map_err(|err| GateError::invalid_request(format!("invalid JSON body: {err}")))
+}
+
+async fn spa_index() -> Html<&'static str> {
+    Html(PLACEHOLDER_SPA_HTML)
+}
+
+async fn well_known(State(store): State<GateStore>) -> impl IntoResponse {
+    Json(store.config().well_known())
+}
+
+async fn pairing_options(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    body: Body,
+) -> Result<Json<PairingOptionsResponse>, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    // Accept empty body or valid JSON PairingOptionsRequest.
+    let bytes = to_bytes(body, DEFAULT_JSON_MAX_BYTES)
+        .await
+        .map_err(|_| GateError::invalid_request("failed to read pairing/options body"))?;
+    if !bytes.is_empty() {
+        let _req: PairingOptionsRequest = serde_json::from_slice(&bytes)
+            .map_err(|err| GateError::invalid_request(format!("invalid JSON body: {err}")))?;
+    }
+    let resp = store.issue_pairing_challenge(&peer.tailnet_identity, OffsetDateTime::now_utc())?;
+    Ok(Json(resp))
+}
+
+async fn pairing_complete(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    body: Body,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let req: PairingCompleteRequest = read_json_body(body, PAIRING_COMPLETE_MAX_BYTES).await?;
+    let profile = store.enroll_device(&req, &peer.tailnet_identity, OffsetDateTime::now_utc())?;
+    Ok((StatusCode::CREATED, Json(profile)))
+}
+
+async fn update_apns(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    Path(device_id): Path<String>,
+    body: Body,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let req: UpdateApnsRequest = read_json_body(body, DEFAULT_JSON_MAX_BYTES).await?;
+    let updated = store.update_apns(
+        &device_id,
+        &peer.tailnet_identity,
+        req.apns_token,
+        req.apns_environment,
+        OffsetDateTime::now_utc(),
+    )?;
+    Ok((StatusCode::OK, Json(updated)))
+}
+
+async fn revoke_device(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    Path(device_id): Path<String>,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let revoked = store.revoke_device(
+        &device_id,
+        &peer.tailnet_identity,
+        OffsetDateTime::now_utc(),
+    )?;
+    Ok((
+        StatusCode::OK,
+        Json(RevokeDeviceResponse {
+            device_id: revoked.device_id,
+            revoked: revoked.revoked,
+        }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    since: Option<u64>,
+    status: Option<EventStatus>,
+}
+
+async fn list_events(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    query: Result<Query<EventsQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let _device_id = store.check_peer_feed_access(&peer.tailnet_identity)?;
+    let Query(query) =
+        query.map_err(|err| GateError::invalid_request(format!("invalid query params: {err}")))?;
+    let events = store.list_events(query.since, query.status, OffsetDateTime::now_utc());
+    Ok((StatusCode::OK, Json(events)))
+}
+
+async fn get_event(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    Path(event_id): Path<String>,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let _device_id = store.check_peer_feed_access(&peer.tailnet_identity)?;
+    let event = store.get_event(&event_id, OffsetDateTime::now_utc())?;
+    Ok((StatusCode::OK, Json(event)))
+}
+
+#[derive(Deserialize)]
+struct StreamQuery {
+    since: Option<u64>,
+}
+
+async fn events_stream(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    query: Result<Query<StreamQuery>, axum::extract::rejection::QueryRejection>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let device_id = store.check_peer_feed_access(&peer.tailnet_identity)?;
+    let Query(query) =
+        query.map_err(|err| GateError::invalid_request(format!("invalid query params: {err}")))?;
+    let since = query.since;
+    Ok(ws.on_upgrade(move |socket| handle_ws(socket, store, device_id, since)))
+}
+
+async fn handle_ws(mut socket: WebSocket, store: GateStore, device_id: String, since: Option<u64>) {
+    // Register per-device presence and receive immediate revocation signal.
+    let Ok(presence) = store.ws_connected_device(&device_id) else {
+        let _ = socket
+            .send(Message::Close(Some(CloseFrame {
+                code: close_code::POLICY,
+                reason: "device_revoked".into(),
+            })))
+            .await;
+        return;
+    };
+    let mut revoke_rx = presence.revoke_receiver();
+
+    // Atomic subscribe + catch-up snapshot under the same store lock.
+    let (mut rx, backlog, _snapshot_max) =
+        store.subscribe_and_snapshot(since, None, OffsetDateTime::now_utc());
+    let mut last_sent_cursor = since.unwrap_or(0);
+
+    for event in backlog {
+        if let Ok(json) = serde_json::to_string(&event) {
+            if socket.send(Message::Text(json.into())).await.is_err() {
+                return;
+            }
+            if event.cursor > last_sent_cursor {
+                last_sent_cursor = event.cursor;
+            }
+        }
+    }
+
+    let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
+    ping_interval.tick().await;
+    let mut last_seen = Instant::now();
+
+    loop {
+        tokio::select! {
+            _ = revoke_rx.changed() => {
+                if *revoke_rx.borrow() {
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: close_code::POLICY,
+                            reason: "device_revoked".into(),
+                        })))
+                        .await;
+                    break;
+                }
+            }
+            _ = ping_interval.tick() => {
+                if !store.is_device_active(&device_id) {
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: close_code::POLICY,
+                            reason: "device_revoked".into(),
+                        })))
+                        .await;
+                    break;
+                }
+                if last_seen.elapsed() >= WS_IDLE_TIMEOUT {
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: close_code::NORMAL,
+                            reason: "idle_timeout".into(),
+                        })))
+                        .await;
+                    break;
+                }
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            recv = rx.recv() => {
+                match recv {
+                    Ok(event) => {
+                        if !store.is_device_active(&device_id) {
+                            let _ = socket
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: close_code::POLICY,
+                                    reason: "device_revoked".into(),
+                                })))
+                                .await;
+                            break;
+                        }
+                        if event.cursor <= last_sent_cursor {
+                            continue;
+                        }
+                        if let Ok(json) = serde_json::to_string(&event) {
+                            if socket.send(Message::Text(json.into())).await.is_err() {
+                                break;
+                            }
+                            last_sent_cursor = event.cursor;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        let resync = json!({
+                            "type": "resync",
+                            "last_cursor": last_sent_cursor,
+                            "skipped": skipped,
+                        });
+                        let _ = socket.send(Message::Text(resync.to_string().into())).await;
+                        let _ = socket
+                            .send(Message::Close(Some(CloseFrame {
+                                code: close_code::AGAIN,
+                                reason: "lagged_resync".into(),
+                            })))
+                            .await;
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.next() => {
+                match incoming {
+                    Some(Ok(Message::Ping(payload))) => {
+                        last_seen = Instant::now();
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) => {
+                        last_seen = Instant::now();
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn submit_decision(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    body: Body,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let req: SignedDecisionRequest = read_json_body(body, DEFAULT_JSON_MAX_BYTES).await?;
+    let outcome = store.submit_decision(&req, &peer.tailnet_identity, OffsetDateTime::now_utc())?;
+    Ok((StatusCode::OK, Json(outcome)))
+}
