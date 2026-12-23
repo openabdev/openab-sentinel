@@ -138,19 +138,30 @@ struct RootView: View {
                 .allowsHitTesting(selectedDestination == .cards)
                 .accessibilityHidden(selectedDestination != .cards)
 
-                if selectedDestination == .history {
-                    NavigationStack {
-                        DecisionHistoryView(appState: appState, onOpenDrawer: openDrawer)
-                    }
+                NavigationStack {
+                    DecisionHistoryView(
+                        appState: appState,
+                        onOpenDrawer: openDrawer,
+                        isTopBarActive: selectedDestination == .history
+                    )
                 }
+                .opacity(selectedDestination == .history ? 1 : 0)
+                .allowsHitTesting(selectedDestination == .history)
+                .accessibilityHidden(selectedDestination != .history)
 
-                if selectedDestination == .settings {
-                    NavigationStack {
-                        SettingsView(appState: appState, onOpenDrawer: openDrawer)
-                    }
+                NavigationStack {
+                    SettingsView(
+                        appState: appState,
+                        onOpenDrawer: openDrawer,
+                        isTopBarActive: selectedDestination == .settings
+                    )
                 }
+                .opacity(selectedDestination == .settings ? 1 : 0)
+                .allowsHitTesting(selectedDestination == .settings)
+                .accessibilityHidden(selectedDestination != .settings)
             }
             .disabled(isDrawerOpen)
+            .accessibilityHidden(isDrawerOpen)
 
             if isDrawerOpen {
                 Color.black.opacity(0.45)
@@ -161,6 +172,9 @@ struct RootView: View {
                     .accessibilityLabel("關閉選單")
                     .accessibilityAddTraits(.isButton)
                     .accessibilityIdentifier("drawerBackdrop")
+                    .accessibilityAction(.escape) {
+                        closeDrawer()
+                    }
                     .transition(.opacity)
                     .zIndex(10)
 
@@ -315,9 +329,12 @@ struct RootView: View {
                 }
             } label: {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 16))
+                    .foregroundStyle(SentinelShellPalette.secondaryText)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("關閉提示")
             .accessibilityIdentifier("dismissStatusBannerButton")
         }
@@ -356,42 +373,60 @@ private struct EventDetailStubView: View {
     @State private var isSigning = false
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section("事件摘要") {
-                    LabeledContent("ID", value: event.id)
-                    LabeledContent("動作 (action)", value: event.action)
-                    LabeledContent("目標 (target)", value: event.target)
-                    LabeledContent("呼叫者 (caller)", value: event.caller)
-                    LabeledContent("風險 (risk)", value: event.risk.displayLabel)
+        ZStack {
+            SentinelShellPalette.background
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                ShellTopBar(title: "事件詳情 [STUB]") {
+                    Button("關閉") { dismiss() }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(SentinelShellPalette.primaryText)
+                        .padding(.horizontal, 12)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                        .accessibilityIdentifier("detailCloseButton")
                 }
-                Section("標題與理由") {
-                    Text(event.title).font(.headline)
-                    Text(event.reason).font(.subheadline)
-                }
-                Section("掃描結果（類別 × 次數）") {
-                    if event.scan.isEmpty {
-                        Text("無命中").foregroundStyle(.green)
-                    } else {
-                        ForEach(event.scan, id: \.category) { hit in
-                            LabeledContent(hit.category, value: "× \(hit.count)")
+
+                List {
+                    Section("事件摘要") {
+                        LabeledContent("ID", value: event.id)
+                        LabeledContent("動作 (action)", value: event.action)
+                        LabeledContent("目標 (target)", value: event.target)
+                        LabeledContent("呼叫者 (caller)", value: event.caller)
+                        LabeledContent("風險 (risk)", value: event.risk.displayLabel)
+                    }
+                    .listRowBackground(SentinelShellPalette.surface)
+
+                    Section("標題與理由") {
+                        Text(event.title).font(.headline)
+                        Text(event.reason).font(.subheadline)
+                    }
+                    .listRowBackground(SentinelShellPalette.surface)
+
+                    Section("掃描結果（類別 × 次數）") {
+                        if event.scan.isEmpty {
+                            Text("無命中").foregroundStyle(.green)
+                        } else {
+                            ForEach(event.scan, id: \.category) { hit in
+                                LabeledContent(hit.category, value: "× \(hit.count)")
+                            }
                         }
                     }
+                    .listRowBackground(SentinelShellPalette.surface)
+
+                    Section("全文 / Diff [STUB]") {
+                        Text("引用：\(event.bodyRef ?? "none")")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                        Text("完整 diff / body 內容將於接上 Sentinel API 後由 libnearpush SPA 呈現。此原型不含任何真實內部主機、磁碟或憑證資料。")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                    .listRowBackground(SentinelShellPalette.surface)
                 }
-                Section("全文 / Diff [STUB]") {
-                    Text("引用：\(event.bodyRef ?? "none")")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                    Text("完整 diff / body 內容將於接上 Sentinel API 後由 libnearpush SPA 呈現。此原型不含任何真實內部主機、磁碟或憑證資料。")
-                        .font(.footnote)
-                        .foregroundStyle(.orange)
-                }
-            }
-            .navigationTitle("事件詳情 [STUB]")
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("關閉") { dismiss() }
-                }
+                .scrollContentBackground(.hidden)
+                .background(SentinelShellPalette.background)
             }
             .safeAreaInset(edge: .bottom) {
                 HStack(spacing: 12) {
@@ -441,9 +476,15 @@ private struct EventDetailStubView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .background(.bar)
+                .background(SentinelShellPalette.background)
+                .overlay(alignment: .top) {
+                    Rectangle()
+                        .fill(SentinelShellPalette.hairline)
+                        .frame(height: 0.5)
+                }
             }
         }
+        .preferredColorScheme(.dark)
     }
 }
 

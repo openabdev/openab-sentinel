@@ -3,6 +3,7 @@ import SwiftUI
 struct DecisionHistoryView: View {
     @ObservedObject var appState: AppState
     var onOpenDrawer: (() -> Void)? = nil
+    var isTopBarActive: Bool = true
 
     private static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -17,17 +18,22 @@ struct DecisionHistoryView: View {
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                ShellTopBar(title: "決定紀錄", onOpenDrawer: onOpenDrawer) {
-                    if !appState.decisionHistory.isEmpty {
-                        Button("清除", role: .destructive) {
-                            appState.clearHistory()
+                if isTopBarActive {
+                    ShellTopBar(title: "決定紀錄", onOpenDrawer: onOpenDrawer) {
+                        if !appState.decisionHistory.isEmpty {
+                            Button("清除", role: .destructive) {
+                                appState.clearHistory()
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.red)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.red)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
                     }
+                } else {
+                    Color.clear
+                        .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
                 }
 
                 List {
@@ -39,6 +45,7 @@ struct DecisionHistoryView: View {
                         description: Text("在卡片頁按下「准」或「駁」並完成 Face ID 驗證後，會記錄於此。")
                     )
                 }
+                .listRowBackground(SentinelShellPalette.surface)
             } else {
                 Section("本機已簽署決定（[stub key]）") {
                     ForEach(appState.decisionHistory) { item in
