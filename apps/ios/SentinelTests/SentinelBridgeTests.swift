@@ -148,6 +148,7 @@ final class SentinelBridgeTests: XCTestCase {
     func testSignDecisionFallbackMarksOwnerPresenceUnverified() async throws {
         let service = LocalAuthSigningService(
             allowUnavailableFallback: true,
+            keyStore: SoftwareDeviceKeyStore(autoEnrollOnFirstAccess: true),
             deviceId: "ios-test-01",
             biometricsAvailabilityOverride: { (false, "Simulator") }
         )
@@ -387,6 +388,7 @@ final class SentinelBridgeTests: XCTestCase {
 
         let service = LocalAuthSigningService(
             allowUnavailableFallback: false,
+            keyStore: SoftwareDeviceKeyStore(autoEnrollOnFirstAccess: true),
             deviceId: "ios-test-01",
             biometricsAvailabilityOverride: { (false, "No biometrics enrolled") }
         )

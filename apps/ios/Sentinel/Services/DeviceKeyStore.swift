@@ -127,7 +127,9 @@ final class SecureEnclaveDeviceKeyStore: DeviceKeyStoring {
         let deleteQuery: [String: Any] = [
             kSecClass as String: kSecClassKey,
             kSecAttrApplicationTag as String: keyTag,
-            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+            kSecAttrTokenID as String: kSecAttrTokenIDSecureEnclave
         ]
         SecItemDelete(deleteQuery as CFDictionary)
 
@@ -181,6 +183,8 @@ final class SecureEnclaveDeviceKeyStore: DeviceKeyStoring {
             kSecClass as String: kSecClassKey,
             kSecAttrApplicationTag as String: keyTag,
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+            kSecAttrTokenID as String: kSecAttrTokenIDSecureEnclave,
             kSecReturnRef as String: true
         ]
         var item: CFTypeRef?
@@ -211,8 +215,9 @@ final class SecureEnclaveDeviceKeyStore: DeviceKeyStoring {
     }
 }
 
-#if targetEnvironment(simulator) || DEBUG
-/// Explicit simulator/test-only software P-256 key store.
+#if DEBUG && targetEnvironment(simulator)
+/// Explicit DEBUG+simulator-only software P-256 key store.
+/// Never compiled into real-device builds (including real-device DEBUG builds).
 /// Never used as a silent fallback on real devices.
 final class SoftwareDeviceKeyStore: DeviceKeyStoring {
     private var privateKey: P256.Signing.PrivateKey?
@@ -272,9 +277,16 @@ final class SoftwareDeviceKeyStore: DeviceKeyStoring {
 
 /// Factory selecting the platform device key store without ever silently downgrading real devices.
 enum DeviceKeyStore {
-    static func defaultStore() -> DeviceKeyStoring {
-        #if targetEnvironment(simulator)
-        return SoftwareDeviceKeyStore(autoEnrollOnFirstAccess: true)
+    static let simulatorSoftwareKeyLaunchArgument = "--use-software-device-key"
+
+    static func defaultStore(
+        arguments: [String] = ProcessInfo.processInfo.arguments
+    ) -> DeviceKeyStoring {
+        #if DEBUG && targetEnvironment(simulator)
+        if arguments.contains(simulatorSoftwareKeyLaunchArgument) {
+            return SoftwareDeviceKeyStore(autoEnrollOnFirstAccess: true)
+        }
+        return SecureEnclaveDeviceKeyStore()
         #else
         return SecureEnclaveDeviceKeyStore()
         #endif

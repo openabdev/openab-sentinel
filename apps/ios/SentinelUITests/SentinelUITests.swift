@@ -7,6 +7,7 @@ final class SentinelUITests: XCTestCase {
         continueAfterFailure = false
         app = XCUIApplication()
         app.launchArguments.append("--allow-biometrics-fallback")
+        app.launchArguments.append("--use-software-device-key")
     }
 
 
