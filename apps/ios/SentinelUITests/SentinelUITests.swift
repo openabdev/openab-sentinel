@@ -324,16 +324,31 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["准 (approve)"].firstMatch.exists, "Detail approve must record approve")
     }
 
-    private func scrollToElement(_ element: XCUIElement, maxSwipes: Int = 5) {
+    private func scrollToElement(_ element: XCUIElement, maxSwipes: Int = 6) {
         let scrollContainer = app.collectionViews.firstMatch
         for _ in 0..<maxSwipes {
             if element.exists && element.isHittable {
                 return
             }
             if scrollContainer.exists {
-                scrollContainer.swipeUp()
+                let start = scrollContainer.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+                let end = scrollContainer.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.38))
+                start.press(forDuration: 0.05, thenDragTo: end)
             } else {
                 app.swipeUp()
+            }
+        }
+        // Fallback: if a previous scroll overshot past the target, scroll back up.
+        for _ in 0..<maxSwipes {
+            if element.exists && element.isHittable {
+                return
+            }
+            if scrollContainer.exists {
+                let start = scrollContainer.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.38))
+                let end = scrollContainer.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+                start.press(forDuration: 0.05, thenDragTo: end)
+            } else {
+                app.swipeDown()
             }
         }
     }
