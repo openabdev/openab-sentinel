@@ -250,15 +250,9 @@ final class LocalAuthSigningService: SigningServiceProtocol {
         decision: DecisionKind,
         requireOwnerPresence: Bool
     ) async throws -> SignedDecision {
-<<<<<<< HEAD
-=======
         guard isPaired else {
             throw SigningError.deviceNotPaired
         }
-
-        // #136 / #130 rule: Face ID owner-presence policy applies to approve only; deny never requires Face ID.
-        let effectiveRequirePresence = (decision == .approve) && requireOwnerPresence
->>>>>>> 3593305 (fix(ios): align #139 wire contract with #138 a0e8be9e and address Round 1 review)
         let auth: (method: String, verified: Bool, isFallback: Bool)
         if decision == .deny {
             // Owner rule (#137 / #136): deny never invokes LAContext / Face ID under any policy or risk tier.

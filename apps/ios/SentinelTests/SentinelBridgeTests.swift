@@ -599,6 +599,8 @@ final class SentinelBridgeTests: XCTestCase {
 
         let failClosedService = LocalAuthSigningService(
             allowUnavailableFallback: false,
+            keyStore: SoftwareDeviceKeyStore(autoEnrollOnFirstAccess: true),
+            deviceId: "ios-test-01",
             biometricsAvailabilityOverride: { (false, "No biometrics enrolled") }
         )
 
