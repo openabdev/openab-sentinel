@@ -310,6 +310,9 @@ struct RootView: View {
         .shadow(color: Color.black.opacity(0.28), radius: 14, x: 4, y: 0)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("drawerMenu")
+        .accessibilityAction(.escape) {
+            closeDrawer()
+        }
     }
 
     @ViewBuilder
@@ -339,7 +342,7 @@ struct RootView: View {
             .accessibilityIdentifier("dismissStatusBannerButton")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 2)
         .background(
             RoundedRectangle(cornerRadius: 10)
                 .fill(SentinelShellPalette.surface.opacity(0.96))
@@ -535,10 +538,14 @@ struct SentinelWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
+        let eventsChanged = context.coordinator.lastEvents != events
+        let themeChanged = context.coordinator.lastThemeID != themeID
+        let swipeChanged = context.coordinator.lastSwapSwipeDirection != swapSwipeDirection
         context.coordinator.lastThemeID = themeID
         context.coordinator.lastSwapSwipeDirection = swapSwipeDirection
         context.coordinator.lastEvents = events
-        guard context.coordinator.didFinishLoading else { return }
+        guard context.coordinator.didFinishLoading,
+              eventsChanged || themeChanged || swipeChanged else { return }
         context.coordinator.pushState(to: webView)
     }
 
