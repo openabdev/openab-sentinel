@@ -113,12 +113,53 @@ final class SentinelBridge: NSObject, WKScriptMessageHandler {
         }
     }
 
+    /// Safely encodes any string as a JSON literal safe for inline JavaScript and HTML `<script>` contexts.
+    static func jsonStringLiteral(_ value: String) -> String {
+        let encoder = JSONEncoder()
+        let raw: String
+        if let data = try? encoder.encode(value),
+           let encoded = String(data: data, encoding: .utf8) {
+            raw = encoded
+        } else {
+            raw = "\"\""
+        }
+        return sanitizeForScriptContext(raw)
+    }
+
+    /// Escapes sequences that could prematurely terminate an HTML `<script>` block or break JS parsing.
+    static func sanitizeForScriptContext(_ json: String) -> String {
+        json
+            .replacingOccurrences(of: "</", with: "<\\/")
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+    }
+
     /// Generates the JS snippet used to hand the active `themeId` to the SPA.
     static func applyThemeJavaScript(themeId: ThemeID) -> String {
-        let escaped = themeId.rawValue
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        return "window.SentinelApp && typeof window.SentinelApp.applyTheme === 'function' && window.SentinelApp.applyTheme(\"\(escaped)\");"
+        let literal = jsonStringLiteral(themeId.rawValue)
+        return "window.SentinelApp && typeof window.SentinelApp.applyTheme === 'function' && window.SentinelApp.applyTheme(\(literal));"
+    }
+
+    /// Generates the JS snippet used to push Gate events to the SPA safely via JSON encoding.
+    static func setEventsJavaScript(events: [GateEvent]) -> String? {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(events),
+              let json = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        let safeJSON = sanitizeForScriptContext(json)
+        return "window.SentinelApp && typeof window.SentinelApp.setEvents === 'function' && window.SentinelApp.setEvents(\(safeJSON));"
+    }
+
+    /// Generates the JS snippet used to update swipe direction configuration safely via JSON encoding.
+    static func setSwipeConfigJavaScript(swapSwipeDirection: Bool) -> String {
+        let payload = ["swapSwipeDirection": swapSwipeDirection]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else {
+            return "window.SentinelApp && typeof window.SentinelApp.setSwipeConfig === 'function' && window.SentinelApp.setSwipeConfig({\"swapSwipeDirection\":false});"
+        }
+        return "window.SentinelApp && typeof window.SentinelApp.setSwipeConfig === 'function' && window.SentinelApp.setSwipeConfig(\(sanitizeForScriptContext(json)));"
     }
 
     // MARK: - WKScriptMessageHandler

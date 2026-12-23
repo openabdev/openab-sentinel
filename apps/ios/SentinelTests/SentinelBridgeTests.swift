@@ -64,6 +64,87 @@ final class SentinelBridgeTests: XCTestCase {
         XCTAssertTrue(js.contains("applyTheme(\"style-b\")"))
     }
 
+    func testJsonStringLiteralEscapesHostileInputs() throws {
+        let hostile = "evt\"1'\\line1\nline2</script><script>alert(1)</script>"
+        let literal = SentinelBridge.jsonStringLiteral(hostile)
+
+        // Must be a valid JSON string literal and never contain raw </script> or raw newlines.
+        XCTAssertFalse(literal.contains("</script>"), "JSON literal must not contain raw </script>")
+        XCTAssertFalse(literal.contains("</"), "JSON literal must escape </ sequences")
+        XCTAssertFalse(literal.contains("\n"), "JSON literal must escape newlines")
+        XCTAssertTrue(literal.hasPrefix("\"") && literal.hasSuffix("\""), "JSON literal must be quoted")
+
+        let decoded = try JSONDecoder().decode(String.self, from: Data(literal.utf8))
+        XCTAssertEqual(decoded, hostile, "Round-tripping JSON literal must preserve original string")
+    }
+
+    func testSetEventsJavaScriptSafelyEncodesHostileEvent() throws {
+        let hostileId = "evt\"'\\\n</script>"
+        let hostileTitle = "Bad \"title\" 'here' \\ \n </script><img src=x onerror=alert(1)>"
+        let event = GateEvent(
+            id: hostileId,
+            caller: "attacker",
+            target: "repo",
+            action: "open",
+            title: hostileTitle,
+            reason: "reason\n</script>",
+            bodyRef: nil,
+            scan: [],
+            risk: .red,
+            expiry: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+
+        let js = try XCTUnwrap(SentinelBridge.setEventsJavaScript(events: [event]))
+        XCTAssertFalse(js.contains("</script>"), "Generated JS must not contain raw </script>")
+        XCTAssertFalse(js.contains("</"), "Generated JS must escape </ sequences")
+        XCTAssertFalse(js.contains("\n"), "Generated JS must not contain raw newlines")
+
+        let prefix = "window.SentinelApp && typeof window.SentinelApp.setEvents === 'function' && window.SentinelApp.setEvents("
+        let suffix = ");"
+        XCTAssertTrue(js.hasPrefix(prefix) && js.hasSuffix(suffix))
+        let jsonSlice = String(js.dropFirst(prefix.count).dropLast(suffix.count))
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode([GateEvent].self, from: Data(jsonSlice.utf8))
+        XCTAssertEqual(decoded.count, 1)
+        XCTAssertEqual(decoded[0].id, hostileId)
+        XCTAssertEqual(decoded[0].title, hostileTitle)
+    }
+
+    func testLocalAuthSigningServiceDefaultDisablesFallback() {
+        let service = LocalAuthSigningService()
+        XCTAssertFalse(service.allowUnavailableFallback, "Production default must not allow biometrics-unavailable fallback")
+    }
+
+    func testSignDecisionThrowsWhenBiometricsUnavailableAndFallbackDisabled() async {
+        let service = LocalAuthSigningService(
+            biometricsAvailabilityOverride: { (false, "No biometrics enrolled") }
+        )
+        XCTAssertFalse(service.allowUnavailableFallback)
+
+        do {
+            _ = try await service.signDecision(eventId: "evt_1730", decision: .approve)
+            XCTFail("Expected biometricsUnavailable error when fallback is disabled")
+        } catch let error as SigningError {
+            XCTAssertEqual(error, .biometricsUnavailable("No biometrics enrolled"))
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+
+    func testSignDecisionFallbackMarksOwnerPresenceUnverified() async throws {
+        let service = LocalAuthSigningService(
+            allowUnavailableFallback: true,
+            biometricsAvailabilityOverride: { (false, "Simulator") }
+        )
+        let decision = try await service.signDecision(eventId: "evt_1730", decision: .approve)
+        XCTAssertFalse(decision.ownerPresenceVerified, "Fallback decision must NOT set ownerPresenceVerified = true")
+        XCTAssertEqual(decision.authMethodLabel, LocalAuthSigningService.fallbackAuthMethodLabel)
+        XCTAssertFalse(decision.authMethodLabel.contains("Face ID"))
+        XCTAssertFalse(decision.authMethodLabel.contains("Touch ID"))
+    }
+
     func testOfflineDecisionQueuePersistence() throws {
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("sentinel-queue-test-\(UUID().uuidString).json")

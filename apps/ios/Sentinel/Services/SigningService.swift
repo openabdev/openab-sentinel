@@ -65,13 +65,32 @@ final class LocalAuthSigningService: SigningServiceProtocol {
     let keyID: String
     /// Keeps a strong reference to the active `LAContext` while evaluation is in flight.
     private var activeContext: LAContext?
+    /// Optional availability override used by deterministic unit tests.
+    private let biometricsAvailabilityOverride: (() -> (available: Bool, reason: String?))?
 
-    init(allowUnavailableFallback: Bool = true, keyID: String = "[stub key] se-proto-01") {
+    init(
+        allowUnavailableFallback: Bool = false,
+        keyID: String = "[stub key] se-proto-01",
+        biometricsAvailabilityOverride: (() -> (available: Bool, reason: String?))? = nil
+    ) {
         self.allowUnavailableFallback = allowUnavailableFallback
         self.keyID = keyID
+        self.biometricsAvailabilityOverride = biometricsAvailabilityOverride
     }
 
-    func authenticateOwnerPresence(reason: String) async throws -> String {
+    static let fallbackAuthMethodLabel = "無生物辨識（模擬／測試 fallback）"
+
+    func authenticateOwnerPresenceWithVerification(reason: String) async throws -> (method: String, verified: Bool) {
+        if let override = biometricsAvailabilityOverride {
+            let status = override()
+            if !status.available {
+                if allowUnavailableFallback {
+                    return (Self.fallbackAuthMethodLabel, false)
+                }
+                throw SigningError.biometricsUnavailable(status.reason ?? "Biometrics unavailable")
+            }
+        }
+
         let context = LAContext()
         context.localizedCancelTitle = "Cancel"
         var authError: NSError?
@@ -89,7 +108,7 @@ final class LocalAuthSigningService: SigningServiceProtocol {
                 self.activeContext = context
             }
 
-            return try await withCheckedThrowingContinuation { continuation in
+            let label = try await withCheckedThrowingContinuation { continuation in
                 var hasResumed = false
                 context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { [weak self] success, error in
                     // Explicitly retain `context` until the main-actor completion runs and resume at most once.
@@ -112,18 +131,22 @@ final class LocalAuthSigningService: SigningServiceProtocol {
                     }
                 }
             }
+            return (label, true)
         }
 
-        // Simulator or device without enrolled biometrics: fallback clearly labeled so prototype/tests remain usable.
+        // Simulator or test-only explicit opt-in fallback: never verified as owner presence.
         if allowUnavailableFallback {
-            let reasonText = authError?.localizedDescription ?? "Biometrics unavailable"
-            return "Fallback (\(reasonText))"
+            return (Self.fallbackAuthMethodLabel, false)
         }
         throw SigningError.biometricsUnavailable(authError?.localizedDescription ?? "Biometrics unavailable")
     }
 
+    func authenticateOwnerPresence(reason: String) async throws -> String {
+        try await authenticateOwnerPresenceWithVerification(reason: reason).method
+    }
+
     func signDecision(eventId: String, decision: DecisionKind) async throws -> SignedDecision {
-        let method = try await authenticateOwnerPresence(
+        let auth = try await authenticateOwnerPresenceWithVerification(
             reason: "Verify owner presence to \(decision.rawValue) \(eventId)"
         )
         let payload = "\(eventId)|\(decision.rawValue)|\(keyID)"
@@ -135,8 +158,8 @@ final class LocalAuthSigningService: SigningServiceProtocol {
             signedAt: Date(),
             keyID: keyID,
             signatureBase64: signatureBase64,
-            ownerPresenceVerified: true,
-            authMethodLabel: method
+            ownerPresenceVerified: auth.verified,
+            authMethodLabel: auth.method
         )
     }
 }

@@ -6,6 +6,7 @@ final class SentinelUITests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = XCUIApplication()
+        app.launchArguments.append("--allow-biometrics-fallback")
     }
 
     /// Test 1: Login biometric path does not crash (no TCC missing NSFaceIDUsageDescription abort).

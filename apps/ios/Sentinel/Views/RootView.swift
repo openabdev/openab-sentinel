@@ -271,12 +271,6 @@ struct SentinelWebView: UIViewRepresentable {
         var lastSwapSwipeDirection = false
         var lastEvents: [GateEvent] = []
 
-        private let encoder: JSONEncoder = {
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            return encoder
-        }()
-
         init(
             onSignDecision: @escaping (SignDecisionRequest) -> Void,
             onOpenEvent: @escaping (OpenEventRequest) -> Void,
@@ -295,13 +289,11 @@ struct SentinelWebView: UIViewRepresentable {
         }
 
         func pushState(to webView: WKWebView) {
-            if let data = try? encoder.encode(lastEvents),
-               let json = String(data: data, encoding: .utf8) {
-                webView.evaluateJavaScript("window.SentinelApp && window.SentinelApp.setEvents(\(json));")
+            if let js = SentinelBridge.setEventsJavaScript(events: lastEvents) {
+                webView.evaluateJavaScript(js)
             }
             webView.evaluateJavaScript(SentinelBridge.applyThemeJavaScript(themeId: lastThemeID))
-            let swapped = lastSwapSwipeDirection ? "true" : "false"
-            webView.evaluateJavaScript("window.SentinelApp && window.SentinelApp.setSwipeConfig({ swapSwipeDirection: \(swapped) });")
+            webView.evaluateJavaScript(SentinelBridge.setSwipeConfigJavaScript(swapSwipeDirection: lastSwapSwipeDirection))
         }
 
         func bridgeDidRequestSignDecision(_ request: SignDecisionRequest) {

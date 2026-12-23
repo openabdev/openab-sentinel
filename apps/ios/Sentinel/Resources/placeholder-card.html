@@ -429,7 +429,8 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   // Strictly calls ONLY the 2 allowed native bridge methods.
@@ -514,9 +515,9 @@
     const actionsHtml = `
       ${locked ? '<div class="lock-note">開啟詳情檢視後可於詳情內核准</div>' : ''}
       <div class="actions">
-        <button class="btn-approve" ${locked ? 'disabled' : ''} onclick="sendSignDecision('${escapeHtml(event.id)}', 'approve')">准</button>
-        <button class="btn-reject" onclick="sendSignDecision('${escapeHtml(event.id)}', 'reject')">駁</button>
-        <button class="btn-view" onclick="sendOpenEvent('${escapeHtml(event.id)}')">看詳情</button>
+        <button class="btn-approve" ${locked ? 'disabled' : ''} data-action="approve">准</button>
+        <button class="btn-reject" data-action="reject">駁</button>
+        <button class="btn-view" data-action="view">看詳情</button>
       </div>
     `;
 
@@ -743,7 +744,25 @@
       <div class="swipe-feedback" id="swipeFeedback" role="status" aria-live="polite"></div>
     `;
     const topCard = container.querySelector('.deck-card.is-top');
+    attachActionHandlers(container);
     attachSwipeHandlers(topCard);
+  }
+
+  function attachActionHandlers(container) {
+    container.querySelectorAll('button[data-action]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const card = btn.closest('[data-event-id]');
+        if (!card) return;
+        const eventId = card.getAttribute('data-event-id');
+        if (!eventId) return;
+        const action = btn.getAttribute('data-action');
+        if (action === 'approve' || action === 'reject') {
+          sendSignDecision(eventId, action);
+        } else if (action === 'view') {
+          sendOpenEvent(eventId);
+        }
+      });
+    });
   }
 
   window.SentinelApp = {
