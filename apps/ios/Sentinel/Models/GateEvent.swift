@@ -171,9 +171,9 @@ enum ConnectionMode: String, Codable, Equatable, CaseIterable, Identifiable {
     var detailDescription: String {
         switch self {
         case .apns:
-            return "No standing connection. APNs wakes the app with minimal action + target metadata, then the app fetches full details."
+            return "No standing connection. Once APNs is enabled, it will wake the app with minimal action + target metadata, then the app will fetch full details."
         case .websocket:
-            return "Real-time cards while foregrounded; Sentinel suppresses duplicate push while online. Background always falls back to APNs because iOS suspends background WebSockets."
+            return "Real-time cards while foregrounded; Sentinel suppresses duplicate push while online. Once APNs is enabled, background will fall back to APNs because iOS suspends background WebSockets."
         }
     }
 }
