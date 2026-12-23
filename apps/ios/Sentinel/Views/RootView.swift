@@ -85,7 +85,7 @@ struct RootView: View {
                     }
                 }
                 .sheet(item: $appState.selectedEventForDetail) { event in
-                    EventDetailStubView(event: event)
+                    EventDetailStubView(event: event, appState: appState)
                 }
             }
             .tabItem {
@@ -111,7 +111,9 @@ struct RootView: View {
 
 private struct EventDetailStubView: View {
     let event: GateEvent
+    @ObservedObject var appState: AppState
     @Environment(\.dismiss) private var dismiss
+    @State private var isSigning = false
 
     var body: some View {
         NavigationStack {
@@ -150,6 +152,56 @@ private struct EventDetailStubView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("關閉") { dismiss() }
                 }
+            }
+            .safeAreaInset(edge: .bottom) {
+                HStack(spacing: 12) {
+                    Button {
+                        Task {
+                            isSigning = true
+                            await appState.signDecision(
+                                request: SignDecisionRequest(eventId: event.id, decision: .approve)
+                            )
+                            isSigning = false
+                            if !appState.events.contains(where: { $0.id == event.id }) {
+                                dismiss()
+                            }
+                        }
+                    } label: {
+                        Text(isSigning ? "驗證中..." : "准")
+                            .fontWeight(.bold)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .accessibilityIdentifier("detailApproveButton")
+                    .disabled(isSigning)
+
+                    Button {
+                        Task {
+                            isSigning = true
+                            await appState.signDecision(
+                                request: SignDecisionRequest(eventId: event.id, decision: .reject)
+                            )
+                            isSigning = false
+                            if !appState.events.contains(where: { $0.id == event.id }) {
+                                dismiss()
+                            }
+                        }
+                    } label: {
+                        Text("駁")
+                            .fontWeight(.bold)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .accessibilityIdentifier("detailRejectButton")
+                    .disabled(isSigning)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.bar)
             }
         }
     }

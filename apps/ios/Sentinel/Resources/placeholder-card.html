@@ -512,7 +512,7 @@
       <div class="swipe-stamp ${rightClass}" data-stamp="right">${rightText}</div>
     `;
     const actionsHtml = `
-      ${locked ? '<div class="lock-note">偵測到高風險項目，須先檢視詳情或改稿重送（原型仍保留「駁」與「看詳情」）。</div>' : ''}
+      ${locked ? '<div class="lock-note">開啟詳情檢視後可於詳情內核准</div>' : ''}
       <div class="actions">
         <button class="btn-approve" ${locked ? 'disabled' : ''} onclick="sendSignDecision('${escapeHtml(event.id)}', 'approve')">准</button>
         <button class="btn-reject" onclick="sendSignDecision('${escapeHtml(event.id)}', 'reject')">駁</button>

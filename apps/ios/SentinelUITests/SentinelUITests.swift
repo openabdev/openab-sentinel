@@ -151,6 +151,17 @@ final class SentinelUITests: XCTestCase {
             throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
         }
 
+        // Clear any leftover persisted decision history from prior UI test runs.
+        let historyTab = app.tabBars.buttons["紀錄"]
+        if historyTab.waitForExistence(timeout: 5) {
+            historyTab.tap()
+            let clearBtn = app.buttons["清除"]
+            if clearBtn.waitForExistence(timeout: 2) {
+                clearBtn.tap()
+            }
+            app.tabBars.buttons["卡片"].tap()
+        }
+
         let webView = app.webViews.firstMatch
         XCTAssertTrue(webView.waitForExistence(timeout: 10), "Gate cards WKWebView should be visible")
         XCTAssertTrue(webView.staticTexts["開 ISSUE"].firstMatch.waitForExistence(timeout: 5), "Orange card should be on top of stack")
@@ -179,7 +190,6 @@ final class SentinelUITests: XCTestCase {
         XCTAssertFalse(approveButton.isEnabled, "Approve button on Red locked card must stay disabled")
 
         // Verify the Orange approve decision was recorded via the bridge in Decision History.
-        let historyTab = app.tabBars.buttons["紀錄"]
         if historyTab.exists && historyTab.isHittable {
             historyTab.tap()
             XCTAssertTrue(app.staticTexts["evt_proto_1730"].firstMatch.waitForExistence(timeout: 5), "Left-swiped Orange event ID should appear in Decision History")
@@ -240,5 +250,64 @@ final class SentinelUITests: XCTestCase {
         historyTab.tap()
         XCTAssertTrue(app.staticTexts["evt_proto_1730"].firstMatch.waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["准 (approve)"].firstMatch.exists, "Swapped right-swipe must record approve")
+
+        // Restore default swipe direction (OFF) so subsequent tests see the default UserDefaults state.
+        settingsTab.tap()
+        let restoreSwitch = app.switches["交換左右滑動方向"]
+        if restoreSwitch.waitForExistence(timeout: 5), (restoreSwitch.value as? String) == "1" {
+            restoreSwitch.coordinate(withNormalizedOffset: CGVector(dx: 0.90, dy: 0.5)).tap()
+        }
+    }
+
+    /// Test 5: Red locked card keeps Approve disabled on card face,
+    /// but tapping '看詳情' exposes Approve ('准') inside Detail view,
+    /// which routes through signDecision, dismisses the sheet, and records evt_proto_1731 as approve.
+    func testRedCardApproveInsideDetailView() throws {
+        app.launch()
+
+        let unlockButton = app.buttons["使用 Face ID 解鎖（REAL）"]
+        XCTAssertTrue(unlockButton.waitForExistence(timeout: 10), "Login unlock button should be visible")
+        unlockButton.tap()
+
+        let cardsNav = app.navigationBars["Gate 卡片"]
+        guard cardsNav.waitForExistence(timeout: 6) else {
+            throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
+        }
+
+        let webView = app.webViews.firstMatch
+        XCTAssertTrue(webView.waitForExistence(timeout: 10))
+        XCTAssertTrue(webView.staticTexts["開 ISSUE"].firstMatch.waitForExistence(timeout: 5))
+
+        // Dismiss the top Orange card via default left swipe so Red card is on top.
+        let start = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.80, dy: 0.35))
+        let endLeft = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.35))
+        start.press(forDuration: 0.05, thenDragTo: endLeft)
+
+        let redTitle = webView.staticTexts["新增測試憑證範例設定（紅色鎖定）"].firstMatch
+        XCTAssertTrue(redTitle.waitForExistence(timeout: 6), "Red locked card should be on top")
+        XCTAssertTrue(
+            webView.staticTexts["開啟詳情檢視後可於詳情內核准"].firstMatch.exists,
+            "Red card face hint should direct user to Detail view to approve"
+        )
+        XCTAssertFalse(webView.buttons["准"].firstMatch.isEnabled, "Approve on Red card face must remain disabled")
+
+        // Open Detail view and tap Approve inside Detail sheet.
+        let detailButton = webView.buttons["看詳情"].firstMatch
+        XCTAssertTrue(detailButton.waitForExistence(timeout: 5))
+        detailButton.tap()
+
+        let detailApprove = app.buttons["detailApproveButton"]
+        XCTAssertTrue(detailApprove.waitForExistence(timeout: 5), "Approve button must exist inside Detail view")
+        detailApprove.tap()
+
+        // Sheet should dismiss and Green card should now be promoted to the top.
+        let greenTitle = webView.staticTexts["更新每週例行檢查清單"].firstMatch
+        XCTAssertTrue(greenTitle.waitForExistence(timeout: 6), "Green card should promote after approving Red card inside Detail view")
+
+        // Verify evt_proto_1731 was recorded as approve in Decision History.
+        let historyTab = app.tabBars.buttons["紀錄"]
+        historyTab.tap()
+        XCTAssertTrue(app.staticTexts["evt_proto_1731"].firstMatch.waitForExistence(timeout: 5), "Red event evt_proto_1731 should appear in Decision History")
+        XCTAssertTrue(app.staticTexts["准 (approve)"].firstMatch.exists, "Detail approve must record approve")
     }
 }
