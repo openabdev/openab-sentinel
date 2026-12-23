@@ -104,35 +104,36 @@ final class SentinelUITests: XCTestCase {
         let statusPredicate = NSPredicate(format: "label CONTAINS '偵測到敏感項目' OR label CONTAINS '命中密集'")
         XCTAssertTrue(webView.staticTexts.matching(statusPredicate).firstMatch.exists, "Bottom risk status sentence should be visible")
 
-        // 8. Three action buttons: 准 / 駁 / 看詳情
-        XCTAssertTrue(webView.buttons["駁"].firstMatch.exists, "Reject button should be visible")
-        XCTAssertTrue(webView.buttons["看詳情"].firstMatch.exists, "Detail button should be visible")
+        // 8. Three action buttons: 准 / 駁 / 看詳情 — ALL must fit inside window bounds with ZERO scrolling.
+        let windowFrame = app.windows.firstMatch.frame
+        let approveButton = webView.buttons["准"].firstMatch
+        let rejectButton = webView.buttons["駁"].firstMatch
+        let detailButton = webView.buttons["看詳情"].firstMatch
 
-        var approveButton = app.buttons["准"].firstMatch
-        if !approveButton.waitForExistence(timeout: 5) {
-            webView.swipeUp()
-            approveButton = app.buttons["准"].firstMatch
-        }
-        if !approveButton.waitForExistence(timeout: 3) {
-            let simulateButton = app.buttons["模擬事件"]
-            if simulateButton.exists {
-                simulateButton.tap()
-                sleep(1)
-            }
-            approveButton = app.buttons["准"].firstMatch
-        }
-        if !approveButton.exists {
-            // Fall back to matching inside the webView by label substring
-            let predicate = NSPredicate(format: "label == '准' OR label CONTAINS '准'")
-            approveButton = webView.descendants(matching: .button).matching(predicate).firstMatch
-        }
         XCTAssertTrue(
             approveButton.waitForExistence(timeout: 5),
-            "Approve button should be visible in Gate card. WebView hierarchy:\n\(webView.debugDescription)"
+            "Approve button should be visible in Gate card without scrolling"
         )
-        if !approveButton.isHittable {
-            webView.swipeUp()
+        XCTAssertTrue(
+            rejectButton.waitForExistence(timeout: 5),
+            "Reject button should be visible in Gate card without scrolling"
+        )
+        XCTAssertTrue(
+            detailButton.waitForExistence(timeout: 5),
+            "Detail button should be visible in Gate card without scrolling"
+        )
+
+        for (name, btn) in [("准", approveButton), ("駁", rejectButton), ("看詳情", detailButton)] {
+            XCTAssertTrue(
+                btn.isHittable,
+                "Button '\(name)' must be hittable without scrolling (frame=\(btn.frame), window=\(windowFrame))"
+            )
+            XCTAssertTrue(
+                windowFrame.contains(btn.frame),
+                "Button '\(name)' frame \(btn.frame) must lie strictly inside window frame \(windowFrame) with ZERO scrolling"
+            )
         }
+
         approveButton.tap()
 
         // Wait briefly for fallback signing or real biometric prompt.

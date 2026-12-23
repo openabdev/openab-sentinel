@@ -15,8 +15,8 @@ final class AppState: ObservableObject {
 
     @Published var isAuthenticated: Bool = false
     @Published var lastAuthMethod: String?
-    @Published var statusBanner: String?
-    @Published var statusBannerIsError: Bool = false
+    @Published private(set) var statusBanner: String?
+    @Published private(set) var statusBannerIsError: Bool = false
     @Published var selectedEventForDetail: GateEvent?
 
     @Published var endpoint: String {

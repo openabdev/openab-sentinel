@@ -36,62 +36,66 @@ struct RootView: View {
 
     var body: some View {
         ZStack(alignment: .leading) {
-            Group {
-                switch selectedDestination {
-                case .cards:
-                    NavigationStack {
-                        ZStack(alignment: .top) {
-                            SentinelWebView(
-                                events: appState.events,
-                                themeID: appState.themeID,
-                                swapSwipeDirection: appState.swapSwipeDirection,
-                                onSignDecision: { request in
-                                    Task {
-                                        await appState.signDecision(request: request)
-                                    }
-                                },
-                                onOpenEvent: { request in
-                                    appState.openEvent(id: request.id)
-                                },
-                                onRejectMessage: { error, method in
-                                    appState.setStatusBanner(
-                                        "Bridge 拒絕未知或無效呼叫 \(method): \(error)",
-                                        isError: true
-                                    )
+            ZStack {
+                NavigationStack {
+                    ZStack(alignment: .top) {
+                        SentinelWebView(
+                            events: appState.events,
+                            themeID: appState.themeID,
+                            swapSwipeDirection: appState.swapSwipeDirection,
+                            onSignDecision: { request in
+                                Task {
+                                    await appState.signDecision(request: request)
                                 }
-                            )
+                            },
+                            onOpenEvent: { request in
+                                appState.openEvent(id: request.id)
+                            },
+                            onRejectMessage: { error, method in
+                                appState.setStatusBanner(
+                                    "Bridge 拒絕未知或無效呼叫 \(method): \(error)",
+                                    isError: true
+                                )
+                            }
+                        )
 
-                            if let banner = appState.statusBanner {
-                                statusBannerOverlay(banner, isError: appState.statusBannerIsError)
-                                    .transition(.move(edge: .top).combined(with: .opacity))
-                            }
-                        }
-                        .animation(.easeInOut(duration: 0.2), value: appState.statusBanner)
-                        .navigationTitle("Gate 卡片")
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar {
-                            ToolbarItem(placement: .topBarLeading) {
-                                Button {
-                                    openDrawer()
-                                } label: {
-                                    Image(systemName: "line.3.horizontal")
-                                }
-                                .accessibilityLabel("選單")
-                                .accessibilityIdentifier("drawerMenuButton")
-                            }
+                        if let banner = appState.statusBanner {
+                            statusBannerOverlay(banner, isError: appState.statusBannerIsError)
+                                .transition(.move(edge: .top).combined(with: .opacity))
                         }
                     }
-
-                case .history:
-                    NavigationStack {
-                        DecisionHistoryView(appState: appState, onOpenDrawer: openDrawer)
-                    }
-
-                case .settings:
-                    NavigationStack {
-                        SettingsView(appState: appState, onOpenDrawer: openDrawer)
+                    .animation(.easeInOut(duration: 0.2), value: appState.statusBanner)
+                    .navigationTitle("Gate 卡片")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button {
+                                openDrawer()
+                            } label: {
+                                Image(systemName: "line.3.horizontal")
+                            }
+                            .accessibilityLabel("選單")
+                            .accessibilityIdentifier("drawerMenuButton")
+                        }
                     }
                 }
+                .opacity(selectedDestination == .cards ? 1 : 0)
+                .allowsHitTesting(selectedDestination == .cards)
+                .accessibilityHidden(selectedDestination != .cards)
+
+                NavigationStack {
+                    DecisionHistoryView(appState: appState, onOpenDrawer: openDrawer)
+                }
+                .opacity(selectedDestination == .history ? 1 : 0)
+                .allowsHitTesting(selectedDestination == .history)
+                .accessibilityHidden(selectedDestination != .history)
+
+                NavigationStack {
+                    SettingsView(appState: appState, onOpenDrawer: openDrawer)
+                }
+                .opacity(selectedDestination == .settings ? 1 : 0)
+                .allowsHitTesting(selectedDestination == .settings)
+                .accessibilityHidden(selectedDestination != .settings)
             }
             .disabled(isDrawerOpen)
 
