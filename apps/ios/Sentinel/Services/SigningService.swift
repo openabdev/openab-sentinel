@@ -102,6 +102,7 @@ enum SigningError: LocalizedError, Equatable {
     case biometricsUnavailable(String)
     case deviceNotPaired
     case keyNotEnrolled
+    case keyIdMismatch(expected: String, actual: String)
     case keyGenerationFailed(String)
     case invalidPublicKey(String)
     case invalidPreimageField(String)
@@ -117,6 +118,8 @@ enum SigningError: LocalizedError, Equatable {
             return "Device is not paired with a Sentinel server. Please complete pairing first."
         case .keyNotEnrolled:
             return "Device signing key is not enrolled. Please re-pair this device."
+        case .keyIdMismatch(let expected, let actual):
+            return "Enrolled device key ID mismatch (expected \(expected), got \(actual)). Please unpair and re-pair."
         case .keyGenerationFailed(let msg):
             return "Failed to generate device signing key: \(msg)"
         case .invalidPublicKey(let msg):
@@ -153,6 +156,7 @@ final class LocalAuthSigningService: SigningServiceProtocol {
     let keyStore: DeviceKeyStoring
     let rpId: String
     let deviceId: String
+    let expectedKeyId: String?
     /// Keeps a strong reference to the active `LAContext` while evaluation is in flight.
     private var activeContext: LAContext?
     /// Optional availability override used by deterministic unit tests.
@@ -163,13 +167,26 @@ final class LocalAuthSigningService: SigningServiceProtocol {
         keyStore: DeviceKeyStoring = DeviceKeyStore.defaultStore(),
         rpId: String = LocalAuthSigningService.defaultRPID,
         deviceId: String = LocalAuthSigningService.defaultDeviceID,
+        expectedKeyId: String? = nil,
         biometricsAvailabilityOverride: (() -> (available: Bool, reason: String?))? = nil
     ) {
         self.allowUnavailableFallback = allowUnavailableFallback
         self.keyStore = keyStore
         self.rpId = rpId
         self.deviceId = deviceId
+        self.expectedKeyId = expectedKeyId
         self.biometricsAvailabilityOverride = biometricsAvailabilityOverride
+    }
+
+    func withPairing(deviceId: String, rpId: String, expectedKeyId: String? = nil) -> LocalAuthSigningService {
+        LocalAuthSigningService(
+            allowUnavailableFallback: allowUnavailableFallback,
+            keyStore: keyStore,
+            rpId: rpId,
+            deviceId: deviceId,
+            expectedKeyId: expectedKeyId,
+            biometricsAvailabilityOverride: biometricsAvailabilityOverride
+        )
     }
 
     static let fallbackAuthMethodLabel = "無生物辨識（模擬／測試 fallback）"
@@ -266,6 +283,9 @@ final class LocalAuthSigningService: SigningServiceProtocol {
         }
 
         let keyInfo = try keyStore.loadExistingKeyInfo()
+        if let expectedKeyId, !expectedKeyId.isEmpty, keyInfo.keyID != expectedKeyId {
+            throw SigningError.keyIdMismatch(expected: expectedKeyId, actual: keyInfo.keyID)
+        }
         let decisionUUID = UUID()
         let signedAtDate = Date()
         let signedAtRFC3339 = DecisionCanonicalPayload.formatRFC3339UTCSeconds(signedAtDate)

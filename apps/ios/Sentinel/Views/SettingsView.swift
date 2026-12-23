@@ -25,22 +25,117 @@ struct SettingsView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
+                    .accessibilityIdentifier("endpointTextField")
 
-                Button {
-                    let trimmed = appState.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if trimmed.isEmpty {
-                        pairingMessage = "請先輸入 self-hosted Sentinel endpoint URL。"
-                    } else {
-                        pairingMessage = "Secure Enclave 簽章層已實作（未配對前維持 fail-closed）；配對 UI 與 live /api/v1/pairing/* HTTP 流程將於後續 PR 串接至 \(trimmed)。"
+                LabeledContent("配對狀態") {
+                    Text(pairingStatusLabel)
+                        .foregroundStyle(pairingStatusColor)
+                        .accessibilityIdentifier("pairingStatusText")
+                }
+
+                if let record = appState.activeEnrollmentRecord {
+                    LabeledContent("Device ID") {
+                        Text(record.deviceId)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(SentinelShellPalette.primaryText)
+                            .accessibilityIdentifier("pairedDeviceIdText")
                     }
-                } label: {
-                    Label("配對（Well-known → Passkey + Key + APNs）[STUB]", systemImage: "link.badge.plus")
+                    LabeledContent("RP ID") {
+                        Text(record.rpId)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(SentinelShellPalette.secondaryText)
+                    }
+                }
+
+                if !appState.canUnpair && !appState.needsLocalCleanup {
+                    Button {
+                        let trimmed = appState.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmed.isEmpty {
+                            pairingMessage = "請先輸入 self-hosted Sentinel endpoint URL。"
+                            return
+                        }
+                        pairingMessage = "正在連線至 \(trimmed) 執行配對…"
+                        Task {
+                            await appState.pairDevice()
+                            switch appState.pairingState {
+                            case .paired(let record):
+                                pairingMessage = "已成功配對裝置 \(record.deviceId)（RP: \(record.rpId)）。"
+                            case .failed(let message):
+                                pairingMessage = "配對失敗：\(message)"
+                            case .pendingRevoke(_, let reason):
+                                pairingMessage = reason
+                            case .pendingLocalCleanup(_, let reason):
+                                pairingMessage = reason
+                            case .pairing:
+                                pairingMessage = "配對中…"
+                            case .unpaired:
+                                pairingMessage = nil
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if case .pairing = appState.pairingState {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "link.badge.plus")
+                            }
+                            Text("配對裝置（Pair Device）")
+                        }
+                    }
+                    .disabled(appState.pairingState == .pairing)
+                    .accessibilityIdentifier("pairDeviceButton")
+                } else if appState.canUnpair {
+                    Text("若要重新配對，請先解除目前裝置配對（避免覆寫使用中的裝置金鑰）。")
+                        .font(.caption)
+                        .foregroundStyle(SentinelShellPalette.secondaryText)
+                }
+
+                if case .pendingRevoke(_, let reason) = appState.pairingState {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("pendingRevokeReasonText")
+                }
+
+                if case .pendingLocalCleanup(_, let reason) = appState.pairingState {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("pendingLocalCleanupReasonText")
+                }
+
+                if appState.canUnpair {
+                    Button(role: .destructive) {
+                        Task {
+                            await appState.unpairDevice()
+                            pairingMessage = appState.statusBanner
+                        }
+                    } label: {
+                        Label(
+                            appState.pendingRevokeRecord == nil ? "解除配對（Unpair Device）" : "重試解除配對（Retry Unpair）",
+                            systemImage: "link.badge.minus"
+                        )
+                    }
+                    .accessibilityIdentifier("unpairDeviceButton")
+                }
+
+                if appState.needsLocalCleanup {
+                    Button(role: .destructive) {
+                        Task {
+                            await appState.clearOrphanLocalKey()
+                            pairingMessage = appState.statusBanner
+                        }
+                    } label: {
+                        Label("清除本機金鑰（Clear Local Key）", systemImage: "trash")
+                    }
+                    .accessibilityIdentifier("clearOrphanKeyButton")
                 }
 
                 if let pairingMessage {
                     Text(pairingMessage)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(SentinelShellPalette.secondaryText)
                 }
             }
             .listRowBackground(SentinelShellPalette.surface)
@@ -117,15 +212,15 @@ struct SettingsView: View {
 
             Section("5. 兩層身分狀態（Two-Layer Identity）") {
                 LabeledContent("裝置層（Tailnet direct-bind）") {
-                    Text(appState.identityStatus.deviceLayerTailnetConnected ? "已連線" : "未連線 [STUB]")
-                        .foregroundStyle(.secondary)
+                    Text(appState.identityStatus.deviceLayerTailnetConnected ? "已配對" : "未配對")
+                        .foregroundStyle(appState.identityStatus.deviceLayerTailnetConnected ? .green : .secondary)
                 }
                 LabeledContent("Secure Enclave 裝置金鑰") {
                     Text(appState.identityStatus.deviceLayerEnrolledKey ? "已註冊" : "未註冊（需配對）")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(appState.identityStatus.deviceLayerEnrolledKey ? .green : .orange)
                 }
                 LabeledContent("機主在場層（Passkey）") {
-                    Text(appState.identityStatus.ownerPresencePasskeyEnrolled ? "已註冊" : "未註冊 [STUB]")
+                    Text(appState.identityStatus.ownerPresencePasskeyEnrolled ? "已註冊" : "未註冊 [FOLLOW-UP]")
                         .foregroundStyle(.secondary)
                 }
                 LabeledContent("機主在場層（Face ID）") {
@@ -133,21 +228,18 @@ struct SettingsView: View {
                         .foregroundStyle(.green)
                 }
                 LabeledContent("APNs Push Token") {
-                    Text(appState.apnsService.currentTokenHex ?? "未註冊 [STUB]")
+                    Text(appState.apnsService.currentTokenHex ?? "未註冊 [FOLLOW-UP]")
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                 }
             }
             .listRowBackground(SentinelShellPalette.surface)
 
-            Section("原況標示（Real vs Stub）") {
-                Text("REAL：Bundle 設定、UserDefaults 持久化、WKWebView 2-method bridge、Style A/B 即時切換、Face ID LocalAuthentication、本機決定紀錄。")
+            Section("原況標示（Real vs Follow-up）") {
+                Text("REAL：Bundle 設定、UserDefaults 持久化、WKWebView 2-method bridge、Style A/B 即時切換、Face ID LocalAuthentication、Secure Enclave P-256 金鑰與 ECDSA-DER 簽章、live /api/v1/pairing/* PoP 配對客戶端、本機決定紀錄。")
                     .font(.caption)
                     .foregroundStyle(.green)
-                Text("STORE-READY（待配對 UI 串接）：Secure Enclave P-256 金鑰與 ECDSA-DER 簽章層已實作（目前未配對維持 fail-closed）。")
-                    .font(.caption)
-                    .foregroundStyle(.yellow)
-                Text("STUB：Passkey WebAuthn、配對 HTTP 流程、APNs 推播註冊/接收、live Sentinel / WebSocket 連線、全文/diff API。")
+                Text("FOLLOW-UP：Passkey WebAuthn attestation、APNs .p8 推播註冊/接收、live Sentinel / WebSocket 事件串流與全文/diff API。")
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
@@ -159,5 +251,37 @@ struct SettingsView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
+    }
+
+    private var pairingStatusLabel: String {
+        switch appState.pairingState {
+        case .unpaired:
+            return "未配對"
+        case .pairing:
+            return "配對中…"
+        case .paired:
+            return "已配對"
+        case .pendingRevoke:
+            return "待撤銷"
+        case .pendingLocalCleanup:
+            return "待清除金鑰"
+        case .failed:
+            return "配對失敗"
+        }
+    }
+
+    private var pairingStatusColor: Color {
+        switch appState.pairingState {
+        case .unpaired:
+            return SentinelShellPalette.secondaryText
+        case .pairing:
+            return .yellow
+        case .paired:
+            return .green
+        case .pendingRevoke, .pendingLocalCleanup:
+            return .orange
+        case .failed:
+            return .red
+        }
     }
 }
