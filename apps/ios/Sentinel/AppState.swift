@@ -1,8 +1,24 @@
 import Foundation
 import Combine
 
+/// Persisted metadata for a paired Sentinel device enrollment.
+struct PairingRecord: Equatable {
+    let deviceId: String
+    let rpId: String
+    let keyId: String?
+    let pairedAt: Date
+}
+
+/// Live pairing lifecycle state shown in `SettingsView`.
+enum PairingState: Equatable {
+    case unpaired
+    case pairing
+    case paired(PairingRecord)
+    case failed(String)
+}
+
 /// Central observable state for the Sentinel iOS hybrid prototype.
-/// Persists settings (`endpoint`, `themeId`, `connectionMode`) in `UserDefaults`
+/// Persists settings (`endpoint`, `themeId`, `connectionMode`) and pairing metadata in `UserDefaults`,
 /// and signed decision history via `OfflineDecisionQueue`.
 @MainActor
 final class AppState: ObservableObject {
@@ -12,6 +28,10 @@ final class AppState: ObservableObject {
         static let connectionMode = "sentinel.connection_mode"
         static let swapSwipeDirection = "sentinel.swap_swipe_direction"
         static let faceIDPolicy = "sentinel.faceid_policy"
+        static let pairedDeviceID = "sentinel.paired_device_id"
+        static let pairedRPID = "sentinel.paired_rp_id"
+        static let pairedKeyID = "sentinel.paired_key_id"
+        static let pairedAt = "sentinel.paired_at"
     }
 
     @Published var isAuthenticated: Bool = false
@@ -19,6 +39,7 @@ final class AppState: ObservableObject {
     @Published private(set) var statusBanner: String?
     @Published private(set) var statusBannerIsError: Bool = false
     @Published var selectedEventForDetail: GateEvent?
+    @Published private(set) var pairingState: PairingState = .unpaired
 
     @Published var endpoint: String {
         didSet { userDefaults.set(endpoint, forKey: DefaultsKeys.endpoint) }
@@ -51,20 +72,30 @@ final class AppState: ObservableObject {
         ownerPresenceFaceIDReady: true
     )
 
-    let signingService: SigningServiceProtocol
+    private(set) var signingService: SigningServiceProtocol
+    let pairingClient: PairingClientProtocol
     let apnsService: APNsServiceProtocol
     let decisionQueue: OfflineDecisionQueue
     private let userDefaults: UserDefaults
     private var simulatedCounter = 1
     private var bannerDismissTask: Task<Void, Never>?
 
+    var pairedRecord: PairingRecord? {
+        if case .paired(let record) = pairingState {
+            return record
+        }
+        return nil
+    }
+
     init(
         signingService: SigningServiceProtocol = LocalAuthSigningService(),
+        pairingClient: PairingClientProtocol = PairingClient(),
         apnsService: APNsServiceProtocol = MockAPNsService(),
         decisionQueue: OfflineDecisionQueue = OfflineDecisionQueue(),
         userDefaults: UserDefaults = .standard
     ) {
         self.signingService = signingService
+        self.pairingClient = pairingClient
         self.apnsService = apnsService
         self.decisionQueue = decisionQueue
         self.userDefaults = userDefaults
@@ -90,6 +121,23 @@ final class AppState: ObservableObject {
             self.faceIDPolicy = .default
         }
 
+        if let savedDeviceId = userDefaults.string(forKey: DefaultsKeys.pairedDeviceID),
+           !savedDeviceId.isEmpty,
+           savedDeviceId != LocalAuthSigningService.unpairedDeviceID,
+           let savedRPId = userDefaults.string(forKey: DefaultsKeys.pairedRPID),
+           !savedRPId.isEmpty {
+            let savedKeyId = userDefaults.string(forKey: DefaultsKeys.pairedKeyID)
+            let savedTimestamp = userDefaults.object(forKey: DefaultsKeys.pairedAt) as? TimeInterval
+            let pairedAt = savedTimestamp.map(Date.init(timeIntervalSince1970:)) ?? Date()
+            let record = PairingRecord(deviceId: savedDeviceId, rpId: savedRPId, keyId: savedKeyId, pairedAt: pairedAt)
+            self.pairingState = .paired(record)
+            self.identityStatus.deviceLayerEnrolledKey = true
+            self.identityStatus.deviceLayerTailnetConnected = true
+            if let localSigning = signingService as? LocalAuthSigningService, !localSigning.isPaired {
+                self.signingService = localSigning.withPairing(deviceId: savedDeviceId, rpId: savedRPId)
+            }
+        }
+
         self.events = Self.sampleEvents()
         self.decisionHistory = (try? decisionQueue.load().reversed()) ?? []
 
@@ -98,6 +146,77 @@ final class AppState: ObservableObject {
                 self?.openEvent(id: eventId)
             }
         }
+    }
+
+    func pairDevice(deviceName: String? = nil) async {
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            pairingState = .failed("請先輸入 self-hosted Sentinel endpoint URL。")
+            return
+        }
+
+        pairingState = .pairing
+        do {
+            let result = try await pairingClient.pair(endpoint: trimmed, deviceName: deviceName)
+            let record = PairingRecord(
+                deviceId: result.profile.deviceId,
+                rpId: result.rpId,
+                keyId: result.profile.keyId,
+                pairedAt: result.pairedAt
+            )
+            persistPairingRecord(record)
+            if let localSigning = signingService as? LocalAuthSigningService {
+                signingService = localSigning.withPairing(deviceId: record.deviceId, rpId: record.rpId)
+            }
+            pairingState = .paired(record)
+            identityStatus.deviceLayerEnrolledKey = true
+            identityStatus.deviceLayerTailnetConnected = true
+            setStatusBanner("已完成配對：\(record.deviceId)", isError: false)
+        } catch {
+            // Fail-closed: keep local pairing state unchanged if enrollment fails.
+            let message = error.localizedDescription
+            pairingState = .failed(message)
+            setStatusBanner("配對失敗：\(message)", isError: true)
+        }
+    }
+
+    func unpairDevice() async {
+        let existingDeviceId = pairedRecord?.deviceId ?? userDefaults.string(forKey: DefaultsKeys.pairedDeviceID)
+        let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Best-effort remote revoke; local state always resets to fail-closed unpaired.
+        if let deviceId = existingDeviceId,
+           !deviceId.isEmpty,
+           deviceId != LocalAuthSigningService.unpairedDeviceID,
+           !trimmedEndpoint.isEmpty {
+            try? await pairingClient.revokeDevice(endpoint: trimmedEndpoint, deviceId: deviceId)
+        }
+
+        clearPairingRecord()
+        if let localSigning = signingService as? LocalAuthSigningService {
+            signingService = localSigning.withPairing(
+                deviceId: LocalAuthSigningService.unpairedDeviceID,
+                rpId: LocalAuthSigningService.defaultRPID
+            )
+        }
+        pairingState = .unpaired
+        identityStatus.deviceLayerEnrolledKey = false
+        identityStatus.deviceLayerTailnetConnected = false
+        setStatusBanner("已解除裝置配對並恢復未配對狀態", isError: false)
+    }
+
+    private func persistPairingRecord(_ record: PairingRecord) {
+        userDefaults.set(record.deviceId, forKey: DefaultsKeys.pairedDeviceID)
+        userDefaults.set(record.rpId, forKey: DefaultsKeys.pairedRPID)
+        userDefaults.set(record.keyId, forKey: DefaultsKeys.pairedKeyID)
+        userDefaults.set(record.pairedAt.timeIntervalSince1970, forKey: DefaultsKeys.pairedAt)
+    }
+
+    private func clearPairingRecord() {
+        userDefaults.removeObject(forKey: DefaultsKeys.pairedDeviceID)
+        userDefaults.removeObject(forKey: DefaultsKeys.pairedRPID)
+        userDefaults.removeObject(forKey: DefaultsKeys.pairedKeyID)
+        userDefaults.removeObject(forKey: DefaultsKeys.pairedAt)
     }
 
     static func sampleEvents() -> [GateEvent] {

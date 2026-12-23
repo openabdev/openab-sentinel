@@ -172,6 +172,16 @@ final class LocalAuthSigningService: SigningServiceProtocol {
         self.biometricsAvailabilityOverride = biometricsAvailabilityOverride
     }
 
+    func withPairing(deviceId: String, rpId: String) -> LocalAuthSigningService {
+        LocalAuthSigningService(
+            allowUnavailableFallback: allowUnavailableFallback,
+            keyStore: keyStore,
+            rpId: rpId,
+            deviceId: deviceId,
+            biometricsAvailabilityOverride: biometricsAvailabilityOverride
+        )
+    }
+
     static let fallbackAuthMethodLabel = "無生物辨識（模擬／測試 fallback）"
     static let policyBypassAuthMethodLabel = "免驗證（依使用者政策）"
     static let rejectBypassAuthMethodLabel = "免驗證（駁回操作）"
