@@ -42,6 +42,15 @@ struct SettingsView: View {
                 Text("切換後立即透過 bridge 通知 WKWebView 重新渲染。預設為 Style B「動作領銜」。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                Toggle("交換左右滑動方向", isOn: $appState.swapSwipeDirection)
+                Text(
+                    appState.swapSwipeDirection
+                        ? "目前：右滑 = 准 (Go) · 左滑 = 駁 (No Go)"
+                        : "目前（預設）：左滑 = 准 (Go) · 右滑 = 駁 (No Go)"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
 
             Section("3. 連線模式（背景皆由 APNs 喚醒）") {

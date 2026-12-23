@@ -10,6 +10,7 @@ final class AppState: ObservableObject {
         static let endpoint = "sentinel.endpoint"
         static let themeID = "sentinel.theme_id"
         static let connectionMode = "sentinel.connection_mode"
+        static let swapSwipeDirection = "sentinel.swap_swipe_direction"
     }
 
     @Published var isAuthenticated: Bool = false
@@ -27,6 +28,12 @@ final class AppState: ObservableObject {
 
     @Published var connectionMode: ConnectionMode {
         didSet { userDefaults.set(connectionMode.rawValue, forKey: DefaultsKeys.connectionMode) }
+    }
+
+    /// `false` (default): Left swipe = Go (`准` / approve), Right swipe = No Go (`駁` / reject).
+    /// `true`: Right swipe = Go (`准` / approve), Left swipe = No Go (`駁` / reject).
+    @Published var swapSwipeDirection: Bool {
+        didSet { userDefaults.set(swapSwipeDirection, forKey: DefaultsKeys.swapSwipeDirection) }
     }
 
     @Published var events: [GateEvent] = []
@@ -68,8 +75,9 @@ final class AppState: ObservableObject {
         } else {
             self.connectionMode = .default
         }
+        self.swapSwipeDirection = userDefaults.bool(forKey: DefaultsKeys.swapSwipeDirection)
 
-        self.events = [Self.samplePrimaryEvent()]
+        self.events = Self.sampleEvents()
         self.decisionHistory = (try? decisionQueue.load().reversed()) ?? []
 
         self.apnsService.onOpenEvent = { [weak self] eventId in
@@ -77,6 +85,38 @@ final class AppState: ObservableObject {
                 self?.openEvent(id: eventId)
             }
         }
+    }
+
+    static func sampleEvents() -> [GateEvent] {
+        [
+            samplePrimaryEvent(),
+            GateEvent(
+                id: "evt_proto_1731",
+                caller: "agent-runner",
+                target: "openab-sentinel",
+                action: "開 PR",
+                title: "新增測試憑證範例設定（紅色鎖定）",
+                reason: "偵測到疑似憑證特徵，禁止直接滑動或點擊核准，須先檢視詳情。",
+                bodyRef: "stub://events/evt_proto_1731/body",
+                scan: [
+                    .init(category: "credential_pattern", count: 1)
+                ],
+                risk: .red,
+                expiry: Date().addingTimeInterval(1800)
+            ),
+            GateEvent(
+                id: "evt_proto_1732",
+                caller: "ttmuse",
+                target: "openab",
+                action: "編輯 issue",
+                title: "更新每週例行檢查清單",
+                reason: "例行文件整理，未偵測到任何敏感項目。",
+                bodyRef: "stub://events/evt_proto_1732/body",
+                scan: [],
+                risk: .none,
+                expiry: Date().addingTimeInterval(5400)
+            )
+        ]
     }
 
     static func samplePrimaryEvent() -> GateEvent {

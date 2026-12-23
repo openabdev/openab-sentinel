@@ -203,6 +203,96 @@
   body[data-theme="style-b"] .sg-status.none { color: #86efac; }
   body[data-theme="style-b"] .sg-status.none .sg-status-dot { background: var(--green); }
 
+  /* Swipeable card deck */
+  .deck-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11px;
+    color: var(--muted);
+    margin: 0 2px 10px 2px;
+  }
+  .card-deck {
+    position: relative;
+    width: 100%;
+    min-height: 430px;
+    padding-bottom: 24px;
+  }
+  .card-deck .deck-card {
+    position: relative;
+    margin-bottom: 0;
+    touch-action: pan-y;
+    user-select: none;
+    -webkit-user-select: none;
+    will-change: transform, opacity;
+    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease;
+  }
+  .card-deck .deck-card.is-top {
+    z-index: 3;
+    cursor: grab;
+  }
+  .card-deck .deck-card.is-top.dragging {
+    transition: none;
+    cursor: grabbing;
+  }
+  .card-deck .deck-card.is-next {
+    position: absolute;
+    inset: 0 0 auto 0;
+    z-index: 2;
+    transform: translate3d(0, 12px, 0) scale(0.96);
+    opacity: 0.68;
+    pointer-events: none;
+  }
+  .card-deck .deck-card.is-back {
+    position: absolute;
+    inset: 0 0 auto 0;
+    z-index: 1;
+    transform: translate3d(0, 22px, 0) scale(0.92);
+    opacity: 0.38;
+    pointer-events: none;
+  }
+  .swipe-stamp {
+    position: absolute;
+    top: 18px;
+    padding: 4px 12px;
+    border-radius: 8px;
+    font-size: 16px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    opacity: 0;
+    pointer-events: none;
+    z-index: 10;
+    transition: opacity 0.1s ease;
+  }
+  .swipe-stamp.approve {
+    left: 16px;
+    color: #86efac;
+    border: 2px solid var(--approve);
+    background: rgba(22, 163, 74, 0.22);
+    transform: rotate(-8deg);
+  }
+  .swipe-stamp.reject {
+    right: 16px;
+    color: #fca5a5;
+    border: 2px solid var(--reject);
+    background: rgba(220, 38, 38, 0.22);
+    transform: rotate(8deg);
+  }
+  .swipe-stamp.locked {
+    left: 16px;
+    color: #fcd34d;
+    border: 2px solid var(--orange);
+    background: rgba(245, 158, 11, 0.22);
+    transform: rotate(-4deg);
+  }
+  .swipe-feedback {
+    font-size: 12px;
+    color: #fca5a5;
+    text-align: center;
+    min-height: 16px;
+    margin-top: 8px;
+  }
+
   /* Style A: Title-first */
   body[data-theme="style-a"] .card {
     background: linear-gradient(180deg, #1b202b 0%, #151820 100%);
@@ -330,7 +420,8 @@
 
   let state = {
     theme: 'style-b',
-    events: []
+    events: [],
+    swapSwipeDirection: false // false (default): Left=approve (Go), Right=reject (No Go)
   };
 
   function escapeHtml(value) {
@@ -399,10 +490,29 @@
     return '未偵測到敏感項目';
   }
 
-  function renderCard(event) {
+  function swipeDirectionMap() {
+    // Default (false): Left = approve (Go), Right = reject (No Go)
+    // Swapped (true):  Right = approve (Go), Left = reject (No Go)
+    return state.swapSwipeDirection
+      ? { left: 'reject', right: 'approve' }
+      : { left: 'approve', right: 'reject' };
+  }
+
+  function renderCard(event, deckClass = 'is-top') {
     const locked = event.risk === 'red';
+    const dirMap = swipeDirectionMap();
+    const leftIsLocked = locked && dirMap.left === 'approve';
+    const rightIsLocked = locked && dirMap.right === 'approve';
+    const leftClass = leftIsLocked ? 'locked' : dirMap.left;
+    const rightClass = rightIsLocked ? 'locked' : dirMap.right;
+    const leftText = leftIsLocked ? '高風險鎖定' : (dirMap.left === 'approve' ? '准' : '駁');
+    const rightText = rightIsLocked ? '高風險鎖定' : (dirMap.right === 'approve' ? '准' : '駁');
+    const stampHtml = `
+      <div class="swipe-stamp ${leftClass}" data-stamp="left">${leftText}</div>
+      <div class="swipe-stamp ${rightClass}" data-stamp="right">${rightText}</div>
+    `;
     const actionsHtml = `
-      ${locked ? '<div class="lock-note">偵測到高風險項目，須先檢視詳情或改稿重送（原型仍保留「駁」與「看全文」）。</div>' : ''}
+      ${locked ? '<div class="lock-note">偵測到高風險項目，須先檢視詳情或改稿重送（原型仍保留「駁」與「看詳情」）。</div>' : ''}
       <div class="actions">
         <button class="btn-approve" ${locked ? 'disabled' : ''} onclick="sendSignDecision('${escapeHtml(event.id)}', 'approve')">准</button>
         <button class="btn-reject" onclick="sendSignDecision('${escapeHtml(event.id)}', 'reject')">駁</button>
@@ -413,7 +523,8 @@
     if (state.theme === 'style-a') {
       // Style A: Title-first layout
       return `
-        <article class="card risk-${escapeHtml(event.risk)}">
+        <article class="card deck-card ${deckClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}">
+          ${stampHtml}
           <div class="header-row">
             <span class="meta-line" style="margin:0;">標題領銜 · ${escapeHtml(event.id)}</span>
             <span class="risk-badge ${escapeHtml(event.risk)}">${riskLabel(event.risk)}</span>
@@ -437,7 +548,8 @@
     const repoVisibility = event.visibility || '公開 repo';
     const actionHeadline = String(event.action ?? '').toUpperCase();
     return `
-      <article class="card risk-${escapeHtml(event.risk)}">
+      <article class="card deck-card ${deckClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}">
+        ${stampHtml}
         <div class="sg-topbar">
           <span class="sg-brand">Sentinel Gate</span>
           <span class="caller-row">${callerSvg}<span>${escapeHtml(event.caller)}</span></span>
@@ -459,6 +571,151 @@
     `;
   }
 
+  function attachSwipeHandlers(cardEl) {
+    if (!cardEl) return;
+    const eventId = cardEl.getAttribute('data-event-id');
+    const isLocked = cardEl.getAttribute('data-risk') === 'red';
+    const rightStamp = cardEl.querySelector('[data-stamp="right"]');
+    const leftStamp = cardEl.querySelector('[data-stamp="left"]');
+    const feedback = document.getElementById('swipeFeedback');
+
+    let startX = 0;
+    let startY = 0;
+    let dx = 0;
+    let isDragging = false;
+    let axisLocked = null;
+    let activePointerId = null;
+
+    function resetVisuals() {
+      cardEl.classList.remove('dragging');
+      cardEl.style.transform = '';
+      cardEl.style.opacity = '';
+      if (rightStamp) rightStamp.style.opacity = '0';
+      if (leftStamp) leftStamp.style.opacity = '0';
+    }
+
+    function onStart(x, y, target, pointerId) {
+      if (target && target.closest('button')) return;
+      startX = x;
+      startY = y;
+      dx = 0;
+      axisLocked = null;
+      isDragging = true;
+      activePointerId = pointerId ?? null;
+      if (feedback) feedback.textContent = '';
+    }
+
+    function onMove(x, y, preventDefaultFn) {
+      if (!isDragging) return;
+      const deltaX = x - startX;
+      const deltaY = y - startY;
+
+      if (!axisLocked) {
+        if (Math.abs(deltaX) > 8 && Math.abs(deltaX) > Math.abs(deltaY)) {
+          axisLocked = 'x';
+          cardEl.classList.add('dragging');
+        } else if (Math.abs(deltaY) > 10) {
+          isDragging = false;
+          resetVisuals();
+          return;
+        } else {
+          return;
+        }
+      }
+
+      if (axisLocked === 'x' && preventDefaultFn) preventDefaultFn();
+
+      const dirMap = swipeDirectionMap();
+      const tryingLockedApprove = isLocked && (
+        (deltaX < 0 && dirMap.left === 'approve') ||
+        (deltaX > 0 && dirMap.right === 'approve')
+      );
+
+      if (tryingLockedApprove) {
+        // Red card cannot be swiped toward the approve direction: clamp tightly & show locked stamp.
+        const sign = deltaX < 0 ? -1 : 1;
+        dx = sign * Math.min(Math.abs(deltaX) * 0.22, 36);
+        cardEl.style.transform = `translate3d(${dx}px, 0, 0) rotate(${dx * 0.04}deg)`;
+        if (deltaX < 0) {
+          if (leftStamp) leftStamp.style.opacity = String(Math.min(1, Math.abs(deltaX) / 48));
+          if (rightStamp) rightStamp.style.opacity = '0';
+        } else {
+          if (rightStamp) rightStamp.style.opacity = String(Math.min(1, Math.abs(deltaX) / 48));
+          if (leftStamp) leftStamp.style.opacity = '0';
+        }
+        return;
+      }
+
+      dx = deltaX;
+      const rotate = dx * 0.035;
+      cardEl.style.transform = `translate3d(${dx}px, 0, 0) rotate(${rotate}deg)`;
+      if (dx > 0) {
+        if (rightStamp) rightStamp.style.opacity = String(Math.min(1, Math.max(0, (dx - 16) / 70)));
+        if (leftStamp) leftStamp.style.opacity = '0';
+      } else {
+        if (leftStamp) leftStamp.style.opacity = String(Math.min(1, Math.max(0, (-dx - 16) / 70)));
+        if (rightStamp) rightStamp.style.opacity = '0';
+      }
+    }
+
+    function onEnd() {
+      if (!isDragging) return;
+      isDragging = false;
+      activePointerId = null;
+
+      if (axisLocked !== 'x') {
+        resetVisuals();
+        return;
+      }
+
+      const dirMap = swipeDirectionMap();
+      const tryingLockedApprove = isLocked && (
+        (dx < 0 && dirMap.left === 'approve') ||
+        (dx > 0 && dirMap.right === 'approve')
+      );
+
+      if (tryingLockedApprove) {
+        resetVisuals();
+        if (feedback) feedback.textContent = '高風險卡片已鎖定，禁止滑動核准，請先點「看詳情」。';
+        return;
+      }
+
+      const threshold = Math.max(85, cardEl.offsetWidth * 0.26);
+
+      if (dx >= threshold) {
+        cardEl.classList.remove('dragging');
+        cardEl.style.transform = 'translate3d(125%, 0, 0) rotate(14deg)';
+        cardEl.style.opacity = '0';
+        setTimeout(() => sendSignDecision(eventId, dirMap.right), 180);
+        return;
+      }
+
+      if (dx <= -threshold) {
+        cardEl.classList.remove('dragging');
+        cardEl.style.transform = 'translate3d(-125%, 0, 0) rotate(-14deg)';
+        cardEl.style.opacity = '0';
+        setTimeout(() => sendSignDecision(eventId, dirMap.left), 180);
+        return;
+      }
+
+      resetVisuals();
+    }
+
+    cardEl.addEventListener('pointerdown', (e) => {
+      if (activePointerId !== null) return;
+      onStart(e.clientX, e.clientY, e.target, e.pointerId);
+    });
+    window.addEventListener('pointermove', (e) => {
+      if (activePointerId !== null && e.pointerId !== activePointerId) return;
+      onMove(e.clientX, e.clientY, () => e.preventDefault());
+    });
+    window.addEventListener('pointerup', (e) => {
+      if (activePointerId !== null && e.pointerId !== activePointerId) return;
+      onEnd();
+    });
+    window.addEventListener('pointercancel', onEnd);
+  }
+
   function render() {
     document.body.setAttribute('data-theme', state.theme);
     const label = document.getElementById('themeLabel');
@@ -469,7 +726,24 @@
       container.innerHTML = '<div class="card"><div class="meta-line">目前沒有待決 Gate 事件。可點右上角「模擬事件」測試。</div></div>';
       return;
     }
-    container.innerHTML = state.events.map(renderCard).join('');
+    const visible = state.events.slice(0, 3);
+    const cardsHtml = visible.map((ev, idx) => {
+      const cls = idx === 0 ? 'is-top' : (idx === 1 ? 'is-next' : 'is-back');
+      return renderCard(ev, cls);
+    }).join('');
+    const hintText = state.swapSwipeDirection
+      ? '← 左滑駁回 · 右滑核准 →'
+      : '← 左滑核准 · 右滑駁回 →';
+    container.innerHTML = `
+      <div class="deck-meta">
+        <span>剩餘 ${state.events.length} 張待決卡片</span>
+        <span>${hintText}</span>
+      </div>
+      <div class="card-deck">${cardsHtml}</div>
+      <div class="swipe-feedback" id="swipeFeedback" role="status" aria-live="polite"></div>
+    `;
+    const topCard = container.querySelector('.deck-card.is-top');
+    attachSwipeHandlers(topCard);
   }
 
   window.SentinelApp = {
@@ -479,6 +753,10 @@
     },
     setEvents(events) {
       state.events = Array.isArray(events) ? events : [];
+      render();
+    },
+    setSwipeConfig(config) {
+      state.swapSwipeDirection = Boolean(config && config.swapSwipeDirection);
       render();
     }
   };

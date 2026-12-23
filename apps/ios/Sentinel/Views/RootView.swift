@@ -31,6 +31,7 @@ struct RootView: View {
                     SentinelWebView(
                         events: appState.events,
                         themeID: appState.themeID,
+                        swapSwipeDirection: appState.swapSwipeDirection,
                         onSignDecision: { request in
                             Task {
                                 await appState.signDecision(request: request)
@@ -157,6 +158,7 @@ private struct EventDetailStubView: View {
 struct SentinelWebView: UIViewRepresentable {
     let events: [GateEvent]
     let themeID: ThemeID
+    let swapSwipeDirection: Bool
     let onSignDecision: (SignDecisionRequest) -> Void
     let onOpenEvent: (OpenEventRequest) -> Void
     let onRejectMessage: (BridgeError, String) -> Void
@@ -183,6 +185,7 @@ struct SentinelWebView: UIViewRepresentable {
         webView.backgroundColor = UIColor(red: 15/255, green: 17/255, blue: 21/255, alpha: 1)
 
         context.coordinator.lastThemeID = themeID
+        context.coordinator.lastSwapSwipeDirection = swapSwipeDirection
         context.coordinator.lastEvents = events
 
         if let url = Bundle.main.url(forResource: "placeholder-card", withExtension: "html") {
@@ -195,6 +198,7 @@ struct SentinelWebView: UIViewRepresentable {
 
     func updateUIView(_ webView: WKWebView, context: Context) {
         context.coordinator.lastThemeID = themeID
+        context.coordinator.lastSwapSwipeDirection = swapSwipeDirection
         context.coordinator.lastEvents = events
         guard context.coordinator.didFinishLoading else { return }
         context.coordinator.pushState(to: webView)
@@ -212,6 +216,7 @@ struct SentinelWebView: UIViewRepresentable {
 
         var didFinishLoading = false
         var lastThemeID: ThemeID = .default
+        var lastSwapSwipeDirection = false
         var lastEvents: [GateEvent] = []
 
         private let encoder: JSONEncoder = {
@@ -243,6 +248,8 @@ struct SentinelWebView: UIViewRepresentable {
                 webView.evaluateJavaScript("window.SentinelApp && window.SentinelApp.setEvents(\(json));")
             }
             webView.evaluateJavaScript(SentinelBridge.applyThemeJavaScript(themeId: lastThemeID))
+            let swapped = lastSwapSwipeDirection ? "true" : "false"
+            webView.evaluateJavaScript("window.SentinelApp && window.SentinelApp.setSwipeConfig({ swapSwipeDirection: \(swapped) });")
         }
 
         func bridgeDidRequestSignDecision(_ request: SignDecisionRequest) {
