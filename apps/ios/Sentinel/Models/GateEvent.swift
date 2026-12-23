@@ -79,6 +79,62 @@ enum ThemeID: String, Codable, Equatable, CaseIterable, Identifiable {
     }
 }
 
+/// User-configurable Face ID verification policy for decision signing (openabdev/openab-sentinel#130).
+/// Risk tier comes from the existing deterministic pattern scan (`GateEvent.RiskLevel`):
+/// - `.none` (no hits) = low
+/// - `.orange` (infra hits) = medium
+/// - `.red` (credential hits or escalated orange density) = high
+enum FaceIDPolicy: String, Codable, Equatable, CaseIterable, Identifiable {
+    case all
+    case none
+    case mediumAndHigh
+    case highOnly
+
+    static let `default`: FaceIDPolicy = .highOnly
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .all: return "全部決策都需要"
+        case .none: return "全部都不需要"
+        case .mediumAndHigh: return "只有中高風險才需要"
+        case .highOnly: return "只有高風險才需要"
+        }
+    }
+
+    var detailDescription: String {
+        switch self {
+        case .all:
+            return "每一次核准／駁回都需要通過 Face ID 驗證後才簽署。"
+        case .none:
+            return "簽署決定時不要求 Face ID（仍保留登入解鎖與紅色卡片詳情頁鎖定規則）。"
+        case .mediumAndHigh:
+            return "中風險（橘燈 infra）與高風險（紅燈 credential）需要 Face ID；低風險（綠燈無命中）直接簽署。"
+        case .highOnly:
+            return "預設：僅高風險（紅燈）需要 Face ID；中／低風險直接簽署。"
+        }
+    }
+
+    /// Returns whether Face ID owner-presence verification is required before signing an event of the given risk tier.
+    func requiresFaceID(for risk: GateEvent.RiskLevel) -> Bool {
+        switch (self, risk) {
+        case (.all, .none), (.all, .orange), (.all, .red):
+            return true
+        case (.none, .none), (.none, .orange), (.none, .red):
+            return false
+        case (.mediumAndHigh, .none):
+            return false
+        case (.mediumAndHigh, .orange), (.mediumAndHigh, .red):
+            return true
+        case (.highOnly, .none), (.highOnly, .orange):
+            return false
+        case (.highOnly, .red):
+            return true
+        }
+    }
+}
+
 /// User-selectable connection mode.
 /// iOS kills background WebSockets, so both modes rely on APNs wake in the background.
 enum ConnectionMode: String, Codable, Equatable, CaseIterable, Identifiable {

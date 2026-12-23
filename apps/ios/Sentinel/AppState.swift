@@ -11,6 +11,7 @@ final class AppState: ObservableObject {
         static let themeID = "sentinel.theme_id"
         static let connectionMode = "sentinel.connection_mode"
         static let swapSwipeDirection = "sentinel.swap_swipe_direction"
+        static let faceIDPolicy = "sentinel.faceid_policy"
     }
 
     @Published var isAuthenticated: Bool = false
@@ -35,6 +36,10 @@ final class AppState: ObservableObject {
     /// `true`: Right swipe = Go (`准` / approve), Left swipe = No Go (`駁` / reject).
     @Published var swapSwipeDirection: Bool {
         didSet { userDefaults.set(swapSwipeDirection, forKey: DefaultsKeys.swapSwipeDirection) }
+    }
+
+    @Published var faceIDPolicy: FaceIDPolicy {
+        didSet { userDefaults.set(faceIDPolicy.rawValue, forKey: DefaultsKeys.faceIDPolicy) }
     }
 
     @Published var events: [GateEvent] = []
@@ -78,6 +83,12 @@ final class AppState: ObservableObject {
             self.connectionMode = .default
         }
         self.swapSwipeDirection = userDefaults.bool(forKey: DefaultsKeys.swapSwipeDirection)
+        if let rawPolicy = userDefaults.string(forKey: DefaultsKeys.faceIDPolicy),
+           let parsedPolicy = FaceIDPolicy(rawValue: rawPolicy) {
+            self.faceIDPolicy = parsedPolicy
+        } else {
+            self.faceIDPolicy = .default
+        }
 
         self.events = Self.sampleEvents()
         self.decisionHistory = (try? decisionQueue.load().reversed()) ?? []
@@ -177,10 +188,15 @@ final class AppState: ObservableObject {
     }
 
     func signDecision(request: SignDecisionRequest) async {
+        let eventRisk = events.first(where: { $0.id == request.eventId })?.risk
+            ?? (selectedEventForDetail?.id == request.eventId ? selectedEventForDetail?.risk : nil)
+            ?? .red // Fail-closed: unknown event risk defaults to high.
+        let requiresFaceID = faceIDPolicy.requiresFaceID(for: eventRisk)
         do {
             let signed = try await signingService.signDecision(
                 eventId: request.eventId,
-                decision: request.decision
+                decision: request.decision,
+                requireOwnerPresence: requiresFaceID
             )
             try decisionQueue.enqueue(signed)
             decisionHistory.insert(signed, at: 0)
@@ -205,7 +221,7 @@ final class AppState: ObservableObject {
                 reason: "此事件已處理或為 APNs deep-link 模擬占位項目。",
                 bodyRef: "stub://events/\(id)/body",
                 scan: [],
-                risk: .none,
+                risk: .red, // Fail-closed: unknown event IDs default to high risk.
                 expiry: Date()
             )
         }

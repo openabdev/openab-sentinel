@@ -53,7 +53,34 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
             }
 
-            Section("3. 連線模式（背景皆由 APNs 喚醒）") {
+            Section("3. Face ID 驗證") {
+                ForEach(FaceIDPolicy.allCases) { policy in
+                    Button {
+                        appState.faceIDPolicy = policy
+                    } label: {
+                        HStack {
+                            Text(policy.displayName)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            if appState.faceIDPolicy == policy {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(.tint)
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                    }
+                    .accessibilityIdentifier("faceIDPolicy_\(policy.rawValue)")
+                    .accessibilityLabel(policy.displayName)
+                    .accessibilityAddTraits(appState.faceIDPolicy == policy ? .isSelected : [])
+                }
+
+                Text(appState.faceIDPolicy.detailDescription)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("faceIDPolicyDescription")
+            }
+
+            Section("4. 連線模式（背景皆由 APNs 喚醒）") {
                 Picker("Connection Mode", selection: $appState.connectionMode) {
                     ForEach(ConnectionMode.allCases) { mode in
                         Text(mode.displayName).tag(mode)
@@ -66,7 +93,7 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section("4. 兩層身分狀態（Two-Layer Identity）") {
+            Section("5. 兩層身分狀態（Two-Layer Identity）") {
                 LabeledContent("裝置層（Tailnet direct-bind）") {
                     Text(appState.identityStatus.deviceLayerTailnetConnected ? "已連線" : "未連線 [STUB]")
                         .foregroundStyle(.secondary)

@@ -55,6 +55,7 @@ enum SigningError: LocalizedError, Equatable {
 protocol SigningServiceProtocol {
     func authenticateOwnerPresence(reason: String) async throws -> String
     func signDecision(eventId: String, decision: DecisionKind) async throws -> SignedDecision
+    func signDecision(eventId: String, decision: DecisionKind, requireOwnerPresence: Bool) async throws -> SignedDecision
 }
 
 /// Prototype signing service:
@@ -79,6 +80,7 @@ final class LocalAuthSigningService: SigningServiceProtocol {
     }
 
     static let fallbackAuthMethodLabel = "無生物辨識（模擬／測試 fallback）"
+    static let policyBypassAuthMethodLabel = "免驗證（依使用者政策）"
 
     func authenticateOwnerPresenceWithVerification(reason: String) async throws -> (method: String, verified: Bool) {
         if let override = biometricsAvailabilityOverride {
@@ -146,9 +148,22 @@ final class LocalAuthSigningService: SigningServiceProtocol {
     }
 
     func signDecision(eventId: String, decision: DecisionKind) async throws -> SignedDecision {
-        let auth = try await authenticateOwnerPresenceWithVerification(
-            reason: "Verify owner presence to \(decision.rawValue) \(eventId)"
-        )
+        try await signDecision(eventId: eventId, decision: decision, requireOwnerPresence: true)
+    }
+
+    func signDecision(
+        eventId: String,
+        decision: DecisionKind,
+        requireOwnerPresence: Bool
+    ) async throws -> SignedDecision {
+        let auth: (method: String, verified: Bool)
+        if requireOwnerPresence {
+            auth = try await authenticateOwnerPresenceWithVerification(
+                reason: "Verify owner presence to \(decision.rawValue) \(eventId)"
+            )
+        } else {
+            auth = (Self.policyBypassAuthMethodLabel, false)
+        }
         let payload = "\(eventId)|\(decision.rawValue)|\(keyID)"
         let signatureBase64 = "[stub key] " + Data(payload.utf8).base64EncodedString()
         return SignedDecision(
@@ -168,6 +183,7 @@ final class LocalAuthSigningService: SigningServiceProtocol {
 final class MockSigningService: SigningServiceProtocol {
     var shouldApprovePresence: Bool
     var enrolledKeyID: String?
+    private(set) var authenticateCallCount: Int = 0
 
     init(shouldApprovePresence: Bool = true, enrolledKeyID: String? = "[stub key] se-mock-01") {
         self.shouldApprovePresence = shouldApprovePresence
@@ -175,6 +191,7 @@ final class MockSigningService: SigningServiceProtocol {
     }
 
     func authenticateOwnerPresence(reason: String) async throws -> String {
+        authenticateCallCount += 1
         if shouldApprovePresence {
             return "Mock Face ID"
         }
@@ -182,10 +199,26 @@ final class MockSigningService: SigningServiceProtocol {
     }
 
     func signDecision(eventId: String, decision: DecisionKind) async throws -> SignedDecision {
+        try await signDecision(eventId: eventId, decision: decision, requireOwnerPresence: true)
+    }
+
+    func signDecision(
+        eventId: String,
+        decision: DecisionKind,
+        requireOwnerPresence: Bool
+    ) async throws -> SignedDecision {
         guard let keyID = enrolledKeyID else {
             throw SigningError.keyNotEnrolled
         }
-        let method = try await authenticateOwnerPresence(reason: "Sign \(decision.rawValue) for \(eventId)")
+        let method: String
+        let verified: Bool
+        if requireOwnerPresence {
+            method = try await authenticateOwnerPresence(reason: "Sign \(decision.rawValue) for \(eventId)")
+            verified = true
+        } else {
+            method = LocalAuthSigningService.policyBypassAuthMethodLabel
+            verified = false
+        }
         let payload = "\(eventId)|\(decision.rawValue)|\(keyID)"
         let signatureBase64 = "[stub key] " + Data(payload.utf8).base64EncodedString()
         return SignedDecision(
@@ -195,7 +228,7 @@ final class MockSigningService: SigningServiceProtocol {
             signedAt: Date(),
             keyID: keyID,
             signatureBase64: signatureBase64,
-            ownerPresenceVerified: true,
+            ownerPresenceVerified: verified,
             authMethodLabel: method
         )
     }
