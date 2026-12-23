@@ -1,6 +1,6 @@
 import Foundation
 
-/// Structured Gate Event schema matching openabdev/openab-sentinel#126.
+/// Structured Gate Event schema matching openabdev/openab-sentinel#126 and frozen #135 contract.
 /// Policy engine and pattern scanner operate strictly on this structured model;
 /// presentation (SPA via `libnearpush`) only renders it according to `ThemeID`.
 struct GateEvent: Codable, Equatable, Identifiable {
@@ -11,14 +11,29 @@ struct GateEvent: Codable, Equatable, Identifiable {
     let title: String
     let reason: String
     let bodyRef: String?
-    let scan: [ScanHit]
+    let scan: ScanSummary
     let risk: RiskLevel
     let expiry: Date
 
-    /// Pattern scan hit summary: strictly `category × count`, never raw matched values.
-    struct ScanHit: Codable, Equatable {
-        let category: String
-        let count: Int
+    /// Pattern scan summary matching frozen #135 contract:
+    /// `{ "hits": { "<category>": <count> }, "escalated": <bool> }`.
+    /// Strictly `category -> count`, never raw matched values.
+    struct ScanSummary: Codable, Equatable {
+        let hits: [String: Int]
+        let escalated: Bool
+
+        init(hits: [String: Int] = [:], escalated: Bool = false) {
+            self.hits = hits
+            self.escalated = escalated
+        }
+
+        var isEmpty: Bool {
+            hits.isEmpty
+        }
+
+        var sortedHits: [(category: String, count: Int)] {
+            hits.sorted { $0.key < $1.key }.map { (category: $0.key, count: $0.value) }
+        }
     }
 
     enum RiskLevel: String, Codable, Equatable, CaseIterable {
@@ -52,10 +67,10 @@ struct GateEvent: Codable, Equatable, Identifiable {
     }
 }
 
-/// Allowed owner decisions for `signDecision(eventId, decision)`.
+/// Allowed owner decisions for `signDecision(eventId, decision)` matching frozen #135 wire enum.
 enum DecisionKind: String, Codable, Equatable, CaseIterable {
-    case approve
-    case reject
+    case approve = "approve"
+    case deny = "deny"
 }
 
 /// Theme IDs owned by `libnearpush`; native shell only stores and forwards the ID.
@@ -84,6 +99,7 @@ enum ThemeID: String, Codable, Equatable, CaseIterable, Identifiable {
 /// - `.none` (no hits) = low
 /// - `.orange` (infra hits) = medium
 /// - `.red` (credential hits or escalated orange density) = high
+/// Policy applies to `approve` decisions only; `deny` never requires Face ID.
 enum FaceIDPolicy: String, Codable, Equatable, CaseIterable, Identifiable {
     case all
     case none
@@ -116,7 +132,7 @@ enum FaceIDPolicy: String, Codable, Equatable, CaseIterable, Identifiable {
         }
     }
 
-    /// Returns whether Face ID owner-presence verification is required before signing an event of the given risk tier.
+    /// Returns whether Face ID owner-presence verification is required before signing an approve decision of the given risk tier.
     func requiresFaceID(for risk: GateEvent.RiskLevel) -> Bool {
         switch (self, risk) {
         case (.all, .none), (.all, .orange), (.all, .red):

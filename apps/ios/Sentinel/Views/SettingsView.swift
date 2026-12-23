@@ -122,7 +122,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 LabeledContent("Secure Enclave 裝置金鑰") {
-                    Text(appState.identityStatus.deviceLayerEnrolledKey ? "已註冊" : "[stub key]")
+                    Text(appState.identityStatus.deviceLayerEnrolledKey ? "已註冊" : "未註冊（需配對）")
                         .foregroundStyle(.orange)
                 }
                 LabeledContent("機主在場層（Passkey）") {
