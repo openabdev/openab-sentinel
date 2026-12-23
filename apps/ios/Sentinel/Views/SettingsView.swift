@@ -3,10 +3,23 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject var appState: AppState
     var onOpenDrawer: (() -> Void)? = nil
+    var isTopBarActive: Bool = true
     @State private var pairingMessage: String?
 
     var body: some View {
-        Form {
+        ZStack {
+            SentinelShellPalette.background
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                if isTopBarActive {
+                    ShellTopBar(title: "設定", onOpenDrawer: onOpenDrawer)
+                } else {
+                    Color.clear
+                        .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
+                }
+
+                Form {
             Section("1. Sentinel Endpoint（使用者自填，無寫死）") {
                 TextField("https://sentinel.example.ts.net", text: $appState.endpoint)
                     .textInputAutocapitalization(.never)
@@ -30,6 +43,8 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .listRowBackground(SentinelShellPalette.surface)
+            .listRowBackground(SentinelShellPalette.surface)
 
             Section("2. 卡片 Theme（libnearpush 擁有定義）") {
                 Picker("Theme", selection: $appState.themeID) {
@@ -52,6 +67,7 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }
+            .listRowBackground(SentinelShellPalette.surface)
 
             Section("3. Face ID 驗證") {
                 ForEach(FaceIDPolicy.allCases) { policy in
@@ -79,6 +95,7 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("faceIDPolicyDescription")
             }
+            .listRowBackground(SentinelShellPalette.surface)
 
             Section("4. 連線模式（背景皆由 APNs 喚醒）") {
                 Picker("Connection Mode", selection: $appState.connectionMode) {
@@ -92,6 +109,7 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            .listRowBackground(SentinelShellPalette.surface)
 
             Section("5. 兩層身分狀態（Two-Layer Identity）") {
                 LabeledContent("裝置層（Tailnet direct-bind）") {
@@ -125,19 +143,13 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
+            .listRowBackground(SentinelShellPalette.surface)
         }
-        .navigationTitle("設定")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if let onOpenDrawer {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button(action: onOpenDrawer) {
-                        Image(systemName: "line.3.horizontal")
-                    }
-                    .accessibilityLabel("選單")
-                    .accessibilityIdentifier("drawerMenuButton")
-                }
+                .scrollContentBackground(.hidden)
+                .background(SentinelShellPalette.background)
+                .environment(\.defaultMinListRowHeight, 44)
             }
         }
+        .toolbar(.hidden, for: .navigationBar)
     }
 }

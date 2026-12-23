@@ -3,6 +3,7 @@ import SwiftUI
 struct DecisionHistoryView: View {
     @ObservedObject var appState: AppState
     var onOpenDrawer: (() -> Void)? = nil
+    var isTopBarActive: Bool = true
 
     private static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -12,7 +13,30 @@ struct DecisionHistoryView: View {
     }()
 
     var body: some View {
-        List {
+        ZStack {
+            SentinelShellPalette.background
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                if isTopBarActive {
+                    ShellTopBar(title: "決定紀錄", onOpenDrawer: onOpenDrawer) {
+                        if !appState.decisionHistory.isEmpty {
+                            Button("清除", role: .destructive) {
+                                appState.clearHistory()
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.red)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                    }
+                } else {
+                    Color.clear
+                        .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
+                }
+
+                List {
             if appState.decisionHistory.isEmpty {
                 Section {
                     ContentUnavailableView(
@@ -21,6 +45,7 @@ struct DecisionHistoryView: View {
                         description: Text("在卡片頁按下「准」或「駁」並完成 Face ID 驗證後，會記錄於此。")
                     )
                 }
+                .listRowBackground(SentinelShellPalette.surface)
             } else {
                 Section("本機已簽署決定（[stub key]）") {
                     ForEach(appState.decisionHistory) { item in
@@ -47,28 +72,14 @@ struct DecisionHistoryView: View {
                         }
                         .padding(.vertical, 4)
                     }
+                    .listRowBackground(SentinelShellPalette.surface)
                 }
             }
         }
-        .navigationTitle("決定紀錄")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if let onOpenDrawer {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button(action: onOpenDrawer) {
-                        Image(systemName: "line.3.horizontal")
-                    }
-                    .accessibilityLabel("選單")
-                    .accessibilityIdentifier("drawerMenuButton")
-                }
-            }
-            if !appState.decisionHistory.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("清除", role: .destructive) {
-                        appState.clearHistory()
-                    }
-                }
+                .scrollContentBackground(.hidden)
+                .background(SentinelShellPalette.background)
             }
         }
+        .toolbar(.hidden, for: .navigationBar)
     }
 }

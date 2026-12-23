@@ -11,8 +11,10 @@ final class SentinelUITests: XCTestCase {
 
 
     private func openDrawerAndSelect(_ destinationId: String) {
-        let menuButton = app.buttons["drawerMenuButton"]
+        let menuQuery = app.buttons.matching(identifier: "drawerMenuButton")
+        let menuButton = menuQuery.firstMatch
         XCTAssertTrue(menuButton.waitForExistence(timeout: 5), "Hamburger menu button should exist")
+        XCTAssertEqual(menuQuery.count, 1, "Exactly one drawerMenuButton must be exposed in accessibility tree")
         menuButton.tap()
         let item = app.buttons[destinationId]
         XCTAssertTrue(item.waitForExistence(timeout: 5), "Drawer item '\(destinationId)' should exist")
@@ -30,7 +32,7 @@ final class SentinelUITests: XCTestCase {
         unlockButton.tap()
 
         // Wait briefly for either fallback navigation or system biometric prompt.
-        let cardsNav = app.navigationBars["Gate 卡片"]
+        let cardsNav = app.staticTexts["Gate 卡片"].firstMatch
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let unlocked = cardsNav.waitForExistence(timeout: 4)
         let appStillAlive = app.state == .runningForeground || app.state == .runningBackground
@@ -57,7 +59,7 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(unlockButton.waitForExistence(timeout: 10), "Login unlock button should be visible")
         unlockButton.tap()
 
-        let cardsNav = app.navigationBars["Gate 卡片"]
+        let cardsNav = app.staticTexts["Gate 卡片"].firstMatch
         guard cardsNav.waitForExistence(timeout: 6) else {
             // Real biometric prompt on enrolled device requires physical owner interaction (Face ID / Touch ID).
             let appAlive = app.state == .runningForeground || app.state == .runningBackground
@@ -145,7 +147,7 @@ final class SentinelUITests: XCTestCase {
         let menuButton = app.buttons["drawerMenuButton"]
         if menuButton.exists && menuButton.isHittable {
             openDrawerAndSelect("drawerItem_history")
-            let historyNav = app.navigationBars["決定紀錄"]
+            let historyNav = app.staticTexts["決定紀錄"].firstMatch
             XCTAssertTrue(historyNav.waitForExistence(timeout: 5), "Decision History navigation bar should appear")
             let recordedApprove = app.staticTexts["准 (approve)"].firstMatch
             XCTAssertTrue(recordedApprove.waitForExistence(timeout: 5), "Signed approve decision should appear in Decision History")
@@ -162,7 +164,7 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(unlockButton.waitForExistence(timeout: 10), "Login unlock button should be visible")
         unlockButton.tap()
 
-        let cardsNav = app.navigationBars["Gate 卡片"]
+        let cardsNav = app.staticTexts["Gate 卡片"].firstMatch
         guard cardsNav.waitForExistence(timeout: 6) else {
             throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
         }
@@ -219,14 +221,14 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(unlockButton.waitForExistence(timeout: 10), "Login unlock button should be visible")
         unlockButton.tap()
 
-        let cardsNav = app.navigationBars["Gate 卡片"]
+        let cardsNav = app.staticTexts["Gate 卡片"].firstMatch
         guard cardsNav.waitForExistence(timeout: 6) else {
             throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
         }
 
         // Open Settings via hamburger drawer and toggle '交換左右滑動方向' ON.
         openDrawerAndSelect("drawerItem_settings")
-        XCTAssertTrue(app.navigationBars["設定"].waitForExistence(timeout: 5), "Settings navigation bar should appear")
+        XCTAssertTrue(app.staticTexts["設定"].firstMatch.waitForExistence(timeout: 5), "Settings navigation bar should appear")
 
         let swapSwitch = app.switches["交換左右滑動方向"]
         XCTAssertTrue(swapSwitch.waitForExistence(timeout: 5), "Swap swipe direction toggle should exist")
@@ -280,7 +282,7 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(unlockButton.waitForExistence(timeout: 10), "Login unlock button should be visible")
         unlockButton.tap()
 
-        let cardsNav = app.navigationBars["Gate 卡片"]
+        let cardsNav = app.staticTexts["Gate 卡片"].firstMatch
         guard cardsNav.waitForExistence(timeout: 6) else {
             throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
         }
@@ -344,13 +346,13 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(unlockButton.waitForExistence(timeout: 10), "Login unlock button should be visible")
         unlockButton.tap()
 
-        let cardsNav = app.navigationBars["Gate 卡片"]
+        let cardsNav = app.staticTexts["Gate 卡片"].firstMatch
         guard cardsNav.waitForExistence(timeout: 6) else {
             throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
         }
 
         openDrawerAndSelect("drawerItem_settings")
-        XCTAssertTrue(app.navigationBars["設定"].waitForExistence(timeout: 5), "Settings screen should appear")
+        XCTAssertTrue(app.staticTexts["設定"].firstMatch.waitForExistence(timeout: 5), "Settings screen should appear")
 
         let allOpt = app.buttons["faceIDPolicy_all"]
         let noneOpt = app.buttons["faceIDPolicy_none"]
@@ -376,12 +378,12 @@ final class SentinelUITests: XCTestCase {
         let unlockButton2 = app.buttons["使用 Face ID 解鎖（REAL）"]
         XCTAssertTrue(unlockButton2.waitForExistence(timeout: 10))
         unlockButton2.tap()
-        guard app.navigationBars["Gate 卡片"].waitForExistence(timeout: 6) else {
+        guard app.staticTexts["Gate 卡片"].firstMatch.waitForExistence(timeout: 6) else {
             throw XCTSkip("Device has enrolled biometrics requiring physical interaction after relaunch.")
         }
 
         openDrawerAndSelect("drawerItem_settings")
-        XCTAssertTrue(app.navigationBars["設定"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["設定"].firstMatch.waitForExistence(timeout: 5))
         let medHighAfterRelaunch = app.buttons["faceIDPolicy_mediumAndHigh"]
         scrollToElement(medHighAfterRelaunch)
         XCTAssertTrue(medHighAfterRelaunch.waitForExistence(timeout: 5))
@@ -393,5 +395,48 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(highOnlyRestore.waitForExistence(timeout: 5))
         highOnlyRestore.tap()
         XCTAssertTrue(highOnlyRestore.isSelected, "Default Face ID policy should be restored")
+    }
+
+    /// Test 7: Verifies drawerMenuButton count == 1 across cards/history/settings and that
+    /// switching destinations preserves Settings pairingMessage state (always-mounted contract).
+    func testUniqueDrawerButtonAndAlwaysMountedState() throws {
+        app.launch()
+
+        let unlockButton = app.buttons["使用 Face ID 解鎖（REAL）"]
+        XCTAssertTrue(unlockButton.waitForExistence(timeout: 10))
+        unlockButton.tap()
+
+        guard app.staticTexts["Gate 卡片"].firstMatch.waitForExistence(timeout: 6) else {
+            throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
+        }
+
+        let menuQuery = app.buttons.matching(identifier: "drawerMenuButton")
+        XCTAssertEqual(menuQuery.count, 1, "Cards screen must expose exactly 1 drawerMenuButton")
+
+        openDrawerAndSelect("drawerItem_settings")
+        XCTAssertTrue(app.staticTexts["設定"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(menuQuery.count, 1, "Settings screen must expose exactly 1 drawerMenuButton")
+
+        // Trigger @State pairingMessage in SettingsView
+        let pairBtn = app.buttons.matching(NSPredicate(format: "label CONTAINS '配對'")).firstMatch
+        XCTAssertTrue(pairBtn.waitForExistence(timeout: 5))
+        pairBtn.tap()
+        let msgPredicate = NSPredicate(format: "label CONTAINS '請先輸入' OR label CONTAINS '[STUB] 配對流程'")
+        let pairingMsg = app.staticTexts.matching(msgPredicate).firstMatch
+        XCTAssertTrue(pairingMsg.waitForExistence(timeout: 5), "Pairing message state should appear")
+
+        // Switch away to History and back to Settings — @State pairingMessage must persist (always-mounted)
+        openDrawerAndSelect("drawerItem_history")
+        XCTAssertTrue(app.staticTexts["決定紀錄"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(menuQuery.count, 1, "History screen must expose exactly 1 drawerMenuButton")
+
+        openDrawerAndSelect("drawerItem_settings")
+        XCTAssertTrue(app.staticTexts["設定"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(menuQuery.count, 1, "Settings screen must still expose exactly 1 drawerMenuButton")
+        XCTAssertTrue(pairingMsg.waitForExistence(timeout: 5), "Settings @State pairingMessage must persist when returning from History")
+
+        openDrawerAndSelect("drawerItem_cards")
+        XCTAssertTrue(app.staticTexts["Gate 卡片"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(menuQuery.count, 1, "Cards screen must still expose exactly 1 drawerMenuButton")
     }
 }
