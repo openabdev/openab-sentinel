@@ -6,7 +6,14 @@ struct SettingsView: View {
     @State private var pairingMessage: String?
 
     var body: some View {
-        Form {
+        ZStack {
+            SentinelShellPalette.background
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                ShellTopBar(title: "設定", onOpenDrawer: onOpenDrawer)
+
+                Form {
             Section("1. Sentinel Endpoint（使用者自填，無寫死）") {
                 TextField("https://sentinel.example.ts.net", text: $appState.endpoint)
                     .textInputAutocapitalization(.never)
@@ -126,18 +133,10 @@ struct SettingsView: View {
                     .foregroundStyle(.orange)
             }
         }
-        .navigationTitle("設定")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if let onOpenDrawer {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button(action: onOpenDrawer) {
-                        Image(systemName: "line.3.horizontal")
-                    }
-                    .accessibilityLabel("選單")
-                    .accessibilityIdentifier("drawerMenuButton")
-                }
+                .scrollContentBackground(.hidden)
+                .background(SentinelShellPalette.background)
             }
         }
+        .toolbar(.hidden, for: .navigationBar)
     }
 }

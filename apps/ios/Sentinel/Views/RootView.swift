@@ -29,6 +29,55 @@ enum AppDestination: String, CaseIterable, Identifiable {
     }
 }
 
+struct ShellTopBar<Trailing: View>: View {
+    let title: String
+    let onOpenDrawer: (() -> Void)?
+    @ViewBuilder let trailing: () -> Trailing
+
+    init(
+        title: String,
+        onOpenDrawer: (() -> Void)? = nil,
+        @ViewBuilder trailing: @escaping () -> Trailing = { EmptyView() }
+    ) {
+        self.title = title
+        self.onOpenDrawer = onOpenDrawer
+        self.trailing = trailing
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if let onOpenDrawer {
+                Button(action: onOpenDrawer) {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 19, weight: .medium))
+                        .foregroundStyle(SentinelShellPalette.primaryText)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("選單")
+                .accessibilityIdentifier("drawerMenuButton")
+            } else {
+                Color.clear
+                    .frame(width: 16, height: 44)
+            }
+
+            Text(title)
+                .font(.headline.weight(.semibold))
+                .foregroundStyle(SentinelShellPalette.primaryText)
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+
+            Spacer(minLength: 8)
+
+            trailing()
+        }
+        .frame(maxWidth: .infinity, minHeight: 44)
+        .padding(.horizontal, 4)
+        .background(SentinelShellPalette.background)
+    }
+}
+
 struct RootView: View {
     @ObservedObject var appState: AppState
     @State private var selectedDestination: AppDestination = .cards
@@ -36,66 +85,70 @@ struct RootView: View {
 
     var body: some View {
         ZStack(alignment: .leading) {
+            SentinelShellPalette.background
+                .ignoresSafeArea()
+
             ZStack {
                 NavigationStack {
-                    ZStack(alignment: .top) {
-                        SentinelWebView(
-                            events: appState.events,
-                            themeID: appState.themeID,
-                            swapSwipeDirection: appState.swapSwipeDirection,
-                            onSignDecision: { request in
-                                Task {
-                                    await appState.signDecision(request: request)
-                                }
-                            },
-                            onOpenEvent: { request in
-                                appState.openEvent(id: request.id)
-                            },
-                            onRejectMessage: { error, method in
-                                appState.setStatusBanner(
-                                    "Bridge 拒絕未知或無效呼叫 \(method): \(error)",
-                                    isError: true
-                                )
-                            }
-                        )
+                    ZStack {
+                        SentinelShellPalette.background
+                            .ignoresSafeArea()
 
-                        if let banner = appState.statusBanner {
-                            statusBannerOverlay(banner, isError: appState.statusBannerIsError)
-                                .transition(.move(edge: .top).combined(with: .opacity))
-                        }
-                    }
-                    .animation(.easeInOut(duration: 0.2), value: appState.statusBanner)
-                    .navigationTitle("Gate 卡片")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button {
-                                openDrawer()
-                            } label: {
-                                Image(systemName: "line.3.horizontal")
+                        VStack(spacing: 0) {
+                            if selectedDestination == .cards {
+                                ShellTopBar(title: "Gate 卡片", onOpenDrawer: openDrawer)
+                            } else {
+                                Color.clear
+                                    .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
                             }
-                            .accessibilityLabel("選單")
-                            .accessibilityIdentifier("drawerMenuButton")
+
+                            ZStack(alignment: .top) {
+                                SentinelWebView(
+                                    events: appState.events,
+                                    themeID: appState.themeID,
+                                    swapSwipeDirection: appState.swapSwipeDirection,
+                                    onSignDecision: { request in
+                                        Task {
+                                            await appState.signDecision(request: request)
+                                        }
+                                    },
+                                    onOpenEvent: { request in
+                                        appState.openEvent(id: request.id)
+                                    },
+                                    onRejectMessage: { error, method in
+                                        appState.setStatusBanner(
+                                            "Bridge 拒絕未知或無效呼叫 \(method): \(error)",
+                                            isError: true
+                                        )
+                                    }
+                                )
+                                .background(SentinelShellPalette.background)
+
+                                if let banner = appState.statusBanner {
+                                    statusBannerOverlay(banner, isError: appState.statusBannerIsError)
+                                        .transition(.move(edge: .top).combined(with: .opacity))
+                                }
+                            }
+                            .animation(.easeInOut(duration: 0.2), value: appState.statusBanner)
                         }
                     }
+                    .toolbar(.hidden, for: .navigationBar)
                 }
                 .opacity(selectedDestination == .cards ? 1 : 0)
                 .allowsHitTesting(selectedDestination == .cards)
                 .accessibilityHidden(selectedDestination != .cards)
 
-                NavigationStack {
-                    DecisionHistoryView(appState: appState, onOpenDrawer: openDrawer)
+                if selectedDestination == .history {
+                    NavigationStack {
+                        DecisionHistoryView(appState: appState, onOpenDrawer: openDrawer)
+                    }
                 }
-                .opacity(selectedDestination == .history ? 1 : 0)
-                .allowsHitTesting(selectedDestination == .history)
-                .accessibilityHidden(selectedDestination != .history)
 
-                NavigationStack {
-                    SettingsView(appState: appState, onOpenDrawer: openDrawer)
+                if selectedDestination == .settings {
+                    NavigationStack {
+                        SettingsView(appState: appState, onOpenDrawer: openDrawer)
+                    }
                 }
-                .opacity(selectedDestination == .settings ? 1 : 0)
-                .allowsHitTesting(selectedDestination == .settings)
-                .accessibilityHidden(selectedDestination != .settings)
             }
             .disabled(isDrawerOpen)
 
@@ -116,8 +169,10 @@ struct RootView: View {
                     .zIndex(20)
             }
         }
+        .preferredColorScheme(.dark)
         .sheet(item: $appState.selectedEventForDetail) { event in
             EventDetailStubView(event: event, appState: appState)
+                .preferredColorScheme(.dark)
         }
     }
 
@@ -231,10 +286,10 @@ struct RootView: View {
         }
         .frame(width: 250, alignment: .leading)
         .frame(maxHeight: .infinity)
-        .background(Color(.systemBackground).ignoresSafeArea())
+        .background(SentinelShellPalette.background.ignoresSafeArea())
         .overlay(alignment: .trailing) {
             Rectangle()
-                .fill(Color(.separator).opacity(0.4))
+                .fill(SentinelShellPalette.hairline)
                 .frame(width: 0.5)
                 .ignoresSafeArea()
         }
@@ -270,10 +325,10 @@ struct RootView: View {
         .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: 10)
-                .fill(Color(.secondarySystemBackground).opacity(0.96))
+                .fill(SentinelShellPalette.surface.opacity(0.96))
                 .overlay(
                     RoundedRectangle(cornerRadius: 10)
-                        .stroke(isError ? Color.red.opacity(0.45) : Color(.separator).opacity(0.4), lineWidth: 1)
+                        .stroke(isError ? Color.red.opacity(0.45) : SentinelShellPalette.hairline, lineWidth: 1)
                 )
         )
         .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
@@ -419,7 +474,8 @@ struct SentinelWebView: UIViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.isOpaque = false
-        webView.backgroundColor = UIColor(red: 15/255, green: 17/255, blue: 21/255, alpha: 1)
+        webView.backgroundColor = SentinelShellPalette.uiBackground
+        webView.scrollView.backgroundColor = SentinelShellPalette.uiBackground
 
         context.coordinator.lastThemeID = themeID
         context.coordinator.lastSwapSwipeDirection = swapSwipeDirection

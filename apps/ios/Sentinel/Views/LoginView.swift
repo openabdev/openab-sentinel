@@ -5,8 +5,14 @@ struct LoginView: View {
     @State private var isAuthenticating = false
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 24) {
+        ZStack {
+            SentinelShellPalette.background
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                ShellTopBar(title: "Sentinel")
+
+                VStack(spacing: 24) {
                 Spacer()
 
                 Image(systemName: "shield.lefthalf.filled")
@@ -78,9 +84,9 @@ struct LoginView: View {
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 24)
                 .padding(.bottom, 16)
+                }
             }
-            .navigationTitle("Sentinel")
-            .navigationBarTitleDisplayMode(.inline)
         }
+        .preferredColorScheme(.dark)
     }
 }
