@@ -79,7 +79,7 @@ final class SentinelBridge: NSObject, WKScriptMessageHandler {
             }
             guard let rawDecision = dictionary["decision"] as? String,
                   let decision = DecisionKind(rawValue: rawDecision) else {
-                throw BridgeError.invalidPayload("Field 'decision' must be 'approve' or 'reject'")
+                throw BridgeError.invalidPayload("Field 'decision' must be 'approve' or 'deny'")
             }
             return .signDecision(SignDecisionRequest(eventId: eventId, decision: decision))
 

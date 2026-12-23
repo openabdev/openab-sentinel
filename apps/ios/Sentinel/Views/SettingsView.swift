@@ -31,7 +31,7 @@ struct SettingsView: View {
                     if trimmed.isEmpty {
                         pairingMessage = "請先輸入 self-hosted Sentinel endpoint URL。"
                     } else {
-                        pairingMessage = "[STUB] 配對流程：抓取 \(trimmed)/.well-known/sentinel → 註冊 Passkey + Secure Enclave device key + APNs token。"
+                        pairingMessage = "Secure Enclave 簽章層已實作（未配對前維持 fail-closed）；配對 UI 與 live /api/v1/pairing/* HTTP 流程將於後續 PR 串接至 \(trimmed)。"
                     }
                 } label: {
                     Label("配對（Well-known → Passkey + Key + APNs）[STUB]", systemImage: "link.badge.plus")
@@ -122,7 +122,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 LabeledContent("Secure Enclave 裝置金鑰") {
-                    Text(appState.identityStatus.deviceLayerEnrolledKey ? "已註冊" : "[stub key]")
+                    Text(appState.identityStatus.deviceLayerEnrolledKey ? "已註冊" : "未註冊（需配對）")
                         .foregroundStyle(.orange)
                 }
                 LabeledContent("機主在場層（Passkey）") {
@@ -144,7 +144,10 @@ struct SettingsView: View {
                 Text("REAL：Bundle 設定、UserDefaults 持久化、WKWebView 2-method bridge、Style A/B 即時切換、Face ID LocalAuthentication、本機決定紀錄。")
                     .font(.caption)
                     .foregroundStyle(.green)
-                Text("STUB：Passkey WebAuthn、Secure Enclave 真實私鑰簽署、APNs 推播註冊/接收、live Sentinel / WebSocket 連線、全文/diff API。")
+                Text("STORE-READY（待配對 UI 串接）：Secure Enclave P-256 金鑰與 ECDSA-DER 簽章層已實作（目前未配對維持 fail-closed）。")
+                    .font(.caption)
+                    .foregroundStyle(.yellow)
+                Text("STUB：Passkey WebAuthn、配對 HTTP 流程、APNs 推播註冊/接收、live Sentinel / WebSocket 連線、全文/diff API。")
                     .font(.caption)
                     .foregroundStyle(.orange)
             }

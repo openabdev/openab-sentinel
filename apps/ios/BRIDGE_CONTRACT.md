@@ -30,7 +30,7 @@ The native shell registers **exactly two** `WKScriptMessageHandler` channels on 
   ```
 - **Constraints**:
   - `eventId`: non-empty string identifying the gate event.
-  - `decision`: enum, strictly `"approve"` or `"reject"`.
+  - `decision`: enum, strictly `"approve"` or `"deny"` (aligned with frozen `#135` contract).
 - **Native execution flow**:
   1. Validate payload strictly against `SignDecisionRequest`.
   2. Present Face ID / owner-presence gate (`SigningService.authenticateOwnerPresence`).

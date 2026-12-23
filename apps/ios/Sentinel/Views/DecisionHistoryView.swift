@@ -47,11 +47,11 @@ struct DecisionHistoryView: View {
                 }
                 .listRowBackground(SentinelShellPalette.surface)
             } else {
-                Section("本機已簽署決定（[stub key]）") {
+                Section("本機已簽署決定") {
                     ForEach(appState.decisionHistory) { item in
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
-                                Text(item.decision == .approve ? "准 (approve)" : "駁 (reject)")
+                                Text(item.decision == .approve ? "准 (approve)" : "駁 (deny)")
                                     .font(.headline)
                                     .foregroundStyle(item.decision == .approve ? .green : .red)
                                 Spacer()

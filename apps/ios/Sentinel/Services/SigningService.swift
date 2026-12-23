@@ -1,43 +1,111 @@
+import CryptoKit
 import Foundation
 import LocalAuthentication
+
+/// Frozen #135 / #138 wire payload submitted to `POST /api/v1/decisions`.
+struct SignedDecisionRequest: Codable, Equatable {
+    let rpId: String
+    let deviceId: String
+    let keyId: String
+    let decisionId: String
+    let eventId: String
+    let decision: DecisionKind
+    /// RFC 3339 UTC timestamp with seconds precision (no fractional seconds, trailing `Z`).
+    let signedAt: String
+    /// Base64-encoded ECDSA-P256-SHA256 ASN.1 DER signature over the canonical #135 preimage.
+    let signatureDerB64: String
+    /// **Unauthenticated client claim** in v1 (not covered by the canonical signed preimage).
+    /// Sentinel never treats this boolean as cryptographic proof of owner presence.
+    let ownerPresenceVerified: Bool
+    let simulated: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case rpId = "rp_id"
+        case deviceId = "device_id"
+        case keyId = "key_id"
+        case decisionId = "decision_id"
+        case eventId = "event_id"
+        case decision
+        case signedAt = "signed_at"
+        case signatureDerB64 = "signature_der_b64"
+        case ownerPresenceVerified = "owner_presence_verified"
+        case simulated
+    }
+}
 
 /// Signed decision envelope produced by the native signing service.
 /// Only this opaque signed payload crosses the relay boundary; never event body/diff or credentials.
 struct SignedDecision: Codable, Equatable, Identifiable {
     let id: UUID
+    let rpId: String
+    let deviceId: String
     let eventId: String
     let decision: DecisionKind
     let signedAt: Date
+    let signedAtRFC3339: String
     let keyID: String
+    let keySource: DeviceKeySource
+    /// Base64-encoded ECDSA-P256-SHA256 ASN.1 DER signature.
     let signatureBase64: String
     let ownerPresenceVerified: Bool
     let authMethodLabel: String
+    let simulated: Bool
 
     init(
         id: UUID = UUID(),
+        rpId: String = LocalAuthSigningService.defaultRPID,
+        deviceId: String = LocalAuthSigningService.defaultDeviceID,
         eventId: String,
         decision: DecisionKind,
         signedAt: Date = Date(),
+        signedAtRFC3339: String? = nil,
         keyID: String,
+        keySource: DeviceKeySource = .simulatorSoftwareKey,
         signatureBase64: String,
         ownerPresenceVerified: Bool,
-        authMethodLabel: String = "Face ID"
+        authMethodLabel: String = "Face ID",
+        simulated: Bool = false
     ) {
         self.id = id
+        self.rpId = rpId
+        self.deviceId = deviceId
         self.eventId = eventId
         self.decision = decision
         self.signedAt = signedAt
+        self.signedAtRFC3339 = signedAtRFC3339 ?? DecisionCanonicalPayload.formatRFC3339UTCSeconds(signedAt)
         self.keyID = keyID
+        self.keySource = keySource
         self.signatureBase64 = signatureBase64
         self.ownerPresenceVerified = ownerPresenceVerified
         self.authMethodLabel = authMethodLabel
+        self.simulated = simulated
+    }
+
+    var wireRequest: SignedDecisionRequest {
+        SignedDecisionRequest(
+            rpId: rpId,
+            deviceId: deviceId,
+            keyId: keyID,
+            decisionId: id.uuidString.lowercased(),
+            eventId: eventId,
+            decision: decision,
+            signedAt: signedAtRFC3339,
+            signatureDerB64: signatureBase64,
+            ownerPresenceVerified: ownerPresenceVerified,
+            simulated: simulated
+        )
     }
 }
 
 enum SigningError: LocalizedError, Equatable {
     case ownerPresenceDenied(String)
     case biometricsUnavailable(String)
+    case deviceNotPaired
     case keyNotEnrolled
+    case keyGenerationFailed(String)
+    case invalidPublicKey(String)
+    case invalidPreimageField(String)
+    case signingFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -45,8 +113,18 @@ enum SigningError: LocalizedError, Equatable {
             return msg
         case .biometricsUnavailable(let msg):
             return msg
+        case .deviceNotPaired:
+            return "Device is not paired with a Sentinel server. Please complete pairing first."
         case .keyNotEnrolled:
-            return "Device signing key is not enrolled."
+            return "Device signing key is not enrolled. Please re-pair this device."
+        case .keyGenerationFailed(let msg):
+            return "Failed to generate device signing key: \(msg)"
+        case .invalidPublicKey(let msg):
+            return "Invalid device public key: \(msg)"
+        case .invalidPreimageField(let field):
+            return "Canonical signing field '\(field)' contains disallowed newline characters."
+        case .signingFailed(let msg):
+            return "Decision signing failed: \(msg)"
         }
     }
 }
@@ -58,12 +136,23 @@ protocol SigningServiceProtocol {
     func signDecision(eventId: String, decision: DecisionKind, requireOwnerPresence: Bool) async throws -> SignedDecision
 }
 
-/// Prototype signing service:
-/// - **REAL** `LocalAuthentication` biometric (Face ID / Touch ID) gate when available.
-/// - **STUB** signing key (marked `[stub key]`); real Secure Enclave P-256 key enrollment is next phase.
+/// Production signing service (openabdev/openab-sentinel#136):
+/// - **REAL** `LocalAuthentication` biometric (Face ID / Touch ID) gate when required and available.
+/// - **REAL** ECDSA-P256-SHA256 ASN.1 DER signature over the frozen `#135` canonical preimage via `DeviceKeyStoring`.
+/// - On real devices, `DeviceKeyStore.defaultStore()` is strictly `SecureEnclaveDeviceKeyStore`.
 final class LocalAuthSigningService: SigningServiceProtocol {
+    static let defaultRPID = "sentinel.local"
+    static let unpairedDeviceID = "ios-device-unpaired"
+    static let defaultDeviceID = unpairedDeviceID
+
+    var isPaired: Bool {
+        !deviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && deviceId != Self.unpairedDeviceID
+    }
+
     let allowUnavailableFallback: Bool
-    let keyID: String
+    let keyStore: DeviceKeyStoring
+    let rpId: String
+    let deviceId: String
     /// Keeps a strong reference to the active `LAContext` while evaluation is in flight.
     private var activeContext: LAContext?
     /// Optional availability override used by deterministic unit tests.
@@ -71,11 +160,15 @@ final class LocalAuthSigningService: SigningServiceProtocol {
 
     init(
         allowUnavailableFallback: Bool = false,
-        keyID: String = "[stub key] se-proto-01",
+        keyStore: DeviceKeyStoring = DeviceKeyStore.defaultStore(),
+        rpId: String = LocalAuthSigningService.defaultRPID,
+        deviceId: String = LocalAuthSigningService.defaultDeviceID,
         biometricsAvailabilityOverride: (() -> (available: Bool, reason: String?))? = nil
     ) {
         self.allowUnavailableFallback = allowUnavailableFallback
-        self.keyID = keyID
+        self.keyStore = keyStore
+        self.rpId = rpId
+        self.deviceId = deviceId
         self.biometricsAvailabilityOverride = biometricsAvailabilityOverride
     }
 
@@ -83,12 +176,12 @@ final class LocalAuthSigningService: SigningServiceProtocol {
     static let policyBypassAuthMethodLabel = "免驗證（依使用者政策）"
     static let rejectBypassAuthMethodLabel = "免驗證（駁回操作）"
 
-    func authenticateOwnerPresenceWithVerification(reason: String) async throws -> (method: String, verified: Bool) {
+    func authenticateOwnerPresenceWithVerification(reason: String) async throws -> (method: String, verified: Bool, isFallback: Bool) {
         if let override = biometricsAvailabilityOverride {
             let status = override()
             if !status.available {
                 if allowUnavailableFallback {
-                    return (Self.fallbackAuthMethodLabel, false)
+                    return (Self.fallbackAuthMethodLabel, false, true)
                 }
                 throw SigningError.biometricsUnavailable(status.reason ?? "Biometrics unavailable")
             }
@@ -134,12 +227,12 @@ final class LocalAuthSigningService: SigningServiceProtocol {
                     }
                 }
             }
-            return (label, true)
+            return (label, true, false)
         }
 
         // Simulator or test-only explicit opt-in fallback: never verified as owner presence.
         if allowUnavailableFallback {
-            return (Self.fallbackAuthMethodLabel, false)
+            return (Self.fallbackAuthMethodLabel, false, true)
         }
         throw SigningError.biometricsUnavailable(authError?.localizedDescription ?? "Biometrics unavailable")
     }
@@ -157,41 +250,81 @@ final class LocalAuthSigningService: SigningServiceProtocol {
         decision: DecisionKind,
         requireOwnerPresence: Bool
     ) async throws -> SignedDecision {
-        let auth: (method: String, verified: Bool)
-        if decision == .reject {
-            // Owner rule: reject never invokes LAContext / Face ID under any policy or risk tier.
-            auth = (Self.rejectBypassAuthMethodLabel, false)
+        guard isPaired else {
+            throw SigningError.deviceNotPaired
+        }
+        let auth: (method: String, verified: Bool, isFallback: Bool)
+        if decision == .deny {
+            // Owner rule (#137 / #136): deny never invokes LAContext / Face ID under any policy or risk tier.
+            auth = (Self.rejectBypassAuthMethodLabel, false, false)
         } else if requireOwnerPresence {
             auth = try await authenticateOwnerPresenceWithVerification(
                 reason: "Verify owner presence to \(decision.rawValue) \(eventId)"
             )
         } else {
-            auth = (Self.policyBypassAuthMethodLabel, false)
+            auth = (Self.policyBypassAuthMethodLabel, false, false)
         }
-        let payload = "\(eventId)|\(decision.rawValue)|\(keyID)"
-        let signatureBase64 = "[stub key] " + Data(payload.utf8).base64EncodedString()
-        return SignedDecision(
-            id: UUID(),
+
+        let keyInfo = try keyStore.loadExistingKeyInfo()
+        let decisionUUID = UUID()
+        let signedAtDate = Date()
+        let signedAtRFC3339 = DecisionCanonicalPayload.formatRFC3339UTCSeconds(signedAtDate)
+        let preimage = try DecisionCanonicalPayload.buildPreimage(
+            rpId: rpId,
+            deviceId: deviceId,
+            keyId: keyInfo.keyID,
+            decisionId: decisionUUID.uuidString.lowercased(),
             eventId: eventId,
             decision: decision,
-            signedAt: Date(),
-            keyID: keyID,
-            signatureBase64: signatureBase64,
+            signedAt: signedAtRFC3339
+        )
+        let signatureDER = try keyStore.sign(preimage: preimage)
+        let simulated = auth.isFallback || keyInfo.keySource != .secureEnclave
+
+        return SignedDecision(
+            id: decisionUUID,
+            rpId: rpId,
+            deviceId: deviceId,
+            eventId: eventId,
+            decision: decision,
+            signedAt: signedAtDate,
+            signedAtRFC3339: signedAtRFC3339,
+            keyID: keyInfo.keyID,
+            keySource: keyInfo.keySource,
+            signatureBase64: signatureDER.base64EncodedString(),
             ownerPresenceVerified: auth.verified,
-            authMethodLabel: auth.method
+            authMethodLabel: auth.method,
+            simulated: simulated
         )
     }
 }
 
 /// Deterministic mock implementation for unit tests (never triggers UI prompts).
+/// Signs the real frozen #135 canonical preimage using a P-256 CryptoKit key.
 final class MockSigningService: SigningServiceProtocol {
     var shouldApprovePresence: Bool
-    var enrolledKeyID: String?
+    var isEnrolled: Bool
+    let rpId: String
+    let deviceId: String
+    let privateKey: P256.Signing.PrivateKey
     private(set) var authenticateCallCount: Int = 0
 
-    init(shouldApprovePresence: Bool = true, enrolledKeyID: String? = "[stub key] se-mock-01") {
+    init(
+        shouldApprovePresence: Bool = true,
+        isEnrolled: Bool = true,
+        rpId: String = LocalAuthSigningService.defaultRPID,
+        deviceId: String = "ios-device-mock",
+        privateKey: P256.Signing.PrivateKey = P256.Signing.PrivateKey()
+    ) {
         self.shouldApprovePresence = shouldApprovePresence
-        self.enrolledKeyID = enrolledKeyID
+        self.isEnrolled = isEnrolled
+        self.rpId = rpId
+        self.deviceId = deviceId
+        self.privateKey = privateKey
+    }
+
+    var enrolledKeyID: String {
+        DecisionCanonicalPayload.deriveKeyID(fromX963: privateKey.publicKey.x963Representation)
     }
 
     func authenticateOwnerPresence(reason: String) async throws -> String {
@@ -211,12 +344,13 @@ final class MockSigningService: SigningServiceProtocol {
         decision: DecisionKind,
         requireOwnerPresence: Bool
     ) async throws -> SignedDecision {
-        guard let keyID = enrolledKeyID else {
+        guard isEnrolled else {
             throw SigningError.keyNotEnrolled
         }
         let method: String
         let verified: Bool
-        if decision == .reject {
+        if decision == .deny {
+            // Owner rule (#137 / #136): deny never invokes biometrics under any policy or risk tier.
             method = LocalAuthSigningService.rejectBypassAuthMethodLabel
             verified = false
         } else if requireOwnerPresence {
@@ -226,17 +360,36 @@ final class MockSigningService: SigningServiceProtocol {
             method = LocalAuthSigningService.policyBypassAuthMethodLabel
             verified = false
         }
-        let payload = "\(eventId)|\(decision.rawValue)|\(keyID)"
-        let signatureBase64 = "[stub key] " + Data(payload.utf8).base64EncodedString()
-        return SignedDecision(
-            id: UUID(),
+
+        let keyID = enrolledKeyID
+        let decisionUUID = UUID()
+        let signedAtDate = Date()
+        let signedAtRFC3339 = DecisionCanonicalPayload.formatRFC3339UTCSeconds(signedAtDate)
+        let preimage = try DecisionCanonicalPayload.buildPreimage(
+            rpId: rpId,
+            deviceId: deviceId,
+            keyId: keyID,
+            decisionId: decisionUUID.uuidString.lowercased(),
             eventId: eventId,
             decision: decision,
-            signedAt: Date(),
+            signedAt: signedAtRFC3339
+        )
+        let signatureDER = try privateKey.signature(for: preimage).derRepresentation
+
+        return SignedDecision(
+            id: decisionUUID,
+            rpId: rpId,
+            deviceId: deviceId,
+            eventId: eventId,
+            decision: decision,
+            signedAt: signedAtDate,
+            signedAtRFC3339: signedAtRFC3339,
             keyID: keyID,
-            signatureBase64: signatureBase64,
+            keySource: .simulatorSoftwareKey,
+            signatureBase64: signatureDER.base64EncodedString(),
             ownerPresenceVerified: verified,
-            authMethodLabel: method
+            authMethodLabel: method,
+            simulated: true
         )
     }
 }

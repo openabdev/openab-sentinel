@@ -408,8 +408,12 @@ private struct EventDetailStubView: View {
                         if event.scan.isEmpty {
                             Text("無命中").foregroundStyle(.green)
                         } else {
-                            ForEach(event.scan, id: \.category) { hit in
+                            ForEach(event.scan.sortedHits, id: \.category) { hit in
                                 LabeledContent(hit.category, value: "× \(hit.count)")
+                            }
+                            if event.scan.escalated {
+                                LabeledContent("升級風險", value: "已升級")
+                                    .foregroundStyle(.red)
                             }
                         }
                     }
@@ -456,7 +460,7 @@ private struct EventDetailStubView: View {
                         Task {
                             isSigning = true
                             await appState.signDecision(
-                                request: SignDecisionRequest(eventId: event.id, decision: .reject)
+                                request: SignDecisionRequest(eventId: event.id, decision: .deny)
                             )
                             isSigning = false
                             if !appState.events.contains(where: { $0.id == event.id }) {

@@ -7,6 +7,7 @@ final class SentinelUITests: XCTestCase {
         continueAfterFailure = false
         app = XCUIApplication()
         app.launchArguments.append("--allow-biometrics-fallback")
+        app.launchArguments.append("--use-software-device-key")
     }
 
 
@@ -323,16 +324,31 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["准 (approve)"].firstMatch.exists, "Detail approve must record approve")
     }
 
-    private func scrollToElement(_ element: XCUIElement, maxSwipes: Int = 5) {
+    private func scrollToElement(_ element: XCUIElement, maxSwipes: Int = 6) {
         let scrollContainer = app.collectionViews.firstMatch
         for _ in 0..<maxSwipes {
             if element.exists && element.isHittable {
                 return
             }
             if scrollContainer.exists {
-                scrollContainer.swipeUp()
+                let start = scrollContainer.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+                let end = scrollContainer.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.38))
+                start.press(forDuration: 0.05, thenDragTo: end)
             } else {
                 app.swipeUp()
+            }
+        }
+        // Fallback: if a previous scroll overshot past the target, scroll back up.
+        for _ in 0..<maxSwipes {
+            if element.exists && element.isHittable {
+                return
+            }
+            if scrollContainer.exists {
+                let start = scrollContainer.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.38))
+                let end = scrollContainer.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+                start.press(forDuration: 0.05, thenDragTo: end)
+            } else {
+                app.swipeDown()
             }
         }
     }
@@ -359,11 +375,14 @@ final class SentinelUITests: XCTestCase {
         let medHighOpt = app.buttons["faceIDPolicy_mediumAndHigh"]
         let highOnlyOpt = app.buttons["faceIDPolicy_highOnly"]
 
-        scrollToElement(highOnlyOpt)
+        scrollToElement(allOpt)
         XCTAssertTrue(allOpt.waitForExistence(timeout: 5), "Policy option 全部決策都需要 must exist")
-        XCTAssertTrue(noneOpt.exists, "Policy option 全部都不需要 must exist")
-        XCTAssertTrue(medHighOpt.exists, "Policy option 只有中高風險才需要 must exist")
-        XCTAssertTrue(highOnlyOpt.exists, "Policy option 只有高風險才需要 must exist")
+        scrollToElement(noneOpt)
+        XCTAssertTrue(noneOpt.waitForExistence(timeout: 5), "Policy option 全部都不需要 must exist")
+        scrollToElement(medHighOpt)
+        XCTAssertTrue(medHighOpt.waitForExistence(timeout: 5), "Policy option 只有中高風險才需要 must exist")
+        scrollToElement(highOnlyOpt)
+        XCTAssertTrue(highOnlyOpt.waitForExistence(timeout: 5), "Policy option 只有高風險才需要 must exist")
         XCTAssertTrue(highOnlyOpt.isSelected, "Default Face ID policy must be 只有高風險才需要")
 
         // Select 只有中高風險才需要

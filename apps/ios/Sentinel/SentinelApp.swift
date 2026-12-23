@@ -18,7 +18,10 @@ struct SentinelApp: App {
         Self.configureDarkShellAppearance()
         #if DEBUG && targetEnvironment(simulator)
         let allowFallback = ProcessInfo.processInfo.arguments.contains("--allow-biometrics-fallback")
-        let signingService = LocalAuthSigningService(allowUnavailableFallback: allowFallback)
+        let signingService = LocalAuthSigningService(
+            allowUnavailableFallback: allowFallback,
+            deviceId: "ios-simulator-preview"
+        )
         _appState = StateObject(wrappedValue: AppState(signingService: signingService))
         #else
         _appState = StateObject(wrappedValue: AppState())

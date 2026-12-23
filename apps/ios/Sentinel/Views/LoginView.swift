@@ -77,7 +77,7 @@ struct LoginView: View {
 
                 VStack(spacing: 4) {
                     Text("兩層身分：Tailnet 節點（裝置層）＋ Passkey/Face ID（機主在場層）")
-                    Text("APNs 推播目前為 [STUB] · Secure Enclave 簽章目前為 [stub key]")
+                    Text("APNs 推播目前為 [STUB] · 裝置金鑰簽章（ECDSA-P256-SHA256 DER）")
                 }
                 .font(.caption2)
                 .foregroundStyle(.secondary)

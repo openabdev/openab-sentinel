@@ -32,8 +32,8 @@ final class AppState: ObservableObject {
         didSet { userDefaults.set(connectionMode.rawValue, forKey: DefaultsKeys.connectionMode) }
     }
 
-    /// `false` (default): Left swipe = Go (`准` / approve), Right swipe = No Go (`駁` / reject).
-    /// `true`: Right swipe = Go (`准` / approve), Left swipe = No Go (`駁` / reject).
+    /// `false` (default): Left swipe = Go (`准` / approve), Right swipe = No Go (`駁` / deny).
+    /// `true`: Right swipe = Go (`准` / approve), Left swipe = No Go (`駁` / deny).
     @Published var swapSwipeDirection: Bool {
         didSet { userDefaults.set(swapSwipeDirection, forKey: DefaultsKeys.swapSwipeDirection) }
     }
@@ -111,9 +111,9 @@ final class AppState: ObservableObject {
                 title: "新增測試憑證範例設定（紅色鎖定）",
                 reason: "偵測到疑似憑證特徵，禁止直接滑動或點擊核准，須先檢視詳情。",
                 bodyRef: "stub://events/evt_proto_1731/body",
-                scan: [
-                    .init(category: "credential_pattern", count: 1)
-                ],
+                scan: .init(hits: [
+                    "credential_pattern": 1
+                ], escalated: true),
                 risk: .red,
                 expiry: Date().addingTimeInterval(1800)
             ),
@@ -125,7 +125,7 @@ final class AppState: ObservableObject {
                 title: "更新每週例行檢查清單",
                 reason: "例行文件整理，未偵測到任何敏感項目。",
                 bodyRef: "stub://events/evt_proto_1732/body",
-                scan: [],
+                scan: .init(),
                 risk: .none,
                 expiry: Date().addingTimeInterval(5400)
             )
@@ -141,11 +141,11 @@ final class AppState: ObservableObject {
             title: "P1 storage 營運改善計劃",
             reason: "記錄容量盤點與改善方向（此為去識別化範例，不含真實主機/磁碟/IP 細節）。",
             bodyRef: "stub://events/evt_proto_1730/body",
-            scan: [
-                .init(category: "node_name", count: 2),
-                .init(category: "internal_path", count: 1),
-                .init(category: "infra_ip_placeholder", count: 1)
-            ],
+            scan: .init(hits: [
+                "node_name": 2,
+                "internal_path": 1,
+                "infra_ip_placeholder": 1
+            ], escalated: false),
             risk: .orange,
             expiry: Date().addingTimeInterval(3600)
         )
@@ -165,8 +165,8 @@ final class AppState: ObservableObject {
                 : "透過選單「模擬事件」注入，未連線至任何線上 Sentinel。",
             bodyRef: "stub://events/sim_\(simulatedCounter)/body",
             scan: isRed
-                ? [.init(category: "credential_pattern", count: 1)]
-                : [.init(category: "node_name", count: 1)],
+                ? .init(hits: ["credential_pattern": 1], escalated: true)
+                : .init(hits: ["node_name": 1], escalated: false),
             risk: isRed ? .red : .orange,
             expiry: Date().addingTimeInterval(1800)
         )
@@ -191,8 +191,8 @@ final class AppState: ObservableObject {
         let eventRisk = events.first(where: { $0.id == request.eventId })?.risk
             ?? (selectedEventForDetail?.id == request.eventId ? selectedEventForDetail?.risk : nil)
             ?? .red // Fail-closed: unknown event risk defaults to high.
-        // Owner rule (openabdev/openab-sentinel#130): Face ID policy only governs approve; reject never runs Face ID.
-        let requiresFaceID = request.decision == .approve && faceIDPolicy.requiresFaceID(for: eventRisk)
+        // Owner rule (openabdev/openab-sentinel#130): Face ID policy only governs approve; deny never runs Face ID.
+        let requiresFaceID = (request.decision == .approve) && faceIDPolicy.requiresFaceID(for: eventRisk)
         do {
             let signed = try await signingService.signDecision(
                 eventId: request.eventId,
@@ -203,7 +203,7 @@ final class AppState: ObservableObject {
             decisionHistory.insert(signed, at: 0)
             events.removeAll { $0.id == request.eventId }
             let decisionLabel = request.decision == .approve ? "准" : "駁"
-            setStatusBanner("已記錄「\(decisionLabel)」\(request.eventId)（\(signed.authMethodLabel) · [stub key]）", isError: false)
+            setStatusBanner("已記錄「\(decisionLabel)」\(request.eventId)（\(signed.authMethodLabel) · \(signed.keySource.displayLabel)）", isError: false)
         } catch {
             setStatusBanner("簽署取消或失敗：\(error.localizedDescription)", isError: true)
         }
@@ -221,7 +221,7 @@ final class AppState: ObservableObject {
                 title: "Event \(id) [STUB]",
                 reason: "此事件已處理或為 APNs deep-link 模擬占位項目。",
                 bodyRef: "stub://events/\(id)/body",
-                scan: [],
+                scan: .init(),
                 risk: .red, // Fail-closed: unknown event IDs default to high risk.
                 expiry: Date()
             )
