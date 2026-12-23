@@ -11,7 +11,7 @@ settings:
     SWIFT_VERSION: "5.10"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    CURRENT_PROJECT_VERSION: "202612230206"
     CODE_SIGN_STYLE: Automatic
 targets:
   Sentinel:
@@ -22,10 +22,18 @@ targets:
         excludes:
           - "Info.plist"
           - "Resources"
-    resources:
       - path: Sentinel/Resources
+        buildPhase: resources
     info:
       path: Sentinel/Info.plist
+      properties:
+        CFBundleDisplayName: Sentinel
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSFaceIDUsageDescription: "Sentinel uses Face ID to confirm owner presence before unlocking and signing gate decisions."
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ttmuse.sentinel
@@ -44,13 +52,26 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ttmuse.sentinel.tests
         GENERATE_INFOPLIST_FILE: YES
+  SentinelUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: SentinelUITests
+    dependencies:
+      - target: Sentinel
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ttmuse.sentinel.uitests
+        GENERATE_INFOPLIST_FILE: YES
 schemes:
   Sentinel:
     build:
       targets:
         Sentinel: all
         SentinelTests: [test]
+        SentinelUITests: [test]
     test:
       gatherCoverageData: false
       targets:
         - name: SentinelTests
+        - name: SentinelUITests

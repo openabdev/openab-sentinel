@@ -92,6 +92,20 @@ final class SentinelBridgeTests: XCTestCase {
         XCTAssertTrue(try queue.load().isEmpty)
     }
 
+    func testFaceIDUsageDescriptionPresentInInfoPlist() {
+        let description = Bundle.main.object(forInfoDictionaryKey: "NSFaceIDUsageDescription") as? String
+        XCTAssertNotNil(description, "NSFaceIDUsageDescription must be present in Info.plist")
+        XCTAssertFalse(
+            (description ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            "NSFaceIDUsageDescription must be non-empty"
+        )
+    }
+
+    func testPlaceholderCardResourceBundled() {
+        let url = Bundle.main.url(forResource: "placeholder-card", withExtension: "html")
+        XCTAssertNotNil(url, "placeholder-card.html must be bundled in Sentinel.app")
+    }
+
     func testGateEventSchemaDecoding() throws {
         let json = """
         {

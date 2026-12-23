@@ -63,6 +63,8 @@ protocol SigningServiceProtocol {
 final class LocalAuthSigningService: SigningServiceProtocol {
     let allowUnavailableFallback: Bool
     let keyID: String
+    /// Keeps a strong reference to the active `LAContext` while evaluation is in flight.
+    private var activeContext: LAContext?
 
     init(allowUnavailableFallback: Bool = true, keyID: String = "[stub key] se-proto-01") {
         self.allowUnavailableFallback = allowUnavailableFallback
@@ -75,14 +77,38 @@ final class LocalAuthSigningService: SigningServiceProtocol {
         var authError: NSError?
 
         if context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &authError) {
+            let biometryLabel: String = {
+                switch context.biometryType {
+                case .faceID: return "Face ID"
+                case .touchID: return "Touch ID"
+                default: return "Biometrics"
+                }
+            }()
+
+            await MainActor.run {
+                self.activeContext = context
+            }
+
             return try await withCheckedThrowingContinuation { continuation in
-                context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { success, error in
-                    if success {
-                        let label = context.biometryType == .faceID ? "Face ID" : (context.biometryType == .touchID ? "Touch ID" : "Biometrics")
-                        continuation.resume(returning: label)
-                    } else {
-                        let msg = error?.localizedDescription ?? "Biometric authentication failed."
-                        continuation.resume(throwing: SigningError.ownerPresenceDenied(msg))
+                var hasResumed = false
+                context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { [weak self] success, error in
+                    // Explicitly retain `context` until the main-actor completion runs and resume at most once.
+                    let retainedContext = context
+                    DispatchQueue.main.async {
+                        defer {
+                            retainedContext.invalidate()
+                            if self?.activeContext === retainedContext {
+                                self?.activeContext = nil
+                            }
+                        }
+                        guard !hasResumed else { return }
+                        hasResumed = true
+                        if success {
+                            continuation.resume(returning: biometryLabel)
+                        } else {
+                            let msg = error?.localizedDescription ?? "Biometric authentication failed."
+                            continuation.resume(throwing: SigningError.ownerPresenceDenied(msg))
+                        }
                     }
                 }
             }
