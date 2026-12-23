@@ -94,6 +94,11 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("faceIDPolicyDescription")
+
+                Text("此政策僅適用於核准（放行）；駁回永遠不需要 Face ID，即使生物辨識不可用亦可立即駁回。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("faceIDRejectBypassNote")
             }
             .listRowBackground(SentinelShellPalette.surface)
 

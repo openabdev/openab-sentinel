@@ -490,4 +490,144 @@ final class SentinelBridgeTests: XCTestCase {
         XCTAssertEqual(failClosedState.decisionHistory.count, historyBefore, "Fail-closed unknown event must NOT record a decision when biometrics are unavailable")
         XCTAssertTrue(failClosedState.statusBannerIsError, "Fail-closed error must set statusBannerIsError = true")
     }
+
+    @MainActor
+    func testRejectNeverRequiresFaceIDAcrossAllPoliciesAndRiskLevels() async throws {
+        for policy in FaceIDPolicy.allCases {
+            for risk in GateEvent.RiskLevel.allCases {
+                let suiteName = "com.ttmuse.sentinel.tests.reject-\(policy.rawValue)-\(risk.rawValue)-\(UUID().uuidString)"
+                let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+                defer { defaults.removePersistentDomain(forName: suiteName) }
+
+                let tempQueueURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("sentinel-reject-\(UUID().uuidString).json")
+                defer { try? FileManager.default.removeItem(at: tempQueueURL) }
+
+                let mockSigning = MockSigningService()
+                let state = AppState(
+                    signingService: mockSigning,
+                    decisionQueue: OfflineDecisionQueue(fileURL: tempQueueURL),
+                    userDefaults: defaults
+                )
+                let event = GateEvent(
+                    id: "evt_reject_\(policy.rawValue)_\(risk.rawValue)",
+                    caller: "ttmuse",
+                    target: "openab",
+                    action: "開 PR",
+                    title: "Reject Bypass Matrix Test",
+                    reason: "Verify reject never triggers Face ID",
+                    bodyRef: nil,
+                    scan: [],
+                    risk: risk,
+                    expiry: Date().addingTimeInterval(3600)
+                )
+                state.events = [event]
+                state.faceIDPolicy = policy
+
+                await state.signDecision(request: SignDecisionRequest(eventId: event.id, decision: .reject))
+
+                XCTAssertEqual(mockSigning.authenticateCallCount, 0, "Reject MUST NEVER call biometrics for \(policy)/\(risk)")
+                XCTAssertEqual(state.decisionHistory.count, 1, "Reject must succeed for \(policy)/\(risk)")
+                let recorded = try XCTUnwrap(state.decisionHistory.first)
+                XCTAssertEqual(recorded.decision, .reject)
+                XCTAssertFalse(recorded.ownerPresenceVerified, "Reject bypass must record ownerPresenceVerified = false")
+                XCTAssertEqual(recorded.authMethodLabel, LocalAuthSigningService.rejectBypassAuthMethodLabel)
+                XCTAssertFalse(recorded.authMethodLabel.contains("Face ID"))
+                XCTAssertFalse(recorded.authMethodLabel.contains("Touch ID"))
+                XCTAssertFalse(state.events.contains(where: { $0.id == event.id }), "Rejected event must be removed from queue")
+            }
+        }
+    }
+
+    @MainActor
+    func testRejectUnknownEventAfterOpenEventBypassesFaceID() async throws {
+        let suiteName = "com.ttmuse.sentinel.tests.reject-unknown-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempQueueURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sentinel-reject-unknown-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempQueueURL) }
+
+        let mockSigning = MockSigningService()
+        let state = AppState(
+            signingService: mockSigning,
+            decisionQueue: OfflineDecisionQueue(fileURL: tempQueueURL),
+            userDefaults: defaults
+        )
+        state.events = []
+        state.faceIDPolicy = .all
+        state.openEvent(id: "evt_unknown_reject_xyz")
+        XCTAssertEqual(state.selectedEventForDetail?.risk, .red)
+
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_unknown_reject_xyz", decision: .reject))
+        XCTAssertEqual(mockSigning.authenticateCallCount, 0, "Reject of unknown .red event under .all must NOT invoke Face ID")
+        XCTAssertEqual(state.decisionHistory.count, 1)
+        XCTAssertFalse(state.decisionHistory[0].ownerPresenceVerified)
+        XCTAssertEqual(state.decisionHistory[0].authMethodLabel, LocalAuthSigningService.rejectBypassAuthMethodLabel)
+    }
+
+    @MainActor
+    func testRejectSucceedsWhenBiometricsUnavailableAndApproveRedStillFailsClosed() async throws {
+        let suiteName = "com.ttmuse.sentinel.tests.reject-unavail-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempQueueURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sentinel-reject-unavail-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempQueueURL) }
+
+        let failClosedService = LocalAuthSigningService(
+            allowUnavailableFallback: false,
+            biometricsAvailabilityOverride: { (false, "No biometrics enrolled") }
+        )
+
+        // Direct service call: reject must NOT throw even when requireOwnerPresence: true is passed.
+        let directSigned = try await failClosedService.signDecision(
+            eventId: "evt_direct_reject",
+            decision: .reject,
+            requireOwnerPresence: true
+        )
+        XCTAssertFalse(directSigned.ownerPresenceVerified)
+        XCTAssertEqual(directSigned.authMethodLabel, LocalAuthSigningService.rejectBypassAuthMethodLabel)
+        XCTAssertFalse(directSigned.authMethodLabel.contains("Face ID"))
+        XCTAssertFalse(directSigned.authMethodLabel.contains("Touch ID"))
+
+        // AppState flow: approve red fails closed under .all and .highOnly; reject red succeeds immediately.
+        let state = AppState(
+            signingService: failClosedService,
+            decisionQueue: OfflineDecisionQueue(fileURL: tempQueueURL),
+            userDefaults: defaults
+        )
+        let redEvent = GateEvent(
+            id: "evt_red_reject_vs_approve",
+            caller: "ttmuse",
+            target: "openab",
+            action: "合併 PR",
+            title: "Red Event Test",
+            reason: "Verify fail-closed approve vs always-open reject",
+            bodyRef: nil,
+            scan: [.init(category: "credential_pattern", count: 1)],
+            risk: .red,
+            expiry: Date().addingTimeInterval(3600)
+        )
+        state.events = [redEvent]
+
+        for policy in [FaceIDPolicy.all, FaceIDPolicy.highOnly] {
+            state.faceIDPolicy = policy
+            await state.signDecision(request: SignDecisionRequest(eventId: redEvent.id, decision: .approve))
+            XCTAssertEqual(state.decisionHistory.count, 0, "Approve .red under \(policy) must fail closed when biometrics unavailable")
+            XCTAssertTrue(state.statusBannerIsError, "Fail-closed approve error must set statusBannerIsError = true")
+            XCTAssertTrue(state.events.contains(where: { $0.id == redEvent.id }))
+        }
+
+        state.faceIDPolicy = .all
+        await state.signDecision(request: SignDecisionRequest(eventId: redEvent.id, decision: .reject))
+        XCTAssertEqual(state.decisionHistory.count, 1, "Reject .red under .all must succeed even when biometrics unavailable")
+        XCTAssertFalse(state.statusBannerIsError)
+        XCTAssertFalse(state.decisionHistory[0].ownerPresenceVerified)
+        XCTAssertEqual(state.decisionHistory[0].authMethodLabel, LocalAuthSigningService.rejectBypassAuthMethodLabel)
+        XCTAssertFalse(state.events.contains(where: { $0.id == redEvent.id }))
+    }
 }
+

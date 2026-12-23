@@ -106,13 +106,13 @@ enum FaceIDPolicy: String, Codable, Equatable, CaseIterable, Identifiable {
     var detailDescription: String {
         switch self {
         case .all:
-            return "每一次核准／駁回都需要通過 Face ID 驗證後才簽署。"
+            return "每一次核准（放行）都需要通過 Face ID 驗證後才簽署；駁回永遠免驗證。"
         case .none:
-            return "簽署決定時不要求 Face ID（仍保留登入解鎖與紅色卡片詳情頁鎖定規則）。"
+            return "核准（放行）時不要求 Face ID（仍保留登入解鎖與紅色卡片詳情頁鎖定規則）；駁回永遠免驗證。"
         case .mediumAndHigh:
-            return "中風險（橘燈 infra）與高風險（紅燈 credential）需要 Face ID；低風險（綠燈無命中）直接簽署。"
+            return "核准中風險（橘燈 infra）與高風險（紅燈 credential）需要 Face ID；低風險直接簽署；駁回永遠免驗證。"
         case .highOnly:
-            return "預設：僅高風險（紅燈）需要 Face ID；中／低風險直接簽署。"
+            return "預設：僅核准高風險（紅燈）需要 Face ID；中／低風險直接簽署；駁回永遠免驗證。"
         }
     }
 

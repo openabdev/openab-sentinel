@@ -10,6 +10,12 @@ final class AppIconBundleTests: XCTestCase {
         XCTAssertEqual(iconName, "AppIcon")
     }
 
+    func testBundleDisplayNameIsSentinel() throws {
+        let info = try XCTUnwrap(Bundle.main.infoDictionary, "Bundle.main.infoDictionary missing")
+        let displayName = try XCTUnwrap(info["CFBundleDisplayName"] as? String, "CFBundleDisplayName missing from Info.plist")
+        XCTAssertEqual(displayName, "Sentinel")
+    }
+
     func testCompiledAssetsCarExistsInBundle() throws {
         let assetsURL = try XCTUnwrap(
             Bundle.main.url(forResource: "Assets", withExtension: "car"),

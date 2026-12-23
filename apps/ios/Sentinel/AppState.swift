@@ -191,7 +191,8 @@ final class AppState: ObservableObject {
         let eventRisk = events.first(where: { $0.id == request.eventId })?.risk
             ?? (selectedEventForDetail?.id == request.eventId ? selectedEventForDetail?.risk : nil)
             ?? .red // Fail-closed: unknown event risk defaults to high.
-        let requiresFaceID = faceIDPolicy.requiresFaceID(for: eventRisk)
+        // Owner rule (openabdev/openab-sentinel#130): Face ID policy only governs approve; reject never runs Face ID.
+        let requiresFaceID = request.decision == .approve && faceIDPolicy.requiresFaceID(for: eventRisk)
         do {
             let signed = try await signingService.signDecision(
                 eventId: request.eventId,
