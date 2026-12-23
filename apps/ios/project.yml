@@ -1,0 +1,77 @@
+name: Sentinel
+options:
+  bundleIdPrefix: com.ttmuse
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    DEVELOPMENT_TEAM: 6LPQNY95AQ
+    SWIFT_VERSION: "5.10"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "202612230254"
+    CODE_SIGN_STYLE: Automatic
+targets:
+  Sentinel:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sentinel
+        excludes:
+          - "Info.plist"
+          - "Resources"
+      - path: Sentinel/Resources
+        buildPhase: resources
+    info:
+      path: Sentinel/Info.plist
+      properties:
+        CFBundleDisplayName: Sentinel
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSFaceIDUsageDescription: "Sentinel uses Face ID to confirm owner presence before unlocking and signing gate decisions."
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ttmuse.sentinel
+        INFOPLIST_FILE: Sentinel/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: NO
+  SentinelTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: SentinelTests
+    dependencies:
+      - target: Sentinel
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ttmuse.sentinel.tests
+        GENERATE_INFOPLIST_FILE: YES
+  SentinelUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: SentinelUITests
+    dependencies:
+      - target: Sentinel
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ttmuse.sentinel.uitests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Sentinel:
+    build:
+      targets:
+        Sentinel: all
+        SentinelTests: [test]
+        SentinelUITests: [test]
+    test:
+      gatherCoverageData: false
+      targets:
+        - name: SentinelTests
+        - name: SentinelUITests

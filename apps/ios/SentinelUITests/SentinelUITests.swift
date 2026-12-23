@@ -1,0 +1,314 @@
+import XCTest
+
+final class SentinelUITests: XCTestCase {
+    private var app: XCUIApplication!
+
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+        app = XCUIApplication()
+        app.launchArguments.append("--allow-biometrics-fallback")
+    }
+
+    /// Test 1: Login biometric path does not crash (no TCC missing NSFaceIDUsageDescription abort).
+    /// On devices without enrolled biometrics (or simulator), fallback unlocks into the Gate cards view.
+    /// On devices with enrolled Face ID / Touch ID, a system biometric prompt may appear and keep the app alive.
+    func testLoginBiometricPathDoesNotCrash() throws {
+        app.launch()
+
+        let unlockButton = app.buttons["使用 Face ID 解鎖（REAL）"]
+        XCTAssertTrue(unlockButton.waitForExistence(timeout: 10), "Login unlock button should be visible")
+        unlockButton.tap()
+
+        // Wait briefly for either fallback navigation or system biometric prompt.
+        let cardsNav = app.navigationBars["Gate 卡片"]
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let unlocked = cardsNav.waitForExistence(timeout: 4)
+        let appStillAlive = app.state == .runningForeground || app.state == .runningBackground
+
+        if !unlocked {
+            // If a real biometric prompt appeared on SpringBoard, verify the app did not crash.
+            let hasSystemAlert = springboard.alerts.firstMatch.exists || springboard.buttons["Cancel"].exists || springboard.buttons["取消"].exists
+            XCTAssertTrue(appStillAlive || hasSystemAlert, "App must remain alive when biometric prompt is shown")
+        } else {
+            XCTAssertTrue(cardsNav.exists, "Main Gate cards screen should be visible after fallback unlock")
+        }
+    }
+
+    /// Test 2: Sign decision biometric path from the Gate cards view does not crash.
+    /// If biometrics are unenrolled (fallback), approves the event and checks Decision History tab.
+    func testSignDecisionBiometricPathDoesNotCrash() throws {
+        app.launch()
+
+        let unlockButton = app.buttons["使用 Face ID 解鎖（REAL）"]
+        XCTAssertTrue(unlockButton.waitForExistence(timeout: 10), "Login unlock button should be visible")
+        unlockButton.tap()
+
+        let cardsNav = app.navigationBars["Gate 卡片"]
+        guard cardsNav.waitForExistence(timeout: 6) else {
+            // Real biometric prompt on enrolled device requires physical owner interaction (Face ID / Touch ID).
+            let appAlive = app.state == .runningForeground || app.state == .runningBackground
+            XCTAssertTrue(appAlive, "App must not crash when biometric prompt blocks login on enrolled device")
+            throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock into Gate cards screen.")
+        }
+
+        // Verify official Sentinel Gate (Near Push-style) Style B card layout:
+        let webView = app.webViews.firstMatch
+        XCTAssertTrue(webView.waitForExistence(timeout: 10), "Gate cards WKWebView should be visible")
+
+        // 1. Top bar ("Sentinel Gate" + caller username)
+        XCTAssertTrue(webView.staticTexts["Sentinel Gate"].firstMatch.waitForExistence(timeout: 5), "Top bar should show 'Sentinel Gate'")
+        XCTAssertTrue(webView.staticTexts["ttmuse"].firstMatch.exists, "Caller username should be visible in top bar")
+
+        // 2. Oversized action headline (uppercased, appears once)
+        let headline = webView.staticTexts["開 ISSUE"].firstMatch
+        XCTAssertTrue(headline.exists, "Oversized action headline '開 ISSUE' should be visible")
+
+        // 3. Target repo + visibility line
+        let repoPredicate = NSPredicate(format: "label CONTAINS 'openab' AND label CONTAINS '公開 repo'")
+        XCTAssertTrue(webView.staticTexts.matching(repoPredicate).firstMatch.exists, "Target repo + visibility line should be visible")
+
+        // 4. Issue title
+        XCTAssertTrue(webView.staticTexts["P1 storage 營運改善計劃"].firstMatch.exists, "Issue title should be visible")
+
+        // 5. Single-line reason
+        let reasonPredicate = NSPredicate(format: "label CONTAINS '理由'")
+        XCTAssertTrue(webView.staticTexts.matching(reasonPredicate).firstMatch.exists, "Single-line reason should be visible")
+
+        // 6. Pattern scan section with Traditional Chinese labels (NO raw snake_case keys!)
+        XCTAssertTrue(webView.staticTexts["Pattern 掃描"].firstMatch.exists, "Pattern 掃描 heading should be visible")
+        XCTAssertTrue(webView.staticTexts["節點名稱"].firstMatch.exists, "Translated label '節點名稱' should be visible")
+        XCTAssertTrue(webView.staticTexts["內部路徑"].firstMatch.exists, "Translated label '內部路徑' should be visible")
+        XCTAssertTrue(webView.staticTexts["具體 IP 位址"].firstMatch.exists, "Translated label '具體 IP 位址' should be visible")
+
+        let rawSnakeCaseKeys = ["node_name", "internal_path", "infra_ip_placeholder"]
+        for rawKey in rawSnakeCaseKeys {
+            let match = webView.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", rawKey)).firstMatch
+            XCTAssertFalse(match.exists, "Style B card face must NOT show raw snake_case key '\(rawKey)'")
+        }
+
+        // 7. Bottom risk status sentence (no badge/chip)
+        let statusPredicate = NSPredicate(format: "label CONTAINS '偵測到敏感項目' OR label CONTAINS '命中密集'")
+        XCTAssertTrue(webView.staticTexts.matching(statusPredicate).firstMatch.exists, "Bottom risk status sentence should be visible")
+
+        // 8. Three action buttons: 准 / 駁 / 看詳情
+        XCTAssertTrue(webView.buttons["駁"].firstMatch.exists, "Reject button should be visible")
+        XCTAssertTrue(webView.buttons["看詳情"].firstMatch.exists, "Detail button should be visible")
+
+        var approveButton = app.buttons["准"].firstMatch
+        if !approveButton.waitForExistence(timeout: 5) {
+            webView.swipeUp()
+            approveButton = app.buttons["准"].firstMatch
+        }
+        if !approveButton.waitForExistence(timeout: 3) {
+            let simulateButton = app.buttons["模擬事件"]
+            if simulateButton.exists {
+                simulateButton.tap()
+                sleep(1)
+            }
+            approveButton = app.buttons["准"].firstMatch
+        }
+        if !approveButton.exists {
+            // Fall back to matching inside the webView by label substring
+            let predicate = NSPredicate(format: "label == '准' OR label CONTAINS '准'")
+            approveButton = webView.descendants(matching: .button).matching(predicate).firstMatch
+        }
+        XCTAssertTrue(
+            approveButton.waitForExistence(timeout: 5),
+            "Approve button should be visible in Gate card. WebView hierarchy:\n\(webView.debugDescription)"
+        )
+        if !approveButton.isHittable {
+            webView.swipeUp()
+        }
+        approveButton.tap()
+
+        // Wait briefly for fallback signing or real biometric prompt.
+        sleep(2)
+        let appAlive = app.state == .runningForeground || app.state == .runningBackground
+        XCTAssertTrue(appAlive, "App must not crash after tapping approve / triggering signDecision")
+
+        // Check Decision History tab if fallback completed without modal biometric alert.
+        let historyTab = app.tabBars.buttons["紀錄"]
+        if historyTab.exists && historyTab.isHittable {
+            historyTab.tap()
+            let historyNav = app.navigationBars["決定紀錄"]
+            XCTAssertTrue(historyNav.waitForExistence(timeout: 5), "Decision History navigation bar should appear")
+            let recordedApprove = app.staticTexts["准 (approve)"].firstMatch
+            XCTAssertTrue(recordedApprove.waitForExistence(timeout: 5), "Signed approve decision should appear in Decision History")
+        }
+    }
+
+    /// Test 3: Default swipe direction (Left = approve / Go, Right = reject / No Go):
+    /// Swipe left on Orange card triggers approve through bridge -> Decision History,
+    /// and the promoted Red locked card CANNOT be swiped left to approve.
+    func testSwipeApproveAndRedCardLocked() throws {
+        app.launch()
+
+        let unlockButton = app.buttons["使用 Face ID 解鎖（REAL）"]
+        XCTAssertTrue(unlockButton.waitForExistence(timeout: 10), "Login unlock button should be visible")
+        unlockButton.tap()
+
+        let cardsNav = app.navigationBars["Gate 卡片"]
+        guard cardsNav.waitForExistence(timeout: 6) else {
+            throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
+        }
+
+        // Clear any leftover persisted decision history from prior UI test runs.
+        let historyTab = app.tabBars.buttons["紀錄"]
+        if historyTab.waitForExistence(timeout: 5) {
+            historyTab.tap()
+            let clearBtn = app.buttons["清除"]
+            if clearBtn.waitForExistence(timeout: 2) {
+                clearBtn.tap()
+            }
+            app.tabBars.buttons["卡片"].tap()
+        }
+
+        let webView = app.webViews.firstMatch
+        XCTAssertTrue(webView.waitForExistence(timeout: 10), "Gate cards WKWebView should be visible")
+        XCTAssertTrue(webView.staticTexts["開 ISSUE"].firstMatch.waitForExistence(timeout: 5), "Orange card should be on top of stack")
+        XCTAssertTrue(
+            webView.staticTexts.matching(NSPredicate(format: "label CONTAINS '左滑核准'")).firstMatch.exists,
+            "Default deck hint should indicate Left = approve"
+        )
+
+        // Default: Swipe LEFT on the top Orange card to approve via bridge.
+        let start = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.80, dy: 0.35))
+        let endLeft = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.35))
+        start.press(forDuration: 0.05, thenDragTo: endLeft)
+
+        // Wait for fly-out animation + bridge signDecision -> next card (Red locked) promoted.
+        let redTitle = webView.staticTexts["新增測試憑證範例設定（紅色鎖定）"].firstMatch
+        XCTAssertTrue(redTitle.waitForExistence(timeout: 6), "Red locked card should promote to top after Orange card left-swipe approve")
+
+        // Attempt to swipe LEFT on the Red locked card: must remain locked and NOT promote the Green card!
+        let redStart = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.80, dy: 0.35))
+        let redEndLeft = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.35))
+        redStart.press(forDuration: 0.05, thenDragTo: redEndLeft)
+        sleep(1)
+
+        XCTAssertTrue(redTitle.exists, "Red locked card must remain on top and resist left-swipe approve")
+        let approveButton = webView.buttons["准"].firstMatch
+        XCTAssertFalse(approveButton.isEnabled, "Approve button on Red locked card must stay disabled")
+
+        // Verify the Orange approve decision was recorded via the bridge in Decision History.
+        if historyTab.exists && historyTab.isHittable {
+            historyTab.tap()
+            XCTAssertTrue(app.staticTexts["evt_proto_1730"].firstMatch.waitForExistence(timeout: 5), "Left-swiped Orange event ID should appear in Decision History")
+            XCTAssertTrue(app.staticTexts["准 (approve)"].firstMatch.exists, "Left-swipe default must record approve")
+            XCTAssertFalse(app.staticTexts["evt_proto_1731"].firstMatch.exists, "Locked Red event must NOT be approved by left swipe")
+        }
+    }
+
+    /// Test 4: Toggling '交換左右滑動方向' in Settings swaps mapping to Right = approve (Go).
+    func testSwappedSwipeDirectionSetting() throws {
+        app.launch()
+
+        let unlockButton = app.buttons["使用 Face ID 解鎖（REAL）"]
+        XCTAssertTrue(unlockButton.waitForExistence(timeout: 10), "Login unlock button should be visible")
+        unlockButton.tap()
+
+        let cardsNav = app.navigationBars["Gate 卡片"]
+        guard cardsNav.waitForExistence(timeout: 6) else {
+            throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
+        }
+
+        // Open Settings tab and toggle '交換左右滑動方向' ON.
+        let settingsTab = app.tabBars.buttons["設定"]
+        XCTAssertTrue(settingsTab.waitForExistence(timeout: 5), "Settings tab should exist")
+        settingsTab.tap()
+
+        let swapSwitch = app.switches["交換左右滑動方向"]
+        XCTAssertTrue(swapSwitch.waitForExistence(timeout: 5), "Swap swipe direction toggle should exist")
+        if (swapSwitch.value as? String) != "1" {
+            swapSwitch.coordinate(withNormalizedOffset: CGVector(dx: 0.90, dy: 0.5)).tap()
+            sleep(1)
+        }
+        XCTAssertEqual(swapSwitch.value as? String, "1", "Swap swipe direction toggle should be ON")
+        XCTAssertTrue(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS '右滑 = 准'")).firstMatch.waitForExistence(timeout: 3),
+            "Settings subtitle should confirm Right = approve"
+        )
+
+        // Return to Cards tab and verify hint updated to Right = approve.
+        app.tabBars.buttons["卡片"].tap()
+        let webView = app.webViews.firstMatch
+        XCTAssertTrue(webView.waitForExistence(timeout: 10))
+        XCTAssertTrue(
+            webView.staticTexts.matching(NSPredicate(format: "label CONTAINS '右滑核准'")).firstMatch.waitForExistence(timeout: 5),
+            "Swapped deck hint should indicate Right = approve"
+        )
+
+        // Swipe RIGHT on Orange card to approve in swapped mode.
+        let start = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.20, dy: 0.35))
+        let endRight = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.35))
+        start.press(forDuration: 0.05, thenDragTo: endRight)
+
+        let redTitle = webView.staticTexts["新增測試憑證範例設定（紅色鎖定）"].firstMatch
+        XCTAssertTrue(redTitle.waitForExistence(timeout: 6), "Red locked card should promote after swapped right-swipe approve")
+
+        // Verify approve was recorded in Decision History.
+        let historyTab = app.tabBars.buttons["紀錄"]
+        historyTab.tap()
+        XCTAssertTrue(app.staticTexts["evt_proto_1730"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["准 (approve)"].firstMatch.exists, "Swapped right-swipe must record approve")
+
+        // Restore default swipe direction (OFF) so subsequent tests see the default UserDefaults state.
+        settingsTab.tap()
+        let restoreSwitch = app.switches["交換左右滑動方向"]
+        if restoreSwitch.waitForExistence(timeout: 5), (restoreSwitch.value as? String) == "1" {
+            restoreSwitch.coordinate(withNormalizedOffset: CGVector(dx: 0.90, dy: 0.5)).tap()
+        }
+    }
+
+    /// Test 5: Red locked card keeps Approve disabled on card face,
+    /// but tapping '看詳情' exposes Approve ('准') inside Detail view,
+    /// which routes through signDecision, dismisses the sheet, and records evt_proto_1731 as approve.
+    func testRedCardApproveInsideDetailView() throws {
+        app.launch()
+
+        let unlockButton = app.buttons["使用 Face ID 解鎖（REAL）"]
+        XCTAssertTrue(unlockButton.waitForExistence(timeout: 10), "Login unlock button should be visible")
+        unlockButton.tap()
+
+        let cardsNav = app.navigationBars["Gate 卡片"]
+        guard cardsNav.waitForExistence(timeout: 6) else {
+            throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
+        }
+
+        let webView = app.webViews.firstMatch
+        XCTAssertTrue(webView.waitForExistence(timeout: 10))
+        XCTAssertTrue(webView.staticTexts["開 ISSUE"].firstMatch.waitForExistence(timeout: 5))
+
+        // Dismiss the top Orange card via default left swipe so Red card is on top.
+        let start = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.80, dy: 0.35))
+        let endLeft = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.35))
+        start.press(forDuration: 0.05, thenDragTo: endLeft)
+
+        let redTitle = webView.staticTexts["新增測試憑證範例設定（紅色鎖定）"].firstMatch
+        XCTAssertTrue(redTitle.waitForExistence(timeout: 6), "Red locked card should be on top")
+        XCTAssertTrue(
+            webView.staticTexts["開啟詳情檢視後可於詳情內核准"].firstMatch.exists,
+            "Red card face hint should direct user to Detail view to approve"
+        )
+        XCTAssertFalse(webView.buttons["准"].firstMatch.isEnabled, "Approve on Red card face must remain disabled")
+
+        // Open Detail view and tap Approve inside Detail sheet.
+        let detailButton = webView.buttons["看詳情"].firstMatch
+        XCTAssertTrue(detailButton.waitForExistence(timeout: 5))
+        detailButton.tap()
+
+        let detailApprove = app.buttons["detailApproveButton"]
+        XCTAssertTrue(detailApprove.waitForExistence(timeout: 5), "Approve button must exist inside Detail view")
+        detailApprove.tap()
+
+        // Sheet should dismiss and Green card should now be promoted to the top.
+        let greenTitle = webView.staticTexts["更新每週例行檢查清單"].firstMatch
+        XCTAssertTrue(greenTitle.waitForExistence(timeout: 6), "Green card should promote after approving Red card inside Detail view")
+
+        // Verify evt_proto_1731 was recorded as approve in Decision History.
+        let historyTab = app.tabBars.buttons["紀錄"]
+        historyTab.tap()
+        XCTAssertTrue(app.staticTexts["evt_proto_1731"].firstMatch.waitForExistence(timeout: 5), "Red event evt_proto_1731 should appear in Decision History")
+        XCTAssertTrue(app.staticTexts["准 (approve)"].firstMatch.exists, "Detail approve must record approve")
+    }
+}
