@@ -50,9 +50,48 @@ final class SentinelUITests: XCTestCase {
             throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock into Gate cards screen.")
         }
 
-        // Ensure an event card is available (sample event is loaded by default, but tap simulate if needed).
+        // Verify official Sentinel Gate (Near Push-style) Style B card layout:
         let webView = app.webViews.firstMatch
         XCTAssertTrue(webView.waitForExistence(timeout: 10), "Gate cards WKWebView should be visible")
+
+        // 1. Top bar ("Sentinel Gate" + caller username)
+        XCTAssertTrue(webView.staticTexts["Sentinel Gate"].firstMatch.waitForExistence(timeout: 5), "Top bar should show 'Sentinel Gate'")
+        XCTAssertTrue(webView.staticTexts["ttmuse"].firstMatch.exists, "Caller username should be visible in top bar")
+
+        // 2. Oversized action headline (uppercased, appears once)
+        let headline = webView.staticTexts["開 ISSUE"].firstMatch
+        XCTAssertTrue(headline.exists, "Oversized action headline '開 ISSUE' should be visible")
+
+        // 3. Target repo + visibility line
+        let repoPredicate = NSPredicate(format: "label CONTAINS 'openab' AND label CONTAINS '公開 repo'")
+        XCTAssertTrue(webView.staticTexts.matching(repoPredicate).firstMatch.exists, "Target repo + visibility line should be visible")
+
+        // 4. Issue title
+        XCTAssertTrue(webView.staticTexts["P1 storage 營運改善計劃"].firstMatch.exists, "Issue title should be visible")
+
+        // 5. Single-line reason
+        let reasonPredicate = NSPredicate(format: "label CONTAINS '理由'")
+        XCTAssertTrue(webView.staticTexts.matching(reasonPredicate).firstMatch.exists, "Single-line reason should be visible")
+
+        // 6. Pattern scan section with Traditional Chinese labels (NO raw snake_case keys!)
+        XCTAssertTrue(webView.staticTexts["Pattern 掃描"].firstMatch.exists, "Pattern 掃描 heading should be visible")
+        XCTAssertTrue(webView.staticTexts["節點名稱"].firstMatch.exists, "Translated label '節點名稱' should be visible")
+        XCTAssertTrue(webView.staticTexts["內部路徑"].firstMatch.exists, "Translated label '內部路徑' should be visible")
+        XCTAssertTrue(webView.staticTexts["具體 IP 位址"].firstMatch.exists, "Translated label '具體 IP 位址' should be visible")
+
+        let rawSnakeCaseKeys = ["node_name", "internal_path", "infra_ip_placeholder"]
+        for rawKey in rawSnakeCaseKeys {
+            let match = webView.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", rawKey)).firstMatch
+            XCTAssertFalse(match.exists, "Style B card face must NOT show raw snake_case key '\(rawKey)'")
+        }
+
+        // 7. Bottom risk status sentence (no badge/chip)
+        let statusPredicate = NSPredicate(format: "label CONTAINS '偵測到敏感項目' OR label CONTAINS '命中密集'")
+        XCTAssertTrue(webView.staticTexts.matching(statusPredicate).firstMatch.exists, "Bottom risk status sentence should be visible")
+
+        // 8. Three action buttons: 准 / 駁 / 看詳情
+        XCTAssertTrue(webView.buttons["駁"].firstMatch.exists, "Reject button should be visible")
+        XCTAssertTrue(webView.buttons["看詳情"].firstMatch.exists, "Detail button should be visible")
 
         var approveButton = app.buttons["准"].firstMatch
         if !approveButton.waitForExistence(timeout: 5) {
