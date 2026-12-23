@@ -320,4 +320,78 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["evt_proto_1731"].firstMatch.waitForExistence(timeout: 5), "Red event evt_proto_1731 should appear in Decision History")
         XCTAssertTrue(app.staticTexts["准 (approve)"].firstMatch.exists, "Detail approve must record approve")
     }
+
+    private func scrollToElement(_ element: XCUIElement, maxSwipes: Int = 5) {
+        let scrollContainer = app.collectionViews.firstMatch
+        for _ in 0..<maxSwipes {
+            if element.exists && element.isHittable {
+                return
+            }
+            if scrollContainer.exists {
+                scrollContainer.swipeUp()
+            } else {
+                app.swipeUp()
+            }
+        }
+    }
+
+    /// Test 6: Settings displays the 4-level Face ID policy picker, defaults to 只有高風險才需要,
+    /// persists selection across app relaunch, and restores default afterward.
+    func testFaceIDPolicySettingsDefaultAndPersistence() throws {
+        app.launch()
+
+        let unlockButton = app.buttons["使用 Face ID 解鎖（REAL）"]
+        XCTAssertTrue(unlockButton.waitForExistence(timeout: 10), "Login unlock button should be visible")
+        unlockButton.tap()
+
+        let cardsNav = app.navigationBars["Gate 卡片"]
+        guard cardsNav.waitForExistence(timeout: 6) else {
+            throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
+        }
+
+        openDrawerAndSelect("drawerItem_settings")
+        XCTAssertTrue(app.navigationBars["設定"].waitForExistence(timeout: 5), "Settings screen should appear")
+
+        let allOpt = app.buttons["faceIDPolicy_all"]
+        let noneOpt = app.buttons["faceIDPolicy_none"]
+        let medHighOpt = app.buttons["faceIDPolicy_mediumAndHigh"]
+        let highOnlyOpt = app.buttons["faceIDPolicy_highOnly"]
+
+        scrollToElement(highOnlyOpt)
+        XCTAssertTrue(allOpt.waitForExistence(timeout: 5), "Policy option 全部決策都需要 must exist")
+        XCTAssertTrue(noneOpt.exists, "Policy option 全部都不需要 must exist")
+        XCTAssertTrue(medHighOpt.exists, "Policy option 只有中高風險才需要 must exist")
+        XCTAssertTrue(highOnlyOpt.exists, "Policy option 只有高風險才需要 must exist")
+        XCTAssertTrue(highOnlyOpt.isSelected, "Default Face ID policy must be 只有高風險才需要")
+
+        // Select 只有中高風險才需要
+        scrollToElement(medHighOpt)
+        medHighOpt.tap()
+        XCTAssertTrue(medHighOpt.isSelected, "Tapped policy option 只有中高風險才需要 should become selected")
+
+        // Relaunch and verify persistence across launches.
+        app.terminate()
+        app.launch()
+
+        let unlockButton2 = app.buttons["使用 Face ID 解鎖（REAL）"]
+        XCTAssertTrue(unlockButton2.waitForExistence(timeout: 10))
+        unlockButton2.tap()
+        guard app.navigationBars["Gate 卡片"].waitForExistence(timeout: 6) else {
+            throw XCTSkip("Device has enrolled biometrics requiring physical interaction after relaunch.")
+        }
+
+        openDrawerAndSelect("drawerItem_settings")
+        XCTAssertTrue(app.navigationBars["設定"].waitForExistence(timeout: 5))
+        let medHighAfterRelaunch = app.buttons["faceIDPolicy_mediumAndHigh"]
+        scrollToElement(medHighAfterRelaunch)
+        XCTAssertTrue(medHighAfterRelaunch.waitForExistence(timeout: 5))
+        XCTAssertTrue(medHighAfterRelaunch.isSelected, "Selected Face ID policy must persist across relaunch")
+
+        // Restore default 只有高風險才需要 so subsequent tests see the default UserDefaults state.
+        let highOnlyRestore = app.buttons["faceIDPolicy_highOnly"]
+        scrollToElement(highOnlyRestore)
+        XCTAssertTrue(highOnlyRestore.waitForExistence(timeout: 5))
+        highOnlyRestore.tap()
+        XCTAssertTrue(highOnlyRestore.isSelected, "Default Face ID policy should be restored")
+    }
 }
