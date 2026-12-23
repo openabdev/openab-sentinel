@@ -2,34 +2,34 @@ import CryptoKit
 import Foundation
 import LocalAuthentication
 
-/// Frozen #135 wire payload submitted to the daemon decision-intake endpoint.
+/// Frozen #135 / #138 wire payload submitted to `POST /api/v1/decisions`.
 struct SignedDecisionRequest: Codable, Equatable {
-    let v: Int
+    let rpId: String
+    let deviceId: String
+    let keyId: String
     let decisionId: String
     let eventId: String
     let decision: DecisionKind
     /// RFC 3339 UTC timestamp with seconds precision (no fractional seconds, trailing `Z`).
     let signedAt: String
-    let keyId: String
-    let deviceId: String
-    let ownerPresenceVerified: Bool
-    let authMethod: String
-    let simulated: Bool
     /// Base64-encoded ECDSA-P256-SHA256 ASN.1 DER signature over the canonical #135 preimage.
-    let signature: String
+    let signatureDerB64: String
+    /// **Unauthenticated client claim** in v1 (not covered by the canonical signed preimage).
+    /// Sentinel never treats this boolean as cryptographic proof of owner presence.
+    let ownerPresenceVerified: Bool
+    let simulated: Bool
 
     enum CodingKeys: String, CodingKey {
-        case v
+        case rpId = "rp_id"
+        case deviceId = "device_id"
+        case keyId = "key_id"
         case decisionId = "decision_id"
         case eventId = "event_id"
         case decision
         case signedAt = "signed_at"
-        case keyId = "key_id"
-        case deviceId = "device_id"
+        case signatureDerB64 = "signature_der_b64"
         case ownerPresenceVerified = "owner_presence_verified"
-        case authMethod = "auth_method"
         case simulated
-        case signature
     }
 }
 
@@ -83,17 +83,16 @@ struct SignedDecision: Codable, Equatable, Identifiable {
 
     var wireRequest: SignedDecisionRequest {
         SignedDecisionRequest(
-            v: 1,
+            rpId: rpId,
+            deviceId: deviceId,
+            keyId: keyID,
             decisionId: id.uuidString.lowercased(),
             eventId: eventId,
             decision: decision,
             signedAt: signedAtRFC3339,
-            keyId: keyID,
-            deviceId: deviceId,
+            signatureDerB64: signatureBase64,
             ownerPresenceVerified: ownerPresenceVerified,
-            authMethod: authMethodLabel,
-            simulated: simulated,
-            signature: signatureBase64
+            simulated: simulated
         )
     }
 }
@@ -101,6 +100,7 @@ struct SignedDecision: Codable, Equatable, Identifiable {
 enum SigningError: LocalizedError, Equatable {
     case ownerPresenceDenied(String)
     case biometricsUnavailable(String)
+    case deviceNotPaired
     case keyNotEnrolled
     case keyGenerationFailed(String)
     case invalidPublicKey(String)
@@ -113,6 +113,8 @@ enum SigningError: LocalizedError, Equatable {
             return msg
         case .biometricsUnavailable(let msg):
             return msg
+        case .deviceNotPaired:
+            return "Device is not paired with a Sentinel server. Please complete pairing first."
         case .keyNotEnrolled:
             return "Device signing key is not enrolled. Please re-pair this device."
         case .keyGenerationFailed(let msg):
@@ -140,7 +142,12 @@ protocol SigningServiceProtocol {
 /// - On real devices, `DeviceKeyStore.defaultStore()` is strictly `SecureEnclaveDeviceKeyStore`.
 final class LocalAuthSigningService: SigningServiceProtocol {
     static let defaultRPID = "sentinel.local"
-    static let defaultDeviceID = "ios-device-unpaired"
+    static let unpairedDeviceID = "ios-device-unpaired"
+    static let defaultDeviceID = unpairedDeviceID
+
+    var isPaired: Bool {
+        !deviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && deviceId != Self.unpairedDeviceID
+    }
 
     let allowUnavailableFallback: Bool
     let keyStore: DeviceKeyStoring
@@ -243,6 +250,15 @@ final class LocalAuthSigningService: SigningServiceProtocol {
         decision: DecisionKind,
         requireOwnerPresence: Bool
     ) async throws -> SignedDecision {
+<<<<<<< HEAD
+=======
+        guard isPaired else {
+            throw SigningError.deviceNotPaired
+        }
+
+        // #136 / #130 rule: Face ID owner-presence policy applies to approve only; deny never requires Face ID.
+        let effectiveRequirePresence = (decision == .approve) && requireOwnerPresence
+>>>>>>> 3593305 (fix(ios): align #139 wire contract with #138 a0e8be9e and address Round 1 review)
         let auth: (method: String, verified: Bool, isFallback: Bool)
         if decision == .deny {
             // Owner rule (#137 / #136): deny never invokes LAContext / Face ID under any policy or risk tier.

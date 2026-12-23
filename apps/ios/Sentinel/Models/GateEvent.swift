@@ -60,7 +60,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         case action
         case title
         case reason
-        case bodyRef = "body_ref"
+        case bodyRef = "payload_ref"
         case scan
         case risk
         case expiry

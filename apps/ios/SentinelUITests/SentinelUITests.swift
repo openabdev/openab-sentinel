@@ -359,11 +359,14 @@ final class SentinelUITests: XCTestCase {
         let medHighOpt = app.buttons["faceIDPolicy_mediumAndHigh"]
         let highOnlyOpt = app.buttons["faceIDPolicy_highOnly"]
 
-        scrollToElement(highOnlyOpt)
+        scrollToElement(allOpt)
         XCTAssertTrue(allOpt.waitForExistence(timeout: 5), "Policy option 全部決策都需要 must exist")
-        XCTAssertTrue(noneOpt.exists, "Policy option 全部都不需要 must exist")
-        XCTAssertTrue(medHighOpt.exists, "Policy option 只有中高風險才需要 must exist")
-        XCTAssertTrue(highOnlyOpt.exists, "Policy option 只有高風險才需要 must exist")
+        scrollToElement(noneOpt)
+        XCTAssertTrue(noneOpt.waitForExistence(timeout: 5), "Policy option 全部都不需要 must exist")
+        scrollToElement(medHighOpt)
+        XCTAssertTrue(medHighOpt.waitForExistence(timeout: 5), "Policy option 只有中高風險才需要 must exist")
+        scrollToElement(highOnlyOpt)
+        XCTAssertTrue(highOnlyOpt.waitForExistence(timeout: 5), "Policy option 只有高風險才需要 must exist")
         XCTAssertTrue(highOnlyOpt.isSelected, "Default Face ID policy must be 只有高風險才需要")
 
         // Select 只有中高風險才需要

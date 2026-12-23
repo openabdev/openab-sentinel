@@ -28,7 +28,7 @@ struct DeviceKeyInfo: Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case keyID = "key_id"
-        case publicKeyX963Base64 = "public_key_x963"
+        case publicKeyX963Base64 = "public_key_x963_b64"
         case keySource = "key_source"
     }
 }
@@ -76,6 +76,9 @@ enum DecisionCanonicalPayload {
             ("signed_at", signedAt)
         ]
         for (name, value) in fields {
+            if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw SigningError.invalidPreimageField(name)
+            }
             if value.utf8.contains(0x0A) || value.utf8.contains(0x0D) {
                 throw SigningError.invalidPreimageField(name)
             }

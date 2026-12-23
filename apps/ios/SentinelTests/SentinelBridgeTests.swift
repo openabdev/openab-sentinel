@@ -130,6 +130,7 @@ final class SentinelBridgeTests: XCTestCase {
 
     func testSignDecisionThrowsWhenBiometricsUnavailableAndFallbackDisabled() async {
         let service = LocalAuthSigningService(
+            deviceId: "ios-test-01",
             biometricsAvailabilityOverride: { (false, "No biometrics enrolled") }
         )
         XCTAssertFalse(service.allowUnavailableFallback)
@@ -147,6 +148,7 @@ final class SentinelBridgeTests: XCTestCase {
     func testSignDecisionFallbackMarksOwnerPresenceUnverified() async throws {
         let service = LocalAuthSigningService(
             allowUnavailableFallback: true,
+            deviceId: "ios-test-01",
             biometricsAvailabilityOverride: { (false, "Simulator") }
         )
         let decision = try await service.signDecision(eventId: "evt_1730", decision: .approve)
@@ -209,7 +211,7 @@ final class SentinelBridgeTests: XCTestCase {
           "action": "開 issue",
           "title": "P1 storage 營運改善計劃",
           "reason": "Capacity planning",
-          "body_ref": "stub://body/1730",
+          "payload_ref": "stub://body/1730",
           "scan": {
             "hits": {
               "node_name": 2,
@@ -385,6 +387,7 @@ final class SentinelBridgeTests: XCTestCase {
 
         let service = LocalAuthSigningService(
             allowUnavailableFallback: false,
+            deviceId: "ios-test-01",
             biometricsAvailabilityOverride: { (false, "No biometrics enrolled") }
         )
         let state = AppState(
@@ -491,6 +494,7 @@ final class SentinelBridgeTests: XCTestCase {
         // Next verify with LocalAuthSigningService (no fallback) that it fails closed when biometrics are unavailable.
         let failClosedService = LocalAuthSigningService(
             allowUnavailableFallback: false,
+            deviceId: "ios-test-01",
             biometricsAvailabilityOverride: { (false, "No biometrics enrolled") }
         )
         let failClosedState = AppState(
@@ -717,10 +721,10 @@ final class SentinelBridgeTests: XCTestCase {
         XCTAssertFalse(signed.keyID.contains("[stub key]"))
         XCTAssertFalse(signed.signatureBase64.contains("[stub key]"))
         XCTAssertFalse(wire.keyId.contains("[stub key]"))
-        XCTAssertFalse(wire.signature.contains("[stub key]"))
+        XCTAssertFalse(wire.signatureDerB64.contains("[stub key]"))
         XCTAssertTrue(wire.simulated, "Simulator software key / fallback decision must be marked simulated=true")
 
-        let sigDER = try XCTUnwrap(Data(base64Encoded: wire.signature))
+        let sigDER = try XCTUnwrap(Data(base64Encoded: wire.signatureDerB64))
         let signature = try P256.Signing.ECDSASignature(derRepresentation: sigDER)
 
         let validPreimage = try DecisionCanonicalPayload.buildPreimage(
@@ -734,20 +738,21 @@ final class SentinelBridgeTests: XCTestCase {
         )
         XCTAssertTrue(publicKey.isValidSignature(signature, for: validPreimage))
 
-        // Tampering with any field must fail signature verification.
-        let tamperedCases: [(String, String, String, String, DecisionKind, String)] = [
-            ("evil.test", wire.deviceId, wire.decisionId, wire.eventId, wire.decision, wire.signedAt),
-            ("sentinel.test", "other-dev", wire.decisionId, wire.eventId, wire.decision, wire.signedAt),
-            ("sentinel.test", wire.deviceId, "tampered-dec", wire.eventId, wire.decision, wire.signedAt),
-            ("sentinel.test", wire.deviceId, wire.decisionId, "tampered-evt", wire.decision, wire.signedAt),
-            ("sentinel.test", wire.deviceId, wire.decisionId, wire.eventId, .deny, wire.signedAt),
-            ("sentinel.test", wire.deviceId, wire.decisionId, wire.eventId, wire.decision, "2099-01-01T00:00:00Z")
+        // Tampering with any field (including key_id) must fail signature verification.
+        let tamperedCases: [(String, String, String, String, String, DecisionKind, String)] = [
+            ("evil.test", wire.deviceId, wire.keyId, wire.decisionId, wire.eventId, wire.decision, wire.signedAt),
+            ("sentinel.test", "other-dev", wire.keyId, wire.decisionId, wire.eventId, wire.decision, wire.signedAt),
+            ("sentinel.test", wire.deviceId, "pk_tampered", wire.decisionId, wire.eventId, wire.decision, wire.signedAt),
+            ("sentinel.test", wire.deviceId, wire.keyId, "tampered-dec", wire.eventId, wire.decision, wire.signedAt),
+            ("sentinel.test", wire.deviceId, wire.keyId, wire.decisionId, "tampered-evt", wire.decision, wire.signedAt),
+            ("sentinel.test", wire.deviceId, wire.keyId, wire.decisionId, wire.eventId, .deny, wire.signedAt),
+            ("sentinel.test", wire.deviceId, wire.keyId, wire.decisionId, wire.eventId, wire.decision, "2099-01-01T00:00:00Z")
         ]
-        for (rp, dev, decId, evtId, dec, ts) in tamperedCases {
+        for (rp, dev, kId, decId, evtId, dec, ts) in tamperedCases {
             let tampered = try DecisionCanonicalPayload.buildPreimage(
                 rpId: rp,
                 deviceId: dev,
-                keyId: wire.keyId,
+                keyId: kId,
                 decisionId: decId,
                 eventId: evtId,
                 decision: dec,
@@ -773,7 +778,20 @@ final class SentinelBridgeTests: XCTestCase {
         let data = try JSONEncoder().encode(signed.wireRequest)
         let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
 
-        XCTAssertEqual(obj["v"] as? Int, 1)
+        let expectedKeys: Set<String> = [
+            "rp_id",
+            "device_id",
+            "key_id",
+            "decision_id",
+            "event_id",
+            "decision",
+            "signed_at",
+            "signature_der_b64",
+            "owner_presence_verified",
+            "simulated"
+        ]
+        XCTAssertEqual(Set(obj.keys), expectedKeys, "SignedDecisionRequest wire JSON must match frozen #138 types.rs exactly")
+        XCTAssertEqual(obj["rp_id"] as? String, "sentinel.test")
         XCTAssertEqual(obj["event_id"] as? String, "evt_wire_1")
         XCTAssertEqual(obj["decision"] as? String, "deny")
         XCTAssertEqual(obj["device_id"] as? String, "ios-sim-02")
@@ -782,8 +800,10 @@ final class SentinelBridgeTests: XCTestCase {
         XCTAssertNotNil(obj["decision_id"] as? String)
         XCTAssertNotNil(obj["signed_at"] as? String)
         XCTAssertNotNil(obj["key_id"] as? String)
-        XCTAssertNotNil(obj["auth_method"] as? String)
-        XCTAssertNotNil(obj["signature"] as? String)
+        XCTAssertNotNil(obj["signature_der_b64"] as? String)
+        XCTAssertNil(obj["v"])
+        XCTAssertNil(obj["auth_method"])
+        XCTAssertNil(obj["signature"])
     }
 
     @MainActor
@@ -832,6 +852,7 @@ final class SentinelBridgeTests: XCTestCase {
         let service = LocalAuthSigningService(
             allowUnavailableFallback: true,
             keyStore: store,
+            deviceId: "ios-test-01",
             biometricsAvailabilityOverride: { (false, "Simulator") }
         )
         do {
@@ -842,5 +863,97 @@ final class SentinelBridgeTests: XCTestCase {
         } catch {
             XCTFail("Unexpected error: \(error)")
         }
+    }
+
+    func testEmptyAndWhitespacePreimageFieldsRejected() {
+        for empty in ["", "   ", "\t"] {
+            XCTAssertThrowsError(try DecisionCanonicalPayload.buildPreimage(rpId: empty, deviceId: "d", keyId: "k", decisionId: "dec", eventId: "e", decision: .approve, signedAt: "2026-12-23T17:00:00Z"))
+            XCTAssertThrowsError(try DecisionCanonicalPayload.buildPreimage(rpId: "r", deviceId: empty, keyId: "k", decisionId: "dec", eventId: "e", decision: .approve, signedAt: "2026-12-23T17:00:00Z"))
+            XCTAssertThrowsError(try DecisionCanonicalPayload.buildPreimage(rpId: "r", deviceId: "d", keyId: empty, decisionId: "dec", eventId: "e", decision: .approve, signedAt: "2026-12-23T17:00:00Z"))
+            XCTAssertThrowsError(try DecisionCanonicalPayload.buildPreimage(rpId: "r", deviceId: "d", keyId: "k", decisionId: empty, eventId: "e", decision: .approve, signedAt: "2026-12-23T17:00:00Z"))
+            XCTAssertThrowsError(try DecisionCanonicalPayload.buildPreimage(rpId: "r", deviceId: "d", keyId: "k", decisionId: "dec", eventId: empty, decision: .approve, signedAt: "2026-12-23T17:00:00Z"))
+            XCTAssertThrowsError(try DecisionCanonicalPayload.buildPreimage(rpId: "r", deviceId: "d", keyId: "k", decisionId: "dec", eventId: "e", decision: .approve, signedAt: empty))
+        }
+    }
+
+    func testUnpairedDeviceFailsClosedEvenWithEnrolledKey() async throws {
+        let store = SoftwareDeviceKeyStore()
+        _ = try store.enrollNewKey()
+        let service = LocalAuthSigningService(
+            allowUnavailableFallback: true,
+            keyStore: store,
+            biometricsAvailabilityOverride: { (false, "Simulator") }
+        )
+        XCTAssertFalse(service.isPaired)
+        do {
+            _ = try await service.signDecision(eventId: "evt_unpaired", decision: .deny)
+            XCTFail("Expected deviceNotPaired error when deviceId is unpaired default")
+        } catch let error as SigningError {
+            XCTAssertEqual(error, .deviceNotPaired)
+        }
+    }
+
+    func testInvalidDERSignaturesRejected() throws {
+        let store = SoftwareDeviceKeyStore()
+        let info = try store.enrollNewKey()
+        let x963 = try XCTUnwrap(Data(base64Encoded: info.publicKeyX963Base64))
+        let pub = try P256.Signing.PublicKey(x963Representation: x963)
+        let preimage = try DecisionCanonicalPayload.buildPreimage(
+            rpId: "sentinel.tailnet.ts.net",
+            deviceId: "dev_1",
+            keyId: info.keyID,
+            decisionId: "dec_1",
+            eventId: "evt_1",
+            decision: .approve,
+            signedAt: "2026-12-23T17:00:00Z"
+        )
+        let validDER = try store.sign(preimage: preimage)
+        XCTAssertTrue(pub.isValidSignature(try P256.Signing.ECDSASignature(derRepresentation: validDER), for: preimage))
+
+        // Flipped byte inside valid DER fails verification.
+        var flipped = validDER
+        flipped[flipped.count - 1] ^= 0x01
+        if let flippedSig = try? P256.Signing.ECDSASignature(derRepresentation: flipped) {
+            XCTAssertFalse(pub.isValidSignature(flippedSig, for: preimage))
+        }
+
+        // Empty / truncated / garbage bytes fail DER decoding.
+        for bad in [Data(), validDER.prefix(10), Data("not-a-der-signature".utf8)] {
+            XCTAssertThrowsError(try P256.Signing.ECDSASignature(derRepresentation: bad))
+        }
+    }
+
+    func testDeviceKeyInfoUsesFrozen138PublicKeyFieldName() throws {
+        let store = SoftwareDeviceKeyStore()
+        let info = try store.enrollNewKey()
+        let data = try JSONEncoder().encode(info)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertNotNil(obj["public_key_x963_b64"])
+        XCTAssertNil(obj["public_key_x963"])
+    }
+
+    func testCrossLanguageOpenSSLP256KnownAnswerVector() throws {
+        // Independently generated and verified with `openssl dgst -sha256 -sign / -verify` (prime256v1, ASN.1 DER).
+        let pubX963B64 = "BOgxfy0qGxmZZWG4nysAFOq4EizSFSNED7xuqCJP/Qb7e68j1FErcztMmBLEr4w+QiVo4pgm2CzBORWDaD5XK5o="
+        let sigDERB64 = "MEQCIGBExdN4i4xCTw+1/gZfqe3iObmokakyCHS8bqLBGyBOAiBrNXO1MC+3FtjZeDZAiEMf49xf0rLMdlZGdk9rtvR3GA=="
+
+        let preimage = try DecisionCanonicalPayload.buildPreimage(
+            rpId: "sentinel.tailnet.ts.net",
+            deviceId: "dev_iphone_1",
+            keyId: "key_se_1",
+            decisionId: "dec_golden_001",
+            eventId: "evt_golden_001",
+            decision: .approve,
+            signedAt: "2026-12-23T17:00:00Z"
+        )
+        let pubBytes = try XCTUnwrap(Data(base64Encoded: pubX963B64))
+        XCTAssertEqual(pubBytes.count, 65)
+        XCTAssertEqual(pubBytes.first, 0x04)
+        let pubKey = try P256.Signing.PublicKey(x963Representation: pubBytes)
+
+        let sigBytes = try XCTUnwrap(Data(base64Encoded: sigDERB64))
+        let sig = try P256.Signing.ECDSASignature(derRepresentation: sigBytes)
+
+        XCTAssertTrue(pubKey.isValidSignature(sig, for: preimage))
     }
 }
