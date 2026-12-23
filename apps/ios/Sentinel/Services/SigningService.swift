@@ -81,6 +81,7 @@ final class LocalAuthSigningService: SigningServiceProtocol {
 
     static let fallbackAuthMethodLabel = "無生物辨識（模擬／測試 fallback）"
     static let policyBypassAuthMethodLabel = "免驗證（依使用者政策）"
+    static let rejectBypassAuthMethodLabel = "免驗證（駁回操作）"
 
     func authenticateOwnerPresenceWithVerification(reason: String) async throws -> (method: String, verified: Bool) {
         if let override = biometricsAvailabilityOverride {
@@ -148,7 +149,7 @@ final class LocalAuthSigningService: SigningServiceProtocol {
     }
 
     func signDecision(eventId: String, decision: DecisionKind) async throws -> SignedDecision {
-        try await signDecision(eventId: eventId, decision: decision, requireOwnerPresence: true)
+        try await signDecision(eventId: eventId, decision: decision, requireOwnerPresence: decision == .approve)
     }
 
     func signDecision(
@@ -157,7 +158,10 @@ final class LocalAuthSigningService: SigningServiceProtocol {
         requireOwnerPresence: Bool
     ) async throws -> SignedDecision {
         let auth: (method: String, verified: Bool)
-        if requireOwnerPresence {
+        if decision == .reject {
+            // Owner rule: reject never invokes LAContext / Face ID under any policy or risk tier.
+            auth = (Self.rejectBypassAuthMethodLabel, false)
+        } else if requireOwnerPresence {
             auth = try await authenticateOwnerPresenceWithVerification(
                 reason: "Verify owner presence to \(decision.rawValue) \(eventId)"
             )
@@ -199,7 +203,7 @@ final class MockSigningService: SigningServiceProtocol {
     }
 
     func signDecision(eventId: String, decision: DecisionKind) async throws -> SignedDecision {
-        try await signDecision(eventId: eventId, decision: decision, requireOwnerPresence: true)
+        try await signDecision(eventId: eventId, decision: decision, requireOwnerPresence: decision == .approve)
     }
 
     func signDecision(
@@ -212,7 +216,10 @@ final class MockSigningService: SigningServiceProtocol {
         }
         let method: String
         let verified: Bool
-        if requireOwnerPresence {
+        if decision == .reject {
+            method = LocalAuthSigningService.rejectBypassAuthMethodLabel
+            verified = false
+        } else if requireOwnerPresence {
             method = try await authenticateOwnerPresence(reason: "Sign \(decision.rawValue) for \(eventId)")
             verified = true
         } else {
