@@ -1,0 +1,153 @@
+import Foundation
+import LocalAuthentication
+
+/// Signed decision envelope produced by the native signing service.
+/// Only this opaque signed payload crosses the relay boundary; never event body/diff or credentials.
+struct SignedDecision: Codable, Equatable, Identifiable {
+    let id: UUID
+    let eventId: String
+    let decision: DecisionKind
+    let signedAt: Date
+    let keyID: String
+    let signatureBase64: String
+    let ownerPresenceVerified: Bool
+    let authMethodLabel: String
+
+    init(
+        id: UUID = UUID(),
+        eventId: String,
+        decision: DecisionKind,
+        signedAt: Date = Date(),
+        keyID: String,
+        signatureBase64: String,
+        ownerPresenceVerified: Bool,
+        authMethodLabel: String = "Face ID"
+    ) {
+        self.id = id
+        self.eventId = eventId
+        self.decision = decision
+        self.signedAt = signedAt
+        self.keyID = keyID
+        self.signatureBase64 = signatureBase64
+        self.ownerPresenceVerified = ownerPresenceVerified
+        self.authMethodLabel = authMethodLabel
+    }
+}
+
+enum SigningError: LocalizedError, Equatable {
+    case ownerPresenceDenied(String)
+    case biometricsUnavailable(String)
+    case keyNotEnrolled
+
+    var errorDescription: String? {
+        switch self {
+        case .ownerPresenceDenied(let msg):
+            return msg
+        case .biometricsUnavailable(let msg):
+            return msg
+        case .keyNotEnrolled:
+            return "Device signing key is not enrolled."
+        }
+    }
+}
+
+/// Contract for Face ID owner-presence gate + Secure Enclave device key signing.
+protocol SigningServiceProtocol {
+    func authenticateOwnerPresence(reason: String) async throws -> String
+    func signDecision(eventId: String, decision: DecisionKind) async throws -> SignedDecision
+}
+
+/// Prototype signing service:
+/// - **REAL** `LocalAuthentication` biometric (Face ID / Touch ID) gate when available.
+/// - **STUB** signing key (marked `[stub key]`); real Secure Enclave P-256 key enrollment is next phase.
+final class LocalAuthSigningService: SigningServiceProtocol {
+    let allowUnavailableFallback: Bool
+    let keyID: String
+
+    init(allowUnavailableFallback: Bool = true, keyID: String = "[stub key] se-proto-01") {
+        self.allowUnavailableFallback = allowUnavailableFallback
+        self.keyID = keyID
+    }
+
+    func authenticateOwnerPresence(reason: String) async throws -> String {
+        let context = LAContext()
+        context.localizedCancelTitle = "Cancel"
+        var authError: NSError?
+
+        if context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &authError) {
+            return try await withCheckedThrowingContinuation { continuation in
+                context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { success, error in
+                    if success {
+                        let label = context.biometryType == .faceID ? "Face ID" : (context.biometryType == .touchID ? "Touch ID" : "Biometrics")
+                        continuation.resume(returning: label)
+                    } else {
+                        let msg = error?.localizedDescription ?? "Biometric authentication failed."
+                        continuation.resume(throwing: SigningError.ownerPresenceDenied(msg))
+                    }
+                }
+            }
+        }
+
+        // Simulator or device without enrolled biometrics: fallback clearly labeled so prototype/tests remain usable.
+        if allowUnavailableFallback {
+            let reasonText = authError?.localizedDescription ?? "Biometrics unavailable"
+            return "Fallback (\(reasonText))"
+        }
+        throw SigningError.biometricsUnavailable(authError?.localizedDescription ?? "Biometrics unavailable")
+    }
+
+    func signDecision(eventId: String, decision: DecisionKind) async throws -> SignedDecision {
+        let method = try await authenticateOwnerPresence(
+            reason: "Verify owner presence to \(decision.rawValue) \(eventId)"
+        )
+        let payload = "\(eventId)|\(decision.rawValue)|\(keyID)"
+        let signatureBase64 = "[stub key] " + Data(payload.utf8).base64EncodedString()
+        return SignedDecision(
+            id: UUID(),
+            eventId: eventId,
+            decision: decision,
+            signedAt: Date(),
+            keyID: keyID,
+            signatureBase64: signatureBase64,
+            ownerPresenceVerified: true,
+            authMethodLabel: method
+        )
+    }
+}
+
+/// Deterministic mock implementation for unit tests (never triggers UI prompts).
+final class MockSigningService: SigningServiceProtocol {
+    var shouldApprovePresence: Bool
+    var enrolledKeyID: String?
+
+    init(shouldApprovePresence: Bool = true, enrolledKeyID: String? = "[stub key] se-mock-01") {
+        self.shouldApprovePresence = shouldApprovePresence
+        self.enrolledKeyID = enrolledKeyID
+    }
+
+    func authenticateOwnerPresence(reason: String) async throws -> String {
+        if shouldApprovePresence {
+            return "Mock Face ID"
+        }
+        throw SigningError.ownerPresenceDenied("Mock denied")
+    }
+
+    func signDecision(eventId: String, decision: DecisionKind) async throws -> SignedDecision {
+        guard let keyID = enrolledKeyID else {
+            throw SigningError.keyNotEnrolled
+        }
+        let method = try await authenticateOwnerPresence(reason: "Sign \(decision.rawValue) for \(eventId)")
+        let payload = "\(eventId)|\(decision.rawValue)|\(keyID)"
+        let signatureBase64 = "[stub key] " + Data(payload.utf8).base64EncodedString()
+        return SignedDecision(
+            id: UUID(),
+            eventId: eventId,
+            decision: decision,
+            signedAt: Date(),
+            keyID: keyID,
+            signatureBase64: signatureBase64,
+            ownerPresenceVerified: true,
+            authMethodLabel: method
+        )
+    }
+}

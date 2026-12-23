@@ -1,0 +1,102 @@
+import SwiftUI
+
+struct SettingsView: View {
+    @ObservedObject var appState: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var pairingMessage: String?
+
+    var body: some View {
+        Form {
+            Section("1. Sentinel Endpoint（使用者自填，無寫死）") {
+                TextField("https://sentinel.example.ts.net", text: $appState.endpoint)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+
+                Button {
+                    let trimmed = appState.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty {
+                        pairingMessage = "請先輸入 self-hosted Sentinel endpoint URL。"
+                    } else {
+                        pairingMessage = "[STUB] 配對流程：抓取 \(trimmed)/.well-known/sentinel → 註冊 Passkey + Secure Enclave device key + APNs token。"
+                    }
+                } label: {
+                    Label("配對（Well-known → Passkey + Key + APNs）[STUB]", systemImage: "link.badge.plus")
+                }
+
+                if let pairingMessage {
+                    Text(pairingMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("2. 卡片 Theme（libnearpush 擁有定義）") {
+                Picker("Theme", selection: $appState.themeID) {
+                    ForEach([ThemeID.styleB, ThemeID.styleA]) { theme in
+                        Text(theme.displayName).tag(theme)
+                    }
+                }
+                .pickerStyle(.inline)
+
+                Text("切換後立即透過 bridge 通知 WKWebView 重新渲染。預設為 Style B「動作領銜」。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("3. 連線模式（背景皆由 APNs 喚醒）") {
+                Picker("Connection Mode", selection: $appState.connectionMode) {
+                    ForEach(ConnectionMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .pickerStyle(.inline)
+
+                Text(appState.connectionMode.detailDescription)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("4. 兩層身分狀態（Two-Layer Identity）") {
+                LabeledContent("裝置層（Tailnet direct-bind）") {
+                    Text(appState.identityStatus.deviceLayerTailnetConnected ? "已連線" : "未連線 [STUB]")
+                        .foregroundStyle(.secondary)
+                }
+                LabeledContent("Secure Enclave 裝置金鑰") {
+                    Text(appState.identityStatus.deviceLayerEnrolledKey ? "已註冊" : "[stub key]")
+                        .foregroundStyle(.orange)
+                }
+                LabeledContent("機主在場層（Passkey）") {
+                    Text(appState.identityStatus.ownerPresencePasskeyEnrolled ? "已註冊" : "未註冊 [STUB]")
+                        .foregroundStyle(.secondary)
+                }
+                LabeledContent("機主在場層（Face ID）") {
+                    Text("REAL LocalAuthentication")
+                        .foregroundStyle(.green)
+                }
+                LabeledContent("APNs Push Token") {
+                    Text(appState.apnsService.currentTokenHex ?? "未註冊 [STUB]")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("原況標示（Real vs Stub）") {
+                Text("REAL：Bundle 設定、UserDefaults 持久化、WKWebView 2-method bridge、Style A/B 即時切換、Face ID LocalAuthentication、本機決定紀錄。")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+                Text("STUB：Passkey WebAuthn、Secure Enclave 真實私鑰簽署、APNs 推播註冊/接收、live Sentinel / WebSocket 連線、全文/diff API。")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .navigationTitle("設定")
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("完成") {
+                    dismiss()
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,10 @@
+# Xcode / XcodeGen generated artifacts
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+build/
+*.xcuserdata/
+*.moved-aside
+*.ipa
+*.dSYM.zip
+*.dSYM

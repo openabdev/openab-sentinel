@@ -1,0 +1,139 @@
+import Foundation
+
+/// Structured Gate Event schema matching openabdev/openab-sentinel#126.
+/// Policy engine and pattern scanner operate strictly on this structured model;
+/// presentation (SPA via `libnearpush`) only renders it according to `ThemeID`.
+struct GateEvent: Codable, Equatable, Identifiable {
+    let id: String
+    let caller: String
+    let target: String
+    let action: String
+    let title: String
+    let reason: String
+    let bodyRef: String?
+    let scan: [ScanHit]
+    let risk: RiskLevel
+    let expiry: Date
+
+    /// Pattern scan hit summary: strictly `category × count`, never raw matched values.
+    struct ScanHit: Codable, Equatable {
+        let category: String
+        let count: Int
+    }
+
+    enum RiskLevel: String, Codable, Equatable, CaseIterable {
+        /// Green means "no known pattern hit", never "safe".
+        case none = "none"
+        /// Orange: infra identifiers (IPs, node names, internal paths, tailnet addresses).
+        case orange = "orange"
+        /// Red: credential hits or escalated orange density. Card is locked against swipe.
+        case red = "red"
+
+        var displayLabel: String {
+            switch self {
+            case .none: return "No hits"
+            case .orange: return "Infra hit"
+            case .red: return "Locked (Red)"
+            }
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case caller
+        case target
+        case action
+        case title
+        case reason
+        case bodyRef = "body_ref"
+        case scan
+        case risk
+        case expiry
+    }
+}
+
+/// Allowed owner decisions for `signDecision(eventId, decision)`.
+enum DecisionKind: String, Codable, Equatable, CaseIterable {
+    case approve
+    case reject
+}
+
+/// Theme IDs owned by `libnearpush`; native shell only stores and forwards the ID.
+enum ThemeID: String, Codable, Equatable, CaseIterable, Identifiable {
+    case styleA = "style-a"
+    case styleB = "style-b"
+    case styleC = "style-c"
+    case styleD = "style-d"
+
+    static let `default`: ThemeID = .styleB
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .styleA: return "Style A — 標題領銜 (Title-first)"
+        case .styleB: return "Style B — 動作領銜 (Action-first, Default)"
+        case .styleC: return "Style C — Context-first"
+        case .styleD: return "Style D — Compact"
+        }
+    }
+}
+
+/// User-selectable connection mode.
+/// iOS kills background WebSockets, so both modes rely on APNs wake in the background.
+enum ConnectionMode: String, Codable, Equatable, CaseIterable, Identifiable {
+    case apns
+    case websocket
+
+    static let `default`: ConnectionMode = .apns
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .apns: return "APNs Push (Default)"
+        case .websocket: return "WebSocket (Foreground only)"
+        }
+    }
+
+    var detailDescription: String {
+        switch self {
+        case .apns:
+            return "No standing connection. APNs wakes the app with minimal action + target metadata, then the app fetches full details."
+        case .websocket:
+            return "Real-time cards while foregrounded; Sentinel suppresses duplicate push while online. Background always falls back to APNs because iOS suspends background WebSockets."
+        }
+    }
+}
+
+/// Well-known configuration fetched during user-configured endpoint pairing.
+struct WellKnownConfig: Codable, Equatable {
+    let rpID: String
+    let serverPublicKey: String
+    let capabilities: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case rpID = "rp_id"
+        case serverPublicKey = "server_public_key"
+        case capabilities
+    }
+}
+
+/// Per-endpoint Sentinel profile (self-hosted, no hardcoded endpoint).
+struct SentinelProfile: Codable, Equatable, Identifiable {
+    let endpoint: String
+    var wellKnown: WellKnownConfig?
+    var passkeyEnrolled: Bool
+    var deviceKeyEnrolled: Bool
+    var apnsTokenRegistered: Bool
+
+    var id: String { endpoint }
+}
+
+/// Two-layer identity status displayed in SettingsView.
+struct IdentityLayerStatus: Equatable {
+    var deviceLayerTailnetConnected: Bool
+    var deviceLayerEnrolledKey: Bool
+    var ownerPresencePasskeyEnrolled: Bool
+    var ownerPresenceFaceIDReady: Bool
+}
