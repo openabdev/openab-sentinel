@@ -45,7 +45,7 @@ struct LoginView: View {
                     .disabled(isAuthenticating)
 
                     Button {
-                        appState.statusBanner = "Passkey 登入目前為 [STUB]，真實 WebAuthn 註冊將於下一階段實作。"
+                        appState.setStatusBanner("Passkey 登入目前為 [STUB]，真實 WebAuthn 註冊將於下一階段實作。", isError: false)
                     } label: {
                         HStack {
                             Image(systemName: "person.badge.key")

@@ -2,7 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var appState: AppState
-    @Environment(\.dismiss) private var dismiss
+    var onOpenDrawer: (() -> Void)? = nil
     @State private var pairingMessage: String?
 
     var body: some View {
@@ -100,10 +100,15 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("設定")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                Button("完成") {
-                    dismiss()
+            if let onOpenDrawer {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(action: onOpenDrawer) {
+                        Image(systemName: "line.3.horizontal")
+                    }
+                    .accessibilityLabel("選單")
+                    .accessibilityIdentifier("drawerMenuButton")
                 }
             }
         }

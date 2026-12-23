@@ -11,7 +11,7 @@ settings:
     SWIFT_VERSION: "5.10"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "202612230254"
+    CURRENT_PROJECT_VERSION: "202612231420"
     CODE_SIGN_STYLE: Automatic
 targets:
   Sentinel:
@@ -41,6 +41,7 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         TARGETED_DEVICE_FAMILY: "1"
         SUPPORTS_MACCATALYST: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
   SentinelTests:
     type: bundle.unit-test
     platform: iOS
