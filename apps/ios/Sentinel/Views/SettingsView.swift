@@ -236,26 +236,26 @@ struct SettingsView: View {
             }
             .listRowBackground(SentinelShellPalette.surface)
 
-            Section("6. App 圖示（試行切換）") {
+            Section("6. App 圖示") {
                 HStack(spacing: 12) {
                     appIconOptionCard(
-                        title: "燒餅（試行）",
+                        title: "鋪首（Style K）",
                         subtitle: "預設",
-                        previewImageName: "IconPreviewShaobing",
+                        previewImageName: "IconPreviewPushou",
                         iconName: nil,
-                        accessibilityID: "appIconOption_shaobing"
+                        accessibilityID: "appIconOption_pushou"
                     )
                     appIconOptionCard(
-                        title: "鋪首",
-                        subtitle: "Style K",
-                        previewImageName: "IconPreviewPushou",
-                        iconName: "AppIconPushou",
-                        accessibilityID: "appIconOption_pushou"
+                        title: "燒餅",
+                        subtitle: "試行選項",
+                        previewImageName: "IconPreviewShaobing",
+                        iconName: "AppIconShaobing",
+                        accessibilityID: "appIconOption_shaobing"
                     )
                 }
                 .padding(.vertical, 4)
 
-                Text("預設為燒餅試行圖示，可隨時切回鋪首獸面（Style K）。iOS 切換圖示時會顯示系統確認提示。")
+                Text("預設為鋪首獸面（Style K）圖示，可隨時切換為燒餅試行圖示。iOS 切換圖示時會顯示系統確認提示。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

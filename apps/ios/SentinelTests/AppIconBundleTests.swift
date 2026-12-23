@@ -32,36 +32,40 @@ final class AppIconBundleTests: XCTestCase {
         XCTAssertEqual(header, "BOMStore", "Assets.car must be a valid compiled asset catalog (BOMStore)")
     }
 
-    func testAlternateAppIconPushouDeclaredInInfoPlist() throws {
+    func testAlternateAppIconShaobingDeclaredInInfoPlist() throws {
         let info = try XCTUnwrap(Bundle.main.infoDictionary, "Bundle.main.infoDictionary missing")
         let icons = try XCTUnwrap(info["CFBundleIcons"] as? [String: Any], "CFBundleIcons missing from Info.plist")
         let alternates = try XCTUnwrap(
             icons["CFBundleAlternateIcons"] as? [String: Any],
             "CFBundleAlternateIcons missing from Info.plist"
         )
-        let pushou = try XCTUnwrap(
-            alternates["AppIconPushou"] as? [String: Any],
-            "AppIconPushou missing from CFBundleAlternateIcons"
+        XCTAssertNil(
+            alternates["AppIconPushou"],
+            "Style K Pushou is now the primary AppIcon and must not remain under CFBundleAlternateIcons"
         )
-        let pushouIconName = try XCTUnwrap(
-            pushou["CFBundleIconName"] as? String,
-            "AppIconPushou CFBundleIconName missing"
+        let shaobing = try XCTUnwrap(
+            alternates["AppIconShaobing"] as? [String: Any],
+            "AppIconShaobing missing from CFBundleAlternateIcons"
         )
-        XCTAssertEqual(pushouIconName, "AppIconPushou")
+        let shaobingIconName = try XCTUnwrap(
+            shaobing["CFBundleIconName"] as? String,
+            "AppIconShaobing CFBundleIconName missing"
+        )
+        XCTAssertEqual(shaobingIconName, "AppIconShaobing")
     }
 
     func testPreviewThumbnailImagesLoadFromBundle() throws {
-        let shaobing = try XCTUnwrap(
-            UIImage(named: "IconPreviewShaobing", in: Bundle.main, compatibleWith: nil),
-            "IconPreviewShaobing preview thumbnail must load from Assets.car"
-        )
         let pushou = try XCTUnwrap(
             UIImage(named: "IconPreviewPushou", in: Bundle.main, compatibleWith: nil),
             "IconPreviewPushou preview thumbnail must load from Assets.car"
         )
-        XCTAssertGreaterThan(shaobing.size.width, 0)
-        XCTAssertGreaterThan(shaobing.size.height, 0)
+        let shaobing = try XCTUnwrap(
+            UIImage(named: "IconPreviewShaobing", in: Bundle.main, compatibleWith: nil),
+            "IconPreviewShaobing preview thumbnail must load from Assets.car"
+        )
         XCTAssertGreaterThan(pushou.size.width, 0)
         XCTAssertGreaterThan(pushou.size.height, 0)
+        XCTAssertGreaterThan(shaobing.size.width, 0)
+        XCTAssertGreaterThan(shaobing.size.height, 0)
     }
 }
