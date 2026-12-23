@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 @testable import Sentinel
 
@@ -24,6 +25,11 @@ final class AppIconBundleTests: XCTestCase {
         let attrs = try FileManager.default.attributesOfItem(atPath: assetsURL.path)
         let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
         XCTAssertGreaterThan(size, 0, "Assets.car must be non-empty")
+
+        let data = try Data(contentsOf: assetsURL)
+        XCTAssertGreaterThan(data.count, 8, "Assets.car must contain a valid compiled header")
+        let header = String(data: data.prefix(8), encoding: .ascii)
+        XCTAssertEqual(header, "BOMStore", "Assets.car must be a valid compiled asset catalog (BOMStore)")
     }
 
     func testAlternateAppIconPushouDeclaredInInfoPlist() throws {
@@ -37,6 +43,25 @@ final class AppIconBundleTests: XCTestCase {
             alternates["AppIconPushou"] as? [String: Any],
             "AppIconPushou missing from CFBundleAlternateIcons"
         )
-        XCTAssertFalse(pushou.isEmpty, "AppIconPushou dictionary must not be empty")
+        let pushouIconName = try XCTUnwrap(
+            pushou["CFBundleIconName"] as? String,
+            "AppIconPushou CFBundleIconName missing"
+        )
+        XCTAssertEqual(pushouIconName, "AppIconPushou")
+    }
+
+    func testPreviewThumbnailImagesLoadFromBundle() throws {
+        let shaobing = try XCTUnwrap(
+            UIImage(named: "IconPreviewShaobing", in: Bundle.main, compatibleWith: nil),
+            "IconPreviewShaobing preview thumbnail must load from Assets.car"
+        )
+        let pushou = try XCTUnwrap(
+            UIImage(named: "IconPreviewPushou", in: Bundle.main, compatibleWith: nil),
+            "IconPreviewPushou preview thumbnail must load from Assets.car"
+        )
+        XCTAssertGreaterThan(shaobing.size.width, 0)
+        XCTAssertGreaterThan(shaobing.size.height, 0)
+        XCTAssertGreaterThan(pushou.size.width, 0)
+        XCTAssertGreaterThan(pushou.size.height, 0)
     }
 }
