@@ -1,20 +1,22 @@
 # Sentinel Gate API Contract (v1 — Frozen)
 
 - **Issue:** `Fixes #135`, `Refs #126`
-- **Crate:** `crates/libnearpush` (embedded inside Sentinel, zero external git deps)
-- **Status:** Frozen for Phase 2-1 server & iOS client integration
+- **Crate:** `crates/libnearpush` (embedded workspace crate inside `openabdev/openab-sentinel`, zero external git deps)
+- **Status:** Frozen for Phase 2-1 server & iOS client integration (daemon wiring into `ap-proxy` deferred to follow-up)
 
 ## 1. Frozen PM Contract Decisions
 
 1. **`decision` wire enum:** strictly `"approve"` | `"deny"` (never `"reject"`).
 2. **`scan` schema:** `risk` (`"none"` | `"orange"` | `"red"`) sits at the **top level** of `GateEvent`; `scan` is `{ "hits": { "<category>": <count> }, "escalated": <bool> }`.
-3. **Canonical preimage & crypto format:** domain-separated UTF-8 with trailing `\n`, no `\n`/`\r` inside any field (see §3). Public key is uncompressed ANSI X9.63 P-256 (65 bytes, Base64). Signature is **ECDSA-P256-SHA256 ASN.1 DER** (Base64).
+3. **Canonical preimage & crypto format:** domain-separated UTF-8 with trailing `\n`, no `\n`/`\r` inside any field (see §3). Public key is uncompressed ANSI X9.63 P-256 (65 bytes, Base64, validated as an on-curve NIST P-256 point). Signature is **ECDSA-P256-SHA256 ASN.1 DER** (Base64).
 4. **Feed / WS auth v1:** `oab-tailnet-identity` `WhoIsMode::Enforce` **AND** the connecting peer's tailnet identity must match an active enrolled device profile. A short-lived session bearer token is **planned as a versioned extension** for the Passkey follow-up (non-blocking for v1). `POST /api/v1/pairing/complete` enforces a **16 KiB** body limit.
-5. **`libnearpush` placement:** new workspace crate `crates/libnearpush` inside `openabdev/openab-sentinel`, depended on by `crates/ap-proxy`.
+5. **`libnearpush` placement:** new workspace crate `crates/libnearpush` inside `openabdev/openab-sentinel` (zero external git deps). Wiring `build_router` into the live `ap-proxy` binary is deferred to a follow-up PR once durable storage and Passkey assertion verification land.
 
 ## 2. Endpoints
 
 All `/api/v1/*` endpoints require a verified tailnet peer identity (`oab-tailnet-identity` WhoIs Enforce). Untrusted or missing peer identity fails closed with `403 untrusted_peer`.
+
+All error responses — including malformed JSON, invalid query parameters, and oversized request bodies — use the JSON error envelope defined in §5.
 
 ### 2.1 `GET /.well-known/sentinel-gate`
 
@@ -36,20 +38,21 @@ Public discovery config for pairing (no enrollment required).
 
 ### 2.2 `POST /api/v1/pairing/options`
 
-Requires trusted tailnet peer. Returns a fresh WebAuthn/pairing challenge bound to the caller's tailnet identity.
+Requires trusted tailnet peer. Issues a **single-use**, **300s TTL** CSPRNG pairing challenge bound to the caller's `tailnet_identity`. RNG failure fails closed with `500 internal_error`.
 
 ```json
 {
   "rp_id": "sentinel.tailnet.ts.net",
   "rp_name": "Sentinel Gate",
   "challenge": "<base64url>",
-  "tailnet_identity": "alice@example.com"
+  "tailnet_identity": "alice@example.com",
+  "expires_at": "2026-12-23T17:05:00Z"
 }
 ```
 
 ### 2.3 `POST /api/v1/pairing/complete`
 
-Requires trusted tailnet peer. **Maximum request body size: 16 KiB (16384 bytes)**; oversized requests fail closed with `413 payload_too_large`.
+Requires trusted tailnet peer. **Maximum request body size: 16 KiB (16384 bytes)**; only genuine body-size overflow returns `413 payload_too_large`. Malformed JSON or invalid UTF-8 returns `400 invalid_request`.
 
 Request:
 
@@ -58,6 +61,8 @@ Request:
   "device_id": "dev_iphone_1",
   "key_id": "key_se_1",
   "public_key_x963_b64": "<65-byte uncompressed X9.63 P-256 base64>",
+  "challenge": "<challenge returned by /api/v1/pairing/options>",
+  "challenge_signature_der_b64": "<ECDSA-P256-SHA256 ASN.1 DER base64 over pairing preimage>",
   "passkey_credential_id": "<optional base64url>",
   "apns_token": "<optional hex/base64 token>",
   "apns_environment": "production",
@@ -65,10 +70,23 @@ Request:
 }
 ```
 
+Pairing proof-of-possession preimage (domain-separated UTF-8, trailing `\n`, no `\n`/`\r` inside fields):
+
+```text
+sentinel-gate-pairing-v1\n
+{rp_id}\n
+{tailnet_identity}\n
+{device_id}\n
+{key_id}\n
+{challenge}\n
+```
+
 Rules:
 - `simulated: true` is rejected with `403 simulated_rejected` in production mode.
-- Public key must decode to exactly **65 bytes** starting with `0x04`.
-- **No silent key overwrite:** re-enrolling an existing `device_id` or active `tailnet_identity` with a different key returns `409 device_already_enrolled`.
+- Public key must decode to **65 bytes**, start with `0x04`, and be a valid point on the **NIST P-256** curve (`ring::agreement::ECDH_P256` curve validation). Invalid points fail closed with `400 invalid_public_key`.
+- `challenge` must exist, be unexpired (`<= 300s`), be unused (single-use), and match the caller's `tailnet_identity`; otherwise `401 invalid_challenge`.
+- `challenge_signature_der_b64` must verify under the submitted P-256 public key over the pairing preimage; otherwise `401 invalid_signature`.
+- **No silent key overwrite:** re-enrolling an existing `device_id` or active `tailnet_identity` returns `409 device_already_enrolled`.
 - Response (`201 Created`): enrolled `DeviceProfile`.
 
 ### 2.4 `PATCH /api/v1/devices/{device_id}/apns`
@@ -88,7 +106,7 @@ Response (`200 OK`): updated `DeviceProfile`.
 
 ### 2.5 `DELETE /api/v1/devices/{device_id}`
 
-Revokes the device profile owned by the caller's tailnet identity. Subsequent event feed access or decision submissions from a revoked device fail closed with `403`.
+Revokes the device profile owned by the caller's tailnet identity and **immediately terminates** any active WebSocket streams owned by that `device_id` (clearing its online presence so it stops suppressing APNs). Subsequent event feed access from that peer returns `403 device_revoked`.
 
 Response (`200 OK`): `{ "device_id": "...", "revoked": true }`.
 
@@ -96,12 +114,14 @@ Response (`200 OK`): `{ "device_id": "...", "revoked": true }`.
 
 Authenticated WebSocket stream (foreground mode). Requires:
 1. Trusted tailnet peer (`oab-tailnet-identity` WhoIs Enforce), **AND**
-2. Matching active (non-revoked) enrolled device profile (`403 unenrolled_device` otherwise).
+2. Matching active (non-revoked) enrolled device profile (`403 device_revoked` if revoked, `403 unenrolled_device` if never enrolled).
 
 Behavior:
-- On connect, replays all events with `cursor > since` (default `0`).
-- Registers the peer as online for the lifetime of the socket (RAII presence guard). While online, APNs push dispatch is suppressed (`should_send_apns(identity) == false`).
-- Streams newly published and updated `GateEvent` JSON text frames.
+- **Atomic catch-up:** under the store lock, subscribes to the broadcast channel and snapshots all events with `cursor > since` (default `0`). Live frames with `cursor <= last_sent_cursor` are skipped, preventing both duplicates and missed events during connect-during-publish.
+- **Per-device presence:** registers `device_id` as online for the lifetime of the socket (RAII guard). On `publish_event_atomic`, APNs suppression (`should_send_apns[device_id]`) is computed atomically under the same write lock that inserts the event.
+- **Lag recovery:** if the broadcast receiver lags (`RecvError::Lagged`), the server sends a JSON control frame `{"type":"resync","last_cursor":<u64>,"skipped":<u64>}` and closes the socket (`1013` / Try Again Later) so the client reconnects with `?since=<last_cursor>`.
+- **Revoke termination:** `DELETE /api/v1/devices/{device_id}` signals immediate closure (`device_revoked`) of all open sockets for that device.
+- **Liveness:** server sends periodic WebSocket `Ping` frames (`WS_PING_INTERVAL = 30s`) and closes idle connections after `WS_IDLE_TIMEOUT = 90s` with no incoming frame/pong so zombie sockets cannot suppress APNs indefinitely.
 
 ### 2.7 `GET /api/v1/events?since=<cursor>&status=<pending|approved|denied|expired>`
 
@@ -148,9 +168,10 @@ Response (`200 OK`):
 
 Rules:
 - `decision` is strictly `"approve"` or `"deny"`.
+- **`owner_presence_verified` semantics:** in v1 this field is **NOT** part of the signed canonical preimage. It is an **unauthenticated client claim** echoed in the response and audit log for informational parity only — Sentinel **MUST NOT** treat `owner_presence_verified: true` as cryptographic proof of biometric/Passkey presence. Verifiable owner presence requires a WebAuthn/Passkey assertion extension in a future versioned contract.
 - `deny` decisions are accepted with `owner_presence_verified: false` at the protocol level.
-- Exact replay of an already-accepted `decision_id` (all signed fields + signature identical) returns `200 OK` with `idempotent_replay: true`.
-- Reusing a `decision_id` with any differing field returns `409 replay_conflict`.
+- Exact replay of an already-accepted `decision_id` (all fields identical: `rp_id`, `device_id`, `key_id`, `event_id`, `decision`, `signed_at`, `signature_der_b64`, `owner_presence_verified`, `simulated`) returns `200 OK` with `idempotent_replay: true`.
+- Reusing a `decision_id` with **any** differing field returns `409 replay_conflict`.
 - Submitting a new decision for an already-resolved event returns `409 already_resolved`.
 - Expired event (`now > expiry`) returns `410 event_expired` and transitions the event to `"expired"`.
 
@@ -173,9 +194,9 @@ sentinel-gate-decision-v1\n
 {signed_at}\n
 ```
 
-- **Public key:** uncompressed ANSI X9.63 P-256 (65 bytes: `0x04 || X(32) || Y(32)`), Base64-encoded.
+- **Public key:** uncompressed ANSI X9.63 P-256 (65 bytes: `0x04 || X(32) || Y(32)`), Base64-encoded, verified on-curve against NIST P-256.
 - **Signature:** ECDSA-P256-SHA256 in **ASN.1 DER** encoding, Base64-encoded.
-- **Timestamp skew window:** `signed_at` (RFC 3339) must satisfy `now - 300s <= signed_at <= now + 60s`.
+- **Timestamp skew window:** `signed_at` (RFC 3339) must satisfy `now - 300s <= signed_at <= now + 60s` (inclusive).
 
 ## 4. `GateEvent` JSON Schema
 
@@ -209,7 +230,7 @@ sentinel-gate-decision-v1\n
 
 ## 5. Error Table & Fail-Closed Rules
 
-Error response body:
+Error response body (used by all handlers and extractor rejections):
 
 ```json
 {
@@ -222,32 +243,47 @@ Error response body:
 
 | HTTP | Code | Condition |
 |---:|---|---|
-| `400` | `invalid_request` | Malformed JSON or missing required field (e.g. empty `reason`) |
-| `400` | `invalid_public_key` | Public key is not valid Base64 or not 65-byte uncompressed X9.63 P-256 (`0x04...`) |
+| `400` | `invalid_request` | Malformed JSON, invalid query params, or missing required field (e.g. empty `reason`) |
+| `400` | `invalid_public_key` | Public key is not valid Base64, not 65-byte uncompressed X9.63 (`0x04...`), or not a valid NIST P-256 curve point |
 | `400` | `invalid_preimage_field` | Field in canonical preimage is empty or contains `\n` / `\r` |
 | `400` | `clock_skew` | `signed_at` outside `[now - 300s, now + 60s]` or invalid RFC 3339 |
 | `400` | `rp_id_mismatch` | Request `rp_id` does not match server `rp_id` |
+| `401` | `invalid_challenge` | Pairing challenge is missing, unknown, already consumed, expired, or bound to another peer |
 | `401` | `key_id_mismatch` | Request `key_id` does not match enrolled device `key_id` |
 | `401` | `invalid_signature` | Invalid Base64, invalid DER, or failed ECDSA-P256-SHA256 verification |
 | `403` | `untrusted_peer` | Missing or WhoIs-rejected tailnet peer identity |
-| `403` | `unenrolled_device` | Peer or `device_id` is not enrolled |
+| `403` | `unenrolled_device` | Peer or `device_id` has never been enrolled |
 | `403` | `device_identity_mismatch` | Authenticated peer does not own the target `device_id` |
-| `403` | `device_revoked` | Device has been revoked |
+| `403` | `device_revoked` | Device has been revoked (feed, WS, APNs update, or decision intake) |
 | `403` | `simulated_rejected` | `simulated: true` rejected in production mode |
 | `404` | `event_not_found` | Unknown `event_id` |
 | `404` | `device_not_found` | Unknown `device_id` on APNs update / revoke |
 | `409` | `device_already_enrolled` | Attempt to overwrite an existing device/key during pairing |
 | `409` | `already_resolved` | Event already resolved by a different decision |
-| `409` | `replay_conflict` | Reused `decision_id` with differing signed fields or signature |
+| `409` | `replay_conflict` | Reused `decision_id` with any differing request field |
 | `410` | `event_expired` | Event deadline (`expiry`) has passed |
 | `413` | `payload_too_large` | `POST /api/v1/pairing/complete` body exceeds 16 KiB |
+| `500` | `internal_error` | CSPRNG failure when issuing a pairing challenge |
 
-## 6. Audit Logging
+## 6. State & Retention (Phase 2-1 In-Memory Reality)
 
-Pairing enrollments, APNs updates, revocations, decision acceptances, and verification/policy failures emit structured `AuditRecord` entries capturing timestamp, event kind, `device_id`, `tailnet_identity`, `event_id`, `decision_id`, outcome, and reason. Raw secret payloads and private keys are never logged.
+Phase 2-1 implements `GateStore` strictly **in memory**. Callers and operators must assume:
 
-## 7. Security Boundaries
+- **Restart behavior (data lost on restart):** all enrolled devices, APNs tokens, pending pairing challenges, published events, monotonic cursors (reset to `1`), accepted decision/replay records, active WebSocket presence, and audit records are lost when the process restarts.
+- **Bounded memory caps (FIFO eviction):**
+  - `MAX_EVENTS = 10_000`: when exceeded, oldest events are evicted FIFO. Clients using a cursor older than the oldest retained event receive only remaining newer events.
+  - `MAX_DECISIONS = 10_000`: when exceeded, oldest decision replay records are evicted FIFO. (In production, durable storage must back replay protection before pilot enablement.)
+  - `MAX_AUDIT_RECORDS = 10_000`: oldest audit entries are evicted FIFO.
+  - `MAX_PENDING_CHALLENGES = 1_024`: expired challenges are pruned on insert; if still full, oldest challenge is evicted FIFO.
+  - `BROADCAST_CAPACITY = 256`: slow WS consumers receive a `resync` frame and close (`1013`) to reconnect with `?since=<last_cursor>`.
+- Durable storage backing is explicitly tracked as a follow-up before mounting `libnearpush` into the live `ap-proxy` daemon.
+
+## 7. Audit Logging
+
+Pairing enrollments, challenge rejections, APNs updates, revocations, decision acceptances, and verification/policy failures emit structured `AuditRecord` entries capturing timestamp, event kind, `device_id`, `tailnet_identity`, `event_id`, `decision_id`, outcome, and reason. Raw secret payloads and private keys are never logged.
+
+## 8. Security Boundaries
 
 - Content plane is tailnet-only; push notifications never carry event content.
 - Unreachable clients, unverified signatures, or expired events always fail closed.
-- Passkey/Face ID short-lived session bearer tokens are intentionally deferred to a future versioned extension so v1 pairing and daemon wiring stay minimal and auditable.
+- Passkey/Face ID short-lived session bearer tokens and verifiable owner-presence assertions are deferred to a future versioned extension.

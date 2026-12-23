@@ -122,6 +122,7 @@ pub struct PairingOptionsResponse {
     pub rp_name: String,
     pub challenge: String,
     pub tailnet_identity: String,
+    pub expires_at: String,
 }
 
 /// Request for `POST /api/v1/pairing/complete`.
@@ -130,6 +131,10 @@ pub struct PairingCompleteRequest {
     pub device_id: String,
     pub key_id: String,
     pub public_key_x963_b64: String,
+    /// Single-use challenge issued by `POST /api/v1/pairing/options`, bound to `tailnet_identity`.
+    pub challenge: String,
+    /// ECDSA-P256-SHA256 ASN.1 DER signature (Base64) over `canonical_pairing_preimage`.
+    pub challenge_signature_der_b64: String,
     #[serde(default)]
     pub passkey_credential_id: Option<String>,
     #[serde(default)]
@@ -166,6 +171,8 @@ pub struct SignedDecisionRequest {
     pub decision: DecisionKind,
     pub signed_at: String,
     pub signature_der_b64: String,
+    /// **Unauthenticated client claim** in v1 (not covered by the canonical signed preimage).
+    /// Sentinel never treats this boolean as cryptographic proof of owner presence.
     #[serde(default)]
     pub owner_presence_verified: bool,
     #[serde(default)]
@@ -180,6 +187,7 @@ pub struct DecisionOutcome {
     pub decision: DecisionKind,
     pub status: EventStatus,
     pub idempotent_replay: bool,
+    /// Echoed unauthenticated client claim (not cryptographically verified in v1).
     pub owner_presence_verified: bool,
     pub resolved_at: String,
 }

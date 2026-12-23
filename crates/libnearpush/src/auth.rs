@@ -1,6 +1,8 @@
 use std::net::IpAddr;
 
-use oab_tailnet_identity::{binding_decision, BindingPolicy, PeerIdentity as TailnetPeer, SelfIdentity, WhoIsMode};
+use oab_tailnet_identity::{
+    binding_decision, BindingPolicy, PeerIdentity as TailnetPeer, SelfIdentity, WhoIsMode,
+};
 
 use crate::error::GateError;
 
@@ -49,9 +51,15 @@ pub fn verify_whois_enforce(
         .filter(|s| !s.is_empty())
         .or_else(|| {
             let n = peer.node_name.trim();
-            if n.is_empty() { None } else { Some(n) }
+            if n.is_empty() {
+                None
+            } else {
+                Some(n)
+            }
         })
-        .ok_or_else(|| GateError::untrusted_peer("tailnet peer identity has no login or node name"))?;
+        .ok_or_else(|| {
+            GateError::untrusted_peer("tailnet peer identity has no login or node name")
+        })?;
 
     Ok(PeerIdentity {
         tailnet_identity: identity.to_ascii_lowercase(),

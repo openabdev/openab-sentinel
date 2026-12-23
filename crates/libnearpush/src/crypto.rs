@@ -1,5 +1,9 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use ring::agreement::{
+    agree_ephemeral, EphemeralPrivateKey, UnparsedPublicKey as AgreementPublicKey, ECDH_P256,
+};
+use ring::rand::SystemRandom;
 use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
@@ -9,6 +13,9 @@ use crate::types::DecisionKind;
 
 /// Domain separation prefix for the frozen canonical decision preimage.
 pub const CANONICAL_PREIMAGE_DOMAIN: &str = "sentinel-gate-decision-v1";
+
+/// Domain separation prefix for the pairing proof-of-possession preimage.
+pub const CANONICAL_PAIRING_DOMAIN: &str = "sentinel-gate-pairing-v1";
 
 /// Maximum allowed clock skew into the future for `signed_at` (seconds).
 pub const MAX_CLOCK_SKEW_FUTURE_SECS: i64 = 60;
@@ -65,11 +72,42 @@ pub fn canonical_decision_preimage(
     ))
 }
 
-/// Decodes and validates an uncompressed ANSI X9.63 P-256 public key (65 bytes, prefix `0x04`).
+/// Builds the domain-separated UTF-8 pairing proof-of-possession preimage with trailing `\n`.
+///
+/// ```text
+/// sentinel-gate-pairing-v1\n
+/// {rp_id}\n
+/// {tailnet_identity}\n
+/// {device_id}\n
+/// {key_id}\n
+/// {challenge}\n
+/// ```
+pub fn canonical_pairing_preimage(
+    rp_id: &str,
+    tailnet_identity: &str,
+    device_id: &str,
+    key_id: &str,
+    challenge: &str,
+) -> Result<String, GateError> {
+    validate_preimage_field("rp_id", rp_id)?;
+    validate_preimage_field("tailnet_identity", tailnet_identity)?;
+    validate_preimage_field("device_id", device_id)?;
+    validate_preimage_field("key_id", key_id)?;
+    validate_preimage_field("challenge", challenge)?;
+
+    Ok(format!(
+        "{CANONICAL_PAIRING_DOMAIN}\n{rp_id}\n{tailnet_identity}\n{device_id}\n{key_id}\n{challenge}\n"
+    ))
+}
+
+/// Decodes and validates an uncompressed ANSI X9.63 P-256 public key (65 bytes, prefix `0x04`)
+/// and verifies that the point actually lies on the NIST P-256 curve.
 pub fn decode_x963_p256_public_key(public_key_x963_b64: &str) -> Result<[u8; 65], GateError> {
     let trimmed = public_key_x963_b64.trim();
     if trimmed.is_empty() {
-        return Err(GateError::invalid_public_key("public key must not be empty"));
+        return Err(GateError::invalid_public_key(
+            "public key must not be empty",
+        ));
     }
     let bytes = STANDARD
         .decode(trimmed)
@@ -85,6 +123,16 @@ pub fn decode_x963_p256_public_key(public_key_x963_b64: &str) -> Result<[u8; 65]
             "uncompressed X9.63 P-256 public key must start with 0x04",
         ));
     }
+
+    // Validate NIST P-256 curve membership using ring's ECDH_P256 point decoder.
+    let rng = SystemRandom::new();
+    let eph = EphemeralPrivateKey::generate(&ECDH_P256, &rng)
+        .map_err(|_| GateError::internal_error("CSPRNG failure validating P-256 public key"))?;
+    let peer_pub = AgreementPublicKey::new(&ECDH_P256, &bytes);
+    agree_ephemeral(eph, &peer_pub, |_secret| ()).map_err(|_| {
+        GateError::invalid_public_key("public key is not a valid point on the NIST P-256 curve")
+    })?;
+
     let mut out = [0u8; 65];
     out.copy_from_slice(&bytes);
     Ok(out)
@@ -106,7 +154,9 @@ pub fn verify_decision_signature(
         .decode(sig_trimmed)
         .map_err(|_| GateError::invalid_signature("signature is not valid base64"))?;
     if sig_bytes.is_empty() {
-        return Err(GateError::invalid_signature("signature bytes must not be empty"));
+        return Err(GateError::invalid_signature(
+            "signature bytes must not be empty",
+        ));
     }
 
     let public_key = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &pubkey_bytes);
@@ -128,8 +178,11 @@ pub fn format_rfc3339(dt: OffsetDateTime) -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
-/// Validates `signed_at` against the allowed clock skew window (`+60s` future / `-300s` past).
-pub fn validate_signed_at(signed_at: &str, now: OffsetDateTime) -> Result<OffsetDateTime, GateError> {
+/// Validates `signed_at` against the allowed clock skew window (`+60s` future / `-300s` past, inclusive).
+pub fn validate_signed_at(
+    signed_at: &str,
+    now: OffsetDateTime,
+) -> Result<OffsetDateTime, GateError> {
     let dt = OffsetDateTime::parse(signed_at.trim(), &Rfc3339)
         .map_err(|_| GateError::clock_skew("signed_at is not a valid RFC 3339 timestamp"))?;
     let earliest = now - Duration::seconds(MAX_CLOCK_SKEW_PAST_SECS);

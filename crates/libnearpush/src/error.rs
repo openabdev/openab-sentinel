@@ -51,6 +51,10 @@ impl GateError {
         Self::new(StatusCode::BAD_REQUEST, "rp_id_mismatch", message)
     }
 
+    pub fn invalid_challenge(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "invalid_challenge", message)
+    }
+
     pub fn key_id_mismatch(message: impl Into<String>) -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "key_id_mismatch", message)
     }
@@ -106,11 +110,21 @@ impl GateError {
     pub fn payload_too_large(message: impl Into<String>) -> Self {
         Self::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", message)
     }
+
+    pub fn internal_error(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", message)
+    }
 }
 
 impl std::fmt::Display for GateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} ({}): {}", self.status.as_u16(), self.code, self.message)
+        write!(
+            f,
+            "{} ({}): {}",
+            self.status.as_u16(),
+            self.code,
+            self.message
+        )
     }
 }
 
