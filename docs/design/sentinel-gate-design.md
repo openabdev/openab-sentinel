@@ -124,20 +124,40 @@ flowchart LR
 **Motivation:** When the tailnet is unreachable, a tailnet-only Web client cannot reach the owner. APNs does not depend on tailnet connectivity and remains reachable.
 
 > [!NOTE]
-> Phase 2 details below are finalized at the directional level; specific APNs, relay deployment, and Secure Enclave enrollment mechanics will be locked in during Phase 2 specification issues and owner sign-off.
+> The iOS client direction is approved (owner, 2026-12-22 20:02) with the four product requirements below. Specific APNs credentials, relay deployment, and Secure Enclave enrollment wire formats will be locked in during Phase 2 specification issues.
 
-### 6.1 Transport & Signing Model
+### 6.1 Transport & Two-Layer Identity Model
 
 - **Minimal APNs payload:** Push notifications carry only minimal metadata (`action` + `target`) — never sensitive body or diff content, because APNs traverses Apple servers. Full event content is fetched only after the app opens.
-- **Secure Enclave signed decisions:** Decision submission cannot rely solely on tailnet availability. The app signs the decision using a **Secure Enclave device key** and submits it via a thin public relay (e.g., Cloudflare Worker). Sentinel pulls the signed payload and verifies the device signature before executing.
+- **Two-layer identity contract:**
+  1. **Device layer (tailnet node identity / direct-bind):** Proves *"this is the owner's phone"*.
+  2. **Owner-presence layer (Passkey + Face ID):** Proves *"the owner is present and approves"*.
+- **Secure Enclave signed decisions & relay mode:** Decision submission cannot rely solely on tailnet availability. The app signs the decision using a **Secure Enclave device key** and submits it via a thin public relay (e.g., Cloudflare Worker). Sentinel pulls the signed payload and verifies the signature before executing.
+  - In **relay mode** (where there is no tailnet source identity), authentication is carried by **passkey assertion + device signature**.
   - The relay sees only the decision and signature — never GitHub credentials and never full event content.
 - **Fail-closed:** Delivery failure or timeout still resolves to automatic deny.
 
-### 6.2 Phase 2 Hybrid Architecture & JS↔Native Bridge Contract
+### 6.2 Owner-Specified iOS Product Requirements
 
-The Phase 2 iOS app uses a **hybrid shell architecture**: a native iOS host embeds the existing `libnearpush` Web UI (including Style B and future themes) inside a WebView so card rendering stays a single shared codebase across Web and iOS.
+1. **Login (Passkey + Face ID) & User-Specified Endpoint:**
+   - Sentinel is self-hosted; the server endpoint is **never hardcoded**.
+   - **Pairing flow:** user enters endpoint → app fetches a well-known config (**RP ID**, **server public key**, **capabilities**) → registers **passkey** + **device signing key** + **APNs token**.
+   - Profiles/configuration are **scoped per endpoint** (multi-Sentinel setups are not precluded).
+2. **In-App Theme Picker:**
+   - Multiple themes are selectable in-app, with **Style B ("action-first")** as the default.
+   - Theme definitions are owned by **`libnearpush`**; the app passes the selected **theme ID** to the SPA over the bridge so web and iOS never drift.
+3. **Selectable Connection Mode:**
+   - **(a) Persistent WebSocket mode:** real-time cards while the app is foregrounded; Sentinel knows the owner is online and suppresses duplicate push notifications (mirrors the **YILAI** presence policy: `online ⇒ no push`).
+   - **(b) APNs push mode *(default)*:** no standing WebSocket connection; APNs wakes the app, which then fetches event details.
+   - **Background honesty:** iOS kills WebSockets in the background, so persistent WebSocket is strictly a **foreground behavior**; **both modes rely on APNs wake in the background**.
+4. **Two-Layer Identity:**
+   - Tailnet node identity (device layer) + Passkey/Face ID (owner-presence layer), with relay mode authenticated by passkey assertion + device signature (see Section 6.1).
 
-The JS↔native bridge surface is strictly limited to **two methods**:
+### 6.3 Phase 2 Hybrid Architecture & JS↔Native Bridge Contract
+
+The Phase 2 iOS app uses a **hybrid shell architecture**: a native iOS host (identity, pairing, APNs/WebSocket delivery) embeds the existing `libnearpush` Web UI (including Style B and future themes) inside a WebView so card rendering stays a single shared codebase across Web and iOS.
+
+The JS↔native action bridge surface is strictly limited to **two methods** (plus passing the selected `libnearpush` theme ID from native into the SPA so web and app share one theme catalog):
 
 | Method | Direction | Responsibility |
 |---|---|---|
