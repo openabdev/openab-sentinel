@@ -197,7 +197,7 @@ struct SettingsView: View {
             }
             .listRowBackground(SentinelShellPalette.surface)
 
-            Section("4. 連線模式（背景皆由 APNs 喚醒）") {
+            Section("4. 連線模式（背景推播喚醒待 APNs 啟用）") {
                 Picker("Connection Mode", selection: $appState.connectionMode) {
                     ForEach(ConnectionMode.allCases) { mode in
                         Text(mode.displayName).tag(mode)
