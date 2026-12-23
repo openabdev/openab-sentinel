@@ -100,6 +100,8 @@ enum DecisionCanonicalPayload {
 /// Loss or corruption of an enrolled key must fail closed (`SigningError.keyNotEnrolled`)
 /// and never silently regenerate a replacement key.
 protocol DeviceKeyStoring {
+    /// Non-mutating existence check. Must never generate or enroll a key when none exists.
+    func peekExistingKeyInfo() -> DeviceKeyInfo?
     func loadExistingKeyInfo() throws -> DeviceKeyInfo
     func enrollNewKey() throws -> DeviceKeyInfo
     /// Produces an ECDSA-P256-SHA256 ASN.1 DER signature over `preimage`.
@@ -117,6 +119,13 @@ final class SecureEnclaveDeviceKeyStore: DeviceKeyStoring {
 
     init(keyTag: String = SecureEnclaveDeviceKeyStore.defaultKeyTag) {
         self.keyTag = Data(keyTag.utf8)
+    }
+
+    func peekExistingKeyInfo() -> DeviceKeyInfo? {
+        guard let privateKey = try? copyExistingPrivateKey() else {
+            return nil
+        }
+        return try? buildKeyInfo(from: privateKey)
     }
 
     func loadExistingKeyInfo() throws -> DeviceKeyInfo {
@@ -245,6 +254,13 @@ final class SoftwareDeviceKeyStore: DeviceKeyStoring {
     ) {
         self.privateKey = privateKey
         self.autoEnrollOnFirstAccess = autoEnrollOnFirstAccess
+    }
+
+    func peekExistingKeyInfo() -> DeviceKeyInfo? {
+        guard let existing = privateKey else {
+            return nil
+        }
+        return Self.keyInfo(for: existing)
     }
 
     func loadExistingKeyInfo() throws -> DeviceKeyInfo {

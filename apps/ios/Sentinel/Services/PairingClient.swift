@@ -314,8 +314,8 @@ final class PairingClient: PairingClientProtocol {
     ) async throws -> PairingResult {
         let baseURL = try Self.validateBaseURL(endpoint)
 
-        // R2-F3 (defense-in-depth): refuse to overwrite an already-enrolled active key.
-        if let existingKey = try? keyStore.loadExistingKeyInfo() {
+        // R2-F3 / R3-F1: non-mutating probe so auto-enroll simulator stores never fail first pairing.
+        if let existingKey = keyStore.peekExistingKeyInfo() {
             throw PairingError.keyAlreadyEnrolled(existingKey.keyID)
         }
 

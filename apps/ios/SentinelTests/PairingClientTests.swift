@@ -885,4 +885,196 @@ final class PairingClientTests: XCTestCase {
         XCTAssertFalse(networkCalled)
         XCTAssertEqual(try keyStore.loadExistingKeyInfo().keyID, existingKey.keyID)
     }
+
+    // R3-F1: Real-composition first pairing with autoEnrollOnFirstAccess=true must succeed.
+    func testFirstPairingSucceedsWithAutoEnrollKeyStoreComposition() async throws {
+        let session = makeMockSession()
+        let autoEnrollStore = SoftwareDeviceKeyStore(autoEnrollOnFirstAccess: true)
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertNil(autoEnrollStore.peekExistingKeyInfo(), "Non-mutating peek must return nil before enrollment")
+
+        MockPairingURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/pairing/options" {
+                return try self.optionsResponse(for: request)
+            }
+            if path == "/api/v1/pairing/complete" {
+                let json = try XCTUnwrap(JSONSerialization.jsonObject(with: self.readBodyData(from: request)) as? [String: Any])
+                let profileObj: [String: Any] = [
+                    "device_id": json["device_id"]!,
+                    "tailnet_identity": "pahud@example.com",
+                    "key_id": json["key_id"]!,
+                    "public_key_x963_b64": json["public_key_x963_b64"]!,
+                    "enrolled_at": "2026-12-23T20:05:00Z",
+                    "revoked": false
+                ]
+                let data = try JSONSerialization.data(withJSONObject: profileObj)
+                let http = HTTPURLResponse(url: request.url!, statusCode: 201, httpVersion: nil, headerFields: nil)!
+                return (http, data)
+            }
+            let http = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            return (http, Data())
+        }
+
+        let client = PairingClient(
+            session: session,
+            keyStore: autoEnrollStore,
+            deviceIdGenerator: { "ios_autoenroll_1" }
+        )
+        let signing = LocalAuthSigningService(
+            allowUnavailableFallback: true,
+            keyStore: autoEnrollStore,
+            biometricsAvailabilityOverride: { (false, "Simulator") }
+        )
+        let appState = await MainActor.run {
+            AppState(signingService: signing, pairingClient: client, keyStore: autoEnrollStore, userDefaults: defaults)
+        }
+        await MainActor.run { appState.endpoint = "https://sentinel.tailnet.ts.net" }
+
+        await appState.pairDevice(deviceName: "AutoEnroll iPhone")
+
+        let record = await MainActor.run { appState.pairedRecord }
+        XCTAssertEqual(record?.deviceId, "ios_autoenroll_1")
+        XCTAssertNotNil(autoEnrollStore.peekExistingKeyInfo())
+        let signed = try await appState.signingService.signDecision(eventId: "evt_ae_1", decision: .deny)
+        XCTAssertEqual(signed.deviceId, "ios_autoenroll_1")
+    }
+
+    // R3-F2 (1): Orphan key detected at launch enters recoverable pendingLocalCleanup state and allows fresh pairing after cleanup.
+    func testOrphanKeyAtLaunchEntersPendingLocalCleanupAndRecovers() async throws {
+        let session = makeMockSession()
+        let keyStore = SoftwareDeviceKeyStore()
+        let orphanKey = try keyStore.enrollNewKey()
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        MockPairingURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/pairing/options" {
+                return try self.optionsResponse(for: request)
+            }
+            if path == "/api/v1/pairing/complete" {
+                let json = try XCTUnwrap(JSONSerialization.jsonObject(with: self.readBodyData(from: request)) as? [String: Any])
+                let profileObj: [String: Any] = [
+                    "device_id": json["device_id"]!,
+                    "tailnet_identity": "pahud@example.com",
+                    "key_id": json["key_id"]!,
+                    "public_key_x963_b64": json["public_key_x963_b64"]!,
+                    "enrolled_at": "2026-12-23T20:06:00Z",
+                    "revoked": false
+                ]
+                let data = try JSONSerialization.data(withJSONObject: profileObj)
+                let http = HTTPURLResponse(url: request.url!, statusCode: 201, httpVersion: nil, headerFields: nil)!
+                return (http, data)
+            }
+            let http = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            return (http, Data())
+        }
+
+        let client = PairingClient(
+            session: session,
+            keyStore: keyStore,
+            deviceIdGenerator: { "ios_after_orphan_cleanup" }
+        )
+        let appState = await MainActor.run {
+            AppState(
+                signingService: LocalAuthSigningService(keyStore: keyStore),
+                pairingClient: client,
+                keyStore: keyStore,
+                userDefaults: defaults
+            )
+        }
+        await MainActor.run { appState.endpoint = "https://sentinel.tailnet.ts.net" }
+
+        let cleanupKeyId = await MainActor.run { appState.pendingCleanupKeyId }
+        let needsCleanup = await MainActor.run { appState.needsLocalCleanup }
+        XCTAssertTrue(needsCleanup)
+        XCTAssertEqual(cleanupKeyId, orphanKey.keyID)
+
+        // Pairing is blocked until orphan key is cleared.
+        await appState.pairDevice()
+        let stillNeedsCleanup = await MainActor.run { appState.needsLocalCleanup }
+        XCTAssertTrue(stillNeedsCleanup)
+
+        // Clear orphan key -> transitions to unpaired and fresh pairing succeeds.
+        await appState.clearOrphanLocalKey()
+        let afterClearState = await MainActor.run { appState.pairingState }
+        XCTAssertEqual(afterClearState, .unpaired)
+        XCTAssertNil(keyStore.peekExistingKeyInfo())
+
+        await appState.pairDevice(deviceName: "Recovered iPhone")
+        let paired = await MainActor.run { appState.pairedRecord }
+        XCTAssertEqual(paired?.deviceId, "ios_after_orphan_cleanup")
+    }
+
+    // R3-F2 (2): Remote revoke succeeds + local deleteKey() fails -> retains pendingLocalCleanup and retry succeeds.
+    func testRevokeSuccessWithLocalDeleteFailureRetainsCleanupStateAndRetries() async throws {
+        final class FailOnceDeleteKeyStore: DeviceKeyStoring {
+            private let inner = SoftwareDeviceKeyStore()
+            var shouldFailDelete = true
+
+            func peekExistingKeyInfo() -> DeviceKeyInfo? { inner.peekExistingKeyInfo() }
+            func loadExistingKeyInfo() throws -> DeviceKeyInfo { try inner.loadExistingKeyInfo() }
+            func enrollNewKey() throws -> DeviceKeyInfo { try inner.enrollNewKey() }
+            func sign(preimage: Data) throws -> Data { try inner.sign(preimage: preimage) }
+            func deleteKey() throws {
+                if shouldFailDelete {
+                    throw SigningError.signingFailed("simulated Keychain delete failure")
+                }
+                try inner.deleteKey()
+            }
+        }
+
+        let session = makeMockSession()
+        let flakyStore = FailOnceDeleteKeyStore()
+        let key = try flakyStore.enrollNewKey()
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set("ios_del_fail", forKey: "sentinel.paired_device_id")
+        defaults.set("sentinel.tailnet.ts.net", forKey: "sentinel.paired_rp_id")
+        defaults.set(key.keyID, forKey: "sentinel.paired_key_id")
+
+        MockPairingURLProtocol.handler = { request in
+            if request.httpMethod == "DELETE", request.url?.path == "/api/v1/devices/ios_del_fail" {
+                let data = try JSONSerialization.data(withJSONObject: ["device_id": "ios_del_fail", "revoked": true])
+                let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (http, data)
+            }
+            let http = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            return (http, Data())
+        }
+
+        let client = PairingClient(session: session, keyStore: flakyStore)
+        let appState = await MainActor.run {
+            AppState(
+                signingService: LocalAuthSigningService(keyStore: flakyStore),
+                pairingClient: client,
+                keyStore: flakyStore,
+                userDefaults: defaults
+            )
+        }
+        await MainActor.run { appState.endpoint = "https://sentinel.tailnet.ts.net" }
+
+        await appState.unpairDevice()
+
+        let cleanupKeyId = await MainActor.run { appState.pendingCleanupKeyId }
+        let bannerIsError = await MainActor.run { appState.statusBannerIsError }
+        let banner = await MainActor.run { appState.statusBanner ?? "" }
+        XCTAssertEqual(cleanupKeyId, key.keyID, "Remote revoke success + local delete failure must retain cleanup state")
+        XCTAssertTrue(bannerIsError)
+        XCTAssertTrue(banner.contains("遠端已撤銷"))
+        XCTAssertTrue(banner.contains("本機金鑰清除失敗"))
+        XCTAssertNotNil(flakyStore.peekExistingKeyInfo())
+
+        // Retry after delete succeeds -> clean unpaired state.
+        flakyStore.shouldFailDelete = false
+        await appState.clearOrphanLocalKey()
+
+        let finalState = await MainActor.run { appState.pairingState }
+        XCTAssertEqual(finalState, .unpaired)
+        XCTAssertNil(flakyStore.peekExistingKeyInfo())
+    }
 }

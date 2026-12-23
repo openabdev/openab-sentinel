@@ -15,6 +15,7 @@ enum PairingState: Equatable {
     case pairing
     case paired(PairingRecord)
     case pendingRevoke(PairingRecord, reason: String)
+    case pendingLocalCleanup(keyId: String, reason: String)
     case failed(String)
 }
 
@@ -96,6 +97,17 @@ final class AppState: ObservableObject {
             return record
         }
         return nil
+    }
+
+    var pendingCleanupKeyId: String? {
+        if case .pendingLocalCleanup(let keyId, _) = pairingState {
+            return keyId
+        }
+        return nil
+    }
+
+    var needsLocalCleanup: Bool {
+        pendingCleanupKeyId != nil
     }
 
     var activeEnrollmentRecord: PairingRecord? {
@@ -202,6 +214,15 @@ final class AppState: ObservableObject {
                 self.statusBanner = reason
                 self.statusBannerIsError = true
             }
+        } else if let orphanKey = resolvedKeyStore.peekExistingKeyInfo() {
+            // R3-F2: Orphan key exists without any pairing record (e.g. crash between enroll and complete,
+            // or prior revoke succeeded while local key deletion failed). Expose explicit cleanup recovery.
+            let reason = "偵測到未綁定的本機金鑰（\(orphanKey.keyID)），簽章已鎖定，請先清除本機金鑰後再重新配對。"
+            self.pairingState = .pendingLocalCleanup(keyId: orphanKey.keyID, reason: reason)
+            self.identityStatus.deviceLayerEnrolledKey = false
+            self.identityStatus.deviceLayerTailnetConnected = false
+            self.statusBanner = reason
+            self.statusBannerIsError = true
         }
 
         self.events = Self.sampleEvents()
@@ -218,6 +239,11 @@ final class AppState: ObservableObject {
         // F1: Never silently overwrite or delete an active paired key. Require explicit unpair first.
         if activePairedDeviceId != nil {
             let message = "裝置已配對，請先解除配對（Unpair）後再重新配對。"
+            setStatusBanner(message, isError: true)
+            return
+        }
+        if needsLocalCleanup {
+            let message = "尚有未清除的本機金鑰，請先清除本機金鑰後再重新配對。"
             setStatusBanner(message, isError: true)
             return
         }
@@ -257,7 +283,37 @@ final class AppState: ObservableObject {
         }
     }
 
+    func clearOrphanLocalKey() async {
+        let fallbackKeyId = pendingCleanupKeyId ?? keyStore.peekExistingKeyInfo()?.keyID ?? "unknown"
+        do {
+            try keyStore.deleteKey()
+        } catch {
+            let message = "本機金鑰清除失敗：\(error.localizedDescription)"
+            pairingState = .pendingLocalCleanup(keyId: fallbackKeyId, reason: message)
+            setStatusBanner(message, isError: true)
+            return
+        }
+
+        clearPairingRecord()
+        if let localSigning = signingService as? LocalAuthSigningService {
+            signingService = localSigning.withPairing(
+                deviceId: LocalAuthSigningService.unpairedDeviceID,
+                rpId: LocalAuthSigningService.defaultRPID,
+                expectedKeyId: nil
+            )
+        }
+        pairingState = .unpaired
+        identityStatus.deviceLayerEnrolledKey = false
+        identityStatus.deviceLayerTailnetConnected = false
+        setStatusBanner("已清除本機孤兒金鑰，現在可以重新配對。", isError: false)
+    }
+
     func unpairDevice() async {
+        if needsLocalCleanup {
+            await clearOrphanLocalKey()
+            return
+        }
+
         guard let existingDeviceId = activePairedDeviceId else {
             clearPairingRecord()
             pairingState = .unpaired
@@ -322,11 +378,15 @@ final class AppState: ObservableObject {
         }
 
         clearPairingRecord()
-        pairingState = .unpaired
 
         if let keyDeleteError {
-            setStatusBanner("遠端已撤銷，但本機金鑰清除失敗：\(keyDeleteError.localizedDescription)", isError: true)
+            // R3-F2: Remote revoke succeeded, but local key deletion failed — enter recoverable cleanup state.
+            let remainingKeyId = keyStore.peekExistingKeyInfo()?.keyID ?? retainedRecord.keyId ?? existingDeviceId
+            let message = "遠端已撤銷，但本機金鑰清除失敗：\(keyDeleteError.localizedDescription)。請重試清除本機金鑰。"
+            pairingState = .pendingLocalCleanup(keyId: remainingKeyId, reason: message)
+            setStatusBanner(message, isError: true)
         } else {
+            pairingState = .unpaired
             setStatusBanner("已解除配對（遠端已撤銷，本機金鑰已清除）", isError: false)
         }
     }

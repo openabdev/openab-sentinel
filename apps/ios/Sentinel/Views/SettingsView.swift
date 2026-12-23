@@ -47,7 +47,7 @@ struct SettingsView: View {
                     }
                 }
 
-                if !appState.canUnpair {
+                if !appState.canUnpair && !appState.needsLocalCleanup {
                     Button {
                         let trimmed = appState.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
                         if trimmed.isEmpty {
@@ -63,6 +63,8 @@ struct SettingsView: View {
                             case .failed(let message):
                                 pairingMessage = "配對失敗：\(message)"
                             case .pendingRevoke(_, let reason):
+                                pairingMessage = reason
+                            case .pendingLocalCleanup(_, let reason):
                                 pairingMessage = reason
                             case .pairing:
                                 pairingMessage = "配對中…"
@@ -83,10 +85,24 @@ struct SettingsView: View {
                     }
                     .disabled(appState.pairingState == .pairing)
                     .accessibilityIdentifier("pairDeviceButton")
-                } else {
+                } else if appState.canUnpair {
                     Text("若要重新配對，請先解除目前裝置配對（避免覆寫使用中的裝置金鑰）。")
                         .font(.caption)
                         .foregroundStyle(SentinelShellPalette.secondaryText)
+                }
+
+                if case .pendingRevoke(_, let reason) = appState.pairingState {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("pendingRevokeReasonText")
+                }
+
+                if case .pendingLocalCleanup(_, let reason) = appState.pairingState {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("pendingLocalCleanupReasonText")
                 }
 
                 if appState.canUnpair {
@@ -102,6 +118,18 @@ struct SettingsView: View {
                         )
                     }
                     .accessibilityIdentifier("unpairDeviceButton")
+                }
+
+                if appState.needsLocalCleanup {
+                    Button(role: .destructive) {
+                        Task {
+                            await appState.clearOrphanLocalKey()
+                            pairingMessage = appState.statusBanner
+                        }
+                    } label: {
+                        Label("清除本機金鑰（Clear Local Key）", systemImage: "trash")
+                    }
+                    .accessibilityIdentifier("clearOrphanKeyButton")
                 }
 
                 if let pairingMessage {
@@ -235,6 +263,8 @@ struct SettingsView: View {
             return "已配對"
         case .pendingRevoke:
             return "待撤銷"
+        case .pendingLocalCleanup:
+            return "待清除金鑰"
         case .failed:
             return "配對失敗"
         }
@@ -248,7 +278,7 @@ struct SettingsView: View {
             return .yellow
         case .paired:
             return .green
-        case .pendingRevoke:
+        case .pendingRevoke, .pendingLocalCleanup:
             return .orange
         case .failed:
             return .red
