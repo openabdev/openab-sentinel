@@ -5,6 +5,7 @@ struct SettingsView: View {
     var onOpenDrawer: (() -> Void)? = nil
     var isTopBarActive: Bool = true
     @State private var pairingMessage: String?
+    @State private var activeAlternateIconName: String? = UIApplication.shared.alternateIconName
 
     var body: some View {
         ZStack {
@@ -235,6 +236,31 @@ struct SettingsView: View {
             }
             .listRowBackground(SentinelShellPalette.surface)
 
+            Section("6. App 圖示") {
+                HStack(spacing: 12) {
+                    appIconOptionCard(
+                        title: "鋪首（Style K）",
+                        subtitle: "預設",
+                        previewImageName: "IconPreviewPushou",
+                        iconName: nil,
+                        accessibilityID: "appIconOption_pushou"
+                    )
+                    appIconOptionCard(
+                        title: "燒餅",
+                        subtitle: "試行選項",
+                        previewImageName: "IconPreviewShaobing",
+                        iconName: "AppIconShaobing",
+                        accessibilityID: "appIconOption_shaobing"
+                    )
+                }
+                .padding(.vertical, 4)
+
+                Text("預設為鋪首獸面（Style K）圖示，可隨時切換為燒餅試行圖示。iOS 切換圖示時會顯示系統確認提示。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .listRowBackground(SentinelShellPalette.surface)
+
             Section("原況標示（Real vs Follow-up）") {
                 Text("REAL：Bundle 設定、UserDefaults 持久化、WKWebView 2-method bridge、Style A/B 即時切換、Face ID LocalAuthentication、Secure Enclave P-256 金鑰與 ECDSA-DER 簽章、live /api/v1/pairing/* PoP 配對客戶端、本機決定紀錄。")
                     .font(.caption)
@@ -251,6 +277,89 @@ struct SettingsView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
+        .onAppear {
+            activeAlternateIconName = UIApplication.shared.alternateIconName
+        }
+    }
+
+    @ViewBuilder
+    private func appIconOptionCard(
+        title: String,
+        subtitle: String,
+        previewImageName: String,
+        iconName: String?,
+        accessibilityID: String
+    ) -> some View {
+        let isSelected = activeAlternateIconName == iconName
+        Button {
+            switchAppIcon(to: iconName, displayName: title)
+        } label: {
+            VStack(spacing: 8) {
+                ZStack(alignment: .topTrailing) {
+                    Image(previewImageName)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 64, height: 64)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(isSelected ? Color.accentColor : SentinelShellPalette.hairline, lineWidth: isSelected ? 2 : 1)
+                        )
+
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 18))
+                            .foregroundStyle(.tint)
+                            .background(Circle().fill(SentinelShellPalette.surface))
+                            .offset(x: 6, y: -6)
+                    }
+                }
+                .padding(.top, 4)
+
+                VStack(spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(SentinelShellPalette.primaryText)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(SentinelShellPalette.secondaryText)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .padding(.horizontal, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isSelected ? Color.accentColor.opacity(0.14) : SentinelShellPalette.background.opacity(0.6))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(isSelected ? Color.accentColor.opacity(0.75) : SentinelShellPalette.hairline, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(accessibilityID)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func switchAppIcon(to iconName: String?, displayName: String) {
+        guard activeAlternateIconName != iconName else { return }
+        guard UIApplication.shared.supportsAlternateIcons else {
+            appState.setStatusBanner("目前裝置不支援切換 App 圖示", isError: true)
+            return
+        }
+        UIApplication.shared.setAlternateIconName(iconName) { error in
+            DispatchQueue.main.async {
+                if let error {
+                    appState.setStatusBanner("切換 App 圖示失敗：\(error.localizedDescription)", isError: true)
+                } else {
+                    activeAlternateIconName = UIApplication.shared.alternateIconName
+                    appState.setStatusBanner("已切換 App 圖示為「\(displayName)」", isError: false)
+                }
+            }
+        }
     }
 
     private var pairingStatusLabel: String {
