@@ -458,4 +458,61 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Gate 卡片"].firstMatch.waitForExistence(timeout: 5))
         XCTAssertEqual(menuQuery.count, 1, "Cards screen must still expose exactly 1 drawerMenuButton")
     }
+
+    /// Test 8: Guards against returning to conditional mounting of the cards branch.
+    /// Triggers ephemeral DOM feedback inside WKWebView (#swipeFeedback), switches
+    /// cards -> history -> settings -> cards, and asserts the DOM state survives.
+    func testCardsWebViewStateSurvivesDestinationSwitches() throws {
+        app.launch()
+
+        let unlockButton = app.buttons["使用 Face ID 解鎖（REAL）"]
+        XCTAssertTrue(unlockButton.waitForExistence(timeout: 10))
+        unlockButton.tap()
+
+        guard app.staticTexts["Gate 卡片"].firstMatch.waitForExistence(timeout: 6) else {
+            throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
+        }
+
+        // Clear any leftover persisted decision history so the seeded Orange card starts on top.
+        openDrawerAndSelect("drawerItem_history")
+        let clearBtn = app.buttons["清除"]
+        if clearBtn.waitForExistence(timeout: 2) {
+            clearBtn.tap()
+        }
+        openDrawerAndSelect("drawerItem_cards")
+
+        let webView = app.webViews.firstMatch
+        XCTAssertTrue(webView.waitForExistence(timeout: 10), "Gate cards WKWebView should be visible")
+        XCTAssertTrue(webView.staticTexts["開 ISSUE"].firstMatch.waitForExistence(timeout: 5), "Orange card should be on top of stack")
+
+        // Swipe LEFT on Orange card to promote the Red locked card.
+        let start = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.80, dy: 0.35))
+        let endLeft = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.35))
+        start.press(forDuration: 0.05, thenDragTo: endLeft)
+
+        let redTitle = webView.staticTexts["新增測試憑證範例設定（紅色鎖定）"].firstMatch
+        XCTAssertTrue(redTitle.waitForExistence(timeout: 6), "Red locked card should promote to top")
+
+        // Swipe LEFT on Red locked card to populate ephemeral #swipeFeedback DOM text.
+        let redStart = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.80, dy: 0.35))
+        let redEndLeft = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.35))
+        redStart.press(forDuration: 0.05, thenDragTo: redEndLeft)
+
+        let lockedFeedback = webView.staticTexts["高風險卡片已鎖定，禁止滑動核准，請先點「看詳情」。"].firstMatch
+        XCTAssertTrue(lockedFeedback.waitForExistence(timeout: 5), "Locked swipe feedback should appear in WKWebView DOM")
+
+        // Switch away to History and Settings, then return to Cards.
+        openDrawerAndSelect("drawerItem_history")
+        XCTAssertTrue(app.staticTexts["決定紀錄"].firstMatch.waitForExistence(timeout: 5))
+
+        openDrawerAndSelect("drawerItem_settings")
+        XCTAssertTrue(app.staticTexts["設定"].firstMatch.waitForExistence(timeout: 5))
+
+        openDrawerAndSelect("drawerItem_cards")
+        XCTAssertTrue(app.staticTexts["Gate 卡片"].firstMatch.waitForExistence(timeout: 5))
+
+        // Ephemeral DOM text is only preserved if WKWebView stayed mounted without reloading/re-rendering.
+        XCTAssertTrue(redTitle.exists, "Red locked card should remain on top after switching destinations")
+        XCTAssertTrue(lockedFeedback.waitForExistence(timeout: 3), "Ephemeral WKWebView #swipeFeedback DOM state must survive destination switches")
+    }
 }

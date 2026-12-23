@@ -960,4 +960,98 @@ final class SentinelBridgeTests: XCTestCase {
 
         XCTAssertTrue(pubKey.isValidSignature(sig, for: preimage))
     }
+
+    @MainActor
+    func testSignDecisionFailureIncrementsCardRenderRevisionAndForcesWebViewRepush() async throws {
+        let suiteName = "com.ttmuse.sentinel.tests.rev-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempQueueURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sentinel-rev-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempQueueURL) }
+
+        let redEvent = GateEvent(
+            id: "evt_red_retry",
+            caller: "ttmuse",
+            target: "openab-sentinel",
+            action: "開 PR",
+            title: "Red retry",
+            reason: "Test",
+            bodyRef: nil,
+            scan: .init(hits: ["credential_pattern": 1], escalated: true),
+            risk: .red,
+            expiry: Date().addingTimeInterval(3600)
+        )
+        let signing = LocalAuthSigningService(
+            allowUnavailableFallback: false,
+            keyStore: SoftwareDeviceKeyStore(autoEnrollOnFirstAccess: true),
+            deviceId: "ios-test-01",
+            biometricsAvailabilityOverride: { (false, "No biometrics enrolled") }
+        )
+        let state = AppState(
+            signingService: signing,
+            decisionQueue: OfflineDecisionQueue(fileURL: tempQueueURL),
+            userDefaults: defaults
+        )
+        state.events = [redEvent]
+        state.faceIDPolicy = .highOnly
+
+        let coordinator = SentinelWebView.Coordinator(
+            onSignDecision: { _ in },
+            onOpenEvent: { _ in },
+            onRejectMessage: { _, _ in }
+        )
+        coordinator.lastEvents = state.events
+        coordinator.lastThemeID = state.themeID
+        coordinator.lastSwapSwipeDirection = state.swapSwipeDirection
+        coordinator.lastCardRenderRevision = state.cardRenderRevision
+
+        // Pure destination switch / drawer open with unchanged inputs must not force re-push.
+        XCTAssertFalse(
+            coordinator.shouldPushState(
+                events: state.events,
+                themeID: state.themeID,
+                swapSwipeDirection: state.swapSwipeDirection,
+                cardRenderRevision: state.cardRenderRevision
+            ),
+            "Unchanged inputs must skip redundant pushState calls"
+        )
+
+        // Failed / canceled signing keeps the event queued and bumps cardRenderRevision.
+        await state.signDecision(request: SignDecisionRequest(eventId: redEvent.id, decision: .approve))
+        XCTAssertEqual(state.cardRenderRevision, 1, "Failed/canceled sign must increment cardRenderRevision")
+        XCTAssertTrue(state.statusBannerIsError, "Failed/canceled sign must show error banner")
+        XCTAssertTrue(state.events.contains(where: { $0.id == redEvent.id }), "Event must stay in queue for retry")
+        XCTAssertTrue(
+            coordinator.shouldPushState(
+                events: state.events,
+                themeID: state.themeID,
+                swapSwipeDirection: state.swapSwipeDirection,
+                cardRenderRevision: state.cardRenderRevision
+            ),
+            "Incremented cardRenderRevision must force WebView re-push so swiped-off card is restored for retry"
+        )
+
+        // Sync coordinator after forced re-push; a second failure bumps again.
+        coordinator.lastCardRenderRevision = state.cardRenderRevision
+        await state.signDecision(request: SignDecisionRequest(eventId: redEvent.id, decision: .approve))
+        XCTAssertEqual(state.cardRenderRevision, 2, "Repeated failure must keep incrementing cardRenderRevision")
+        XCTAssertTrue(
+            coordinator.shouldPushState(
+                events: state.events,
+                themeID: state.themeID,
+                swapSwipeDirection: state.swapSwipeDirection,
+                cardRenderRevision: state.cardRenderRevision
+            ),
+            "Each failure must trigger another forced re-push"
+        )
+
+        // Successful retry (policy .none) removes the event without bumping cardRenderRevision.
+        state.faceIDPolicy = .none
+        await state.signDecision(request: SignDecisionRequest(eventId: redEvent.id, decision: .approve))
+        XCTAssertEqual(state.cardRenderRevision, 2, "Successful sign should not bump cardRenderRevision")
+        XCTAssertFalse(state.events.contains(where: { $0.id == redEvent.id }))
+        XCTAssertEqual(state.decisionHistory.count, 1)
+    }
 }

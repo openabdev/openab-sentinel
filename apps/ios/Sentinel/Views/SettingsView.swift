@@ -44,7 +44,6 @@ struct SettingsView: View {
                 }
             }
             .listRowBackground(SentinelShellPalette.surface)
-            .listRowBackground(SentinelShellPalette.surface)
 
             Section("2. 卡片 Theme（libnearpush 擁有定義）") {
                 Picker("Theme", selection: $appState.themeID) {
@@ -139,6 +138,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .listRowBackground(SentinelShellPalette.surface)
 
             Section("原況標示（Real vs Stub）") {
                 Text("REAL：Bundle 設定、UserDefaults 持久化、WKWebView 2-method bridge、Style A/B 即時切換、Face ID LocalAuthentication、本機決定紀錄。")

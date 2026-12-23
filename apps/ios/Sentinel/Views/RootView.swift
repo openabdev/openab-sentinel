@@ -107,6 +107,7 @@ struct RootView: View {
                                     events: appState.events,
                                     themeID: appState.themeID,
                                     swapSwipeDirection: appState.swapSwipeDirection,
+                                    cardRenderRevision: appState.cardRenderRevision,
                                     onSignDecision: { request in
                                         Task {
                                             await appState.signDecision(request: request)
@@ -310,6 +311,9 @@ struct RootView: View {
         .shadow(color: Color.black.opacity(0.28), radius: 14, x: 4, y: 0)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("drawerMenu")
+        .accessibilityAction(.escape) {
+            closeDrawer()
+        }
     }
 
     @ViewBuilder
@@ -339,7 +343,7 @@ struct RootView: View {
             .accessibilityIdentifier("dismissStatusBannerButton")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 2)
         .background(
             RoundedRectangle(cornerRadius: 10)
                 .fill(SentinelShellPalette.surface.opacity(0.96))
@@ -496,6 +500,7 @@ struct SentinelWebView: UIViewRepresentable {
     let events: [GateEvent]
     let themeID: ThemeID
     let swapSwipeDirection: Bool
+    let cardRenderRevision: Int
     let onSignDecision: (SignDecisionRequest) -> Void
     let onOpenEvent: (OpenEventRequest) -> Void
     let onRejectMessage: (BridgeError, String) -> Void
@@ -525,6 +530,7 @@ struct SentinelWebView: UIViewRepresentable {
         context.coordinator.lastThemeID = themeID
         context.coordinator.lastSwapSwipeDirection = swapSwipeDirection
         context.coordinator.lastEvents = events
+        context.coordinator.lastCardRenderRevision = cardRenderRevision
 
         if let url = Bundle.main.url(forResource: "placeholder-card", withExtension: "html") {
             webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
@@ -535,10 +541,17 @@ struct SentinelWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
+        let needsPush = context.coordinator.shouldPushState(
+            events: events,
+            themeID: themeID,
+            swapSwipeDirection: swapSwipeDirection,
+            cardRenderRevision: cardRenderRevision
+        )
         context.coordinator.lastThemeID = themeID
         context.coordinator.lastSwapSwipeDirection = swapSwipeDirection
         context.coordinator.lastEvents = events
-        guard context.coordinator.didFinishLoading else { return }
+        context.coordinator.lastCardRenderRevision = cardRenderRevision
+        guard context.coordinator.didFinishLoading, needsPush else { return }
         context.coordinator.pushState(to: webView)
     }
 
@@ -556,6 +569,19 @@ struct SentinelWebView: UIViewRepresentable {
         var lastThemeID: ThemeID = .default
         var lastSwapSwipeDirection = false
         var lastEvents: [GateEvent] = []
+        var lastCardRenderRevision: Int = 0
+
+        func shouldPushState(
+            events: [GateEvent],
+            themeID: ThemeID,
+            swapSwipeDirection: Bool,
+            cardRenderRevision: Int
+        ) -> Bool {
+            lastEvents != events
+                || lastThemeID != themeID
+                || lastSwapSwipeDirection != swapSwipeDirection
+                || lastCardRenderRevision != cardRenderRevision
+        }
 
         init(
             onSignDecision: @escaping (SignDecisionRequest) -> Void,
