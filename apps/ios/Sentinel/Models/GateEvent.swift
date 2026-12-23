@@ -118,15 +118,19 @@ enum FaceIDPolicy: String, Codable, Equatable, CaseIterable, Identifiable {
 
     /// Returns whether Face ID owner-presence verification is required before signing an event of the given risk tier.
     func requiresFaceID(for risk: GateEvent.RiskLevel) -> Bool {
-        switch self {
-        case .all:
+        switch (self, risk) {
+        case (.all, .none), (.all, .orange), (.all, .red):
             return true
-        case .none:
+        case (.none, .none), (.none, .orange), (.none, .red):
             return false
-        case .mediumAndHigh:
-            return risk == .orange || risk == .red
-        case .highOnly:
-            return risk == .red
+        case (.mediumAndHigh, .none):
+            return false
+        case (.mediumAndHigh, .orange), (.mediumAndHigh, .red):
+            return true
+        case (.highOnly, .none), (.highOnly, .orange):
+            return false
+        case (.highOnly, .red):
+            return true
         }
     }
 }

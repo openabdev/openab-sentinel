@@ -442,4 +442,52 @@ final class SentinelBridgeTests: XCTestCase {
         await state.signDecision(request: SignDecisionRequest(eventId: "evt_missing", decision: .approve))
         XCTAssertEqual(mockSigning.authenticateCallCount, 1, "Unknown event ID must default to high risk and invoke Face ID")
     }
+
+    @MainActor
+    func testOpenEventUnknownIdDefaultsToRedAndFailsClosedUnderHighOnly() async throws {
+        let suiteName = "com.ttmuse.sentinel.tests.openunknown-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempQueueURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sentinel-openunknown-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempQueueURL) }
+
+        // First verify with MockSigningService that biometrics are invoked.
+        let mockSigning = MockSigningService()
+        let state = AppState(
+            signingService: mockSigning,
+            decisionQueue: OfflineDecisionQueue(fileURL: tempQueueURL),
+            userDefaults: defaults
+        )
+        state.events = []
+        state.faceIDPolicy = .highOnly
+
+        state.openEvent(id: "evt_unknown_xyz")
+        XCTAssertEqual(state.selectedEventForDetail?.id, "evt_unknown_xyz")
+        XCTAssertEqual(state.selectedEventForDetail?.risk, .red, "Synthesized unknown event placeholder must default to .red (fail-closed)")
+
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_unknown_xyz", decision: .approve))
+        XCTAssertEqual(mockSigning.authenticateCallCount, 1, "Unknown opened event must require Face ID under .highOnly")
+
+        // Next verify with LocalAuthSigningService (no fallback) that it fails closed when biometrics are unavailable.
+        let failClosedService = LocalAuthSigningService(
+            allowUnavailableFallback: false,
+            biometricsAvailabilityOverride: { (false, "No biometrics enrolled") }
+        )
+        let failClosedState = AppState(
+            signingService: failClosedService,
+            decisionQueue: OfflineDecisionQueue(fileURL: tempQueueURL),
+            userDefaults: defaults
+        )
+        failClosedState.events = []
+        failClosedState.faceIDPolicy = .highOnly
+        failClosedState.openEvent(id: "evt_unknown_xyz")
+        XCTAssertEqual(failClosedState.selectedEventForDetail?.risk, .red)
+
+        let historyBefore = failClosedState.decisionHistory.count
+        await failClosedState.signDecision(request: SignDecisionRequest(eventId: "evt_unknown_xyz", decision: .approve))
+        XCTAssertEqual(failClosedState.decisionHistory.count, historyBefore, "Fail-closed unknown event must NOT record a decision when biometrics are unavailable")
+        XCTAssertTrue(failClosedState.statusBannerIsError, "Fail-closed error must set statusBannerIsError = true")
+    }
 }

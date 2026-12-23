@@ -221,7 +221,7 @@ final class AppState: ObservableObject {
                 reason: "此事件已處理或為 APNs deep-link 模擬占位項目。",
                 bodyRef: "stub://events/\(id)/body",
                 scan: [],
-                risk: .none,
+                risk: .red, // Fail-closed: unknown event IDs default to high risk.
                 expiry: Date()
             )
         }
