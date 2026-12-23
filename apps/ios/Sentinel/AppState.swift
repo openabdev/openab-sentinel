@@ -16,6 +16,7 @@ final class AppState: ObservableObject {
     @Published var isAuthenticated: Bool = false
     @Published var lastAuthMethod: String?
     @Published var statusBanner: String?
+    @Published var statusBannerIsError: Bool = false
     @Published var selectedEventForDetail: GateEvent?
 
     @Published var endpoint: String {
@@ -50,6 +51,7 @@ final class AppState: ObservableObject {
     let decisionQueue: OfflineDecisionQueue
     private let userDefaults: UserDefaults
     private var simulatedCounter = 1
+    private var bannerDismissTask: Task<Void, Never>?
 
     init(
         signingService: SigningServiceProtocol = LocalAuthSigningService(),
@@ -149,7 +151,7 @@ final class AppState: ObservableObject {
             title: isRed ? "新增測試憑證範例設定（模擬紅色鎖定）" : "更新營運檢查清單（模擬事件 #\(simulatedCounter)）",
             reason: isRed
                 ? "模擬偵測到疑似 credential pattern，卡片自動鎖定「准」按鈕。"
-                : "透過右上角「模擬事件」注入，未連線至任何線上 Sentinel。",
+                : "透過選單「模擬事件」注入，未連線至任何線上 Sentinel。",
             bodyRef: "stub://events/sim_\(simulatedCounter)/body",
             scan: isRed
                 ? [.init(category: "credential_pattern", count: 1)]
@@ -158,7 +160,7 @@ final class AppState: ObservableObject {
             expiry: Date().addingTimeInterval(1800)
         )
         events.insert(newEvent, at: 0)
-        statusBanner = "已模擬收到事件 \(newEvent.id)（未連線至真實 Sentinel）"
+        setStatusBanner("已模擬收到事件 \(newEvent.id)（未連線至真實 Sentinel）", isError: false)
     }
 
     func authenticateWithFaceID() async {
@@ -168,9 +170,9 @@ final class AppState: ObservableObject {
             )
             lastAuthMethod = label
             isAuthenticated = true
-            statusBanner = "已透過 \(label) 驗證機主在場"
+            setStatusBanner("已透過 \(label) 驗證機主在場", isError: false)
         } catch {
-            statusBanner = "驗證失敗：\(error.localizedDescription)"
+            setStatusBanner("驗證失敗：\(error.localizedDescription)", isError: true)
         }
     }
 
@@ -184,9 +186,9 @@ final class AppState: ObservableObject {
             decisionHistory.insert(signed, at: 0)
             events.removeAll { $0.id == request.eventId }
             let decisionLabel = request.decision == .approve ? "准" : "駁"
-            statusBanner = "已記錄「\(decisionLabel)」\(request.eventId)（\(signed.authMethodLabel) · [stub key]）"
+            setStatusBanner("已記錄「\(decisionLabel)」\(request.eventId)（\(signed.authMethodLabel) · [stub key]）", isError: false)
         } catch {
-            statusBanner = "簽署取消或失敗：\(error.localizedDescription)"
+            setStatusBanner("簽署取消或失敗：\(error.localizedDescription)", isError: true)
         }
     }
 
@@ -212,6 +214,27 @@ final class AppState: ObservableObject {
     func clearHistory() {
         try? decisionQueue.clear()
         decisionHistory.removeAll()
-        statusBanner = "已清除本機決定紀錄"
+        setStatusBanner("已清除本機決定紀錄", isError: false)
+    }
+
+    func setStatusBanner(_ message: String, isError: Bool = false) {
+        bannerDismissTask?.cancel()
+        bannerDismissTask = nil
+        statusBanner = message
+        statusBannerIsError = isError
+        guard !isError else { return }
+        bannerDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.statusBanner = nil
+            self?.statusBannerIsError = false
+        }
+    }
+
+    func dismissStatusBanner() {
+        bannerDismissTask?.cancel()
+        bannerDismissTask = nil
+        statusBanner = nil
+        statusBannerIsError = false
     }
 }

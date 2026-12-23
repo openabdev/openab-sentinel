@@ -22,38 +22,18 @@
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   body {
     margin: 0;
-    padding: 14px;
+    padding: 8px 12px 6px;
     background: var(--bg);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", sans-serif;
     line-height: 1.4;
   }
-  .banner {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    font-size: 12px;
-    color: var(--muted);
-    margin-bottom: 12px;
-    padding: 8px 10px;
-    border: 1px dashed var(--border);
-    border-radius: 10px;
-    background: rgba(255,255,255,0.02);
-  }
-  .theme-pill {
-    font-weight: 600;
-    color: #93c5fd;
-    background: rgba(59,130,246,0.16);
-    padding: 2px 8px;
-    border-radius: 999px;
-    font-size: 11px;
-  }
   .card {
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 16px;
-    padding: 16px;
-    margin-bottom: 14px;
+    padding: 12px 14px;
+    margin-bottom: 8px;
     box-shadow: 0 8px 24px rgba(0,0,0,0.28);
   }
   .card.risk-orange { border-left: 4px solid var(--orange); }
@@ -98,7 +78,7 @@
     font-size: 12px;
     font-weight: 600;
     color: var(--muted);
-    margin: 0 0 14px 0;
+    margin: 0 0 8px 0;
   }
   body[data-theme="style-b"] .sg-brand {
     letter-spacing: 0.02em;
@@ -123,7 +103,7 @@
     font-weight: 800;
     letter-spacing: -0.025em;
     line-height: 1.1;
-    margin: 0 0 6px 0;
+    margin: 0 0 4px 0;
     color: #fff;
     text-transform: uppercase;
   }
@@ -131,34 +111,34 @@
     font-size: 13px;
     font-weight: 500;
     color: var(--muted);
-    margin: 0 0 14px 0;
+    margin: 0 0 10px 0;
   }
   body[data-theme="style-b"] .card-title {
     font-size: 19px;
     font-weight: 700;
     line-height: 1.3;
     color: #fff;
-    margin: 0 0 8px 0;
+    margin: 0 0 6px 0;
   }
   body[data-theme="style-b"] .sg-reason {
     font-size: 13px;
     color: var(--muted);
-    margin: 0 0 16px 0;
+    margin: 0 0 10px 0;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   body[data-theme="style-b"] .sg-scan {
     border-top: 1px solid var(--border);
-    padding-top: 12px;
-    margin: 0 0 14px 0;
+    padding-top: 8px;
+    margin: 0 0 10px 0;
   }
   body[data-theme="style-b"] .sg-scan-heading {
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.04em;
     color: var(--muted);
-    margin: 0 0 8px 0;
+    margin: 0 0 5px 0;
   }
   body[data-theme="style-b"] .sg-scan-list {
     list-style: none;
@@ -169,7 +149,7 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
-    padding: 5px 0;
+    padding: 3px 0;
     font-size: 13px;
     color: #e5e7eb;
     border-bottom: 1px solid rgba(42, 49, 64, 0.55);
@@ -188,7 +168,7 @@
     gap: 7px;
     font-size: 12px;
     font-weight: 600;
-    margin: 0 0 14px 0;
+    margin: 0 0 10px 0;
   }
   body[data-theme="style-b"] .sg-status-dot {
     width: 7px;
@@ -208,15 +188,18 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
-    font-size: 11px;
+    gap: 6px;
+    font-size: 10.5px;
+    line-height: 1.2;
     color: var(--muted);
-    margin: 0 2px 10px 2px;
+    margin: 0 2px 6px 2px;
+    white-space: nowrap;
   }
   .card-deck {
     position: relative;
     width: 100%;
-    min-height: 430px;
-    padding-bottom: 24px;
+    min-height: 0;
+    padding-bottom: 22px;
   }
   .card-deck .deck-card {
     position: relative;
@@ -289,8 +272,8 @@
     font-size: 12px;
     color: #fca5a5;
     text-align: center;
-    min-height: 16px;
-    margin-top: 8px;
+    min-height: 0;
+    margin-top: 4px;
   }
 
   /* Style A: Title-first */
@@ -376,7 +359,7 @@
     appearance: none;
     border: 0;
     border-radius: 10px;
-    padding: 11px 12px;
+    padding: 10px 12px;
     font-size: 14px;
     font-weight: 700;
     cursor: pointer;
@@ -389,7 +372,7 @@
     background: var(--surface-2);
     border: 1px solid var(--border);
     color: #e5e7eb;
-    padding: 11px 14px;
+    padding: 10px 14px;
   }
   .btn-approve:disabled {
     background: #374151;
@@ -399,25 +382,14 @@
   .lock-note {
     font-size: 11px;
     color: #fca5a5;
-    margin-bottom: 8px;
+    margin-bottom: 6px;
   }
 </style>
 </head>
 <body data-theme="style-b">
-  <div class="banner">
-    <span>SPA Presentation Layer (prototype)</span>
-    <span class="theme-pill" id="themeLabel">Style B · 動作領銜</span>
-  </div>
   <div id="cards"></div>
 
 <script>
-  const THEME_LABELS = {
-    'style-a': 'Style A · 標題領銜',
-    'style-b': 'Style B · 動作領銜',
-    'style-c': 'Style C · Context-first',
-    'style-d': 'Style D · Compact'
-  };
-
   let state = {
     theme: 'style-b',
     events: [],
@@ -719,12 +691,10 @@
 
   function render() {
     document.body.setAttribute('data-theme', state.theme);
-    const label = document.getElementById('themeLabel');
-    if (label) label.textContent = THEME_LABELS[state.theme] || state.theme;
     const container = document.getElementById('cards');
     if (!container) return;
     if (!state.events.length) {
-      container.innerHTML = '<div class="card"><div class="meta-line">目前沒有待決 Gate 事件。可點右上角「模擬事件」測試。</div></div>';
+      container.innerHTML = '<div class="card"><div class="meta-line">目前沒有待決 Gate 事件。可從左上角選單點「模擬事件」測試。</div></div>';
       return;
     }
     const visible = state.events.slice(0, 3);
@@ -737,7 +707,7 @@
       : '← 左滑核准 · 右滑駁回 →';
     container.innerHTML = `
       <div class="deck-meta">
-        <span>剩餘 ${state.events.length} 張待決卡片</span>
+        <span>剩餘 ${state.events.length} 張待決</span>
         <span>${hintText}</span>
       </div>
       <div class="card-deck">${cardsHtml}</div>

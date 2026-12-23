@@ -1,110 +1,291 @@
 import SwiftUI
 import WebKit
 
+enum AppDestination: String, CaseIterable, Identifiable {
+    case cards
+    case history
+    case settings
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .cards: return "卡片"
+        case .history: return "紀錄"
+        case .settings: return "設定"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .cards: return "rectangle.stack"
+        case .history: return "clock.arrow.circlepath"
+        case .settings: return "gearshape"
+        }
+    }
+
+    var accessibilityID: String {
+        "drawerItem_\(rawValue)"
+    }
+}
+
 struct RootView: View {
     @ObservedObject var appState: AppState
-    @State private var showSettings = false
+    @State private var selectedDestination: AppDestination = .cards
+    @State private var isDrawerOpen = false
 
     var body: some View {
-        TabView {
-            NavigationStack {
-                VStack(spacing: 0) {
-                    if let banner = appState.statusBanner {
-                        HStack {
-                            Text(banner)
-                                .font(.caption)
-                                .foregroundStyle(.primary)
-                                .lineLimit(2)
-                            Spacer()
-                            Button {
-                                appState.statusBanner = nil
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(Color(.secondarySystemBackground))
-                    }
-
-                    SentinelWebView(
-                        events: appState.events,
-                        themeID: appState.themeID,
-                        swapSwipeDirection: appState.swapSwipeDirection,
-                        onSignDecision: { request in
-                            Task {
-                                await appState.signDecision(request: request)
-                            }
-                        },
-                        onOpenEvent: { request in
-                            appState.openEvent(id: request.id)
-                        },
-                        onRejectMessage: { error, method in
-                            appState.statusBanner = "Bridge 拒絕未知或無效呼叫 \(method): \(error)"
-                        }
-                    )
-                }
-                .navigationTitle("Gate 卡片")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Menu {
-                            ForEach([ThemeID.styleB, ThemeID.styleA]) { theme in
-                                Button {
-                                    appState.themeID = theme
-                                } label: {
-                                    Label(
-                                        theme.displayName,
-                                        systemImage: appState.themeID == theme ? "checkmark" : ""
+        ZStack(alignment: .leading) {
+            Group {
+                switch selectedDestination {
+                case .cards:
+                    NavigationStack {
+                        ZStack(alignment: .top) {
+                            SentinelWebView(
+                                events: appState.events,
+                                themeID: appState.themeID,
+                                swapSwipeDirection: appState.swapSwipeDirection,
+                                onSignDecision: { request in
+                                    Task {
+                                        await appState.signDecision(request: request)
+                                    }
+                                },
+                                onOpenEvent: { request in
+                                    appState.openEvent(id: request.id)
+                                },
+                                onRejectMessage: { error, method in
+                                    appState.setStatusBanner(
+                                        "Bridge 拒絕未知或無效呼叫 \(method): \(error)",
+                                        isError: true
                                     )
                                 }
-                            }
-                        } label: {
-                            Label("Theme", systemImage: "paintbrush")
-                        }
-                    }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        HStack(spacing: 12) {
-                            Button {
-                                appState.simulateIncomingGateEvent()
-                            } label: {
-                                Label("模擬事件", systemImage: "plus.bubble")
-                            }
-                            Button {
-                                showSettings = true
-                            } label: {
-                                Image(systemName: "gearshape")
+                            )
+
+                            if let banner = appState.statusBanner {
+                                statusBannerOverlay(banner, isError: appState.statusBannerIsError)
+                                    .transition(.move(edge: .top).combined(with: .opacity))
                             }
                         }
+                        .animation(.easeInOut(duration: 0.2), value: appState.statusBanner)
+                        .navigationTitle("Gate 卡片")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button {
+                                    openDrawer()
+                                } label: {
+                                    Image(systemName: "line.3.horizontal")
+                                }
+                                .accessibilityLabel("選單")
+                                .accessibilityIdentifier("drawerMenuButton")
+                            }
+                        }
                     }
-                }
-                .sheet(isPresented: $showSettings) {
+
+                case .history:
                     NavigationStack {
-                        SettingsView(appState: appState)
+                        DecisionHistoryView(appState: appState, onOpenDrawer: openDrawer)
+                    }
+
+                case .settings:
+                    NavigationStack {
+                        SettingsView(appState: appState, onOpenDrawer: openDrawer)
                     }
                 }
-                .sheet(item: $appState.selectedEventForDetail) { event in
-                    EventDetailStubView(event: event, appState: appState)
+            }
+            .disabled(isDrawerOpen)
+
+            if isDrawerOpen {
+                Color.black.opacity(0.45)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        closeDrawer()
+                    }
+                    .accessibilityLabel("關閉選單")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityIdentifier("drawerBackdrop")
+                    .transition(.opacity)
+                    .zIndex(10)
+
+                drawerMenu
+                    .transition(.move(edge: .leading))
+                    .zIndex(20)
+            }
+        }
+        .sheet(item: $appState.selectedEventForDetail) { event in
+            EventDetailStubView(event: event, appState: appState)
+        }
+    }
+
+    private var drawerMenu: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Sentinel")
+                    .font(.title2.bold())
+                    .foregroundStyle(.primary)
+                Text("Gate Client")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 20)
+            .padding(.bottom, 16)
+
+            Divider()
+
+            VStack(spacing: 4) {
+                ForEach(AppDestination.allCases) { destination in
+                    let isSelected = selectedDestination == destination
+                    Button {
+                        selectedDestination = destination
+                        closeDrawer()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: destination.systemImage)
+                                .font(.body.weight(isSelected ? .semibold : .regular))
+                                .frame(width: 24)
+                            Text(destination.label)
+                                .font(.body.weight(isSelected ? .semibold : .regular))
+                            Spacer()
+                            if isSelected {
+                                Circle()
+                                    .fill(Color.accentColor)
+                                    .frame(width: 6, height: 6)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10)
+                                .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier(destination.accessibilityID)
                 }
             }
-            .tabItem {
-                Label("卡片", systemImage: "rectangle.stack")
-            }
+            .padding(12)
 
-            NavigationStack {
-                DecisionHistoryView(appState: appState)
-            }
-            .tabItem {
-                Label("紀錄", systemImage: "clock.arrow.circlepath")
-            }
+            Divider()
+                .padding(.horizontal, 12)
 
-            NavigationStack {
-                SettingsView(appState: appState)
+            VStack(spacing: 4) {
+                Button {
+                    appState.simulateIncomingGateEvent()
+                    selectedDestination = .cards
+                    closeDrawer()
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "plus.bubble")
+                            .font(.body)
+                            .frame(width: 24)
+                        Text("模擬事件")
+                            .font(.body)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .foregroundStyle(Color.primary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("drawerItem_simulateEvent")
+
+                Button {
+                    appState.themeID = appState.themeID == .styleB ? .styleA : .styleB
+                    closeDrawer()
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "paintbrush")
+                            .font(.body)
+                            .frame(width: 24)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("主題")
+                                .font(.body)
+                            Text(appState.themeID.displayName)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "arrow.left.arrow.right")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .foregroundStyle(Color.primary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("drawerItem_theme")
             }
-            .tabItem {
-                Label("設定", systemImage: "gearshape")
+            .padding(12)
+
+            Spacer()
+        }
+        .frame(width: 250, alignment: .leading)
+        .frame(maxHeight: .infinity)
+        .background(Color(.systemBackground).ignoresSafeArea())
+        .overlay(alignment: .trailing) {
+            Rectangle()
+                .fill(Color(.separator).opacity(0.4))
+                .frame(width: 0.5)
+                .ignoresSafeArea()
+        }
+        .shadow(color: Color.black.opacity(0.28), radius: 14, x: 4, y: 0)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("drawerMenu")
+    }
+
+    @ViewBuilder
+    private func statusBannerOverlay(_ banner: String, isError: Bool) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(isError ? .red : .green)
+            Text(banner)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    appState.dismissStatusBanner()
+                }
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
+            .accessibilityLabel("關閉提示")
+            .accessibilityIdentifier("dismissStatusBannerButton")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(Color(.secondarySystemBackground).opacity(0.96))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(isError ? Color.red.opacity(0.45) : Color(.separator).opacity(0.4), lineWidth: 1)
+                )
+        )
+        .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+    }
+
+    private func openDrawer() {
+        withAnimation(.easeInOut(duration: 0.22)) {
+            isDrawerOpen = true
+        }
+    }
+
+    private func closeDrawer() {
+        withAnimation(.easeInOut(duration: 0.22)) {
+            isDrawerOpen = false
         }
     }
 }

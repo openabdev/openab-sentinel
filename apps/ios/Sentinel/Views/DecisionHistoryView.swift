@@ -2,6 +2,7 @@ import SwiftUI
 
 struct DecisionHistoryView: View {
     @ObservedObject var appState: AppState
+    var onOpenDrawer: (() -> Void)? = nil
 
     private static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -50,7 +51,17 @@ struct DecisionHistoryView: View {
             }
         }
         .navigationTitle("決定紀錄")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            if let onOpenDrawer {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(action: onOpenDrawer) {
+                        Image(systemName: "line.3.horizontal")
+                    }
+                    .accessibilityLabel("選單")
+                    .accessibilityIdentifier("drawerMenuButton")
+                }
+            }
             if !appState.decisionHistory.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("清除", role: .destructive) {

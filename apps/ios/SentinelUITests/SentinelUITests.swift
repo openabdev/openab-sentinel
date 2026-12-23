@@ -9,6 +9,16 @@ final class SentinelUITests: XCTestCase {
         app.launchArguments.append("--allow-biometrics-fallback")
     }
 
+
+    private func openDrawerAndSelect(_ destinationId: String) {
+        let menuButton = app.buttons["drawerMenuButton"]
+        XCTAssertTrue(menuButton.waitForExistence(timeout: 5), "Hamburger menu button should exist")
+        menuButton.tap()
+        let item = app.buttons[destinationId]
+        XCTAssertTrue(item.waitForExistence(timeout: 5), "Drawer item '\(destinationId)' should exist")
+        item.tap()
+    }
+
     /// Test 1: Login biometric path does not crash (no TCC missing NSFaceIDUsageDescription abort).
     /// On devices without enrolled biometrics (or simulator), fallback unlocks into the Gate cards view.
     /// On devices with enrolled Face ID / Touch ID, a system biometric prompt may appear and keep the app alive.
@@ -31,6 +41,10 @@ final class SentinelUITests: XCTestCase {
             XCTAssertTrue(appStillAlive || hasSystemAlert, "App must remain alive when biometric prompt is shown")
         } else {
             XCTAssertTrue(cardsNav.exists, "Main Gate cards screen should be visible after fallback unlock")
+            XCTAssertFalse(app.tabBars.firstMatch.exists, "Bottom TabView should be removed")
+            XCTAssertTrue(app.buttons["drawerMenuButton"].exists, "Hamburger menu button should be visible")
+            XCTAssertFalse(app.buttons["simulateEventButton"].exists, "Simulate button must NOT be on card nav bar")
+            XCTAssertFalse(app.buttons["Theme"].exists, "Theme button must NOT be on card nav bar")
         }
     }
 
@@ -126,10 +140,10 @@ final class SentinelUITests: XCTestCase {
         let appAlive = app.state == .runningForeground || app.state == .runningBackground
         XCTAssertTrue(appAlive, "App must not crash after tapping approve / triggering signDecision")
 
-        // Check Decision History tab if fallback completed without modal biometric alert.
-        let historyTab = app.tabBars.buttons["紀錄"]
-        if historyTab.exists && historyTab.isHittable {
-            historyTab.tap()
+        // Check Decision History via hamburger drawer if fallback completed without modal biometric alert.
+        let menuButton = app.buttons["drawerMenuButton"]
+        if menuButton.exists && menuButton.isHittable {
+            openDrawerAndSelect("drawerItem_history")
             let historyNav = app.navigationBars["決定紀錄"]
             XCTAssertTrue(historyNav.waitForExistence(timeout: 5), "Decision History navigation bar should appear")
             let recordedApprove = app.staticTexts["准 (approve)"].firstMatch
@@ -153,15 +167,12 @@ final class SentinelUITests: XCTestCase {
         }
 
         // Clear any leftover persisted decision history from prior UI test runs.
-        let historyTab = app.tabBars.buttons["紀錄"]
-        if historyTab.waitForExistence(timeout: 5) {
-            historyTab.tap()
-            let clearBtn = app.buttons["清除"]
-            if clearBtn.waitForExistence(timeout: 2) {
-                clearBtn.tap()
-            }
-            app.tabBars.buttons["卡片"].tap()
+        openDrawerAndSelect("drawerItem_history")
+        let clearBtn = app.buttons["清除"]
+        if clearBtn.waitForExistence(timeout: 2) {
+            clearBtn.tap()
         }
+        openDrawerAndSelect("drawerItem_cards")
 
         let webView = app.webViews.firstMatch
         XCTAssertTrue(webView.waitForExistence(timeout: 10), "Gate cards WKWebView should be visible")
@@ -191,8 +202,8 @@ final class SentinelUITests: XCTestCase {
         XCTAssertFalse(approveButton.isEnabled, "Approve button on Red locked card must stay disabled")
 
         // Verify the Orange approve decision was recorded via the bridge in Decision History.
-        if historyTab.exists && historyTab.isHittable {
-            historyTab.tap()
+        openDrawerAndSelect("drawerItem_history")
+        do {
             XCTAssertTrue(app.staticTexts["evt_proto_1730"].firstMatch.waitForExistence(timeout: 5), "Left-swiped Orange event ID should appear in Decision History")
             XCTAssertTrue(app.staticTexts["准 (approve)"].firstMatch.exists, "Left-swipe default must record approve")
             XCTAssertFalse(app.staticTexts["evt_proto_1731"].firstMatch.exists, "Locked Red event must NOT be approved by left swipe")
@@ -212,10 +223,9 @@ final class SentinelUITests: XCTestCase {
             throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
         }
 
-        // Open Settings tab and toggle '交換左右滑動方向' ON.
-        let settingsTab = app.tabBars.buttons["設定"]
-        XCTAssertTrue(settingsTab.waitForExistence(timeout: 5), "Settings tab should exist")
-        settingsTab.tap()
+        // Open Settings via hamburger drawer and toggle '交換左右滑動方向' ON.
+        openDrawerAndSelect("drawerItem_settings")
+        XCTAssertTrue(app.navigationBars["設定"].waitForExistence(timeout: 5), "Settings navigation bar should appear")
 
         let swapSwitch = app.switches["交換左右滑動方向"]
         XCTAssertTrue(swapSwitch.waitForExistence(timeout: 5), "Swap swipe direction toggle should exist")
@@ -229,8 +239,8 @@ final class SentinelUITests: XCTestCase {
             "Settings subtitle should confirm Right = approve"
         )
 
-        // Return to Cards tab and verify hint updated to Right = approve.
-        app.tabBars.buttons["卡片"].tap()
+        // Return to Cards via hamburger drawer and verify hint updated to Right = approve.
+        openDrawerAndSelect("drawerItem_cards")
         let webView = app.webViews.firstMatch
         XCTAssertTrue(webView.waitForExistence(timeout: 10))
         XCTAssertTrue(
@@ -247,13 +257,12 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(redTitle.waitForExistence(timeout: 6), "Red locked card should promote after swapped right-swipe approve")
 
         // Verify approve was recorded in Decision History.
-        let historyTab = app.tabBars.buttons["紀錄"]
-        historyTab.tap()
+        openDrawerAndSelect("drawerItem_history")
         XCTAssertTrue(app.staticTexts["evt_proto_1730"].firstMatch.waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["准 (approve)"].firstMatch.exists, "Swapped right-swipe must record approve")
 
         // Restore default swipe direction (OFF) so subsequent tests see the default UserDefaults state.
-        settingsTab.tap()
+        openDrawerAndSelect("drawerItem_settings")
         let restoreSwitch = app.switches["交換左右滑動方向"]
         if restoreSwitch.waitForExistence(timeout: 5), (restoreSwitch.value as? String) == "1" {
             restoreSwitch.coordinate(withNormalizedOffset: CGVector(dx: 0.90, dy: 0.5)).tap()
@@ -306,8 +315,7 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(greenTitle.waitForExistence(timeout: 6), "Green card should promote after approving Red card inside Detail view")
 
         // Verify evt_proto_1731 was recorded as approve in Decision History.
-        let historyTab = app.tabBars.buttons["紀錄"]
-        historyTab.tap()
+        openDrawerAndSelect("drawerItem_history")
         XCTAssertTrue(app.staticTexts["evt_proto_1731"].firstMatch.waitForExistence(timeout: 5), "Red event evt_proto_1731 should appear in Decision History")
         XCTAssertTrue(app.staticTexts["准 (approve)"].firstMatch.exists, "Detail approve must record approve")
     }
