@@ -158,6 +158,7 @@ enum PairingError: LocalizedError, Equatable {
     case invalidResponse(String)
     case missingRequiredField(String)
     case deviceRevoked
+    case keyAlreadyEnrolled(String)
     case enrollmentMismatch(String)
     case transportError(String)
 
@@ -185,6 +186,8 @@ enum PairingError: LocalizedError, Equatable {
             return "伺服器回應缺少必要欄位：\(field)"
         case .deviceRevoked:
             return "配對回應顯示此裝置已被撤銷。"
+        case .keyAlreadyEnrolled(let keyId):
+            return "本機已存在註冊金鑰（\(keyId)），請先解除配對並清除金鑰後再重新配對。"
         case .enrollmentMismatch(let detail):
             return "配對回應與送出資料不一致：\(detail)"
         case .transportError(let detail):
@@ -311,6 +314,11 @@ final class PairingClient: PairingClientProtocol {
     ) async throws -> PairingResult {
         let baseURL = try Self.validateBaseURL(endpoint)
 
+        // R2-F3 (defense-in-depth): refuse to overwrite an already-enrolled active key.
+        if let existingKey = try? keyStore.loadExistingKeyInfo() {
+            throw PairingError.keyAlreadyEnrolled(existingKey.keyID)
+        }
+
         // Step 1: POST /api/v1/pairing/options
         let optionsURL = baseURL.appendingPathComponent("api/v1/pairing/options")
         let optionsReq = PairingOptionsRequest(deviceName: deviceName)
@@ -331,66 +339,72 @@ final class PairingClient: PairingClientProtocol {
         try requireNonEmpty("device_id", deviceId)
         let keyInfo = try keyStore.enrollNewKey()
 
-        // Step 3: Build canonical sentinel-gate-pairing-v1 PoP preimage and sign (ASN.1 DER, Base64).
-        let preimage = try PairingCanonicalPayload.buildPreimage(
-            rpId: options.rpId,
-            tailnetIdentity: options.tailnetIdentity,
-            deviceId: deviceId,
-            keyId: keyInfo.keyID,
-            challenge: options.challenge
-        )
-        let signatureDER = try keyStore.sign(preimage: preimage)
-        let simulated = keyInfo.keySource != .secureEnclave
+        // Roll back the newly enrolled, not-yet-accepted key if PoP signing or server complete fails.
+        do {
+            // Step 3: Build canonical sentinel-gate-pairing-v1 PoP preimage and sign (ASN.1 DER, Base64).
+            let preimage = try PairingCanonicalPayload.buildPreimage(
+                rpId: options.rpId,
+                tailnetIdentity: options.tailnetIdentity,
+                deviceId: deviceId,
+                keyId: keyInfo.keyID,
+                challenge: options.challenge
+            )
+            let signatureDER = try keyStore.sign(preimage: preimage)
+            let simulated = keyInfo.keySource != .secureEnclave
 
-        // Step 4: POST /api/v1/pairing/complete (strict HTTP 201 Created required).
-        let completeURL = baseURL.appendingPathComponent("api/v1/pairing/complete")
-        let completeReq = PairingCompleteRequest(
-            deviceId: deviceId,
-            keyId: keyInfo.keyID,
-            publicKeyX963B64: keyInfo.publicKeyX963Base64,
-            challenge: options.challenge,
-            challengeSignatureDerB64: signatureDER.base64EncodedString(),
-            passkeyCredentialId: passkeyCredentialId,
-            apnsToken: apnsToken,
-            apnsEnvironment: apnsEnvironment,
-            simulated: simulated
-        )
-        let profile: EnrolledDeviceProfile = try await sendJSON(
-            url: completeURL,
-            method: "POST",
-            body: completeReq,
-            expectedStatusCodes: 201...201
-        )
+            // Step 4: POST /api/v1/pairing/complete (strict HTTP 201 Created required).
+            let completeURL = baseURL.appendingPathComponent("api/v1/pairing/complete")
+            let completeReq = PairingCompleteRequest(
+                deviceId: deviceId,
+                keyId: keyInfo.keyID,
+                publicKeyX963B64: keyInfo.publicKeyX963Base64,
+                challenge: options.challenge,
+                challengeSignatureDerB64: signatureDER.base64EncodedString(),
+                passkeyCredentialId: passkeyCredentialId,
+                apnsToken: apnsToken,
+                apnsEnvironment: apnsEnvironment,
+                simulated: simulated
+            )
+            let profile: EnrolledDeviceProfile = try await sendJSON(
+                url: completeURL,
+                method: "POST",
+                body: completeReq,
+                expectedStatusCodes: 201...201
+            )
 
-        try requireNonEmpty("device_id", profile.deviceId)
-        try requireNonEmpty("key_id", profile.keyId)
-        try requireNonEmpty("tailnet_identity", profile.tailnetIdentity)
-        try requireNonEmpty("public_key_x963_b64", profile.publicKeyX963B64)
-        guard !profile.revoked else {
-            throw PairingError.deviceRevoked
-        }
-        guard profile.deviceId == deviceId else {
-            throw PairingError.enrollmentMismatch("device_id mismatch")
-        }
-        guard profile.keyId == keyInfo.keyID else {
-            throw PairingError.enrollmentMismatch("key_id mismatch")
-        }
-        guard Self.normalizeTailnetIdentity(profile.tailnetIdentity)
-                == Self.normalizeTailnetIdentity(options.tailnetIdentity) else {
-            throw PairingError.enrollmentMismatch("tailnet_identity mismatch")
-        }
-        guard profile.publicKeyX963B64.trimmingCharacters(in: .whitespacesAndNewlines)
-                == keyInfo.publicKeyX963Base64.trimmingCharacters(in: .whitespacesAndNewlines) else {
-            throw PairingError.enrollmentMismatch("public_key_x963_b64 mismatch")
-        }
+            try requireNonEmpty("device_id", profile.deviceId)
+            try requireNonEmpty("key_id", profile.keyId)
+            try requireNonEmpty("tailnet_identity", profile.tailnetIdentity)
+            try requireNonEmpty("public_key_x963_b64", profile.publicKeyX963B64)
+            guard !profile.revoked else {
+                throw PairingError.deviceRevoked
+            }
+            guard profile.deviceId == deviceId else {
+                throw PairingError.enrollmentMismatch("device_id mismatch")
+            }
+            guard profile.keyId == keyInfo.keyID else {
+                throw PairingError.enrollmentMismatch("key_id mismatch")
+            }
+            guard Self.normalizeTailnetIdentity(profile.tailnetIdentity)
+                    == Self.normalizeTailnetIdentity(options.tailnetIdentity) else {
+                throw PairingError.enrollmentMismatch("tailnet_identity mismatch")
+            }
+            guard profile.publicKeyX963B64.trimmingCharacters(in: .whitespacesAndNewlines)
+                    == keyInfo.publicKeyX963Base64.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                throw PairingError.enrollmentMismatch("public_key_x963_b64 mismatch")
+            }
 
-        return PairingResult(
-            profile: profile,
-            rpId: options.rpId,
-            rpName: options.rpName,
-            keySource: keyInfo.keySource,
-            pairedAt: now()
-        )
+            return PairingResult(
+                profile: profile,
+                rpId: options.rpId,
+                rpName: options.rpName,
+                keySource: keyInfo.keySource,
+                pairedAt: now()
+            )
+        } catch {
+            try? keyStore.deleteKey()
+            throw error
+        }
     }
 
     func revokeDevice(endpoint: String, deviceId: String) async throws {

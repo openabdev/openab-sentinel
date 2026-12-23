@@ -344,7 +344,8 @@ final class PairingClientTests: XCTestCase {
             XCTAssertEqual(error, .keyIdMismatch(expected: "pk_wrong_expected_id", actual: firstKey.keyID))
         }
 
-        // Launch restore with mismatched persisted key_id must clear pairing and fail closed.
+        // Launch restore with mismatched persisted key_id must keep signing fail-closed
+        // while retaining metadata as a pendingRevoke tombstone (R2-F1).
         let (defaults, suiteName) = makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
         defaults.set("ios_dev_1", forKey: "sentinel.paired_device_id")
@@ -358,12 +359,22 @@ final class PairingClientTests: XCTestCase {
                 userDefaults: defaults
             )
         }
-        let state = await MainActor.run { appState.pairingState }
+        let pendingRecord = await MainActor.run { appState.pendingRevokeRecord }
+        let canUnpair = await MainActor.run { appState.canUnpair }
         let bannerIsError = await MainActor.run { appState.statusBannerIsError }
-        XCTAssertEqual(state, .unpaired)
+        XCTAssertEqual(pendingRecord?.deviceId, "ios_dev_1")
+        XCTAssertEqual(pendingRecord?.keyId, "pk_stale_key_id")
+        XCTAssertTrue(canUnpair)
         XCTAssertTrue(bannerIsError)
-        XCTAssertNil(defaults.string(forKey: "sentinel.paired_device_id"))
-        XCTAssertNil(defaults.string(forKey: "sentinel.paired_key_id"))
+        XCTAssertEqual(defaults.string(forKey: "sentinel.paired_device_id"), "ios_dev_1")
+        XCTAssertEqual(defaults.string(forKey: "sentinel.paired_key_id"), "pk_stale_key_id")
+        XCTAssertTrue(defaults.bool(forKey: "sentinel.pending_revoke"))
+        do {
+            _ = try await appState.signingService.signDecision(eventId: "evt_blocked", decision: .deny)
+            XCTFail("Expected deviceNotPaired while in pendingRevoke tombstone")
+        } catch let error as SigningError {
+            XCTAssertEqual(error, .deviceNotPaired)
+        }
     }
 
     // F4: Redirects (302/307) fail closed and never forward PoP payloads.
@@ -626,7 +637,252 @@ final class PairingClientTests: XCTestCase {
         XCTAssertThrowsError(try keyStore.loadExistingKeyInfo(), "Unpair must still delete local key on remote revoke failure")
         let banner2 = await MainActor.run { appState2.statusBanner ?? "" }
         let banner2IsError = await MainActor.run { appState2.statusBannerIsError }
+        let pending2 = await MainActor.run { appState2.pendingRevokeRecord }
+        XCTAssertEqual(pending2?.deviceId, "ios_paired_2", "Remote revoke failure must keep tombstone for retry")
         XCTAssertTrue(banner2IsError, "Remote revoke failure must be surfaced as an error banner")
         XCTAssertTrue(banner2.contains("遠端撤銷失敗"))
+    }
+
+    // R2-F1 regression (1): missing key on launch restore keeps signing fail-closed, retains metadata, and allows revoking old enrollment.
+    func testLaunchRestoreMismatchRetainsTombstoneAndAllowsRevokingOldEnrollment() async throws {
+        let session = makeMockSession()
+        let keyStore = SoftwareDeviceKeyStore() // intentionally empty (missing key)
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set("ios_stale_99", forKey: "sentinel.paired_device_id")
+        defaults.set("sentinel.tailnet.ts.net", forKey: "sentinel.paired_rp_id")
+        defaults.set("pk_missing_99", forKey: "sentinel.paired_key_id")
+
+        var revokedPath: String?
+        MockPairingURLProtocol.handler = { request in
+            if request.httpMethod == "DELETE" {
+                revokedPath = request.url?.path
+                let data = try JSONSerialization.data(withJSONObject: ["device_id": "ios_stale_99", "revoked": true])
+                let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (http, data)
+            }
+            let http = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            return (http, Data())
+        }
+
+        let client = PairingClient(session: session, keyStore: keyStore)
+        let appState = await MainActor.run {
+            AppState(
+                signingService: LocalAuthSigningService(keyStore: keyStore),
+                pairingClient: client,
+                keyStore: keyStore,
+                userDefaults: defaults
+            )
+        }
+        await MainActor.run { appState.endpoint = "https://sentinel.tailnet.ts.net" }
+
+        let canUnpair = await MainActor.run { appState.canUnpair }
+        let pending = await MainActor.run { appState.pendingRevokeRecord }
+        XCTAssertTrue(canUnpair)
+        XCTAssertEqual(pending?.deviceId, "ios_stale_99")
+
+        await appState.unpairDevice()
+
+        XCTAssertEqual(revokedPath, "/api/v1/devices/ios_stale_99")
+        let finalState = await MainActor.run { appState.pairingState }
+        XCTAssertEqual(finalState, .unpaired)
+        XCTAssertNil(defaults.string(forKey: "sentinel.paired_device_id"))
+        XCTAssertFalse(defaults.bool(forKey: "sentinel.pending_revoke"))
+    }
+
+    // R2-F1 regression (2): remote revoke failure keeps pending tombstone and retry completes cleanup.
+    func testRemoteRevokeFailureKeepsPendingTombstoneAndRetryCompletes() async throws {
+        let session = makeMockSession()
+        let keyStore = SoftwareDeviceKeyStore()
+        let key = try keyStore.enrollNewKey()
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set("ios_retry_1", forKey: "sentinel.paired_device_id")
+        defaults.set("sentinel.tailnet.ts.net", forKey: "sentinel.paired_rp_id")
+        defaults.set(key.keyID, forKey: "sentinel.paired_key_id")
+
+        var shouldSucceed = false
+        MockPairingURLProtocol.handler = { request in
+            if request.httpMethod == "DELETE", request.url?.path == "/api/v1/devices/ios_retry_1" {
+                if shouldSucceed {
+                    let data = try JSONSerialization.data(withJSONObject: ["device_id": "ios_retry_1", "revoked": true])
+                    let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (http, data)
+                }
+                let http = HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!
+                return (http, Data())
+            }
+            let http = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            return (http, Data())
+        }
+
+        let client = PairingClient(session: session, keyStore: keyStore)
+        let appState = await MainActor.run {
+            AppState(
+                signingService: LocalAuthSigningService(keyStore: keyStore),
+                pairingClient: client,
+                keyStore: keyStore,
+                userDefaults: defaults
+            )
+        }
+        await MainActor.run { appState.endpoint = "https://sentinel.tailnet.ts.net" }
+
+        // First attempt fails -> tombstone retained and survives relaunch.
+        await appState.unpairDevice()
+        let pendingAfterFail = await MainActor.run { appState.pendingRevokeRecord }
+        XCTAssertEqual(pendingAfterFail?.deviceId, "ios_retry_1")
+        XCTAssertTrue(defaults.bool(forKey: "sentinel.pending_revoke"))
+        XCTAssertEqual(defaults.string(forKey: "sentinel.paired_device_id"), "ios_retry_1")
+
+        // Simulated relaunch preserves tombstone and retry completes.
+        let relaunched = await MainActor.run {
+            AppState(
+                signingService: LocalAuthSigningService(keyStore: keyStore),
+                pairingClient: client,
+                keyStore: keyStore,
+                userDefaults: defaults
+            )
+        }
+        await MainActor.run { relaunched.endpoint = "https://sentinel.tailnet.ts.net" }
+        let restoredPending = await MainActor.run { relaunched.pendingRevokeRecord }
+        XCTAssertEqual(restoredPending?.deviceId, "ios_retry_1")
+
+        shouldSucceed = true
+        await relaunched.unpairDevice()
+
+        let finalState = await MainActor.run { relaunched.pairingState }
+        XCTAssertEqual(finalState, .unpaired)
+        XCTAssertNil(defaults.string(forKey: "sentinel.paired_device_id"))
+        XCTAssertFalse(defaults.bool(forKey: "sentinel.pending_revoke"))
+    }
+
+    // R2-F1 regression (3): after tombstone revocation completes, fresh pairing succeeds without 409.
+    func testRepairAfterCompletedRevokeSucceedsWithout409() async throws {
+        let session = makeMockSession()
+        let keyStore = SoftwareDeviceKeyStore()
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set("ios_old_42", forKey: "sentinel.paired_device_id")
+        defaults.set("sentinel.tailnet.ts.net", forKey: "sentinel.paired_rp_id")
+        defaults.set("pk_old_42", forKey: "sentinel.paired_key_id")
+
+        var serverHasActiveEnrollment = true
+        MockPairingURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "DELETE", path == "/api/v1/devices/ios_old_42" {
+                serverHasActiveEnrollment = false
+                let data = try JSONSerialization.data(withJSONObject: ["device_id": "ios_old_42", "revoked": true])
+                let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (http, data)
+            }
+            if path == "/api/v1/pairing/options" {
+                return try self.optionsResponse(for: request)
+            }
+            if path == "/api/v1/pairing/complete" {
+                if serverHasActiveEnrollment {
+                    let errObj: [String: Any] = [
+                        "error": ["code": "device_already_enrolled", "message": "already enrolled"]
+                    ]
+                    let data = try JSONSerialization.data(withJSONObject: errObj)
+                    let http = HTTPURLResponse(url: request.url!, statusCode: 409, httpVersion: nil, headerFields: nil)!
+                    return (http, data)
+                }
+                let json = try XCTUnwrap(JSONSerialization.jsonObject(with: self.readBodyData(from: request)) as? [String: Any])
+                let profileObj: [String: Any] = [
+                    "device_id": json["device_id"]!,
+                    "tailnet_identity": "pahud@example.com",
+                    "key_id": json["key_id"]!,
+                    "public_key_x963_b64": json["public_key_x963_b64"]!,
+                    "enrolled_at": "2026-12-23T19:50:00Z",
+                    "revoked": false
+                ]
+                let data = try JSONSerialization.data(withJSONObject: profileObj)
+                let http = HTTPURLResponse(url: request.url!, statusCode: 201, httpVersion: nil, headerFields: nil)!
+                return (http, data)
+            }
+            let http = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            return (http, Data())
+        }
+
+        let client = PairingClient(
+            session: session,
+            keyStore: keyStore,
+            deviceIdGenerator: { "ios_new_43" }
+        )
+        let appState = await MainActor.run {
+            AppState(
+                signingService: LocalAuthSigningService(keyStore: keyStore),
+                pairingClient: client,
+                keyStore: keyStore,
+                userDefaults: defaults
+            )
+        }
+        await MainActor.run { appState.endpoint = "https://sentinel.tailnet.ts.net" }
+
+        await appState.unpairDevice()
+        XCTAssertFalse(serverHasActiveEnrollment)
+
+        await appState.pairDevice(deviceName: "Fresh iPhone")
+        let record = await MainActor.run { appState.pairedRecord }
+        XCTAssertEqual(record?.deviceId, "ios_new_43")
+        XCTAssertEqual(defaults.string(forKey: "sentinel.paired_device_id"), "ios_new_43")
+    }
+
+    // R2-F2: Empty endpoint must never claim remote revocation succeeded.
+    func testUnpairWithEmptyEndpointRetainsTombstoneAndReportsNotRevoked() async throws {
+        let keyStore = SoftwareDeviceKeyStore()
+        let key = try keyStore.enrollNewKey()
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set("ios_no_ep", forKey: "sentinel.paired_device_id")
+        defaults.set("sentinel.tailnet.ts.net", forKey: "sentinel.paired_rp_id")
+        defaults.set(key.keyID, forKey: "sentinel.paired_key_id")
+
+        let appState = await MainActor.run {
+            AppState(
+                signingService: LocalAuthSigningService(keyStore: keyStore),
+                keyStore: keyStore,
+                userDefaults: defaults
+            )
+        }
+        await MainActor.run { appState.endpoint = "" }
+
+        await appState.unpairDevice()
+
+        let banner = await MainActor.run { appState.statusBanner ?? "" }
+        let bannerIsError = await MainActor.run { appState.statusBannerIsError }
+        let pending = await MainActor.run { appState.pendingRevokeRecord }
+        XCTAssertTrue(bannerIsError)
+        XCTAssertTrue(banner.contains("未執行遠端撤銷"))
+        XCTAssertFalse(banner.contains("遠端已撤銷"))
+        XCTAssertEqual(pending?.deviceId, "ios_no_ep")
+        XCTAssertThrowsError(try keyStore.loadExistingKeyInfo())
+    }
+
+    // R2-F3: Direct PairingClient.pair() call refuses to overwrite an already-enrolled active key.
+    func testPairingClientPairRefusesOverwriteWhenKeyAlreadyEnrolled() async throws {
+        let session = makeMockSession()
+        let keyStore = SoftwareDeviceKeyStore()
+        let existingKey = try keyStore.enrollNewKey()
+
+        var networkCalled = false
+        MockPairingURLProtocol.handler = { request in
+            networkCalled = true
+            return try self.optionsResponse(for: request)
+        }
+
+        let client = PairingClient(session: session, keyStore: keyStore)
+        do {
+            _ = try await client.pair(endpoint: "https://sentinel.tailnet.ts.net")
+            XCTFail("Expected keyAlreadyEnrolled when key already exists in store")
+        } catch let error as PairingError {
+            XCTAssertEqual(error, .keyAlreadyEnrolled(existingKey.keyID))
+        }
+        XCTAssertFalse(networkCalled)
+        XCTAssertEqual(try keyStore.loadExistingKeyInfo().keyID, existingKey.keyID)
     }
 }

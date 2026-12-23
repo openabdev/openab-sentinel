@@ -14,6 +14,7 @@ enum PairingState: Equatable {
     case unpaired
     case pairing
     case paired(PairingRecord)
+    case pendingRevoke(PairingRecord, reason: String)
     case failed(String)
 }
 
@@ -32,6 +33,8 @@ final class AppState: ObservableObject {
         static let pairedRPID = "sentinel.paired_rp_id"
         static let pairedKeyID = "sentinel.paired_key_id"
         static let pairedAt = "sentinel.paired_at"
+        static let pendingRevoke = "sentinel.pending_revoke"
+        static let pendingRevokeReason = "sentinel.pending_revoke_reason"
     }
 
     @Published var isAuthenticated: Bool = false
@@ -88,8 +91,19 @@ final class AppState: ObservableObject {
         return nil
     }
 
+    var pendingRevokeRecord: PairingRecord? {
+        if case .pendingRevoke(let record, _) = pairingState {
+            return record
+        }
+        return nil
+    }
+
+    var activeEnrollmentRecord: PairingRecord? {
+        pairedRecord ?? pendingRevokeRecord
+    }
+
     var activePairedDeviceId: String? {
-        if let id = pairedRecord?.deviceId, !id.isEmpty, id != LocalAuthSigningService.unpairedDeviceID {
+        if let id = activeEnrollmentRecord?.deviceId, !id.isEmpty, id != LocalAuthSigningService.unpairedDeviceID {
             return id
         }
         if let saved = userDefaults.string(forKey: DefaultsKeys.pairedDeviceID),
@@ -150,13 +164,23 @@ final class AppState: ObservableObject {
            let savedRPId = userDefaults.string(forKey: DefaultsKeys.pairedRPID),
            !savedRPId.isEmpty {
             let savedKeyId = userDefaults.string(forKey: DefaultsKeys.pairedKeyID)
-            if let savedKeyId,
-               !savedKeyId.isEmpty,
-               let actualKey = try? resolvedKeyStore.loadExistingKeyInfo(),
-               actualKey.keyID == savedKeyId {
-                let savedTimestamp = userDefaults.object(forKey: DefaultsKeys.pairedAt) as? TimeInterval
-                let pairedAt = savedTimestamp.map(Date.init(timeIntervalSince1970:)) ?? Date()
-                let record = PairingRecord(deviceId: savedDeviceId, rpId: savedRPId, keyId: savedKeyId, pairedAt: pairedAt)
+            let savedTimestamp = userDefaults.object(forKey: DefaultsKeys.pairedAt) as? TimeInterval
+            let pairedAt = savedTimestamp.map(Date.init(timeIntervalSince1970:)) ?? Date()
+            let record = PairingRecord(deviceId: savedDeviceId, rpId: savedRPId, keyId: savedKeyId, pairedAt: pairedAt)
+            let isPendingRevoke = userDefaults.bool(forKey: DefaultsKeys.pendingRevoke)
+
+            if isPendingRevoke {
+                let reason = userDefaults.string(forKey: DefaultsKeys.pendingRevokeReason)
+                    ?? "尚有待撤銷的舊裝置紀錄，請先完成遠端撤銷後再重新配對。"
+                self.pairingState = .pendingRevoke(record, reason: reason)
+                self.identityStatus.deviceLayerEnrolledKey = false
+                self.identityStatus.deviceLayerTailnetConnected = false
+                self.statusBanner = reason
+                self.statusBannerIsError = true
+            } else if let savedKeyId,
+                      !savedKeyId.isEmpty,
+                      let actualKey = try? resolvedKeyStore.loadExistingKeyInfo(),
+                      actualKey.keyID == savedKeyId {
                 self.pairingState = .paired(record)
                 self.identityStatus.deviceLayerEnrolledKey = true
                 self.identityStatus.deviceLayerTailnetConnected = true
@@ -168,12 +192,14 @@ final class AppState: ObservableObject {
                     )
                 }
             } else {
-                // Fail-closed: persisted pairing record does not match the actual device key.
-                clearPairingRecord()
-                self.pairingState = .unpaired
+                // R2-F1: Keep signing fail-closed, but preserve device_id/key_id as a tombstone so
+                // the user can revoke the stale enrollment on the server instead of wedging on 409.
+                let reason = "本機配對金鑰遺失或與紀錄不一致，簽章已鎖定，請解除配對（撤銷舊裝置）後再重新配對。"
+                persistPendingRevoke(record, reason: reason)
+                self.pairingState = .pendingRevoke(record, reason: reason)
                 self.identityStatus.deviceLayerEnrolledKey = false
                 self.identityStatus.deviceLayerTailnetConnected = false
-                self.statusBanner = "本機配對金鑰遺失或與紀錄不一致，已恢復未配對狀態，請重新配對。"
+                self.statusBanner = reason
                 self.statusBannerIsError = true
             }
         }
@@ -232,19 +258,24 @@ final class AppState: ObservableObject {
     }
 
     func unpairDevice() async {
-        let existingDeviceId = activePairedDeviceId
-        let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        var remoteRevokeError: Error?
-
-        if let deviceId = existingDeviceId, !trimmedEndpoint.isEmpty {
-            do {
-                try await pairingClient.revokeDevice(endpoint: trimmedEndpoint, deviceId: deviceId)
-            } catch {
-                remoteRevokeError = error
-            }
+        guard let existingDeviceId = activePairedDeviceId else {
+            clearPairingRecord()
+            pairingState = .unpaired
+            identityStatus.deviceLayerEnrolledKey = false
+            identityStatus.deviceLayerTailnetConnected = false
+            return
         }
 
-        // Delete local key material and clear pairing state regardless of remote revoke outcome.
+        let retainedRecord = activeEnrollmentRecord ?? PairingRecord(
+            deviceId: existingDeviceId,
+            rpId: userDefaults.string(forKey: DefaultsKeys.pairedRPID) ?? LocalAuthSigningService.defaultRPID,
+            keyId: userDefaults.string(forKey: DefaultsKeys.pairedKeyID),
+            pairedAt: (userDefaults.object(forKey: DefaultsKeys.pairedAt) as? TimeInterval)
+                .map(Date.init(timeIntervalSince1970:)) ?? Date()
+        )
+        let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Always lock signing and delete local key material immediately.
         var keyDeleteError: Error?
         do {
             try keyStore.deleteKey()
@@ -252,7 +283,6 @@ final class AppState: ObservableObject {
             keyDeleteError = error
         }
 
-        clearPairingRecord()
         if let localSigning = signingService as? LocalAuthSigningService {
             signingService = localSigning.withPairing(
                 deviceId: LocalAuthSigningService.unpairedDeviceID,
@@ -260,14 +290,42 @@ final class AppState: ObservableObject {
                 expectedKeyId: nil
             )
         }
-        pairingState = .unpaired
         identityStatus.deviceLayerEnrolledKey = false
         identityStatus.deviceLayerTailnetConnected = false
 
-        if let remoteRevokeError {
-            setStatusBanner("已清除本機配對與金鑰，但遠端撤銷失敗：\(remoteRevokeError.localizedDescription)", isError: true)
-        } else if let keyDeleteError {
-            setStatusBanner("已解除配對，但本機金鑰清除失敗：\(keyDeleteError.localizedDescription)", isError: true)
+        // R2-F2: Never claim remote revocation happened when endpoint is empty.
+        if trimmedEndpoint.isEmpty {
+            var details = ["未執行遠端撤銷：endpoint 為空"]
+            if let keyDeleteError {
+                details.append("本機金鑰清除失敗：\(keyDeleteError.localizedDescription)")
+            }
+            let message = details.joined(separator: "；")
+            persistPendingRevoke(retainedRecord, reason: message)
+            pairingState = .pendingRevoke(retainedRecord, reason: message)
+            setStatusBanner(message, isError: true)
+            return
+        }
+
+        // Attempt remote revoke; retain tombstone until server confirms revoked=true.
+        do {
+            try await pairingClient.revokeDevice(endpoint: trimmedEndpoint, deviceId: existingDeviceId)
+        } catch {
+            var details = ["遠端撤銷失敗：\(error.localizedDescription)"]
+            if let keyDeleteError {
+                details.append("本機金鑰清除失敗：\(keyDeleteError.localizedDescription)")
+            }
+            let message = "已鎖定本機簽章並保留撤銷紀錄，但" + details.joined(separator: "；")
+            persistPendingRevoke(retainedRecord, reason: message)
+            pairingState = .pendingRevoke(retainedRecord, reason: message)
+            setStatusBanner(message, isError: true)
+            return
+        }
+
+        clearPairingRecord()
+        pairingState = .unpaired
+
+        if let keyDeleteError {
+            setStatusBanner("遠端已撤銷，但本機金鑰清除失敗：\(keyDeleteError.localizedDescription)", isError: true)
         } else {
             setStatusBanner("已解除配對（遠端已撤銷，本機金鑰已清除）", isError: false)
         }
@@ -278,6 +336,17 @@ final class AppState: ObservableObject {
         userDefaults.set(record.rpId, forKey: DefaultsKeys.pairedRPID)
         userDefaults.set(record.keyId, forKey: DefaultsKeys.pairedKeyID)
         userDefaults.set(record.pairedAt.timeIntervalSince1970, forKey: DefaultsKeys.pairedAt)
+        userDefaults.removeObject(forKey: DefaultsKeys.pendingRevoke)
+        userDefaults.removeObject(forKey: DefaultsKeys.pendingRevokeReason)
+    }
+
+    private func persistPendingRevoke(_ record: PairingRecord, reason: String) {
+        userDefaults.set(record.deviceId, forKey: DefaultsKeys.pairedDeviceID)
+        userDefaults.set(record.rpId, forKey: DefaultsKeys.pairedRPID)
+        userDefaults.set(record.keyId, forKey: DefaultsKeys.pairedKeyID)
+        userDefaults.set(record.pairedAt.timeIntervalSince1970, forKey: DefaultsKeys.pairedAt)
+        userDefaults.set(true, forKey: DefaultsKeys.pendingRevoke)
+        userDefaults.set(reason, forKey: DefaultsKeys.pendingRevokeReason)
     }
 
     private func clearPairingRecord() {
@@ -285,6 +354,8 @@ final class AppState: ObservableObject {
         userDefaults.removeObject(forKey: DefaultsKeys.pairedRPID)
         userDefaults.removeObject(forKey: DefaultsKeys.pairedKeyID)
         userDefaults.removeObject(forKey: DefaultsKeys.pairedAt)
+        userDefaults.removeObject(forKey: DefaultsKeys.pendingRevoke)
+        userDefaults.removeObject(forKey: DefaultsKeys.pendingRevokeReason)
     }
 
     static func sampleEvents() -> [GateEvent] {

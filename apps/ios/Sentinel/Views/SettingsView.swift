@@ -33,7 +33,7 @@ struct SettingsView: View {
                         .accessibilityIdentifier("pairingStatusText")
                 }
 
-                if let record = appState.pairedRecord {
+                if let record = appState.activeEnrollmentRecord {
                     LabeledContent("Device ID") {
                         Text(record.deviceId)
                             .font(.caption.monospaced())
@@ -62,6 +62,8 @@ struct SettingsView: View {
                                 pairingMessage = "已成功配對裝置 \(record.deviceId)（RP: \(record.rpId)）。"
                             case .failed(let message):
                                 pairingMessage = "配對失敗：\(message)"
+                            case .pendingRevoke(_, let reason):
+                                pairingMessage = reason
                             case .pairing:
                                 pairingMessage = "配對中…"
                             case .unpaired:
@@ -94,7 +96,10 @@ struct SettingsView: View {
                             pairingMessage = appState.statusBanner
                         }
                     } label: {
-                        Label("解除配對（Unpair Device）", systemImage: "link.badge.minus")
+                        Label(
+                            appState.pendingRevokeRecord == nil ? "解除配對（Unpair Device）" : "重試解除配對（Retry Unpair）",
+                            systemImage: "link.badge.minus"
+                        )
                     }
                     .accessibilityIdentifier("unpairDeviceButton")
                 }
@@ -228,6 +233,8 @@ struct SettingsView: View {
             return "配對中…"
         case .paired:
             return "已配對"
+        case .pendingRevoke:
+            return "待撤銷"
         case .failed:
             return "配對失敗"
         }
@@ -241,6 +248,8 @@ struct SettingsView: View {
             return .yellow
         case .paired:
             return .green
+        case .pendingRevoke:
+            return .orange
         case .failed:
             return .red
         }
