@@ -12,17 +12,29 @@
 //!   - Run APNs wake-up dispatch asynchronously (`tokio::spawn`) wrapped in an overall timeout.
 //!   - Never log raw device tokens, `.p8` keys, JWTs, or sensitive approval details.
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
 use libnearpush::{
-    build_router, format_rfc3339, ApnsConfig, ApnsDispatcher, ApnsSendOutcome, EventStatus,
-    GateError, GateStore, PublishEventInput, PublishedEvent, RiskLevel, ScanSummary,
+    build_router, format_rfc3339, parse_rfc3339, ApnsConfig, ApnsDispatcher, ApnsSendOutcome,
+    DecisionKind, EventStatus, GateError, GateEvent, GateStore, PublishEventInput, PublishedEvent,
+    RiskLevel, ScanSummary,
 };
 use time::OffsetDateTime;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tokio::time::error::Elapsed;
+
+use crate::approval::PolicySource;
+use crate::hold::{ApproveResult, DenyResult, Table};
+
+/// Approver label written to `ap-proxy` audit records for decisions bridged from `GateStore`.
+pub const GATE_APPROVER: &str = "apns-gate";
+
+/// Maximum concurrent `event_id -> hold_id` mappings kept in memory (matches `hold::DONE_MAX`).
+const MAX_HOLD_MAPPINGS: usize = 1024;
 
 /// Overall timeout wrapping a single background APNs dispatch batch across all devices/retries.
 ///
@@ -33,12 +45,71 @@ pub const DEFAULT_APNS_DISPATCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Background APNs wakeup dispatch task handle returned by [`ApnsDaemonState::publish`].
 pub type ApnsDispatchHandle = JoinHandle<Result<Vec<(String, ApnsSendOutcome)>, Elapsed>>;
 
+#[derive(Default)]
+struct HoldMap {
+    by_event: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl HoldMap {
+    fn insert(&mut self, event_id: &str, hold_id: &str) {
+        if self.by_event.contains_key(event_id) {
+            self.by_event
+                .insert(event_id.to_string(), hold_id.to_string());
+            return;
+        }
+        while self.by_event.len() >= MAX_HOLD_MAPPINGS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.by_event.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(event_id.to_string());
+        self.by_event
+            .insert(event_id.to_string(), hold_id.to_string());
+    }
+
+    fn take(&mut self, event_id: &str) -> Option<String> {
+        let hold_id = self.by_event.remove(event_id)?;
+        if let Some(pos) = self.order.iter().position(|id| id == event_id) {
+            self.order.remove(pos);
+        }
+        Some(hold_id)
+    }
+
+    fn get(&self, event_id: &str) -> Option<String> {
+        self.by_event.get(event_id).cloned()
+    }
+}
+
+/// Outcome of applying a single `GateStore` event transition to `hold::Table`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateDecisionOutcome {
+    /// Initial `Pending` publish event; no decision to apply.
+    IgnoredPending,
+    /// `event_id` has no live hold mapping (unknown or already consumed).
+    UnknownEvent,
+    /// Event expired before/at bridge time; hold is NOT released.
+    ExpiredEvent { hold_id: String },
+    /// Event status contradicted its resolved decision fields; failed closed.
+    MalformedEvent { hold_id: String },
+    /// Bridged an `Approved` event through `approval::approve_checked`.
+    Approved {
+        hold_id: String,
+        result: ApproveResult,
+    },
+    /// Bridged a `Denied` event through `hold::Table::deny`.
+    Denied { hold_id: String, result: DenyResult },
+}
+
 /// Handle for the optional APNs daemon integration mounted by `ap-proxy`.
 #[derive(Clone)]
 pub struct ApnsDaemonState {
     store: GateStore,
     dispatcher: Arc<ApnsDispatcher>,
     dispatch_timeout: Duration,
+    hold_map: Arc<Mutex<HoldMap>>,
 }
 
 impl ApnsDaemonState {
@@ -62,6 +133,7 @@ impl ApnsDaemonState {
             store,
             dispatcher,
             dispatch_timeout,
+            hold_map: Arc::new(Mutex::new(HoldMap::default())),
         })
     }
 
@@ -71,6 +143,7 @@ impl ApnsDaemonState {
             dispatcher: Arc::new(ApnsDispatcher::disabled(store.clone())),
             store,
             dispatch_timeout: DEFAULT_APNS_DISPATCH_TIMEOUT,
+            hold_map: Arc::new(Mutex::new(HoldMap::default())),
         }
     }
 
@@ -112,7 +185,8 @@ impl ApnsDaemonState {
     }
 
     /// Publishes a hold event into `GateStore` whose expiry matches the authoritative `hold_ttl`
-    /// (`hold_secs` in blocking mode, `async_hold_secs` in async mode).
+    /// (`hold_secs` in blocking mode, `async_hold_secs` in async mode), mapping `event_id -> hold_id`
+    /// (with `hold_id == id`).
     pub fn publish_hold_event(
         &self,
         id: String,
@@ -122,9 +196,25 @@ impl ApnsDaemonState {
         hold_ttl: Duration,
         now: OffsetDateTime,
     ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
+        let hold_id = id.clone();
+        self.publish_hold_event_mapped(id, hold_id, target, action, payload_ref, hold_ttl, now)
+    }
+
+    /// Publishes a hold event into `GateStore` with an explicit `event_id -> hold_id` mapping.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_hold_event_mapped(
+        &self,
+        event_id: String,
+        hold_id: String,
+        target: String,
+        action: String,
+        payload_ref: String,
+        hold_ttl: Duration,
+        now: OffsetDateTime,
+    ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
         let ttl = time::Duration::try_from(hold_ttl).unwrap_or(time::Duration::MAX);
         let input = PublishEventInput {
-            id,
+            id: event_id.clone(),
             caller: "ap-proxy".to_string(),
             target,
             action,
@@ -138,7 +228,158 @@ impl ApnsDaemonState {
             },
             expiry: format_rfc3339(now + ttl),
         };
-        self.publish(input, now)
+        let res = self.publish(input, now)?;
+        self.register_hold_mapping(&event_id, &hold_id);
+        Ok(res)
+    }
+
+    /// Records an `event_id -> hold_id` correlation entry for the decision bridge.
+    pub fn register_hold_mapping(&self, event_id: &str, hold_id: &str) {
+        let mut guard = match self.hold_map.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.insert(event_id, hold_id);
+    }
+
+    /// Returns the currently mapped `hold_id` for `event_id`, if any.
+    pub fn mapped_hold_id(&self, event_id: &str) -> Option<String> {
+        let guard = match self.hold_map.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.get(event_id)
+    }
+
+    /// Atomically removes and returns the mapped `hold_id` for `event_id` (one-shot claim).
+    fn take_hold_id(&self, event_id: &str) -> Option<String> {
+        let mut guard = match self.hold_map.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.take(event_id)
+    }
+
+    /// Applies a single `GateStore` event transition to the authoritative `hold::Table`.
+    ///
+    /// - `Pending`: ignored (initial publish broadcast).
+    /// - Unknown / already-consumed `event_id`: ignored (`UnknownEvent`), never releases any hold.
+    /// - `Expired` (or `Approved` whose RFC3339 expiry has passed / cannot be parsed): fails closed
+    ///   without releasing any hold.
+    /// - `Approved`: delegates to [`crate::approval::approve_checked`] so fail-closed policy
+    ///   revalidation, one-shot claiming, and audit trail parity match the web approval path.
+    /// - `Denied`: delegates to [`Table::deny`] with [`GATE_APPROVER`].
+    pub async fn apply_gate_event(
+        &self,
+        event: &GateEvent,
+        table: &Table,
+        policy: &PolicySource,
+        now: OffsetDateTime,
+    ) -> GateDecisionOutcome {
+        if event.status == EventStatus::Pending {
+            return GateDecisionOutcome::IgnoredPending;
+        }
+        let Some(hold_id) = self.take_hold_id(&event.id) else {
+            return GateDecisionOutcome::UnknownEvent;
+        };
+
+        match event.status {
+            EventStatus::Pending => GateDecisionOutcome::IgnoredPending,
+            EventStatus::Expired => {
+                eprintln!(
+                    "auth-proxy: gate decision ignored event_id={} hold_id={} outcome=expired",
+                    event.id, hold_id
+                );
+                GateDecisionOutcome::ExpiredEvent { hold_id }
+            }
+            EventStatus::Approved => {
+                let Some(decision_id) = event.resolved_decision_id.as_deref() else {
+                    eprintln!(
+                        "auth-proxy: gate decision rejected event_id={} hold_id={} outcome=malformed_missing_decision_id",
+                        event.id, hold_id
+                    );
+                    return GateDecisionOutcome::MalformedEvent { hold_id };
+                };
+                if event.resolved_decision != Some(DecisionKind::Approve) {
+                    eprintln!(
+                        "auth-proxy: gate decision rejected event_id={} hold_id={} decision_id={} outcome=malformed_decision_mismatch",
+                        event.id, hold_id, decision_id
+                    );
+                    return GateDecisionOutcome::MalformedEvent { hold_id };
+                }
+                let Ok(expiry) = parse_rfc3339(&event.expiry) else {
+                    eprintln!(
+                        "auth-proxy: gate decision rejected event_id={} hold_id={} decision_id={} outcome=malformed_expiry",
+                        event.id, hold_id, decision_id
+                    );
+                    return GateDecisionOutcome::ExpiredEvent { hold_id };
+                };
+                if now > expiry {
+                    eprintln!(
+                        "auth-proxy: gate decision ignored event_id={} hold_id={} decision_id={} outcome=expired",
+                        event.id, hold_id, decision_id
+                    );
+                    return GateDecisionOutcome::ExpiredEvent { hold_id };
+                }
+                let result =
+                    crate::approval::approve_checked(table, policy, &hold_id, GATE_APPROVER).await;
+                eprintln!(
+                    "auth-proxy: gate decision event_id={} hold_id={} decision_id={} outcome={}",
+                    event.id,
+                    hold_id,
+                    decision_id,
+                    result.as_str()
+                );
+                GateDecisionOutcome::Approved { hold_id, result }
+            }
+            EventStatus::Denied => {
+                let Some(decision_id) = event.resolved_decision_id.as_deref() else {
+                    eprintln!(
+                        "auth-proxy: gate decision rejected event_id={} hold_id={} outcome=malformed_missing_decision_id",
+                        event.id, hold_id
+                    );
+                    return GateDecisionOutcome::MalformedEvent { hold_id };
+                };
+                if event.resolved_decision != Some(DecisionKind::Deny) {
+                    eprintln!(
+                        "auth-proxy: gate decision rejected event_id={} hold_id={} decision_id={} outcome=malformed_decision_mismatch",
+                        event.id, hold_id, decision_id
+                    );
+                    return GateDecisionOutcome::MalformedEvent { hold_id };
+                }
+                let result = table.deny(&hold_id, GATE_APPROVER);
+                eprintln!(
+                    "auth-proxy: gate decision event_id={} hold_id={} decision_id={} outcome={}",
+                    event.id,
+                    hold_id,
+                    decision_id,
+                    result.as_str()
+                );
+                GateDecisionOutcome::Denied { hold_id, result }
+            }
+        }
+    }
+
+    /// Spawns a background task subscribing to `GateStore` decision broadcasts and bridging
+    /// resolved events to `table` via [`Self::apply_gate_event`].
+    pub fn spawn_decision_bridge(&self, table: Arc<Table>, policy: PolicySource) -> JoinHandle<()> {
+        let state = self.clone();
+        let mut rx = self.store.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(event) => {
+                        let _ = state
+                            .apply_gate_event(&event, &table, &policy, OffsetDateTime::now_utc())
+                            .await;
+                    }
+                    Err(RecvError::Lagged(skipped)) => {
+                        eprintln!("auth-proxy: gate decision bridge lagged skipped={skipped}");
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        })
     }
 
     /// Persists `input` to `GateStore` synchronously and returns immediately (`#163`).
@@ -727,5 +968,625 @@ paths = ["/"]
             .get_event("evt_async_600", now + time::Duration::seconds(601))
             .expect("event must remain readable at t=601s");
         assert_eq!(at_601.status, libnearpush::EventStatus::Expired);
+    }
+
+    fn enroll_alice_returning_key(
+        store: &GateStore,
+        now: OffsetDateTime,
+    ) -> (EcdsaKeyPair, SystemRandom) {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let pub_x963_b64 = STANDARD.encode(pair.public_key().as_ref());
+        let challenge = store.issue_pairing_challenge(ALICE, now).unwrap();
+        let preimage = libnearpush::canonical_pairing_preimage(
+            RP_ID,
+            ALICE,
+            DEVICE_ID,
+            KEY_ID,
+            &challenge.challenge,
+        )
+        .unwrap();
+        let sig = pair.sign(&rng, preimage.as_bytes()).unwrap();
+        let req = PairingCompleteRequest {
+            device_id: DEVICE_ID.to_string(),
+            key_id: KEY_ID.to_string(),
+            public_key_x963_b64: pub_x963_b64,
+            challenge: challenge.challenge,
+            challenge_signature_der_b64: STANDARD.encode(sig.as_ref()),
+            passkey_credential_id: None,
+            apns_token: None,
+            apns_environment: None,
+            simulated: false,
+        };
+        store.enroll_device(&req, ALICE, now).unwrap();
+        (pair, rng)
+    }
+
+    fn sign_decision(
+        pair: &EcdsaKeyPair,
+        rng: &SystemRandom,
+        decision_id: &str,
+        event_id: &str,
+        decision: libnearpush::DecisionKind,
+        signed_at: OffsetDateTime,
+    ) -> libnearpush::SignedDecisionRequest {
+        let signed_at_str = format_rfc3339(signed_at);
+        let preimage = libnearpush::canonical_decision_preimage(
+            RP_ID,
+            DEVICE_ID,
+            KEY_ID,
+            decision_id,
+            event_id,
+            decision,
+            &signed_at_str,
+        )
+        .unwrap();
+        let sig = pair.sign(rng, preimage.as_bytes()).unwrap();
+        libnearpush::SignedDecisionRequest {
+            rp_id: RP_ID.to_string(),
+            device_id: DEVICE_ID.to_string(),
+            key_id: KEY_ID.to_string(),
+            decision_id: decision_id.to_string(),
+            event_id: event_id.to_string(),
+            decision,
+            signed_at: signed_at_str,
+            signature_der_b64: STANDARD.encode(sig.as_ref()),
+            owner_presence_verified: false,
+            simulated: false,
+        }
+    }
+
+    fn test_hold_policy_text() -> &'static str {
+        r#"version = 1
+
+[listen]
+proxy = "127.0.0.1:8443"
+
+[limits]
+max_body_bytes = 1024
+
+[passthrough]
+public_authority = "127.0.0.1:8443"
+body_read_secs = 5
+hold_secs = 600
+
+[[identity]]
+name = "agent"
+caller_key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[[route]]
+name = "api"
+host = "example.com"
+port = 443
+mode = "passthrough"
+
+[[grant]]
+identity = "agent"
+route = "api"
+methods = ["POST"]
+path_patterns = ["/items"]
+decision = "hold"
+"#
+    }
+
+    fn test_hold_table() -> Arc<crate::hold::Table> {
+        Arc::new(crate::hold::Table::new(crate::hold::Limits {
+            hold: Duration::from_secs(600),
+            max_total: 8,
+            max_per_identity: 8,
+            cooldown: Duration::ZERO,
+        }))
+    }
+
+    fn test_held_request(body: &'static [u8]) -> Arc<crate::hold::HeldRequest> {
+        Arc::new(crate::hold::HeldRequest {
+            method: "POST".into(),
+            route: "api".into(),
+            upstream: crate::hold::Upstream {
+                scheme: "https".into(),
+                host: "example.com".into(),
+                port: 443,
+                keep_auth: Vec::new(),
+            },
+            generation: 1,
+            path: "/items".into(),
+            query: None,
+            headers: Vec::new(),
+            body: bytes::Bytes::from_static(body),
+            token_admitted: false,
+        })
+    }
+
+    fn allow_policy_source() -> crate::approval::PolicySource {
+        let cfg = ap_core::config::load(test_hold_policy_text()).unwrap();
+        let snap = Arc::new(ap_core::policy::Snapshot::from_config(&cfg));
+        Arc::new(move || Some(Arc::clone(&snap)))
+    }
+
+    fn deny_policy_source() -> crate::approval::PolicySource {
+        Arc::new(|| None)
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_gate_approve_releases_hold_with_policy_check_and_audit() {
+        let now = OffsetDateTime::now_utc();
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let (pair, rng) = enroll_alice_returning_key(&store, now);
+        let state = ApnsDaemonState::disabled(store.clone());
+
+        let table = test_hold_table();
+        let policy = allow_policy_source();
+        let held = match table.admit("agent", test_held_request(b"{\"ok\":1}"), |_, _| Ok(())) {
+            crate::hold::Admission::Held(h) => h,
+            crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+        };
+
+        // Map a distinct event_id -> hold_id to verify explicit correlation.
+        let event_id = "evt_gate_approve_1";
+        let (published, handle) = state
+            .publish_hold_event_mapped(
+                event_id.to_string(),
+                held.id.clone(),
+                "example.com".to_string(),
+                "POST /items".to_string(),
+                held.digest.clone(),
+                Duration::from_secs(600),
+                now,
+            )
+            .unwrap();
+        assert_eq!(published.event.id, event_id);
+        assert!(handle.is_none());
+        assert_eq!(
+            state.mapped_hold_id(event_id).as_deref(),
+            Some(held.id.as_str())
+        );
+
+        let bridge = state.spawn_decision_bridge(Arc::clone(&table), policy);
+
+        let audit_buf = SharedBuf::default();
+        let audit = crate::audit_sink::AuditSink::new(Box::new(audit_buf.clone()));
+        let hold_id = held.id.clone();
+        let hold_digest = held.digest.clone();
+        let handler = tokio::spawn(async move {
+            match held.decision.await.expect("decision channel closed") {
+                crate::hold::Decision::Approved {
+                    approver, confirm, ..
+                } => {
+                    confirm.send(crate::hold::Confirm::Started);
+                    audit.write_hold(&ap_core::audit::HoldRec {
+                        request_id: hold_id,
+                        identity: "agent".into(),
+                        route: Some("api".into()),
+                        method: "POST".into(),
+                        path: "/items".into(),
+                        digest: Some(hold_digest),
+                        transition: "approved",
+                        approver: Some(approver.clone()),
+                        code: None,
+                        status: None,
+                        duration_ms: 0,
+                        auth_present: false,
+                        upstream: None,
+                        policy_generation: Some(1),
+                        peer: None,
+                    });
+                    approver
+                }
+                other => panic!("expected Approved, got {other:?}"),
+            }
+        });
+
+        let req = sign_decision(
+            &pair,
+            &rng,
+            "dec_approve_1",
+            event_id,
+            libnearpush::DecisionKind::Approve,
+            now,
+        );
+        let outcome = store.submit_decision(&req, ALICE, now).unwrap();
+        assert_eq!(outcome.status, libnearpush::EventStatus::Approved);
+
+        let approver = tokio::time::timeout(Duration::from_secs(2), handler)
+            .await
+            .expect("handler timed out")
+            .unwrap();
+        assert_eq!(approver, super::GATE_APPROVER);
+        assert_eq!(table.state(&held.id), Some(crate::hold::State::Approved));
+        assert!(state.mapped_hold_id(event_id).is_none());
+
+        let audit_text = String::from_utf8(audit_buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            audit_text.contains(r#""transition":"approved""#),
+            "{audit_text}"
+        );
+        assert!(
+            audit_text.contains(r#""approver":"apns-gate""#),
+            "{audit_text}"
+        );
+        assert!(store.audit_log().iter().any(|r| r.kind == "decision"
+            && r.event_id.as_deref() == Some(event_id)
+            && r.decision_id.as_deref() == Some("dec_approve_1")
+            && r.outcome == "approve"));
+
+        bridge.abort();
+    }
+
+    #[tokio::test]
+    async fn signed_gate_deny_rejects_hold_with_audit() {
+        let now = OffsetDateTime::now_utc();
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let (pair, rng) = enroll_alice_returning_key(&store, now);
+        let state = ApnsDaemonState::disabled(store.clone());
+
+        let table = test_hold_table();
+        let policy = allow_policy_source();
+        let held = match table.admit("agent", test_held_request(b"{\"deny\":1}"), |_, _| Ok(())) {
+            crate::hold::Admission::Held(h) => h,
+            crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+        };
+
+        state
+            .publish_hold_event(
+                held.id.clone(),
+                "example.com".to_string(),
+                "POST /items".to_string(),
+                held.digest.clone(),
+                Duration::from_secs(600),
+                now,
+            )
+            .unwrap();
+
+        let bridge = state.spawn_decision_bridge(Arc::clone(&table), policy);
+
+        let audit_buf = SharedBuf::default();
+        let audit = crate::audit_sink::AuditSink::new(Box::new(audit_buf.clone()));
+        let hold_id = held.id.clone();
+        let hold_digest = held.digest.clone();
+        let handler = tokio::spawn(async move {
+            match held.decision.await.expect("decision channel closed") {
+                crate::hold::Decision::Denied { approver } => {
+                    audit.write_hold(&ap_core::audit::HoldRec {
+                        request_id: hold_id,
+                        identity: "agent".into(),
+                        route: Some("api".into()),
+                        method: "POST".into(),
+                        path: "/items".into(),
+                        digest: Some(hold_digest),
+                        transition: "denied",
+                        approver: Some(approver.clone()),
+                        code: Some("human_denied".into()),
+                        status: Some(423),
+                        duration_ms: 0,
+                        auth_present: false,
+                        upstream: None,
+                        policy_generation: Some(1),
+                        peer: None,
+                    });
+                    approver
+                }
+                other => panic!("expected Denied, got {other:?}"),
+            }
+        });
+
+        let req = sign_decision(
+            &pair,
+            &rng,
+            "dec_deny_1",
+            &held.id,
+            libnearpush::DecisionKind::Deny,
+            now,
+        );
+        let outcome = store.submit_decision(&req, ALICE, now).unwrap();
+        assert_eq!(outcome.status, libnearpush::EventStatus::Denied);
+
+        let approver = tokio::time::timeout(Duration::from_secs(2), handler)
+            .await
+            .expect("handler timed out")
+            .unwrap();
+        assert_eq!(approver, super::GATE_APPROVER);
+        assert_eq!(table.state(&held.id), Some(crate::hold::State::Denied));
+
+        let audit_text = String::from_utf8(audit_buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            audit_text.contains(r#""transition":"denied""#),
+            "{audit_text}"
+        );
+        assert!(
+            audit_text.contains(r#""approver":"apns-gate""#),
+            "{audit_text}"
+        );
+
+        bridge.abort();
+    }
+
+    #[tokio::test]
+    async fn policy_revalidation_failure_on_gate_approve_fails_closed() {
+        let now = OffsetDateTime::now_utc();
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let (pair, rng) = enroll_alice_returning_key(&store, now);
+        let state = ApnsDaemonState::disabled(store.clone());
+
+        let table = test_hold_table();
+        let policy = deny_policy_source();
+        let held = match table.admit("agent", test_held_request(b"{\"p\":1}"), |_, _| Ok(())) {
+            crate::hold::Admission::Held(h) => h,
+            crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+        };
+
+        state
+            .publish_hold_event(
+                held.id.clone(),
+                "example.com".to_string(),
+                "POST /items".to_string(),
+                held.digest.clone(),
+                Duration::from_secs(600),
+                now,
+            )
+            .unwrap();
+
+        let req = sign_decision(
+            &pair,
+            &rng,
+            "dec_policy_fail_1",
+            &held.id,
+            libnearpush::DecisionKind::Approve,
+            now,
+        );
+        store.submit_decision(&req, ALICE, now).unwrap();
+        let resolved_event = store.get_event(&held.id, now).unwrap();
+
+        let outcome = state
+            .apply_gate_event(&resolved_event, &table, &policy, now)
+            .await;
+        assert_eq!(
+            outcome,
+            super::GateDecisionOutcome::Approved {
+                hold_id: held.id.clone(),
+                result: crate::hold::ApproveResult::PolicyChanged,
+            }
+        );
+
+        // Hold must be Dropped (never Approved/released).
+        let decision = held.decision.await.unwrap();
+        assert!(matches!(decision, crate::hold::Decision::Dropped));
+        assert_eq!(table.state(&held.id), Some(crate::hold::State::Dropped));
+    }
+
+    #[tokio::test]
+    async fn one_shot_claiming_prevents_double_release_and_web_race() {
+        let now = OffsetDateTime::now_utc();
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let (pair, rng) = enroll_alice_returning_key(&store, now);
+        let state = ApnsDaemonState::disabled(store.clone());
+
+        let table = test_hold_table();
+        let policy = allow_policy_source();
+
+        // Sub-case A: duplicate GateStore approve delivery releases only once.
+        let held_a = match table.admit("agent", test_held_request(b"{\"a\":1}"), |_, _| Ok(())) {
+            crate::hold::Admission::Held(h) => h,
+            crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+        };
+        let hold_a_id = held_a.id.clone();
+        state
+            .publish_hold_event(
+                hold_a_id.clone(),
+                "example.com".to_string(),
+                "POST /items".to_string(),
+                held_a.digest.clone(),
+                Duration::from_secs(600),
+                now,
+            )
+            .unwrap();
+        let handler_a = tokio::spawn(async move {
+            if let Ok(crate::hold::Decision::Approved { confirm, .. }) = held_a.decision.await {
+                confirm.send(crate::hold::Confirm::Started);
+            }
+        });
+        let req_a = sign_decision(
+            &pair,
+            &rng,
+            "dec_once_a",
+            &hold_a_id,
+            libnearpush::DecisionKind::Approve,
+            now,
+        );
+        store.submit_decision(&req_a, ALICE, now).unwrap();
+        let event_a = store.get_event(&hold_a_id, now).unwrap();
+
+        let first = state.apply_gate_event(&event_a, &table, &policy, now).await;
+        assert_eq!(
+            first,
+            super::GateDecisionOutcome::Approved {
+                hold_id: hold_a_id.clone(),
+                result: crate::hold::ApproveResult::Success,
+            }
+        );
+        let second = state.apply_gate_event(&event_a, &table, &policy, now).await;
+        assert_eq!(second, super::GateDecisionOutcome::UnknownEvent);
+        handler_a.await.unwrap();
+
+        // Sub-case B: web approval wins first; subsequent GateStore deny must NOT override it.
+        let held_b = match table.admit("agent", test_held_request(b"{\"b\":1}"), |_, _| Ok(())) {
+            crate::hold::Admission::Held(h) => h,
+            crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+        };
+        let hold_b_id = held_b.id.clone();
+        state
+            .publish_hold_event(
+                hold_b_id.clone(),
+                "example.com".to_string(),
+                "POST /items".to_string(),
+                held_b.digest.clone(),
+                Duration::from_secs(600),
+                now,
+            )
+            .unwrap();
+        let handler_b = tokio::spawn(async move {
+            match held_b.decision.await.unwrap() {
+                crate::hold::Decision::Approved {
+                    approver, confirm, ..
+                } => {
+                    confirm.send(crate::hold::Confirm::Started);
+                    approver
+                }
+                other => panic!("expected web Approved, got {other:?}"),
+            }
+        });
+        let web_res = crate::approval::approve_checked(&table, &policy, &hold_b_id, "owner").await;
+        assert_eq!(web_res, crate::hold::ApproveResult::Success);
+
+        let req_b = sign_decision(
+            &pair,
+            &rng,
+            "dec_race_b",
+            &hold_b_id,
+            libnearpush::DecisionKind::Deny,
+            now,
+        );
+        store.submit_decision(&req_b, ALICE, now).unwrap();
+        let event_b = store.get_event(&hold_b_id, now).unwrap();
+        let gate_res = state.apply_gate_event(&event_b, &table, &policy, now).await;
+        assert_eq!(
+            gate_res,
+            super::GateDecisionOutcome::Denied {
+                hold_id: hold_b_id.clone(),
+                result: crate::hold::DenyResult::AlreadyDecided,
+            }
+        );
+        assert_eq!(handler_b.await.unwrap(), "owner");
+        assert_eq!(table.state(&hold_b_id), Some(crate::hold::State::Approved));
+    }
+
+    #[tokio::test]
+    async fn unknown_and_expired_event_do_not_release_hold() {
+        let now = OffsetDateTime::now_utc();
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let (pair, rng) = enroll_alice_returning_key(&store, now);
+        let state = ApnsDaemonState::disabled(store.clone());
+
+        let table = test_hold_table();
+        let policy = allow_policy_source();
+
+        // Unknown event must not touch any pending hold.
+        let held_1 = match table.admit("agent", test_held_request(b"{\"u\":1}"), |_, _| Ok(())) {
+            crate::hold::Admission::Held(h) => h,
+            crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+        };
+        let unknown_event = libnearpush::GateEvent {
+            id: "evt_unknown_999".to_string(),
+            cursor: 1,
+            caller: "ap-proxy".to_string(),
+            target: "example.com".to_string(),
+            action: "POST /items".to_string(),
+            title: "Approval requested".to_string(),
+            payload_ref: "sha256:x".to_string(),
+            reason: "policy_hold".to_string(),
+            risk: RiskLevel::Orange,
+            scan: ScanSummary::default(),
+            expiry: format_rfc3339(now + time::Duration::minutes(5)),
+            status: libnearpush::EventStatus::Approved,
+            resolved_decision: Some(libnearpush::DecisionKind::Approve),
+            resolved_decision_id: Some("dec_unknown".to_string()),
+            resolved_at: Some(format_rfc3339(now)),
+        };
+        let res = state
+            .apply_gate_event(&unknown_event, &table, &policy, now)
+            .await;
+        assert_eq!(res, super::GateDecisionOutcome::UnknownEvent);
+        assert_eq!(table.state(&held_1.id), Some(crate::hold::State::Pending));
+
+        // Approved event arriving after its expiry must fail closed and leave the hold Pending.
+        let held_2 = match table.admit("agent", test_held_request(b"{\"e\":1}"), |_, _| Ok(())) {
+            crate::hold::Admission::Held(h) => h,
+            crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+        };
+        state
+            .publish_hold_event(
+                held_2.id.clone(),
+                "example.com".to_string(),
+                "POST /items".to_string(),
+                held_2.digest.clone(),
+                Duration::from_secs(60),
+                now,
+            )
+            .unwrap();
+        let req = sign_decision(
+            &pair,
+            &rng,
+            "dec_expired_2",
+            &held_2.id,
+            libnearpush::DecisionKind::Approve,
+            now,
+        );
+        store.submit_decision(&req, ALICE, now).unwrap();
+        let resolved_event = store.get_event(&held_2.id, now).unwrap();
+        let late_res = state
+            .apply_gate_event(
+                &resolved_event,
+                &table,
+                &policy,
+                now + time::Duration::seconds(61),
+            )
+            .await;
+        assert_eq!(
+            late_res,
+            super::GateDecisionOutcome::ExpiredEvent {
+                hold_id: held_2.id.clone()
+            }
+        );
+        assert_eq!(table.state(&held_2.id), Some(crate::hold::State::Pending));
+        assert!(state.mapped_hold_id(&held_2.id).is_none());
+
+        // Malformed Approved event missing resolved_decision_id must fail closed.
+        let held_3 = match table.admit("agent", test_held_request(b"{\"m\":1}"), |_, _| Ok(())) {
+            crate::hold::Admission::Held(h) => h,
+            crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+        };
+        state.register_hold_mapping("evt_malformed", &held_3.id);
+        let malformed_event = libnearpush::GateEvent {
+            id: "evt_malformed".to_string(),
+            cursor: 2,
+            caller: "ap-proxy".to_string(),
+            target: "example.com".to_string(),
+            action: "POST /items".to_string(),
+            title: "Approval requested".to_string(),
+            payload_ref: "sha256:m".to_string(),
+            reason: "policy_hold".to_string(),
+            risk: RiskLevel::Orange,
+            scan: ScanSummary::default(),
+            expiry: format_rfc3339(now + time::Duration::minutes(5)),
+            status: libnearpush::EventStatus::Approved,
+            resolved_decision: Some(libnearpush::DecisionKind::Approve),
+            resolved_decision_id: None,
+            resolved_at: Some(format_rfc3339(now)),
+        };
+        let mal_res = state
+            .apply_gate_event(&malformed_event, &table, &policy, now)
+            .await;
+        assert_eq!(
+            mal_res,
+            super::GateDecisionOutcome::MalformedEvent {
+                hold_id: held_3.id.clone()
+            }
+        );
+        assert_eq!(table.state(&held_3.id), Some(crate::hold::State::Pending));
     }
 }

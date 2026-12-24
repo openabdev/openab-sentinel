@@ -533,6 +533,10 @@ a passthrough-only config has no per-UID rules"
         eprintln!("auth-proxy: APNs configuration error: {e}");
         return 2;
     }
+    let gate_bridge_task = app
+        .apns
+        .as_ref()
+        .map(|apns| apns.spawn_decision_bridge(Arc::clone(&app.hold), app.policy_source()));
     if !enrichment_tokens.is_empty() {
         passthrough::PtApp::set_enrichment_tokens(&mut app, enrichment_tokens);
     }
@@ -678,6 +682,9 @@ a passthrough-only config has no per-UID rules"
     eprintln!("auth-proxy: shutting down");
     // No more button presses are read. A press already running meets the closed table.
     if let Some(task) = &poll_task {
+        task.abort();
+    }
+    if let Some(task) = &gate_bridge_task {
         task.abort();
     }
     // The approval future is not polled again, so it accepts nothing more; an approval already
