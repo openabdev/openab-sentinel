@@ -23,6 +23,13 @@ struct DecisionOutcomeResponse: Codable, Equatable {
 
 protocol GateDiscoveryAndDecisionClientProtocol {
     func discoverGate(endpointRaw: String) async throws -> WellKnownConfig
+    /// Fetches pending gate events from `GET /api/v1/events?status=pending`.
+    /// Used by both foreground catch-up and silent APNs wake-up so the decision chain
+    /// stays 100% identical across both entry points.
+    func fetchPendingEvents(
+        endpointRaw: String,
+        bearerToken: String?
+    ) async throws -> [GateEvent]
     /// Submits a signed decision to `POST /api/v1/decisions`.
     /// Note: The frozen server authenticates this endpoint via trusted-peer identity and the
     /// ECDSA-P256-SHA256 signature on `SignedDecisionRequest`. It does not read an
@@ -33,7 +40,8 @@ protocol GateDiscoveryAndDecisionClientProtocol {
     ) async throws -> DecisionOutcomeResponse
 }
 
-/// Live HTTPS client for `#143` discovery (`GET /.well-known/sentinel-gate`)
+/// Live HTTPS client for `#143` discovery (`GET /.well-known/sentinel-gate`),
+/// pending-card catch-up (`GET /api/v1/events?status=pending`),
 /// and signed decision submission (`POST /api/v1/decisions`).
 /// Shares `SentinelTransport` with `PairingClient` to enforce HTTPS, reject all 3xx redirects
 /// (including with injected `URLSession` instances via a per-task delegate), strip query/fragment/
@@ -41,7 +49,7 @@ protocol GateDiscoveryAndDecisionClientProtocol {
 final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtocol {
     private let session: URLSession
     private let redirectDelegate = RejectRedirectsDelegate()
-    private let decoder = JSONDecoder()
+    private let decoder: JSONDecoder
     private let encoder = JSONEncoder()
 
     init(session: URLSession? = nil) {
@@ -50,6 +58,30 @@ final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtoc
         } else {
             self.session = SentinelTransport.makeEphemeralSession(delegate: redirectDelegate)
         }
+        self.decoder = Self.makeDecoder()
+    }
+
+    private static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let raw = try container.decode(String.self)
+            let fractional = ISO8601DateFormatter()
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = fractional.date(from: raw) {
+                return date
+            }
+            let standard = ISO8601DateFormatter()
+            standard.formatOptions = [.withInternetDateTime]
+            if let date = standard.date(from: raw) {
+                return date
+            }
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Invalid ISO-8601 date: \(raw)"
+            )
+        }
+        return decoder
     }
 
     static func validateBaseURL(_ raw: String) throws -> URL {
@@ -62,6 +94,28 @@ final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtoc
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        return try await perform(req, expectedStatusCodes: 200...200)
+    }
+
+    func fetchPendingEvents(
+        endpointRaw: String,
+        bearerToken: String? = nil
+    ) async throws -> [GateEvent] {
+        let baseURL = try Self.validateBaseURL(endpointRaw)
+        var components = URLComponents(
+            url: baseURL.appendingPathComponent("api/v1/events"),
+            resolvingAgainstBaseURL: false
+        )
+        components?.queryItems = [URLQueryItem(name: "status", value: EventStatus.pending.rawValue)]
+        guard let url = components?.url else {
+            throw PairingError.invalidEndpoint(endpointRaw)
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let bearerToken, !bearerToken.isEmpty {
+            req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
         return try await perform(req, expectedStatusCodes: 200...200)
     }
 

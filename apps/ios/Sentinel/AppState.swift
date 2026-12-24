@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import UIKit
 
 /// Persisted metadata for a paired Sentinel device enrollment.
 struct PairingRecord: Equatable {
@@ -70,6 +71,7 @@ final class AppState: ObservableObject {
     @Published private(set) var pairingState: PairingState = .unpaired
     @Published private(set) var passkeySession: PasskeySession?
     @Published private(set) var passkeyState: PasskeyAuthState = .notRegistered
+    @Published private(set) var apnsRegistrationState: APNsRegistrationState = .idle
 
     @Published var endpoint: String {
         didSet {
@@ -126,6 +128,7 @@ final class AppState: ObservableObject {
     let passkeySessionStore: PasskeySessionStoring
     let keyStore: DeviceKeyStoring
     let apnsService: APNsServiceProtocol
+    let gateClient: GateDiscoveryAndDecisionClientProtocol
     let decisionQueue: OfflineDecisionQueue
     private let userDefaults: UserDefaults
     private let demoSigningService: SigningServiceProtocol
@@ -212,7 +215,8 @@ final class AppState: ObservableObject {
         passkeyClient: PasskeyClientProtocol? = nil,
         passkeySessionStore: PasskeySessionStoring? = nil,
         keyStore: DeviceKeyStoring? = nil,
-        apnsService: APNsServiceProtocol = MockAPNsService(),
+        gateClient: GateDiscoveryAndDecisionClientProtocol = GateDiscoveryAndDecisionClient(),
+        apnsService: APNsServiceProtocol? = nil,
         decisionQueue: OfflineDecisionQueue = OfflineDecisionQueue(),
         userDefaults: UserDefaults = .standard,
         demoSigningService: SigningServiceProtocol? = nil,
@@ -235,7 +239,8 @@ final class AppState: ObservableObject {
             sessionStore: resolvedPasskeyStore,
             keyStore: resolvedKeyStore
         )
-        self.apnsService = apnsService
+        self.gateClient = gateClient
+        self.apnsService = apnsService ?? APNsService()
         self.decisionQueue = decisionQueue
         self.userDefaults = userDefaults
         let fallbackFlag = (resolvedSigning as? LocalAuthSigningService)?.allowUnavailableFallback ?? false
@@ -365,6 +370,16 @@ final class AppState: ObservableObject {
         }
         #endif
 
+        self.apnsRegistrationState = self.apnsService.registrationState
+        self.apnsService.onRegistrationStateChanged = { [weak self] newState in
+            Task { @MainActor in
+                self?.apnsRegistrationState = newState
+            }
+        }
+        self.apnsService.onSilentPushWakeup = { [weak self] in
+            guard let self else { return .noData }
+            return await self.refreshPendingEvents()
+        }
         self.apnsService.onOpenEvent = { [weak self] eventId in
             Task { @MainActor in
                 self?.openEvent(id: eventId)
@@ -518,6 +533,7 @@ final class AppState: ObservableObject {
             identityStatus.deviceLayerEnrolledKey = true
             identityStatus.deviceLayerTailnetConnected = true
             setStatusBanner("已完成配對：\(record.deviceId)", isError: false)
+            await syncAPNsTokenIfAvailable()
         } catch {
             guard profileGeneration == capturedGeneration else { return }
             // Fail-closed: do not persist a half-paired state on error.
@@ -617,6 +633,9 @@ final class AppState: ObservableObject {
             setStatusBanner(message, isError: true)
             return
         }
+
+        // Best-effort APNs token unregister before remote device revocation.
+        await apnsService.unregisterToken(endpointRaw: trimmedEndpoint, deviceId: existingDeviceId)
 
         // Attempt remote revoke; retain tombstone until server confirms revoked=true.
         let capturedGeneration = profileGeneration
@@ -890,6 +909,57 @@ final class AppState: ObservableObject {
             guard profileGeneration == capturedGeneration else { return }
             cardRenderRevision &+= 1
             setStatusBanner("簽署取消或失敗：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    /// Requests APNs permission and registration without blocking or failing foreground usage.
+    func registerForPushIfNeeded() async {
+        guard !isDemoMode else { return }
+        _ = await apnsService.registerForRemoteNotifications()
+        apnsRegistrationState = apnsService.registrationState
+        await syncAPNsTokenIfAvailable()
+    }
+
+    /// Uploads the registered APNs device token to the paired daemon if configured.
+    func syncAPNsTokenIfAvailable() async {
+        guard !isDemoMode,
+              let deviceId = activePairedDeviceId else { return }
+        let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEndpoint.isEmpty else { return }
+        await apnsService.syncToken(endpointRaw: trimmedEndpoint, deviceId: deviceId)
+        apnsRegistrationState = apnsService.registrationState
+    }
+
+    /// Single pending-events catch-up path shared by foreground refresh and silent APNs wake-up.
+    /// Zero approval decisions are ever performed here; fetched cards enter the exact same
+    /// detail-view, risk, Face ID, and Secure Enclave signing pipeline.
+    @discardableResult
+    func refreshPendingEvents() async -> UIBackgroundFetchResult {
+        guard !isDemoMode else { return .noData }
+        let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEndpoint.isEmpty else { return .noData }
+
+        let capturedGeneration = profileGeneration
+        let bearerToken = passkeySession?.sessionToken
+        do {
+            let fetched = try await gateClient.fetchPendingEvents(
+                endpointRaw: trimmedEndpoint,
+                bearerToken: bearerToken
+            )
+            guard profileGeneration == capturedGeneration else { return .noData }
+            let previousIds = Set(events.map(\.id))
+            let fetchedIds = Set(fetched.map(\.id))
+            let hasNewData = fetchedIds != previousIds
+            events = fetched
+            return hasNewData ? .newData : .noData
+        } catch let pairingError as PairingError {
+            guard profileGeneration == capturedGeneration else { return .failed }
+            if case .httpError(let statusCode, _, _) = pairingError, statusCode == 401 {
+                handleFeedSessionExpired()
+            }
+            return .failed
+        } catch {
+            return .failed
         }
     }
 

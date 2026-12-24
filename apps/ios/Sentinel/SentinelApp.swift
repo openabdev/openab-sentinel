@@ -10,14 +10,51 @@ enum SentinelShellPalette {
     static let secondaryText = Color.white.opacity(0.62)
 }
 
+/// Forwards UIKit APNs callbacks into `APNsServiceProtocol` without performing any
+/// decision/signing work inside the push handler.
+final class SentinelAppDelegate: NSObject, UIApplicationDelegate {
+    var apnsService: APNsServiceProtocol?
+
+    func application(
+        _ application: UIApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        apnsService?.didRegisterForRemoteNotifications(deviceToken: deviceToken)
+    }
+
+    func application(
+        _ application: UIApplication,
+        didFailToRegisterForRemoteNotificationsWithError error: Error
+    ) {
+        apnsService?.didFailToRegisterForRemoteNotifications(error: error)
+    }
+
+    func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        guard let apnsService else {
+            completionHandler(.noData)
+            return
+        }
+        apnsService.handleRemoteNotification(
+            userInfo: userInfo,
+            fetchCompletionHandler: completionHandler
+        )
+    }
+}
+
 @main
 struct SentinelApp: App {
+    @UIApplicationDelegateAdaptor(SentinelAppDelegate.self) private var appDelegate
     @StateObject private var appState: AppState
 
     init() {
         Self.configureDarkShellAppearance()
         let sharedKeyStore = DeviceKeyStore.defaultStore()
         let sharedPairingClient = PairingClient(keyStore: sharedKeyStore)
+        let resolvedAppState: AppState
         #if DEBUG && targetEnvironment(simulator)
         let allowFallback = ProcessInfo.processInfo.arguments.contains("--allow-biometrics-fallback")
         let signingService = LocalAuthSigningService(
@@ -25,19 +62,21 @@ struct SentinelApp: App {
             keyStore: sharedKeyStore,
             deviceId: "ios-simulator-preview"
         )
-        _appState = StateObject(wrappedValue: AppState(
+        resolvedAppState = AppState(
             signingService: signingService,
             pairingClient: sharedPairingClient,
             keyStore: sharedKeyStore
-        ))
+        )
         #else
         let signingService = LocalAuthSigningService(keyStore: sharedKeyStore)
-        _appState = StateObject(wrappedValue: AppState(
+        resolvedAppState = AppState(
             signingService: signingService,
             pairingClient: sharedPairingClient,
             keyStore: sharedKeyStore
-        ))
+        )
         #endif
+        _appState = StateObject(wrappedValue: resolvedAppState)
+        appDelegate.apnsService = resolvedAppState.apnsService
     }
 
     var body: some Scene {
@@ -51,6 +90,10 @@ struct SentinelApp: App {
             }
             .background(SentinelShellPalette.background.ignoresSafeArea())
             .preferredColorScheme(.dark)
+            .task {
+                appDelegate.apnsService = appState.apnsService
+                await appState.registerForPushIfNeeded()
+            }
         }
     }
 
