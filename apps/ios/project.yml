@@ -38,6 +38,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ttmuse.sentinel
         INFOPLIST_FILE: Sentinel/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Sentinel/Sentinel.entitlements
         GENERATE_INFOPLIST_FILE: NO
         TARGETED_DEVICE_FAMILY: "1"
         SUPPORTS_MACCATALYST: NO

@@ -57,10 +57,7 @@ struct LoginView: View {
                             case .notRegistered:
                                 await appState.registerPasskey()
                             case .credentialLost:
-                                appState.setStatusBanner(
-                                    PasskeyError.credentialLost("請先重新配對").localizedDescription,
-                                    isError: true
-                                )
+                                await appState.unpairDevice()
                             default:
                                 await appState.authenticateWithPasskey()
                             }

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import Sentinel
@@ -87,10 +88,13 @@ final class PasskeyServiceTests: XCTestCase {
         let authorizer = MockPasskeyAuthorizer()
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let expiry = ISO8601DateFormatter().string(from: now.addingTimeInterval(900))
+        let keyStore = SoftwareDeviceKeyStore(autoEnrollOnFirstAccess: true)
+        let keyInfo = try keyStore.loadExistingKeyInfo()
         let client = PasskeyClient(
             urlSession: makeMockSession(),
             authorizer: authorizer,
             sessionStore: store,
+            keyStore: keyStore,
             now: { now }
         )
 
@@ -104,6 +108,11 @@ final class PasskeyServiceTests: XCTestCase {
                 """
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
             case "/api/v1/passkey/register/complete":
+                if let body = req.httpBody,
+                   let decoded = try? JSONDecoder().decode(PasskeyRegisterCompleteRequest.self, from: body) {
+                    XCTAssertEqual(decoded.keyId, keyInfo.keyID)
+                    XCTAssertFalse(decoded.deviceSignatureDerB64.isEmpty)
+                }
                 let json = """
                 {"credential_id":"Y3JlZC10ZXN0LTAx","device_id":"dev_1","tailnet_identity":"alice@example.com","public_key_x963_b64":"BA==","sign_count":1,"registered_at":"2026-12-24T00:00:00Z"}
                 """
@@ -283,5 +292,75 @@ final class PasskeyServiceTests: XCTestCase {
         await appState.signDecision(request: SignDecisionRequest(eventId: "evt_1", decision: .approve))
         XCTAssertTrue(appState.decisionHistory.isEmpty, "Valid Passkey session alone must never sign a decision")
         XCTAssertTrue(appState.statusBannerIsError)
+    }
+
+    func testServerRPIdMismatchFailsClosed() async throws {
+        let store = InMemoryPasskeySessionStore()
+        let keyStore = SoftwareDeviceKeyStore(autoEnrollOnFirstAccess: true)
+        let client = PasskeyClient(
+            urlSession: makeMockSession(),
+            authorizer: MockPasskeyAuthorizer(),
+            sessionStore: store,
+            keyStore: keyStore
+        )
+
+        PasskeyMockURLProtocol.handler = { req in
+            let url = req.url!
+            let json = """
+            {"rp_id":"evil.example.com","device_id":"dev_1","challenge":"Y2hhbF9hdXRo","allow_credentials":["Y3JlZC10ZXN0LTAx"],"expires_at":"2099-01-01T00:00:00Z"}
+            """
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+        }
+
+        do {
+            _ = try await client.authenticatePasskey(
+                endpoint: "https://sentinel.tailnet.ts.net",
+                deviceId: "dev_1"
+            )
+            XCTFail("Expected rpIdMismatch error")
+        } catch let error as PasskeyError {
+            if case .rpIdMismatch = error {
+                // expected
+            } else {
+                XCTFail("Expected rpIdMismatch, got \(error)")
+            }
+        }
+    }
+
+    func testDeviceRevokedAndRateLimitedErrorMapping() async throws {
+        let store = InMemoryPasskeySessionStore()
+        let keyStore = SoftwareDeviceKeyStore(autoEnrollOnFirstAccess: true)
+        let client = PasskeyClient(
+            urlSession: makeMockSession(),
+            authorizer: MockPasskeyAuthorizer(),
+            sessionStore: store,
+            keyStore: keyStore
+        )
+
+        PasskeyMockURLProtocol.handler = { req in
+            let json = """
+            {"error":{"code":"device_revoked","message":"device revoked"}}
+            """
+            return (HTTPURLResponse(url: req.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+        }
+        do {
+            _ = try await client.authenticatePasskey(endpoint: "https://sentinel.tailnet.ts.net", deviceId: "dev_1")
+            XCTFail("Expected credentialLost")
+        } catch let error as PasskeyError {
+            XCTAssertEqual(error, .credentialLost("device_revoked"))
+        }
+
+        PasskeyMockURLProtocol.handler = { req in
+            let json = """
+            {"error":{"code":"rate_limited","message":"too many requests"}}
+            """
+            return (HTTPURLResponse(url: req.url!, statusCode: 429, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+        }
+        do {
+            _ = try await client.authenticatePasskey(endpoint: "https://sentinel.tailnet.ts.net", deviceId: "dev_1")
+            XCTFail("Expected rateLimited")
+        } catch let error as PasskeyError {
+            XCTAssertEqual(error, .rateLimited)
+        }
     }
 }

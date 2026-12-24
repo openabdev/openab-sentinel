@@ -8,8 +8,9 @@ use time::{Duration, OffsetDateTime};
 use tokio::sync::{broadcast, watch};
 
 use crate::crypto::{
-    canonical_decision_preimage, canonical_pairing_preimage, decode_x963_p256_public_key,
-    format_rfc3339, parse_rfc3339, validate_signed_at, verify_decision_signature,
+    canonical_decision_preimage, canonical_pairing_preimage, canonical_passkey_register_preimage,
+    decode_x963_p256_public_key, format_rfc3339, parse_rfc3339, validate_signed_at,
+    verify_decision_signature,
 };
 use crate::error::GateError;
 use crate::types::{
@@ -51,26 +52,59 @@ pub const MAX_PASSKEY_CREDENTIALS: usize = 1_024;
 /// Maximum number of active Passkey sessions retained in memory.
 pub const MAX_PASSKEY_SESSIONS: usize = 1_024;
 
+/// Maximum Passkey challenges a single device may request within the rate window.
+pub const MAX_PASSKEY_CHALLENGES_PER_DEVICE: usize = 5;
+
+/// Rate-limiting window for per-device Passkey challenge issuance (seconds).
+pub const PASSKEY_CHALLENGE_RATE_WINDOW_SECS: i64 = 60;
+
 /// Configuration for `GateStore`.
 #[derive(Clone, Debug)]
 pub struct GateConfig {
     pub rp_id: String,
     pub rp_name: String,
+    /// Exact expected WebAuthn `clientDataJSON.origin` (e.g. `https://sentinel.tailnet.ts.net`).
+    pub expected_origin: String,
+    /// Apple App ID (`<TEAM_ID>.<BUNDLE_ID>`) served in `/.well-known/apple-app-site-association`.
+    pub apple_app_id: String,
     pub server_public_key_b64: Option<String>,
     pub protocol_version: String,
     /// When `true` (default), `simulated: true` requests are rejected with `403`.
     pub production_mode: bool,
+    /// When `true`, disables the temporary v1 tailnet-only migration fallback for feed/WS
+    /// even before a device registers a Passkey credential.
+    pub require_passkey_session: bool,
 }
 
 impl GateConfig {
     pub fn new(rp_id: impl Into<String>, rp_name: impl Into<String>) -> Self {
+        let rp_id = rp_id.into();
+        let expected_origin = format!("https://{rp_id}");
         Self {
-            rp_id: rp_id.into(),
+            rp_id,
             rp_name: rp_name.into(),
+            expected_origin,
+            apple_app_id: "6LPQNY95AQ.com.ttmuse.sentinel".to_string(),
             server_public_key_b64: None,
-            protocol_version: "1".to_string(),
+            protocol_version: "2".to_string(),
             production_mode: true,
+            require_passkey_session: false,
         }
+    }
+
+    pub fn with_expected_origin(mut self, origin: impl Into<String>) -> Self {
+        self.expected_origin = origin.into();
+        self
+    }
+
+    pub fn with_apple_app_id(mut self, app_id: impl Into<String>) -> Self {
+        self.apple_app_id = app_id.into();
+        self
+    }
+
+    pub fn with_require_passkey_session(mut self, required: bool) -> Self {
+        self.require_passkey_session = required;
+        self
     }
 
     pub fn well_known(&self) -> WellKnownConfig {
@@ -150,6 +184,8 @@ struct StoreInner {
     /// Single-use WebAuthn challenges keyed by base64url challenge string.
     passkey_challenges: HashMap<String, PendingPasskeyChallenge>,
     passkey_challenge_order: VecDeque<String>,
+    /// Recent Passkey challenge issuance timestamps per `device_id` for rate limiting.
+    passkey_challenge_rates: HashMap<String, VecDeque<OffsetDateTime>>,
     /// Active short-lived session records keyed by SHA-256 hex digest of bearer token.
     sessions: HashMap<String, SessionRecord>,
     session_order: VecDeque<String>,
@@ -211,6 +247,7 @@ impl GateStore {
             passkey_credentials: HashMap::new(),
             passkey_challenges: HashMap::new(),
             passkey_challenge_order: VecDeque::new(),
+            passkey_challenge_rates: HashMap::new(),
             sessions: HashMap::new(),
             session_order: VecDeque::new(),
             audit_log: VecDeque::new(),
@@ -1118,6 +1155,20 @@ impl GateStore {
         let expires_at = now + Duration::seconds(PAIRING_CHALLENGE_TTL_SECS);
         let user_id = URL_SAFE_NO_PAD.encode(sha256_hex(norm_id.as_bytes()).as_bytes());
 
+        if let Err(err) = Self::check_and_record_challenge_rate(&mut guard, device_id, now) {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_register_options",
+                Some(&norm_id),
+                Some(device_id),
+                None,
+                None,
+                "rejected",
+                Some(err.code),
+            );
+            return Err(err);
+        }
         Self::insert_passkey_challenge(
             &mut guard,
             challenge.clone(),
@@ -1221,7 +1272,7 @@ impl GateStore {
             &req.client_data_json_b64,
             "webauthn.create",
             &req.challenge,
-            &self.config.rp_id,
+            &self.config.expected_origin,
         ) {
             Self::push_audit(
                 &mut guard,
@@ -1288,6 +1339,58 @@ impl GateStore {
             return Err(GateError::user_verification_required(
                 "WebAuthn registration requires both UP and UV flags",
             ));
+        }
+
+        // B11 trust root: verify enrolled device-key PoP over sentinel-gate-passkey-register-v1
+        // binding rp_id, tailnet_identity, device_id, key_id, challenge, and SHA-256(attestationObject).
+        let device_snapshot = match guard.devices.get(&req.device_id) {
+            Some(d) => (d.key_id.clone(), d.public_key_x963_b64.clone()),
+            None => {
+                return Err(GateError::unenrolled_device("device is not enrolled"));
+            }
+        };
+        if req.key_id != device_snapshot.0 {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_register",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("key_id_mismatch"),
+            );
+            return Err(GateError::key_id_mismatch(
+                "passkey registration key_id does not match enrolled device key_id",
+            ));
+        }
+        let attestation_sha256_hex = sha256_hex(&parsed.raw_attestation_bytes);
+        let pop_preimage = canonical_passkey_register_preimage(
+            &self.config.rp_id,
+            &norm_id,
+            &req.device_id,
+            &req.key_id,
+            &req.challenge,
+            &attestation_sha256_hex,
+        )?;
+        if let Err(err) = verify_decision_signature(
+            &device_snapshot.1,
+            pop_preimage.as_bytes(),
+            &req.device_signature_der_b64,
+        ) {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_register",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some(err.code),
+            );
+            return Err(err);
         }
 
         // Prevent silent credential overwrite.
@@ -1387,6 +1490,20 @@ impl GateStore {
         let challenge = URL_SAFE_NO_PAD.encode(buf);
         let expires_at = now + Duration::seconds(PAIRING_CHALLENGE_TTL_SECS);
 
+        if let Err(err) = Self::check_and_record_challenge_rate(&mut guard, device_id, now) {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_auth_options",
+                Some(&norm_id),
+                Some(device_id),
+                None,
+                None,
+                "rejected",
+                Some(err.code),
+            );
+            return Err(err);
+        }
         Self::insert_passkey_challenge(
             &mut guard,
             challenge.clone(),
@@ -1523,7 +1640,7 @@ impl GateStore {
             &req.client_data_json_b64,
             "webauthn.get",
             &req.challenge,
-            &self.config.rp_id,
+            &self.config.expected_origin,
         ) {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -1629,8 +1746,9 @@ impl GateStore {
             return Err(err);
         }
 
-        // Clone detection via sign counter regression.
-        // Reject whenever counter regresses or fails to advance from a non-zero value.
+        // Sign counter regression check.
+        // Note: Apple synced passkeys keep sign_count at 0 (0 -> 0 accepted by platform design);
+        // regression is only enforced when a non-zero counter is reported.
         if auth_data.sign_count < cred_snapshot.sign_count
             || (cred_snapshot.sign_count > 0 && auth_data.sign_count <= cred_snapshot.sign_count)
         {
@@ -1733,7 +1851,7 @@ impl GateStore {
             .values()
             .any(|c| c.device_id == device_id && c.tailnet_identity == norm_id);
 
-        if !has_passkey && session_token.is_none() {
+        if !self.config.require_passkey_session && !has_passkey && session_token.is_none() {
             return Ok((device_id, None));
         }
 
@@ -1850,6 +1968,32 @@ impl GateStore {
         if device.revoked {
             return Err(GateError::device_revoked("device has been revoked"));
         }
+        Ok(())
+    }
+
+    fn check_and_record_challenge_rate(
+        guard: &mut StoreInner,
+        device_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<(), GateError> {
+        let cutoff = now - Duration::seconds(PASSKEY_CHALLENGE_RATE_WINDOW_SECS);
+        let history = guard
+            .passkey_challenge_rates
+            .entry(device_id.to_string())
+            .or_default();
+        while let Some(&front) = history.front() {
+            if front < cutoff {
+                history.pop_front();
+            } else {
+                break;
+            }
+        }
+        if history.len() >= MAX_PASSKEY_CHALLENGES_PER_DEVICE {
+            return Err(GateError::rate_limited(format!(
+                "too many passkey challenge requests (max {MAX_PASSKEY_CHALLENGES_PER_DEVICE} per {PASSKEY_CHALLENGE_RATE_WINDOW_SECS}s)"
+            )));
+        }
+        history.push_back(now);
         Ok(())
     }
 

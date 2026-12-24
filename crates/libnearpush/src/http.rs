@@ -58,6 +58,10 @@ pub fn build_router(store: GateStore) -> Router {
     Router::new()
         .route("/", get(spa_index))
         .route("/.well-known/sentinel-gate", get(well_known))
+        .route(
+            "/.well-known/apple-app-site-association",
+            get(apple_app_site_association),
+        )
         .route("/api/v1/pairing/options", post(pairing_options))
         .route("/api/v1/pairing/complete", post(pairing_complete))
         .route(
@@ -97,6 +101,15 @@ async fn spa_index() -> Html<&'static str> {
 
 async fn well_known(State(store): State<GateStore>) -> impl IntoResponse {
     Json(store.config().well_known())
+}
+
+async fn apple_app_site_association(State(store): State<GateStore>) -> impl IntoResponse {
+    let app_id = store.config().apple_app_id.clone();
+    Json(json!({
+        "webcredentials": {
+            "apps": [app_id]
+        }
+    }))
 }
 
 async fn pairing_options(
@@ -190,19 +203,15 @@ async fn passkey_auth_complete(
     Ok((StatusCode::OK, Json(session)))
 }
 
-fn extract_bearer_token(headers: &HeaderMap, query_token: Option<&str>) -> Option<String> {
-    if let Some(raw) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-        if let Some(token) = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")) {
-            let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
+fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())?;
+    let token = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "))?;
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
-    query_token
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
 }
 
 async fn update_apns(
@@ -247,7 +256,6 @@ async fn revoke_device(
 struct EventsQuery {
     since: Option<u64>,
     status: Option<EventStatus>,
-    session_token: Option<String>,
 }
 
 async fn list_events(
@@ -259,7 +267,7 @@ async fn list_events(
     let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
     let Query(query) =
         query.map_err(|err| GateError::invalid_request(format!("invalid query params: {err}")))?;
-    let bearer = extract_bearer_token(&headers, query.session_token.as_deref());
+    let bearer = extract_bearer_token(&headers);
     let now = OffsetDateTime::now_utc();
     let (_device_id, _session_hash) =
         store.check_peer_feed_access_with_session(&peer.tailnet_identity, bearer.as_deref(), now)?;
@@ -274,7 +282,7 @@ async fn get_event(
     Path(event_id): Path<String>,
 ) -> Result<impl IntoResponse, GateError> {
     let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
-    let bearer = extract_bearer_token(&headers, None);
+    let bearer = extract_bearer_token(&headers);
     let now = OffsetDateTime::now_utc();
     let (_device_id, _session_hash) =
         store.check_peer_feed_access_with_session(&peer.tailnet_identity, bearer.as_deref(), now)?;
@@ -285,7 +293,6 @@ async fn get_event(
 #[derive(Deserialize)]
 struct StreamQuery {
     since: Option<u64>,
-    session_token: Option<String>,
 }
 
 async fn events_stream(
@@ -298,7 +305,7 @@ async fn events_stream(
     let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
     let Query(query) =
         query.map_err(|err| GateError::invalid_request(format!("invalid query params: {err}")))?;
-    let bearer = extract_bearer_token(&headers, query.session_token.as_deref());
+    let bearer = extract_bearer_token(&headers);
     let now = OffsetDateTime::now_utc();
     let (device_id, session_hash) =
         store.check_peer_feed_access_with_session(&peer.tailnet_identity, bearer.as_deref(), now)?;

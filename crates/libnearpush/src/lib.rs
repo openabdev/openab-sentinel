@@ -14,10 +14,10 @@ pub mod webauthn;
 
 pub use auth::{verify_whois_enforce, PeerIdentity};
 pub use crypto::{
-    canonical_decision_preimage, canonical_pairing_preimage, decode_x963_p256_public_key,
-    format_rfc3339, parse_rfc3339, validate_signed_at, verify_decision_signature,
-    CANONICAL_PAIRING_DOMAIN, CANONICAL_PREIMAGE_DOMAIN, MAX_CLOCK_SKEW_FUTURE_SECS,
-    MAX_CLOCK_SKEW_PAST_SECS,
+    canonical_decision_preimage, canonical_pairing_preimage, canonical_passkey_register_preimage,
+    decode_x963_p256_public_key, format_rfc3339, parse_rfc3339, validate_signed_at,
+    verify_decision_signature, CANONICAL_PAIRING_DOMAIN, CANONICAL_PASSKEY_REGISTER_DOMAIN,
+    CANONICAL_PREIMAGE_DOMAIN, MAX_CLOCK_SKEW_FUTURE_SECS, MAX_CLOCK_SKEW_PAST_SECS,
 };
 pub use error::GateError;
 pub use http::{
@@ -27,7 +27,8 @@ pub use http::{
 pub use store::{
     GateConfig, GateStore, PublishedEvent, WsPresenceGuard, BROADCAST_CAPACITY, MAX_AUDIT_RECORDS,
     MAX_DECISIONS, MAX_EVENTS, MAX_PASSKEY_CREDENTIALS, MAX_PASSKEY_SESSIONS,
-    MAX_PENDING_CHALLENGES, PAIRING_CHALLENGE_TTL_SECS, PASSKEY_SESSION_TTL_SECS,
+    MAX_PASSKEY_CHALLENGES_PER_DEVICE, MAX_PENDING_CHALLENGES, PAIRING_CHALLENGE_TTL_SECS,
+    PASSKEY_CHALLENGE_RATE_WINDOW_SECS, PASSKEY_SESSION_TTL_SECS,
 };
 pub use types::{
     AuditRecord, DecisionKind, DecisionOutcome, DeviceProfile, EventStatus, GateEvent,

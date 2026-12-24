@@ -158,7 +158,8 @@ final class AppState: ObservableObject {
         self.passkeySessionStore = resolvedPasskeyStore
         self.passkeyClient = passkeyClient ?? PasskeyClient(
             authorizer: ASAuthorizationPasskeyAuthorizer(),
-            sessionStore: resolvedPasskeyStore
+            sessionStore: resolvedPasskeyStore,
+            keyStore: resolvedKeyStore
         )
         self.apnsService = apnsService
         self.decisionQueue = decisionQueue

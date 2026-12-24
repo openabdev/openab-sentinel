@@ -151,6 +151,10 @@ impl GateError {
         Self::new(StatusCode::UNAUTHORIZED, "session_expired", message)
     }
 
+    pub fn rate_limited(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", message)
+    }
+
     pub fn internal_error(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", message)
     }

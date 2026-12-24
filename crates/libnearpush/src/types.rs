@@ -227,9 +227,14 @@ pub struct PasskeyRegisterOptionsResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasskeyRegisterCompleteRequest {
     pub device_id: String,
+    /// Enrolled device key ID used to sign the `sentinel-gate-passkey-register-v1` PoP.
+    pub key_id: String,
     pub challenge: String,
     pub client_data_json_b64: String,
     pub attestation_object_b64: String,
+    /// ECDSA-P256-SHA256 ASN.1 DER signature (Base64) from the enrolled device key over
+    /// `canonical_passkey_register_preimage`.
+    pub device_signature_der_b64: String,
 }
 
 /// Public Passkey credential record stored on the daemon (public key + sign counter only).

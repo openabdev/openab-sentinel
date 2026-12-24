@@ -17,6 +17,9 @@ pub const CANONICAL_PREIMAGE_DOMAIN: &str = "sentinel-gate-decision-v1";
 /// Domain separation prefix for the pairing proof-of-possession preimage.
 pub const CANONICAL_PAIRING_DOMAIN: &str = "sentinel-gate-pairing-v1";
 
+/// Domain separation prefix for Passkey registration device-key PoP preimage.
+pub const CANONICAL_PASSKEY_REGISTER_DOMAIN: &str = "sentinel-gate-passkey-register-v1";
+
 /// Maximum allowed clock skew into the future for `signed_at` (seconds).
 pub const MAX_CLOCK_SKEW_FUTURE_SECS: i64 = 60;
 
@@ -97,6 +100,38 @@ pub fn canonical_pairing_preimage(
 
     Ok(format!(
         "{CANONICAL_PAIRING_DOMAIN}\n{rp_id}\n{tailnet_identity}\n{device_id}\n{key_id}\n{challenge}\n"
+    ))
+}
+
+/// Builds the domain-separated UTF-8 preimage binding WebAuthn Passkey registration
+/// to the enrolled Secure Enclave device key (`sentinel-gate-passkey-register-v1`):
+///
+/// ```text
+/// sentinel-gate-passkey-register-v1\n
+/// {rp_id}\n
+/// {tailnet_identity}\n
+/// {device_id}\n
+/// {key_id}\n
+/// {challenge}\n
+/// {attestation_object_sha256_hex}\n
+/// ```
+pub fn canonical_passkey_register_preimage(
+    rp_id: &str,
+    tailnet_identity: &str,
+    device_id: &str,
+    key_id: &str,
+    challenge: &str,
+    attestation_object_sha256_hex: &str,
+) -> Result<String, GateError> {
+    validate_preimage_field("rp_id", rp_id)?;
+    validate_preimage_field("tailnet_identity", tailnet_identity)?;
+    validate_preimage_field("device_id", device_id)?;
+    validate_preimage_field("key_id", key_id)?;
+    validate_preimage_field("challenge", challenge)?;
+    validate_preimage_field("attestation_object_sha256_hex", attestation_object_sha256_hex)?;
+
+    Ok(format!(
+        "{CANONICAL_PASSKEY_REGISTER_DOMAIN}\n{rp_id}\n{tailnet_identity}\n{device_id}\n{key_id}\n{challenge}\n{attestation_object_sha256_hex}\n"
     ))
 }
 
