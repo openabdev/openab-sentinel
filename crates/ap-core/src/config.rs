@@ -3414,6 +3414,20 @@ enrichment_token_file = "/etc/ap/github-readonly-token"
     }
 
     #[test]
+    fn github_pilot_example_policy_validates_both_dry_run_and_enforced() {
+        let dry_run_text = include_str!("../../../deploy/muse/github-pilot-policy.example.toml")
+            .replace("<64-lowercase-hex-sha256-of-apk-caller-key>", H64);
+        let dry_cfg =
+            load(&dry_run_text).expect("github pilot example must validate with dry_run = true");
+        assert!(dry_cfg.routes.iter().all(|r| r.dry_run));
+
+        let enforced_text = dry_run_text.replace("dry_run = true", "dry_run = false");
+        let enforced_cfg = load(&enforced_text)
+            .expect("github pilot example must validate when dry_run = false (Stage 2/3)");
+        assert!(enforced_cfg.routes.iter().all(|r| !r.dry_run));
+    }
+
+    #[test]
     fn trailing_double_star_path_pattern_validation() {
         let ok = r#"
 version = 1

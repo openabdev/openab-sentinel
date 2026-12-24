@@ -37,15 +37,22 @@ dry_run = true
 # Optional proxy-owned read-only token file (mode 0600) for PR title/author/CI enrichment:
 # enrichment_token_file = "/etc/ap/github-readonly-token"
 
-# Default allow for read/non-merge GitHub API calls.
+# Default allow for non-PUT GitHub API calls (GET/POST/PATCH/DELETE).
+# PUT is intentionally excluded here because `crates/ap-core/src/config.rs` rejects any
+# `allow` grant that overlaps a non-predicate `hold` grant (`PUT /repos/*/*/pulls/*/merge`)
+# once `dry_run = false`. Add explicit non-overlapping `PUT` `path_patterns` if needed.
+# Note: GraphQL `mergePullRequest` is predicate-scoped (`graphql_mutations`), so it safely
+# coexists with the `POST /` allow grant.
 [[grant]]
 identity = "muse-github-pilot"
 route = "github"
-methods = ["GET", "POST", "PUT", "PATCH", "DELETE"]
+methods = ["GET", "POST", "PATCH", "DELETE"]
 paths = ["/"]
 decision = "allow"
 
 # Hold REST PR merges until signed approval from paired Sentinel iOS device.
+# For Stage 2 zero-production-impact testing, replace the wildcard pattern with a
+# scratch-repo pattern (see docs/runbooks/github-pilot-stages.md).
 [[grant]]
 identity = "muse-github-pilot"
 route = "github"

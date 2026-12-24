@@ -73,6 +73,14 @@ enum DecisionKind: String, Codable, Equatable, CaseIterable {
     case deny = "deny"
 }
 
+/// Lifecycle status of a `GateEvent` matching frozen `libnearpush::types::EventStatus`.
+enum EventStatus: String, Codable, Equatable, CaseIterable {
+    case pending
+    case approved
+    case denied
+    case expired
+}
+
 /// Theme IDs owned by `libnearpush`; native shell only stores and forwards the ID.
 enum ThemeID: String, Codable, Equatable, CaseIterable, Identifiable {
     case styleA = "style-a"
@@ -178,16 +186,24 @@ enum ConnectionMode: String, Codable, Equatable, CaseIterable, Identifiable {
     }
 }
 
-/// Well-known configuration fetched during user-configured endpoint pairing.
+/// Response body for `GET /.well-known/sentinel-gate` matching frozen `libnearpush::types::WellKnownConfig`.
 struct WellKnownConfig: Codable, Equatable {
-    let rpID: String
-    let serverPublicKey: String
-    let capabilities: [String]
+    let protocolVersion: String
+    let rpId: String
+    let rpName: String
+    let serverPublicKeyB64: String?
+    let supportedModes: [String]
+    let defaultTheme: String
+    let authExtensions: [String]
 
     enum CodingKeys: String, CodingKey {
-        case rpID = "rp_id"
-        case serverPublicKey = "server_public_key"
-        case capabilities
+        case protocolVersion = "protocol_version"
+        case rpId = "rp_id"
+        case rpName = "rp_name"
+        case serverPublicKeyB64 = "server_public_key_b64"
+        case supportedModes = "supported_modes"
+        case defaultTheme = "default_theme"
+        case authExtensions = "auth_extensions"
     }
 }
 
