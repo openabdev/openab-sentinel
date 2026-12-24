@@ -128,7 +128,10 @@ pub fn canonical_passkey_register_preimage(
     validate_preimage_field("device_id", device_id)?;
     validate_preimage_field("key_id", key_id)?;
     validate_preimage_field("challenge", challenge)?;
-    validate_preimage_field("attestation_object_sha256_hex", attestation_object_sha256_hex)?;
+    validate_preimage_field(
+        "attestation_object_sha256_hex",
+        attestation_object_sha256_hex,
+    )?;
 
     Ok(format!(
         "{CANONICAL_PASSKEY_REGISTER_DOMAIN}\n{rp_id}\n{tailnet_identity}\n{device_id}\n{key_id}\n{challenge}\n{attestation_object_sha256_hex}\n"

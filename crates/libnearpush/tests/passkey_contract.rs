@@ -422,11 +422,8 @@ async fn passkey_register_auth_and_feed_session_lifecycle() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let auth_challenge = auth_opts["challenge"].as_str().unwrap().to_string();
-    let (auth_cd_b64, auth_cd_raw) = build_client_data_b64(
-        "webauthn.get",
-        &auth_challenge,
-        &format!("https://{RP_ID}"),
-    );
+    let (auth_cd_b64, auth_cd_raw) =
+        build_client_data_b64("webauthn.get", &auth_challenge, &format!("https://{RP_ID}"));
     let auth_data_raw = build_auth_data_raw(RP_ID, AUTH_FLAG_UP | AUTH_FLAG_UV, 0);
     let sig_b64 = sign_assertion(&pk_kp, &auth_data_raw, &auth_cd_raw);
 

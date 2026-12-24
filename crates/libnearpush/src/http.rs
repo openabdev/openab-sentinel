@@ -74,7 +74,10 @@ pub fn build_router(store: GateStore) -> Router {
         )
         .route("/api/v1/passkey/auth/options", post(passkey_auth_options))
         .route("/api/v1/passkey/auth/complete", post(passkey_auth_complete))
-        .route("/api/v1/devices/{device_id}/apns", patch(update_apns))
+        .route(
+            "/api/v1/devices/{device_id}/apns",
+            patch(update_apns).delete(delete_apns),
+        )
         .route("/api/v1/devices/{device_id}", delete(revoke_device))
         .route("/api/v1/events/stream", get(events_stream))
         .route("/api/v1/events", get(list_events))
@@ -193,19 +196,19 @@ async fn passkey_auth_complete(
     body: Body,
 ) -> Result<impl IntoResponse, GateError> {
     let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
-    let req: PasskeyAuthCompleteRequest =
-        read_json_body(body, PASSKEY_COMPLETE_MAX_BYTES).await?;
-    let session = store.complete_passkey_auth(
-        &req,
-        &peer.tailnet_identity,
-        OffsetDateTime::now_utc(),
-    )?;
+    let req: PasskeyAuthCompleteRequest = read_json_body(body, PASSKEY_COMPLETE_MAX_BYTES).await?;
+    let session =
+        store.complete_passkey_auth(&req, &peer.tailnet_identity, OffsetDateTime::now_utc())?;
     Ok((StatusCode::OK, Json(session)))
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())?;
-    let token = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "))?;
+    let raw = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())?;
+    let token = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))?;
     let trimmed = token.trim();
     if trimmed.is_empty() {
         None
@@ -227,6 +230,20 @@ async fn update_apns(
         &peer.tailnet_identity,
         req.apns_token,
         req.apns_environment,
+        OffsetDateTime::now_utc(),
+    )?;
+    Ok((StatusCode::OK, Json(updated)))
+}
+
+async fn delete_apns(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    Path(device_id): Path<String>,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let updated = store.clear_apns(
+        &device_id,
+        &peer.tailnet_identity,
         OffsetDateTime::now_utc(),
     )?;
     Ok((StatusCode::OK, Json(updated)))
@@ -269,8 +286,11 @@ async fn list_events(
         query.map_err(|err| GateError::invalid_request(format!("invalid query params: {err}")))?;
     let bearer = extract_bearer_token(&headers);
     let now = OffsetDateTime::now_utc();
-    let (_device_id, _session_hash) =
-        store.check_peer_feed_access_with_session(&peer.tailnet_identity, bearer.as_deref(), now)?;
+    let (_device_id, _session_hash) = store.check_peer_feed_access_with_session(
+        &peer.tailnet_identity,
+        bearer.as_deref(),
+        now,
+    )?;
     let events = store.list_events(query.since, query.status, now);
     Ok((StatusCode::OK, Json(events)))
 }
@@ -284,8 +304,11 @@ async fn get_event(
     let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
     let bearer = extract_bearer_token(&headers);
     let now = OffsetDateTime::now_utc();
-    let (_device_id, _session_hash) =
-        store.check_peer_feed_access_with_session(&peer.tailnet_identity, bearer.as_deref(), now)?;
+    let (_device_id, _session_hash) = store.check_peer_feed_access_with_session(
+        &peer.tailnet_identity,
+        bearer.as_deref(),
+        now,
+    )?;
     let event = store.get_event(&event_id, now)?;
     Ok((StatusCode::OK, Json(event)))
 }
@@ -307,8 +330,11 @@ async fn events_stream(
         query.map_err(|err| GateError::invalid_request(format!("invalid query params: {err}")))?;
     let bearer = extract_bearer_token(&headers);
     let now = OffsetDateTime::now_utc();
-    let (device_id, session_hash) =
-        store.check_peer_feed_access_with_session(&peer.tailnet_identity, bearer.as_deref(), now)?;
+    let (device_id, session_hash) = store.check_peer_feed_access_with_session(
+        &peer.tailnet_identity,
+        bearer.as_deref(),
+        now,
+    )?;
     let since = query.since;
     Ok(ws.on_upgrade(move |socket| handle_ws(socket, store, device_id, session_hash, since)))
 }

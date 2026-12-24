@@ -842,6 +842,7 @@ dependencies = [
  "http",
  "http-body-util",
  "oab-tailnet-identity",
+ "reqwest",
  "ring",
  "serde",
  "serde_json",

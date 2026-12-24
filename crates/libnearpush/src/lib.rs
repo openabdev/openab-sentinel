@@ -4,6 +4,7 @@
 //! `openabdev/openab-sentinel#135`, `Refs #126`) and the versioned Passkey owner-presence
 //! + short-lived feed session extension (`openabdev/openab-sentinel#147`).
 
+pub mod apns;
 pub mod auth;
 pub mod crypto;
 pub mod error;
@@ -12,6 +13,13 @@ pub mod store;
 pub mod types;
 pub mod webauthn;
 
+pub use apns::{
+    truncate_collapse_id, validate_apns_environment, validate_apns_token, ApnsClient, ApnsConfig,
+    ApnsDispatcher, ApnsEnvironment, ApnsJwtSigner, ApnsSendOutcome, ApnsWakeupPayload,
+    ApsWakeupBody, APNS_COLLAPSE_ID_MAX_BYTES, APNS_JWT_REFRESH_SECS, APNS_PRODUCTION_ENDPOINT,
+    APNS_SANDBOX_ENDPOINT, APNS_TOKEN_MAX_LEN, APNS_TOKEN_MIN_LEN, DEFAULT_BASE_BACKOFF,
+    DEFAULT_MAX_RETRIES, DEFAULT_REQUEST_TIMEOUT,
+};
 pub use auth::{verify_whois_enforce, PeerIdentity};
 pub use crypto::{
     canonical_decision_preimage, canonical_pairing_preimage, canonical_passkey_register_preimage,
@@ -26,8 +34,8 @@ pub use http::{
 };
 pub use store::{
     GateConfig, GateStore, PublishedEvent, WsPresenceGuard, BROADCAST_CAPACITY, MAX_AUDIT_RECORDS,
-    MAX_DECISIONS, MAX_EVENTS, MAX_PASSKEY_CREDENTIALS, MAX_PASSKEY_SESSIONS,
-    MAX_PASSKEY_CHALLENGES_PER_DEVICE, MAX_PENDING_CHALLENGES, PAIRING_CHALLENGE_TTL_SECS,
+    MAX_DECISIONS, MAX_EVENTS, MAX_PASSKEY_CHALLENGES_PER_DEVICE, MAX_PASSKEY_CREDENTIALS,
+    MAX_PASSKEY_SESSIONS, MAX_PENDING_CHALLENGES, PAIRING_CHALLENGE_TTL_SECS,
     PASSKEY_CHALLENGE_RATE_WINDOW_SECS, PASSKEY_SESSION_TTL_SECS,
 };
 pub use types::{
