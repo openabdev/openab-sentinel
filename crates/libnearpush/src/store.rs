@@ -7,6 +7,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use time::{Duration, OffsetDateTime};
 use tokio::sync::{broadcast, watch};
 
+use crate::apns::{validate_apns_environment, validate_apns_token};
 use crate::crypto::{
     canonical_decision_preimage, canonical_pairing_preimage, canonical_passkey_register_preimage,
     decode_x963_p256_public_key, format_rfc3339, parse_rfc3339, validate_signed_at,
@@ -358,6 +359,16 @@ impl GateStore {
         // Validate uncompressed X9.63 P-256 public key AND curve membership.
         decode_x963_p256_public_key(&req.public_key_x963_b64)?;
 
+        // Validate optional APNs fields with the same rules as PATCH /apns.
+        let validated_apns_token = match req.apns_token.as_deref() {
+            Some(tok) => Some(validate_apns_token(tok)?),
+            None => None,
+        };
+        let validated_apns_env = match req.apns_environment.as_deref() {
+            Some(env) => Some(validate_apns_environment(env)?),
+            None => None,
+        };
+
         let preimage = canonical_pairing_preimage(
             &self.config.rp_id,
             &norm_id,
@@ -473,8 +484,8 @@ impl GateStore {
             key_id: req.key_id.clone(),
             public_key_x963_b64: req.public_key_x963_b64.trim().to_string(),
             passkey_credential_id: req.passkey_credential_id.clone(),
-            apns_token: req.apns_token.clone(),
-            apns_environment: req.apns_environment.clone(),
+            apns_token: validated_apns_token,
+            apns_environment: validated_apns_env,
             enrolled_at: format_rfc3339(now),
             revoked: false,
         };
@@ -520,9 +531,14 @@ impl GateStore {
         if device.revoked {
             return Err(GateError::device_revoked("device has been revoked"));
         }
-        device.apns_token = Some(apns_token);
-        if apns_environment.is_some() {
-            device.apns_environment = apns_environment;
+        let validated_token = validate_apns_token(&apns_token)?;
+        let validated_env = match apns_environment {
+            Some(env) => Some(validate_apns_environment(&env)?),
+            None => None,
+        };
+        device.apns_token = Some(validated_token);
+        if validated_env.is_some() {
+            device.apns_environment = validated_env;
         }
         let updated = device.clone();
         Self::push_audit(
@@ -537,6 +553,107 @@ impl GateStore {
             None,
         );
         Ok(updated)
+    }
+
+    /// Unregisters the APNs device token for `device_id` (owner-authenticated).
+    pub fn clear_apns(
+        &self,
+        device_id: &str,
+        tailnet_identity: &str,
+        now: OffsetDateTime,
+    ) -> Result<DeviceProfile, GateError> {
+        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        let Some(device) = guard.devices.get_mut(device_id) else {
+            return Err(GateError::device_not_found(format!(
+                "device '{device_id}' not found"
+            )));
+        };
+        if device.tailnet_identity != norm_id {
+            return Err(GateError::device_identity_mismatch(
+                "authenticated peer does not own this device",
+            ));
+        }
+        if device.revoked {
+            return Err(GateError::device_revoked("device has been revoked"));
+        }
+        device.apns_token = None;
+        device.apns_environment = None;
+        let updated = device.clone();
+        Self::push_audit(
+            &mut guard,
+            now,
+            "apns_unregister",
+            Some(&norm_id),
+            Some(device_id),
+            None,
+            None,
+            "accepted",
+            None,
+        );
+        Ok(updated)
+    }
+
+    /// Removes `failing_token` from `device_id` only if it still matches the currently
+    /// stored token (prevents clobbering a concurrent token rotation).
+    ///
+    /// Returns `true` if a token was removed. Never logs the raw token.
+    pub fn invalidate_apns_token(
+        &self,
+        device_id: &str,
+        failing_token: &str,
+        now: OffsetDateTime,
+    ) -> bool {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        let Some(device) = guard.devices.get_mut(device_id) else {
+            return false;
+        };
+        let matches = device
+            .apns_token
+            .as_deref()
+            .map(|t| t.eq_ignore_ascii_case(failing_token))
+            .unwrap_or(false);
+        if !matches {
+            return false;
+        }
+        device.apns_token = None;
+        let tailnet_identity = device.tailnet_identity.clone();
+        Self::push_audit(
+            &mut guard,
+            now,
+            "apns_invalidated",
+            Some(&tailnet_identity),
+            Some(device_id),
+            None,
+            None,
+            "removed",
+            Some("apns_unregistered"),
+        );
+        true
+    }
+
+    /// Records an APNs push dispatch outcome in the bounded audit log (never logs tokens).
+    pub fn record_apns_audit(
+        &self,
+        now: OffsetDateTime,
+        tailnet_identity: &str,
+        device_id: &str,
+        event_id: &str,
+        outcome: &str,
+        reason: Option<&str>,
+    ) {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        Self::push_audit(
+            &mut guard,
+            now,
+            "apns_push",
+            Some(tailnet_identity),
+            Some(device_id),
+            Some(event_id),
+            None,
+            outcome,
+            reason,
+        );
     }
 
     pub fn revoke_device(
@@ -1245,7 +1362,9 @@ impl GateStore {
                 "passkey registration challenge missing or already used",
             ));
         };
-        guard.passkey_challenge_order.retain(|k| k != &req.challenge);
+        guard
+            .passkey_challenge_order
+            .retain(|k| k != &req.challenge);
         if pending.purpose != PasskeyChallengePurpose::Register
             || pending.device_id != req.device_id
             || pending.tailnet_identity != norm_id
@@ -1579,7 +1698,9 @@ impl GateStore {
                 "passkey auth challenge missing or already used",
             ));
         };
-        guard.passkey_challenge_order.retain(|k| k != &req.challenge);
+        guard
+            .passkey_challenge_order
+            .retain(|k| k != &req.challenge);
         if pending.purpose != PasskeyChallengePurpose::Auth
             || pending.device_id != req.device_id
             || pending.tailnet_identity != norm_id
@@ -1614,9 +1735,7 @@ impl GateStore {
                 "rejected",
                 Some("unknown_credential"),
             );
-            return Err(GateError::unknown_credential(
-                "unknown passkey credential",
-            ));
+            return Err(GateError::unknown_credential("unknown passkey credential"));
         };
         if cred_snapshot.device_id != req.device_id || cred_snapshot.tailnet_identity != norm_id {
             Self::push_audit(
