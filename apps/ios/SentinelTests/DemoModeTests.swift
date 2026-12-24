@@ -385,8 +385,12 @@ private final class GatedPairingClient: PairingClientProtocol {
     private var startedContinuation: CheckedContinuation<Void, Never>?
     private var releaseContinuation: CheckedContinuation<PairingResult, Error>?
     private var pendingResult: PairingResult?
+    private var revokeStartedContinuation: CheckedContinuation<Void, Never>?
+    private var revokeReleaseContinuation: CheckedContinuation<Void, Error>?
+    private var pendingRevokeResult: Result<Void, Error>?
     private let lock = NSLock()
     private var hasStarted = false
+    private var hasRevokeStarted = false
 
     func waitUntilStarted() async {
         await withCheckedContinuation { continuation in
@@ -409,6 +413,31 @@ private final class GatedPairingClient: PairingClientProtocol {
             cont.resume(returning: result)
         } else {
             pendingResult = result
+            lock.unlock()
+        }
+    }
+
+    func waitUntilRevokeStarted() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if hasRevokeStarted {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                revokeStartedContinuation = continuation
+                lock.unlock()
+            }
+        }
+    }
+
+    func releaseRevoke(with result: Result<Void, Error>) {
+        lock.lock()
+        if let cont = revokeReleaseContinuation {
+            revokeReleaseContinuation = nil
+            lock.unlock()
+            cont.resume(with: result)
+        } else {
+            pendingRevokeResult = result
             lock.unlock()
         }
     }
@@ -440,7 +469,26 @@ private final class GatedPairingClient: PairingClientProtocol {
         }
     }
 
-    func revokeDevice(endpoint: String, deviceId: String) async throws {}
+    func revokeDevice(endpoint: String, deviceId: String) async throws {
+        lock.lock()
+        hasRevokeStarted = true
+        let started = revokeStartedContinuation
+        revokeStartedContinuation = nil
+        lock.unlock()
+        started?.resume()
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            lock.lock()
+            if let ready = pendingRevokeResult {
+                pendingRevokeResult = nil
+                lock.unlock()
+                continuation.resume(with: ready)
+            } else {
+                revokeReleaseContinuation = continuation
+                lock.unlock()
+            }
+        }
+    }
 }
 
 final class DemoModeRound1IsolationTests: XCTestCase {
@@ -601,10 +649,11 @@ final class DemoModeRound1IsolationTests: XCTestCase {
         }
         await gatedPairing.waitUntilStarted()
 
-        // Enter Demo Mode mid-pairing!
+        // Option (a): enterDemoMode() MUST be refused while pairDevice is in flight.
+        XCTAssertTrue(state.isPairingMutationInFlight)
         state.enterDemoMode()
-        XCTAssertTrue(state.isDemoMode)
-        XCTAssertTrue(state.pairingClient is DemoPairingClient, "Demo Mode pairingClient must strictly be DemoPairingClient")
+        XCTAssertFalse(state.isDemoMode, "enterDemoMode must be blocked while pairDevice is in flight")
+        XCTAssertTrue(state.statusBannerIsError)
 
         let profile = EnrolledDeviceProfile(
             deviceId: "dev_real_99",
@@ -626,11 +675,124 @@ final class DemoModeRound1IsolationTests: XCTestCase {
         ))
         await task.value
 
-        XCTAssertEqual(state.pairingState, .unpaired, "In-flight pair completion must NOT mutate Demo pairingState")
-        XCTAssertEqual(state.endpoint, "")
+        XCTAssertFalse(state.isPairingMutationInFlight)
+        XCTAssertEqual(state.activePairedDeviceId, "dev_real_99", "Real pairing metadata must be fully persisted")
+        XCTAssertEqual(realDefaults.string(forKey: "sentinel.paired_device_id"), "dev_real_99")
+        XCTAssertEqual(realDefaults.string(forKey: "sentinel.paired_key_id"), "pk_99")
+        XCTAssertEqual(realDefaults.string(forKey: "sentinel.paired_rp_id"), "sentinel.example.ts.net")
+
+        // Once pairDevice finishes, entering Demo Mode works normally.
+        state.enterDemoMode()
+        XCTAssertTrue(state.isDemoMode)
         XCTAssertNil(state.activePairedDeviceId)
-        XCTAssertFalse(state.canUnpair)
-        XCTAssertNil(realDefaults.string(forKey: "sentinel.paired_device_id"), "Stale pair must not persist into real defaults")
+    }
+
+    @MainActor
+    func testInFlightUnpairDeviceBlocksEnterDemoModeOnSuccessAndFailure() async throws {
+        // --- Path 1: revoke succeeds ---
+        do {
+            let realSuite = "com.ttmuse.sentinel.tests.r2-unpair-ok-\(UUID().uuidString)"
+            let realDefaults = try XCTUnwrap(UserDefaults(suiteName: realSuite))
+            defer { realDefaults.removePersistentDomain(forName: realSuite) }
+
+            let keyStore = SoftwareDeviceKeyStore()
+            let keyInfo = try keyStore.enrollNewKey()
+            realDefaults.set("https://sentinel.example.ts.net", forKey: "sentinel.endpoint")
+            realDefaults.set("dev_real_ok", forKey: "sentinel.paired_device_id")
+            realDefaults.set("sentinel.example.ts.net", forKey: "sentinel.paired_rp_id")
+            realDefaults.set(keyInfo.keyID, forKey: "sentinel.paired_key_id")
+            realDefaults.set(Date(timeIntervalSince1970: 1_700_000_000).timeIntervalSince1970, forKey: "sentinel.paired_at")
+
+            let tempQueue = FileManager.default.temporaryDirectory.appendingPathComponent("r2-unpair-ok-\(UUID().uuidString).json")
+            defer { try? FileManager.default.removeItem(at: tempQueue) }
+
+            let gatedPairing = GatedPairingClient()
+            let state = AppState(
+                signingService: LocalAuthSigningService(
+                    allowUnavailableFallback: true,
+                    keyStore: keyStore,
+                    rpId: "sentinel.example.ts.net",
+                    deviceId: "dev_real_ok",
+                    expectedKeyId: keyInfo.keyID
+                ),
+                pairingClient: gatedPairing,
+                keyStore: keyStore,
+                decisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+                userDefaults: realDefaults,
+                demoDecisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+                demoPreferences: InMemoryPreferencesStore()
+            )
+            XCTAssertEqual(state.activePairedDeviceId, "dev_real_ok")
+
+            let task = Task { await state.unpairDevice() }
+            await gatedPairing.waitUntilRevokeStarted()
+
+            XCTAssertTrue(state.isPairingMutationInFlight)
+            state.enterDemoMode()
+            XCTAssertFalse(state.isDemoMode, "enterDemoMode must be blocked while unpairDevice is in flight (success path)")
+
+            gatedPairing.releaseRevoke(with: .success(()))
+            await task.value
+
+            XCTAssertFalse(state.isPairingMutationInFlight)
+            XCTAssertEqual(state.pairingState, .unpaired)
+            XCTAssertNil(state.activePairedDeviceId)
+            XCTAssertNil(keyStore.peekExistingKeyInfo(), "Real local key must be deleted after unpair")
+            XCTAssertNil(realDefaults.string(forKey: "sentinel.paired_device_id"))
+            XCTAssertFalse(realDefaults.bool(forKey: "sentinel.pending_revoke"))
+        }
+
+        // --- Path 2: revoke fails (pendingRevoke tombstone preserved) ---
+        do {
+            let realSuite = "com.ttmuse.sentinel.tests.r2-unpair-fail-\(UUID().uuidString)"
+            let realDefaults = try XCTUnwrap(UserDefaults(suiteName: realSuite))
+            defer { realDefaults.removePersistentDomain(forName: realSuite) }
+
+            let keyStore = SoftwareDeviceKeyStore()
+            let keyInfo = try keyStore.enrollNewKey()
+            realDefaults.set("https://sentinel.example.ts.net", forKey: "sentinel.endpoint")
+            realDefaults.set("dev_real_fail", forKey: "sentinel.paired_device_id")
+            realDefaults.set("sentinel.example.ts.net", forKey: "sentinel.paired_rp_id")
+            realDefaults.set(keyInfo.keyID, forKey: "sentinel.paired_key_id")
+            realDefaults.set(Date(timeIntervalSince1970: 1_700_000_000).timeIntervalSince1970, forKey: "sentinel.paired_at")
+
+            let tempQueue = FileManager.default.temporaryDirectory.appendingPathComponent("r2-unpair-fail-\(UUID().uuidString).json")
+            defer { try? FileManager.default.removeItem(at: tempQueue) }
+
+            let gatedPairing = GatedPairingClient()
+            let state = AppState(
+                signingService: LocalAuthSigningService(
+                    allowUnavailableFallback: true,
+                    keyStore: keyStore,
+                    rpId: "sentinel.example.ts.net",
+                    deviceId: "dev_real_fail",
+                    expectedKeyId: keyInfo.keyID
+                ),
+                pairingClient: gatedPairing,
+                keyStore: keyStore,
+                decisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+                userDefaults: realDefaults,
+                demoDecisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+                demoPreferences: InMemoryPreferencesStore()
+            )
+
+            let task = Task { await state.unpairDevice() }
+            await gatedPairing.waitUntilRevokeStarted()
+
+            XCTAssertTrue(state.isPairingMutationInFlight)
+            state.enterDemoMode()
+            XCTAssertFalse(state.isDemoMode, "enterDemoMode must be blocked while unpairDevice is in flight (failure path)")
+
+            gatedPairing.releaseRevoke(with: .failure(PairingError.transportError("offline")))
+            await task.value
+
+            XCTAssertFalse(state.isPairingMutationInFlight)
+            XCTAssertNotNil(state.pendingRevokeRecord, "pendingRevoke tombstone must be preserved when remote revoke fails")
+            XCTAssertEqual(state.pendingRevokeRecord?.deviceId, "dev_real_fail")
+            XCTAssertNil(keyStore.peekExistingKeyInfo(), "Real local key must remain deleted")
+            XCTAssertTrue(realDefaults.bool(forKey: "sentinel.pending_revoke"))
+            XCTAssertEqual(realDefaults.string(forKey: "sentinel.paired_device_id"), "dev_real_fail")
+        }
     }
 
     @MainActor

@@ -97,6 +97,7 @@ struct LoginView: View {
                     }
                     .buttonStyle(.bordered)
                     .tint(.orange)
+                    .disabled(appState.isPairingMutationInFlight)
                     .accessibilityIdentifier("tryDemoButton")
                 }
                 .padding(.horizontal, 24)

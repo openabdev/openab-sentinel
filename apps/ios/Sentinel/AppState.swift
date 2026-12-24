@@ -57,6 +57,11 @@ final class AppState: ObservableObject {
     }
 
     @Published private(set) var isDemoMode: Bool = false
+    @Published private(set) var activePairingMutationCount: Int = 0
+
+    var isPairingMutationInFlight: Bool {
+        activePairingMutationCount > 0
+    }
     @Published var isAuthenticated: Bool = false
     @Published var lastAuthMethod: String?
     @Published private(set) var statusBanner: String?
@@ -369,6 +374,10 @@ final class AppState: ObservableObject {
 
     func enterDemoMode() {
         guard !isDemoMode else { return }
+        guard !isPairingMutationInFlight else {
+            setStatusBanner("配對或解除配對進行中，請完成後再進入 Demo 模式。", isError: true)
+            return
+        }
         profileGeneration &+= 1
         realProfileSnapshot = RealProfileSnapshot(
             isAuthenticated: isAuthenticated,
@@ -483,6 +492,8 @@ final class AppState: ObservableObject {
             return
         }
 
+        activePairingMutationCount += 1
+        defer { activePairingMutationCount -= 1 }
         let capturedGeneration = profileGeneration
         let capturedClient = pairingClient
         pairingState = .pairing
@@ -521,6 +532,8 @@ final class AppState: ObservableObject {
             setStatusBanner(DemoModeError.networkDisabled.localizedDescription, isError: true)
             return
         }
+        activePairingMutationCount += 1
+        defer { activePairingMutationCount -= 1 }
         let fallbackKeyId = pendingCleanupKeyId ?? keyStore.peekExistingKeyInfo()?.keyID ?? "unknown"
         do {
             try keyStore.deleteKey()
@@ -555,6 +568,8 @@ final class AppState: ObservableObject {
             return
         }
 
+        activePairingMutationCount += 1
+        defer { activePairingMutationCount -= 1 }
         guard let existingDeviceId = activePairedDeviceId else {
             clearPairingRecord()
             pairingState = .unpaired

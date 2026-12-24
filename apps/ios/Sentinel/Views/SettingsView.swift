@@ -48,6 +48,7 @@ struct SettingsView: View {
                     } label: {
                         Label("Try the demo", systemImage: "play.rectangle.fill")
                     }
+                    .disabled(appState.isPairingMutationInFlight)
                     .accessibilityIdentifier("settingsTryDemoButton")
                 }
             }
