@@ -132,6 +132,30 @@ fn announce(
             ap_core::github::classify_card_base(&req.method, &req.path, Some(&req.body));
         app.hold.set_github_card(&held.id, base_card);
     }
+    if let Some(ref apns) = app.apns {
+        let now = time::OffsetDateTime::now_utc();
+        let input = libnearpush::PublishEventInput {
+            id: held.id.clone(),
+            caller: "ap-proxy".to_string(),
+            target: req.upstream.host.clone(),
+            action: format!("{} {}", ctx.method, ctx.path),
+            title: "Approval requested".to_string(),
+            payload_ref: held.digest.clone(),
+            reason: "policy_hold".to_string(),
+            risk: libnearpush::RiskLevel::Orange,
+            scan: libnearpush::ScanSummary {
+                hits: Default::default(),
+                escalated: false,
+            },
+            expiry: libnearpush::format_rfc3339(now + time::Duration::minutes(5)),
+        };
+        if let Err(err) = apns.publish(input, now) {
+            eprintln!(
+                "auth-proxy: apns publish skipped event_id={} code={}",
+                held.id, err.code
+            );
+        }
+    }
     let notify_target = app.notifier.clone().zip(app.approval_base.clone());
     if !github_route && notify_target.is_none() {
         return;
