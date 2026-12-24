@@ -1,7 +1,8 @@
 //! `libnearpush`: Sentinel Gate pairing, event feed, and signed-decision intake service.
 //!
 //! Implements the frozen Phase 2-1 API contract (`docs/design/sentinel-gate-api-contract.md`,
-//! `openabdev/openab-sentinel#135`, `Refs #126`).
+//! `openabdev/openab-sentinel#135`, `Refs #126`) and the versioned Passkey owner-presence
+//! + short-lived feed session extension (`openabdev/openab-sentinel#147`).
 
 pub mod auth;
 pub mod crypto;
@@ -9,23 +10,32 @@ pub mod error;
 pub mod http;
 pub mod store;
 pub mod types;
+pub mod webauthn;
 
 pub use auth::{verify_whois_enforce, PeerIdentity};
 pub use crypto::{
-    canonical_decision_preimage, canonical_pairing_preimage, decode_x963_p256_public_key,
-    format_rfc3339, parse_rfc3339, validate_signed_at, verify_decision_signature,
-    CANONICAL_PAIRING_DOMAIN, CANONICAL_PREIMAGE_DOMAIN, MAX_CLOCK_SKEW_FUTURE_SECS,
-    MAX_CLOCK_SKEW_PAST_SECS,
+    canonical_decision_preimage, canonical_pairing_preimage, canonical_passkey_register_preimage,
+    decode_x963_p256_public_key, format_rfc3339, parse_rfc3339, validate_signed_at,
+    verify_decision_signature, CANONICAL_PAIRING_DOMAIN, CANONICAL_PASSKEY_REGISTER_DOMAIN,
+    CANONICAL_PREIMAGE_DOMAIN, MAX_CLOCK_SKEW_FUTURE_SECS, MAX_CLOCK_SKEW_PAST_SECS,
 };
 pub use error::GateError;
-pub use http::{build_router, PAIRING_COMPLETE_MAX_BYTES, WS_IDLE_TIMEOUT, WS_PING_INTERVAL};
+pub use http::{
+    build_router, PAIRING_COMPLETE_MAX_BYTES, PASSKEY_COMPLETE_MAX_BYTES, WS_IDLE_TIMEOUT,
+    WS_PING_INTERVAL,
+};
 pub use store::{
     GateConfig, GateStore, PublishedEvent, WsPresenceGuard, BROADCAST_CAPACITY, MAX_AUDIT_RECORDS,
-    MAX_DECISIONS, MAX_EVENTS, MAX_PENDING_CHALLENGES, PAIRING_CHALLENGE_TTL_SECS,
+    MAX_DECISIONS, MAX_EVENTS, MAX_PASSKEY_CREDENTIALS, MAX_PASSKEY_SESSIONS,
+    MAX_PASSKEY_CHALLENGES_PER_DEVICE, MAX_PENDING_CHALLENGES, PAIRING_CHALLENGE_TTL_SECS,
+    PASSKEY_CHALLENGE_RATE_WINDOW_SECS, PASSKEY_SESSION_TTL_SECS,
 };
 pub use types::{
     AuditRecord, DecisionKind, DecisionOutcome, DeviceProfile, EventStatus, GateEvent,
-    PairingCompleteRequest, PairingOptionsRequest, PairingOptionsResponse, PublishEventInput,
+    PairingCompleteRequest, PairingOptionsRequest, PairingOptionsResponse,
+    PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest, PasskeyAuthOptionsResponse,
+    PasskeyCredentialRecord, PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsRequest,
+    PasskeyRegisterOptionsResponse, PasskeySessionResponse, PublishEventInput,
     RevokeDeviceResponse, RiskLevel, ScanSummary, SignedDecisionRequest, UpdateApnsRequest,
     WellKnownConfig,
 };

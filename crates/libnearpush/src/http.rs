@@ -3,7 +3,7 @@ use std::time::Duration;
 use axum::body::{to_bytes, Body};
 use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Extension, Json, Router};
@@ -19,11 +19,15 @@ use crate::error::GateError;
 use crate::store::GateStore;
 use crate::types::{
     EventStatus, PairingCompleteRequest, PairingOptionsRequest, PairingOptionsResponse,
-    RevokeDeviceResponse, SignedDecisionRequest, UpdateApnsRequest,
+    PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest, PasskeyRegisterCompleteRequest,
+    PasskeyRegisterOptionsRequest, RevokeDeviceResponse, SignedDecisionRequest, UpdateApnsRequest,
 };
 
 /// Maximum body size allowed on `POST /api/v1/pairing/complete` (16 KiB).
 pub const PAIRING_COMPLETE_MAX_BYTES: usize = 16 * 1024;
+
+/// Maximum body size allowed on Passkey `/complete` endpoints (16 KiB).
+pub const PASSKEY_COMPLETE_MAX_BYTES: usize = 16 * 1024;
 
 /// Maximum body size for other JSON API endpoints (64 KiB).
 const DEFAULT_JSON_MAX_BYTES: usize = 64 * 1024;
@@ -54,8 +58,22 @@ pub fn build_router(store: GateStore) -> Router {
     Router::new()
         .route("/", get(spa_index))
         .route("/.well-known/sentinel-gate", get(well_known))
+        .route(
+            "/.well-known/apple-app-site-association",
+            get(apple_app_site_association),
+        )
         .route("/api/v1/pairing/options", post(pairing_options))
         .route("/api/v1/pairing/complete", post(pairing_complete))
+        .route(
+            "/api/v1/passkey/register/options",
+            post(passkey_register_options),
+        )
+        .route(
+            "/api/v1/passkey/register/complete",
+            post(passkey_register_complete),
+        )
+        .route("/api/v1/passkey/auth/options", post(passkey_auth_options))
+        .route("/api/v1/passkey/auth/complete", post(passkey_auth_complete))
         .route("/api/v1/devices/{device_id}/apns", patch(update_apns))
         .route("/api/v1/devices/{device_id}", delete(revoke_device))
         .route("/api/v1/events/stream", get(events_stream))
@@ -85,6 +103,15 @@ async fn well_known(State(store): State<GateStore>) -> impl IntoResponse {
     Json(store.config().well_known())
 }
 
+async fn apple_app_site_association(State(store): State<GateStore>) -> impl IntoResponse {
+    let app_id = store.config().apple_app_id.clone();
+    Json(json!({
+        "webcredentials": {
+            "apps": [app_id]
+        }
+    }))
+}
+
 async fn pairing_options(
     State(store): State<GateStore>,
     peer: Option<Extension<PeerIdentity>>,
@@ -112,6 +139,79 @@ async fn pairing_complete(
     let req: PairingCompleteRequest = read_json_body(body, PAIRING_COMPLETE_MAX_BYTES).await?;
     let profile = store.enroll_device(&req, &peer.tailnet_identity, OffsetDateTime::now_utc())?;
     Ok((StatusCode::CREATED, Json(profile)))
+}
+
+async fn passkey_register_options(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    body: Body,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let req: PasskeyRegisterOptionsRequest = read_json_body(body, DEFAULT_JSON_MAX_BYTES).await?;
+    let resp = store.issue_passkey_register_options(
+        &req.device_id,
+        &peer.tailnet_identity,
+        OffsetDateTime::now_utc(),
+    )?;
+    Ok((StatusCode::OK, Json(resp)))
+}
+
+async fn passkey_register_complete(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    body: Body,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let req: PasskeyRegisterCompleteRequest =
+        read_json_body(body, PASSKEY_COMPLETE_MAX_BYTES).await?;
+    let cred = store.complete_passkey_registration(
+        &req,
+        &peer.tailnet_identity,
+        OffsetDateTime::now_utc(),
+    )?;
+    Ok((StatusCode::CREATED, Json(cred)))
+}
+
+async fn passkey_auth_options(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    body: Body,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let req: PasskeyAuthOptionsRequest = read_json_body(body, DEFAULT_JSON_MAX_BYTES).await?;
+    let resp = store.issue_passkey_auth_options(
+        &req.device_id,
+        &peer.tailnet_identity,
+        OffsetDateTime::now_utc(),
+    )?;
+    Ok((StatusCode::OK, Json(resp)))
+}
+
+async fn passkey_auth_complete(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    body: Body,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let req: PasskeyAuthCompleteRequest =
+        read_json_body(body, PASSKEY_COMPLETE_MAX_BYTES).await?;
+    let session = store.complete_passkey_auth(
+        &req,
+        &peer.tailnet_identity,
+        OffsetDateTime::now_utc(),
+    )?;
+    Ok((StatusCode::OK, Json(session)))
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())?;
+    let token = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "))?;
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 async fn update_apns(
@@ -161,24 +261,32 @@ struct EventsQuery {
 async fn list_events(
     State(store): State<GateStore>,
     peer: Option<Extension<PeerIdentity>>,
+    headers: HeaderMap,
     query: Result<Query<EventsQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<impl IntoResponse, GateError> {
     let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
-    let _device_id = store.check_peer_feed_access(&peer.tailnet_identity)?;
     let Query(query) =
         query.map_err(|err| GateError::invalid_request(format!("invalid query params: {err}")))?;
-    let events = store.list_events(query.since, query.status, OffsetDateTime::now_utc());
+    let bearer = extract_bearer_token(&headers);
+    let now = OffsetDateTime::now_utc();
+    let (_device_id, _session_hash) =
+        store.check_peer_feed_access_with_session(&peer.tailnet_identity, bearer.as_deref(), now)?;
+    let events = store.list_events(query.since, query.status, now);
     Ok((StatusCode::OK, Json(events)))
 }
 
 async fn get_event(
     State(store): State<GateStore>,
     peer: Option<Extension<PeerIdentity>>,
+    headers: HeaderMap,
     Path(event_id): Path<String>,
 ) -> Result<impl IntoResponse, GateError> {
     let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
-    let _device_id = store.check_peer_feed_access(&peer.tailnet_identity)?;
-    let event = store.get_event(&event_id, OffsetDateTime::now_utc())?;
+    let bearer = extract_bearer_token(&headers);
+    let now = OffsetDateTime::now_utc();
+    let (_device_id, _session_hash) =
+        store.check_peer_feed_access_with_session(&peer.tailnet_identity, bearer.as_deref(), now)?;
+    let event = store.get_event(&event_id, now)?;
     Ok((StatusCode::OK, Json(event)))
 }
 
@@ -190,18 +298,28 @@ struct StreamQuery {
 async fn events_stream(
     State(store): State<GateStore>,
     peer: Option<Extension<PeerIdentity>>,
+    headers: HeaderMap,
     query: Result<Query<StreamQuery>, axum::extract::rejection::QueryRejection>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, GateError> {
     let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
-    let device_id = store.check_peer_feed_access(&peer.tailnet_identity)?;
     let Query(query) =
         query.map_err(|err| GateError::invalid_request(format!("invalid query params: {err}")))?;
+    let bearer = extract_bearer_token(&headers);
+    let now = OffsetDateTime::now_utc();
+    let (device_id, session_hash) =
+        store.check_peer_feed_access_with_session(&peer.tailnet_identity, bearer.as_deref(), now)?;
     let since = query.since;
-    Ok(ws.on_upgrade(move |socket| handle_ws(socket, store, device_id, since)))
+    Ok(ws.on_upgrade(move |socket| handle_ws(socket, store, device_id, session_hash, since)))
 }
 
-async fn handle_ws(mut socket: WebSocket, store: GateStore, device_id: String, since: Option<u64>) {
+async fn handle_ws(
+    mut socket: WebSocket,
+    store: GateStore,
+    device_id: String,
+    session_hash: Option<String>,
+    since: Option<u64>,
+) {
     // Register per-device presence and receive immediate revocation signal.
     let Ok(presence) = store.ws_connected_device(&device_id) else {
         let _ = socket
@@ -257,6 +375,17 @@ async fn handle_ws(mut socket: WebSocket, store: GateStore, device_id: String, s
                         .await;
                     break;
                 }
+                if let Some(ref hash) = session_hash {
+                    if !store.is_session_valid(hash, &device_id, OffsetDateTime::now_utc()) {
+                        let _ = socket
+                            .send(Message::Close(Some(CloseFrame {
+                                code: close_code::POLICY,
+                                reason: "session_expired".into(),
+                            })))
+                            .await;
+                        break;
+                    }
+                }
                 if last_seen.elapsed() >= WS_IDLE_TIMEOUT {
                     let _ = socket
                         .send(Message::Close(Some(CloseFrame {
@@ -281,6 +410,17 @@ async fn handle_ws(mut socket: WebSocket, store: GateStore, device_id: String, s
                                 })))
                                 .await;
                             break;
+                        }
+                        if let Some(ref hash) = session_hash {
+                            if !store.is_session_valid(hash, &device_id, OffsetDateTime::now_utc()) {
+                                let _ = socket
+                                    .send(Message::Close(Some(CloseFrame {
+                                        code: close_code::POLICY,
+                                        reason: "session_expired".into(),
+                                    })))
+                                    .await;
+                                break;
+                            }
                         }
                         if event.cursor <= last_sent_cursor {
                             continue;

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Configure your Sentinel Gate Relying Party host. For tailnet-private RPs during
+	     real-device development/testing, append ?mode=developer and enable Associated Domains
+	     Development Mode on device (Apple's CDN cannot fetch AASA from private tailnet hosts). -->
+	<key>com.apple.developer.associated-domains</key>
+	<array>
+		<string>webcredentials:sentinel.tailnet.ts.net</string>
+	</array>
+</dict>
+</plist>

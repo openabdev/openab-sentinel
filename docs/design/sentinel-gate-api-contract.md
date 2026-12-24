@@ -24,13 +24,13 @@ Public discovery config for pairing (no enrollment required).
 
 ```json
 {
-  "protocol_version": "1",
+  "protocol_version": "2",
   "rp_id": "sentinel.tailnet.ts.net",
   "rp_name": "Sentinel Gate",
   "server_public_key_b64": "<optional base64>",
   "supported_modes": ["apns", "websocket"],
   "default_theme": "style-b",
-  "auth_extensions": []
+  "auth_extensions": ["session-bearer-v2"]
 }
 ```
 
@@ -286,4 +286,37 @@ Pairing enrollments, challenge rejections, APNs updates, revocations, decision a
 
 - Content plane is tailnet-only; push notifications never carry event content.
 - Unreachable clients, unverified signatures, or expired events always fail closed.
-- Passkey/Face ID short-lived session bearer tokens and verifiable owner-presence assertions are deferred to a future versioned extension.
+- Passkey/Face ID short-lived session bearer tokens (`session-bearer-v2`) and WebAuthn owner-presence ceremonies are specified in [§9](#9-extension-session-bearer-v2--passkey-owner-presence-layer-147) (real-device end-to-end Passkey verification against a live `<rp_id>` + AASA host remains pending before pilot delivery).
+
+
+## 9. Extension: `session-bearer-v2` — Passkey Owner-Presence Layer (`#147`)
+
+- **Status:** Added as versioned extension (`protocol_version: "2"`, `auth_extensions: ["session-bearer-v2"]`).
+- **Frozen v1 invariants unchanged:** `GateEvent` schema, `risk` / `scan` tiers, `decision` enum (`"approve"` | `"deny"`), and the canonical `sentinel-gate-decision-v1` preimage are **unchanged**. A valid Passkey session alone can never sign a decision.
+
+### 9.1 Endpoints
+
+- `GET /.well-known/apple-app-site-association`: returns `{ "webcredentials": { "apps": ["<TEAM_ID>.<BUNDLE_ID>"] } }`.
+  - **Tailnet-private RP caveat:** Apple's CDN cannot fetch AASA from a private tailnet hostname. On real iOS devices during development/pilot testing, use `webcredentials:<rp_id>?mode=developer` with Associated Domains Development Mode enabled, or host AASA on a publicly reachable HTTPS domain for App Store distribution.
+- `POST /api/v1/passkey/register/options`: requires trusted tailnet peer owning active `device_id`. Rate-limited per device (`5` requests / `60s` -> `429 rate_limited`). Issues single-use 300s challenge.
+- `POST /api/v1/passkey/register/complete` (16 KiB body limit): requires:
+  - strict WebAuthn attestation `fmt == "none"` with empty `attStmt` map (`{}`), no `ED` flag, no trailing CBOR bytes, no duplicate CBOR map keys, `1 <= credential_id_len <= 1023`, COSE EC2/ES256/P-256 key on-curve, UP+UV flags, exact `expected_origin` match, `rpIdHash == SHA256(rp_id)`.
+  - **Device-key PoP trust root:** `key_id` must match the enrolled device key and `device_signature_der_b64` must verify under the enrolled device public key over:
+    ```text
+    sentinel-gate-passkey-register-v1\n
+    {rp_id}\n
+    {tailnet_identity}\n
+    {device_id}\n
+    {key_id}\n
+    {challenge}\n
+    {attestation_object_sha256_hex}\n
+    ```
+  - Stores public key + `sign_count` only. Note: Apple synced passkeys keep `sign_count = 0` (`0 -> 0` accepted by platform design; regression check applies when `stored_sign_count > 0`).
+- `POST /api/v1/passkey/auth/options`: rate-limited per device (`5` requests / `60s` -> `429 rate_limited`).
+- `POST /api/v1/passkey/auth/complete` (16 KiB body limit): verifies assertion signature over `authData || SHA256(clientDataJSON)`, UP+UV, `rpIdHash`, exact `expected_origin`, and sign counter regression. Issues short-lived session bearer (`ttl_secs = 900`), stored server-side **only as SHA-256 hex**.
+
+### 9.2 Feed / WS Session Transport & Temporary Migration Policy
+
+- Session bearer tokens MUST be sent via the **`Authorization: Bearer <token>` header only** (never in query strings such as `?session_token=`).
+- **Temporary migration mode (sunset policy):** `GateConfig.require_passkey_session` defaults to `false` during migration so devices that have not yet enrolled a Passkey retain v1 tailnet + enrolled-device binding. This legacy fallback is **not a permanent end state**: once a device registers a Passkey, a valid unexpired session bearer is mandatory; setting `require_passkey_session = true` disables the legacy fallback globally.
+- Additional error codes: `401 unknown_credential`, `401 counter_regression`, `401 user_verification_required`, `401 session_required`, `401 invalid_session`, `401 session_expired`, `403 passkey_not_registered`, `409 credential_already_registered`, `429 rate_limited`.

@@ -44,6 +44,8 @@ final class AppState: ObservableObject {
     @Published private(set) var statusBannerIsError: Bool = false
     @Published var selectedEventForDetail: GateEvent?
     @Published private(set) var pairingState: PairingState = .unpaired
+    @Published private(set) var passkeySession: PasskeySession?
+    @Published private(set) var passkeyState: PasskeyAuthState = .notRegistered
 
     @Published var endpoint: String {
         didSet { userDefaults.set(endpoint, forKey: DefaultsKeys.endpoint) }
@@ -81,6 +83,8 @@ final class AppState: ObservableObject {
 
     private(set) var signingService: SigningServiceProtocol
     let pairingClient: PairingClientProtocol
+    let passkeyClient: PasskeyClientProtocol
+    let passkeySessionStore: PasskeySessionStoring
     let keyStore: DeviceKeyStoring
     let apnsService: APNsServiceProtocol
     let decisionQueue: OfflineDecisionQueue
@@ -136,6 +140,8 @@ final class AppState: ObservableObject {
     init(
         signingService: SigningServiceProtocol? = nil,
         pairingClient: PairingClientProtocol? = nil,
+        passkeyClient: PasskeyClientProtocol? = nil,
+        passkeySessionStore: PasskeySessionStoring? = nil,
         keyStore: DeviceKeyStoring? = nil,
         apnsService: APNsServiceProtocol = MockAPNsService(),
         decisionQueue: OfflineDecisionQueue = OfflineDecisionQueue(),
@@ -148,6 +154,13 @@ final class AppState: ObservableObject {
         self.keyStore = resolvedKeyStore
         self.signingService = signingService ?? LocalAuthSigningService(keyStore: resolvedKeyStore)
         self.pairingClient = pairingClient ?? PairingClient(keyStore: resolvedKeyStore)
+        let resolvedPasskeyStore = passkeySessionStore ?? KeychainPasskeySessionStore()
+        self.passkeySessionStore = resolvedPasskeyStore
+        self.passkeyClient = passkeyClient ?? PasskeyClient(
+            authorizer: ASAuthorizationPasskeyAuthorizer(),
+            sessionStore: resolvedPasskeyStore,
+            keyStore: resolvedKeyStore
+        )
         self.apnsService = apnsService
         self.decisionQueue = decisionQueue
         self.userDefaults = userDefaults
@@ -230,6 +243,40 @@ final class AppState: ObservableObject {
 
         self.events = Self.sampleEvents()
         self.decisionHistory = (try? decisionQueue.load().reversed()) ?? []
+
+        if let savedCredId = resolvedPasskeyStore.loadCredentialId(), !savedCredId.isEmpty {
+            self.identityStatus.ownerPresencePasskeyEnrolled = true
+            if let existingSession = resolvedPasskeyStore.loadSession() {
+                if existingSession.isExpired() {
+                    resolvedPasskeyStore.clearSession()
+                    self.passkeySession = nil
+                    self.passkeyState = .expired
+                } else if let expiry = existingSession.expiryDate {
+                    self.passkeySession = existingSession
+                    self.passkeyState = .authenticated(expiresAt: expiry)
+                } else {
+                    self.passkeyState = .ready(credentialId: savedCredId)
+                }
+            } else {
+                self.passkeyState = .ready(credentialId: savedCredId)
+            }
+        }
+
+        #if DEBUG && targetEnvironment(simulator)
+        let launchArgs = ProcessInfo.processInfo.arguments
+        if launchArgs.contains("--uitest-passkey-expired") {
+            self.passkeySession = nil
+            self.passkeyState = .expired
+            self.identityStatus.ownerPresencePasskeyEnrolled = true
+        } else if launchArgs.contains("--uitest-passkey-credential-lost") {
+            self.passkeySession = nil
+            self.passkeyState = .credentialLost("unknown_credential")
+            self.identityStatus.ownerPresencePasskeyEnrolled = false
+        } else if launchArgs.contains("--uitest-passkey-ready") {
+            self.passkeyState = .ready(credentialId: "uitest-cred-01")
+            self.identityStatus.ownerPresencePasskeyEnrolled = true
+        }
+        #endif
 
         self.apnsService.onOpenEvent = { [weak self] eventId in
             Task { @MainActor in
@@ -413,6 +460,7 @@ final class AppState: ObservableObject {
     }
 
     private func clearPairingRecord() {
+        clearPasskeyState()
         userDefaults.removeObject(forKey: DefaultsKeys.pairedDeviceID)
         userDefaults.removeObject(forKey: DefaultsKeys.pairedRPID)
         userDefaults.removeObject(forKey: DefaultsKeys.pairedKeyID)
@@ -493,6 +541,104 @@ final class AppState: ObservableObject {
         )
         events.insert(newEvent, at: 0)
         setStatusBanner("已模擬收到事件 \(newEvent.id)（未連線至真實 Sentinel）", isError: false)
+    }
+
+    func registerPasskey() async {
+        guard let deviceId = activePairedDeviceId else {
+            passkeyState = .failed(PasskeyError.notPaired.localizedDescription)
+            setStatusBanner(PasskeyError.notPaired.localizedDescription, isError: true)
+            return
+        }
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            let msg = PasskeyError.invalidEndpoint("請先設定 Sentinel endpoint").localizedDescription
+            passkeyState = .failed(msg)
+            setStatusBanner(msg, isError: true)
+            return
+        }
+        do {
+            let record = try await passkeyClient.registerPasskey(endpoint: trimmed, deviceId: deviceId)
+            passkeyState = .ready(credentialId: record.credentialId)
+            identityStatus.ownerPresencePasskeyEnrolled = true
+            setStatusBanner("Passkey 已註冊，可透過 Face ID 取得短效 Feed Session。", isError: false)
+        } catch let error as PasskeyError {
+            handlePasskeyError(error)
+        } catch {
+            let msg = error.localizedDescription
+            passkeyState = .failed(msg)
+            setStatusBanner("Passkey 註冊失敗：\(msg)", isError: true)
+        }
+    }
+
+    func authenticateWithPasskey() async {
+        guard let deviceId = activePairedDeviceId else {
+            let msg = PasskeyError.notPaired.localizedDescription
+            passkeyState = .failed(msg)
+            setStatusBanner(msg, isError: true)
+            return
+        }
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            let msg = PasskeyError.invalidEndpoint("請先設定 Sentinel endpoint").localizedDescription
+            passkeyState = .failed(msg)
+            setStatusBanner(msg, isError: true)
+            return
+        }
+        do {
+            let session = try await passkeyClient.authenticatePasskey(endpoint: trimmed, deviceId: deviceId)
+            passkeySession = session
+            let expiry = session.expiryDate ?? Date().addingTimeInterval(TimeInterval(session.ttlSecs))
+            passkeyState = .authenticated(expiresAt: expiry)
+            identityStatus.ownerPresencePasskeyEnrolled = true
+            lastAuthMethod = "Passkey + Face ID"
+            isAuthenticated = true
+            setStatusBanner("已透過 Passkey 驗證機主在場（短效 Session 已啟用）", isError: false)
+        } catch let error as PasskeyError {
+            handlePasskeyError(error)
+        } catch {
+            let msg = error.localizedDescription
+            passkeyState = .failed(msg)
+            setStatusBanner("Passkey 驗證失敗：\(msg)", isError: true)
+        }
+    }
+
+    func handleFeedSessionExpired() {
+        passkeySessionStore.clearSession()
+        passkeySession = nil
+        passkeyState = .expired
+        isAuthenticated = false
+        setStatusBanner(PasskeyError.sessionExpired.localizedDescription, isError: true)
+    }
+
+    func handlePasskeyCredentialLost(_ reason: String) {
+        passkeySessionStore.clearSession()
+        passkeySessionStore.clearCredentialId()
+        passkeySession = nil
+        identityStatus.ownerPresencePasskeyEnrolled = false
+        passkeyState = .credentialLost(reason)
+        isAuthenticated = false
+        setStatusBanner(PasskeyError.credentialLost(reason).localizedDescription, isError: true)
+    }
+
+    func clearPasskeyState() {
+        passkeySessionStore.clearSession()
+        passkeySessionStore.clearCredentialId()
+        passkeySession = nil
+        passkeyState = .notRegistered
+        identityStatus.ownerPresencePasskeyEnrolled = false
+    }
+
+    private func handlePasskeyError(_ error: PasskeyError) {
+        switch error {
+        case .credentialLost(let reason):
+            handlePasskeyCredentialLost(reason)
+        case .sessionExpired:
+            handleFeedSessionExpired()
+        default:
+            let msg = error.localizedDescription
+            passkeyState = .failed(msg)
+            setStatusBanner(msg, isError: true)
+        }
     }
 
     func authenticateWithFaceID() async {

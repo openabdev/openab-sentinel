@@ -515,4 +515,43 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(redTitle.exists, "Red locked card should remain on top after switching destinations")
         XCTAssertTrue(lockedFeedback.waitForExistence(timeout: 3), "Ephemeral WKWebView #swipeFeedback DOM state must survive destination switches")
     }
+
+    func testPasskeyAuthGateReadyState() throws {
+        app.launchArguments.append("--uitest-passkey-ready")
+        app.launch()
+
+        let passkeyButton = app.buttons["passkey-auth-button"]
+        XCTAssertTrue(passkeyButton.waitForExistence(timeout: 10))
+        XCTAssertTrue(passkeyButton.label.contains("Passkey 登入"))
+
+        let status = app.staticTexts["passkey-status-label"]
+        XCTAssertTrue(status.waitForExistence(timeout: 5))
+        XCTAssertTrue(status.label.contains("短效 Feed Session"))
+    }
+
+    func testPasskeyAuthGateExpiredStateShowsReauthPrompt() throws {
+        app.launchArguments.append("--uitest-passkey-expired")
+        app.launch()
+
+        let passkeyButton = app.buttons["passkey-auth-button"]
+        XCTAssertTrue(passkeyButton.waitForExistence(timeout: 10))
+        XCTAssertTrue(passkeyButton.label.contains("重新以 Passkey 驗證"))
+
+        let status = app.staticTexts["passkey-status-label"]
+        XCTAssertTrue(status.waitForExistence(timeout: 5))
+        XCTAssertTrue(status.label.contains("已過期"))
+    }
+
+    func testPasskeyAuthGateCredentialLostPromptsRepairNoSilentRegen() throws {
+        app.launchArguments.append("--uitest-passkey-credential-lost")
+        app.launch()
+
+        let passkeyButton = app.buttons["passkey-auth-button"]
+        XCTAssertTrue(passkeyButton.waitForExistence(timeout: 10))
+        XCTAssertTrue(passkeyButton.label.contains("重新配對"))
+
+        let status = app.staticTexts["passkey-status-label"]
+        XCTAssertTrue(status.waitForExistence(timeout: 5))
+        XCTAssertTrue(status.label.contains("不會自動重建金鑰"))
+    }
 }

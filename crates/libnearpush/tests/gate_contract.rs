@@ -868,7 +868,7 @@ async fn http_well_known_and_spa() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(val["rp_id"], json!(RP_ID));
     assert_eq!(val["default_theme"], json!("style-b"));
-    assert_eq!(val["protocol_version"], json!("1"));
+    assert_eq!(val["protocol_version"], json!("2"));
 
     let resp = app
         .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())

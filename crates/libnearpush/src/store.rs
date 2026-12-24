@@ -8,14 +8,21 @@ use time::{Duration, OffsetDateTime};
 use tokio::sync::{broadcast, watch};
 
 use crate::crypto::{
-    canonical_decision_preimage, canonical_pairing_preimage, decode_x963_p256_public_key,
-    format_rfc3339, parse_rfc3339, validate_signed_at, verify_decision_signature,
+    canonical_decision_preimage, canonical_pairing_preimage, canonical_passkey_register_preimage,
+    decode_x963_p256_public_key, format_rfc3339, parse_rfc3339, validate_signed_at,
+    verify_decision_signature,
 };
 use crate::error::GateError;
 use crate::types::{
     AuditRecord, DecisionKind, DecisionOutcome, DeviceProfile, EventStatus, GateEvent,
-    PairingCompleteRequest, PairingOptionsResponse, PublishEventInput, SignedDecisionRequest,
-    WellKnownConfig,
+    PairingCompleteRequest, PairingOptionsResponse, PasskeyAuthCompleteRequest,
+    PasskeyAuthOptionsResponse, PasskeyCredentialRecord, PasskeyRegisterCompleteRequest,
+    PasskeyRegisterOptionsResponse, PasskeySessionResponse, PublishEventInput,
+    SignedDecisionRequest, WellKnownConfig,
+};
+use crate::webauthn::{
+    decode_b64_flexible, parse_attestation_object, parse_authenticator_data, sha256_hex,
+    verify_assertion_signature, verify_client_data, verify_rp_id_hash,
 };
 
 /// Maximum number of events retained in memory (FIFO eviction when exceeded).
@@ -36,26 +43,68 @@ pub const PAIRING_CHALLENGE_TTL_SECS: i64 = 300;
 /// Capacity of the internal WebSocket broadcast channel.
 pub const BROADCAST_CAPACITY: usize = 256;
 
+/// Short-lived Passkey session bearer TTL (seconds): 15 minutes.
+pub const PASSKEY_SESSION_TTL_SECS: i64 = 900;
+
+/// Maximum number of Passkey credentials retained in memory.
+pub const MAX_PASSKEY_CREDENTIALS: usize = 1_024;
+
+/// Maximum number of active Passkey sessions retained in memory.
+pub const MAX_PASSKEY_SESSIONS: usize = 1_024;
+
+/// Maximum Passkey challenges a single device may request within the rate window.
+pub const MAX_PASSKEY_CHALLENGES_PER_DEVICE: usize = 5;
+
+/// Rate-limiting window for per-device Passkey challenge issuance (seconds).
+pub const PASSKEY_CHALLENGE_RATE_WINDOW_SECS: i64 = 60;
+
 /// Configuration for `GateStore`.
 #[derive(Clone, Debug)]
 pub struct GateConfig {
     pub rp_id: String,
     pub rp_name: String,
+    /// Exact expected WebAuthn `clientDataJSON.origin` (e.g. `https://sentinel.tailnet.ts.net`).
+    pub expected_origin: String,
+    /// Apple App ID (`<TEAM_ID>.<BUNDLE_ID>`) served in `/.well-known/apple-app-site-association`.
+    pub apple_app_id: String,
     pub server_public_key_b64: Option<String>,
     pub protocol_version: String,
     /// When `true` (default), `simulated: true` requests are rejected with `403`.
     pub production_mode: bool,
+    /// When `true`, disables the temporary v1 tailnet-only migration fallback for feed/WS
+    /// even before a device registers a Passkey credential.
+    pub require_passkey_session: bool,
 }
 
 impl GateConfig {
     pub fn new(rp_id: impl Into<String>, rp_name: impl Into<String>) -> Self {
+        let rp_id = rp_id.into();
+        let expected_origin = format!("https://{rp_id}");
         Self {
-            rp_id: rp_id.into(),
+            rp_id,
             rp_name: rp_name.into(),
+            expected_origin,
+            apple_app_id: "6LPQNY95AQ.com.ttmuse.sentinel".to_string(),
             server_public_key_b64: None,
-            protocol_version: "1".to_string(),
+            protocol_version: "2".to_string(),
             production_mode: true,
+            require_passkey_session: false,
         }
+    }
+
+    pub fn with_expected_origin(mut self, origin: impl Into<String>) -> Self {
+        self.expected_origin = origin.into();
+        self
+    }
+
+    pub fn with_apple_app_id(mut self, app_id: impl Into<String>) -> Self {
+        self.apple_app_id = app_id.into();
+        self
+    }
+
+    pub fn with_require_passkey_session(mut self, required: bool) -> Self {
+        self.require_passkey_session = required;
+        self
     }
 
     pub fn well_known(&self) -> WellKnownConfig {
@@ -66,7 +115,7 @@ impl GateConfig {
             server_public_key_b64: self.server_public_key_b64.clone(),
             supported_modes: vec!["apns".to_string(), "websocket".to_string()],
             default_theme: "style-b".to_string(),
-            auth_extensions: Vec::new(),
+            auth_extensions: vec!["session-bearer-v2".to_string()],
         }
     }
 }
@@ -83,6 +132,30 @@ pub struct PublishedEvent {
 #[derive(Clone, Debug)]
 struct PendingChallenge {
     tailnet_identity: String,
+    expires_at: OffsetDateTime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PasskeyChallengePurpose {
+    Register,
+    Auth,
+}
+
+#[derive(Clone, Debug)]
+struct PendingPasskeyChallenge {
+    purpose: PasskeyChallengePurpose,
+    device_id: String,
+    tailnet_identity: String,
+    expires_at: OffsetDateTime,
+}
+
+/// Server-side session record. Stores ONLY SHA-256 hash of the bearer token.
+#[derive(Clone, Debug)]
+struct SessionRecord {
+    device_id: String,
+    tailnet_identity: String,
+    #[allow(dead_code)]
+    credential_id: String,
     expires_at: OffsetDateTime,
 }
 
@@ -106,6 +179,16 @@ struct StoreInner {
     active_ws: HashMap<String, usize>,
     /// Revocation signal sender keyed by `device_id`.
     revoke_tx: HashMap<String, watch::Sender<bool>>,
+    /// Passkey credentials keyed by `credential_id` (public key + sign_count only).
+    passkey_credentials: HashMap<String, PasskeyCredentialRecord>,
+    /// Single-use WebAuthn challenges keyed by base64url challenge string.
+    passkey_challenges: HashMap<String, PendingPasskeyChallenge>,
+    passkey_challenge_order: VecDeque<String>,
+    /// Recent Passkey challenge issuance timestamps per `device_id` for rate limiting.
+    passkey_challenge_rates: HashMap<String, VecDeque<OffsetDateTime>>,
+    /// Active short-lived session records keyed by SHA-256 hex digest of bearer token.
+    sessions: HashMap<String, SessionRecord>,
+    session_order: VecDeque<String>,
     audit_log: VecDeque<AuditRecord>,
     tx: broadcast::Sender<GateEvent>,
 }
@@ -161,6 +244,12 @@ impl GateStore {
             decision_order: VecDeque::new(),
             active_ws: HashMap::new(),
             revoke_tx: HashMap::new(),
+            passkey_credentials: HashMap::new(),
+            passkey_challenges: HashMap::new(),
+            passkey_challenge_order: VecDeque::new(),
+            passkey_challenge_rates: HashMap::new(),
+            sessions: HashMap::new(),
+            session_order: VecDeque::new(),
             audit_log: VecDeque::new(),
             tx: tx.clone(),
         };
@@ -471,6 +560,24 @@ impl GateStore {
         device.revoked = true;
         device.apns_token = None;
         let updated = device.clone();
+
+        // Invalidate all Passkey credentials and sessions for this revoked device.
+        guard
+            .passkey_credentials
+            .retain(|_, c| c.device_id != device_id);
+        guard.sessions.retain(|_, s| s.device_id != device_id);
+        {
+            let inner = &mut *guard;
+            inner
+                .session_order
+                .retain(|k| inner.sessions.contains_key(k));
+            inner
+                .passkey_challenges
+                .retain(|_, c| c.device_id != device_id);
+            inner
+                .passkey_challenge_order
+                .retain(|k| inner.passkey_challenges.contains_key(k));
+        }
 
         // Terminate any active WebSockets for this device immediately.
         if let Some(tx) = guard.revoke_tx.get(device_id) {
@@ -1026,6 +1133,892 @@ impl GateStore {
         );
 
         Ok(outcome)
+    }
+
+    /// Issues a single-use 300s WebAuthn registration challenge for an active enrolled device.
+    pub fn issue_passkey_register_options(
+        &self,
+        device_id: &str,
+        tailnet_identity: &str,
+        now: OffsetDateTime,
+    ) -> Result<PasskeyRegisterOptionsResponse, GateError> {
+        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        Self::require_owned_active_device(&guard, device_id, &norm_id)?;
+
+        let mut buf = [0u8; 32];
+        guard
+            .rng
+            .fill(&mut buf)
+            .map_err(|_| GateError::internal_error("CSPRNG failure issuing passkey challenge"))?;
+        let challenge = URL_SAFE_NO_PAD.encode(buf);
+        let expires_at = now + Duration::seconds(PAIRING_CHALLENGE_TTL_SECS);
+        let user_id = URL_SAFE_NO_PAD.encode(sha256_hex(norm_id.as_bytes()).as_bytes());
+
+        if let Err(err) = Self::check_and_record_challenge_rate(&mut guard, device_id, now) {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_register_options",
+                Some(&norm_id),
+                Some(device_id),
+                None,
+                None,
+                "rejected",
+                Some(err.code),
+            );
+            return Err(err);
+        }
+        Self::insert_passkey_challenge(
+            &mut guard,
+            challenge.clone(),
+            PendingPasskeyChallenge {
+                purpose: PasskeyChallengePurpose::Register,
+                device_id: device_id.to_string(),
+                tailnet_identity: norm_id.clone(),
+                expires_at,
+            },
+            now,
+        );
+        Self::push_audit(
+            &mut guard,
+            now,
+            "passkey_register_options",
+            Some(&norm_id),
+            Some(device_id),
+            None,
+            None,
+            "issued",
+            None,
+        );
+
+        Ok(PasskeyRegisterOptionsResponse {
+            rp_id: self.config.rp_id.clone(),
+            rp_name: self.config.rp_name.clone(),
+            device_id: device_id.to_string(),
+            user_id,
+            user_name: norm_id,
+            challenge,
+            expires_at: format_rfc3339(expires_at),
+        })
+    }
+
+    /// Completes WebAuthn Passkey registration and stores public key + sign counter ONLY.
+    pub fn complete_passkey_registration(
+        &self,
+        req: &PasskeyRegisterCompleteRequest,
+        tailnet_identity: &str,
+        now: OffsetDateTime,
+    ) -> Result<PasskeyCredentialRecord, GateError> {
+        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let mut guard = self.inner.write().expect("store lock poisoned");
+
+        if let Err(err) = Self::require_owned_active_device(&guard, &req.device_id, &norm_id) {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_register",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some(err.code),
+            );
+            return Err(err);
+        }
+
+        // Consume single-use register challenge.
+        let Some(pending) = guard.passkey_challenges.remove(&req.challenge) else {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_register",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("invalid_challenge"),
+            );
+            return Err(GateError::invalid_challenge(
+                "passkey registration challenge missing or already used",
+            ));
+        };
+        guard.passkey_challenge_order.retain(|k| k != &req.challenge);
+        if pending.purpose != PasskeyChallengePurpose::Register
+            || pending.device_id != req.device_id
+            || pending.tailnet_identity != norm_id
+            || now > pending.expires_at
+        {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_register",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("invalid_challenge"),
+            );
+            return Err(GateError::invalid_challenge(
+                "passkey registration challenge expired or mismatched",
+            ));
+        }
+
+        // Verify clientDataJSON (type, challenge, origin matches rp_id).
+        if let Err(err) = verify_client_data(
+            &req.client_data_json_b64,
+            "webauthn.create",
+            &req.challenge,
+            &self.config.expected_origin,
+        ) {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_register",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some(err.code),
+            );
+            return Err(err);
+        }
+
+        // Parse CBOR attestationObject and extract credential_id + COSE ES256 public key.
+        let parsed = match parse_attestation_object(&req.attestation_object_b64) {
+            Ok(p) => p,
+            Err(err) => {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "passkey_register",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    None,
+                    "rejected",
+                    Some(err.code),
+                );
+                return Err(err);
+            }
+        };
+
+        // Verify rpIdHash against configured rp_id.
+        if let Err(err) = verify_rp_id_hash(&parsed.auth_data.rp_id_hash, &self.config.rp_id) {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_register",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some(err.code),
+            );
+            return Err(err);
+        }
+
+        // Require User Present (UP) and User Verified (UV — biometric / Face ID).
+        if !parsed.auth_data.user_present() || !parsed.auth_data.user_verified() {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_register",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("user_verification_required"),
+            );
+            return Err(GateError::user_verification_required(
+                "WebAuthn registration requires both UP and UV flags",
+            ));
+        }
+
+        // B11 trust root: verify enrolled device-key PoP over sentinel-gate-passkey-register-v1
+        // binding rp_id, tailnet_identity, device_id, key_id, challenge, and SHA-256(attestationObject).
+        let device_snapshot = match guard.devices.get(&req.device_id) {
+            Some(d) => (d.key_id.clone(), d.public_key_x963_b64.clone()),
+            None => {
+                return Err(GateError::unenrolled_device("device is not enrolled"));
+            }
+        };
+        if req.key_id != device_snapshot.0 {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_register",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("key_id_mismatch"),
+            );
+            return Err(GateError::key_id_mismatch(
+                "passkey registration key_id does not match enrolled device key_id",
+            ));
+        }
+        let attestation_sha256_hex = sha256_hex(&parsed.raw_attestation_bytes);
+        let pop_preimage = canonical_passkey_register_preimage(
+            &self.config.rp_id,
+            &norm_id,
+            &req.device_id,
+            &req.key_id,
+            &req.challenge,
+            &attestation_sha256_hex,
+        )?;
+        if let Err(err) = verify_decision_signature(
+            &device_snapshot.1,
+            pop_preimage.as_bytes(),
+            &req.device_signature_der_b64,
+        ) {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_register",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some(err.code),
+            );
+            return Err(err);
+        }
+
+        // Prevent silent credential overwrite.
+        if guard
+            .passkey_credentials
+            .contains_key(&parsed.credential_id_b64url)
+        {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_register",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("credential_already_registered"),
+            );
+            return Err(GateError::credential_already_registered(
+                "passkey credential is already registered",
+            ));
+        }
+
+        if guard.passkey_credentials.len() >= MAX_PASSKEY_CREDENTIALS {
+            return Err(GateError::internal_error(
+                "passkey credential store capacity reached",
+            ));
+        }
+
+        let record = PasskeyCredentialRecord {
+            credential_id: parsed.credential_id_b64url.clone(),
+            device_id: req.device_id.clone(),
+            tailnet_identity: norm_id.clone(),
+            public_key_x963_b64: parsed.public_key_x963_b64,
+            sign_count: parsed.auth_data.sign_count,
+            registered_at: format_rfc3339(now),
+        };
+        guard
+            .passkey_credentials
+            .insert(record.credential_id.clone(), record.clone());
+        if let Some(device) = guard.devices.get_mut(&req.device_id) {
+            device.passkey_credential_id = Some(record.credential_id.clone());
+        }
+        Self::push_audit(
+            &mut guard,
+            now,
+            "passkey_register",
+            Some(&norm_id),
+            Some(&req.device_id),
+            None,
+            None,
+            "registered",
+            None,
+        );
+        Ok(record)
+    }
+
+    /// Issues a single-use 300s WebAuthn assertion challenge for an active device with a Passkey.
+    pub fn issue_passkey_auth_options(
+        &self,
+        device_id: &str,
+        tailnet_identity: &str,
+        now: OffsetDateTime,
+    ) -> Result<PasskeyAuthOptionsResponse, GateError> {
+        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        Self::require_owned_active_device(&guard, device_id, &norm_id)?;
+
+        let allow_credentials: Vec<String> = guard
+            .passkey_credentials
+            .values()
+            .filter(|c| c.device_id == device_id && c.tailnet_identity == norm_id)
+            .map(|c| c.credential_id.clone())
+            .collect();
+        if allow_credentials.is_empty() {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_auth_options",
+                Some(&norm_id),
+                Some(device_id),
+                None,
+                None,
+                "rejected",
+                Some("passkey_not_registered"),
+            );
+            return Err(GateError::passkey_not_registered(
+                "no passkey credential registered for this device",
+            ));
+        }
+
+        let mut buf = [0u8; 32];
+        guard
+            .rng
+            .fill(&mut buf)
+            .map_err(|_| GateError::internal_error("CSPRNG failure issuing passkey challenge"))?;
+        let challenge = URL_SAFE_NO_PAD.encode(buf);
+        let expires_at = now + Duration::seconds(PAIRING_CHALLENGE_TTL_SECS);
+
+        if let Err(err) = Self::check_and_record_challenge_rate(&mut guard, device_id, now) {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_auth_options",
+                Some(&norm_id),
+                Some(device_id),
+                None,
+                None,
+                "rejected",
+                Some(err.code),
+            );
+            return Err(err);
+        }
+        Self::insert_passkey_challenge(
+            &mut guard,
+            challenge.clone(),
+            PendingPasskeyChallenge {
+                purpose: PasskeyChallengePurpose::Auth,
+                device_id: device_id.to_string(),
+                tailnet_identity: norm_id.clone(),
+                expires_at,
+            },
+            now,
+        );
+        Self::push_audit(
+            &mut guard,
+            now,
+            "passkey_auth_options",
+            Some(&norm_id),
+            Some(device_id),
+            None,
+            None,
+            "issued",
+            None,
+        );
+
+        Ok(PasskeyAuthOptionsResponse {
+            rp_id: self.config.rp_id.clone(),
+            device_id: device_id.to_string(),
+            challenge,
+            allow_credentials,
+            expires_at: format_rfc3339(expires_at),
+        })
+    }
+
+    /// Verifies a WebAuthn assertion (RP ID, UP+UV, signature, sign counter regression)
+    /// and issues a short-lived feed/WS session bearer token (stored hashed only).
+    pub fn complete_passkey_auth(
+        &self,
+        req: &PasskeyAuthCompleteRequest,
+        tailnet_identity: &str,
+        now: OffsetDateTime,
+    ) -> Result<PasskeySessionResponse, GateError> {
+        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let mut guard = self.inner.write().expect("store lock poisoned");
+
+        if let Err(err) = Self::require_owned_active_device(&guard, &req.device_id, &norm_id) {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_auth",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some(err.code),
+            );
+            return Err(err);
+        }
+
+        // Consume single-use auth challenge.
+        let Some(pending) = guard.passkey_challenges.remove(&req.challenge) else {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_auth",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("invalid_challenge"),
+            );
+            return Err(GateError::invalid_challenge(
+                "passkey auth challenge missing or already used",
+            ));
+        };
+        guard.passkey_challenge_order.retain(|k| k != &req.challenge);
+        if pending.purpose != PasskeyChallengePurpose::Auth
+            || pending.device_id != req.device_id
+            || pending.tailnet_identity != norm_id
+            || now > pending.expires_at
+        {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_auth",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("invalid_challenge"),
+            );
+            return Err(GateError::invalid_challenge(
+                "passkey auth challenge expired or mismatched",
+            ));
+        }
+
+        // Look up credential bound to this device + tailnet identity.
+        let Some(cred_snapshot) = guard.passkey_credentials.get(&req.credential_id).cloned() else {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_auth",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("unknown_credential"),
+            );
+            return Err(GateError::unknown_credential(
+                "unknown passkey credential",
+            ));
+        };
+        if cred_snapshot.device_id != req.device_id || cred_snapshot.tailnet_identity != norm_id {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_auth",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("unknown_credential"),
+            );
+            return Err(GateError::unknown_credential(
+                "passkey credential not bound to this device/peer",
+            ));
+        }
+
+        // Verify clientDataJSON (type, challenge, origin matches rp_id).
+        let client_data_raw = match verify_client_data(
+            &req.client_data_json_b64,
+            "webauthn.get",
+            &req.challenge,
+            &self.config.expected_origin,
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "passkey_auth",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    None,
+                    "rejected",
+                    Some(err.code),
+                );
+                return Err(err);
+            }
+        };
+
+        // Parse & verify authenticatorData.
+        let auth_data_raw = match decode_b64_flexible(&req.authenticator_data_b64) {
+            Ok(b) => b,
+            Err(err) => {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "passkey_auth",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    None,
+                    "rejected",
+                    Some(err.code),
+                );
+                return Err(err);
+            }
+        };
+        let auth_data = match parse_authenticator_data(&auth_data_raw) {
+            Ok(ad) => ad,
+            Err(err) => {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "passkey_auth",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    None,
+                    "rejected",
+                    Some(err.code),
+                );
+                return Err(err);
+            }
+        };
+        if let Err(err) = verify_rp_id_hash(&auth_data.rp_id_hash, &self.config.rp_id) {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_auth",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some(err.code),
+            );
+            return Err(err);
+        }
+        if !auth_data.user_present() || !auth_data.user_verified() {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_auth",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("user_verification_required"),
+            );
+            return Err(GateError::user_verification_required(
+                "WebAuthn assertion requires both UP and UV flags",
+            ));
+        }
+
+        // Verify assertion signature over authData || SHA256(clientDataJSON).
+        if let Err(err) = verify_assertion_signature(
+            &cred_snapshot.public_key_x963_b64,
+            &auth_data_raw,
+            &client_data_raw,
+            &req.signature_b64,
+        ) {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_auth",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some(err.code),
+            );
+            return Err(err);
+        }
+
+        // Sign counter regression check.
+        // Note: Apple synced passkeys keep sign_count at 0 (0 -> 0 accepted by platform design);
+        // regression is only enforced when a non-zero counter is reported.
+        if auth_data.sign_count < cred_snapshot.sign_count
+            || (cred_snapshot.sign_count > 0 && auth_data.sign_count <= cred_snapshot.sign_count)
+        {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "passkey_auth",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("counter_regression"),
+            );
+            return Err(GateError::counter_regression(
+                "passkey sign counter regression detected",
+            ));
+        }
+
+        if let Some(cred) = guard.passkey_credentials.get_mut(&req.credential_id) {
+            cred.sign_count = auth_data.sign_count;
+        }
+
+        // Issue short-lived CSPRNG session bearer; store only its SHA-256 hash.
+        let mut token_bytes = [0u8; 32];
+        guard
+            .rng
+            .fill(&mut token_bytes)
+            .map_err(|_| GateError::internal_error("CSPRNG failure issuing session token"))?;
+        let session_token = URL_SAFE_NO_PAD.encode(token_bytes);
+        let token_hash = sha256_hex(session_token.as_bytes());
+        let expires_at = now + Duration::seconds(PASSKEY_SESSION_TTL_SECS);
+
+        // Prune expired sessions and cap total sessions FIFO.
+        guard.sessions.retain(|_, s| s.expires_at >= now);
+        {
+            let inner = &mut *guard;
+            inner
+                .session_order
+                .retain(|k| inner.sessions.contains_key(k));
+        }
+        while guard.sessions.len() >= MAX_PASSKEY_SESSIONS {
+            if let Some(oldest) = guard.session_order.pop_front() {
+                guard.sessions.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        guard.session_order.push_back(token_hash.clone());
+        guard.sessions.insert(
+            token_hash,
+            SessionRecord {
+                device_id: req.device_id.clone(),
+                tailnet_identity: norm_id.clone(),
+                credential_id: req.credential_id.clone(),
+                expires_at,
+            },
+        );
+
+        Self::push_audit(
+            &mut guard,
+            now,
+            "session_issued",
+            Some(&norm_id),
+            Some(&req.device_id),
+            None,
+            None,
+            "issued",
+            None,
+        );
+
+        Ok(PasskeySessionResponse {
+            session_token,
+            expires_at: format_rfc3339(expires_at),
+            ttl_secs: PASSKEY_SESSION_TTL_SECS,
+            device_id: req.device_id.clone(),
+            rp_id: self.config.rp_id.clone(),
+        })
+    }
+
+    /// Feed/WS access check with optional short-lived Passkey session bearer.
+    /// - If the device has NO Passkey credential registered AND no bearer token was sent:
+    ///   preserves v1 tailnet + enrolled-device binding fallback.
+    /// - Once a Passkey credential exists for the device (OR a bearer token is presented):
+    ///   requires a valid, unexpired, matching session bearer (fail-closed + audit).
+    ///
+    /// Returns `(device_id, optional_session_token_hash)`.
+    pub fn check_peer_feed_access_with_session(
+        &self,
+        tailnet_identity: &str,
+        session_token: Option<&str>,
+        now: OffsetDateTime,
+    ) -> Result<(String, Option<String>), GateError> {
+        let device_id = self.check_peer_feed_access(tailnet_identity)?;
+        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let mut guard = self.inner.write().expect("store lock poisoned");
+
+        let has_passkey = guard
+            .passkey_credentials
+            .values()
+            .any(|c| c.device_id == device_id && c.tailnet_identity == norm_id);
+
+        if !self.config.require_passkey_session && !has_passkey && session_token.is_none() {
+            return Ok((device_id, None));
+        }
+
+        let Some(raw_token) = session_token.map(str::trim).filter(|t| !t.is_empty()) else {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "session_rejected",
+                Some(&norm_id),
+                Some(&device_id),
+                None,
+                None,
+                "rejected",
+                Some("session_required"),
+            );
+            return Err(GateError::session_required(
+                "passkey session bearer is required for feed access",
+            ));
+        };
+
+        let token_hash = sha256_hex(raw_token.as_bytes());
+        let Some(session) = guard.sessions.get(&token_hash).cloned() else {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "session_rejected",
+                Some(&norm_id),
+                Some(&device_id),
+                None,
+                None,
+                "rejected",
+                Some("invalid_session"),
+            );
+            return Err(GateError::invalid_session(
+                "invalid or unknown session bearer",
+            ));
+        };
+
+        if session.device_id != device_id || session.tailnet_identity != norm_id {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "session_rejected",
+                Some(&norm_id),
+                Some(&device_id),
+                None,
+                None,
+                "rejected",
+                Some("invalid_session"),
+            );
+            return Err(GateError::invalid_session(
+                "session bearer does not match enrolled device/peer",
+            ));
+        }
+
+        if now > session.expires_at {
+            guard.sessions.remove(&token_hash);
+            guard.session_order.retain(|k| k != &token_hash);
+            Self::push_audit(
+                &mut guard,
+                now,
+                "session_expired",
+                Some(&norm_id),
+                Some(&device_id),
+                None,
+                None,
+                "rejected",
+                Some("session_expired"),
+            );
+            return Err(GateError::session_expired(
+                "passkey session bearer has expired",
+            ));
+        }
+
+        Ok((device_id, Some(token_hash)))
+    }
+
+    /// Returns `true` if `session_token_hash` is still present, matches `device_id`, and is unexpired.
+    pub fn is_session_valid(
+        &self,
+        session_token_hash: &str,
+        device_id: &str,
+        now: OffsetDateTime,
+    ) -> bool {
+        let guard = self.inner.read().expect("store lock poisoned");
+        guard
+            .sessions
+            .get(session_token_hash)
+            .map(|s| s.device_id == device_id && now <= s.expires_at)
+            .unwrap_or(false)
+    }
+
+    /// Returns public Passkey credential metadata for a given `credential_id` (no secrets).
+    pub fn get_passkey_credential(&self, credential_id: &str) -> Option<PasskeyCredentialRecord> {
+        let guard = self.inner.read().expect("store lock poisoned");
+        guard.passkey_credentials.get(credential_id).cloned()
+    }
+
+    fn require_owned_active_device(
+        guard: &StoreInner,
+        device_id: &str,
+        norm_id: &str,
+    ) -> Result<(), GateError> {
+        let Some(device) = guard.devices.get(device_id) else {
+            return Err(GateError::unenrolled_device(format!(
+                "device {device_id} is not enrolled"
+            )));
+        };
+        if device.tailnet_identity != norm_id {
+            return Err(GateError::device_identity_mismatch(
+                "authenticated peer does not own this device",
+            ));
+        }
+        if device.revoked {
+            return Err(GateError::device_revoked("device has been revoked"));
+        }
+        Ok(())
+    }
+
+    fn check_and_record_challenge_rate(
+        guard: &mut StoreInner,
+        device_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<(), GateError> {
+        let cutoff = now - Duration::seconds(PASSKEY_CHALLENGE_RATE_WINDOW_SECS);
+        let history = guard
+            .passkey_challenge_rates
+            .entry(device_id.to_string())
+            .or_default();
+        while let Some(&front) = history.front() {
+            if front < cutoff {
+                history.pop_front();
+            } else {
+                break;
+            }
+        }
+        if history.len() >= MAX_PASSKEY_CHALLENGES_PER_DEVICE {
+            return Err(GateError::rate_limited(format!(
+                "too many passkey challenge requests (max {MAX_PASSKEY_CHALLENGES_PER_DEVICE} per {PASSKEY_CHALLENGE_RATE_WINDOW_SECS}s)"
+            )));
+        }
+        history.push_back(now);
+        Ok(())
+    }
+
+    fn insert_passkey_challenge(
+        guard: &mut StoreInner,
+        challenge: String,
+        entry: PendingPasskeyChallenge,
+        now: OffsetDateTime,
+    ) {
+        guard.passkey_challenges.retain(|_, c| c.expires_at >= now);
+        {
+            let inner = &mut *guard;
+            inner
+                .passkey_challenge_order
+                .retain(|k| inner.passkey_challenges.contains_key(k));
+        }
+        while guard.passkey_challenges.len() >= MAX_PENDING_CHALLENGES {
+            if let Some(oldest) = guard.passkey_challenge_order.pop_front() {
+                guard.passkey_challenges.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        guard.passkey_challenge_order.push_back(challenge.clone());
+        guard.passkey_challenges.insert(challenge, entry);
     }
 
     pub fn audit_log(&self) -> Vec<AuditRecord> {
