@@ -274,7 +274,7 @@ final class SentinelUITests: XCTestCase {
     }
 
     /// Test 5: Red locked card keeps Approve disabled on card face,
-    /// but tapping '看詳情' exposes Approve ('准') inside Detail view,
+    /// but tapping '看詳情' exposes Approve ('✓') inside Detail view,
     /// which routes through signDecision, dismisses the sheet, and records evt_proto_1731 as approve.
     func testRedCardApproveInsideDetailView() throws {
         app.launch()
@@ -303,7 +303,12 @@ final class SentinelUITests: XCTestCase {
             webView.staticTexts["開啟詳情檢視後可於詳情內核准"].firstMatch.exists,
             "Red card face hint should direct user to Detail view to approve"
         )
-        XCTAssertFalse(webView.buttons["准"].firstMatch.isEnabled, "Approve on Red card face must remain disabled")
+        let redApproveButton = webView.buttons["✓"].firstMatch
+        XCTAssertTrue(
+            redApproveButton.waitForExistence(timeout: 5),
+            "Approve button on Red card face must exist"
+        )
+        XCTAssertFalse(redApproveButton.isEnabled, "Approve on Red card face must remain disabled")
 
         // Open Detail view and tap Approve inside Detail sheet.
         let detailButton = webView.buttons["看詳情"].firstMatch
