@@ -10,6 +10,7 @@
 compile_error!("the audit-failpoints feature is test-only and cannot be built without debug assertions (release profile)");
 
 pub mod admin_http;
+pub mod apns_wiring;
 pub mod approval;
 pub mod async_poll;
 pub mod audit_sink;
@@ -523,6 +524,14 @@ a passthrough-only config has no per-UID rules"
     );
     if let Some(d) = durable {
         passthrough::PtApp::set_durable(&mut app, d);
+    }
+    let apns_store = libnearpush::GateStore::new(libnearpush::GateConfig::new(
+        "sentinel.local",
+        "Sentinel Gate",
+    ));
+    if let Err(e) = apns_wiring::ApnsDaemonState::wire_from_env(&mut app, apns_store) {
+        eprintln!("auth-proxy: APNs configuration error: {e}");
+        return 2;
     }
     if !enrichment_tokens.is_empty() {
         passthrough::PtApp::set_enrichment_tokens(&mut app, enrichment_tokens);

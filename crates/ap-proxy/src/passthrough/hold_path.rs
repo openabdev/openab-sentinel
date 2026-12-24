@@ -125,12 +125,29 @@ fn announce(
     route: &Route,
     held: &crate::hold::Held,
     req: &HeldRequest,
+    hold_ttl: Duration,
 ) {
     let github_route = is_github_route(route);
     if github_route {
         let base_card =
             ap_core::github::classify_card_base(&req.method, &req.path, Some(&req.body));
         app.hold.set_github_card(&held.id, base_card);
+    }
+    if let Some(ref apns) = app.apns {
+        let now = time::OffsetDateTime::now_utc();
+        if let Err(err) = apns.publish_hold_event(
+            held.id.clone(),
+            req.upstream.host.clone(),
+            format!("{} {}", ctx.method, ctx.path),
+            held.digest.clone(),
+            hold_ttl,
+            now,
+        ) {
+            eprintln!(
+                "auth-proxy: apns publish skipped event_id={} code={}",
+                held.id, err.code
+            );
+        }
     }
     let notify_target = app.notifier.clone().zip(app.approval_base.clone());
     if !github_route && notify_target.is_none() {
@@ -639,7 +656,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
     // anything. The entry's state does not depend on the outcome, so a failure only leaves a
     // `notify_failed` line.
     if held.superseded.is_none() || app.view_base.is_some() {
-        announce(&app, &ctx, route, &held, &req);
+        announce(&app, &ctx, route, &held, &req, app.hold.limits().hold);
     }
     let mut guard = Guard {
         app: Arc::clone(&app),

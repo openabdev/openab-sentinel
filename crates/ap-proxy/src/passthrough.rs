@@ -72,6 +72,8 @@ pub struct PtApp {
     pub(crate) async_tasks: Arc<crate::async_poll::AsyncTasks>,
     /// Told about each new distinct hold entry. `None` until a notifier is configured.
     pub notifier: Option<Arc<dyn Notifier>>,
+    /// Optional APNs wakeup daemon state (`#159`, `#163`). `None` when APNs is not configured.
+    pub(crate) apns: Option<Arc<crate::apns_wiring::ApnsDaemonState>>,
     /// `[approval].public_base_url` without a trailing slash: the notification link is
     /// `{approval_base}/pending/{id}`.
     pub(crate) approval_base: Option<String>,
@@ -149,6 +151,14 @@ impl PtApp {
         inner.notifier = Some(notifier);
         inner.approval_base = Some(base.trim_end_matches('/').to_string());
         inner.view_base = view_base.map(|v| v.trim_end_matches('/').to_string());
+    }
+
+    /// Attach optional APNs daemon state (`#159`, `#163`). Called right after construction,
+    /// while this is the only handle.
+    pub(crate) fn set_apns(app: &mut Arc<PtApp>, apns: Arc<crate::apns_wiring::ApnsDaemonState>) {
+        Arc::get_mut(app)
+            .expect("APNs state is set before the app is shared")
+            .apns = Some(apns);
     }
 
     /// Hand the app the durable sink of `fail_closed`. Called right after construction, while this
@@ -254,6 +264,7 @@ impl PtApp {
             polls: Arc::default(),
             async_tasks: Arc::default(),
             notifier: None,
+            apns: None,
             approval_base: None,
             view_base: None,
             durable: None,
