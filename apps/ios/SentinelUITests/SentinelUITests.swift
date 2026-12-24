@@ -107,9 +107,9 @@ final class SentinelUITests: XCTestCase {
         let statusPredicate = NSPredicate(format: "label CONTAINS '偵測到敏感項目' OR label CONTAINS '命中密集'")
         XCTAssertTrue(webView.staticTexts.matching(statusPredicate).firstMatch.exists, "Bottom risk status sentence should be visible")
 
-        // 8. Three action buttons: ✓ Go / ✗ / 看詳情 — ALL must fit inside window bounds with ZERO scrolling.
+        // 8. Three action buttons: ✓ / ✗ / 看詳情 — ALL must fit inside window bounds with ZERO scrolling.
         let windowFrame = app.windows.firstMatch.frame
-        let approveButton = webView.buttons["✓ Go"].firstMatch
+        let approveButton = webView.buttons["✓"].firstMatch
         let rejectButton = webView.buttons["✗"].firstMatch
         let detailButton = webView.buttons["看詳情"].firstMatch
 
@@ -126,7 +126,7 @@ final class SentinelUITests: XCTestCase {
             "Detail button should be visible in Gate card without scrolling"
         )
 
-        for (name, btn) in [("✓ Go", approveButton), ("✗", rejectButton), ("看詳情", detailButton)] {
+        for (name, btn) in [("✓", approveButton), ("✗", rejectButton), ("看詳情", detailButton)] {
             XCTAssertTrue(
                 btn.isHittable,
                 "Button '\(name)' must be hittable without scrolling (frame=\(btn.frame), window=\(windowFrame))"
@@ -202,7 +202,7 @@ final class SentinelUITests: XCTestCase {
         sleep(1)
 
         XCTAssertTrue(redTitle.exists, "Red locked card must remain on top and resist left-swipe approve")
-        let approveButton = webView.buttons["✓ Go"].firstMatch
+        let approveButton = webView.buttons["✓"].firstMatch
         XCTAssertFalse(approveButton.isEnabled, "Approve button on Red locked card must stay disabled")
 
         // Verify the Orange approve decision was recorded via the bridge in Decision History.

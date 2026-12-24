@@ -534,7 +534,7 @@ private struct EventDetailStubView: View {
                             }
                         }
                     } label: {
-                        Text(isSigning ? "驗證中..." : "✓ Go")
+                        Text(isSigning ? "驗證中..." : "✓")
                             .fontWeight(.bold)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 12)
