@@ -196,20 +196,6 @@ enum PairingError: LocalizedError, Equatable {
     }
 }
 
-/// Refuses all HTTP 3xx redirects so PoP signatures and pairing payloads are never forwarded
-/// to a downgraded scheme or alternate origin.
-private final class RejectRedirectsDelegate: NSObject, URLSessionTaskDelegate {
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
-    }
-}
-
 /// Protocol for pairing / unpairing against the frozen `#138` `/api/v1/pairing/*` API.
 protocol PairingClientProtocol {
     func pair(
@@ -265,40 +251,7 @@ final class PairingClient: PairingClientProtocol {
     }
 
     static func validateBaseURL(_ rawEndpoint: String) throws -> URL {
-        let trimmed = rawEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let components = URLComponents(string: trimmed),
-              let scheme = components.scheme?.lowercased(),
-              let host = components.host,
-              !host.isEmpty else {
-            throw PairingError.invalidEndpoint(trimmed)
-        }
-
-        if scheme != "https" {
-            #if DEBUG
-            let normalizedHost = host.lowercased()
-            let isLoopback = normalizedHost == "localhost"
-                || normalizedHost == "127.0.0.1"
-                || normalizedHost == "::1"
-                || normalizedHost == "[::1]"
-            guard scheme == "http" && isLoopback else {
-                throw PairingError.insecureScheme(scheme)
-            }
-            #else
-            throw PairingError.insecureScheme(scheme)
-            #endif
-        }
-
-        var normalized = components
-        normalized.query = nil
-        normalized.fragment = nil
-        while normalized.path.hasSuffix("/") {
-            normalized.path.removeLast()
-        }
-        guard let url = normalized.url else {
-            throw PairingError.invalidEndpoint(trimmed)
-        }
-        return url
+        try SentinelTransport.validateBaseURL(rawEndpoint)
     }
 
     private static func normalizeTailnetIdentity(_ identity: String) -> String {
@@ -457,42 +410,13 @@ final class PairingClient: PairingClientProtocol {
         _ request: URLRequest,
         expectedStatusCodes: ClosedRange<Int>
     ) async throws -> Data {
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request, delegate: redirectDelegate)
-        } catch {
-            throw PairingError.transportError(error.localizedDescription)
-        }
-
-        guard let http = response as? HTTPURLResponse else {
-            throw PairingError.invalidResponse("non-HTTP response")
-        }
-
-        if (300...399).contains(http.statusCode) {
-            throw PairingError.redirectRejected(
-                statusCode: http.statusCode,
-                location: http.value(forHTTPHeaderField: "Location")
-            )
-        }
-
-        guard expectedStatusCodes.contains(http.statusCode) else {
-            throw makeHTTPError(statusCode: http.statusCode, data: data)
-        }
-
-        return data
-    }
-
-    private func makeHTTPError(statusCode: Int, data: Data) -> PairingError {
-        if let envelope = try? decoder.decode(GateErrorEnvelope.self, from: data) {
-            return .httpError(
-                statusCode: statusCode,
-                code: envelope.error.code,
-                message: envelope.error.message
-            )
-        }
-        let fallback = HTTPURLResponse.localizedString(forStatusCode: statusCode)
-        return .httpError(statusCode: statusCode, code: nil, message: fallback)
+        try await SentinelTransport.performRequest(
+            request,
+            session: session,
+            delegate: redirectDelegate,
+            expectedStatusCodes: expectedStatusCodes,
+            decoder: decoder
+        )
     }
 
     private func requireNonEmpty(_ field: String, _ value: String) throws {
