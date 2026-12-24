@@ -489,8 +489,8 @@
     const rightIsLocked = locked && dirMap.right === 'approve';
     const leftClass = leftIsLocked ? 'locked' : dirMap.left;
     const rightClass = rightIsLocked ? 'locked' : dirMap.right;
-    const leftText = leftIsLocked ? '高風險鎖定' : (dirMap.left === 'approve' ? '准' : '駁');
-    const rightText = rightIsLocked ? '高風險鎖定' : (dirMap.right === 'approve' ? '准' : '駁');
+    const leftText = leftIsLocked ? '高風險鎖定' : (dirMap.left === 'approve' ? '✓' : '✗');
+    const rightText = rightIsLocked ? '高風險鎖定' : (dirMap.right === 'approve' ? '✓' : '✗');
     const stampHtml = `
       <div class="swipe-stamp ${leftClass}" data-stamp="left">${leftText}</div>
       <div class="swipe-stamp ${rightClass}" data-stamp="right">${rightText}</div>
@@ -498,8 +498,8 @@
     const actionsHtml = `
       ${locked ? '<div class="lock-note">開啟詳情檢視後可於詳情內核准</div>' : ''}
       <div class="actions">
-        <button class="btn-approve" ${locked ? 'disabled' : ''} data-action="approve">准</button>
-        <button class="btn-reject" data-action="deny">駁</button>
+        <button class="btn-approve" ${locked ? 'disabled' : ''} data-action="approve">✓</button>
+        <button class="btn-reject" data-action="deny">✗</button>
         <button class="btn-view" data-action="view">看詳情</button>
       </div>
     `;
