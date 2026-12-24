@@ -65,11 +65,13 @@ private struct StubAuthorizer: NotificationCenterAuthorizing {
 private final class SpyAuthorizer: NotificationCenterAuthorizing {
     let granted: Bool
     private(set) var requestAuthorizationCalls = 0
+    var onRequestAuthorization: (() async -> Void)?
     init(granted: Bool) {
         self.granted = granted
     }
     func requestAuthorization(options: UNAuthorizationOptions) async -> Bool {
         requestAuthorizationCalls += 1
+        await onRequestAuthorization?()
         return granted
     }
 }
@@ -769,12 +771,61 @@ final class APNsServiceTests: XCTestCase {
         let prePairRegCalls = await MainActor.run { freshRegistrar.registerCalls }
         XCTAssertEqual(prePairRegCalls, 0)
 
+        var lockHeldDuringPrompt: Bool?
+        freshAuthorizer.onRequestAuthorization = {
+            lockHeldDuringPrompt = await MainActor.run { freshState.isPairingMutationInFlight }
+        }
         await freshState.pairDevice(deviceName: "Test iPhone")
+        XCTAssertEqual(lockHeldDuringPrompt, false, "Pairing mutation lock must be released before awaiting push permission prompt")
         XCTAssertEqual(freshAuthorizer.requestAuthorizationCalls, 1)
         let postPairRegCalls = await MainActor.run { freshRegistrar.registerCalls }
         XCTAssertEqual(postPairRegCalls, 1)
         let activeDeviceId = await MainActor.run { freshState.activePairedDeviceId }
         XCTAssertEqual(activeDeviceId, "dev-paired-new")
+    }
+
+    func testPairedCallbackDuringDemoUploadsAfterExit() async {
+        let authorizer = SpyAuthorizer(granted: true)
+        let registrar = await MainActor.run { SpyRegistrar() }
+        let tokenClient = SpyAPNsTokenClient()
+        let service = APNsService(
+            authorizer: authorizer,
+            registrar: registrar,
+            tokenClient: tokenClient,
+            environment: .sandbox
+        )
+        let delegate = SentinelAppDelegate()
+        delegate.apnsService = service
+
+        userDefaults.set("dev-demo-1", forKey: "sentinel.paired_device_id")
+        let state = await MainActor.run {
+            let s = AppState(
+                keyStore: APNsTestKeyStore(),
+                apnsService: service,
+                userDefaults: userDefaults
+            )
+            s.endpoint = "https://sentinel.example.ts.net"
+            s.enterDemoMode()
+            return s
+        }
+
+        // Token callback delivered while in Demo Mode must NOT upload.
+        delegate.application(
+            UIApplication.shared,
+            didRegisterForRemoteNotificationsWithDeviceToken: Data([0xde, 0xad, 0xbe, 0xef])
+        )
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(tokenClient.uploaded.count, 0)
+
+        // Exiting Demo Mode must re-register / retry sync for the restored paired profile without relaunch.
+        await MainActor.run { state.exitDemoMode() }
+        for _ in 0..<20 where tokenClient.uploaded.count < 1 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(tokenClient.uploaded.count, 1)
+        XCTAssertEqual(tokenClient.uploaded[0].tokenHex, "deadbeef")
+        XCTAssertEqual(tokenClient.uploaded[0].deviceId, "dev-demo-1")
+        XCTAssertEqual(service.tokenSyncState, .synced(tokenHex: "deadbeef"))
     }
 
     func testInfoPlistIncludesRemoteNotificationBackgroundMode() {

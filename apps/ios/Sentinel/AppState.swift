@@ -490,6 +490,13 @@ final class AppState: ObservableObject {
             )
         }
         cardRenderRevision &+= 1
+        if activePairedDeviceId != nil {
+            let capturedGeneration = profileGeneration
+            Task { @MainActor [weak self] in
+                guard let self, self.profileGeneration == capturedGeneration else { return }
+                await self.registerForPushIfNeeded()
+            }
+        }
     }
 
     func pairDevice(deviceName: String? = nil) async {
@@ -516,7 +523,12 @@ final class AppState: ObservableObject {
         }
 
         activePairingMutationCount += 1
-        defer { activePairingMutationCount -= 1 }
+        var mutationLockHeld = true
+        defer {
+            if mutationLockHeld {
+                activePairingMutationCount -= 1
+            }
+        }
         let capturedGeneration = profileGeneration
         let capturedClient = pairingClient
         pairingState = .pairing
@@ -541,6 +553,9 @@ final class AppState: ObservableObject {
             identityStatus.deviceLayerEnrolledKey = true
             identityStatus.deviceLayerTailnetConnected = true
             setStatusBanner("已完成配對：\(record.deviceId)", isError: false)
+            // Release the pairing mutation lock before awaiting the OS notification prompt.
+            activePairingMutationCount -= 1
+            mutationLockHeld = false
             await registerForPushIfNeeded()
         } catch {
             guard profileGeneration == capturedGeneration else { return }
