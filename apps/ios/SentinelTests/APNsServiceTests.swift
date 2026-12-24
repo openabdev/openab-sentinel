@@ -1,0 +1,656 @@
+import XCTest
+import UIKit
+import UserNotifications
+@testable import Sentinel
+
+private final class APNsStubURLProtocol: URLProtocol {
+    typealias Handler = (URLRequest) throws -> (HTTPURLResponse, Data)
+
+    private static let lock = NSLock()
+    private static var handlers: [String: Handler] = [:]
+    static let stubIDHeader = "X-Sentinel-APNs-Stub-ID"
+
+    static func register(_ handler: @escaping Handler) -> String {
+        let id = UUID().uuidString
+        lock.lock()
+        handlers[id] = handler
+        lock.unlock()
+        return id
+    }
+
+    static func unregister(_ id: String) {
+        lock.lock()
+        handlers.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    private static func handler(for request: URLRequest) -> Handler? {
+        guard let id = request.value(forHTTPHeaderField: stubIDHeader) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return handlers[id]
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.value(forHTTPHeaderField: stubIDHeader) != nil
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler(for: request) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+private struct StubAuthorizer: NotificationCenterAuthorizing {
+    let granted: Bool
+    func requestAuthorization(options: UNAuthorizationOptions) async -> Bool {
+        granted
+    }
+}
+
+@MainActor
+private final class SpyRegistrar: RemoteNotificationRegistering {
+    private(set) var registerCalls = 0
+    func registerForRemoteNotifications() {
+        registerCalls += 1
+    }
+}
+
+private final class SpyAPNsTokenClient: APNsTokenClientProtocol {
+    private(set) var uploaded: [(tokenHex: String, environment: APNsEnvironment, endpoint: String, deviceId: String)] = []
+    private(set) var unregistered: [(endpoint: String, deviceId: String)] = []
+    var uploadError: Error?
+    var unregisterError: Error?
+
+    func uploadToken(
+        _ tokenHex: String,
+        environment: APNsEnvironment,
+        endpointRaw: String,
+        deviceId: String
+    ) async throws {
+        if let uploadError { throw uploadError }
+        uploaded.append((tokenHex, environment, endpointRaw, deviceId))
+    }
+
+    func unregisterToken(endpointRaw: String, deviceId: String) async throws {
+        if let unregisterError { throw unregisterError }
+        unregistered.append((endpointRaw, deviceId))
+    }
+}
+
+private final class SpyGateClient: GateDiscoveryAndDecisionClientProtocol {
+    var pendingEventsResult: Result<[GateEvent], Error> = .success([])
+    private(set) var fetchCalls: [(endpoint: String, bearerToken: String?)] = []
+    private(set) var submitDecisionCallCount = 0
+
+    func discoverGate(endpointRaw: String) async throws -> WellKnownConfig {
+        throw PairingError.invalidEndpoint(endpointRaw)
+    }
+
+    func fetchPendingEvents(endpointRaw: String, bearerToken: String?) async throws -> [GateEvent] {
+        fetchCalls.append((endpointRaw, bearerToken))
+        return try pendingEventsResult.get()
+    }
+
+    func submitDecision(_ request: SignedDecisionRequest, endpointRaw: String) async throws -> DecisionOutcomeResponse {
+        submitDecisionCallCount += 1
+        throw PairingError.invalidEndpoint(endpointRaw)
+    }
+}
+
+private final class StubPasskeySessionStore: PasskeySessionStoring {
+    var session: PasskeySession?
+    var credentialId: String?
+
+    init(session: PasskeySession? = nil, credentialId: String? = nil) {
+        self.session = session
+        self.credentialId = credentialId
+    }
+
+    func loadSession() -> PasskeySession? { session }
+    func saveSession(_ session: PasskeySession) throws { self.session = session }
+    func clearSession() { session = nil }
+    func loadCredentialId() -> String? { credentialId }
+    func saveCredentialId(_ credentialId: String) throws { self.credentialId = credentialId }
+    func clearCredentialId() { credentialId = nil }
+}
+
+private final class APNsTestKeyStore: DeviceKeyStoring {
+    func peekExistingKeyInfo() -> DeviceKeyInfo? { nil }
+    func loadExistingKeyInfo() throws -> DeviceKeyInfo {
+        throw NSError(domain: "APNsTest", code: 404)
+    }
+    func enrollNewKey() throws -> DeviceKeyInfo {
+        DeviceKeyInfo(keyID: "k-apns-test", publicKeyX963Base64: "cHVi", keySource: .simulatorSoftwareKey)
+    }
+    func sign(preimage: Data) throws -> Data { Data() }
+    func deleteKey() throws {}
+}
+
+private func makeStubSession(stubID: String) -> URLSession {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [APNsStubURLProtocol.self]
+    config.httpAdditionalHeaders = [APNsStubURLProtocol.stubIDHeader: stubID]
+    return URLSession(configuration: config)
+}
+
+private func readBodyData(from request: URLRequest) -> Data {
+    if let body = request.httpBody {
+        return body
+    }
+    guard let stream = request.httpBodyStream else {
+        return Data()
+    }
+    stream.open()
+    defer { stream.close() }
+    var data = Data()
+    let bufferSize = 1024
+    var buffer = [UInt8](repeating: 0, count: bufferSize)
+    while stream.hasBytesAvailable {
+        let count = stream.read(&buffer, maxLength: bufferSize)
+        if count > 0 {
+            data.append(buffer, count: count)
+        } else {
+            break
+        }
+    }
+    return data
+}
+
+final class APNsServiceTests: XCTestCase {
+    private var suiteName: String!
+    private var userDefaults: UserDefaults!
+
+    override func setUp() {
+        super.setUp()
+        suiteName = "com.ttmuse.sentinel.apns-tests.\(UUID().uuidString)"
+        userDefaults = UserDefaults(suiteName: suiteName)!
+    }
+
+    override func tearDown() {
+        userDefaults.removePersistentDomain(forName: suiteName)
+        userDefaults = nil
+        suiteName = nil
+        super.tearDown()
+    }
+
+    func testTokenEncoderProducesLowercaseHex() {
+        let data = Data([0x00, 0x0a, 0x1b, 0xfe, 0xff])
+        XCTAssertEqual(APNsTokenEncoder.hexString(from: data), "000a1bfeff")
+    }
+
+    func testDefaultConnectionModeIsAPNs() async {
+        XCTAssertEqual(ConnectionMode.default, .apns)
+        let state = await MainActor.run {
+            AppState(
+                keyStore: APNsTestKeyStore(),
+                apnsService: MockAPNsService(),
+                userDefaults: userDefaults
+            )
+        }
+        let mode = await MainActor.run { state.connectionMode }
+        XCTAssertEqual(mode, .apns)
+    }
+
+    func testLiveTokenClientUploadAndUnregisterMatchDaemonContract() async throws {
+        var requests: [(method: String, path: String, body: Data)] = []
+        let stubID = APNsStubURLProtocol.register { req in
+            let bodyData = readBodyData(from: req)
+            requests.append((req.httpMethod ?? "", req.url?.path ?? "", bodyData))
+            let statusCode = req.httpMethod == "DELETE" ? 204 : 200
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: statusCode,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (resp, statusCode == 204 ? Data() : Data("{}".utf8))
+        }
+        defer { APNsStubURLProtocol.unregister(stubID) }
+
+        let client = LiveAPNsTokenClient(session: makeStubSession(stubID: stubID))
+        try await client.uploadToken(
+            "deadbeef0102",
+            environment: .sandbox,
+            endpointRaw: "https://sentinel.example.ts.net/",
+            deviceId: "dev-123"
+        )
+        try await client.unregisterToken(
+            endpointRaw: "https://sentinel.example.ts.net",
+            deviceId: "dev-123"
+        )
+
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests[0].method, "PATCH")
+        XCTAssertEqual(requests[0].path, "/api/v1/devices/dev-123/apns")
+        let uploadBody = try JSONDecoder().decode(UpdateApnsTokenRequest.self, from: requests[0].body)
+        XCTAssertEqual(uploadBody.apnsToken, "deadbeef0102")
+        XCTAssertEqual(uploadBody.apnsEnvironment, "sandbox")
+
+        XCTAssertEqual(requests[1].method, "DELETE")
+        XCTAssertEqual(requests[1].path, "/api/v1/devices/dev-123/apns")
+        XCTAssertTrue(requests[1].body.isEmpty, "DELETE unregister must not send a JSON body")
+    }
+
+    func testLiveTokenClientNon2xxThrowsForUploadAndUnregister() async {
+        let stubID = APNsStubURLProtocol.register { req in
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 500,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (resp, Data("{\"error\":{\"code\":\"internal\",\"message\":\"boom\"}}".utf8))
+        }
+        defer { APNsStubURLProtocol.unregister(stubID) }
+
+        let client = LiveAPNsTokenClient(session: makeStubSession(stubID: stubID))
+        do {
+            try await client.uploadToken(
+                "deadbeef",
+                environment: .sandbox,
+                endpointRaw: "https://sentinel.example.ts.net",
+                deviceId: "dev-500"
+            )
+            XCTFail("Expected uploadToken to throw on HTTP 500")
+        } catch {
+            guard case PairingError.httpError(let code, _, _) = error else {
+                return XCTFail("Expected PairingError.httpError, got \(error)")
+            }
+            XCTAssertEqual(code, 500)
+        }
+
+        do {
+            try await client.unregisterToken(
+                endpointRaw: "https://sentinel.example.ts.net",
+                deviceId: "dev-500"
+            )
+            XCTFail("Expected unregisterToken to throw on HTTP 500")
+        } catch {
+            guard case PairingError.httpError(let code, _, _) = error else {
+                return XCTFail("Expected PairingError.httpError, got \(error)")
+            }
+            XCTAssertEqual(code, 500)
+        }
+    }
+
+    func testUnregisterPropagatesErrorAndRecordsLastUnregisterError() async {
+        let tokenClient = SpyAPNsTokenClient()
+        tokenClient.unregisterError = PairingError.transportError("network down")
+        let service = APNsService(
+            authorizer: StubAuthorizer(granted: true),
+            registrar: await MainActor.run { SpyRegistrar() },
+            tokenClient: tokenClient,
+            environment: .sandbox
+        )
+
+        do {
+            try await service.unregisterToken(
+                endpointRaw: "https://sentinel.example.ts.net",
+                deviceId: "dev-unreg"
+            )
+            XCTFail("Expected unregisterToken to propagate error")
+        } catch {
+            XCTAssertEqual(service.lastUnregisterError, PairingError.transportError("network down").localizedDescription)
+        }
+    }
+
+    func testLiveTokenClientNoOpsWhenEndpointOrDeviceMissing() async throws {
+        var called = false
+        let stubID = APNsStubURLProtocol.register { req in
+            called = true
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data("{}".utf8))
+        }
+        defer { APNsStubURLProtocol.unregister(stubID) }
+
+        let client = LiveAPNsTokenClient(session: makeStubSession(stubID: stubID))
+        try await client.uploadToken("abc", environment: .sandbox, endpointRaw: "   ", deviceId: "dev-1")
+        try await client.uploadToken("abc", environment: .sandbox, endpointRaw: "https://sentinel.example.ts.net", deviceId: "")
+        try await client.unregisterToken(endpointRaw: "", deviceId: "dev-1")
+
+        XCTAssertFalse(called)
+    }
+
+    func testDeniedPermissionLeavesForegroundFlowUsable() async {
+        let registrar = await MainActor.run { SpyRegistrar() }
+        let tokenClient = SpyAPNsTokenClient()
+        let service = APNsService(
+            authorizer: StubAuthorizer(granted: false),
+            registrar: registrar,
+            tokenClient: tokenClient,
+            environment: .sandbox
+        )
+        let state = await MainActor.run {
+            AppState(
+                keyStore: APNsTestKeyStore(),
+                apnsService: service,
+                userDefaults: userDefaults
+            )
+        }
+
+        await state.registerForPushIfNeeded()
+
+        let regCalls = await MainActor.run { registrar.registerCalls }
+        XCTAssertEqual(regCalls, 0)
+        let apnsState = await MainActor.run { state.apnsRegistrationState }
+        XCTAssertEqual(apnsState, .denied)
+        let bannerIsError = await MainActor.run { state.statusBannerIsError }
+        XCTAssertFalse(bannerIsError)
+        let eventsCount = await MainActor.run { state.events.count }
+        XCTAssertGreaterThan(eventsCount, 0)
+    }
+
+    func testRegistrationFailureLeavesForegroundFlowUsable() async {
+        let tokenClient = SpyAPNsTokenClient()
+        let service = APNsService(
+            authorizer: StubAuthorizer(granted: true),
+            registrar: await MainActor.run { SpyRegistrar() },
+            tokenClient: tokenClient,
+            environment: .sandbox
+        )
+        let delegate = SentinelAppDelegate()
+        delegate.apnsService = service
+
+        let state = await MainActor.run {
+            AppState(
+                keyStore: APNsTestKeyStore(),
+                apnsService: service,
+                userDefaults: userDefaults
+            )
+        }
+
+        let err = NSError(domain: "APNsTest", code: 3000, userInfo: [NSLocalizedDescriptionKey: "no valid aps-environment"])
+        delegate.application(UIApplication.shared, didFailToRegisterForRemoteNotificationsWithError: err)
+
+        // Allow main-actor mirror task to settle.
+        await Task.yield()
+
+        XCTAssertEqual(service.registrationState, .failed("no valid aps-environment"))
+        let bannerIsError = await MainActor.run { state.statusBannerIsError }
+        XCTAssertFalse(bannerIsError)
+        let eventsCount = await MainActor.run { state.events.count }
+        XCTAssertGreaterThan(eventsCount, 0)
+    }
+
+    func testAppDelegateForwardsDeviceTokenAndUploadsToDaemon() async {
+        let tokenClient = SpyAPNsTokenClient()
+        let service = APNsService(
+            authorizer: StubAuthorizer(granted: true),
+            registrar: await MainActor.run { SpyRegistrar() },
+            tokenClient: tokenClient,
+            environment: .sandbox
+        )
+        let delegate = SentinelAppDelegate()
+        delegate.apnsService = service
+
+        delegate.application(
+            UIApplication.shared,
+            didRegisterForRemoteNotificationsWithDeviceToken: Data([0xde, 0xad, 0xbe, 0xef])
+        )
+        XCTAssertEqual(service.currentTokenHex, "deadbeef")
+        XCTAssertEqual(service.registrationState, .registered(tokenHex: "deadbeef"))
+
+        await service.syncToken(endpointRaw: "https://sentinel.example.ts.net", deviceId: "dev-99")
+        XCTAssertEqual(tokenClient.uploaded.count, 1)
+        XCTAssertEqual(tokenClient.uploaded[0].tokenHex, "deadbeef")
+        XCTAssertEqual(tokenClient.uploaded[0].deviceId, "dev-99")
+        XCTAssertEqual(tokenClient.uploaded[0].environment, .sandbox)
+    }
+
+    func testRegisterThenDelegateCallbackUploadsTokenAndHandlesRotation() async {
+        let tokenClient = SpyAPNsTokenClient()
+        let service = APNsService(
+            authorizer: StubAuthorizer(granted: true),
+            registrar: await MainActor.run { SpyRegistrar() },
+            tokenClient: tokenClient,
+            environment: .sandbox
+        )
+        let delegate = SentinelAppDelegate()
+        delegate.apnsService = service
+
+        userDefaults.set("dev-rot-1", forKey: "sentinel.paired_device_id")
+        let state = await MainActor.run {
+            let s = AppState(
+                keyStore: APNsTestKeyStore(),
+                apnsService: service,
+                userDefaults: userDefaults
+            )
+            s.endpoint = "https://sentinel.example.ts.net"
+            return s
+        }
+
+        // Register returns synchronously before the OS delivers the token.
+        await state.registerForPushIfNeeded()
+        XCTAssertEqual(tokenClient.uploaded.count, 0)
+
+        // First callback delivers initial token -> must auto-upload without any manual syncToken call.
+        delegate.application(
+            UIApplication.shared,
+            didRegisterForRemoteNotificationsWithDeviceToken: Data([0xaa, 0xbb, 0xcc, 0xdd])
+        )
+        for _ in 0..<20 where tokenClient.uploaded.count < 1 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(tokenClient.uploaded.count, 1)
+        XCTAssertEqual(tokenClient.uploaded[0].tokenHex, "aabbccdd")
+        XCTAssertEqual(tokenClient.uploaded[0].deviceId, "dev-rot-1")
+        XCTAssertEqual(service.tokenSyncState, .synced(tokenHex: "aabbccdd"))
+
+        // Second callback rotates token -> must re-upload new token via the same callback path.
+        delegate.application(
+            UIApplication.shared,
+            didRegisterForRemoteNotificationsWithDeviceToken: Data([0x11, 0x22, 0x33, 0x44])
+        )
+        for _ in 0..<20 where tokenClient.uploaded.count < 2 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(tokenClient.uploaded.count, 2)
+        XCTAssertEqual(tokenClient.uploaded[1].tokenHex, "11223344")
+        XCTAssertEqual(tokenClient.uploaded[1].deviceId, "dev-rot-1")
+        XCTAssertEqual(service.registrationState, .registered(tokenHex: "11223344"))
+        XCTAssertEqual(service.tokenSyncState, .synced(tokenHex: "11223344"))
+    }
+
+    func testSyncTokenFailureDoesNotOverwriteRegisteredState() async {
+        let tokenClient = SpyAPNsTokenClient()
+        let service = APNsService(
+            authorizer: StubAuthorizer(granted: true),
+            registrar: await MainActor.run { SpyRegistrar() },
+            tokenClient: tokenClient,
+            environment: .sandbox
+        )
+
+        service.didRegisterForRemoteNotifications(deviceToken: Data([0xde, 0xad, 0xbe, 0xef]))
+        XCTAssertEqual(service.registrationState, .registered(tokenHex: "deadbeef"))
+
+        let uploadErr = PairingError.transportError("offline")
+        tokenClient.uploadError = uploadErr
+        await service.syncToken(endpointRaw: "https://sentinel.example.ts.net", deviceId: "dev-99")
+
+        XCTAssertEqual(
+            service.registrationState,
+            .registered(tokenHex: "deadbeef"),
+            "Transient upload failure must not overwrite OS .registered state"
+        )
+        XCTAssertEqual(service.tokenSyncState, .failed(uploadErr.localizedDescription))
+    }
+
+    func testSilentPushWakeupTriggersUnifiedCatchUpWithoutMakingDecisions() async {
+        let gateClient = SpyGateClient()
+        let incoming = GateEvent(
+            id: "evt-wake-001",
+            caller: "openab-agent",
+            target: "prod-db",
+            action: "schema.migrate",
+            title: "Run migration 42",
+            reason: "Owner review required",
+            bodyRef: "ref://evt-wake-001",
+            scan: .init(hits: ["host": 1], escalated: false),
+            risk: .orange,
+            expiry: Date(timeIntervalSince1970: 1_900_000_000)
+        )
+        gateClient.pendingEventsResult = .success([incoming])
+
+        let service = APNsService(
+            authorizer: StubAuthorizer(granted: true),
+            registrar: await MainActor.run { SpyRegistrar() },
+            tokenClient: SpyAPNsTokenClient(),
+            environment: .sandbox
+        )
+        let tempQueueURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("apns-test-queue-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempQueueURL) }
+        let isolatedQueue = OfflineDecisionQueue(fileURL: tempQueueURL)
+
+        let passkeyStore = StubPasskeySessionStore(
+            session: PasskeySession(
+                sessionToken: "sess-bearer-123",
+                expiresAt: "2099-01-01T00:00:00Z",
+                ttlSecs: 3600,
+                deviceId: "dev-wake-1",
+                rpId: "sentinel.example.ts.net"
+            ),
+            credentialId: "cred-wake-1"
+        )
+        let state = await MainActor.run {
+            let s = AppState(
+                passkeySessionStore: passkeyStore,
+                keyStore: APNsTestKeyStore(),
+                gateClient: gateClient,
+                apnsService: service,
+                decisionQueue: isolatedQueue,
+                userDefaults: userDefaults
+            )
+            s.endpoint = "https://sentinel.example.ts.net"
+            return s
+        }
+
+        let delegate = SentinelAppDelegate()
+        delegate.apnsService = service
+
+        // 1. First wakeup fetches new data -> .newData, bearer token forwarded, zero decisions & empty queue
+        let firstExp = expectation(description: "first silent push")
+        var firstResult: UIBackgroundFetchResult?
+        delegate.application(
+            UIApplication.shared,
+            didReceiveRemoteNotification: ["aps": ["content-available": 1], "event_id": "evt-wake-001"]
+        ) { result in
+            firstResult = result
+            firstExp.fulfill()
+        }
+        await fulfillment(of: [firstExp], timeout: 2.0)
+
+        XCTAssertEqual(firstResult, .newData)
+        XCTAssertEqual(gateClient.fetchCalls.count, 1)
+        XCTAssertEqual(gateClient.fetchCalls[0].bearerToken, "sess-bearer-123")
+        XCTAssertEqual(gateClient.submitDecisionCallCount, 0)
+        let queuedAfterFirst = try? isolatedQueue.load()
+        XCTAssertEqual(queuedAfterFirst?.count, 0, "Offline decision queue must stay empty on silent push")
+        let eventsAfterFirst = await MainActor.run { state.events }
+        let historyAfterFirst = await MainActor.run { state.decisionHistory }
+        XCTAssertEqual(eventsAfterFirst, [incoming])
+        XCTAssertTrue(historyAfterFirst.isEmpty, "Silent push must never create approval/deny decisions")
+
+        // 2. Second wakeup with bogus event_id and unchanged pending events -> .noData, pending list unchanged
+        let secondExp = expectation(description: "bogus event_id silent push")
+        var secondResult: UIBackgroundFetchResult?
+        delegate.application(
+            UIApplication.shared,
+            didReceiveRemoteNotification: ["aps": ["content-available": 1], "event_id": "evt-bogus-999"]
+        ) { result in
+            secondResult = result
+            secondExp.fulfill()
+        }
+        await fulfillment(of: [secondExp], timeout: 2.0)
+        XCTAssertEqual(secondResult, .noData)
+        let eventsAfterBogus = await MainActor.run { state.events }
+        XCTAssertEqual(eventsAfterBogus, [incoming])
+        XCTAssertEqual(gateClient.submitDecisionCallCount, 0)
+        XCTAssertEqual((try? isolatedQueue.load())?.count, 0)
+
+        // 3. Failing fetch -> .failed, existing events preserved
+        gateClient.pendingEventsResult = .failure(PairingError.transportError("offline"))
+        let thirdExp = expectation(description: "third silent push")
+        var thirdResult: UIBackgroundFetchResult?
+        delegate.application(
+            UIApplication.shared,
+            didReceiveRemoteNotification: ["aps": ["content-available": 1]]
+        ) { result in
+            thirdResult = result
+            thirdExp.fulfill()
+        }
+        await fulfillment(of: [thirdExp], timeout: 2.0)
+        XCTAssertEqual(thirdResult, .failed)
+        let eventsAfterFailure = await MainActor.run { state.events }
+        XCTAssertEqual(eventsAfterFailure, [incoming])
+        XCTAssertEqual(gateClient.submitDecisionCallCount, 0)
+    }
+
+    func testFetchPendingEventsHitsExpectedURLAndDecodesISO8601() async throws {
+        var capturedURL: URL?
+        var capturedAuth: String?
+        let stubID = APNsStubURLProtocol.register { req in
+            capturedURL = req.url
+            capturedAuth = req.value(forHTTPHeaderField: "Authorization")
+            let json = """
+            [
+              {
+                "id": "evt-100",
+                "cursor": 1,
+                "caller": "agent-a",
+                "target": "server-1",
+                "action": "restart",
+                "title": "Restart service",
+                "payload_ref": "mem://evt-100",
+                "reason": "Health check",
+                "risk": "none",
+                "scan": { "hits": {}, "escalated": false },
+                "expiry": "2026-12-24T22:00:00Z",
+                "status": "pending"
+              }
+            ]
+            """
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (resp, Data(json.utf8))
+        }
+        defer { APNsStubURLProtocol.unregister(stubID) }
+
+        let client = GateDiscoveryAndDecisionClient(session: makeStubSession(stubID: stubID))
+        let events = try await client.fetchPendingEvents(
+            endpointRaw: "https://sentinel.example.ts.net",
+            bearerToken: "tok-xyz"
+        )
+
+        XCTAssertEqual(capturedURL?.path, "/api/v1/events")
+        XCTAssertEqual(capturedURL?.query, "status=pending")
+        XCTAssertEqual(capturedAuth, "Bearer tok-xyz")
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events[0].id, "evt-100")
+        XCTAssertEqual(events[0].risk, .none)
+    }
+
+    func testInfoPlistIncludesRemoteNotificationBackgroundMode() {
+        let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
+        XCTAssertTrue(modes.contains("remote-notification"))
+    }
+}

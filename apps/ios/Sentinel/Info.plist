@@ -24,6 +24,10 @@
 	<false/>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Sentinel uses Face ID to confirm owner presence before unlocking and signing gate decisions.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>remote-notification</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>
