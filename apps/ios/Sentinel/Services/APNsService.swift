@@ -1,6 +1,9 @@
 import Foundation
+import OSLog
 import UIKit
 import UserNotifications
+
+private let apnsLogger = Logger(subsystem: "com.ttmuse.sentinel", category: "APNs")
 
 /// Minimal APNs wake-up payload: contains only routing metadata (`eventId`, `action`, `target`).
 /// Sensitive body/diff content is NEVER sent through Apple Push Notification service.
@@ -42,12 +45,21 @@ struct UpdateApnsTokenRequest: Codable, Equatable {
     }
 }
 
-/// Non-blocking lifecycle state for APNs registration.
+/// Non-blocking lifecycle state for OS APNs registration.
 /// `.denied` and `.failed` never block or degrade foreground usage.
+/// Transient daemon upload failures are tracked separately in `APNsTokenSyncState`
+/// so they never overwrite `.registered(tokenHex:)`.
 enum APNsRegistrationState: Equatable {
     case idle
     case denied
     case registered(tokenHex: String)
+    case failed(String)
+}
+
+/// Separate lifecycle state for best-effort daemon token upload (`PATCH /api/v1/devices/{device_id}/apns`).
+enum APNsTokenSyncState: Equatable {
+    case idle
+    case synced(tokenHex: String)
     case failed(String)
 }
 
@@ -66,10 +78,9 @@ protocol APNsTokenClientProtocol: AnyObject {
     ) async throws
 }
 
-/// Live HTTPS client using `SentinelTransport` against `PATCH /api/v1/devices/{device_id}/apns`.
-/// Unregister sends an empty `apns_token` string because the current daemon route accepts
-/// `UpdateApnsRequest { apns_token: String, apns_environment: Option<String> }`
-/// (and `DELETE /api/v1/devices/{device_id}` also clears `apns_token` server-side).
+/// Live HTTPS client using `SentinelTransport` against `/api/v1/devices/{device_id}/apns`.
+/// - Upload/rotate: `PATCH /api/v1/devices/{device_id}/apns` with `UpdateApnsTokenRequest`.
+/// - Unregister: `DELETE /api/v1/devices/{device_id}/apns` with empty body (matches PR #161).
 final class LiveAPNsTokenClient: APNsTokenClientProtocol {
     private let session: URLSession
     private let redirectDelegate = RejectRedirectsDelegate()
@@ -104,13 +115,28 @@ final class LiveAPNsTokenClient: APNsTokenClientProtocol {
         endpointRaw: String,
         deviceId: String
     ) async throws {
-        try await patchToken(
-            UpdateApnsTokenRequest(
-                apnsToken: "",
-                apnsEnvironment: APNsEnvironment.current.rawValue
-            ),
-            endpointRaw: endpointRaw,
-            deviceId: deviceId
+        let trimmedEndpoint = endpointRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDeviceId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEndpoint.isEmpty, !trimmedDeviceId.isEmpty else {
+            return
+        }
+
+        let baseURL = try SentinelTransport.validateBaseURL(trimmedEndpoint)
+        let url = baseURL
+            .appendingPathComponent("api/v1/devices")
+            .appendingPathComponent(trimmedDeviceId)
+            .appendingPathComponent("apns")
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "DELETE"
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        _ = try await SentinelTransport.performRequest(
+            req,
+            session: session,
+            delegate: redirectDelegate,
+            expectedStatusCodes: 200...204,
+            decoder: decoder
         )
     }
 
@@ -181,6 +207,8 @@ struct UIApplicationRemoteNotificationRegistrar: RemoteNotificationRegistering {
 protocol APNsServiceProtocol: AnyObject {
     var currentTokenHex: String? { get }
     var registrationState: APNsRegistrationState { get }
+    var tokenSyncState: APNsTokenSyncState { get }
+    var lastUnregisterError: String? { get }
     var onOpenEvent: ((String) -> Void)? { get set }
     var onSilentPushWakeup: (() async -> UIBackgroundFetchResult)? { get set }
     var onRegistrationStateChanged: ((APNsRegistrationState) -> Void)? { get set }
@@ -194,7 +222,7 @@ protocol APNsServiceProtocol: AnyObject {
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     )
     func syncToken(endpointRaw: String, deviceId: String) async
-    func unregisterToken(endpointRaw: String, deviceId: String) async
+    func unregisterToken(endpointRaw: String, deviceId: String) async throws
 }
 
 /// Default hex encoder for APNs device token `Data`.
@@ -214,6 +242,8 @@ final class APNsService: APNsServiceProtocol {
             onRegistrationStateChanged?(registrationState)
         }
     }
+    private(set) var tokenSyncState: APNsTokenSyncState = .idle
+    private(set) var lastUnregisterError: String?
 
     var onOpenEvent: ((String) -> Void)?
     var onSilentPushWakeup: (() async -> UIBackgroundFetchResult)?
@@ -300,13 +330,15 @@ final class APNsService: APNsServiceProtocol {
                 endpointRaw: trimmedEndpoint,
                 deviceId: trimmedDeviceId
             )
+            tokenSyncState = .synced(tokenHex: tokenHex)
         } catch {
-            // Best-effort sync; keep foreground flow completely usable when offline.
-            registrationState = .failed(error.localizedDescription)
+            // Best-effort sync: record upload error separately without clobbering OS registrationState.
+            tokenSyncState = .failed(error.localizedDescription)
+            apnsLogger.error("APNs token sync failed for device \(trimmedDeviceId, privacy: .public): \(error.localizedDescription, privacy: .public)")
         }
     }
 
-    func unregisterToken(endpointRaw: String, deviceId: String) async {
+    func unregisterToken(endpointRaw: String, deviceId: String) async throws {
         let trimmedEndpoint = endpointRaw.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedDeviceId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedEndpoint.isEmpty, !trimmedDeviceId.isEmpty else { return }
@@ -316,8 +348,11 @@ final class APNsService: APNsServiceProtocol {
                 endpointRaw: trimmedEndpoint,
                 deviceId: trimmedDeviceId
             )
+            lastUnregisterError = nil
         } catch {
-            // Best-effort unregister; never block unpair/sign-out if offline or server unreachable.
+            lastUnregisterError = error.localizedDescription
+            apnsLogger.error("APNs token unregister failed for device \(trimmedDeviceId, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            throw error
         }
     }
 }
@@ -330,6 +365,8 @@ final class MockAPNsService: APNsServiceProtocol {
             onRegistrationStateChanged?(registrationState)
         }
     }
+    private(set) var tokenSyncState: APNsTokenSyncState = .idle
+    private(set) var lastUnregisterError: String?
 
     var onOpenEvent: ((String) -> Void)?
     var onSilentPushWakeup: (() async -> UIBackgroundFetchResult)?
@@ -376,9 +413,11 @@ final class MockAPNsService: APNsServiceProtocol {
     func syncToken(endpointRaw: String, deviceId: String) async {
         guard let tokenHex = currentTokenHex, !tokenHex.isEmpty else { return }
         syncedTokens.append((endpoint: endpointRaw, deviceId: deviceId, tokenHex: tokenHex))
+        tokenSyncState = .synced(tokenHex: tokenHex)
     }
 
-    func unregisterToken(endpointRaw: String, deviceId: String) async {
+    func unregisterToken(endpointRaw: String, deviceId: String) async throws {
         unregisteredDevices.append((endpoint: endpointRaw, deviceId: deviceId))
+        lastUnregisterError = nil
     }
 }

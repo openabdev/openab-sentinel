@@ -72,6 +72,8 @@ final class AppState: ObservableObject {
     @Published private(set) var passkeySession: PasskeySession?
     @Published private(set) var passkeyState: PasskeyAuthState = .notRegistered
     @Published private(set) var apnsRegistrationState: APNsRegistrationState = .idle
+    @Published private(set) var apnsTokenSyncState: APNsTokenSyncState = .idle
+    @Published private(set) var apnsLastUnregisterError: String?
 
     @Published var endpoint: String {
         didSet {
@@ -371,9 +373,15 @@ final class AppState: ObservableObject {
         #endif
 
         self.apnsRegistrationState = self.apnsService.registrationState
+        self.apnsTokenSyncState = self.apnsService.tokenSyncState
+        self.apnsLastUnregisterError = self.apnsService.lastUnregisterError
         self.apnsService.onRegistrationStateChanged = { [weak self] newState in
             Task { @MainActor in
-                self?.apnsRegistrationState = newState
+                guard let self else { return }
+                self.apnsRegistrationState = newState
+                if case .registered = newState {
+                    await self.syncAPNsTokenIfAvailable()
+                }
             }
         }
         self.apnsService.onSilentPushWakeup = { [weak self] in
@@ -635,7 +643,13 @@ final class AppState: ObservableObject {
         }
 
         // Best-effort APNs token unregister before remote device revocation.
-        await apnsService.unregisterToken(endpointRaw: trimmedEndpoint, deviceId: existingDeviceId)
+        // Errors are propagated by APNsService and recorded visibly without blocking unpair when offline.
+        do {
+            try await apnsService.unregisterToken(endpointRaw: trimmedEndpoint, deviceId: existingDeviceId)
+            apnsLastUnregisterError = nil
+        } catch {
+            apnsLastUnregisterError = error.localizedDescription
+        }
 
         // Attempt remote revoke; retain tombstone until server confirms revoked=true.
         let capturedGeneration = profileGeneration
@@ -928,6 +942,7 @@ final class AppState: ObservableObject {
         guard !trimmedEndpoint.isEmpty else { return }
         await apnsService.syncToken(endpointRaw: trimmedEndpoint, deviceId: deviceId)
         apnsRegistrationState = apnsService.registrationState
+        apnsTokenSyncState = apnsService.tokenSyncState
     }
 
     /// Single pending-events catch-up path shared by foreground refresh and silent APNs wake-up.
