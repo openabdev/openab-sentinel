@@ -1,0 +1,320 @@
+import Foundation
+import XCTest
+@testable import Sentinel
+
+private final class ZeroNetworkURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var _requestCount = 0
+    private static var _recordedURLs: [String] = []
+
+    static var requestCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _requestCount
+    }
+
+    static var recordedURLs: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _recordedURLs
+    }
+
+    static func reset() {
+        lock.lock()
+        _requestCount = 0
+        _recordedURLs = []
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        Self.lock.lock()
+        Self._requestCount += 1
+        Self._recordedURLs.append(request.url?.absoluteString ?? "<nil>")
+        Self.lock.unlock()
+        client?.urlProtocol(self, didFailWithError: DemoModeError.networkDisabled)
+    }
+
+    override func stopLoading() {}
+}
+
+final class DemoModeTests: XCTestCase {
+    private func isRFC5737IPv4(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4, parts.allSatisfy({ (0...255).contains($0) }) else {
+            return false
+        }
+        return (parts[0] == 192 && parts[1] == 0 && parts[2] == 2)
+            || (parts[0] == 198 && parts[1] == 51 && parts[2] == 100)
+            || (parts[0] == 203 && parts[1] == 0 && parts[2] == 113)
+    }
+
+    private func extractIPv4Addresses(from text: String) -> [String] {
+        let pattern = #"\b(?:\d{1,3}\.){3}\d{1,3}\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.matches(in: text, range: range).compactMap { match in
+            Range(match.range, in: text).map { String(text[$0]) }
+        }
+    }
+
+    func testDemoFixturesContainOnlyFictionalDemoOrgAndRFC5737IPs() throws {
+        let events = DemoFixtures.events()
+        XCTAssertEqual(events.count, 4, "Demo Mode must ship all 4 canonical review events")
+
+        // 1. Clean green merge (no hits)
+        XCTAssertTrue(events.contains(where: { $0.risk == .none && $0.scan.isEmpty && $0.action.contains("合併") }))
+        // 2. Infra orange hit (swipe-approvable)
+        XCTAssertTrue(events.contains(where: { $0.risk == .orange && ($0.scan.hits["infra"] ?? 0) > 0 && !$0.scan.escalated }))
+        // 3. Credential red hit (locked on card list)
+        XCTAssertTrue(events.contains(where: { $0.risk == .red && ($0.scan.hits["credential"] ?? 0) > 0 && $0.scan.escalated }))
+        // 4. Non-merge action (issue creation)
+        XCTAssertTrue(events.contains(where: { $0.action == "開 issue" }))
+
+        var foundIPs: [String] = []
+        for event in events {
+            XCTAssertEqual(event.target, "demo-org/demo-repo")
+            XCTAssertTrue(event.caller.hasPrefix("demo-"), "Caller must be fictional demo-* placeholder: \(event.caller)")
+            XCTAssertTrue(event.id.hasPrefix("evt_demo_"), "Event ID must be prefixed evt_demo_: \(event.id)")
+            XCTAssertTrue((event.bodyRef ?? "").hasPrefix("demo://"), "bodyRef must stay local demo:// scheme")
+
+            let combined = [event.caller, event.target, event.action, event.title, event.reason, event.bodyRef ?? ""].joined(separator: " ")
+            XCTAssertFalse(combined.localizedCaseInsensitiveContains(".ts.net"), "Demo fixtures must not contain tailnet URLs")
+            XCTAssertFalse(combined.localizedCaseInsensitiveContains("https://"), "Demo fixtures must not contain external URLs")
+            XCTAssertFalse(combined.localizedCaseInsensitiveContains("openab"), "Demo fixtures must not reference real repos")
+
+            let ips = extractIPv4Addresses(from: combined)
+            for ip in ips {
+                XCTAssertTrue(isRFC5737IPv4(ip), "IP \(ip) in \(event.id) must belong to RFC 5737 documentation ranges")
+                foundIPs.append(ip)
+            }
+        }
+        XCTAssertGreaterThanOrEqual(foundIPs.count, 3, "Expected sample events to use RFC 5737 documentation IPs")
+    }
+
+    @MainActor
+    func testDemoModeMakesZeroNetworkCalls() async throws {
+        URLProtocol.registerClass(ZeroNetworkURLProtocol.self)
+        defer { URLProtocol.unregisterClass(ZeroNetworkURLProtocol.self) }
+        ZeroNetworkURLProtocol.reset()
+
+        let realSuite = "com.ttmuse.sentinel.tests.real-net-\(UUID().uuidString)"
+        let demoSuite = "com.ttmuse.sentinel.tests.demo-net-\(UUID().uuidString)"
+        let realDefaults = try XCTUnwrap(UserDefaults(suiteName: realSuite))
+        let demoDefaults = try XCTUnwrap(UserDefaults(suiteName: demoSuite))
+        defer {
+            realDefaults.removePersistentDomain(forName: realSuite)
+            demoDefaults.removePersistentDomain(forName: demoSuite)
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+        let realQueueURL = tempDir.appendingPathComponent("real-net-\(UUID().uuidString).json")
+        let demoQueueURL = tempDir.appendingPathComponent("demo-net-\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: realQueueURL)
+            try? FileManager.default.removeItem(at: demoQueueURL)
+        }
+
+        let demoSigning = DemoSigningService(
+            allowUnavailableFallback: true,
+            biometricsAvailabilityOverride: { (false, "Test simulator") }
+        )
+        let state = AppState(
+            signingService: LocalAuthSigningService(
+                allowUnavailableFallback: true,
+                keyStore: SoftwareDeviceKeyStore(autoEnrollOnFirstAccess: true),
+                deviceId: "ios-test-net",
+                biometricsAvailabilityOverride: { (false, "Test simulator") }
+            ),
+            decisionQueue: OfflineDecisionQueue(fileURL: realQueueURL),
+            userDefaults: realDefaults,
+            demoSigningService: demoSigning,
+            demoDecisionQueue: OfflineDecisionQueue(fileURL: demoQueueURL),
+            demoUserDefaults: demoDefaults
+        )
+
+        state.enterDemoMode()
+        XCTAssertTrue(state.isDemoMode)
+
+        // Exercise full local flow + restricted network actions
+        state.endpoint = "https://should-never-be-called.example.ts.net"
+        await state.pairDevice()
+        await state.unpairDevice()
+        await state.clearOrphanLocalKey()
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_001", decision: .approve))
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_002", decision: .approve))
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_003", decision: .deny))
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_004", decision: .approve))
+        state.clearHistory()
+        state.exitDemoMode()
+
+        XCTAssertEqual(ZeroNetworkURLProtocol.requestCount, 0, "Demo Mode made unexpected network requests: \(ZeroNetworkURLProtocol.recordedURLs)")
+    }
+
+    @MainActor
+    func testEnteringAndExitingDemoModePreservesRealProfileStateAndKeys() async throws {
+        let realSuite = "com.ttmuse.sentinel.tests.real-iso-\(UUID().uuidString)"
+        let demoSuite = "com.ttmuse.sentinel.tests.demo-iso-\(UUID().uuidString)"
+        let realDefaults = try XCTUnwrap(UserDefaults(suiteName: realSuite))
+        let demoDefaults = try XCTUnwrap(UserDefaults(suiteName: demoSuite))
+        defer {
+            realDefaults.removePersistentDomain(forName: realSuite)
+            demoDefaults.removePersistentDomain(forName: demoSuite)
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+        let realQueueURL = tempDir.appendingPathComponent("real-iso-\(UUID().uuidString).json")
+        let demoQueueURL = tempDir.appendingPathComponent("demo-iso-\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: realQueueURL)
+            try? FileManager.default.removeItem(at: demoQueueURL)
+        }
+
+        let realKeyStore = SoftwareDeviceKeyStore()
+        let realKeyInfo = try realKeyStore.enrollNewKey()
+
+        realDefaults.set("https://sentinel.example.ts.net", forKey: "sentinel.endpoint")
+        realDefaults.set("dev_real_01", forKey: "sentinel.paired_device_id")
+        realDefaults.set("sentinel.example.ts.net", forKey: "sentinel.paired_rp_id")
+        realDefaults.set(realKeyInfo.keyID, forKey: "sentinel.paired_key_id")
+        realDefaults.set(Date(timeIntervalSince1970: 1_700_000_000).timeIntervalSince1970, forKey: "sentinel.paired_at")
+        realDefaults.set(ThemeID.styleA.rawValue, forKey: "sentinel.theme_id")
+        realDefaults.set(true, forKey: "sentinel.swap_swipe_direction")
+        realDefaults.set(FaceIDPolicy.mediumAndHigh.rawValue, forKey: "sentinel.faceid_policy")
+
+        let realQueue = OfflineDecisionQueue(fileURL: realQueueURL)
+        let realDecision = SignedDecision(
+            rpId: "sentinel.example.ts.net",
+            deviceId: "dev_real_01",
+            eventId: "evt_real_001",
+            decision: .approve,
+            signedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            keyID: realKeyInfo.keyID,
+            keySource: .simulatorSoftwareKey,
+            signatureBase64: "REAL_SIG",
+            ownerPresenceVerified: true,
+            authMethodLabel: "Face ID",
+            simulated: false
+        )
+        try realQueue.enqueue(realDecision)
+
+        let demoSigning = DemoSigningService(
+            allowUnavailableFallback: true,
+            biometricsAvailabilityOverride: { (false, "Test simulator") }
+        )
+        let state = AppState(
+            signingService: LocalAuthSigningService(
+                allowUnavailableFallback: true,
+                keyStore: realKeyStore,
+                rpId: "sentinel.example.ts.net",
+                deviceId: "dev_real_01",
+                expectedKeyId: realKeyInfo.keyID,
+                biometricsAvailabilityOverride: { (false, "Test simulator") }
+            ),
+            keyStore: realKeyStore,
+            decisionQueue: realQueue,
+            userDefaults: realDefaults,
+            demoSigningService: demoSigning,
+            demoDecisionQueue: OfflineDecisionQueue(fileURL: demoQueueURL),
+            demoUserDefaults: demoDefaults
+        )
+
+        let originalPairingState = state.pairingState
+        let originalEvents = state.events
+        let originalHistory = state.decisionHistory
+
+        // Enter Demo Mode and mutate everything aggressively
+        state.enterDemoMode()
+        XCTAssertTrue(state.isDemoMode)
+        XCTAssertTrue(state.isAuthenticated)
+        XCTAssertEqual(state.pairingState, .unpaired)
+        XCTAssertEqual(state.endpoint, "")
+        XCTAssertEqual(state.events.count, 4)
+
+        state.themeID = .styleD
+        state.swapSwipeDirection = false
+        state.faceIDPolicy = .none
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_001", decision: .approve))
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_003", decision: .deny))
+        XCTAssertEqual(state.decisionHistory.count, 2)
+        XCTAssertTrue(state.decisionHistory.allSatisfy { $0.simulated && $0.keySource == .demoLocalKey })
+
+        // Attempt restricted actions in Demo Mode
+        await state.pairDevice()
+        await state.unpairDevice()
+        await state.clearOrphanLocalKey()
+
+        // Exit Demo Mode and verify real state is completely intact
+        state.exitDemoMode()
+        XCTAssertFalse(state.isDemoMode)
+        XCTAssertFalse(state.isAuthenticated)
+        XCTAssertEqual(state.pairingState, originalPairingState)
+        XCTAssertEqual(state.endpoint, "https://sentinel.example.ts.net")
+        XCTAssertEqual(state.themeID, .styleA)
+        XCTAssertTrue(state.swapSwipeDirection)
+        XCTAssertEqual(state.faceIDPolicy, .mediumAndHigh)
+        XCTAssertEqual(state.events, originalEvents)
+        XCTAssertEqual(state.decisionHistory, originalHistory)
+        XCTAssertEqual(try realKeyStore.loadExistingKeyInfo(), realKeyInfo)
+        XCTAssertEqual(try realQueue.load(), [realDecision])
+        XCTAssertEqual(realDefaults.string(forKey: "sentinel.paired_device_id"), "dev_real_01")
+        XCTAssertEqual(realDefaults.string(forKey: "sentinel.theme_id"), ThemeID.styleA.rawValue)
+    }
+
+    @MainActor
+    func testDemoSigningRespectsFaceIDPolicyAndRejectNeverRequiresFaceID() async throws {
+        var authCalls = 0
+        let demoSigning = DemoSigningService(
+            allowUnavailableFallback: true,
+            biometricsAvailabilityOverride: {
+                authCalls += 1
+                return (false, "No biometrics in unit test")
+            }
+        )
+        let suite = "com.ttmuse.sentinel.tests.demo-policy-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let tempQueue = FileManager.default.temporaryDirectory.appendingPathComponent("demo-policy-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempQueue) }
+
+        let state = AppState(
+            decisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+            userDefaults: defaults,
+            demoSigningService: demoSigning,
+            demoDecisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+            demoUserDefaults: defaults
+        )
+        state.enterDemoMode()
+
+        // Default highOnly: green/orange approve skip Face ID; red approve invokes Face ID.
+        XCTAssertEqual(state.faceIDPolicy, .highOnly)
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_001", decision: .approve))
+        XCTAssertEqual(authCalls, 0)
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_002", decision: .approve))
+        XCTAssertEqual(authCalls, 0)
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_003", decision: .approve))
+        XCTAssertEqual(authCalls, 1)
+
+        // Policy .all: deny STILL never invokes Face ID.
+        state.events = DemoFixtures.events()
+        state.faceIDPolicy = .all
+        authCalls = 0
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_003", decision: .deny))
+        XCTAssertEqual(authCalls, 0, "Deny must never invoke Face ID even under .all policy")
+
+        let latest = try XCTUnwrap(state.decisionHistory.first)
+        XCTAssertTrue(latest.simulated)
+        XCTAssertEqual(latest.keySource, .demoLocalKey)
+        XCTAssertEqual(latest.rpId, DemoFixtures.demoRPID)
+        XCTAssertEqual(latest.deviceId, DemoFixtures.demoDeviceID)
+        XCTAssertTrue(latest.keyID.hasPrefix("demo-key-"))
+    }
+}

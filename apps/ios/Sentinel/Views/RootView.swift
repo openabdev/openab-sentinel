@@ -95,8 +95,17 @@ struct RootView: View {
                             .ignoresSafeArea()
 
                         VStack(spacing: 0) {
+                            if appState.isDemoMode {
+                                DemoModeBanner {
+                                    appState.exitDemoMode()
+                                }
+                            }
+
                             if selectedDestination == .cards {
-                                ShellTopBar(title: "Gate 卡片", onOpenDrawer: openDrawer)
+                                ShellTopBar(
+                                    title: appState.isDemoMode ? "Demo · Gate 卡片" : "Gate 卡片",
+                                    onOpenDrawer: openDrawer
+                                )
                             } else {
                                 Color.clear
                                     .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
@@ -194,12 +203,12 @@ struct RootView: View {
     private var drawerMenu: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Sentinel")
+                Text(appState.isDemoMode ? "Demo" : "Sentinel")
                     .font(.title2.bold())
-                    .foregroundStyle(.primary)
-                Text("Gate Client")
+                    .foregroundStyle(appState.isDemoMode ? .orange : .primary)
+                Text(appState.isDemoMode ? "Offline Demo Mode" : "Gate Client")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(appState.isDemoMode ? .orange.opacity(0.9) : .secondary)
             }
             .padding(.horizontal, 20)
             .padding(.top, 20)
@@ -294,6 +303,31 @@ struct RootView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("drawerItem_theme")
+
+                if appState.isDemoMode {
+                    Divider()
+                        .padding(.vertical, 8)
+
+                    Button {
+                        closeDrawer()
+                        appState.exitDemoMode()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "rectangle.portrait.and.arrow.right")
+                                .font(.body)
+                                .frame(width: 24)
+                            Text("Exit Demo")
+                                .font(.body.weight(.semibold))
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .foregroundStyle(.orange)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("drawerItem_exitDemo")
+                }
             }
             .padding(12)
 
@@ -370,6 +404,47 @@ struct RootView: View {
     }
 }
 
+struct DemoModeBanner: View {
+    let onExit: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text("DEMO")
+                .font(.caption2.weight(.heavy))
+                .foregroundStyle(.black)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(Color.orange))
+
+            Text("Offline sample data · never transmitted")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.orange)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Button("Exit", action: onExit)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.black)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(Color.orange.opacity(0.95)))
+                .accessibilityIdentifier("exitDemoModeButton")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
+        .background(Color.orange.opacity(0.16))
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.orange.opacity(0.45))
+                .frame(height: 0.5)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("demoModeBanner")
+    }
+}
+
 private struct EventDetailStubView: View {
     let event: GateEvent
     @ObservedObject var appState: AppState
@@ -382,7 +457,14 @@ private struct EventDetailStubView: View {
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                ShellTopBar(title: "事件詳情 [STUB]") {
+                if appState.isDemoMode {
+                    DemoModeBanner {
+                        dismiss()
+                        appState.exitDemoMode()
+                    }
+                }
+
+                ShellTopBar(title: appState.isDemoMode ? "Demo · 事件詳情" : "事件詳情 [STUB]") {
                     Button("關閉") { dismiss() }
                         .buttonStyle(.plain)
                         .foregroundStyle(SentinelShellPalette.primaryText)

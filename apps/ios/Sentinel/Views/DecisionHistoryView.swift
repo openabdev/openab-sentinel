@@ -18,8 +18,14 @@ struct DecisionHistoryView: View {
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
+                if appState.isDemoMode {
+                    DemoModeBanner {
+                        appState.exitDemoMode()
+                    }
+                }
+
                 if isTopBarActive {
-                    ShellTopBar(title: "決定紀錄", onOpenDrawer: onOpenDrawer) {
+                    ShellTopBar(title: appState.isDemoMode ? "Demo · 決定紀錄" : "決定紀錄", onOpenDrawer: onOpenDrawer) {
                         if !appState.decisionHistory.isEmpty {
                             Button("清除", role: .destructive) {
                                 appState.clearHistory()
@@ -47,7 +53,7 @@ struct DecisionHistoryView: View {
                 }
                 .listRowBackground(SentinelShellPalette.surface)
             } else {
-                Section("本機已簽署決定") {
+                Section(appState.isDemoMode ? "DEMO — 本機決定紀錄（絕不傳送）" : "本機已簽署決定") {
                     ForEach(appState.decisionHistory) { item in
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {

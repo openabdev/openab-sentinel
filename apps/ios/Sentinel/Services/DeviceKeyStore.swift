@@ -7,6 +7,7 @@ import Security
 enum DeviceKeySource: String, Codable, Equatable {
     case secureEnclave = "secure_enclave"
     case simulatorSoftwareKey = "simulator_software_key"
+    case demoLocalKey = "demo_local_key"
 
     var displayLabel: String {
         switch self {
@@ -14,6 +15,8 @@ enum DeviceKeySource: String, Codable, Equatable {
             return "Secure Enclave"
         case .simulatorSoftwareKey:
             return "Simulator Software Key"
+        case .demoLocalKey:
+            return "Demo Key (Local Only)"
         }
     }
 }
