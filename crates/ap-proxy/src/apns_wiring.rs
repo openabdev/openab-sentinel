@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use axum::Router;
 use libnearpush::{
-    build_router, ApnsConfig, ApnsDispatcher, ApnsSendOutcome, EventStatus, GateError, GateStore,
-    PublishEventInput, PublishedEvent,
+    build_router, format_rfc3339, ApnsConfig, ApnsDispatcher, ApnsSendOutcome, EventStatus,
+    GateError, GateStore, PublishEventInput, PublishedEvent, RiskLevel, ScanSummary,
 };
 use time::OffsetDateTime;
 use tokio::task::JoinHandle;
@@ -97,6 +97,48 @@ impl ApnsDaemonState {
     /// their tailnet WhoIs Enforce middleware; requests without it fail closed with `403`.
     pub fn router(&self) -> Router {
         build_router(self.store.clone())
+    }
+
+    /// Production wiring helper: loads optional APNs config from `SENTINEL_APNS_*` env vars
+    /// and ALWAYS attaches the resulting `ApnsDaemonState` to `app` (enabled or disabled) so
+    /// events are still persisted to `GateStore` with no APNs task spawned when unconfigured.
+    pub(crate) fn wire_from_env(
+        app: &mut Arc<crate::passthrough::PtApp>,
+        store: GateStore,
+    ) -> Result<(), GateError> {
+        let state = Self::from_env(store)?;
+        crate::passthrough::PtApp::set_apns(app, Arc::new(state));
+        Ok(())
+    }
+
+    /// Publishes a hold event into `GateStore` whose expiry matches the authoritative `hold_ttl`
+    /// (`hold_secs` in blocking mode, `async_hold_secs` in async mode).
+    pub fn publish_hold_event(
+        &self,
+        id: String,
+        target: String,
+        action: String,
+        payload_ref: String,
+        hold_ttl: Duration,
+        now: OffsetDateTime,
+    ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
+        let ttl = time::Duration::try_from(hold_ttl).unwrap_or(time::Duration::MAX);
+        let input = PublishEventInput {
+            id,
+            caller: "ap-proxy".to_string(),
+            target,
+            action,
+            title: "Approval requested".to_string(),
+            payload_ref,
+            reason: "policy_hold".to_string(),
+            risk: RiskLevel::Orange,
+            scan: ScanSummary {
+                hits: Default::default(),
+                escalated: false,
+            },
+            expiry: format_rfc3339(now + ttl),
+        };
+        self.publish(input, now)
     }
 
     /// Persists `input` to `GateStore` synchronously and returns immediately (`#163`).
@@ -376,6 +418,40 @@ mod tests {
             .unwrap();
         assert_eq!(invalid_resp.status(), StatusCode::BAD_REQUEST);
 
+        // 2b. Wrong-owner PATCH fails closed with 403.
+        let wrong_owner_patch = with_peer(state.router(), BOB)
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/devices/{DEVICE_ID}/apns"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "apns_token": TOKEN_A,
+                            "apns_environment": "production"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_owner_patch.status(), StatusCode::FORBIDDEN);
+
+        // 2c. Unauthenticated DELETE fails closed with 403.
+        let unauth_delete = state
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/devices/{DEVICE_ID}/apns"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_delete.status(), StatusCode::FORBIDDEN);
+
         // 3. Valid PATCH by owner updates token and environment.
         let new_token = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
         let patch_resp = with_peer(state.router(), ALICE)
@@ -547,5 +623,109 @@ mod tests {
         assert_eq!(published.event.id, "evt_disabled");
         assert!(handle.is_none());
         assert!(store.get_event("evt_disabled", now).is_ok());
+    }
+
+    #[tokio::test]
+    async fn production_wiring_attaches_disabled_state_and_persists_events() {
+        let now = OffsetDateTime::now_utc();
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        enroll_alice_with_apns(&store, "production", now);
+
+        // Build a minimal PtApp matching production run_passthrough() setup.
+        let policy_text = r#"version = 1
+
+[listen]
+proxy = "127.0.0.1:8443"
+
+[limits]
+max_body_bytes = 1024
+
+[passthrough]
+public_authority = "127.0.0.1:8443"
+body_read_secs = 5
+hold_secs = 600
+
+[[identity]]
+name = "agent"
+caller_key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[[route]]
+name = "api"
+host = "example.com"
+port = 443
+mode = "passthrough"
+
+[[grant]]
+identity = "agent"
+route = "api"
+methods = ["POST"]
+paths = ["/"]
+"#;
+        let cfg = ap_core::config::load(policy_text).unwrap();
+        let mut app = crate::passthrough::PtApp::new(
+            std::path::PathBuf::from("policy.toml"),
+            cfg,
+            policy_text,
+            crate::audit_sink::AuditSink::new(Box::new(std::io::sink())),
+            reqwest::Client::new(),
+        );
+
+        // Production wiring helper must attach the state even when SENTINEL_APNS_* is unset.
+        ApnsDaemonState::wire_from_env(&mut app, store.clone()).unwrap();
+        let apns = app
+            .apns
+            .as_ref()
+            .expect("production wiring must attach disabled ApnsDaemonState");
+        assert!(
+            !apns.is_enabled(),
+            "expected disabled mode when SENTINEL_APNS_* is unset"
+        );
+
+        // Hold event must still persist into GateStore with no APNs task spawned.
+        let (published, handle) = apns
+            .publish_hold_event(
+                "evt_prod_disabled".to_string(),
+                "example.com".to_string(),
+                "POST /items".to_string(),
+                "sha256:digest".to_string(),
+                Duration::from_secs(600),
+                now,
+            )
+            .unwrap();
+        assert_eq!(published.event.id, "evt_prod_disabled");
+        assert!(handle.is_none(), "disabled mode must spawn no APNs task");
+        assert!(store.get_event("evt_prod_disabled", now).is_ok());
+    }
+
+    #[tokio::test]
+    async fn hold_event_expiry_matches_600s_hold_ttl_at_t301() {
+        let now = OffsetDateTime::now_utc();
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let state = ApnsDaemonState::disabled(store.clone());
+
+        let (published, handle) = state
+            .publish_hold_event(
+                "evt_async_600".to_string(),
+                "api.github.com".to_string(),
+                "POST /repos/org/repo/pulls/1/merge".to_string(),
+                "sha256:hold600".to_string(),
+                Duration::from_secs(600),
+                now,
+            )
+            .unwrap();
+        assert_eq!(published.event.id, "evt_async_600");
+        assert!(handle.is_none());
+
+        // Still actionable (Pending) at t = 301s (past the old hardcoded 300s expiry).
+        let at_301 = store
+            .get_event("evt_async_600", now + time::Duration::seconds(301))
+            .expect("event must remain readable at t=301s");
+        assert_eq!(at_301.status, libnearpush::EventStatus::Pending);
+
+        // Expired once past t = 600s.
+        let at_601 = store
+            .get_event("evt_async_600", now + time::Duration::seconds(601))
+            .expect("event must remain readable at t=601s");
+        assert_eq!(at_601.status, libnearpush::EventStatus::Expired);
     }
 }

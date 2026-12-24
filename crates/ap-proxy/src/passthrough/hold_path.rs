@@ -125,6 +125,7 @@ fn announce(
     route: &Route,
     held: &crate::hold::Held,
     req: &HeldRequest,
+    hold_ttl: Duration,
 ) {
     let github_route = is_github_route(route);
     if github_route {
@@ -134,22 +135,14 @@ fn announce(
     }
     if let Some(ref apns) = app.apns {
         let now = time::OffsetDateTime::now_utc();
-        let input = libnearpush::PublishEventInput {
-            id: held.id.clone(),
-            caller: "ap-proxy".to_string(),
-            target: req.upstream.host.clone(),
-            action: format!("{} {}", ctx.method, ctx.path),
-            title: "Approval requested".to_string(),
-            payload_ref: held.digest.clone(),
-            reason: "policy_hold".to_string(),
-            risk: libnearpush::RiskLevel::Orange,
-            scan: libnearpush::ScanSummary {
-                hits: Default::default(),
-                escalated: false,
-            },
-            expiry: libnearpush::format_rfc3339(now + time::Duration::minutes(5)),
-        };
-        if let Err(err) = apns.publish(input, now) {
+        if let Err(err) = apns.publish_hold_event(
+            held.id.clone(),
+            req.upstream.host.clone(),
+            format!("{} {}", ctx.method, ctx.path),
+            held.digest.clone(),
+            hold_ttl,
+            now,
+        ) {
             eprintln!(
                 "auth-proxy: apns publish skipped event_id={} code={}",
                 held.id, err.code
@@ -663,7 +656,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
     // anything. The entry's state does not depend on the outcome, so a failure only leaves a
     // `notify_failed` line.
     if held.superseded.is_none() || app.view_base.is_some() {
-        announce(&app, &ctx, route, &held, &req);
+        announce(&app, &ctx, route, &held, &req, app.hold.limits().hold);
     }
     let mut guard = Guard {
         app: Arc::clone(&app),

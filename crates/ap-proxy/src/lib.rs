@@ -529,15 +529,9 @@ a passthrough-only config has no per-UID rules"
         "sentinel.local",
         "Sentinel Gate",
     ));
-    match apns_wiring::ApnsDaemonState::from_env(apns_store) {
-        Ok(state) if state.is_enabled() => {
-            passthrough::PtApp::set_apns(&mut app, Arc::new(state));
-        }
-        Ok(_) => {}
-        Err(e) => {
-            eprintln!("auth-proxy: APNs configuration error: {e}");
-            return 2;
-        }
+    if let Err(e) = apns_wiring::ApnsDaemonState::wire_from_env(&mut app, apns_store) {
+        eprintln!("auth-proxy: APNs configuration error: {e}");
+        return 2;
     }
     if !enrichment_tokens.is_empty() {
         passthrough::PtApp::set_enrichment_tokens(&mut app, enrichment_tokens);
