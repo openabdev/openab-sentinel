@@ -212,6 +212,7 @@ final class PairingClientTests: XCTestCase {
                 signingService: initialSigning,
                 pairingClient: client,
                 keyStore: keyStore,
+                apnsService: MockAPNsService(),
                 userDefaults: defaults
             )
         }
@@ -817,6 +818,7 @@ final class PairingClientTests: XCTestCase {
                 signingService: LocalAuthSigningService(keyStore: keyStore),
                 pairingClient: client,
                 keyStore: keyStore,
+                apnsService: MockAPNsService(),
                 userDefaults: defaults
             )
         }
@@ -929,7 +931,7 @@ final class PairingClientTests: XCTestCase {
             biometricsAvailabilityOverride: { (false, "Simulator") }
         )
         let appState = await MainActor.run {
-            AppState(signingService: signing, pairingClient: client, keyStore: autoEnrollStore, userDefaults: defaults)
+            AppState(signingService: signing, pairingClient: client, keyStore: autoEnrollStore, apnsService: MockAPNsService(), userDefaults: defaults)
         }
         await MainActor.run { appState.endpoint = "https://sentinel.tailnet.ts.net" }
 
@@ -983,6 +985,7 @@ final class PairingClientTests: XCTestCase {
                 signingService: LocalAuthSigningService(keyStore: keyStore),
                 pairingClient: client,
                 keyStore: keyStore,
+                apnsService: MockAPNsService(),
                 userDefaults: defaults
             )
         }
