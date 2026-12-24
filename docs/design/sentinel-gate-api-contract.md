@@ -286,7 +286,7 @@ Pairing enrollments, challenge rejections, APNs updates, revocations, decision a
 
 - Content plane is tailnet-only; push notifications never carry event content.
 - Unreachable clients, unverified signatures, or expired events always fail closed.
-- Passkey/Face ID short-lived session bearer tokens and verifiable owner-presence assertions are deferred to a future versioned extension.
+- Passkey/Face ID short-lived session bearer tokens (`session-bearer-v2`) and WebAuthn owner-presence ceremonies are specified in [§9](#9-extension-session-bearer-v2--passkey-owner-presence-layer-147) (real-device end-to-end Passkey verification against a live `<rp_id>` + AASA host remains pending before pilot delivery).
 
 
 ## 9. Extension: `session-bearer-v2` — Passkey Owner-Presence Layer (`#147`)

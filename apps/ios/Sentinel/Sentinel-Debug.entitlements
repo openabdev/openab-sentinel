@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Debug builds use ?mode=developer so real-device development/testing against a
+	     tailnet-private RP works with Associated Domains Development Mode enabled.
+	     End-to-end real-device Passkey ceremonies remain unverified until a concrete
+	     <rp_id> + AASA host is deployed. -->
+	<key>com.apple.developer.associated-domains</key>
+	<array>
+		<string>webcredentials:sentinel.tailnet.ts.net?mode=developer</string>
+	</array>
+</dict>
+</plist>
