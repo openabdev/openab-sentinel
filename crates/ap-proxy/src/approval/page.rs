@@ -550,20 +550,20 @@ fn payload(c: &ViewContent, labels: &Labels) -> String {
 /// disabled (every state but `Pending`).
 fn actions(id: &str, csrf: Option<&str>) -> String {
     let mut b = String::from("<div class=\"actions\">\n");
-    for (action, label, class) in [
-        ("approve", "Approve", "btn approve"),
-        ("deny", "Deny", "btn deny"),
+    for (action, label, aria_label, class) in [
+        ("approve", "✓", "Approve", "btn approve"),
+        ("deny", "✗", "Deny", "btn deny"),
     ] {
         match csrf {
             Some(token) => b.push_str(&format!(
                 "<form method=\"post\" action=\"/pending/{id}/{action}\">\
 <input type=\"hidden\" name=\"csrf\" value=\"{token}\">\
-<button class=\"{class}\" type=\"submit\">{label}</button></form>\n",
+<button class=\"{class}\" type=\"submit\" aria-label=\"{aria_label}\">{label}</button></form>\n",
                 id = escape(id),
                 token = escape(token),
             )),
             None => b.push_str(&format!(
-                "<form><button class=\"{class}\" type=\"button\" disabled>{label}</button></form>\n"
+                "<form><button class=\"{class}\" type=\"button\" aria-label=\"{aria_label}\" disabled>{label}</button></form>\n"
             )),
         }
     }
@@ -1339,5 +1339,39 @@ mod tests {
             assert!(html.contains(want), "{want}\n{html}");
         }
         assert_eq!(channel_id(&c.path), Some("4242"));
+    }
+
+    #[test]
+    fn action_buttons_use_universal_symbols_with_aria_labels() {
+        let enabled = actions("req-1", Some("csrf-tok"));
+        assert!(
+            enabled.contains(
+                "<button class=\"btn approve\" type=\"submit\" aria-label=\"Approve\">✓</button>"
+            ),
+            "{enabled}"
+        );
+        assert!(
+            enabled.contains(
+                "<button class=\"btn deny\" type=\"submit\" aria-label=\"Deny\">✗</button>"
+            ),
+            "{enabled}"
+        );
+        assert!(enabled.contains("action=\"/pending/req-1/approve\""));
+        assert!(enabled.contains("action=\"/pending/req-1/deny\""));
+        assert!(enabled.contains("value=\"csrf-tok\""));
+
+        let disabled = actions("req-1", None);
+        assert!(
+            disabled.contains(
+                "<button class=\"btn approve\" type=\"button\" aria-label=\"Approve\" disabled>✓</button>"
+            ),
+            "{disabled}"
+        );
+        assert!(
+            disabled.contains(
+                "<button class=\"btn deny\" type=\"button\" aria-label=\"Deny\" disabled>✗</button>"
+            ),
+            "{disabled}"
+        );
     }
 }
