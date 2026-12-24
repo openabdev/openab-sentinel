@@ -529,14 +529,95 @@ a passthrough-only config has no per-UID rules"
         "sentinel.local",
         "Sentinel Gate",
     ));
-    if let Err(e) = apns_wiring::ApnsDaemonState::wire_from_env(&mut app, apns_store) {
-        eprintln!("auth-proxy: APNs configuration error: {e}");
-        return 2;
-    }
-    let gate_bridge_task = app
-        .apns
-        .as_ref()
-        .map(|apns| apns.spawn_decision_bridge(Arc::clone(&app.hold), app.policy_source()));
+    let apns_state = match apns_wiring::ApnsDaemonState::wire_from_env(&mut app, apns_store) {
+        Ok(state) => state,
+        Err(e) => {
+            eprintln!("auth-proxy: APNs configuration error: {e}");
+            return 2;
+        }
+    };
+    let gate_bridge_task =
+        Some(apns_state.spawn_decision_bridge(Arc::clone(&app.hold), app.policy_source()));
+    let apns_listen_env = match apns_wiring::ApnsListenEnv::from_env() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("auth-proxy: {e}");
+            return 2;
+        }
+    };
+    let apns_setup = if let Some(apns_listen) = apns_listen_env {
+        // NOTE (#169 F2): The APNs listener allowlist is a startup snapshot whether sourced from
+        // SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS or inherited from [direct_bind].
+        // Revoking or changing allowed users/tags requires restarting auth-proxy.
+        let (req_users, req_tags) = if apns_listen.require_users.is_empty()
+            && apns_listen.require_tags.is_empty()
+        {
+            match direct_cfg.as_ref() {
+                Some(d) => {
+                    eprintln!(
+                            "auth-proxy: APNs listener inheriting [direct_bind] allowlist as a startup snapshot (restart required after allowlist changes)"
+                        );
+                    (d.require_users.clone(), d.require_tags.clone())
+                }
+                None => (Vec::new(), Vec::new()),
+            }
+        } else {
+            (apns_listen.require_users, apns_listen.require_tags)
+        };
+        if req_users.is_empty() && req_tags.is_empty() {
+            eprintln!(
+                "auth-proxy: APNs listener requires SENTINEL_APNS_REQUIRE_USERS or SENTINEL_APNS_REQUIRE_TAGS (or [direct_bind] allowlist)"
+            );
+            return 2;
+        }
+        let (whois, self_id) = match direct_setup.as_ref() {
+            Some((_, dcfg)) => (Arc::clone(&dcfg.whois), Some(dcfg.self_id.clone())),
+            None => {
+                let cli: Arc<oab_tailnet_identity::CliFn> =
+                    Arc::new(oab_tailnet_identity::tailscale_cli);
+                let status_json =
+                    match cli(&["status", "--json"], oab_tailnet_identity::CLI_TIMEOUT) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("auth-proxy: APNs listener tailscale status failed: {e}");
+                            return 2;
+                        }
+                    };
+                let self_id = match listener::direct::parse_self_identity(&status_json) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        eprintln!("auth-proxy: APNs listener self identity not ready: {e}");
+                        return 2;
+                    }
+                };
+                (
+                    Arc::new(oab_tailnet_identity::WhoIs::new(cli)),
+                    Some(self_id),
+                )
+            }
+        };
+        let apns_listener = match listener::direct::bind_tailnet(apns_listen.listen).await {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("auth-proxy: cannot bind the APNs tailnet listener: {e}");
+                return 2;
+            }
+        };
+        let enforce = apns_wiring::ApnsWhoIsEnforce::new(
+            whois,
+            oab_tailnet_identity::BindingPolicy::new(
+                oab_tailnet_identity::WhoIsMode::Enforce,
+                true,
+                req_users,
+                req_tags,
+            ),
+            self_id,
+        );
+        let apns_router = apns_state.router_with_whois_enforce(enforce);
+        Some((apns_listener, apns_router))
+    } else {
+        None
+    };
     if !enrichment_tokens.is_empty() {
         passthrough::PtApp::set_enrichment_tokens(&mut app, enrichment_tokens);
     }
@@ -651,6 +732,19 @@ a passthrough-only config has no per-UID rules"
         }
     };
     tokio::pin!(direct);
+    let apns_http = async {
+        match apns_setup {
+            Some((l, router)) => {
+                let apns_limits = apns_wiring::ApnsListenerLimits {
+                    max_connections: pt.max_connections,
+                    header_read: std::time::Duration::from_secs(pt.header_read_secs),
+                };
+                apns_wiring::serve_until(l, router, apns_limits, down.clone()).await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(apns_http);
     // Held requests notice a reload within a second (design 3.9).
     let mut reload = tokio::time::interval(std::time::Duration::from_secs(1));
     reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -667,6 +761,10 @@ a passthrough-only config has no per-UID rules"
             }
             () = &mut approval => {
                 eprintln!("auth-proxy: approval listener stopped");
+                return 1;
+            }
+            () = &mut apns_http => {
+                eprintln!("auth-proxy: APNs listener stopped");
                 return 1;
             }
             _ = reload.tick() => {
