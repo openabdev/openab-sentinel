@@ -547,6 +547,18 @@ impl ApnsDaemonState {
     /// - `Approved`: delegates to [`crate::approval::approve_checked`] so fail-closed policy
     ///   revalidation, one-shot claiming, and audit trail parity match the web approval path.
     /// - `Denied`: delegates to [`Table::deny`] with [`GATE_APPROVER`].
+    ///
+    /// # Why `Approved` checks `expiry` while `Denied` intentionally does not
+    ///
+    /// The asymmetry between `Approved` and `Denied` is deliberate and fail-closed:
+    /// - `Approved` **must** parse `event.expiry` as RFC3339 and verify `now <= expiry` before
+    ///   calling `approve_checked`; a stale or unparseable expiry can never authorize releasing
+    ///   a held request upstream.
+    /// - `Denied` can never mis-release a request. If the `hold::Table` entry is still `Pending`,
+    ///   applying the deny cleanly resolves/closes the held request as a fail-closed deny and frees
+    ///   its slot immediately. If the hold has already expired, been abandoned, or been decided,
+    ///   `Table::deny` returns `DenyResult::Expired`, `DenyResult::Gone`, or
+    ///   `DenyResult::AlreadyDecided` without releasing anything.
     pub async fn apply_gate_event(
         &self,
         event: &GateEvent,
@@ -611,6 +623,10 @@ impl ApnsDaemonState {
                 GateDecisionOutcome::Approved { hold_id, result }
             }
             EventStatus::Denied => {
+                // Intentionally omits the RFC3339 expiry check performed in `Approved`: a deny
+                // cannot release a request upstream. On a still-pending hold it closes the hold
+                // cleanly as fail-closed deny; on an already-expired/gone hold `Table::deny`
+                // returns `DenyResult::Expired` / `DenyResult::Gone`. See method doc comment.
                 let Some(decision_id) = event.resolved_decision_id.as_deref() else {
                     eprintln!(
                         "auth-proxy: gate decision rejected event_id={} hold_id={} outcome=malformed_missing_decision_id",
@@ -2642,5 +2658,244 @@ Host: x
         );
 
         bridge.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_oneshot_claim_web_vs_gate_stress() {
+        const ROUNDS: usize = 50;
+
+        let now = OffsetDateTime::now_utc();
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let (pair, rng) = enroll_alice_returning_key(&store, now);
+        let state = ApnsDaemonState::disabled(store.clone());
+
+        let table = test_hold_table();
+        let policy = allow_policy_source();
+        let audit_buf = SharedBuf::default();
+        let audit = Arc::new(crate::audit_sink::AuditSink::new(Box::new(
+            audit_buf.clone(),
+        )));
+
+        let mut web_wins = 0usize;
+        let mut gate_approve_wins = 0usize;
+        let mut gate_deny_wins = 0usize;
+
+        for round in 0..ROUNDS {
+            let decision_kind = if round % 2 == 0 {
+                libnearpush::DecisionKind::Approve
+            } else {
+                libnearpush::DecisionKind::Deny
+            };
+            let identity = "agent".to_string();
+            let held =
+                match table.admit(&identity, test_held_request(b"{\"race\":1}"), |_, _| Ok(())) {
+                    crate::hold::Admission::Held(h) => h,
+                    crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+                };
+            let hold_id = held.id.clone();
+            let hold_digest = held.digest.clone();
+            let audit_for_handler = Arc::clone(&audit);
+            let id_for_handler = identity.clone();
+            let hold_id_for_handler = hold_id.clone();
+
+            state
+                .publish_hold_event(
+                    hold_id.clone(),
+                    "example.com".to_string(),
+                    "POST /items".to_string(),
+                    hold_digest.clone(),
+                    Duration::from_secs(600),
+                    now,
+                )
+                .unwrap();
+
+            let req = sign_decision(
+                &pair,
+                &rng,
+                &format!("dec_stress_{round}"),
+                &hold_id,
+                decision_kind,
+                now,
+            );
+            store.submit_decision(&req, ALICE, now).unwrap();
+            let event = store.get_event(&hold_id, now).unwrap();
+
+            let handler = tokio::spawn(async move {
+                match held.decision.await.expect("decision channel closed") {
+                    crate::hold::Decision::Approved {
+                        approver, confirm, ..
+                    } => {
+                        confirm.send(crate::hold::Confirm::Started);
+                        audit_for_handler.write_hold(&ap_core::audit::HoldRec {
+                            request_id: hold_id_for_handler,
+                            identity: id_for_handler,
+                            route: Some("api".into()),
+                            method: "POST".into(),
+                            path: "/items".into(),
+                            digest: Some(hold_digest),
+                            transition: "approved",
+                            approver: Some(approver.clone()),
+                            code: None,
+                            status: Some(200),
+                            duration_ms: 0,
+                            auth_present: false,
+                            upstream: None,
+                            policy_generation: Some(1),
+                            peer: None,
+                        });
+                        ("approved", approver)
+                    }
+                    crate::hold::Decision::Denied { approver } => {
+                        audit_for_handler.write_hold(&ap_core::audit::HoldRec {
+                            request_id: hold_id_for_handler,
+                            identity: id_for_handler,
+                            route: Some("api".into()),
+                            method: "POST".into(),
+                            path: "/items".into(),
+                            digest: Some(hold_digest),
+                            transition: "denied",
+                            approver: Some(approver.clone()),
+                            code: Some("human_denied".into()),
+                            status: Some(423),
+                            duration_ms: 0,
+                            auth_present: false,
+                            upstream: None,
+                            policy_generation: Some(1),
+                            peer: None,
+                        });
+                        ("denied", approver)
+                    }
+                    other => panic!("unexpected decision: {other:?}"),
+                }
+            });
+
+            let barrier = Arc::new(tokio::sync::Barrier::new(3));
+
+            let b1 = Arc::clone(&barrier);
+            let t1 = Arc::clone(&table);
+            let p1 = policy.clone();
+            let h1 = hold_id.clone();
+            let web_task = tokio::spawn(async move {
+                b1.wait().await;
+                crate::approval::approve_checked(&t1, &p1, &h1, "owner").await
+            });
+
+            let b2 = Arc::clone(&barrier);
+            let s2 = state.clone();
+            let e2 = event.clone();
+            let t2 = Arc::clone(&table);
+            let p2 = policy.clone();
+            let gate_task_1 = tokio::spawn(async move {
+                b2.wait().await;
+                s2.apply_gate_event(&e2, &t2, &p2, now).await
+            });
+
+            let b3 = Arc::clone(&barrier);
+            let s3 = state.clone();
+            let e3 = event.clone();
+            let t3 = Arc::clone(&table);
+            let p3 = policy.clone();
+            let gate_task_2 = tokio::spawn(async move {
+                b3.wait().await;
+                s3.apply_gate_event(&e3, &t3, &p3, now).await
+            });
+
+            let (web_res, gate_res_1, gate_res_2) =
+                tokio::join!(web_task, gate_task_1, gate_task_2);
+            let web_res = web_res.expect("web task panicked");
+            let gate_res_1 = gate_res_1.expect("gate task 1 panicked");
+            let gate_res_2 = gate_res_2.expect("gate task 2 panicked");
+
+            let web_won = web_res == crate::hold::ApproveResult::Success;
+            let gate_outcomes = [gate_res_1, gate_res_2];
+
+            // Atomic HoldMap::take guarantees exactly one gate task claims the mapping and the
+            // duplicate task observes UnknownEvent.
+            let unknown_count = gate_outcomes
+                .iter()
+                .filter(|o| **o == super::GateDecisionOutcome::UnknownEvent)
+                .count();
+            assert_eq!(
+                unknown_count, 1,
+                "round {round}: expected exactly 1 UnknownEvent from duplicate gate tasks, got {gate_outcomes:?}"
+            );
+
+            let gate_approve_won = gate_outcomes.iter().any(|o| {
+                matches!(
+                    o,
+                    super::GateDecisionOutcome::Approved {
+                        result: crate::hold::ApproveResult::Success,
+                        ..
+                    }
+                )
+            });
+            let gate_deny_won = gate_outcomes.iter().any(|o| {
+                matches!(
+                    o,
+                    super::GateDecisionOutcome::Denied {
+                        result: crate::hold::DenyResult::Denied,
+                        ..
+                    }
+                )
+            });
+
+            let winners =
+                usize::from(web_won) + usize::from(gate_approve_won) + usize::from(gate_deny_won);
+            assert_eq!(
+                winners, 1,
+                "round {round}: expected exactly 1 winner, got web={web_res:?} gate={gate_outcomes:?}"
+            );
+
+            let (transition, approver) = tokio::time::timeout(Duration::from_secs(2), handler)
+                .await
+                .expect("handler timed out")
+                .expect("handler panicked");
+
+            if web_won {
+                web_wins += 1;
+                assert_eq!((transition, approver.as_str()), ("approved", "owner"));
+                assert_eq!(table.state(&hold_id), Some(crate::hold::State::Approved));
+            } else if gate_approve_won {
+                gate_approve_wins += 1;
+                assert_eq!(
+                    (transition, approver.as_str()),
+                    ("approved", super::GATE_APPROVER)
+                );
+                assert_eq!(table.state(&hold_id), Some(crate::hold::State::Approved));
+            } else if gate_deny_won {
+                gate_deny_wins += 1;
+                assert_eq!(
+                    (transition, approver.as_str()),
+                    ("denied", super::GATE_APPROVER)
+                );
+                assert_eq!(table.state(&hold_id), Some(crate::hold::State::Denied));
+            }
+
+            assert!(state.mapped_hold_id(&hold_id).is_none());
+        }
+
+        assert_eq!(web_wins + gate_approve_wins + gate_deny_wins, ROUNDS);
+
+        let audit_text = String::from_utf8(audit_buf.0.lock().unwrap().clone()).unwrap();
+        let audit_lines: Vec<&str> = audit_text.lines().collect();
+        assert_eq!(audit_lines.len(), ROUNDS);
+
+        let approved_audit = audit_lines
+            .iter()
+            .filter(|line| line.contains(r#""transition":"approved""#))
+            .count();
+        let denied_audit = audit_lines
+            .iter()
+            .filter(|line| line.contains(r#""transition":"denied""#))
+            .count();
+        assert_eq!(approved_audit, web_wins + gate_approve_wins);
+        assert_eq!(denied_audit, gate_deny_wins);
+
+        let store_decision_audit = store
+            .audit_log()
+            .into_iter()
+            .filter(|r| r.kind == "decision")
+            .count();
+        assert_eq!(store_decision_audit, ROUNDS);
     }
 }
