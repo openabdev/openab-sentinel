@@ -13,14 +13,47 @@ struct SettingsView: View {
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
+                if appState.isDemoMode {
+                    DemoModeBanner {
+                        appState.exitDemoMode()
+                    }
+                }
+
                 if isTopBarActive {
-                    ShellTopBar(title: "設定", onOpenDrawer: onOpenDrawer)
+                    ShellTopBar(title: appState.isDemoMode ? "Demo · 設定" : "設定", onOpenDrawer: onOpenDrawer)
                 } else {
                     Color.clear
                         .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
                 }
 
                 Form {
+            Section("0. Demo Mode（離線預覽）") {
+                if appState.isDemoMode {
+                    LabeledContent("目前設定檔", value: DemoFixtures.profileName)
+                    Text("您目前位於離線 Demo 模式。所有決定僅儲存在本機 DEMO 空間，絕不會連線或影響真實配對金鑰與資料。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Button(role: .destructive) {
+                        appState.exitDemoMode()
+                    } label: {
+                        Label("Exit Demo Mode", systemImage: "rectangle.portrait.and.arrow.right")
+                    }
+                    .accessibilityIdentifier("settingsExitDemoButton")
+                } else {
+                    Text("無需 Endpoint 或配對，即可使用虛構範例事件離線體驗完整卡片、滑動與 Face ID 政策流程。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button {
+                        appState.enterDemoMode()
+                    } label: {
+                        Label("Try the demo", systemImage: "play.rectangle.fill")
+                    }
+                    .disabled(appState.isPairingMutationInFlight)
+                    .accessibilityIdentifier("settingsTryDemoButton")
+                }
+            }
+            .listRowBackground(SentinelShellPalette.surface)
+
             Section("1. Sentinel Endpoint（使用者自填，無寫死）") {
                 TextField("https://sentinel.example.ts.net", text: $appState.endpoint)
                     .textInputAutocapitalization(.never)
@@ -84,7 +117,7 @@ struct SettingsView: View {
                             Text("配對裝置（Pair Device）")
                         }
                     }
-                    .disabled(appState.pairingState == .pairing)
+                    .disabled(appState.pairingState == .pairing || appState.isDemoMode)
                     .accessibilityIdentifier("pairDeviceButton")
                 } else if appState.canUnpair {
                     Text("若要重新配對，請先解除目前裝置配對（避免覆寫使用中的裝置金鑰）。")

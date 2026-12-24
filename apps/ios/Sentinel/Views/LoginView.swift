@@ -83,6 +83,22 @@ struct LoginView: View {
                             .multilineTextAlignment(.center)
                             .accessibilityIdentifier("passkey-status-label")
                     }
+
+                    Button {
+                        appState.enterDemoMode()
+                    } label: {
+                        HStack {
+                            Image(systemName: "play.rectangle.fill")
+                            Text("Try the demo")
+                                .fontWeight(.semibold)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.orange)
+                    .disabled(appState.isPairingMutationInFlight)
+                    .accessibilityIdentifier("tryDemoButton")
                 }
                 .padding(.horizontal, 24)
 

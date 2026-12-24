@@ -38,6 +38,30 @@ final class AppState: ObservableObject {
         static let pendingRevokeReason = "sentinel.pending_revoke_reason"
     }
 
+    private struct RealProfileSnapshot {
+        let isAuthenticated: Bool
+        let lastAuthMethod: String?
+        let statusBanner: String?
+        let statusBannerIsError: Bool
+        let selectedEventForDetail: GateEvent?
+        let pairingState: PairingState
+        let endpoint: String
+        let themeID: ThemeID
+        let connectionMode: ConnectionMode
+        let swapSwipeDirection: Bool
+        let faceIDPolicy: FaceIDPolicy
+        let events: [GateEvent]
+        let decisionHistory: [SignedDecision]
+        let identityStatus: IdentityLayerStatus
+        let simulatedCounter: Int
+    }
+
+    @Published private(set) var isDemoMode: Bool = false
+    @Published private(set) var activePairingMutationCount: Int = 0
+
+    var isPairingMutationInFlight: Bool {
+        activePairingMutationCount > 0
+    }
     @Published var isAuthenticated: Bool = false
     @Published var lastAuthMethod: String?
     @Published private(set) var statusBanner: String?
@@ -48,25 +72,40 @@ final class AppState: ObservableObject {
     @Published private(set) var passkeyState: PasskeyAuthState = .notRegistered
 
     @Published var endpoint: String {
-        didSet { userDefaults.set(endpoint, forKey: DefaultsKeys.endpoint) }
+        didSet {
+            guard !isSwitchingProfile else { return }
+            activePreferences.set(endpoint, forKey: DefaultsKeys.endpoint)
+        }
     }
 
     @Published var themeID: ThemeID {
-        didSet { userDefaults.set(themeID.rawValue, forKey: DefaultsKeys.themeID) }
+        didSet {
+            guard !isSwitchingProfile else { return }
+            activePreferences.set(themeID.rawValue, forKey: DefaultsKeys.themeID)
+        }
     }
 
     @Published var connectionMode: ConnectionMode {
-        didSet { userDefaults.set(connectionMode.rawValue, forKey: DefaultsKeys.connectionMode) }
+        didSet {
+            guard !isSwitchingProfile else { return }
+            activePreferences.set(connectionMode.rawValue, forKey: DefaultsKeys.connectionMode)
+        }
     }
 
     /// `false` (default): Left swipe = Go (`准` / approve), Right swipe = No Go (`駁` / deny).
     /// `true`: Right swipe = Go (`准` / approve), Left swipe = No Go (`駁` / deny).
     @Published var swapSwipeDirection: Bool {
-        didSet { userDefaults.set(swapSwipeDirection, forKey: DefaultsKeys.swapSwipeDirection) }
+        didSet {
+            guard !isSwitchingProfile else { return }
+            activePreferences.set(swapSwipeDirection, forKey: DefaultsKeys.swapSwipeDirection)
+        }
     }
 
     @Published var faceIDPolicy: FaceIDPolicy {
-        didSet { userDefaults.set(faceIDPolicy.rawValue, forKey: DefaultsKeys.faceIDPolicy) }
+        didSet {
+            guard !isSwitchingProfile else { return }
+            activePreferences.set(faceIDPolicy.rawValue, forKey: DefaultsKeys.faceIDPolicy)
+        }
     }
 
     @Published var events: [GateEvent] = []
@@ -82,15 +121,43 @@ final class AppState: ObservableObject {
     )
 
     private(set) var signingService: SigningServiceProtocol
-    let pairingClient: PairingClientProtocol
+    private let realPairingClient: PairingClientProtocol
     let passkeyClient: PasskeyClientProtocol
     let passkeySessionStore: PasskeySessionStoring
     let keyStore: DeviceKeyStoring
     let apnsService: APNsServiceProtocol
     let decisionQueue: OfflineDecisionQueue
     private let userDefaults: UserDefaults
+    private let demoSigningService: SigningServiceProtocol
+    private let demoPairingClient: PairingClientProtocol = DemoPairingClient()
+    private let demoDecisionQueue: OfflineDecisionQueue
+    private let demoPreferences: PreferencesStoring
+    private var realProfileSnapshot: RealProfileSnapshot?
+    private var isSwitchingProfile = false
+    private var profileGeneration: UInt64 = 0
     private var simulatedCounter = 1
     private var bannerDismissTask: Task<Void, Never>?
+
+    /// Profile-scoped pairing client: Demo Mode can ONLY ever obtain `DemoPairingClient`.
+    var pairingClient: PairingClientProtocol {
+        isDemoMode ? demoPairingClient : realPairingClient
+    }
+
+    private var activePreferences: PreferencesStoring {
+        isDemoMode ? demoPreferences : userDefaults
+    }
+
+    private var activeDecisionQueue: OfflineDecisionQueue {
+        isDemoMode ? demoDecisionQueue : decisionQueue
+    }
+
+    private var activeSigningService: SigningServiceProtocol {
+        isDemoMode ? demoSigningService : signingService
+    }
+
+    var activeProfileDisplayName: String {
+        isDemoMode ? DemoFixtures.profileName : "Sentinel"
+    }
 
     var pairedRecord: PairingRecord? {
         if case .paired(let record) = pairingState {
@@ -114,14 +181,16 @@ final class AppState: ObservableObject {
     }
 
     var needsLocalCleanup: Bool {
-        pendingCleanupKeyId != nil
+        !isDemoMode && pendingCleanupKeyId != nil
     }
 
     var activeEnrollmentRecord: PairingRecord? {
-        pairedRecord ?? pendingRevokeRecord
+        if isDemoMode { return nil }
+        return pairedRecord ?? pendingRevokeRecord
     }
 
     var activePairedDeviceId: String? {
+        if isDemoMode { return nil }
         if let id = activeEnrollmentRecord?.deviceId, !id.isEmpty, id != LocalAuthSigningService.unpairedDeviceID {
             return id
         }
@@ -134,7 +203,7 @@ final class AppState: ObservableObject {
     }
 
     var canUnpair: Bool {
-        activePairedDeviceId != nil
+        !isDemoMode && activePairedDeviceId != nil
     }
 
     init(
@@ -145,15 +214,20 @@ final class AppState: ObservableObject {
         keyStore: DeviceKeyStoring? = nil,
         apnsService: APNsServiceProtocol = MockAPNsService(),
         decisionQueue: OfflineDecisionQueue = OfflineDecisionQueue(),
-        userDefaults: UserDefaults = .standard
+        userDefaults: UserDefaults = .standard,
+        demoSigningService: SigningServiceProtocol? = nil,
+        demoDecisionQueue: OfflineDecisionQueue = OfflineDecisionQueue(fileURL: DemoFixtures.defaultQueueURL()),
+        demoUserDefaults: UserDefaults? = nil,
+        demoPreferences: PreferencesStoring? = nil
     ) {
         let resolvedKeyStore: DeviceKeyStoring = keyStore
             ?? (signingService as? LocalAuthSigningService)?.keyStore
             ?? (pairingClient as? PairingClient)?.keyStore
             ?? DeviceKeyStore.defaultStore()
         self.keyStore = resolvedKeyStore
-        self.signingService = signingService ?? LocalAuthSigningService(keyStore: resolvedKeyStore)
-        self.pairingClient = pairingClient ?? PairingClient(keyStore: resolvedKeyStore)
+        let resolvedSigning = signingService ?? LocalAuthSigningService(keyStore: resolvedKeyStore)
+        self.signingService = resolvedSigning
+        self.realPairingClient = pairingClient ?? PairingClient(keyStore: resolvedKeyStore)
         let resolvedPasskeyStore = passkeySessionStore ?? KeychainPasskeySessionStore()
         self.passkeySessionStore = resolvedPasskeyStore
         self.passkeyClient = passkeyClient ?? PasskeyClient(
@@ -164,6 +238,19 @@ final class AppState: ObservableObject {
         self.apnsService = apnsService
         self.decisionQueue = decisionQueue
         self.userDefaults = userDefaults
+        let fallbackFlag = (resolvedSigning as? LocalAuthSigningService)?.allowUnavailableFallback ?? false
+        self.demoSigningService = demoSigningService ?? DemoSigningService(allowUnavailableFallback: fallbackFlag)
+        self.demoDecisionQueue = demoDecisionQueue
+        // Fail closed to an isolated in-memory store; never fall back to UserDefaults.standard.
+        if let demoPreferences {
+            self.demoPreferences = demoPreferences
+        } else if let demoUserDefaults {
+            self.demoPreferences = demoUserDefaults
+        } else if let suite = UserDefaults(suiteName: DemoFixtures.demoDefaultsSuiteName) {
+            self.demoPreferences = suite
+        } else {
+            self.demoPreferences = InMemoryPreferencesStore()
+        }
 
         self.endpoint = userDefaults.string(forKey: DefaultsKeys.endpoint) ?? ""
         if let rawTheme = userDefaults.string(forKey: DefaultsKeys.themeID),
@@ -285,7 +372,108 @@ final class AppState: ObservableObject {
         }
     }
 
+    func enterDemoMode() {
+        guard !isDemoMode else { return }
+        guard !isPairingMutationInFlight else {
+            setStatusBanner("配對或解除配對進行中，請完成後再進入 Demo 模式。", isError: true)
+            return
+        }
+        profileGeneration &+= 1
+        realProfileSnapshot = RealProfileSnapshot(
+            isAuthenticated: isAuthenticated,
+            lastAuthMethod: lastAuthMethod,
+            statusBanner: statusBanner,
+            statusBannerIsError: statusBannerIsError,
+            selectedEventForDetail: selectedEventForDetail,
+            pairingState: pairingState,
+            endpoint: endpoint,
+            themeID: themeID,
+            connectionMode: connectionMode,
+            swapSwipeDirection: swapSwipeDirection,
+            faceIDPolicy: faceIDPolicy,
+            events: events,
+            decisionHistory: decisionHistory,
+            identityStatus: identityStatus,
+            simulatedCounter: simulatedCounter
+        )
+
+        bannerDismissTask?.cancel()
+        bannerDismissTask = nil
+        isSwitchingProfile = true
+        defer { isSwitchingProfile = false }
+        isDemoMode = true
+        endpoint = ""
+        themeID = demoPreferences.string(forKey: DefaultsKeys.themeID).flatMap(ThemeID.init(rawValue:)) ?? .default
+        connectionMode = demoPreferences.string(forKey: DefaultsKeys.connectionMode).flatMap(ConnectionMode.init(rawValue:)) ?? .default
+        swapSwipeDirection = demoPreferences.bool(forKey: DefaultsKeys.swapSwipeDirection)
+        faceIDPolicy = demoPreferences.string(forKey: DefaultsKeys.faceIDPolicy).flatMap(FaceIDPolicy.init(rawValue:)) ?? .default
+        pairingState = .unpaired
+        identityStatus = DemoFixtures.identityStatus
+        events = DemoFixtures.events()
+        decisionHistory = (try? demoDecisionQueue.load().reversed()) ?? []
+        selectedEventForDetail = nil
+        isAuthenticated = true
+        lastAuthMethod = "Demo (Offline)"
+        simulatedCounter = 1
+        cardRenderRevision &+= 1
+        setStatusBanner("已進入 DEMO 離線模式（僅使用本機範例資料，不會連線或修改真實配對）", isError: false)
+    }
+
+    func exitDemoMode() {
+        guard isDemoMode else { return }
+        profileGeneration &+= 1
+        bannerDismissTask?.cancel()
+        bannerDismissTask = nil
+        isSwitchingProfile = true
+        defer { isSwitchingProfile = false }
+        isDemoMode = false
+        if let snapshot = realProfileSnapshot {
+            isAuthenticated = snapshot.isAuthenticated
+            lastAuthMethod = snapshot.lastAuthMethod
+            statusBanner = snapshot.statusBanner
+            statusBannerIsError = snapshot.statusBannerIsError
+            selectedEventForDetail = snapshot.selectedEventForDetail
+            pairingState = snapshot.pairingState
+            endpoint = snapshot.endpoint
+            themeID = snapshot.themeID
+            connectionMode = snapshot.connectionMode
+            swapSwipeDirection = snapshot.swapSwipeDirection
+            faceIDPolicy = snapshot.faceIDPolicy
+            events = snapshot.events
+            decisionHistory = snapshot.decisionHistory
+            identityStatus = snapshot.identityStatus
+            simulatedCounter = snapshot.simulatedCounter
+            realProfileSnapshot = nil
+        } else {
+            // Fail closed: reload from real stores so Demo data never remains under isDemoMode == false.
+            isAuthenticated = false
+            lastAuthMethod = nil
+            selectedEventForDetail = nil
+            statusBanner = nil
+            statusBannerIsError = false
+            endpoint = userDefaults.string(forKey: DefaultsKeys.endpoint) ?? ""
+            themeID = userDefaults.string(forKey: DefaultsKeys.themeID).flatMap(ThemeID.init(rawValue:)) ?? .default
+            connectionMode = userDefaults.string(forKey: DefaultsKeys.connectionMode).flatMap(ConnectionMode.init(rawValue:)) ?? .default
+            swapSwipeDirection = userDefaults.bool(forKey: DefaultsKeys.swapSwipeDirection)
+            faceIDPolicy = userDefaults.string(forKey: DefaultsKeys.faceIDPolicy).flatMap(FaceIDPolicy.init(rawValue:)) ?? .default
+            events = Self.sampleEvents()
+            decisionHistory = (try? decisionQueue.load().reversed()) ?? []
+            pairingState = .unpaired
+            identityStatus = IdentityLayerStatus(
+                deviceLayerTailnetConnected: false,
+                deviceLayerEnrolledKey: false,
+                ownerPresencePasskeyEnrolled: false,
+                ownerPresenceFaceIDReady: true
+            )
+        }
+        cardRenderRevision &+= 1
+    }
+
     func pairDevice(deviceName: String? = nil) async {
+        if isDemoMode {
+            setStatusBanner(DemoModeError.networkDisabled.localizedDescription, isError: true)
+            return
+        }
         // F1: Never silently overwrite or delete an active paired key. Require explicit unpair first.
         if activePairedDeviceId != nil {
             let message = "裝置已配對，請先解除配對（Unpair）後再重新配對。"
@@ -304,9 +492,14 @@ final class AppState: ObservableObject {
             return
         }
 
+        activePairingMutationCount += 1
+        defer { activePairingMutationCount -= 1 }
+        let capturedGeneration = profileGeneration
+        let capturedClient = pairingClient
         pairingState = .pairing
         do {
-            let result = try await pairingClient.pair(endpoint: trimmed, deviceName: deviceName)
+            let result = try await capturedClient.pair(endpoint: trimmed, deviceName: deviceName)
+            guard profileGeneration == capturedGeneration else { return }
             let record = PairingRecord(
                 deviceId: result.profile.deviceId,
                 rpId: result.rpId,
@@ -326,6 +519,7 @@ final class AppState: ObservableObject {
             identityStatus.deviceLayerTailnetConnected = true
             setStatusBanner("已完成配對：\(record.deviceId)", isError: false)
         } catch {
+            guard profileGeneration == capturedGeneration else { return }
             // Fail-closed: do not persist a half-paired state on error.
             let message = error.localizedDescription
             pairingState = .failed(message)
@@ -334,6 +528,12 @@ final class AppState: ObservableObject {
     }
 
     func clearOrphanLocalKey() async {
+        if isDemoMode {
+            setStatusBanner(DemoModeError.networkDisabled.localizedDescription, isError: true)
+            return
+        }
+        activePairingMutationCount += 1
+        defer { activePairingMutationCount -= 1 }
         let fallbackKeyId = pendingCleanupKeyId ?? keyStore.peekExistingKeyInfo()?.keyID ?? "unknown"
         do {
             try keyStore.deleteKey()
@@ -359,11 +559,17 @@ final class AppState: ObservableObject {
     }
 
     func unpairDevice() async {
+        if isDemoMode {
+            setStatusBanner(DemoModeError.networkDisabled.localizedDescription, isError: true)
+            return
+        }
         if needsLocalCleanup {
             await clearOrphanLocalKey()
             return
         }
 
+        activePairingMutationCount += 1
+        defer { activePairingMutationCount -= 1 }
         guard let existingDeviceId = activePairedDeviceId else {
             clearPairingRecord()
             pairingState = .unpaired
@@ -413,9 +619,12 @@ final class AppState: ObservableObject {
         }
 
         // Attempt remote revoke; retain tombstone until server confirms revoked=true.
+        let capturedGeneration = profileGeneration
+        let capturedClient = pairingClient
         do {
-            try await pairingClient.revokeDevice(endpoint: trimmedEndpoint, deviceId: existingDeviceId)
+            try await capturedClient.revokeDevice(endpoint: trimmedEndpoint, deviceId: existingDeviceId)
         } catch {
+            guard profileGeneration == capturedGeneration else { return }
             var details = ["遠端撤銷失敗：\(error.localizedDescription)"]
             if let keyDeleteError {
                 details.append("本機金鑰清除失敗：\(keyDeleteError.localizedDescription)")
@@ -427,6 +636,7 @@ final class AppState: ObservableObject {
             return
         }
 
+        guard profileGeneration == capturedGeneration else { return }
         clearPairingRecord()
 
         if let keyDeleteError {
@@ -521,6 +731,7 @@ final class AppState: ObservableObject {
     }
 
     func simulateIncomingGateEvent() {
+        guard !isDemoMode else { return }
         simulatedCounter += 1
         let isRed = simulatedCounter % 3 == 0
         let newEvent = GateEvent(
@@ -655,23 +866,28 @@ final class AppState: ObservableObject {
     }
 
     func signDecision(request: SignDecisionRequest) async {
+        let capturedGeneration = profileGeneration
+        let capturedSigner = activeSigningService
+        let capturedQueue = activeDecisionQueue
         let eventRisk = events.first(where: { $0.id == request.eventId })?.risk
             ?? (selectedEventForDetail?.id == request.eventId ? selectedEventForDetail?.risk : nil)
             ?? .red // Fail-closed: unknown event risk defaults to high.
         // Owner rule (openabdev/openab-sentinel#130): Face ID policy only governs approve; deny never runs Face ID.
         let requiresFaceID = (request.decision == .approve) && faceIDPolicy.requiresFaceID(for: eventRisk)
         do {
-            let signed = try await signingService.signDecision(
+            let signed = try await capturedSigner.signDecision(
                 eventId: request.eventId,
                 decision: request.decision,
                 requireOwnerPresence: requiresFaceID
             )
-            try decisionQueue.enqueue(signed)
+            guard profileGeneration == capturedGeneration else { return }
+            try capturedQueue.enqueue(signed)
             decisionHistory.insert(signed, at: 0)
             events.removeAll { $0.id == request.eventId }
             let decisionLabel = request.decision == .approve ? "准" : "駁"
             setStatusBanner("已記錄「\(decisionLabel)」\(request.eventId)（\(signed.authMethodLabel) · \(signed.keySource.displayLabel)）", isError: false)
         } catch {
+            guard profileGeneration == capturedGeneration else { return }
             cardRenderRevision &+= 1
             setStatusBanner("簽署取消或失敗：\(error.localizedDescription)", isError: true)
         }
@@ -697,9 +913,9 @@ final class AppState: ObservableObject {
     }
 
     func clearHistory() {
-        try? decisionQueue.clear()
+        try? activeDecisionQueue.clear()
         decisionHistory.removeAll()
-        setStatusBanner("已清除本機決定紀錄", isError: false)
+        setStatusBanner(isDemoMode ? "已清除 DEMO 本機決定紀錄" : "已清除本機決定紀錄", isError: false)
     }
 
     func setStatusBanner(_ message: String, isError: Bool = false) {
