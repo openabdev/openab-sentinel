@@ -255,26 +255,28 @@ struct RootView: View {
                 .padding(.horizontal, 12)
 
             VStack(spacing: 4) {
-                Button {
-                    appState.simulateIncomingGateEvent()
-                    selectedDestination = .cards
-                    closeDrawer()
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "plus.bubble")
-                            .font(.body)
-                            .frame(width: 24)
-                        Text("模擬事件")
-                            .font(.body)
-                        Spacer()
+                if !appState.isDemoMode {
+                    Button {
+                        appState.simulateIncomingGateEvent()
+                        selectedDestination = .cards
+                        closeDrawer()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "plus.bubble")
+                                .font(.body)
+                                .frame(width: 24)
+                            Text("模擬事件")
+                                .font(.body)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .foregroundStyle(Color.primary)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .foregroundStyle(Color.primary)
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("drawerItem_simulateEvent")
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("drawerItem_simulateEvent")
 
                 Button {
                     appState.themeID = appState.themeID == .styleB ? .styleA : .styleB

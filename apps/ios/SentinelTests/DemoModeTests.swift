@@ -318,3 +318,410 @@ final class DemoModeTests: XCTestCase {
         XCTAssertTrue(latest.keyID.hasPrefix("demo-key-"))
     }
 }
+
+private final class GatedSigningService: SigningServiceProtocol {
+    private var startedContinuation: CheckedContinuation<Void, Never>?
+    private var releaseContinuation: CheckedContinuation<SignedDecision, Error>?
+    private var pendingDecision: SignedDecision?
+    private let lock = NSLock()
+    private var hasStarted = false
+
+    func waitUntilStarted() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if hasStarted {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                startedContinuation = continuation
+                lock.unlock()
+            }
+        }
+    }
+
+    func release(with decision: SignedDecision) {
+        lock.lock()
+        if let cont = releaseContinuation {
+            releaseContinuation = nil
+            lock.unlock()
+            cont.resume(returning: decision)
+        } else {
+            pendingDecision = decision
+            lock.unlock()
+        }
+    }
+
+    func authenticateOwnerPresence(reason: String) async throws -> String {
+        "Gated"
+    }
+
+    func signDecision(eventId: String, decision: DecisionKind) async throws -> SignedDecision {
+        try await signDecision(eventId: eventId, decision: decision, requireOwnerPresence: true)
+    }
+
+    func signDecision(eventId: String, decision: DecisionKind, requireOwnerPresence: Bool) async throws -> SignedDecision {
+        lock.lock()
+        hasStarted = true
+        let started = startedContinuation
+        startedContinuation = nil
+        lock.unlock()
+        started?.resume()
+
+        return try await withCheckedThrowingContinuation { continuation in
+            lock.lock()
+            if let ready = pendingDecision {
+                pendingDecision = nil
+                lock.unlock()
+                continuation.resume(returning: ready)
+            } else {
+                releaseContinuation = continuation
+                lock.unlock()
+            }
+        }
+    }
+}
+
+private final class GatedPairingClient: PairingClientProtocol {
+    private var startedContinuation: CheckedContinuation<Void, Never>?
+    private var releaseContinuation: CheckedContinuation<PairingResult, Error>?
+    private var pendingResult: PairingResult?
+    private let lock = NSLock()
+    private var hasStarted = false
+
+    func waitUntilStarted() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if hasStarted {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                startedContinuation = continuation
+                lock.unlock()
+            }
+        }
+    }
+
+    func release(with result: PairingResult) {
+        lock.lock()
+        if let cont = releaseContinuation {
+            releaseContinuation = nil
+            lock.unlock()
+            cont.resume(returning: result)
+        } else {
+            pendingResult = result
+            lock.unlock()
+        }
+    }
+
+    func pair(
+        endpoint: String,
+        deviceName: String?,
+        passkeyCredentialId: String?,
+        apnsToken: String?,
+        apnsEnvironment: String?
+    ) async throws -> PairingResult {
+        lock.lock()
+        hasStarted = true
+        let started = startedContinuation
+        startedContinuation = nil
+        lock.unlock()
+        started?.resume()
+
+        return try await withCheckedThrowingContinuation { continuation in
+            lock.lock()
+            if let ready = pendingResult {
+                pendingResult = nil
+                lock.unlock()
+                continuation.resume(returning: ready)
+            } else {
+                releaseContinuation = continuation
+                lock.unlock()
+            }
+        }
+    }
+
+    func revokeDevice(endpoint: String, deviceId: String) async throws {}
+}
+
+final class DemoModeRound1IsolationTests: XCTestCase {
+    @MainActor
+    func testInFlightSignDecisionDemoToRealDoesNotLeakIntoRealProfile() async throws {
+        let realSuite = "com.ttmuse.sentinel.tests.r1-d2r-real-\(UUID().uuidString)"
+        let demoSuite = "com.ttmuse.sentinel.tests.r1-d2r-demo-\(UUID().uuidString)"
+        let realDefaults = try XCTUnwrap(UserDefaults(suiteName: realSuite))
+        let demoDefaults = try XCTUnwrap(UserDefaults(suiteName: demoSuite))
+        defer {
+            realDefaults.removePersistentDomain(forName: realSuite)
+            demoDefaults.removePersistentDomain(forName: demoSuite)
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+        let realQueueURL = tempDir.appendingPathComponent("r1-d2r-real-\(UUID().uuidString).json")
+        let demoQueueURL = tempDir.appendingPathComponent("r1-d2r-demo-\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: realQueueURL)
+            try? FileManager.default.removeItem(at: demoQueueURL)
+        }
+
+        let realQueue = OfflineDecisionQueue(fileURL: realQueueURL)
+        let demoQueue = OfflineDecisionQueue(fileURL: demoQueueURL)
+        let gatedDemoSigner = GatedSigningService()
+
+        let state = AppState(
+            decisionQueue: realQueue,
+            userDefaults: realDefaults,
+            demoSigningService: gatedDemoSigner,
+            demoDecisionQueue: demoQueue,
+            demoUserDefaults: demoDefaults
+        )
+
+        state.enterDemoMode()
+        let realEventCountAfterExit = AppState.sampleEvents().count
+
+        let task = Task {
+            await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_001", decision: .approve))
+        }
+        await gatedDemoSigner.waitUntilStarted()
+
+        // Exit Demo Mode while Demo signDecision is still awaiting!
+        state.exitDemoMode()
+        XCTAssertFalse(state.isDemoMode)
+
+        gatedDemoSigner.release(with: SignedDecision(
+            rpId: DemoFixtures.demoRPID,
+            deviceId: DemoFixtures.demoDeviceID,
+            eventId: "evt_demo_001",
+            decision: .approve,
+            keyID: "demo-key-gated",
+            keySource: .demoLocalKey,
+            signatureBase64: "DEMO_SIG",
+            ownerPresenceVerified: true,
+            authMethodLabel: "Gated · DEMO",
+            simulated: true
+        ))
+        await task.value
+
+        XCTAssertTrue(try realQueue.load().isEmpty, "Demo decision must NEVER leak into real queue")
+        XCTAssertTrue(try demoQueue.load().isEmpty, "Stale Demo decision after exit must be dropped")
+        XCTAssertTrue(state.decisionHistory.isEmpty, "Real history must remain empty")
+        XCTAssertEqual(state.events.count, realEventCountAfterExit)
+    }
+
+    @MainActor
+    func testInFlightSignDecisionRealToDemoDoesNotLeakIntoDemoProfile() async throws {
+        let realSuite = "com.ttmuse.sentinel.tests.r1-r2d-real-\(UUID().uuidString)"
+        let demoSuite = "com.ttmuse.sentinel.tests.r1-r2d-demo-\(UUID().uuidString)"
+        let realDefaults = try XCTUnwrap(UserDefaults(suiteName: realSuite))
+        let demoDefaults = try XCTUnwrap(UserDefaults(suiteName: demoSuite))
+        defer {
+            realDefaults.removePersistentDomain(forName: realSuite)
+            demoDefaults.removePersistentDomain(forName: demoSuite)
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+        let realQueueURL = tempDir.appendingPathComponent("r1-r2d-real-\(UUID().uuidString).json")
+        let demoQueueURL = tempDir.appendingPathComponent("r1-r2d-demo-\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: realQueueURL)
+            try? FileManager.default.removeItem(at: demoQueueURL)
+        }
+
+        let realQueue = OfflineDecisionQueue(fileURL: realQueueURL)
+        let demoQueue = OfflineDecisionQueue(fileURL: demoQueueURL)
+        let gatedRealSigner = GatedSigningService()
+
+        let state = AppState(
+            signingService: gatedRealSigner,
+            decisionQueue: realQueue,
+            userDefaults: realDefaults,
+            demoDecisionQueue: demoQueue,
+            demoUserDefaults: demoDefaults
+        )
+
+        let task = Task {
+            await state.signDecision(request: SignDecisionRequest(eventId: "evt_proto_1730", decision: .approve))
+        }
+        await gatedRealSigner.waitUntilStarted()
+
+        // Enter Demo Mode while real signDecision is still awaiting!
+        state.enterDemoMode()
+        XCTAssertTrue(state.isDemoMode)
+
+        gatedRealSigner.release(with: SignedDecision(
+            rpId: "sentinel.example.ts.net",
+            deviceId: "dev_real_01",
+            eventId: "evt_proto_1730",
+            decision: .approve,
+            keyID: "pk_real",
+            keySource: .simulatorSoftwareKey,
+            signatureBase64: "REAL_SIG",
+            ownerPresenceVerified: true,
+            authMethodLabel: "Face ID",
+            simulated: false
+        ))
+        await task.value
+
+        XCTAssertTrue(try demoQueue.load().isEmpty, "Real decision must NEVER leak into Demo queue")
+        XCTAssertTrue(try realQueue.load().isEmpty, "Stale real decision after entering Demo must be dropped")
+        XCTAssertTrue(state.decisionHistory.isEmpty, "Demo history must remain empty")
+        XCTAssertEqual(state.events.count, 4, "Demo events must remain intact")
+    }
+
+    @MainActor
+    func testInFlightPairDeviceAcrossProfileSwitchIsDropped() async throws {
+        let realSuite = "com.ttmuse.sentinel.tests.r1-pair-real-\(UUID().uuidString)"
+        let demoSuite = "com.ttmuse.sentinel.tests.r1-pair-demo-\(UUID().uuidString)"
+        let realDefaults = try XCTUnwrap(UserDefaults(suiteName: realSuite))
+        let demoDefaults = try XCTUnwrap(UserDefaults(suiteName: demoSuite))
+        defer {
+            realDefaults.removePersistentDomain(forName: realSuite)
+            demoDefaults.removePersistentDomain(forName: demoSuite)
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+        let realQueueURL = tempDir.appendingPathComponent("r1-pair-real-\(UUID().uuidString).json")
+        let demoQueueURL = tempDir.appendingPathComponent("r1-pair-demo-\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: realQueueURL)
+            try? FileManager.default.removeItem(at: demoQueueURL)
+        }
+
+        let gatedPairing = GatedPairingClient()
+        let state = AppState(
+            pairingClient: gatedPairing,
+            decisionQueue: OfflineDecisionQueue(fileURL: realQueueURL),
+            userDefaults: realDefaults,
+            demoDecisionQueue: OfflineDecisionQueue(fileURL: demoQueueURL),
+            demoUserDefaults: demoDefaults
+        )
+        state.endpoint = "https://sentinel.example.ts.net"
+
+        let task = Task {
+            await state.pairDevice(deviceName: "Test iPhone")
+        }
+        await gatedPairing.waitUntilStarted()
+
+        // Enter Demo Mode mid-pairing!
+        state.enterDemoMode()
+        XCTAssertTrue(state.isDemoMode)
+        XCTAssertTrue(state.pairingClient is DemoPairingClient, "Demo Mode pairingClient must strictly be DemoPairingClient")
+
+        let profile = EnrolledDeviceProfile(
+            deviceId: "dev_real_99",
+            tailnetIdentity: "test@example.ts.net",
+            keyId: "pk_99",
+            publicKeyX963B64: "AAAA",
+            passkeyCredentialId: nil,
+            apnsToken: nil,
+            apnsEnvironment: nil,
+            enrolledAt: "2026-12-24T00:00:00Z",
+            revoked: false
+        )
+        gatedPairing.release(with: PairingResult(
+            profile: profile,
+            rpId: "sentinel.example.ts.net",
+            rpName: "Sentinel",
+            keySource: .simulatorSoftwareKey,
+            pairedAt: Date(timeIntervalSince1970: 1_700_000_000)
+        ))
+        await task.value
+
+        XCTAssertEqual(state.pairingState, .unpaired, "In-flight pair completion must NOT mutate Demo pairingState")
+        XCTAssertEqual(state.endpoint, "")
+        XCTAssertNil(state.activePairedDeviceId)
+        XCTAssertFalse(state.canUnpair)
+        XCTAssertNil(realDefaults.string(forKey: "sentinel.paired_device_id"), "Stale pair must not persist into real defaults")
+    }
+
+    @MainActor
+    func testDemoModeHardReturnsNilPairingStateAndInMemoryFallback() throws {
+        let realSuite = "com.ttmuse.sentinel.tests.r1-hardnil-\(UUID().uuidString)"
+        let realDefaults = try XCTUnwrap(UserDefaults(suiteName: realSuite))
+        defer { realDefaults.removePersistentDomain(forName: realSuite) }
+
+        realDefaults.set("dev_real_01", forKey: "sentinel.paired_device_id")
+        realDefaults.set("sentinel.example.ts.net", forKey: "sentinel.paired_rp_id")
+
+        let inMemory = InMemoryPreferencesStore()
+        let tempQueue = FileManager.default.temporaryDirectory.appendingPathComponent("r1-hardnil-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempQueue) }
+
+        let state = AppState(
+            decisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+            userDefaults: realDefaults,
+            demoDecisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+            demoPreferences: inMemory
+        )
+
+        XCTAssertEqual(state.activePairedDeviceId, "dev_real_01")
+        state.enterDemoMode()
+        XCTAssertNil(state.activePairedDeviceId, "Demo Mode must hard-return nil for activePairedDeviceId")
+        XCTAssertNil(state.activeEnrollmentRecord, "Demo Mode must hard-return nil for activeEnrollmentRecord")
+        XCTAssertFalse(state.canUnpair, "Demo Mode must never expose Unpair")
+        XCTAssertFalse(state.needsLocalCleanup, "Demo Mode must never expose orphan cleanup")
+        XCTAssertTrue(state.pairingClient is DemoPairingClient)
+
+        state.themeID = .styleA
+        XCTAssertEqual(inMemory.string(forKey: "sentinel.theme_id"), ThemeID.styleA.rawValue)
+        XCTAssertNil(realDefaults.string(forKey: "sentinel.theme_id"))
+
+        // Drawer simulateIncomingGateEvent must be a no-op in Demo Mode
+        let beforeEvents = state.events
+        state.simulateIncomingGateEvent()
+        XCTAssertEqual(state.events, beforeEvents, "simulateIncomingGateEvent must not leak real names into Demo Mode")
+
+        state.exitDemoMode()
+        XCTAssertEqual(state.activePairedDeviceId, "dev_real_01")
+    }
+
+    @MainActor
+    func testDemoSigningCoversAllFourFaceIDPolicies() async throws {
+        var authCalls = 0
+        let demoSigning = DemoSigningService(
+            allowUnavailableFallback: true,
+            biometricsAvailabilityOverride: {
+                authCalls += 1
+                return (false, "No biometrics in unit test")
+            }
+        )
+        let tempQueue = FileManager.default.temporaryDirectory.appendingPathComponent("r1-4pol-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempQueue) }
+
+        let state = AppState(
+            decisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+            userDefaults: UserDefaults(suiteName: "com.ttmuse.sentinel.tests.r1-4pol-\(UUID().uuidString)")!,
+            demoSigningService: demoSigning,
+            demoDecisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+            demoPreferences: InMemoryPreferencesStore()
+        )
+        state.enterDemoMode()
+
+        // Policy .none: never prompts Face ID for green, orange, or red
+        state.faceIDPolicy = .none
+        authCalls = 0
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_001", decision: .approve))
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_002", decision: .approve))
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_003", decision: .approve))
+        XCTAssertEqual(authCalls, 0, "Policy .none must not require Face ID for any risk tier")
+
+        // Policy .mediumAndHigh: skips green, prompts orange & red
+        state.events = DemoFixtures.events()
+        state.faceIDPolicy = .mediumAndHigh
+        authCalls = 0
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_001", decision: .approve))
+        XCTAssertEqual(authCalls, 0, "Policy .mediumAndHigh must skip Face ID for green")
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_002", decision: .approve))
+        XCTAssertEqual(authCalls, 1, "Policy .mediumAndHigh must require Face ID for orange")
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_003", decision: .approve))
+        XCTAssertEqual(authCalls, 2, "Policy .mediumAndHigh must require Face ID for red")
+
+        // Policy .all: prompts for green, orange, red approve; never for deny
+        state.events = DemoFixtures.events()
+        state.faceIDPolicy = .all
+        authCalls = 0
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_001", decision: .approve))
+        XCTAssertEqual(authCalls, 1)
+        await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_003", decision: .deny))
+        XCTAssertEqual(authCalls, 1, "Deny must never require Face ID even under .all")
+    }
+}

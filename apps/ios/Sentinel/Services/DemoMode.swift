@@ -1,6 +1,37 @@
 import CryptoKit
 import Foundation
 
+/// Minimal preferences abstraction so Demo Mode can fail closed to an isolated in-memory store
+/// instead of ever falling back to `UserDefaults.standard`.
+protocol PreferencesStoring: AnyObject {
+    func string(forKey defaultName: String) -> String?
+    func bool(forKey defaultName: String) -> Bool
+    func set(_ value: Any?, forKey defaultName: String)
+}
+
+extension UserDefaults: PreferencesStoring {}
+
+/// Fail-closed in-memory preferences store for Demo Mode when a dedicated `UserDefaults` suite is unavailable.
+final class InMemoryPreferencesStore: PreferencesStoring {
+    private var storage: [String: Any] = [:]
+
+    func string(forKey defaultName: String) -> String? {
+        storage[defaultName] as? String
+    }
+
+    func bool(forKey defaultName: String) -> Bool {
+        storage[defaultName] as? Bool ?? false
+    }
+
+    func set(_ value: Any?, forKey defaultName: String) {
+        if let value {
+            storage[defaultName] = value
+        } else {
+            storage.removeValue(forKey: defaultName)
+        }
+    }
+}
+
 /// Errors thrown by Demo Mode guards when code attempts restricted operations (e.g., network egress).
 enum DemoModeError: LocalizedError, Equatable {
     case networkDisabled
