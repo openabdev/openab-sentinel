@@ -1,0 +1,684 @@
+import AuthenticationServices
+import Foundation
+import Security
+import UIKit
+
+/// Wire models matching `crates/libnearpush/src/types.rs` for Passkey owner-presence ceremonies.
+struct PasskeyRegisterOptionsRequest: Codable, Equatable {
+    let deviceId: String
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId = "device_id"
+    }
+}
+
+struct PasskeyRegisterOptionsResponse: Codable, Equatable {
+    let rpId: String
+    let rpName: String
+    let deviceId: String
+    let userId: String
+    let userName: String
+    let challenge: String
+    let expiresAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case rpId = "rp_id"
+        case rpName = "rp_name"
+        case deviceId = "device_id"
+        case userId = "user_id"
+        case userName = "user_name"
+        case challenge
+        case expiresAt = "expires_at"
+    }
+}
+
+struct PasskeyRegisterCompleteRequest: Codable, Equatable {
+    let deviceId: String
+    let challenge: String
+    let clientDataJSONB64: String
+    let attestationObjectB64: String
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId = "device_id"
+        case challenge
+        case clientDataJSONB64 = "client_data_json_b64"
+        case attestationObjectB64 = "attestation_object_b64"
+    }
+}
+
+struct PasskeyCredentialRecord: Codable, Equatable {
+    let credentialId: String
+    let deviceId: String
+    let tailnetIdentity: String
+    let publicKeyX963B64: String
+    let signCount: UInt32
+    let registeredAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case credentialId = "credential_id"
+        case deviceId = "device_id"
+        case tailnetIdentity = "tailnet_identity"
+        case publicKeyX963B64 = "public_key_x963_b64"
+        case signCount = "sign_count"
+        case registeredAt = "registered_at"
+    }
+}
+
+struct PasskeyAuthOptionsRequest: Codable, Equatable {
+    let deviceId: String
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId = "device_id"
+    }
+}
+
+struct PasskeyAuthOptionsResponse: Codable, Equatable {
+    let rpId: String
+    let deviceId: String
+    let challenge: String
+    let allowCredentials: [String]
+    let expiresAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case rpId = "rp_id"
+        case deviceId = "device_id"
+        case challenge
+        case allowCredentials = "allow_credentials"
+        case expiresAt = "expires_at"
+    }
+}
+
+struct PasskeyAuthCompleteRequest: Codable, Equatable {
+    let deviceId: String
+    let challenge: String
+    let credentialId: String
+    let clientDataJSONB64: String
+    let authenticatorDataB64: String
+    let signatureB64: String
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId = "device_id"
+        case challenge
+        case credentialId = "credential_id"
+        case clientDataJSONB64 = "client_data_json_b64"
+        case authenticatorDataB64 = "authenticator_data_b64"
+        case signatureB64 = "signature_b64"
+    }
+}
+
+/// Short-lived feed/WS session bearer returned after successful Passkey assertion.
+/// Held in Keychain only; never silently refreshed after expiry.
+struct PasskeySession: Codable, Equatable {
+    let sessionToken: String
+    let expiresAt: String
+    let ttlSecs: Int64
+    let deviceId: String
+    let rpId: String
+
+    enum CodingKeys: String, CodingKey {
+        case sessionToken = "session_token"
+        case expiresAt = "expires_at"
+        case ttlSecs = "ttl_secs"
+        case deviceId = "device_id"
+        case rpId = "rp_id"
+    }
+
+    var expiryDate: Date? {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = formatter.date(from: expiresAt) {
+            return date
+        }
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: expiresAt)
+    }
+
+    func isExpired(at now: Date = Date()) -> Bool {
+        guard let expiry = expiryDate else {
+            return true // Fail closed if timestamp cannot be parsed.
+        }
+        return now >= expiry
+    }
+}
+
+/// Owner-presence Passkey lifecycle state surfaced in UI.
+enum PasskeyAuthState: Equatable {
+    case notRegistered
+    case ready(credentialId: String)
+    case authenticated(expiresAt: Date)
+    case expired
+    case credentialLost(String)
+    case failed(String)
+}
+
+/// Result payloads returned by `PasskeyAuthorizing`.
+struct PasskeyRegistrationResult: Equatable {
+    let clientDataJSON: Data
+    let attestationObject: Data
+}
+
+struct PasskeyAssertionResult: Equatable {
+    let credentialId: Data
+    let clientDataJSON: Data
+    let authenticatorData: Data
+    let signature: Data
+}
+
+enum PasskeyError: LocalizedError, Equatable {
+    case notPaired
+    case invalidEndpoint(String)
+    case canceled
+    case credentialLost(String)
+    case sessionExpired
+    case sessionRequired
+    case counterRegression
+    case rpIdMismatch(String)
+    case redirectRejected(statusCode: Int)
+    case transportError(String)
+    case invalidResponse(String)
+    case httpError(statusCode: Int, code: String?, message: String)
+    case authorizationFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notPaired:
+            return "裝置尚未配對，請先完成裝置配對後再註冊 Passkey。"
+        case .invalidEndpoint(let msg):
+            return "無效的 Sentinel endpoint：\(msg)"
+        case .canceled:
+            return "已取消 Passkey 驗證。"
+        case .credentialLost(let msg):
+            return "Passkey 憑證遺失或已失效（\(msg)），請重新配對裝置（不會自動重建金鑰）。"
+        case .sessionExpired:
+            return "Feed Session 已過期，請重新以 Passkey + Face ID 驗證。"
+        case .sessionRequired:
+            return "需要 Passkey Session 才能連線事件 Feed。"
+        case .counterRegression:
+            return "偵測到 Passkey 簽章計數器回退（疑似複製），伺服器已拒絕。"
+        case .rpIdMismatch(let msg):
+            return "Relying Party ID 不符：\(msg)"
+        case .redirectRejected(let status):
+            return "拒絕 HTTP 重新導向（\(status)）。"
+        case .transportError(let msg):
+            return "Passkey 網路請求失敗：\(msg)"
+        case .invalidResponse(let msg):
+            return "Passkey 回應格式無效：\(msg)"
+        case .httpError(_, let code, let message):
+            if let code, !code.isEmpty {
+                return "\(message) (\(code))"
+            }
+            return message
+        case .authorizationFailed(let msg):
+            return "Passkey 系統驗證失敗：\(msg)"
+        }
+    }
+}
+
+/// Base64URL helpers (no padding, RFC 4648 §5) matching `libnearpush` WebAuthn wire format.
+enum Base64URL {
+    static func encode(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    static func decode(_ string: String) -> Data? {
+        var padded = string
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = padded.count % 4
+        if remainder != 0 {
+            padded += String(repeating: "=", count: 4 - remainder)
+        }
+        return Data(base64Encoded: padded)
+    }
+}
+
+/// Storage abstraction for the short-lived Passkey session token and public credential ID.
+protocol PasskeySessionStoring {
+    func loadSession() -> PasskeySession?
+    func saveSession(_ session: PasskeySession) throws
+    func clearSession()
+    func loadCredentialId() -> String?
+    func saveCredentialId(_ credentialId: String) throws
+    func clearCredentialId()
+}
+
+/// Keychain-backed storage (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`).
+final class KeychainPasskeySessionStore: PasskeySessionStoring {
+    private let service = "com.ttmuse.sentinel.passkey"
+    private let sessionAccount = "short_lived_feed_session_v1"
+    private let credentialIDAccount = "passkey_credential_id_v1"
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+
+    func loadSession() -> PasskeySession? {
+        guard let data = readItem(account: sessionAccount) else { return nil }
+        return try? decoder.decode(PasskeySession.self, from: data)
+    }
+
+    func saveSession(_ session: PasskeySession) throws {
+        let data = try encoder.encode(session)
+        try writeItem(account: sessionAccount, data: data)
+    }
+
+    func clearSession() {
+        deleteItem(account: sessionAccount)
+    }
+
+    func loadCredentialId() -> String? {
+        guard let data = readItem(account: credentialIDAccount) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    func saveCredentialId(_ credentialId: String) throws {
+        try writeItem(account: credentialIDAccount, data: Data(credentialId.utf8))
+    }
+
+    func clearCredentialId() {
+        deleteItem(account: credentialIDAccount)
+    }
+
+    private func writeItem(account: String, data: Data) throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+        var addQuery = query
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw PasskeyError.authorizationFailed("Keychain write failed (\(status))")
+        }
+    }
+
+    private func readItem(account: String) -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess else { return nil }
+        return result as? Data
+    }
+
+    private func deleteItem(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+/// In-memory session store for unit tests.
+final class InMemoryPasskeySessionStore: PasskeySessionStoring {
+    private var session: PasskeySession?
+    private var credentialId: String?
+
+    func loadSession() -> PasskeySession? { session }
+    func saveSession(_ session: PasskeySession) throws { self.session = session }
+    func clearSession() { self.session = nil }
+    func loadCredentialId() -> String? { credentialId }
+    func saveCredentialId(_ credentialId: String) throws { self.credentialId = credentialId }
+    func clearCredentialId() { self.credentialId = nil }
+}
+
+/// Platform authenticator abstraction wrapping `ASAuthorization` (Passkey + Face ID UV).
+@MainActor
+protocol PasskeyAuthorizing {
+    func registerPasskey(
+        rpId: String,
+        userId: Data,
+        userName: String,
+        challenge: Data
+    ) async throws -> PasskeyRegistrationResult
+
+    func assertPasskey(
+        rpId: String,
+        challenge: Data,
+        allowedCredentialIds: [Data]
+    ) async throws -> PasskeyAssertionResult
+}
+
+/// Real Apple `ASAuthorization` platform authenticator implementation (Passkey + Face ID).
+/// Never falls back to a software authenticator or silently regenerates credentials.
+@MainActor
+final class ASAuthorizationPasskeyAuthorizer: NSObject, PasskeyAuthorizing,
+    ASAuthorizationControllerDelegate, ASAuthorizationControllerPresentationContextProviding
+{
+    private var registrationContinuation: CheckedContinuation<PasskeyRegistrationResult, Error>?
+    private var assertionContinuation: CheckedContinuation<PasskeyAssertionResult, Error>?
+    private var activeController: ASAuthorizationController?
+
+    func registerPasskey(
+        rpId: String,
+        userId: Data,
+        userName: String,
+        challenge: Data
+    ) async throws -> PasskeyRegistrationResult {
+        let provider = ASAuthorizationPlatformPublicKeyCredentialProvider(relyingPartyIdentifier: rpId)
+        let request = provider.createCredentialRegistrationRequest(
+            challenge: challenge,
+            name: userName,
+            userID: userId
+        )
+        request.userVerificationPreference = .required
+
+        return try await withCheckedThrowingContinuation { continuation in
+            self.registrationContinuation = continuation
+            self.assertionContinuation = nil
+            let controller = ASAuthorizationController(authorizationRequests: [request])
+            controller.delegate = self
+            controller.presentationContextProvider = self
+            self.activeController = controller
+            controller.performRequests()
+        }
+    }
+
+    func assertPasskey(
+        rpId: String,
+        challenge: Data,
+        allowedCredentialIds: [Data]
+    ) async throws -> PasskeyAssertionResult {
+        let provider = ASAuthorizationPlatformPublicKeyCredentialProvider(relyingPartyIdentifier: rpId)
+        let request = provider.createCredentialAssertionRequest(challenge: challenge)
+        request.userVerificationPreference = .required
+        if !allowedCredentialIds.isEmpty {
+            request.allowedCredentials = allowedCredentialIds.map {
+                ASAuthorizationPlatformPublicKeyCredentialDescriptor(credentialID: $0)
+            }
+        }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            self.assertionContinuation = continuation
+            self.registrationContinuation = nil
+            let controller = ASAuthorizationController(authorizationRequests: [request])
+            controller.delegate = self
+            controller.presentationContextProvider = self
+            self.activeController = controller
+            controller.performRequests()
+        }
+    }
+
+    nonisolated func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor {
+        MainActor.assumeIsolated {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            if let keyWindow = scenes.flatMap(\.windows).first(where: \.isKeyWindow) {
+                return keyWindow
+            }
+            return scenes.first?.windows.first ?? ASPresentationAnchor()
+        }
+    }
+
+    nonisolated func authorizationController(
+        controller: ASAuthorizationController,
+        didCompleteWithAuthorization authorization: ASAuthorization
+    ) {
+        Task { @MainActor in
+            self.activeController = nil
+            if let reg = authorization.credential as? ASAuthorizationPlatformPublicKeyCredentialRegistration {
+                guard let attestation = reg.rawAttestationObject else {
+                    self.registrationContinuation?.resume(
+                        throwing: PasskeyError.authorizationFailed("Missing rawAttestationObject")
+                    )
+                    self.registrationContinuation = nil
+                    return
+                }
+                let result = PasskeyRegistrationResult(
+                    clientDataJSON: reg.rawClientDataJSON,
+                    attestationObject: attestation
+                )
+                self.registrationContinuation?.resume(returning: result)
+                self.registrationContinuation = nil
+            } else if let assertion = authorization.credential as? ASAuthorizationPlatformPublicKeyCredentialAssertion {
+                let result = PasskeyAssertionResult(
+                    credentialId: assertion.credentialID,
+                    clientDataJSON: assertion.rawClientDataJSON,
+                    authenticatorData: assertion.rawAuthenticatorData,
+                    signature: assertion.signature
+                )
+                self.assertionContinuation?.resume(returning: result)
+                self.assertionContinuation = nil
+            } else {
+                let err = PasskeyError.authorizationFailed("Unsupported ASAuthorization credential type")
+                self.registrationContinuation?.resume(throwing: err)
+                self.assertionContinuation?.resume(throwing: err)
+                self.registrationContinuation = nil
+                self.assertionContinuation = nil
+            }
+        }
+    }
+
+    nonisolated func authorizationController(
+        controller: ASAuthorizationController,
+        didCompleteWithError error: Error
+    ) {
+        Task { @MainActor in
+            self.activeController = nil
+            let mapped = Self.mapAuthorizationError(error)
+            self.registrationContinuation?.resume(throwing: mapped)
+            self.assertionContinuation?.resume(throwing: mapped)
+            self.registrationContinuation = nil
+            self.assertionContinuation = nil
+        }
+    }
+
+    static func mapAuthorizationError(_ error: Error) -> PasskeyError {
+        let nsError = error as NSError
+        if nsError.domain == ASAuthorizationError.errorDomain {
+            switch ASAuthorizationError.Code(rawValue: nsError.code) {
+            case .canceled:
+                return .canceled
+            case .notHandled, .failed:
+                return .authorizationFailed(nsError.localizedDescription)
+            case .invalidResponse:
+                return .invalidResponse(nsError.localizedDescription)
+            case .matchedExcludedCredential:
+                return .authorizationFailed("Passkey credential already exists")
+            default:
+                return .authorizationFailed(nsError.localizedDescription)
+            }
+        }
+        return .authorizationFailed(error.localizedDescription)
+    }
+}
+
+/// Rejects HTTP redirects so Bearer tokens / WebAuthn challenges are never forwarded off-origin.
+private final class PasskeyNoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+protocol PasskeyClientProtocol {
+    func registerPasskey(endpoint: String, deviceId: String) async throws -> PasskeyCredentialRecord
+    func authenticatePasskey(endpoint: String, deviceId: String) async throws -> PasskeySession
+    func authorizedRequest(url: URL, session: PasskeySession) throws -> URLRequest
+}
+
+final class PasskeyClient: PasskeyClientProtocol {
+    private let session: URLSession
+    private let redirectDelegate = PasskeyNoRedirectDelegate()
+    private let authorizer: PasskeyAuthorizing
+    private let sessionStore: PasskeySessionStoring
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+    private let now: () -> Date
+
+    init(
+        urlSession: URLSession = .shared,
+        authorizer: PasskeyAuthorizing,
+        sessionStore: PasskeySessionStoring = KeychainPasskeySessionStore(),
+        now: @escaping () -> Date = Date.init
+    ) {
+        self.session = urlSession
+        self.authorizer = authorizer
+        self.sessionStore = sessionStore
+        self.now = now
+    }
+
+    func registerPasskey(endpoint: String, deviceId: String) async throws -> PasskeyCredentialRecord {
+        let baseURL = try PairingClient.validateBaseURL(endpoint)
+        let options: PasskeyRegisterOptionsResponse = try await sendJSON(
+            url: baseURL.appendingPathComponent("api/v1/passkey/register/options"),
+            method: "POST",
+            body: PasskeyRegisterOptionsRequest(deviceId: deviceId),
+            expectedStatus: 200...200
+        )
+
+        guard let challengeData = Base64URL.decode(options.challenge),
+              let userIdData = Base64URL.decode(options.userId) else {
+            throw PasskeyError.invalidResponse("Invalid base64url challenge or user_id")
+        }
+
+        let regResult = try await authorizer.registerPasskey(
+            rpId: options.rpId,
+            userId: userIdData,
+            userName: options.userName,
+            challenge: challengeData
+        )
+
+        let completeReq = PasskeyRegisterCompleteRequest(
+            deviceId: deviceId,
+            challenge: options.challenge,
+            clientDataJSONB64: Base64URL.encode(regResult.clientDataJSON),
+            attestationObjectB64: Base64URL.encode(regResult.attestationObject)
+        )
+
+        let record: PasskeyCredentialRecord = try await sendJSON(
+            url: baseURL.appendingPathComponent("api/v1/passkey/register/complete"),
+            method: "POST",
+            body: completeReq,
+            expectedStatus: 201...201
+        )
+        try sessionStore.saveCredentialId(record.credentialId)
+        return record
+    }
+
+    func authenticatePasskey(endpoint: String, deviceId: String) async throws -> PasskeySession {
+        let baseURL = try PairingClient.validateBaseURL(endpoint)
+        let options: PasskeyAuthOptionsResponse = try await sendJSON(
+            url: baseURL.appendingPathComponent("api/v1/passkey/auth/options"),
+            method: "POST",
+            body: PasskeyAuthOptionsRequest(deviceId: deviceId),
+            expectedStatus: 200...200
+        )
+
+        guard let challengeData = Base64URL.decode(options.challenge) else {
+            throw PasskeyError.invalidResponse("Invalid base64url challenge")
+        }
+        let allowed = options.allowCredentials.compactMap(Base64URL.decode)
+
+        let assertion = try await authorizer.assertPasskey(
+            rpId: options.rpId,
+            challenge: challengeData,
+            allowedCredentialIds: allowed
+        )
+
+        let completeReq = PasskeyAuthCompleteRequest(
+            deviceId: deviceId,
+            challenge: options.challenge,
+            credentialId: Base64URL.encode(assertion.credentialId),
+            clientDataJSONB64: Base64URL.encode(assertion.clientDataJSON),
+            authenticatorDataB64: Base64URL.encode(assertion.authenticatorData),
+            signatureB64: Base64URL.encode(assertion.signature)
+        )
+
+        let issued: PasskeySession = try await sendJSON(
+            url: baseURL.appendingPathComponent("api/v1/passkey/auth/complete"),
+            method: "POST",
+            body: completeReq,
+            expectedStatus: 200...200
+        )
+        try sessionStore.saveSession(issued)
+        return issued
+    }
+
+    func authorizedRequest(url: URL, session: PasskeySession) throws -> URLRequest {
+        if session.isExpired(at: now()) {
+            sessionStore.clearSession()
+            throw PasskeyError.sessionExpired
+        }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(session.sessionToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        return request
+    }
+
+    private func sendJSON<Req: Encodable, Resp: Decodable>(
+        url: URL,
+        method: String,
+        body: Req,
+        expectedStatus: ClosedRange<Int>
+    ) async throws -> Resp {
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = try encoder.encode(body)
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request, delegate: redirectDelegate)
+        } catch {
+            throw PasskeyError.transportError(error.localizedDescription)
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw PasskeyError.invalidResponse("Non-HTTP response")
+        }
+        if (300...399).contains(http.statusCode) {
+            throw PasskeyError.redirectRejected(statusCode: http.statusCode)
+        }
+        guard expectedStatus.contains(http.statusCode) else {
+            throw mapHTTPError(statusCode: http.statusCode, data: data)
+        }
+        do {
+            return try decoder.decode(Resp.self, from: data)
+        } catch {
+            throw PasskeyError.invalidResponse(error.localizedDescription)
+        }
+    }
+
+    private func mapHTTPError(statusCode: Int, data: Data) -> PasskeyError {
+        if let env = try? decoder.decode(GateErrorEnvelope.self, from: data) {
+            switch env.error.code {
+            case "unknown_credential", "passkey_not_registered":
+                return .credentialLost(env.error.code)
+            case "session_expired":
+                sessionStore.clearSession()
+                return .sessionExpired
+            case "session_required":
+                return .sessionRequired
+            case "counter_regression":
+                return .counterRegression
+            case "rp_id_mismatch":
+                return .rpIdMismatch(env.error.message)
+            default:
+                return .httpError(statusCode: statusCode, code: env.error.code, message: env.error.message)
+            }
+        }
+        return .httpError(
+            statusCode: statusCode,
+            code: nil,
+            message: HTTPURLResponse.localizedString(forStatusCode: statusCode)
+        )
+    }
+}

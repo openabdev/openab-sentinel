@@ -51,17 +51,41 @@ struct LoginView: View {
                     .disabled(isAuthenticating)
 
                     Button {
-                        appState.setStatusBanner("Passkey 登入目前為 [STUB]，真實 WebAuthn 註冊將於下一階段實作。", isError: false)
+                        Task {
+                            isAuthenticating = true
+                            switch appState.passkeyState {
+                            case .notRegistered:
+                                await appState.registerPasskey()
+                            case .credentialLost:
+                                appState.setStatusBanner(
+                                    PasskeyError.credentialLost("請先重新配對").localizedDescription,
+                                    isError: true
+                                )
+                            default:
+                                await appState.authenticateWithPasskey()
+                            }
+                            isAuthenticating = false
+                        }
                     } label: {
                         HStack {
                             Image(systemName: "person.badge.key")
-                            Text("Passkey 登入 [STUB]")
+                            Text(passkeyButtonTitle)
                                 .fontWeight(.semibold)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
                     }
                     .buttonStyle(.bordered)
+                    .disabled(isAuthenticating)
+                    .accessibilityIdentifier("passkey-auth-button")
+
+                    if let passkeyNote = passkeyStateMessage {
+                        Text(passkeyNote)
+                            .font(.footnote)
+                            .foregroundStyle(isPasskeyWarning ? .orange : .secondary)
+                            .multilineTextAlignment(.center)
+                            .accessibilityIdentifier("passkey-status-label")
+                    }
                 }
                 .padding(.horizontal, 24)
 
@@ -88,5 +112,42 @@ struct LoginView: View {
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private var passkeyButtonTitle: String {
+        switch appState.passkeyState {
+        case .notRegistered:
+            return "註冊 Passkey（Face ID）"
+        case .expired:
+            return "重新以 Passkey 驗證"
+        case .credentialLost:
+            return "Passkey 遺失 · 請重新配對"
+        default:
+            return "Passkey 登入（Face ID）"
+        }
+    }
+
+    private var passkeyStateMessage: String? {
+        switch appState.passkeyState {
+        case .expired:
+            return "Feed Session 已過期，請重新以 Passkey + Face ID 驗證（不自動續期）。"
+        case .credentialLost:
+            return "Passkey 憑證遺失或失效，請重新配對裝置（不會自動重建金鑰）。"
+        case .ready:
+            return "Passkey 已就緒，點擊以取得短效 Feed Session。"
+        case .failed(let msg):
+            return msg
+        default:
+            return nil
+        }
+    }
+
+    private var isPasskeyWarning: Bool {
+        switch appState.passkeyState {
+        case .expired, .credentialLost, .failed:
+            return true
+        default:
+            return false
+        }
     }
 }

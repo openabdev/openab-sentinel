@@ -204,3 +204,78 @@ pub struct AuditRecord {
     pub outcome: String,
     pub reason: Option<String>,
 }
+
+/// Request for `POST /api/v1/passkey/register/options`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyRegisterOptionsRequest {
+    pub device_id: String,
+}
+
+/// Response for `POST /api/v1/passkey/register/options`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyRegisterOptionsResponse {
+    pub rp_id: String,
+    pub rp_name: String,
+    pub device_id: String,
+    pub user_id: String,
+    pub user_name: String,
+    pub challenge: String,
+    pub expires_at: String,
+}
+
+/// Request for `POST /api/v1/passkey/register/complete`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyRegisterCompleteRequest {
+    pub device_id: String,
+    pub challenge: String,
+    pub client_data_json_b64: String,
+    pub attestation_object_b64: String,
+}
+
+/// Public Passkey credential record stored on the daemon (public key + sign counter only).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyCredentialRecord {
+    pub credential_id: String,
+    pub device_id: String,
+    pub tailnet_identity: String,
+    pub public_key_x963_b64: String,
+    pub sign_count: u32,
+    pub registered_at: String,
+}
+
+/// Request for `POST /api/v1/passkey/auth/options`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyAuthOptionsRequest {
+    pub device_id: String,
+}
+
+/// Response for `POST /api/v1/passkey/auth/options`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyAuthOptionsResponse {
+    pub rp_id: String,
+    pub device_id: String,
+    pub challenge: String,
+    pub allow_credentials: Vec<String>,
+    pub expires_at: String,
+}
+
+/// Request for `POST /api/v1/passkey/auth/complete`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyAuthCompleteRequest {
+    pub device_id: String,
+    pub challenge: String,
+    pub credential_id: String,
+    pub client_data_json_b64: String,
+    pub authenticator_data_b64: String,
+    pub signature_b64: String,
+}
+
+/// Short-lived feed/WS session bearer returned after successful Passkey assertion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeySessionResponse {
+    pub session_token: String,
+    pub expires_at: String,
+    pub ttl_secs: i64,
+    pub device_id: String,
+    pub rp_id: String,
+}

@@ -111,6 +111,46 @@ impl GateError {
         Self::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", message)
     }
 
+    pub fn unknown_credential(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "unknown_credential", message)
+    }
+
+    pub fn counter_regression(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "counter_regression", message)
+    }
+
+    pub fn user_verification_required(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "user_verification_required",
+            message,
+        )
+    }
+
+    pub fn passkey_not_registered(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "passkey_not_registered", message)
+    }
+
+    pub fn credential_already_registered(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "credential_already_registered",
+            message,
+        )
+    }
+
+    pub fn session_required(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "session_required", message)
+    }
+
+    pub fn invalid_session(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "invalid_session", message)
+    }
+
+    pub fn session_expired(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "session_expired", message)
+    }
+
     pub fn internal_error(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", message)
     }
