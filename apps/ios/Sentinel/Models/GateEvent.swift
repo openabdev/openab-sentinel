@@ -173,7 +173,7 @@ enum ConnectionMode: String, Codable, Equatable, CaseIterable, Identifiable {
         case .apns:
             return "No standing connection. Once APNs is enabled, it will wake the app with minimal action + target metadata, then the app will fetch full details."
         case .websocket:
-            return "Real-time cards while foregrounded; Sentinel suppresses duplicate push while online. Once APNs is enabled, background will fall back to APNs because iOS suspends background WebSockets."
+            return "Follow-up: real-time cards while foregrounded and duplicate-push suppression while online. Once APNs is enabled, background will fall back to APNs because iOS suspends background WebSockets."
         }
     }
 }
