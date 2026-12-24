@@ -155,7 +155,9 @@ fn build_pairing_req(
         challenge: opts.challenge,
         challenge_signature_der_b64: key.sign_der_b64(preimage.as_bytes()),
         passkey_credential_id: Some("cred_123".to_string()),
-        apns_token: Some("apns_tok_1".to_string()),
+        apns_token: Some(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        ),
         apns_environment: Some("production".to_string()),
         simulated: false,
     }

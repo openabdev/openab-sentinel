@@ -14,7 +14,7 @@ use libnearpush::{
     truncate_collapse_id, validate_apns_token, ApnsConfig, ApnsDispatcher, ApnsEnvironment,
     ApnsJwtSigner, ApnsSendOutcome, DecisionKind, DeviceProfile, EventStatus, GateConfig,
     GateStore, PairingCompleteRequest, PeerIdentity, PublishEventInput, RiskLevel, ScanSummary,
-    SignedDecisionRequest, APNS_COLLAPSE_ID_MAX_BYTES, APNS_JWT_REFRESH_SECS,
+    SignedDecisionRequest, APNS_COLLAPSE_ID_MAX_BYTES, APNS_JWT_REFRESH_SECS, MAX_APNS_RETRIES,
 };
 use ring::rand::SystemRandom;
 use ring::signature::{
@@ -134,14 +134,16 @@ struct CapturedApnsRequest {
     body: Vec<u8>,
 }
 
+type MockResponse = (u16, Option<Value>, Option<&'static str>);
+
 #[derive(Clone)]
 struct MockApnsState {
     requests: Arc<Mutex<Vec<CapturedApnsRequest>>>,
-    responses: Arc<Mutex<Vec<(u16, Option<Value>, Option<&'static str>)>>>,
+    responses: Arc<Mutex<Vec<MockResponse>>>,
 }
 
 impl MockApnsState {
-    fn new(responses: Vec<(u16, Option<Value>, Option<&'static str>)>) -> Self {
+    fn new(responses: Vec<MockResponse>) -> Self {
         Self {
             requests: Arc::new(Mutex::new(Vec::new())),
             responses: Arc::new(Mutex::new(responses)),
@@ -358,7 +360,9 @@ async fn device_token_register_overwrite_unregister_and_validation() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(store.get_device(DEVICE_ID).unwrap().apns_token, None);
+    let cleared = store.get_device(DEVICE_ID).unwrap();
+    assert_eq!(cleared.apns_token, None);
+    assert_eq!(cleared.apns_environment, None);
 
     // Revoked device rejects both PATCH and DELETE
     store
@@ -755,4 +759,247 @@ async fn missing_apns_config_degrades_gracefully_and_approval_flow_succeeds() {
     };
     let outcome = store.submit_decision(&req, ALICE, now).unwrap();
     assert_eq!(outcome.status, EventStatus::Approved);
+}
+
+#[test]
+fn enroll_device_validates_and_normalizes_apns_fields() {
+    let store = make_store();
+    let key = TestDeviceKey::generate();
+    let now = OffsetDateTime::now_utc();
+
+    let make_req = |apns_token: Option<&str>, apns_environment: Option<&str>| {
+        let opts = store.issue_pairing_challenge(ALICE, now).unwrap();
+        let preimage = canonical_pairing_preimage(
+            RP_ID,
+            &ALICE.to_ascii_lowercase(),
+            DEVICE_ID,
+            KEY_ID,
+            &opts.challenge,
+        )
+        .unwrap();
+        PairingCompleteRequest {
+            device_id: DEVICE_ID.to_string(),
+            key_id: KEY_ID.to_string(),
+            public_key_x963_b64: key.pub_x963_b64.clone(),
+            challenge: opts.challenge,
+            challenge_signature_der_b64: key.sign_der_b64(preimage.as_bytes()),
+            passkey_credential_id: None,
+            apns_token: apns_token.map(str::to_string),
+            apns_environment: apns_environment.map(str::to_string),
+            simulated: false,
+        }
+    };
+
+    // Malformed token is rejected at enrollment
+    let bad_tok_req = make_req(Some("not-a-hex-token"), Some("production"));
+    assert!(store.enroll_device(&bad_tok_req, ALICE, now).is_err());
+    assert!(store.get_device(DEVICE_ID).is_none());
+
+    // Invalid environment is rejected at enrollment
+    let bad_env_req = make_req(Some(TOKEN_A), Some("staging"));
+    assert!(store.enroll_device(&bad_env_req, ALICE, now).is_err());
+    assert!(store.get_device(DEVICE_ID).is_none());
+
+    // Valid uppercase token and mixed-case environment are accepted and normalized
+    let ok_req = make_req(Some(&TOKEN_A.to_ascii_uppercase()), Some("Sandbox"));
+    let enrolled = store.enroll_device(&ok_req, ALICE, now).unwrap();
+    assert_eq!(enrolled.apns_token.as_deref(), Some(TOKEN_A));
+    assert_eq!(enrolled.apns_environment.as_deref(), Some("sandbox"));
+}
+
+#[tokio::test]
+async fn env_mismatch_and_unset_env_skip_without_invalidating_token() {
+    let (pem, _) = generate_test_apns_p8();
+    let mock = MockApnsState::new(vec![(400, Some(json!({"reason": "BadDeviceToken"})), None)]);
+    let endpoint = spawn_mock_apns(mock.clone()).await;
+    let now = OffsetDateTime::now_utc();
+
+    // Case 1: device registered as sandbox, sender configured for production
+    let store_mismatch = make_store();
+    let key1 = TestDeviceKey::generate();
+    let opts1 = store_mismatch.issue_pairing_challenge(ALICE, now).unwrap();
+    let pre1 = canonical_pairing_preimage(
+        RP_ID,
+        &ALICE.to_ascii_lowercase(),
+        DEVICE_ID,
+        KEY_ID,
+        &opts1.challenge,
+    )
+    .unwrap();
+    store_mismatch
+        .enroll_device(
+            &PairingCompleteRequest {
+                device_id: DEVICE_ID.to_string(),
+                key_id: KEY_ID.to_string(),
+                public_key_x963_b64: key1.pub_x963_b64.clone(),
+                challenge: opts1.challenge,
+                challenge_signature_der_b64: key1.sign_der_b64(pre1.as_bytes()),
+                passkey_credential_id: None,
+                apns_token: Some(TOKEN_A.to_string()),
+                apns_environment: Some("sandbox".to_string()),
+                simulated: false,
+            },
+            ALICE,
+            now,
+        )
+        .unwrap();
+
+    let cfg = ApnsConfig::new(
+        "TESTKEYID1",
+        "TESTTEAM01",
+        "com.ttmuse.sentinel",
+        pem.clone(),
+        ApnsEnvironment::Production,
+    )
+    .with_endpoint_override(endpoint.clone())
+    .with_retry_policy(0, Duration::from_millis(0));
+    let dispatcher = ApnsDispatcher::new(store_mismatch.clone(), Some(cfg)).unwrap();
+
+    let (_, outcomes) = dispatcher
+        .publish_and_notify(sample_event("evt_env_mismatch", now), now)
+        .await
+        .unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(
+        outcomes[0].1,
+        ApnsSendOutcome::SkippedEnvMismatch {
+            configured: "production",
+            device_env: Some("sandbox".to_string()),
+        }
+    );
+    assert_eq!(mock.captured().len(), 0);
+    assert_eq!(
+        store_mismatch
+            .get_device(DEVICE_ID)
+            .unwrap()
+            .apns_token
+            .as_deref(),
+        Some(TOKEN_A)
+    );
+    assert!(store_mismatch.audit_log().iter().any(|r| {
+        r.kind == "apns_push"
+            && r.event_id.as_deref() == Some("evt_env_mismatch")
+            && r.outcome == "skipped_env_mismatch"
+    }));
+
+    // Case 2: device apns_environment is unset (None), sender configured for production
+    let store_unset = make_store();
+    let key2 = TestDeviceKey::generate();
+    let opts2 = store_unset.issue_pairing_challenge(ALICE, now).unwrap();
+    let pre2 = canonical_pairing_preimage(
+        RP_ID,
+        &ALICE.to_ascii_lowercase(),
+        DEVICE_ID,
+        KEY_ID,
+        &opts2.challenge,
+    )
+    .unwrap();
+    store_unset
+        .enroll_device(
+            &PairingCompleteRequest {
+                device_id: DEVICE_ID.to_string(),
+                key_id: KEY_ID.to_string(),
+                public_key_x963_b64: key2.pub_x963_b64.clone(),
+                challenge: opts2.challenge,
+                challenge_signature_der_b64: key2.sign_der_b64(pre2.as_bytes()),
+                passkey_credential_id: None,
+                apns_token: Some(TOKEN_B.to_string()),
+                apns_environment: None,
+                simulated: false,
+            },
+            ALICE,
+            now,
+        )
+        .unwrap();
+
+    let cfg2 = ApnsConfig::new(
+        "TESTKEYID1",
+        "TESTTEAM01",
+        "com.ttmuse.sentinel",
+        pem,
+        ApnsEnvironment::Production,
+    )
+    .with_endpoint_override(endpoint)
+    .with_retry_policy(0, Duration::from_millis(0));
+    let dispatcher2 = ApnsDispatcher::new(store_unset.clone(), Some(cfg2)).unwrap();
+
+    let (_, outcomes2) = dispatcher2
+        .publish_and_notify(sample_event("evt_env_unset", now), now)
+        .await
+        .unwrap();
+    assert_eq!(outcomes2.len(), 1);
+    assert_eq!(
+        outcomes2[0].1,
+        ApnsSendOutcome::SkippedEnvMismatch {
+            configured: "production",
+            device_env: None,
+        }
+    );
+    assert_eq!(mock.captured().len(), 0);
+    assert_eq!(
+        store_unset
+            .get_device(DEVICE_ID)
+            .unwrap()
+            .apns_token
+            .as_deref(),
+        Some(TOKEN_B)
+    );
+    assert!(store_unset.audit_log().iter().any(|r| {
+        r.kind == "apns_push"
+            && r.event_id.as_deref() == Some("evt_env_unset")
+            && r.outcome == "skipped_env_mismatch"
+    }));
+}
+
+#[tokio::test]
+async fn retry_policy_is_capped_at_max_apns_retries() {
+    let (pem, _) = generate_test_apns_p8();
+    let cfg_clamped = ApnsConfig::new(
+        "TESTKEYID1",
+        "TESTTEAM01",
+        "com.ttmuse.sentinel",
+        pem.clone(),
+        ApnsEnvironment::Production,
+    )
+    .with_retry_policy(100, Duration::from_millis(0));
+    assert_eq!(cfg_clamped.max_retries, MAX_APNS_RETRIES);
+
+    // Even direct struct field mutation is capped inside ApnsClient::new
+    let responses: Vec<(u16, Option<Value>, Option<&'static str>)> = (0..10)
+        .map(|_| (500, Some(json!({"reason": "InternalServerError"})), None))
+        .collect();
+    let mock = MockApnsState::new(responses);
+    let endpoint = spawn_mock_apns(mock.clone()).await;
+
+    let store = make_store();
+    let key = TestDeviceKey::generate();
+    enroll_alice(&store, &key, Some(TOKEN_A));
+
+    let mut cfg = ApnsConfig::new(
+        "TESTKEYID1",
+        "TESTTEAM01",
+        "com.ttmuse.sentinel",
+        pem,
+        ApnsEnvironment::Production,
+    )
+    .with_endpoint_override(endpoint)
+    .with_retry_policy(0, Duration::from_millis(0));
+    cfg.max_retries = 100;
+
+    let dispatcher = ApnsDispatcher::new(store, Some(cfg)).unwrap();
+    let now = OffsetDateTime::now_utc();
+    let (_, outcomes) = dispatcher
+        .publish_and_notify(sample_event("evt_retry_cap", now), now)
+        .await
+        .unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert!(matches!(
+        outcomes[0].1,
+        ApnsSendOutcome::FailedTransient {
+            last_status: Some(500),
+            attempts,
+            ..
+        } if attempts == MAX_APNS_RETRIES + 1
+    ));
+    assert_eq!(mock.captured().len(), MAX_APNS_RETRIES + 1);
 }

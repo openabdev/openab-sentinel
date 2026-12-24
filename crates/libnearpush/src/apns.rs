@@ -45,6 +45,9 @@ pub const APNS_JWT_REFRESH_SECS: i64 = 50 * 60;
 /// Default maximum retry attempts for transient errors (`429`, `5xx`, network/timeout).
 pub const DEFAULT_MAX_RETRIES: usize = 3;
 
+/// Hard upper bound on retry attempts for transient errors so APNs latency stays bounded.
+pub const MAX_APNS_RETRIES: usize = 5;
+
 /// Default initial exponential backoff delay between retries.
 pub const DEFAULT_BASE_BACKOFF: Duration = Duration::from_millis(200);
 
@@ -63,12 +66,12 @@ pub fn validate_apns_token(token: &str) -> Result<String, GateError> {
     if len == 0 {
         return Err(GateError::invalid_request("apns_token must not be empty"));
     }
-    if len < APNS_TOKEN_MIN_LEN || len > APNS_TOKEN_MAX_LEN {
+    if !(APNS_TOKEN_MIN_LEN..=APNS_TOKEN_MAX_LEN).contains(&len) {
         return Err(GateError::invalid_request(format!(
             "apns_token length must be between {APNS_TOKEN_MIN_LEN} and {APNS_TOKEN_MAX_LEN} hex characters"
         )));
     }
-    if len % 2 != 0 {
+    if !len.is_multiple_of(2) {
         return Err(GateError::invalid_request(
             "apns_token must have an even number of hex characters",
         ));
@@ -183,7 +186,7 @@ impl ApnsConfig {
     }
 
     pub fn with_retry_policy(mut self, max_retries: usize, base_backoff: Duration) -> Self {
-        self.max_retries = max_retries;
+        self.max_retries = max_retries.min(MAX_APNS_RETRIES);
         self.base_backoff = base_backoff;
         self
     }
@@ -299,6 +302,12 @@ pub enum ApnsSendOutcome {
         last_error: String,
         attempts: usize,
     },
+    /// Dispatch skipped because the device's registered `apns_environment` is unset
+    /// or does not match the sender's configured environment.
+    SkippedEnvMismatch {
+        configured: &'static str,
+        device_env: Option<String>,
+    },
 }
 
 impl ApnsSendOutcome {
@@ -308,6 +317,7 @@ impl ApnsSendOutcome {
             Self::Unregistered { .. } => "unregistered",
             Self::FailedPermanent { .. } => "failed_permanent",
             Self::FailedTransient { .. } => "failed_transient",
+            Self::SkippedEnvMismatch { .. } => "skipped_env_mismatch",
         }
     }
 }
@@ -441,6 +451,7 @@ pub struct ApnsClient {
     http: reqwest::Client,
     endpoint: String,
     bundle_id: String,
+    environment: ApnsEnvironment,
     signer: ApnsJwtSigner,
     max_retries: usize,
     base_backoff: Duration,
@@ -466,10 +477,16 @@ impl ApnsClient {
             http,
             endpoint: config.endpoint().to_string(),
             bundle_id: config.bundle_id,
+            environment: config.environment,
             signer,
-            max_retries: config.max_retries,
+            max_retries: config.max_retries.min(MAX_APNS_RETRIES),
             base_backoff: config.base_backoff,
         })
+    }
+
+    /// Configured APNs target environment for this client.
+    pub fn environment(&self) -> ApnsEnvironment {
+        self.environment
     }
 
     /// Sends a wakeup-only silent push for `event_id` to `device_token`.
@@ -684,6 +701,29 @@ impl ApnsDispatcher {
                 continue;
             };
 
+            let env_matches = device
+                .apns_environment
+                .as_deref()
+                .and_then(|raw| ApnsEnvironment::parse(raw).ok())
+                .map(|dev_env| dev_env == client.environment())
+                .unwrap_or(false);
+            if !env_matches {
+                let outcome = ApnsSendOutcome::SkippedEnvMismatch {
+                    configured: client.environment().as_str(),
+                    device_env: device.apns_environment.clone(),
+                };
+                self.store.record_apns_audit(
+                    now,
+                    &device.tailnet_identity,
+                    device_id,
+                    &published.event.id,
+                    outcome.audit_outcome(),
+                    Some("env_mismatch"),
+                );
+                results.push((device_id.clone(), outcome));
+                continue;
+            }
+
             let outcome = client.send_wakeup(&token, &published.event.id).await;
             let reason = match &outcome {
                 ApnsSendOutcome::Unregistered { reason, .. } => {
@@ -693,6 +733,7 @@ impl ApnsDispatcher {
                 ApnsSendOutcome::FailedPermanent { reason, .. } => reason.clone(),
                 ApnsSendOutcome::FailedTransient { last_error, .. } => Some(last_error.clone()),
                 ApnsSendOutcome::Sent { .. } => None,
+                ApnsSendOutcome::SkippedEnvMismatch { .. } => Some("env_mismatch".to_string()),
             };
 
             self.store.record_apns_audit(

@@ -18,7 +18,7 @@ pub use apns::{
     ApnsDispatcher, ApnsEnvironment, ApnsJwtSigner, ApnsSendOutcome, ApnsWakeupPayload,
     ApsWakeupBody, APNS_COLLAPSE_ID_MAX_BYTES, APNS_JWT_REFRESH_SECS, APNS_PRODUCTION_ENDPOINT,
     APNS_SANDBOX_ENDPOINT, APNS_TOKEN_MAX_LEN, APNS_TOKEN_MIN_LEN, DEFAULT_BASE_BACKOFF,
-    DEFAULT_MAX_RETRIES, DEFAULT_REQUEST_TIMEOUT,
+    DEFAULT_MAX_RETRIES, DEFAULT_REQUEST_TIMEOUT, MAX_APNS_RETRIES,
 };
 pub use auth::{verify_whois_enforce, PeerIdentity};
 pub use crypto::{

@@ -359,6 +359,16 @@ impl GateStore {
         // Validate uncompressed X9.63 P-256 public key AND curve membership.
         decode_x963_p256_public_key(&req.public_key_x963_b64)?;
 
+        // Validate optional APNs fields with the same rules as PATCH /apns.
+        let validated_apns_token = match req.apns_token.as_deref() {
+            Some(tok) => Some(validate_apns_token(tok)?),
+            None => None,
+        };
+        let validated_apns_env = match req.apns_environment.as_deref() {
+            Some(env) => Some(validate_apns_environment(env)?),
+            None => None,
+        };
+
         let preimage = canonical_pairing_preimage(
             &self.config.rp_id,
             &norm_id,
@@ -474,8 +484,8 @@ impl GateStore {
             key_id: req.key_id.clone(),
             public_key_x963_b64: req.public_key_x963_b64.trim().to_string(),
             passkey_credential_id: req.passkey_credential_id.clone(),
-            apns_token: req.apns_token.clone(),
-            apns_environment: req.apns_environment.clone(),
+            apns_token: validated_apns_token,
+            apns_environment: validated_apns_env,
             enrolled_at: format_rfc3339(now),
             revoked: false,
         };
@@ -568,6 +578,7 @@ impl GateStore {
             return Err(GateError::device_revoked("device has been revoked"));
         }
         device.apns_token = None;
+        device.apns_environment = None;
         let updated = device.clone();
         Self::push_audit(
             &mut guard,
