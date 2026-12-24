@@ -62,6 +62,48 @@ private struct StubAuthorizer: NotificationCenterAuthorizing {
     }
 }
 
+private final class SpyAuthorizer: NotificationCenterAuthorizing {
+    let granted: Bool
+    private(set) var requestAuthorizationCalls = 0
+    init(granted: Bool) {
+        self.granted = granted
+    }
+    func requestAuthorization(options: UNAuthorizationOptions) async -> Bool {
+        requestAuthorizationCalls += 1
+        return granted
+    }
+}
+
+private final class StubPairingClient: PairingClientProtocol {
+    func pair(
+        endpoint: String,
+        deviceName: String?,
+        passkeyCredentialId: String?,
+        apnsToken: String?,
+        apnsEnvironment: String?
+    ) async throws -> PairingResult {
+        PairingResult(
+            profile: EnrolledDeviceProfile(
+                deviceId: "dev-paired-new",
+                tailnetIdentity: "owner@example.com",
+                keyId: "k-apns-test",
+                publicKeyX963B64: "cHVi",
+                passkeyCredentialId: passkeyCredentialId,
+                apnsToken: apnsToken,
+                apnsEnvironment: apnsEnvironment,
+                enrolledAt: "2026-12-24T22:00:00Z",
+                revoked: false
+            ),
+            rpId: "sentinel.example.ts.net",
+            rpName: "Sentinel",
+            keySource: .simulatorSoftwareKey,
+            pairedAt: Date(timeIntervalSince1970: 1_766_613_600)
+        )
+    }
+
+    func revokeDevice(endpoint: String, deviceId: String) async throws {}
+}
+
 @MainActor
 private final class SpyRegistrar: RemoteNotificationRegistering {
     private(set) var registerCalls = 0
@@ -335,6 +377,7 @@ final class APNsServiceTests: XCTestCase {
             tokenClient: tokenClient,
             environment: .sandbox
         )
+        userDefaults.set("dev-denied-1", forKey: "sentinel.paired_device_id")
         let state = await MainActor.run {
             AppState(
                 keyStore: APNsTestKeyStore(),
@@ -647,6 +690,91 @@ final class APNsServiceTests: XCTestCase {
         XCTAssertEqual(events.count, 1)
         XCTAssertEqual(events[0].id, "evt-100")
         XCTAssertEqual(events[0].risk, .none)
+    }
+
+    func testUnpairedLaunchSkipsPushPermissionPrompt() async {
+        let authorizer = SpyAuthorizer(granted: true)
+        let registrar = await MainActor.run { SpyRegistrar() }
+        let service = APNsService(
+            authorizer: authorizer,
+            registrar: registrar,
+            tokenClient: SpyAPNsTokenClient(),
+            environment: .sandbox
+        )
+        let state = await MainActor.run {
+            AppState(
+                keyStore: APNsTestKeyStore(),
+                apnsService: service,
+                userDefaults: userDefaults
+            )
+        }
+
+        await state.registerForPushIfNeeded()
+
+        XCTAssertEqual(authorizer.requestAuthorizationCalls, 0)
+        let regCalls = await MainActor.run { registrar.registerCalls }
+        XCTAssertEqual(regCalls, 0)
+        let apnsState = await MainActor.run { state.apnsRegistrationState }
+        XCTAssertEqual(apnsState, .idle)
+    }
+
+    func testPairedLaunchAndPostPairingTransitionTriggerPushRegistration() async {
+        // 1. Existing paired install registers on launch.
+        let pairedAuthorizer = SpyAuthorizer(granted: true)
+        let pairedRegistrar = await MainActor.run { SpyRegistrar() }
+        let pairedService = APNsService(
+            authorizer: pairedAuthorizer,
+            registrar: pairedRegistrar,
+            tokenClient: SpyAPNsTokenClient(),
+            environment: .sandbox
+        )
+        userDefaults.set("dev-paired-existing", forKey: "sentinel.paired_device_id")
+        let pairedState = await MainActor.run {
+            AppState(
+                keyStore: APNsTestKeyStore(),
+                apnsService: pairedService,
+                userDefaults: userDefaults
+            )
+        }
+        await pairedState.registerForPushIfNeeded()
+        XCTAssertEqual(pairedAuthorizer.requestAuthorizationCalls, 1)
+        let pairedRegCalls = await MainActor.run { pairedRegistrar.registerCalls }
+        XCTAssertEqual(pairedRegCalls, 1)
+
+        // 2. Fresh unpaired install skips prompt until pairing completes.
+        let freshSuiteName = "com.ttmuse.sentinel.apns-fresh.\(UUID().uuidString)"
+        let freshDefaults = UserDefaults(suiteName: freshSuiteName)!
+        defer { freshDefaults.removePersistentDomain(forName: freshSuiteName) }
+        let freshAuthorizer = SpyAuthorizer(granted: true)
+        let freshRegistrar = await MainActor.run { SpyRegistrar() }
+        let freshService = APNsService(
+            authorizer: freshAuthorizer,
+            registrar: freshRegistrar,
+            tokenClient: SpyAPNsTokenClient(),
+            environment: .sandbox
+        )
+        let freshState = await MainActor.run {
+            let s = AppState(
+                pairingClient: StubPairingClient(),
+                keyStore: APNsTestKeyStore(),
+                apnsService: freshService,
+                userDefaults: freshDefaults
+            )
+            s.endpoint = "https://sentinel.example.ts.net"
+            return s
+        }
+
+        await freshState.registerForPushIfNeeded()
+        XCTAssertEqual(freshAuthorizer.requestAuthorizationCalls, 0)
+        let prePairRegCalls = await MainActor.run { freshRegistrar.registerCalls }
+        XCTAssertEqual(prePairRegCalls, 0)
+
+        await freshState.pairDevice(deviceName: "Test iPhone")
+        XCTAssertEqual(freshAuthorizer.requestAuthorizationCalls, 1)
+        let postPairRegCalls = await MainActor.run { freshRegistrar.registerCalls }
+        XCTAssertEqual(postPairRegCalls, 1)
+        let activeDeviceId = await MainActor.run { freshState.activePairedDeviceId }
+        XCTAssertEqual(activeDeviceId, "dev-paired-new")
     }
 
     func testInfoPlistIncludesRemoteNotificationBackgroundMode() {

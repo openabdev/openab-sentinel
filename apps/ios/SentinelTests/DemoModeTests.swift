@@ -637,6 +637,7 @@ final class DemoModeRound1IsolationTests: XCTestCase {
         let gatedPairing = GatedPairingClient()
         let state = AppState(
             pairingClient: gatedPairing,
+            apnsService: MockAPNsService(),
             decisionQueue: OfflineDecisionQueue(fileURL: realQueueURL),
             userDefaults: realDefaults,
             demoDecisionQueue: OfflineDecisionQueue(fileURL: demoQueueURL),
