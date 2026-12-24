@@ -292,8 +292,20 @@ impl HoldMap {
         Some(hold_id)
     }
 
+    fn insert_if_absent(&mut self, event_id: &str, hold_id: &str) -> bool {
+        if self.by_event.contains_key(event_id) {
+            return false;
+        }
+        self.insert(event_id, hold_id);
+        true
+    }
+
     fn get(&self, event_id: &str) -> Option<String> {
         self.by_event.get(event_id).cloned()
+    }
+
+    fn keys(&self) -> Vec<String> {
+        self.by_event.keys().cloned().collect()
     }
 }
 
@@ -454,9 +466,23 @@ impl ApnsDaemonState {
             },
             expiry: format_rfc3339(now + ttl),
         };
-        let res = self.publish(input, now)?;
-        self.register_hold_mapping(&event_id, &hold_id);
-        Ok(res)
+        // Register before publishing so a decision arriving immediately after
+        // `publish_event_atomic` commits cannot hit `UnknownEvent` (issue #171).
+        let inserted = self.register_hold_mapping_if_absent(&event_id, &hold_id);
+        match self.publish(input, now) {
+            Ok(res) => {
+                if !inserted {
+                    self.register_hold_mapping(&event_id, &hold_id);
+                }
+                Ok(res)
+            }
+            Err(err) => {
+                if inserted {
+                    let _ = self.take_hold_id(&event_id);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Records an `event_id -> hold_id` correlation entry for the decision bridge.
@@ -466,6 +492,22 @@ impl ApnsDaemonState {
             Err(poisoned) => poisoned.into_inner(),
         };
         guard.insert(event_id, hold_id);
+    }
+
+    fn register_hold_mapping_if_absent(&self, event_id: &str, hold_id: &str) -> bool {
+        let mut guard = match self.hold_map.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.insert_if_absent(event_id, hold_id)
+    }
+
+    fn mapped_event_ids(&self) -> Vec<String> {
+        let guard = match self.hold_map.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.keys()
     }
 
     /// Returns the currently mapped `hold_id` for `event_id`, if any.
@@ -592,15 +634,37 @@ impl ApnsDaemonState {
         let state = self.clone();
         let mut rx = self.store.subscribe();
         tokio::spawn(async move {
+            let mut last_cursor: u64 = 0;
             loop {
                 match rx.recv().await {
                     Ok(event) => {
                         let _ = state
                             .apply_gate_event(&event, &table, &policy, OffsetDateTime::now_utc())
                             .await;
+                        last_cursor = last_cursor.max(event.cursor);
                     }
                     Err(RecvError::Lagged(skipped)) => {
-                        eprintln!("auth-proxy: gate decision bridge lagged skipped={skipped}");
+                        // `submit_decision` updates events in place at their original publish
+                        // cursor, so filtering strictly by `cursor > last_cursor` would miss
+                        // decisions for holds whose Pending broadcast was already seen. Check
+                        // every live hold mapping instead and replay resolved events in cursor
+                        // order (issue #171).
+                        let now = OffsetDateTime::now_utc();
+                        let mut replayed = state
+                            .mapped_event_ids()
+                            .into_iter()
+                            .filter_map(|event_id| state.store.get_event(&event_id, now).ok())
+                            .filter(|event| event.status != EventStatus::Pending)
+                            .collect::<Vec<_>>();
+                        replayed.sort_by_key(|event| event.cursor);
+                        let replayed_count = replayed.len();
+                        for event in replayed {
+                            let _ = state.apply_gate_event(&event, &table, &policy, now).await;
+                            last_cursor = last_cursor.max(event.cursor);
+                        }
+                        eprintln!(
+                            "auth-proxy: gate decision bridge lagged skipped={skipped} replayed={replayed_count} last_cursor={last_cursor}"
+                        );
                     }
                     Err(RecvError::Closed) => break,
                 }
@@ -2239,5 +2303,169 @@ Host: x
         assert_eq!(parsed.require_tags, vec!["tag:ios"]);
 
         assert!(super::ApnsListenEnv::parse(Some("not-a-sockaddr"), None, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn decision_bridge_catches_up_after_lagged_burst() {
+        let now = OffsetDateTime::now_utc();
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let (pair, rng) = enroll_alice_returning_key(&store, now);
+        let state = ApnsDaemonState::disabled(store.clone());
+
+        let table = test_hold_table();
+        let policy = allow_policy_source();
+        let held = match table.admit("agent", test_held_request(b"{\"lag\":1}"), |_, _| Ok(())) {
+            crate::hold::Admission::Held(h) => h,
+            crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+        };
+
+        let event_id = "evt_lagged_target";
+        state
+            .publish_hold_event_mapped(
+                event_id.to_string(),
+                held.id.clone(),
+                "example.com".to_string(),
+                "POST /items".to_string(),
+                held.digest.clone(),
+                Duration::from_secs(600),
+                now,
+            )
+            .unwrap();
+
+        let bridge = state.spawn_decision_bridge(Arc::clone(&table), policy);
+        // Let the bridge task poll once and suspend on `rx.recv().await` so it
+        // observes the Pending broadcast and records `last_cursor = 1` before
+        // the burst overflows the channel.
+        tokio::task::yield_now().await;
+
+        let audit_buf = SharedBuf::default();
+        let audit = crate::audit_sink::AuditSink::new(Box::new(audit_buf.clone()));
+        let hold_id = held.id.clone();
+        let hold_digest = held.digest.clone();
+        let handler = tokio::spawn(async move {
+            match held.decision.await.expect("decision channel closed") {
+                crate::hold::Decision::Approved {
+                    approver, confirm, ..
+                } => {
+                    confirm.send(crate::hold::Confirm::Started);
+                    audit.write_hold(&ap_core::audit::HoldRec {
+                        request_id: hold_id,
+                        identity: "agent".into(),
+                        route: Some("api".into()),
+                        method: "POST".into(),
+                        path: "/items".into(),
+                        digest: Some(hold_digest),
+                        transition: "approved",
+                        approver: Some(approver.clone()),
+                        code: None,
+                        status: None,
+                        duration_ms: 0,
+                        auth_present: false,
+                        upstream: None,
+                        policy_generation: Some(1),
+                        peer: None,
+                    });
+                    approver
+                }
+                other => panic!("expected Approved, got {other:?}"),
+            }
+        });
+
+        // Submit the decision AND overflow the broadcast buffer without yielding so the
+        // bridge deterministically hits `RecvError::Lagged` and must catch up from
+        // `GateStore` on cursor 1 (mutated in place by `submit_decision`).
+        let req = sign_decision(
+            &pair,
+            &rng,
+            "dec_lagged_1",
+            event_id,
+            libnearpush::DecisionKind::Approve,
+            now,
+        );
+        let outcome = store.submit_decision(&req, ALICE, now).unwrap();
+        assert_eq!(outcome.status, libnearpush::EventStatus::Approved);
+
+        for i in 0..(libnearpush::BROADCAST_CAPACITY + 32) {
+            store
+                .publish_event(make_event(&format!("evt_lag_burst_{i}"), now), now)
+                .unwrap();
+        }
+
+        let approver = tokio::time::timeout(Duration::from_secs(2), handler)
+            .await
+            .expect("lagged decision should be caught up and release hold")
+            .unwrap();
+        assert_eq!(approver, super::GATE_APPROVER);
+        assert_eq!(table.state(&held.id), Some(crate::hold::State::Approved));
+        assert!(state.mapped_hold_id(event_id).is_none());
+
+        let audit_text = String::from_utf8(audit_buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            audit_text.contains(r#""transition":"approved""#),
+            "{audit_text}"
+        );
+        assert!(
+            audit_text.contains(r#""approver":"apns-gate""#),
+            "{audit_text}"
+        );
+        assert!(store.audit_log().iter().any(|r| r.kind == "decision"
+            && r.event_id.as_deref() == Some(event_id)
+            && r.decision_id.as_deref() == Some("dec_lagged_1")
+            && r.outcome == "approve"));
+
+        bridge.abort();
+    }
+
+    #[tokio::test]
+    async fn publish_hold_event_rolls_back_mapping_on_error() {
+        let now = OffsetDateTime::now_utc();
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let state = ApnsDaemonState::disabled(store);
+
+        // Existing valid publish registers its mapping.
+        state
+            .publish_hold_event_mapped(
+                "evt_dup_keep".to_string(),
+                "hold_orig".to_string(),
+                "example.com".to_string(),
+                "POST /items".to_string(),
+                "sha256:orig".to_string(),
+                Duration::from_secs(60),
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            state.mapped_hold_id("evt_dup_keep").as_deref(),
+            Some("hold_orig")
+        );
+
+        // Duplicate publish fails; existing mapping must remain intact.
+        let dup_err = state.publish_hold_event_mapped(
+            "evt_dup_keep".to_string(),
+            "hold_new".to_string(),
+            "example.com".to_string(),
+            "POST /items".to_string(),
+            "sha256:new".to_string(),
+            Duration::from_secs(60),
+            now,
+        );
+        assert!(dup_err.is_err());
+        assert_eq!(
+            state.mapped_hold_id("evt_dup_keep").as_deref(),
+            Some("hold_orig")
+        );
+
+        // Publish failing validation (empty event_id) leaves no dangling mapping.
+        let bad_err = state.publish_hold_event_mapped(
+            String::new(),
+            "hold_bad".to_string(),
+            "example.com".to_string(),
+            "POST /items".to_string(),
+            "sha256:bad".to_string(),
+            Duration::from_secs(60),
+            now,
+        );
+        assert!(bad_err.is_err());
+        assert!(state.mapped_hold_id("").is_none());
     }
 }
