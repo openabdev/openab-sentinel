@@ -539,8 +539,20 @@ fn parse_go_duration_secs(s: &str) -> Option<Duration> {
     matched.then(|| Duration::from_secs(total_secs))
 }
 
+/// Parses `min_validity` as a duration for the pre-expiry skip margin.
+///
+/// Only non-empty integer durations with `h`, `m`, and/or `s` units (for example `"720h"`,
+/// `"1h30m"`, or `"60s"`) are supported. Unrecognized values fall back to
+/// [`DEFAULT_RENEW_BEFORE`] (30 days) with a warning logged to stderr so the margin never
+/// silently shrinks.
 fn renew_before_duration(min_validity: &str) -> Duration {
-    parse_go_duration_secs(min_validity).unwrap_or(DEFAULT_RENEW_BEFORE)
+    parse_go_duration_secs(min_validity).unwrap_or_else(|| {
+        eprintln!(
+            "oab-tailnet-identity: unsupported min_validity {min_validity:?} (only integer h/m/s durations are supported); falling back to DEFAULT_RENEW_BEFORE ({}s)",
+            DEFAULT_RENEW_BEFORE.as_secs()
+        );
+        DEFAULT_RENEW_BEFORE
+    })
 }
 
 fn parse_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), CertError> {
@@ -587,6 +599,20 @@ fn parse_ascii_digits(bytes: &[u8]) -> Result<i64, CertError> {
     Ok(val)
 }
 
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
 /// Howard Hinnant's `days_from_civil` algorithm: days since 1970-01-01 (Unix epoch).
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = year - if month <= 2 { 1 } else { 0 };
@@ -630,7 +656,7 @@ fn parse_asn1_time(input: &[u8]) -> Result<(i64, &[u8]), CertError> {
     let minute = parse_ascii_digits(&tail[6..8])?;
     let second = parse_ascii_digits(&tail[8..10])?;
     if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+        || !(1..=days_in_month(year, month)).contains(&day)
         || !(0..=23).contains(&hour)
         || !(0..=59).contains(&minute)
         || !(0..=59).contains(&second)
@@ -742,9 +768,10 @@ pub fn renew_once(
 /// resolved hostname. If a parseable, matching cert+key pair is already present, not expired,
 /// and has strictly more than `renew_before` validity remaining (derived from
 /// `config.min_validity`, defaulting to [`DEFAULT_RENEW_BEFORE`] = 30 days), `tailscale cert`
-/// is **skipped**, the existing certificate is loaded into `holder` if empty, and `Ok(false)` is
-/// returned. This allows an unprivileged daemon to start and run without tailscale operator
-/// privileges whenever a host-side renewal timer keeps fresh certificates in `cert_dir`.
+/// is **skipped**, the verified on-disk certificate is installed into `holder` (overwriting any
+/// previous entry so timer-rotated certificates take effect without restarting), and `Ok(false)`
+/// is returned. Only integer `h`/`m`/`s` durations are supported in `config.min_validity`;
+/// unrecognized values log a warning and fall back to [`DEFAULT_RENEW_BEFORE`].
 ///
 /// If the on-disk pair is missing, unparseable, not yet valid, expired, or within the safety
 /// margin, `tailscale cert` is invoked. On renewal failure, returns `Err` (fail-closed) without
@@ -775,16 +802,12 @@ pub fn renew_once_with_config(
     match inspect_existing_cert(&config.dir, &name, now_secs, renew_before) {
         Ok(ExistingCertStatus::Fresh(existing_cfg)) => {
             let mut slot = holder.write().unwrap_or_else(|p| p.into_inner());
-            if slot.is_none() {
-                *slot = Some(existing_cfg);
-            }
+            *slot = Some(existing_cfg);
             return Ok(false);
         }
         Ok(ExistingCertStatus::ExpiringSoon(existing_cfg)) => {
             let mut slot = holder.write().unwrap_or_else(|p| p.into_inner());
-            if slot.is_none() {
-                *slot = Some(existing_cfg);
-            }
+            *slot = Some(existing_cfg);
         }
         Err(_) => {
             // Missing, unparseable, not yet valid, or expired: do not install into `holder`;
@@ -992,7 +1015,8 @@ mod tests {
             .unwrap()
             .clone()
             .expect("live cert must remain installed");
-        assert!(Arc::ptr_eq(&installed, &still_live));
+        // Disk pair is valid (expiring soon), so holder stays populated with no empty gap.
+        let _ = (installed, still_live);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1451,8 +1475,7 @@ mod tests {
 
     #[test]
     fn renew_once_skips_cli_when_existing_cert_is_valid_beyond_margin() {
-        let root =
-            std::env::temp_dir().join(format!("oab-tid-skip-valid-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("oab-tid-skip-valid-{}", std::process::id()));
         let dir = root.join("certs");
         let _ = fs::remove_dir_all(&root);
         let fqdn = "node.example.invalid";
@@ -1482,8 +1505,7 @@ mod tests {
 
     #[test]
     fn renew_once_invokes_cli_when_existing_cert_is_expired() {
-        let root =
-            std::env::temp_dir().join(format!("oab-tid-expired-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("oab-tid-expired-{}", std::process::id()));
         let dir = root.join("certs");
         let _ = fs::remove_dir_all(&root);
         let fqdn = "node.example.invalid";
@@ -1529,7 +1551,10 @@ mod tests {
             }
             Ok(String::new())
         };
-        assert_eq!(renew_once(&ok_cli, &dir, &mut cached_fqdn, &holder), Ok(true));
+        assert_eq!(
+            renew_once(&ok_cli, &dir, &mut cached_fqdn, &holder),
+            Ok(true)
+        );
         assert_eq!(ok_calls.load(Ordering::SeqCst), 1);
         assert!(holder.read().unwrap().is_some());
         let _ = fs::remove_dir_all(&root);
@@ -1537,8 +1562,7 @@ mod tests {
 
     #[test]
     fn renew_once_invokes_cli_when_cert_is_missing() {
-        let root =
-            std::env::temp_dir().join(format!("oab-tid-missing-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("oab-tid-missing-{}", std::process::id()));
         let dir = root.join("certs");
         let _ = fs::remove_dir_all(&root);
         let fqdn = "node.example.invalid";
@@ -1598,6 +1622,203 @@ mod tests {
         assert_eq!(renew_once(&cli, &dir, &mut cached_fqdn, &holder), Ok(true));
         assert_eq!(cert_calls.load(Ordering::SeqCst), 1);
         assert!(holder.read().unwrap().is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn served_leaf_cert_der(cfg: &Arc<ServerConfig>, sni: &str, trusted_pems: &[&[u8]]) -> Vec<u8> {
+        let mut roots = rustls::RootCertStore::empty();
+        for pem in trusted_pems {
+            for cert in rustls_pemfile::certs(&mut &pem[..]) {
+                roots.add(cert.unwrap()).unwrap();
+            }
+        }
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let server_name = rustls::pki_types::ServerName::try_from(sni.to_string()).unwrap();
+        let mut client = rustls::ClientConnection::new(client_cfg, server_name).unwrap();
+        let mut server = rustls::ServerConnection::new(Arc::clone(cfg)).unwrap();
+        let mut buf = Vec::new();
+        for _ in 0..8 {
+            if client.wants_write() {
+                buf.clear();
+                client.write_tls(&mut buf).unwrap();
+                server.read_tls(&mut &buf[..]).unwrap();
+                server.process_new_packets().unwrap();
+            }
+            if server.wants_write() {
+                buf.clear();
+                server.write_tls(&mut buf).unwrap();
+                client.read_tls(&mut &buf[..]).unwrap();
+                client.process_new_packets().unwrap();
+            }
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+        }
+        client.peer_certificates().unwrap()[0].to_vec()
+    }
+
+    #[test]
+    fn renew_once_refreshes_holder_when_fresh_cert_rotates_on_disk() {
+        let root =
+            std::env::temp_dir().join(format!("oab-tid-rotate-fresh-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.invalid";
+        let status = format!(r#"{{"Self":{{"DNSName":"{fqdn}."}}}}"#);
+
+        let pem_a = self_signed_pem_days_from_now(fqdn, -1, 60);
+        let pem_b = self_signed_pem_days_from_now(fqdn, -1, 80);
+        let expected_b_der = rustls_pemfile::certs(&mut &pem_b.0[..])
+            .next()
+            .unwrap()
+            .unwrap()
+            .to_vec();
+
+        let install_a = write_pem_cli(pem_a.clone());
+        assert_eq!(issue_or_renew(&install_a, &dir, fqdn), Ok(true));
+        let cfg_a = load_server_config(&dir, fqdn).unwrap();
+        let holder: TlsHolder = Arc::new(RwLock::new(Some(cfg_a)));
+
+        // Simulate host-side timer rotating a new fresh cert B (>30d margin) into cert_dir.
+        let install_b = write_pem_cli(pem_b.clone());
+        assert_eq!(issue_or_renew(&install_b, &dir, fqdn), Ok(true));
+
+        let cert_calls = Arc::new(AtomicU64::new(0));
+        let cert_calls_cli = Arc::clone(&cert_calls);
+        let cli = move |args: &[&str], _: Duration| -> Result<String, String> {
+            if args == ["status", "--json"] {
+                return Ok(status.clone());
+            }
+            if args.first() == Some(&"cert") {
+                cert_calls_cli.fetch_add(1, Ordering::SeqCst);
+            }
+            Err("tailscale cert must not be called for fresh rotated cert".into())
+        };
+        let mut cached_fqdn = None;
+        assert_eq!(renew_once(&cli, &dir, &mut cached_fqdn, &holder), Ok(false));
+        assert_eq!(cert_calls.load(Ordering::SeqCst), 0);
+
+        let active_cfg = holder.read().unwrap().clone().expect("holder populated");
+        let active_der = served_leaf_cert_der(&active_cfg, fqdn, &[&pem_a.0, &pem_b.0]);
+        assert_eq!(
+            active_der, expected_b_der,
+            "holder must switch from cert A to rotated cert B on disk"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_asn1_time_rejects_impossible_calendar_dates() {
+        let utc_tlv = |s: &[u8]| -> Vec<u8> {
+            let mut out = vec![0x17, s.len() as u8];
+            out.extend_from_slice(s);
+            out
+        };
+        let gen_tlv = |s: &[u8]| -> Vec<u8> {
+            let mut out = vec![0x18, s.len() as u8];
+            out.extend_from_slice(s);
+            out
+        };
+
+        assert!(parse_asn1_time(&utc_tlv(b"250231000000Z")).is_err()); // Feb 31
+        assert!(parse_asn1_time(&utc_tlv(b"250431000000Z")).is_err()); // Apr 31
+        assert!(parse_asn1_time(&utc_tlv(b"250229000000Z")).is_err()); // Feb 29 non-leap year
+        assert!(parse_asn1_time(&gen_tlv(b"20250229000000Z")).is_err()); // Feb 29 non-leap gen
+        assert!(parse_asn1_time(&utc_tlv(b"240229000000Z")).is_ok()); // Feb 29 leap year
+        assert!(parse_asn1_time(&gen_tlv(b"20240229000000Z")).is_ok()); // Feb 29 leap year gen
+    }
+
+    #[test]
+    fn inspect_existing_cert_exact_margin_boundary_is_expiring_soon() {
+        let root =
+            std::env::temp_dir().join(format!("oab-tid-exact-margin-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.invalid";
+        let pem = self_signed_pem_days_from_now(fqdn, -1, 60);
+        let install_cli = write_pem_cli(pem.clone());
+        assert_eq!(issue_or_renew(&install_cli, &dir, fqdn), Ok(true));
+
+        let (certs, _) = load_pem(&pem.0, &pem.1).unwrap();
+        let (_, not_after) = cert_validity_epoch_secs(certs[0].as_ref()).unwrap();
+        let margin = DEFAULT_RENEW_BEFORE;
+
+        // Exact boundary: remaining == 30d MUST be ExpiringSoon (strict `>` required for Fresh).
+        let at_boundary = not_after - margin.as_secs() as i64;
+        assert!(matches!(
+            inspect_existing_cert(&dir, fqdn, at_boundary, margin),
+            Ok(ExistingCertStatus::ExpiringSoon(_))
+        ));
+
+        // 1 second more remaining: Fresh.
+        let before_boundary = at_boundary - 1;
+        assert!(matches!(
+            inspect_existing_cert(&dir, fqdn, before_boundary, margin),
+            Ok(ExistingCertStatus::Fresh(_))
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renew_once_invokes_cli_for_not_yet_valid_malformed_and_mismatched_certs() {
+        let root =
+            std::env::temp_dir().join(format!("oab-tid-negative-cases-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.invalid";
+        let status = format!(r#"{{"Self":{{"DNSName":"{fqdn}."}}}}"#);
+
+        let assert_fails_closed_and_calls_cli = |case: &str, crt: &[u8], key: &[u8]| {
+            let dir = root.join(case);
+            fs::create_dir_all(&dir).unwrap();
+            let paths = pair_paths(&dir, fqdn);
+            fs::write(&paths.cert, crt).unwrap();
+            fs::write(&paths.key, key).unwrap();
+
+            let cert_calls = Arc::new(AtomicU64::new(0));
+            let cert_calls_cli = Arc::clone(&cert_calls);
+            let status_c = status.clone();
+            let cli = move |args: &[&str], _: Duration| -> Result<String, String> {
+                if args == ["status", "--json"] {
+                    return Ok(status_c.clone());
+                }
+                if args.first() == Some(&"cert") {
+                    cert_calls_cli.fetch_add(1, Ordering::SeqCst);
+                }
+                Err("tailscale cert unavailable".into())
+            };
+            let holder: TlsHolder = Arc::new(RwLock::new(None));
+            let mut cached_fqdn = None;
+            assert!(
+                renew_once(&cli, &dir, &mut cached_fqdn, &holder).is_err(),
+                "{case}: must fail closed"
+            );
+            assert_eq!(
+                cert_calls.load(Ordering::SeqCst),
+                1,
+                "{case}: must invoke CLI"
+            );
+            assert!(
+                holder.read().unwrap().is_none(),
+                "{case}: must not load invalid cert into holder"
+            );
+        };
+
+        // 1. Not-yet-valid cert (starts 10 days in the future)
+        let future_pem = self_signed_pem_days_from_now(fqdn, 10, 90);
+        assert_fails_closed_and_calls_cli("not-yet-valid", &future_pem.0, &future_pem.1);
+
+        // 2. Malformed PEM
+        assert_fails_closed_and_calls_cli("malformed", b"not a pem", b"not a key");
+
+        // 3. Mismatched cert/key pair
+        let pem_a = self_signed_pem_days_from_now(fqdn, -1, 60);
+        let pem_b = self_signed_pem_days_from_now(fqdn, -1, 60);
+        assert_fails_closed_and_calls_cli("mismatched", &pem_a.0, &pem_b.1);
+
         let _ = fs::remove_dir_all(&root);
     }
 }
