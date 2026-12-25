@@ -64,10 +64,18 @@ pub const WHOIS_ASYNC_MARGIN: Duration = Duration::from_millis(500);
 /// Leaving `SENTINEL_APNS_LISTEN` unset disables the listener cleanly so existing deployments
 /// are unaffected.
 ///
-/// **Allowlist reload note (`#169` F2):** Whether the allowlist comes from
-/// `SENTINEL_APNS_REQUIRE_USERS` / `SENTINEL_APNS_REQUIRE_TAGS` or is inherited from
-/// `[direct_bind]` at startup, it is captured as a **startup snapshot**. Revoking or modifying
-/// allowed users/tags for the APNs listener requires restarting `auth-proxy`.
+/// **Allowlist precedence and reload behavior (`#175`):**
+/// - Entries in `SENTINEL_APNS_REQUIRE_USERS` and `SENTINEL_APNS_REQUIRE_TAGS` are comma-split,
+///   trimmed, and empty items are dropped; whitespace-only env vars are therefore treated as unset.
+/// - **Explicit env override (highest precedence):** If either `SENTINEL_APNS_REQUIRE_USERS` or
+///   `SENTINEL_APNS_REQUIRE_TAGS` yields at least one non-empty entry, those env values override
+///   `[direct_bind]` and are captured as a **static startup snapshot** (changes require restarting
+///   `auth-proxy`).
+/// - **Inherited `[direct_bind]` (fallback):** Only when both env vars are unset or empty/
+///   whitespace-only does the listener inherit `[direct_bind]` from `policy.toml` via
+///   [`crate::passthrough::PtApp::direct_bind_policy_source`]. It tracks live policy reloads so
+///   revocations, clearing the allowlist to empty, and disabling `[direct_bind]` fail closed
+///   (`403 untrusted_peer`) without restarting `auth-proxy`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApnsListenEnv {
     pub listen: SocketAddr,
@@ -117,12 +125,18 @@ impl ApnsListenEnv {
     }
 }
 
+/// Dynamic resolver returning the current [`BindingPolicy`] for an incoming APNs request.
+///
+/// Returning `None` fails closed with `403 untrusted_peer` (for example, when `[direct_bind]` is
+/// disabled or the policy file cannot be read or validated on reload).
+pub type BindingPolicySource = Arc<dyn Fn() -> Option<BindingPolicy> + Send + Sync>;
+
 /// Dependencies for the `oab-tailnet-identity` `WhoIs` `Enforce` middleware wrapping the mounted
 /// `ApnsDaemonState::router()`.
 #[derive(Clone)]
 pub struct ApnsWhoIsEnforce {
     pub whois: Arc<WhoIs>,
-    pub policy: BindingPolicy,
+    pub policy: BindingPolicySource,
     pub self_id: Option<SelfIdentity>,
     /// Upper bound on each blocking WhoIs lookup; defaults to
     /// `WHOIS_TIMEOUT + WHOIS_ASYNC_MARGIN` via [`ApnsWhoIsEnforce::new`].
@@ -130,7 +144,19 @@ pub struct ApnsWhoIsEnforce {
 }
 
 impl ApnsWhoIsEnforce {
+    /// Creates an enforcer with a static [`BindingPolicy`] snapshot (used for explicit
+    /// `SENTINEL_APNS_REQUIRE_USERS` / `SENTINEL_APNS_REQUIRE_TAGS` env overrides).
     pub fn new(whois: Arc<WhoIs>, policy: BindingPolicy, self_id: Option<SelfIdentity>) -> Self {
+        Self::with_policy_source(whois, Arc::new(move || Some(policy.clone())), self_id)
+    }
+
+    /// Creates an enforcer backed by a live [`BindingPolicySource`] evaluated on every request
+    /// (used when inheriting `[direct_bind]` from `policy.toml`).
+    pub fn with_policy_source(
+        whois: Arc<WhoIs>,
+        policy: BindingPolicySource,
+        self_id: Option<SelfIdentity>,
+    ) -> Self {
         Self {
             whois,
             policy,
@@ -193,10 +219,13 @@ async fn whois_enforce_middleware(
         _ => None,
     };
 
+    let Some(policy) = (enforce.policy)() else {
+        return GateError::untrusted_peer("binding policy unavailable or disabled").into_response();
+    };
     match verify_whois_enforce(
         peer_ip,
         whois_peer.as_ref(),
-        &enforce.policy,
+        &policy,
         enforce.self_id.as_ref(),
     ) {
         Ok(identity) => {
@@ -2160,15 +2189,15 @@ paths = ["/"]
                 ..WhoIsConfig::default()
             },
         ));
-        let enforce = super::ApnsWhoIsEnforce {
+        let mut enforce = super::ApnsWhoIsEnforce::new(
             whois,
-            policy: BindingPolicy::new(WhoIsMode::Enforce, true, [ALICE], [""; 0]),
-            self_id: Some(SelfIdentity {
+            BindingPolicy::new(WhoIsMode::Enforce, true, [ALICE], [""; 0]),
+            Some(SelfIdentity {
                 ips: vec!["100.64.0.99".parse().unwrap()],
                 node_id: Some("node-self-proxy".to_string()),
             }),
-            whois_timeout: Duration::from_millis(80),
-        };
+        );
+        enforce.whois_timeout = Duration::from_millis(80);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2932,5 +2961,167 @@ Host: x
             .filter(|r| r.kind == "decision")
             .count();
         assert_eq!(store_decision_audit, ROUNDS);
+    }
+
+    #[tokio::test]
+    async fn apns_listener_tracks_live_policy_reload_revocation() {
+        use oab_tailnet_identity::{CliFn, SelfIdentity, WhoIs, WhoIsConfig};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sentinel-apns-reload-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy_path = dir.join("policy.toml");
+
+        let make_policy = |enabled: bool, users_toml: &str| {
+            format!(
+                r#"version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[passthrough]
+public_authority = "gate.example.test"
+body_read_secs = 1
+[direct_bind]
+enabled = {enabled}
+mode = "dual"
+listen = "100.64.0.1:8444"
+cert_dir = "/tmp/direct-bind-test-certs"
+whois_mode = "enforce"
+require_users = {users_toml}
+require_tags = []
+[[identity]]
+name = "muse-pilot"
+caller_key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+[[route]]
+name = "discord"
+host = "discord.example.test"
+port = 443
+mode = "passthrough"
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["GET"]
+paths = ["/api/"]
+"#
+            )
+        };
+
+        let initial_text = make_policy(true, r#"["alice@example.ts.net", "bob@example.ts.net"]"#);
+        std::fs::write(&policy_path, &initial_text).unwrap();
+        let cfg = ap_core::config::load(&initial_text).unwrap();
+        let app = crate::passthrough::PtApp::new(
+            policy_path.clone(),
+            cfg,
+            &initial_text,
+            crate::audit_sink::AuditSink::new(Box::new(std::io::sink())),
+            reqwest::Client::new(),
+        );
+        let policy_source = app.direct_bind_policy_source();
+
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let apns_state = ApnsDaemonState::disabled(store);
+
+        let alice_whois = json!({
+            "Node": { "Name": "alice-iphone.tailnet.ts.net.", "StableID": "node-alice" },
+            "UserProfile": { "LoginName": ALICE }
+        })
+        .to_string();
+        let bob_whois = json!({
+            "Node": { "Name": "bob-iphone.tailnet.ts.net.", "StableID": "node-bob" },
+            "UserProfile": { "LoginName": BOB }
+        })
+        .to_string();
+
+        let next_whois: Arc<Mutex<Result<String, String>>> =
+            Arc::new(Mutex::new(Ok(bob_whois.clone())));
+        let cli_state = Arc::clone(&next_whois);
+        let cli: Arc<CliFn> = Arc::new(move |_args, _timeout| cli_state.lock().unwrap().clone());
+        let whois = Arc::new(WhoIs::with_config(
+            cli,
+            WhoIsConfig {
+                positive_ttl: Duration::ZERO,
+                negative_ttl: Duration::ZERO,
+                ..WhoIsConfig::default()
+            },
+        ));
+        let enforce = super::ApnsWhoIsEnforce::with_policy_source(
+            whois,
+            policy_source,
+            Some(SelfIdentity {
+                ips: vec!["100.64.0.99".parse().unwrap()],
+                node_id: Some("node-self-proxy".to_string()),
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let limits = super::ApnsListenerLimits {
+            max_connections: 16,
+            header_read: Duration::from_secs(5),
+        };
+        let server = tokio::spawn(super::serve_until(
+            listener,
+            apns_state.router_with_whois_enforce(enforce),
+            limits,
+            rx,
+        ));
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/api/v1/pairing/options");
+
+        // 1. Bob is in initial [direct_bind] allowlist -> 200 OK.
+        let resp = client.post(&url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        // 2. Reload policy removing Bob WITHOUT restarting the listener.
+        let revoked_text = make_policy(true, r#"["alice@example.ts.net"]"#);
+        std::fs::write(&policy_path, &revoked_text).unwrap();
+
+        // 3. Very next request from Bob -> 403 untrusted_peer.
+        let resp = client.post(&url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+        let body: serde_json::Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "untrusted_peer");
+
+        // 4. Alice is still allowed -> 200 OK.
+        *next_whois.lock().unwrap() = Ok(alice_whois);
+        let resp = client.post(&url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        // 5. Clear allowlist (enabled = true, empty users & tags) -> Carol (never allowed) gets
+        // 403 untrusted_peer immediately (fails closed instead of no-binding).
+        let empty_text = make_policy(true, "[]");
+        std::fs::write(&policy_path, &empty_text).unwrap();
+        let carol_whois = json!({
+            "Node": { "Name": "carol-iphone.tailnet.ts.net.", "StableID": "node-carol" },
+            "UserProfile": { "LoginName": "carol@example.ts.net" }
+        })
+        .to_string();
+        *next_whois.lock().unwrap() = Ok(carol_whois);
+        let resp = client.post(&url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+        let body: serde_json::Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "untrusted_peer");
+
+        // 6. Disable [direct_bind] -> Alice gets 403 untrusted_peer immediately.
+        *next_whois.lock().unwrap() = Ok(json!({
+            "Node": { "Name": "alice-iphone.tailnet.ts.net.", "StableID": "node-alice" },
+            "UserProfile": { "LoginName": ALICE }
+        })
+        .to_string());
+        let disabled_text = make_policy(false, r#"["alice@example.ts.net"]"#);
+        std::fs::write(&policy_path, &disabled_text).unwrap();
+        let resp = client.post(&url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+        let body: serde_json::Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "untrusted_peer");
+
+        let _ = tx.send(true);
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

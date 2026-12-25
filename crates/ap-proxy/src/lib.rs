@@ -546,30 +546,30 @@ a passthrough-only config has no per-UID rules"
         }
     };
     let apns_setup = if let Some(apns_listen) = apns_listen_env {
-        // NOTE (#169 F2): The APNs listener allowlist is a startup snapshot whether sourced from
-        // SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS or inherited from [direct_bind].
-        // Revoking or changing allowed users/tags requires restarting auth-proxy.
-        let (req_users, req_tags) = if apns_listen.require_users.is_empty()
+        // NOTE (#175): When inheriting from [direct_bind], the APNs listener tracks live policy
+        // reloads via `app.direct_bind_policy_source()`. Explicit SENTINEL_APNS_REQUIRE_USERS /
+        // SENTINEL_APNS_REQUIRE_TAGS env overrides stay static for the process lifetime.
+        let enforce_policy_source = if apns_listen.require_users.is_empty()
             && apns_listen.require_tags.is_empty()
         {
-            match direct_cfg.as_ref() {
-                Some(d) => {
-                    eprintln!(
-                            "auth-proxy: APNs listener inheriting [direct_bind] allowlist as a startup snapshot (restart required after allowlist changes)"
-                        );
-                    (d.require_users.clone(), d.require_tags.clone())
-                }
-                None => (Vec::new(), Vec::new()),
+            let policy_src = app.direct_bind_policy_source();
+            if direct_cfg.is_some() && (policy_src)().is_some() {
+                eprintln!(
+                    "auth-proxy: APNs listener inheriting live [direct_bind] allowlist (reloads without restart)"
+                );
+                Some(policy_src)
+            } else {
+                eprintln!(
+                    "auth-proxy: APNs listener requires SENTINEL_APNS_REQUIRE_USERS or SENTINEL_APNS_REQUIRE_TAGS (or non-empty enabled [direct_bind] allowlist)"
+                );
+                return 2;
             }
         } else {
-            (apns_listen.require_users, apns_listen.require_tags)
-        };
-        if req_users.is_empty() && req_tags.is_empty() {
             eprintln!(
-                "auth-proxy: APNs listener requires SENTINEL_APNS_REQUIRE_USERS or SENTINEL_APNS_REQUIRE_TAGS (or [direct_bind] allowlist)"
+                "auth-proxy: APNs listener using static SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS allowlist snapshot (restart required after allowlist changes)"
             );
-            return 2;
-        }
+            None
+        };
         let (whois, self_id) = match direct_setup.as_ref() {
             Some((_, dcfg)) => (Arc::clone(&dcfg.whois), Some(dcfg.self_id.clone())),
             None => {
@@ -603,16 +603,21 @@ a passthrough-only config has no per-UID rules"
                 return 2;
             }
         };
-        let enforce = apns_wiring::ApnsWhoIsEnforce::new(
-            whois,
-            oab_tailnet_identity::BindingPolicy::new(
-                oab_tailnet_identity::WhoIsMode::Enforce,
-                true,
-                req_users,
-                req_tags,
+        let enforce = match enforce_policy_source {
+            Some(policy_source) => {
+                apns_wiring::ApnsWhoIsEnforce::with_policy_source(whois, policy_source, self_id)
+            }
+            None => apns_wiring::ApnsWhoIsEnforce::new(
+                whois,
+                oab_tailnet_identity::BindingPolicy::new(
+                    oab_tailnet_identity::WhoIsMode::Enforce,
+                    true,
+                    apns_listen.require_users,
+                    apns_listen.require_tags,
+                ),
+                self_id,
             ),
-            self_id,
-        );
+        };
         let apns_router = apns_state.router_with_whois_enforce(enforce);
         Some((apns_listener, apns_router))
     } else {
