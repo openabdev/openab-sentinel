@@ -283,9 +283,14 @@ where
             .map_err(RawHeadServeError::Hyper)
     }
 
-    /// Same single-head, `keep_alive(false)` raw-head gate as [`Self::serve_one_http1`], but with
-    /// hyper HTTP/1.1 upgrade support enabled so an allowlisted WebSocket endpoint (for example,
+    /// Same single-head raw-head gate as [`Self::serve_one_http1`], but with hyper HTTP/1.1 upgrade
+    /// support enabled so an allowlisted WebSocket endpoint (for example,
     /// `GET /api/v1/events/stream` on `[direct_bind]`) can complete `101 Switching Protocols`.
+    ///
+    /// Sets `keep_alive(true)` on hyper's HTTP/1.1 builder so `101 Switching Protocols` emits exact
+    /// `connection: upgrade` (without a `, close` token required to be absent by strict RFC 6455
+    /// clients such as OkHttp), while wrapping `service` to force `Connection: close` on every
+    /// non-`101` response so ordinary requests still close after a single request.
     ///
     /// Callers remain responsible for refusing `Upgrade` on every non-allowlisted route.
     pub async fn serve_one_http1_with_upgrades<Sv, B>(
@@ -310,11 +315,43 @@ where
             .map_err(RawHeadServeError::Rejected)?;
         let io = hyper_util::rt::TokioIo::new(gated);
         hyper::server::conn::http1::Builder::new()
-            .keep_alive(false)
-            .serve_connection(io, service)
+            .keep_alive(true)
+            .serve_connection(io, ForceCloseNonUpgrade(service))
             .with_upgrades()
             .await
             .map_err(RawHeadServeError::Hyper)
+    }
+}
+
+/// Service wrapper for [`RawHeadGate::serve_one_http1_with_upgrades`] that forces
+/// `Connection: close` on every non-`101` response while leaving `101 Switching Protocols`
+/// untouched so hyper emits exact `connection: upgrade` with no `close` token.
+struct ForceCloseNonUpgrade<Sv>(Sv);
+
+impl<Sv, B> hyper::service::Service<http::Request<hyper::body::Incoming>>
+    for ForceCloseNonUpgrade<Sv>
+where
+    Sv: hyper::service::Service<http::Request<hyper::body::Incoming>, Response = http::Response<B>>,
+    Sv::Future: Send + 'static,
+{
+    type Response = http::Response<B>;
+    type Error = Sv::Error;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn call(&self, req: http::Request<hyper::body::Incoming>) -> Self::Future {
+        let fut = self.0.call(req);
+        Box::pin(async move {
+            let mut resp = fut.await?;
+            if resp.status() != http::StatusCode::SWITCHING_PROTOCOLS {
+                resp.headers_mut().insert(
+                    http::header::CONNECTION,
+                    http::HeaderValue::from_static("close"),
+                );
+            }
+            Ok(resp)
+        })
     }
 }
 

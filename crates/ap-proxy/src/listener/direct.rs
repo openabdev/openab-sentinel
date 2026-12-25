@@ -2116,6 +2116,23 @@ decision = "hold"
             head_str.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
             "expected valid Sec-WebSocket-Accept header, got: {head_str}"
         );
+        // RFC 6455 strict clients (e.g. OkHttp) reject `connection: upgrade, close`.
+        let conn_headers: Vec<String> = head_str
+            .lines()
+            .filter_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                if name.trim().eq_ignore_ascii_case("connection") {
+                    Some(val.trim().to_ascii_lowercase())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            conn_headers,
+            vec!["upgrade"],
+            "101 Switching Protocols must emit exact `connection: upgrade` without `close`, got: {head_str}"
+        );
 
         // Send a real masked RFC 6455 Ping frame (empty payload) and expect a Pong (0x8A, 0x00).
         let ping_frame = [0x89u8, 0x80, 0x01, 0x02, 0x03, 0x04];
@@ -2486,5 +2503,79 @@ decision = "hold"
                 .any(|l| l.contains("\"decision\":\"deny\"")),
             "expected deny audit record for rejected Upgrade peer"
         );
+    }
+    #[tokio::test]
+    async fn direct_bind_non_101_response_closes_after_one_request_even_with_keep_alive() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut app, _buf, _key, _scratch, _up) = setup_app().await;
+        attach_disabled_apns(&mut app);
+        let (server_cfg, client_cfg) = make_self_signed_tls();
+        let tls = Arc::new(std::sync::RwLock::new(Some(server_cfg)));
+        let whois = mock_whois(
+            Ok(whois_json(
+                "phone",
+                "node-phone",
+                Some("alice@example.com"),
+                &[],
+            )),
+            Duration::ZERO,
+        );
+        let cfg = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 16,
+                header_read: Duration::from_secs(2),
+            },
+            tls_handshake_timeout: Duration::from_secs(2),
+            self_id: base_self_id(),
+            whois,
+            tls,
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+        let peer_addr: SocketAddr = "100.64.0.42:55050".parse().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_accepted_stream(stream, peer_addr, app, cfg, rx).await;
+        });
+
+        let tcp = TcpStream::connect(local_addr).await.unwrap();
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+        let server_name = rustls::pki_types::ServerName::try_from("gate.example.test").unwrap();
+        let mut tls_client = connector.connect(server_name, tcp).await.unwrap();
+
+        // Request explicitly asks for HTTP/1.1 keep-alive; non-101 response must still force close.
+        let req = format!(
+            "GET /.well-known/sentinel-gate HTTP/1.1\r\n\
+             Host: {HOST}\r\n\
+             Connection: keep-alive\r\n\
+             \r\n"
+        );
+        tls_client.write_all(req.as_bytes()).await.unwrap();
+        tls_client.flush().await.unwrap();
+
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), tls_client.read_to_end(&mut resp))
+            .await
+            .expect("server must close connection after single non-101 response")
+            .unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK, got: {resp_str}"
+        );
+        assert!(
+            resp_str.to_ascii_lowercase().contains("connection: close"),
+            "non-101 response must include `connection: close`, got: {resp_str}"
+        );
+        assert_eq!(
+            resp_str.matches("HTTP/1.1 ").count(),
+            1,
+            "connection must serve at most one non-101 response"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
     }
 }
