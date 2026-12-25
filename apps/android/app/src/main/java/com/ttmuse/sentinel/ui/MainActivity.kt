@@ -78,6 +78,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private var catchUpJob: Job? = null
     private var resyncJob: Job? = null
     private var eventSocket: EventFeedSocket? = null
+    private var settingsDialogHandle: SettingsDialog.Handle? = null
     private var webViewReady = false
 
     @Volatile
@@ -126,6 +127,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     override fun onDestroy() {
+        settingsDialogHandle = null
         catchUpJob?.cancel()
         catchUpJob = null
         resyncJob?.cancel()
@@ -400,17 +402,20 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         webView.evaluateJavascript(SentinelBridge.setEventsJavaScript(currentEvents()), null)
     }
 
-    private fun openSettings() {
-        val activeKey = if (store.demoModeEnabled) {
+    private fun currentActiveKeyInfo() =
+        if (store.demoModeEnabled) {
             null
         } else {
             store.getActiveProfile()?.let { keyStoreForProfile(it).peekExistingKeyInfo() }
         }
-        SettingsDialog.show(
+
+    private fun openSettings() {
+        settingsDialogHandle = SettingsDialog.show(
             context = this,
             store = store,
-            keyInfo = activeKey,
-            listener = this
+            keyInfo = currentActiveKeyInfo(),
+            listener = this,
+            onDismiss = { settingsDialogHandle = null }
         )
     }
 
@@ -616,8 +621,17 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     override fun onUnpairProfile(endpoint: String) {
         if (store.demoModeEnabled) {
-            Toast.makeText(this, "Disable Demo Mode before unpairing a live endpoint.", Toast.LENGTH_SHORT).show()
+            val msg = "Disable Demo Mode before unpairing a live endpoint."
+            settingsDialogHandle?.let { h ->
+                h.updateProfileState(h.state.withUnpairFailed(endpoint, msg))
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             return
+        }
+        settingsDialogHandle?.let { h ->
+            if (!h.state.isUnpairing(endpoint)) {
+                h.updateProfileState(h.state.withUnpairStarted(endpoint))
+            }
         }
         val activePairing = sessionRouter.activePairingClient()
         scope.launch(Dispatchers.IO) {
@@ -630,15 +644,27 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             withContext(Dispatchers.Main) {
                 when (result) {
                     is UnpairResult.Success -> {
+                        // Refresh the open Settings dialog immediately so the [Active] row
+                        // and Keystore Diagnostics update without closing/reopening Settings (#185).
+                        settingsDialogHandle?.let { h ->
+                            h.updateProfileState(
+                                h.state.withUnpairSucceeded(
+                                    remainingProfiles = store.listProfiles(),
+                                    newActiveEndpoint = store.activeEndpoint,
+                                    newKeyInfo = currentActiveKeyInfo(),
+                                    unpairedEndpoint = endpoint
+                                )
+                            )
+                        }
                         Toast.makeText(this@MainActivity, "Unpaired successfully.", Toast.LENGTH_SHORT).show()
                         refreshMode()
                     }
                     is UnpairResult.Failed -> {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "Unpair failed — server did not revoke device (${result.error.message}). Local key kept; please retry.",
-                            Toast.LENGTH_LONG
-                        ).show()
+                        val msg = "Unpair failed — server did not revoke device (${result.error.message}). Local key kept; please retry."
+                        settingsDialogHandle?.let { h ->
+                            h.updateProfileState(h.state.withUnpairFailed(endpoint, msg))
+                        }
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                     }
                 }
             }

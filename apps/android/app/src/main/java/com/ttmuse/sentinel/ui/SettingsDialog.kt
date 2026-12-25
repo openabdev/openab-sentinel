@@ -18,8 +18,59 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.ttmuse.sentinel.crypto.DeviceKeyInfo
 import com.ttmuse.sentinel.model.AppIconChoice
 import com.ttmuse.sentinel.model.BiometricPolicy
+import com.ttmuse.sentinel.model.EndpointProfile
 import com.ttmuse.sentinel.model.ThemeID
 import com.ttmuse.sentinel.store.ProfileStore
+
+/**
+ * Immutable UI snapshot for the Endpoint Profiles and Keystore Diagnostics sections
+ * of [SettingsDialog]. Pure Kotlin so unit tests can verify unpair transitions.
+ */
+data class SettingsProfileUiState(
+    val profiles: List<EndpointProfile>,
+    val activeEndpoint: String?,
+    val keyInfo: DeviceKeyInfo?,
+    val unpairingEndpoints: Set<String> = emptySet(),
+    val unpairError: String? = null
+) {
+    val isEmpty: Boolean get() = profiles.isEmpty()
+
+    fun isUnpairing(endpoint: String): Boolean = endpoint in unpairingEndpoints
+
+    fun withUnpairStarted(endpoint: String): SettingsProfileUiState =
+        copy(
+            unpairingEndpoints = unpairingEndpoints + endpoint,
+            unpairError = null
+        )
+
+    fun withUnpairSucceeded(
+        remainingProfiles: List<EndpointProfile>,
+        newActiveEndpoint: String?,
+        newKeyInfo: DeviceKeyInfo?,
+        unpairedEndpoint: String
+    ): SettingsProfileUiState =
+        copy(
+            profiles = remainingProfiles,
+            activeEndpoint = newActiveEndpoint,
+            keyInfo = newKeyInfo,
+            unpairingEndpoints = unpairingEndpoints - unpairedEndpoint,
+            unpairError = null
+        )
+
+    fun withUnpairFailed(endpoint: String, message: String): SettingsProfileUiState =
+        copy(
+            unpairingEndpoints = unpairingEndpoints - endpoint,
+            unpairError = message
+        )
+
+    fun formatKeyDiagnostics(): String =
+        if (keyInfo != null) {
+            "Key ID: ${keyInfo.keyId}\nSource: ${keyInfo.keySource.displayLabel}\n" +
+                "Hardware backed: ${keyInfo.insideSecureHardware}\nSecurity level: ${keyInfo.securityLevelLabel}"
+        } else {
+            "No hardware device key enrolled yet."
+        }
+}
 
 object SettingsDialog {
     interface Listener {
@@ -34,12 +85,33 @@ object SettingsDialog {
         fun onResetDemo()
     }
 
+    /**
+     * Live handle allowing async operations (such as unpair) to refresh the open
+     * Settings dialog immediately without requiring close/reopen.
+     */
+    class Handle internal constructor(
+        private val renderProfileState: (SettingsProfileUiState) -> Unit,
+        private val isShowingProvider: () -> Boolean,
+        initialState: SettingsProfileUiState
+    ) {
+        var state: SettingsProfileUiState = initialState
+            private set
+
+        fun updateProfileState(next: SettingsProfileUiState) {
+            state = next
+            if (isShowingProvider()) {
+                renderProfileState(next)
+            }
+        }
+    }
+
     fun show(
         context: Context,
         store: ProfileStore,
         keyInfo: DeviceKeyInfo?,
-        listener: Listener
-    ) {
+        listener: Listener,
+        onDismiss: () -> Unit = {}
+    ): Handle {
         val density = context.resources.displayMetrics.density
         val pad = (16 * density).toInt()
         val gap = (12 * density).toInt()
@@ -136,34 +208,10 @@ object SettingsDialog {
 
         root.addView(spacer(context, gap))
         root.addView(sectionTitle(context, "Endpoint Profiles"))
-        val profiles = store.listProfiles()
-        if (profiles.isEmpty()) {
-            root.addView(TextView(context).apply {
-                text = "No paired endpoints yet."
-                textSize = 12f
-                setTextColor(Color.parseColor("#9CA3AF"))
-            })
-        } else {
-            profiles.forEach { p ->
-                val activeMark = if (p.endpoint == store.activeEndpoint) " [Active]" else ""
-                root.addView(TextView(context).apply {
-                    text = "${p.endpoint}$activeMark\nkey: ${p.keyId ?: "none"}  device: ${p.deviceId ?: "none"}"
-                    textSize = 12f
-                    setTextColor(Color.parseColor("#E5E7EB"))
-                    setPadding(0, 6, 0, 2)
-                })
-                val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-                row.addView(Button(context).apply {
-                    text = "Use"
-                    setOnClickListener { listener.onSelectProfile(p.endpoint) }
-                })
-                row.addView(Button(context).apply {
-                    text = "Unpair"
-                    setOnClickListener { listener.onUnpairProfile(p.endpoint) }
-                })
-                root.addView(row)
-            }
+        val profilesContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
         }
+        root.addView(profilesContainer)
 
         val endpointInput = EditText(context).apply {
             hint = "https://gate.example.com"
@@ -199,18 +247,74 @@ object SettingsDialog {
 
         root.addView(spacer(context, gap))
         root.addView(sectionTitle(context, "Keystore Diagnostics"))
-        val diagText = if (keyInfo != null) {
-            "Key ID: ${keyInfo.keyId}\nSource: ${keyInfo.keySource.displayLabel}\n" +
-                "Hardware backed: ${keyInfo.insideSecureHardware}\nSecurity level: ${keyInfo.securityLevelLabel}"
-        } else {
-            "No hardware device key enrolled yet."
-        }
-        root.addView(TextView(context).apply {
-            text = diagText
+        val diagView = TextView(context).apply {
             textSize = 12f
             setTextColor(Color.parseColor("#9CA3AF"))
-        })
+        }
+        root.addView(diagView)
 
+        val initialState = SettingsProfileUiState(
+            profiles = store.listProfiles(),
+            activeEndpoint = store.activeEndpoint,
+            keyInfo = keyInfo
+        )
+        lateinit var handle: Handle
+
+        val renderProfileState: (SettingsProfileUiState) -> Unit = { state ->
+            profilesContainer.removeAllViews()
+            if (!state.unpairError.isNullOrBlank()) {
+                profilesContainer.addView(TextView(context).apply {
+                    text = state.unpairError
+                    textSize = 12f
+                    setTextColor(Color.parseColor("#FCA5A5"))
+                    setPadding(0, 2, 0, 6)
+                })
+            }
+            if (state.isEmpty) {
+                profilesContainer.addView(TextView(context).apply {
+                    text = "No paired endpoints yet."
+                    textSize = 12f
+                    setTextColor(Color.parseColor("#9CA3AF"))
+                })
+            } else {
+                state.profiles.forEach { p ->
+                    val activeMark = if (p.endpoint == state.activeEndpoint) " [Active]" else ""
+                    val unpairing = state.isUnpairing(p.endpoint)
+                    profilesContainer.addView(TextView(context).apply {
+                        text = "${p.endpoint}$activeMark\nkey: ${p.keyId ?: "none"}  device: ${p.deviceId ?: "none"}"
+                        textSize = 12f
+                        setTextColor(Color.parseColor("#E5E7EB"))
+                        setPadding(0, 6, 0, 2)
+                    })
+                    val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+                    row.addView(Button(context).apply {
+                        text = "Use"
+                        isEnabled = !unpairing
+                        setOnClickListener { listener.onSelectProfile(p.endpoint) }
+                    })
+                    row.addView(Button(context).apply {
+                        text = if (unpairing) "Unpairing…" else "Unpair"
+                        isEnabled = !unpairing
+                        setOnClickListener {
+                            // Disable immediately to prevent duplicate unpair taps while async revoke runs.
+                            handle.updateProfileState(handle.state.withUnpairStarted(p.endpoint))
+                            listener.onUnpairProfile(p.endpoint)
+                        }
+                    })
+                    profilesContainer.addView(row)
+                }
+            }
+            diagView.text = state.formatKeyDiagnostics()
+        }
+
+        handle = Handle(
+            renderProfileState = renderProfileState,
+            isShowingProvider = { dialog.isShowing },
+            initialState = initialState
+        )
+        renderProfileState(initialState)
+
+        dialog.setOnDismissListener { onDismiss() }
         dialog.show()
         dialog.window?.let { win ->
             WindowInsetsControllerCompat(win, win.decorView).apply {
@@ -219,6 +323,7 @@ object SettingsDialog {
             }
         }
         ViewCompat.requestApplyInsets(scroll)
+        return handle
     }
 
     private fun sectionTitle(context: Context, title: String): TextView =
