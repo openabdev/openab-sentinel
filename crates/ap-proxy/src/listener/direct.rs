@@ -20,9 +20,12 @@
 //!
 //! This module does not relax `listener::bind_loopback`.
 
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use ap_core::audit::{AuditRec, PeerAudit};
@@ -41,8 +44,9 @@ use oab_tailnet_identity::{
     PreAuthAuditLimiter, SelfIdentity, WhoIs, WhoIsMode, WHOIS_TIMEOUT,
 };
 use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsAcceptor;
 
 use crate::listener::public::PublicLimits;
@@ -54,6 +58,57 @@ pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Safety margin added on top of `WHOIS_TIMEOUT` for the async wrapper around blocking WhoIs.
 const WHOIS_ASYNC_MARGIN: Duration = Duration::from_millis(500);
+
+/// Maximum lifetime for any direct-bind connection, including upgraded WebSocket streams on
+/// `GET /api/v1/events/stream` (R2-F2 decision record).
+///
+/// Decision: enforce a bounded 1-hour maximum lifetime rather than an indefinite stream. Once
+/// reached, `PermitIo` signals EOF so the upgraded WebSocket task closes cleanly, releases its
+/// `direct_permits` slot, and forces the client to reconnect through a fresh Tailscale `WhoIs`
+/// `Enforce` verification (bounding the revocation window without adding background polling).
+const WS_MAX_LIFETIME: Duration = Duration::from_secs(3600);
+
+/// Wraps the TLS stream handed to `hyper::server::conn::http1` so:
+/// - the `OwnedSemaphorePermit` remains held across the entire lifetime of an upgraded WebSocket
+///   connection (R2-F1), not just until `101 Switching Protocols` returns;
+/// - shutdown or `WS_MAX_LIFETIME` signals EOF on `poll_read`, waking idle ping-only WebSockets so
+///   they exit promptly and release their permit.
+struct PermitIo<S> {
+    inner: S,
+    _permit: Option<OwnedSemaphorePermit>,
+    stop: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PermitIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.stop.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PermitIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 /// Bind the direct-bind listener. Only a tailnet IPv4 address (`100.64.0.0/10`) is accepted;
 /// wildcard, loopback, LAN, and IPv6 addresses are refused before binding.
@@ -191,8 +246,8 @@ pub async fn serve_direct_until(
         let cfg = cfg.clone();
         let down = shutdown.clone();
         tokio::spawn(async move {
-            handle_accepted_stream(stream, peer_addr, app, cfg, down).await;
-            drop(permit);
+            handle_accepted_stream_with_permit(stream, peer_addr, app, cfg, down, Some(permit))
+                .await;
         });
     }
 }
@@ -231,12 +286,24 @@ fn audit_transport_deny(
 /// In production `serve_direct_until` always passes the real peer address returned by
 /// `TcpListener::accept()`. Tests invoke this directly over loopback sockets with simulated
 /// tailnet / self / non-tailnet peer addresses so production has zero test backdoors.
+#[cfg(test)]
 async fn handle_accepted_stream(
     stream: TcpStream,
     peer_addr: SocketAddr,
     app: Arc<PtApp>,
     cfg: DirectListenerConfig,
-    _shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
+) {
+    handle_accepted_stream_with_permit(stream, peer_addr, app, cfg, shutdown, None).await;
+}
+
+async fn handle_accepted_stream_with_permit(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    app: Arc<PtApp>,
+    cfg: DirectListenerConfig,
+    shutdown: watch::Receiver<bool>,
+    permit: Option<OwnedSemaphorePermit>,
 ) {
     let peer_ip = peer_addr.ip();
     let peer_port = peer_addr.port();
@@ -304,12 +371,27 @@ async fn handle_accepted_stream(
     // stay startup-owned.
     let binding_policy = match app.policy.current() {
         Some(snap) => match snap.cfg.direct_bind.as_ref() {
-            Some(d) if d.enabled => BindingPolicy::new(
-                WhoIsMode::Enforce,
-                true,
-                d.require_users.iter(),
-                d.require_tags.iter(),
-            ),
+            Some(d) if d.enabled => {
+                let policy = BindingPolicy::new(
+                    WhoIsMode::Enforce,
+                    true,
+                    d.require_users.iter(),
+                    d.require_tags.iter(),
+                );
+                // R1 F1 (matches #176 direct_bind_policy_source): fail closed when both normalized
+                // allowlists are empty so `binding_decision` cannot treat it as `no-binding`.
+                if policy.require_users.is_empty() && policy.require_tags.is_empty() {
+                    audit_transport_deny(
+                        &app,
+                        &cfg.preauth_audit,
+                        peer_ip,
+                        peer_audit,
+                        "direct_bind_allowlist_empty",
+                    );
+                    return;
+                }
+                policy
+            }
             _ => {
                 audit_transport_deny(
                     &app,
@@ -390,15 +472,15 @@ async fn handle_accepted_stream(
         let self_id = self_id.clone();
         async move {
             strip_identity_headers(req.headers_mut());
+            // Only GET /api/v1/events/stream may perform an HTTP/1.1 upgrade on [direct_bind].
+            // Reject Upgrade on every other route (allowlisted or passthrough) before dispatch.
+            let is_events_ws =
+                req.method() == Method::GET && req.uri().path() == "/api/v1/events/stream";
+            if req.headers().contains_key(http::header::UPGRADE) && !is_events_ws {
+                return Ok(StatusCode::NOT_IMPLEMENTED.into_response());
+            }
             if let Some(router) = gate_router {
                 if is_gate_route(req.method(), req.uri().path()) {
-                    // Only the events WebSocket endpoint may perform an HTTP/1.1 upgrade.
-                    if req.headers().contains_key(http::header::UPGRADE)
-                        && !(req.method() == Method::GET
-                            && req.uri().path() == "/api/v1/events/stream")
-                    {
-                        return Ok(StatusCode::NOT_IMPLEMENTED.into_response());
-                    }
                     // Never trust a pre-existing PeerIdentity extension from any outer layer.
                     req.extensions_mut().remove::<libnearpush::PeerIdentity>();
                     let gate_peer = match libnearpush::verify_whois_enforce(
@@ -424,7 +506,19 @@ async fn handle_accepted_stream(
     // F3: once accepted, let the single HTTP/1 request finish cleanly (bounded by its own
     // `header_read` / handler deadlines and `app.hold.drain_pending()`) instead of racing it
     // against shutdown and dropping the response mid-flight.
-    let _ = RawHeadGate::serve_one_http1_with_upgrades(tls_stream, raw_limits, svc).await;
+    let mut shutdown_rx = shutdown;
+    let stop = Box::pin(async move {
+        tokio::select! {
+            () = closed(&mut shutdown_rx) => {}
+            () = tokio::time::sleep(WS_MAX_LIFETIME) => {}
+        }
+    });
+    let guarded_stream = PermitIo {
+        inner: tls_stream,
+        _permit: permit,
+        stop,
+    };
+    let _ = RawHeadGate::serve_one_http1_with_upgrades(guarded_stream, raw_limits, svc).await;
 }
 
 /// Remove untrusted forwarded/identity headers before entering the passthrough handler.
@@ -1854,8 +1948,11 @@ decision = "hold"
         }
     }
 
+    /// Verifies the **pre-TLS** Tailscale WhoIs Enforce gate rejects an unallowlisted peer
+    /// before TLS handshake or GateStore dispatch (it does not exercise the post-TLS secondary
+    /// `verify_whois_enforce` defense-in-depth check).
     #[tokio::test]
-    async fn direct_bind_whois_rejection_blocks_gate_routes() {
+    async fn direct_bind_pre_tls_binding_rejects_gate_routes_before_dispatch() {
         let (mut app, buf, _key, _scratch, _up) = setup_app().await;
         attach_disabled_apns(&mut app);
         let (server_cfg, client_cfg) = make_self_signed_tls();
@@ -2037,5 +2134,357 @@ decision = "hold"
         let _ = tls_client.write_all(&close_frame).await;
         let _ = tls_client.shutdown().await;
         let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+    }
+    async fn setup_app_with_enrolled_alice() -> (
+        Arc<PtApp>,
+        Arc<std::sync::Mutex<Vec<u8>>>,
+        String,
+        Scratch,
+        crate::test_support::Upstream,
+    ) {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        use ring::rand::SystemRandom;
+        use ring::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_ASN1_SIGNING};
+
+        let (mut app, buf, key, scratch, up) = setup_app().await;
+        let store = libnearpush::GateStore::new(libnearpush::GateConfig::new(
+            "sentinel.local",
+            "Sentinel Gate",
+        ));
+        let now = time::OffsetDateTime::now_utc();
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let challenge = store
+            .issue_pairing_challenge("alice@example.com", now)
+            .unwrap();
+        let preimage = libnearpush::canonical_pairing_preimage(
+            "sentinel.local",
+            "alice@example.com",
+            "dev-ws-cap",
+            "key-ws-cap",
+            &challenge.challenge,
+        )
+        .unwrap();
+        let sig = pair.sign(&rng, preimage.as_bytes()).unwrap();
+        store
+            .enroll_device(
+                &libnearpush::PairingCompleteRequest {
+                    device_id: "dev-ws-cap".to_string(),
+                    key_id: "key-ws-cap".to_string(),
+                    public_key_x963_b64: STANDARD.encode(pair.public_key().as_ref()),
+                    challenge: challenge.challenge,
+                    challenge_signature_der_b64: STANDARD.encode(sig.as_ref()),
+                    passkey_credential_id: None,
+                    apns_token: None,
+                    apns_environment: None,
+                    simulated: false,
+                },
+                "alice@example.com",
+                now,
+            )
+            .unwrap();
+        let state = Arc::new(crate::apns_wiring::ApnsDaemonState::disabled(store));
+        PtApp::set_apns(&mut app, state);
+        (app, buf, key, scratch, up)
+    }
+
+    #[tokio::test]
+    async fn direct_bind_empty_allowlist_fails_closed_for_gate_routes() {
+        let (mut app, buf, _key, _scratch, _up) = setup_app_with(&[], &[], None).await;
+        attach_disabled_apns(&mut app);
+        let (server_cfg, client_cfg) = make_self_signed_tls();
+        let tls = Arc::new(std::sync::RwLock::new(Some(server_cfg)));
+        let whois = mock_whois(
+            Ok(whois_json(
+                "phone",
+                "node-phone",
+                Some("alice@example.com"),
+                &[],
+            )),
+            Duration::ZERO,
+        );
+        let cfg = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 16,
+                header_read: Duration::from_secs(2),
+            },
+            tls_handshake_timeout: Duration::from_secs(2),
+            self_id: base_self_id(),
+            whois,
+            tls,
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+        let peer_addr: SocketAddr = "100.64.0.42:55020".parse().unwrap();
+
+        let pair_raw = format!(
+            "POST /api/v1/pairing/options HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let resp = run_one_direct(app, cfg, peer_addr, client_cfg, &pair_raw).await;
+        assert_eq!(
+            resp, "",
+            "empty allowlist must fail closed before TLS/pairing dispatch"
+        );
+        assert!(
+            audit_lines(&buf)
+                .iter()
+                .any(|l| l.contains("\"code\":\"direct_bind_allowlist_empty\"")),
+            "expected direct_bind_allowlist_empty audit deny record"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_bind_upgraded_websockets_hold_permits_until_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (app, _buf, _key, _scratch, _up) = setup_app_with_enrolled_alice().await;
+        let (server_cfg, client_cfg) = make_self_signed_tls();
+        let tls = Arc::new(std::sync::RwLock::new(Some(server_cfg)));
+        let whois = mock_whois(
+            Ok(whois_json(
+                "phone",
+                "node-phone",
+                Some("alice@example.com"),
+                &[],
+            )),
+            Duration::ZERO,
+        );
+        let cfg = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 2,
+                header_read: Duration::from_secs(2),
+            },
+            tls_handshake_timeout: Duration::from_secs(2),
+            self_id: base_self_id(),
+            whois,
+            tls,
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+        let permits = Arc::new(Semaphore::new(2));
+        let peer_addr: SocketAddr = "100.64.0.42:55030".parse().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let srv_app = Arc::clone(&app);
+        let srv_cfg = cfg.clone();
+        let srv_permits = Arc::clone(&permits);
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok(permit) = Arc::clone(&srv_permits).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let a = Arc::clone(&srv_app);
+                let c = srv_cfg.clone();
+                let r = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    handle_accepted_stream_with_permit(stream, peer_addr, a, c, r, Some(permit))
+                        .await;
+                });
+            }
+        });
+
+        let open_ws = || {
+            let client_cfg = Arc::clone(&client_cfg);
+            async move {
+                let tcp = TcpStream::connect(local_addr).await.unwrap();
+                let connector = tokio_rustls::TlsConnector::from(client_cfg);
+                let server_name =
+                    rustls::pki_types::ServerName::try_from("gate.example.test").unwrap();
+                let mut tls_client = connector.connect(server_name, tcp).await.unwrap();
+                let req = format!(
+                    "GET /api/v1/events/stream HTTP/1.1\r\n\
+                     Host: {HOST}\r\n\
+                     Connection: Upgrade\r\n\
+                     Upgrade: websocket\r\n\
+                     Sec-WebSocket-Version: 13\r\n\
+                     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                     \r\n"
+                );
+                tls_client.write_all(req.as_bytes()).await.unwrap();
+                tls_client.flush().await.unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                loop {
+                    let n =
+                        tokio::time::timeout(Duration::from_secs(3), tls_client.read(&mut byte))
+                            .await
+                            .expect("timed out waiting for WS 101")
+                            .unwrap();
+                    assert!(n > 0, "unexpected EOF before WS 101");
+                    head.push(byte[0]);
+                    if head.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let s = String::from_utf8_lossy(&head);
+                assert!(
+                    s.starts_with("HTTP/1.1 101 Switching Protocols"),
+                    "expected 101, got: {s}"
+                );
+                tls_client
+            }
+        };
+
+        let mut ws1 = open_ws().await;
+        let mut ws2 = open_ws().await;
+        // Both permits MUST remain held after 101 Switching Protocols returned.
+        assert_eq!(
+            permits.available_permits(),
+            0,
+            "upgraded WebSockets must hold permits until closed"
+        );
+        assert!(
+            Arc::clone(&permits).try_acquire_owned().is_err(),
+            "3rd connection must be rejected while cap=2 WebSockets are open"
+        );
+
+        // Trigger shutdown: both idle WebSockets must wake up, close promptly, and release permits.
+        let _ = shutdown_tx.send(true);
+        let mut buf = [0u8; 64];
+        let _ = tokio::time::timeout(Duration::from_secs(3), ws1.read(&mut buf)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), ws2.read(&mut buf)).await;
+        drop(ws1);
+        drop(ws2);
+        let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while permits.available_permits() < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            permits.available_permits(),
+            2,
+            "permits must be released after upgraded WebSockets exit on shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_bind_negative_upgrade_matrix() {
+        let (mut app, buf, _key, _scratch, _up) = setup_app().await;
+        attach_disabled_apns(&mut app);
+        let (server_cfg, client_cfg) = make_self_signed_tls();
+        let tls = Arc::new(std::sync::RwLock::new(Some(server_cfg)));
+        let allow_whois = mock_whois(
+            Ok(whois_json(
+                "phone",
+                "node-phone",
+                Some("alice@example.com"),
+                &[],
+            )),
+            Duration::ZERO,
+        );
+        let cfg = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 16,
+                header_read: Duration::from_secs(2),
+            },
+            tls_handshake_timeout: Duration::from_secs(2),
+            self_id: base_self_id(),
+            whois: allow_whois,
+            tls: Arc::clone(&tls),
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+        let peer_addr: SocketAddr = "100.64.0.42:55040".parse().unwrap();
+
+        // (a) Allowlisted non-stream route with Upgrade -> 501 Not Implemented (no upgrade).
+        let pair_upgrade = format!(
+            "POST /api/v1/pairing/options HTTP/1.1\r\n\
+             Host: {HOST}\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             \r\n"
+        );
+        let r_a = run_one_direct(
+            Arc::clone(&app),
+            cfg.clone(),
+            peer_addr,
+            Arc::clone(&client_cfg),
+            &pair_upgrade,
+        )
+        .await;
+        assert!(
+            r_a.starts_with("HTTP/1.1 501"),
+            "non-stream gate route with Upgrade must return 501, got: {r_a}"
+        );
+
+        // (b) Passthrough path with Upgrade (and no caller key) -> 501, no upgrade, no bypass.
+        let pt_upgrade = "GET /github/repos/o/r HTTP/1.1\r\n\
+             Host: gate.example.test\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             \r\n";
+        let r_b = run_one_direct(
+            Arc::clone(&app),
+            cfg,
+            peer_addr,
+            Arc::clone(&client_cfg),
+            pt_upgrade,
+        )
+        .await;
+        assert!(
+            r_b.starts_with("HTTP/1.1 501"),
+            "passthrough path with Upgrade must return 501 without upgrading, got: {r_b}"
+        );
+
+        // (c) Binding/WhoIs failure with Upgrade headers on /api/v1/events/stream -> closed pre-TLS.
+        let deny_whois = mock_whois(
+            Ok(whois_json(
+                "stranger",
+                "node-stranger",
+                Some("mallory@example.com"),
+                &[],
+            )),
+            Duration::ZERO,
+        );
+        let deny_cfg = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 16,
+                header_read: Duration::from_secs(2),
+            },
+            tls_handshake_timeout: Duration::from_secs(2),
+            self_id: base_self_id(),
+            whois: deny_whois,
+            tls,
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+        let ws_upgrade = format!(
+            "GET /api/v1/events/stream HTTP/1.1\r\n\
+             Host: {HOST}\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             \r\n"
+        );
+        let r_c = run_one_direct(
+            app,
+            deny_cfg,
+            "100.64.0.99:55041".parse().unwrap(),
+            client_cfg,
+            &ws_upgrade,
+        )
+        .await;
+        assert_eq!(
+            r_c, "",
+            "WhoIs/binding rejection with Upgrade headers must close pre-TLS"
+        );
+        assert!(
+            audit_lines(&buf)
+                .iter()
+                .any(|l| l.contains("\"decision\":\"deny\"")),
+            "expected deny audit record for rejected Upgrade peer"
+        );
     }
 }
