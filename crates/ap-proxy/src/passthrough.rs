@@ -247,8 +247,12 @@ impl PtApp {
     }
 
     /// Current `[direct_bind]` allowlist as a live [`BindingPolicy`], re-read from `policy.toml`
-    /// on every call so revocations and disabling `[direct_bind]` take effect without restart
-    /// (`#175`).
+    /// on every call so revocations, clearing the allowlist, and disabling `[direct_bind]` take
+    /// effect without restart (`#175`).
+    ///
+    /// Returns `None` (fail closed) when the policy cannot be read or validated, `[direct_bind]`
+    /// is missing or disabled, or the normalized allowlist (`require_users` and `require_tags`)
+    /// is empty (preventing `binding_decision` from treating an empty policy as `no-binding`).
     pub fn direct_bind_policy_source(self: &Arc<Self>) -> crate::apns_wiring::BindingPolicySource {
         let app = Arc::clone(self);
         Arc::new(move || {
@@ -257,12 +261,16 @@ impl PtApp {
             if !d.enabled {
                 return None;
             }
-            Some(oab_tailnet_identity::BindingPolicy::new(
+            let policy = oab_tailnet_identity::BindingPolicy::new(
                 oab_tailnet_identity::WhoIsMode::Enforce,
                 true,
                 d.require_users.iter(),
                 d.require_tags.iter(),
-            ))
+            );
+            if policy.require_users.is_empty() && policy.require_tags.is_empty() {
+                return None;
+            }
+            Some(policy)
         })
     }
 

@@ -64,10 +64,18 @@ pub const WHOIS_ASYNC_MARGIN: Duration = Duration::from_millis(500);
 /// Leaving `SENTINEL_APNS_LISTEN` unset disables the listener cleanly so existing deployments
 /// are unaffected.
 ///
-/// **Allowlist reload note (`#175`):** When `SENTINEL_APNS_REQUIRE_USERS` and
-/// `SENTINEL_APNS_REQUIRE_TAGS` are both unset and the allowlist is inherited from `[direct_bind]`,
-/// the listener tracks live policy reloads (revocations and disabling `[direct_bind]` take effect
-/// without restarting `auth-proxy`). Explicit env overrides remain static for the process lifetime.
+/// **Allowlist precedence and reload behavior (`#175`):**
+/// - Entries in `SENTINEL_APNS_REQUIRE_USERS` and `SENTINEL_APNS_REQUIRE_TAGS` are comma-split,
+///   trimmed, and empty items are dropped; whitespace-only env vars are therefore treated as unset.
+/// - **Explicit env override (highest precedence):** If either `SENTINEL_APNS_REQUIRE_USERS` or
+///   `SENTINEL_APNS_REQUIRE_TAGS` yields at least one non-empty entry, those env values override
+///   `[direct_bind]` and are captured as a **static startup snapshot** (changes require restarting
+///   `auth-proxy`).
+/// - **Inherited `[direct_bind]` (fallback):** Only when both env vars are unset or empty/
+///   whitespace-only does the listener inherit `[direct_bind]` from `policy.toml` via
+///   [`crate::passthrough::PtApp::direct_bind_policy_source`]. It tracks live policy reloads so
+///   revocations, clearing the allowlist to empty, and disabling `[direct_bind]` fail closed
+///   (`403 untrusted_peer`) without restarting `auth-proxy`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApnsListenEnv {
     pub listen: SocketAddr,
@@ -2957,9 +2965,7 @@ Host: x
 
     #[tokio::test]
     async fn apns_listener_tracks_live_policy_reload_revocation() {
-        use oab_tailnet_identity::{
-            BindingPolicy, CliFn, SelfIdentity, WhoIs, WhoIsConfig, WhoIsMode,
-        };
+        use oab_tailnet_identity::{CliFn, SelfIdentity, WhoIs, WhoIsConfig};
         use std::sync::atomic::{AtomicU64, Ordering};
 
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -3007,27 +3013,14 @@ paths = ["/api/"]
         let initial_text = make_policy(true, r#"["alice@example.ts.net", "bob@example.ts.net"]"#);
         std::fs::write(&policy_path, &initial_text).unwrap();
         let cfg = ap_core::config::load(&initial_text).unwrap();
-        let policy_store = Arc::new(crate::policy_store::PolicyStore::new(
+        let app = crate::passthrough::PtApp::new(
             policy_path.clone(),
             cfg,
             &initial_text,
-        ));
-        let policy_source: super::BindingPolicySource = {
-            let store = Arc::clone(&policy_store);
-            Arc::new(move || {
-                let snap = store.current()?;
-                let d = snap.cfg.direct_bind.as_ref()?;
-                if !d.enabled {
-                    return None;
-                }
-                Some(BindingPolicy::new(
-                    WhoIsMode::Enforce,
-                    true,
-                    d.require_users.iter(),
-                    d.require_tags.iter(),
-                ))
-            })
-        };
+            crate::audit_sink::AuditSink::new(Box::new(std::io::sink())),
+            reqwest::Client::new(),
+        );
+        let policy_source = app.direct_bind_policy_source();
 
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
         let apns_state = ApnsDaemonState::disabled(store);
@@ -3099,7 +3092,27 @@ paths = ["/api/"]
         let resp = client.post(&url).send().await.unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
 
-        // 5. Disable [direct_bind] -> Alice gets 403 untrusted_peer immediately.
+        // 5. Clear allowlist (enabled = true, empty users & tags) -> Carol (never allowed) gets
+        // 403 untrusted_peer immediately (fails closed instead of no-binding).
+        let empty_text = make_policy(true, "[]");
+        std::fs::write(&policy_path, &empty_text).unwrap();
+        let carol_whois = json!({
+            "Node": { "Name": "carol-iphone.tailnet.ts.net.", "StableID": "node-carol" },
+            "UserProfile": { "LoginName": "carol@example.ts.net" }
+        })
+        .to_string();
+        *next_whois.lock().unwrap() = Ok(carol_whois);
+        let resp = client.post(&url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+        let body: serde_json::Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "untrusted_peer");
+
+        // 6. Disable [direct_bind] -> Alice gets 403 untrusted_peer immediately.
+        *next_whois.lock().unwrap() = Ok(json!({
+            "Node": { "Name": "alice-iphone.tailnet.ts.net.", "StableID": "node-alice" },
+            "UserProfile": { "LoginName": ALICE }
+        })
+        .to_string());
         let disabled_text = make_policy(false, r#"["alice@example.ts.net"]"#);
         std::fs::write(&policy_path, &disabled_text).unwrap();
         let resp = client.post(&url).send().await.unwrap();

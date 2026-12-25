@@ -549,22 +549,26 @@ a passthrough-only config has no per-UID rules"
         // NOTE (#175): When inheriting from [direct_bind], the APNs listener tracks live policy
         // reloads via `app.direct_bind_policy_source()`. Explicit SENTINEL_APNS_REQUIRE_USERS /
         // SENTINEL_APNS_REQUIRE_TAGS env overrides stay static for the process lifetime.
-        let explicit_allowlist = if apns_listen.require_users.is_empty()
+        let enforce_policy_source = if apns_listen.require_users.is_empty()
             && apns_listen.require_tags.is_empty()
         {
-            if direct_cfg.is_some() {
+            let policy_src = app.direct_bind_policy_source();
+            if direct_cfg.is_some() && (policy_src)().is_some() {
                 eprintln!(
                     "auth-proxy: APNs listener inheriting live [direct_bind] allowlist (reloads without restart)"
                 );
-                None
+                Some(policy_src)
             } else {
                 eprintln!(
-                    "auth-proxy: APNs listener requires SENTINEL_APNS_REQUIRE_USERS or SENTINEL_APNS_REQUIRE_TAGS (or [direct_bind] allowlist)"
+                    "auth-proxy: APNs listener requires SENTINEL_APNS_REQUIRE_USERS or SENTINEL_APNS_REQUIRE_TAGS (or non-empty enabled [direct_bind] allowlist)"
                 );
                 return 2;
             }
         } else {
-            Some((apns_listen.require_users, apns_listen.require_tags))
+            eprintln!(
+                "auth-proxy: APNs listener using static SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS allowlist snapshot (restart required after allowlist changes)"
+            );
+            None
         };
         let (whois, self_id) = match direct_setup.as_ref() {
             Some((_, dcfg)) => (Arc::clone(&dcfg.whois), Some(dcfg.self_id.clone())),
@@ -599,20 +603,18 @@ a passthrough-only config has no per-UID rules"
                 return 2;
             }
         };
-        let enforce = match explicit_allowlist {
-            Some((req_users, req_tags)) => apns_wiring::ApnsWhoIsEnforce::new(
+        let enforce = match enforce_policy_source {
+            Some(policy_source) => {
+                apns_wiring::ApnsWhoIsEnforce::with_policy_source(whois, policy_source, self_id)
+            }
+            None => apns_wiring::ApnsWhoIsEnforce::new(
                 whois,
                 oab_tailnet_identity::BindingPolicy::new(
                     oab_tailnet_identity::WhoIsMode::Enforce,
                     true,
-                    req_users,
-                    req_tags,
+                    apns_listen.require_users,
+                    apns_listen.require_tags,
                 ),
-                self_id,
-            ),
-            None => apns_wiring::ApnsWhoIsEnforce::with_policy_source(
-                whois,
-                app.direct_bind_policy_source(),
                 self_id,
             ),
         };
