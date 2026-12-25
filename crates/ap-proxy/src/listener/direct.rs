@@ -28,10 +28,13 @@ use std::time::Duration;
 use ap_core::audit::{AuditRec, PeerAudit};
 use axum::body::Body;
 use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::Router;
+use http::Method;
 use hyper::body::Incoming;
-use hyper::service::service_fn;
+use hyper::service::{service_fn, Service as HyperService};
+use hyper_util::service::TowerToHyperService;
 use oab_tailnet_identity::tls_cert::TlsHolder;
 use oab_tailnet_identity::{
     binding_decision, is_identity_header_to_strip, is_tailnet_ipv4, BindingPolicy,
@@ -367,16 +370,47 @@ async fn handle_accepted_stream(
             _ => return,
         };
 
-    // 6. Pre-hyper raw-head gate + single HTTP/1 request (keep_alive = false) -> passthrough.
+    // 6. Pre-hyper raw-head gate + single HTTP/1 request (keep_alive = false).
+    // Requests matching the exact GateStore mobile route allowlist bypass caller-key auth ONLY
+    // here after WhoIs Enforce has verified the peer; everything else goes to passthrough.
     let raw_limits = RawHeadLimits {
         header_read: cfg.limits.header_read,
         ..RawHeadLimits::default()
     };
+    let gate_router = app.apns.as_ref().map(|a| a.router());
+    let peer = Arc::new(peer);
+    let binding_policy = Arc::new(binding_policy);
+    let self_id = cfg.self_id.clone();
     let svc = service_fn(move |mut req: hyper::Request<Incoming>| {
         let app = Arc::clone(&app);
         let peer_audit = peer_audit.clone();
+        let gate_router = gate_router.clone();
+        let peer = Arc::clone(&peer);
+        let binding_policy = Arc::clone(&binding_policy);
+        let self_id = self_id.clone();
         async move {
             strip_identity_headers(req.headers_mut());
+            if let Some(router) = gate_router {
+                if is_gate_route(req.method(), req.uri().path()) {
+                    // Never trust a pre-existing PeerIdentity extension from any outer layer.
+                    req.extensions_mut().remove::<libnearpush::PeerIdentity>();
+                    let gate_peer = match libnearpush::verify_whois_enforce(
+                        peer_ip,
+                        Some(peer.as_ref()),
+                        binding_policy.as_ref(),
+                        Some(&self_id),
+                    ) {
+                        Ok(id) => id,
+                        Err(err) => return Ok(err.into_response()),
+                    };
+                    req.extensions_mut().insert(gate_peer);
+                    let gate_svc = TowerToHyperService::new(router);
+                    return match gate_svc.call(req.map(Body::new)).await {
+                        Ok(resp) => Ok(resp),
+                        Err(never) => match never {},
+                    };
+                }
+            }
             passthrough::handle_with_peer(app, req.map(Body::new), peer_audit).await
         }
     });
@@ -395,6 +429,62 @@ fn strip_identity_headers(headers: &mut http::HeaderMap) {
         .collect();
     for name in to_remove {
         headers.remove(name);
+    }
+}
+
+/// Returns `true` only for a safe single path segment (no traversal, encoding, or separators).
+fn is_safe_gate_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains("..")
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Strict exact method+path allowlist for `libnearpush` GateStore mobile routes mounted on the
+/// WhoIs-Enforce-verified `[direct_bind]` TLS listener.
+///
+/// Rejects percent-encoding (`%`), backslashes (`\`), double slashes (`//`), control bytes,
+/// whitespace, and dot-segment traversal so non-allowlisted paths can never bypass caller-key auth.
+pub(crate) fn is_gate_route(method: &Method, path: &str) -> bool {
+    if !path.starts_with('/') {
+        return false;
+    }
+    if path
+        .bytes()
+        .any(|b| matches!(b, b'%' | b'\\' | b'\0') || b <= 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    if path.contains("//") {
+        return false;
+    }
+    match (method, path) {
+        (&Method::GET, "/.well-known/sentinel-gate")
+        | (&Method::GET, "/.well-known/apple-app-site-association")
+        | (&Method::POST, "/api/v1/pairing/options")
+        | (&Method::POST, "/api/v1/pairing/complete")
+        | (&Method::POST, "/api/v1/passkey/register/options")
+        | (&Method::POST, "/api/v1/passkey/register/complete")
+        | (&Method::POST, "/api/v1/passkey/auth/options")
+        | (&Method::POST, "/api/v1/passkey/auth/complete")
+        | (&Method::GET, "/api/v1/events/stream")
+        | (&Method::GET, "/api/v1/events")
+        | (&Method::POST, "/api/v1/decisions") => true,
+        (&Method::GET, p) => p.strip_prefix("/api/v1/events/").is_some_and(|event_id| {
+            !event_id.contains('/') && event_id != "stream" && is_safe_gate_segment(event_id)
+        }),
+        (&Method::PATCH, p) => p
+            .strip_prefix("/api/v1/devices/")
+            .and_then(|rest| rest.strip_suffix("/apns"))
+            .is_some_and(|device_id| !device_id.contains('/') && is_safe_gate_segment(device_id)),
+        (&Method::DELETE, p) => p.strip_prefix("/api/v1/devices/").is_some_and(|rest| {
+            let device_id = rest.strip_suffix("/apns").unwrap_or(rest);
+            !device_id.contains('/') && is_safe_gate_segment(device_id)
+        }),
+        _ => false,
     }
 }
 
@@ -1554,5 +1644,250 @@ decision = "hold"
         assert_eq!(a1["peer"]["ip"], "::1");
         assert_eq!(a2["code"], "non_tailnet_peer");
         assert_eq!(a2["peer"]["ip"], "fd7a:115c:a1e0::1");
+    }
+    fn attach_disabled_apns(app: &mut Arc<PtApp>) {
+        let store = libnearpush::GateStore::new(libnearpush::GateConfig::new(
+            "sentinel.local",
+            "Sentinel Gate",
+        ));
+        let state = Arc::new(crate::apns_wiring::ApnsDaemonState::disabled(store));
+        PtApp::set_apns(app, state);
+    }
+
+    #[test]
+    fn gate_route_allowlist_is_exact_and_rejects_traversal_and_encoding() {
+        let allowed: &[(Method, &str)] = &[
+            (Method::GET, "/.well-known/sentinel-gate"),
+            (Method::GET, "/.well-known/apple-app-site-association"),
+            (Method::POST, "/api/v1/pairing/options"),
+            (Method::POST, "/api/v1/pairing/complete"),
+            (Method::POST, "/api/v1/passkey/register/options"),
+            (Method::POST, "/api/v1/passkey/register/complete"),
+            (Method::POST, "/api/v1/passkey/auth/options"),
+            (Method::POST, "/api/v1/passkey/auth/complete"),
+            (Method::PATCH, "/api/v1/devices/dev-1_a.b/apns"),
+            (Method::DELETE, "/api/v1/devices/dev-1/apns"),
+            (Method::DELETE, "/api/v1/devices/dev-1"),
+            (Method::GET, "/api/v1/events/stream"),
+            (Method::GET, "/api/v1/events"),
+            (Method::GET, "/api/v1/events/evt-123"),
+            (Method::POST, "/api/v1/decisions"),
+        ];
+        for (method, path) in allowed {
+            assert!(
+                is_gate_route(method, path),
+                "expected {method} {path} to be allowlisted"
+            );
+        }
+
+        let denied: &[(Method, &str)] = &[
+            (Method::GET, "/"),
+            (Method::GET, "/github/repos/o/r"),
+            (Method::POST, "/aws/service"),
+            (Method::GET, "/api/v1/unknown"),
+            (Method::POST, "/api/v1/pairing/options/"),
+            (Method::GET, "/api/v1/pairing/options"),
+            (Method::POST, "/api/v1/events"),
+            (Method::GET, "/api/v1/decisions"),
+            (Method::GET, "/api/v1/pairing-evil"),
+            (Method::POST, "/api/v1/pairing/../github/repos/o/r"),
+            (Method::GET, "/api/v1/events/.."),
+            (Method::GET, "/api/v1/events/a..b"),
+            (Method::DELETE, "/api/v1/devices/.."),
+            (Method::PATCH, "/api/v1/devices/../apns"),
+            (Method::POST, "/api/v1/decisions%2f..%2fgithub/repos/o/r"),
+            (Method::GET, "/api/v1/events/%2e%2e"),
+            (Method::GET, "/api/v1//events"),
+            (Method::GET, "/api/v1/events\\foo"),
+            (Method::GET, "/api/v1/events/a/b"),
+            (Method::PATCH, "/api/v1/devices/a/b/apns"),
+            (Method::DELETE, "/api/v1/devices/a/b"),
+            (Method::OPTIONS, "/api/v1/pairing/options"),
+        ];
+        for (method, path) in denied {
+            assert!(
+                !is_gate_route(method, path),
+                "expected {method} {path} to be DENIED"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_bind_serves_gate_routes_without_caller_key_when_whois_passes() {
+        let (mut app, _buf, _key, _scratch, _up) = setup_app().await;
+        attach_disabled_apns(&mut app);
+        let (server_cfg, client_cfg) = make_self_signed_tls();
+        let tls = Arc::new(std::sync::RwLock::new(Some(server_cfg)));
+        let whois = mock_whois(
+            Ok(whois_json(
+                "phone",
+                "node-phone",
+                Some("alice@example.com"),
+                &[],
+            )),
+            Duration::ZERO,
+        );
+        let cfg = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 16,
+                header_read: Duration::from_secs(2),
+            },
+            tls_handshake_timeout: Duration::from_secs(2),
+            self_id: base_self_id(),
+            whois,
+            tls,
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+        let peer_addr: SocketAddr = "100.64.0.42:55000".parse().unwrap();
+
+        let wk_raw = format!(
+            "GET /.well-known/sentinel-gate HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n"
+        );
+        let wk_resp = run_one_direct(
+            Arc::clone(&app),
+            cfg.clone(),
+            peer_addr,
+            Arc::clone(&client_cfg),
+            &wk_raw,
+        )
+        .await;
+        assert!(
+            wk_resp.starts_with("HTTP/1.1 200"),
+            "well-known must succeed without caller key: {wk_resp}"
+        );
+        assert!(
+            wk_resp.contains("sentinel.local"),
+            "expected GateStore well-known body: {wk_resp}"
+        );
+
+        let pair_raw = format!(
+            "POST /api/v1/pairing/options HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let pair_resp = run_one_direct(app, cfg, peer_addr, client_cfg, &pair_raw).await;
+        assert!(
+            !pair_resp.contains("caller_rejected"),
+            "pairing endpoint must bypass caller-key auth on direct_bind: {pair_resp}"
+        );
+        assert!(
+            pair_resp.starts_with("HTTP/1.1 200") || pair_resp.starts_with("HTTP/1.1 400"),
+            "expected GateStore handler response (200 or 400), got: {pair_resp}"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_bind_still_requires_caller_key_for_passthrough_and_traversal_paths() {
+        let (mut app, _buf, _key, _scratch, _up) = setup_app().await;
+        attach_disabled_apns(&mut app);
+        let (server_cfg, client_cfg) = make_self_signed_tls();
+        let tls = Arc::new(std::sync::RwLock::new(Some(server_cfg)));
+        let whois = mock_whois(
+            Ok(whois_json(
+                "phone",
+                "node-phone",
+                Some("alice@example.com"),
+                &[],
+            )),
+            Duration::ZERO,
+        );
+        let cfg = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 16,
+                header_read: Duration::from_secs(2),
+            },
+            tls_handshake_timeout: Duration::from_secs(2),
+            self_id: base_self_id(),
+            whois,
+            tls,
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+        let peer_addr: SocketAddr = "100.64.0.42:55001".parse().unwrap();
+
+        let paths = [
+            (
+                "GET",
+                "/github/repos/o/r",
+                "HTTP/1.1 401",
+                "caller_rejected",
+            ),
+            (
+                "POST",
+                "/api/v1/pairing/../github/repos/o/r",
+                "HTTP/1.1 400",
+                "path_ambiguous",
+            ),
+            (
+                "GET",
+                "/api/v1/pairing-evil",
+                "HTTP/1.1 401",
+                "caller_rejected",
+            ),
+            (
+                "POST",
+                "/api/v1/decisions%2f..%2fgithub/repos/o/r",
+                "HTTP/1.1 400",
+                "path_ambiguous",
+            ),
+        ];
+        for (method, path, expected_status, expected_code) in paths {
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: gate.example.test\r\nConnection: close\r\n\r\n"
+            );
+            let resp = run_one_direct(
+                Arc::clone(&app),
+                cfg.clone(),
+                peer_addr,
+                Arc::clone(&client_cfg),
+                &raw,
+            )
+            .await;
+            assert!(
+                resp.starts_with(expected_status) && resp.contains(expected_code),
+                "expected {expected_status} {expected_code} for {method} {path}, got: {resp}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_bind_whois_rejection_blocks_gate_routes() {
+        let (mut app, buf, _key, _scratch, _up) = setup_app().await;
+        attach_disabled_apns(&mut app);
+        let (server_cfg, client_cfg) = make_self_signed_tls();
+        let tls = Arc::new(std::sync::RwLock::new(Some(server_cfg)));
+        let whois = mock_whois(
+            Ok(whois_json(
+                "stranger",
+                "node-stranger",
+                Some("mallory@example.com"),
+                &[],
+            )),
+            Duration::ZERO,
+        );
+        let cfg = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 16,
+                header_read: Duration::from_secs(2),
+            },
+            tls_handshake_timeout: Duration::from_secs(2),
+            self_id: base_self_id(),
+            whois,
+            tls,
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+        let peer_addr: SocketAddr = "100.64.0.99:55002".parse().unwrap();
+
+        let wk_raw = format!(
+            "GET /.well-known/sentinel-gate HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n"
+        );
+        let resp = run_one_direct(app, cfg, peer_addr, client_cfg, &wk_raw).await;
+        assert_eq!(
+            resp, "",
+            "WhoIs rejection must close connection before serving GateStore routes"
+        );
+        assert!(
+            audit_lines(&buf)
+                .iter()
+                .any(|l| l.contains("\"decision\":\"deny\"")),
+            "expected deny audit record on WhoIs rejection"
+        );
     }
 }
