@@ -625,8 +625,9 @@ impl ApnsDaemonState {
             EventStatus::Denied => {
                 // Intentionally omits the RFC3339 expiry check performed in `Approved`: a deny
                 // cannot release a request upstream. On a still-pending hold it closes the hold
-                // cleanly as fail-closed deny; on an already-expired/gone hold `Table::deny`
-                // returns `DenyResult::Expired` / `DenyResult::Gone`. See method doc comment.
+                // cleanly as fail-closed deny; on an already-expired, abandoned, or decided hold
+                // `Table::deny` returns `DenyResult::Expired`, `DenyResult::Gone`, or
+                // `DenyResult::AlreadyDecided`. See method doc comment.
                 let Some(decision_id) = event.resolved_decision_id.as_deref() else {
                     eprintln!(
                         "auth-proxy: gate decision rejected event_id={} hold_id={} outcome=malformed_missing_decision_id",
@@ -2820,31 +2821,41 @@ Host: x
                 "round {round}: expected exactly 1 UnknownEvent from duplicate gate tasks, got {gate_outcomes:?}"
             );
 
-            let gate_approve_won = gate_outcomes.iter().any(|o| {
-                matches!(
-                    o,
-                    super::GateDecisionOutcome::Approved {
-                        result: crate::hold::ApproveResult::Success,
-                        ..
-                    }
-                )
-            });
-            let gate_deny_won = gate_outcomes.iter().any(|o| {
-                matches!(
-                    o,
-                    super::GateDecisionOutcome::Denied {
-                        result: crate::hold::DenyResult::Denied,
-                        ..
-                    }
-                )
-            });
+            let gate_approve_win_count = gate_outcomes
+                .iter()
+                .filter(|o| {
+                    matches!(
+                        o,
+                        super::GateDecisionOutcome::Approved {
+                            result: crate::hold::ApproveResult::Success,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            let gate_deny_win_count = gate_outcomes
+                .iter()
+                .filter(|o| {
+                    matches!(
+                        o,
+                        super::GateDecisionOutcome::Denied {
+                            result: crate::hold::DenyResult::Denied,
+                            ..
+                        }
+                    )
+                })
+                .count();
 
-            let winners =
-                usize::from(web_won) + usize::from(gate_approve_won) + usize::from(gate_deny_won);
+            let winners = usize::from(web_won) + gate_approve_win_count + gate_deny_win_count;
             assert_eq!(
                 winners, 1,
                 "round {round}: expected exactly 1 winner, got web={web_res:?} gate={gate_outcomes:?}"
             );
+
+            let claimed_gate_outcome = gate_outcomes
+                .iter()
+                .find(|o| **o != super::GateDecisionOutcome::UnknownEvent)
+                .expect("expected 1 claimed gate outcome");
 
             let (transition, approver) = tokio::time::timeout(Duration::from_secs(2), handler)
                 .await
@@ -2853,17 +2864,41 @@ Host: x
 
             if web_won {
                 web_wins += 1;
+                let expected_loser = match decision_kind {
+                    libnearpush::DecisionKind::Approve => super::GateDecisionOutcome::Approved {
+                        hold_id: hold_id.clone(),
+                        result: crate::hold::ApproveResult::AlreadyDecided,
+                    },
+                    libnearpush::DecisionKind::Deny => super::GateDecisionOutcome::Denied {
+                        hold_id: hold_id.clone(),
+                        result: crate::hold::DenyResult::AlreadyDecided,
+                    },
+                };
+                assert_eq!(
+                    claimed_gate_outcome, &expected_loser,
+                    "round {round}: expected losing gate task to observe AlreadyDecided"
+                );
                 assert_eq!((transition, approver.as_str()), ("approved", "owner"));
                 assert_eq!(table.state(&hold_id), Some(crate::hold::State::Approved));
-            } else if gate_approve_won {
+            } else if gate_approve_win_count == 1 {
                 gate_approve_wins += 1;
+                assert_eq!(
+                    web_res,
+                    crate::hold::ApproveResult::AlreadyDecided,
+                    "round {round}: expected losing web approval to observe AlreadyDecided"
+                );
                 assert_eq!(
                     (transition, approver.as_str()),
                     ("approved", super::GATE_APPROVER)
                 );
                 assert_eq!(table.state(&hold_id), Some(crate::hold::State::Approved));
-            } else if gate_deny_won {
+            } else if gate_deny_win_count == 1 {
                 gate_deny_wins += 1;
+                assert_eq!(
+                    web_res,
+                    crate::hold::ApproveResult::AlreadyDecided,
+                    "round {round}: expected losing web approval to observe AlreadyDecided"
+                );
                 assert_eq!(
                     (transition, approver.as_str()),
                     ("denied", super::GATE_APPROVER)
