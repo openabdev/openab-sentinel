@@ -12,6 +12,9 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.ttmuse.sentinel.crypto.DeviceKeyInfo
 import com.ttmuse.sentinel.model.AppIconChoice
 import com.ttmuse.sentinel.model.BiometricPolicy
@@ -169,9 +172,17 @@ object SettingsDialog {
         }
         root.addView(endpointInput)
 
+        val scroll = ScrollView(context).apply { addView(root) }
+        ViewCompat.setOnApplyWindowInsetsListener(scroll) { v, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            v.setPadding(insets.left, insets.top, insets.right, insets.bottom)
+            windowInsets
+        }
         val dialog = AlertDialog.Builder(context)
             .setTitle("Settings")
-            .setView(ScrollView(context).apply { addView(root) })
+            .setView(scroll)
             .setPositiveButton("Close", null)
             .create()
 
@@ -201,6 +212,13 @@ object SettingsDialog {
         })
 
         dialog.show()
+        dialog.window?.let { win ->
+            WindowInsetsControllerCompat(win, win.decorView).apply {
+                isAppearanceLightStatusBars = false
+                isAppearanceLightNavigationBars = false
+            }
+        }
+        ViewCompat.requestApplyInsets(scroll)
     }
 
     private fun sectionTitle(context: Context, title: String): TextView =

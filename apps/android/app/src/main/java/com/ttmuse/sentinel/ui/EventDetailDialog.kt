@@ -10,6 +10,9 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.ttmuse.sentinel.model.DecisionKind
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
@@ -142,7 +145,21 @@ object EventDetailDialog {
         buttonRow.addView(approveBtn, btnLpRight)
         root.addView(buttonRow)
 
+        ViewCompat.setOnApplyWindowInsetsListener(scroll) { v, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            v.setPadding(insets.left, insets.top, insets.right, insets.bottom)
+            windowInsets
+        }
         dialog.show()
+        dialog.window?.let { win ->
+            WindowInsetsControllerCompat(win, win.decorView).apply {
+                isAppearanceLightStatusBars = false
+                isAppearanceLightNavigationBars = false
+            }
+        }
+        ViewCompat.requestApplyInsets(scroll)
     }
 
     private fun metaLine(context: Context, label: String, value: String): TextView =
