@@ -246,6 +246,26 @@ impl PtApp {
         Arc::new(move || app.policy.current().map(|l| l.snap))
     }
 
+    /// Current `[direct_bind]` allowlist as a live [`BindingPolicy`], re-read from `policy.toml`
+    /// on every call so revocations and disabling `[direct_bind]` take effect without restart
+    /// (`#175`).
+    pub fn direct_bind_policy_source(self: &Arc<Self>) -> crate::apns_wiring::BindingPolicySource {
+        let app = Arc::clone(self);
+        Arc::new(move || {
+            let snap = app.policy.current()?;
+            let d = snap.cfg.direct_bind.as_ref()?;
+            if !d.enabled {
+                return None;
+            }
+            Some(oab_tailnet_identity::BindingPolicy::new(
+                oab_tailnet_identity::WhoIsMode::Enforce,
+                true,
+                d.require_users.iter(),
+                d.require_tags.iter(),
+            ))
+        })
+    }
+
     pub(crate) fn build(
         policy_path: std::path::PathBuf,
         cfg: Config,
