@@ -13,7 +13,7 @@ Before enabling `[direct_bind]`:
 
 1. Confirm the binary includes direct-bind support from PR `#115` (`#110`).
 2. Confirm the gate host's tailnet IPv4 address (`100.64.0.0/10`) and `SelfIdentity` (`StableID`) via Tailscale.
-3. Create `cert_dir` owned by the `auth-proxy` service user (mode `0700`) so `oab-tailnet-identity` (`tls-cert`) can store and renew TLS certificates for the gate's MagicDNS hostname.
+3. Create `cert_dir` (mode `0700`) readable by the `auth-proxy` service user and pre-populate valid TLS certificates for the gate's MagicDNS hostname. When a valid certificate with more than `DEFAULT_RENEW_BEFORE` (30 days, matching `MIN_VALIDITY = "720h"`) remaining is present, the daemon skips invoking `tailscale cert` at startup and does not require Tailscale operator privileges; host-side renewal belongs to a periodic operator-privileged `systemd` timer placing fresh certificates into `cert_dir`.
 4. Determine the exact caller peer allowlist (`require_users` and/or `require_tags`; no blank entries). Tagged nodes resolve with `user = None`, so match tagged caller nodes via `require_tags`.
 5. **Tailscale ACL pre-flight (L3/L4 only):** Confirm Tailscale ACLs allow the caller host(s) to reach the gate host's direct-bind **IP and port** (e.g., `:8444`), and confirm caller hosts **cannot** reach the approval listener's host/port. (Tailscale ACLs enforce host/port boundaries, **not** HTTP paths.)
 6. **Per-listener exact `Host` authority (`direct_bind.public_authority`):** Since PR `#115`, authority matching is **per-listener and byte-exact** (never hostname-only):

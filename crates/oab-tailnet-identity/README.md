@@ -71,10 +71,11 @@ exposes `oab_tailnet_identity::tls_cert`:
 - `publish_generation`, `issue_or_renew`, `issue_or_renew_with_min_validity` (atomic symlink swap,
   ordered fsync durability chain, `.publish.pending` marker, and exclusive `flock`)
 - `renew_once`, `renew_once_with_config`, `spawn_renewal`, `spawn_renewal_with_config`
-  (12-hour `RENEW_EVERY`, `MIN_VALIDITY = "720h"`, re-resolves `Self.DNSName` on each renewal so
-  Tailscale machine renames take effect automatically, loads any existing on-disk pair into an
-  empty `TlsHolder` on restart before/when issuance fails, and keeps the live certificate on
-  failure)
+  (12-hour `RENEW_EVERY`, `MIN_VALIDITY = "720h"`, `DEFAULT_RENEW_BEFORE = 30 days`, re-resolves
+  `Self.DNSName` on each renewal so Tailscale machine renames take effect automatically, skips
+  invoking `tailscale cert` when a valid matching on-disk pair has more than `DEFAULT_RENEW_BEFORE`
+  (or configured `min_validity`) remaining, and fails closed without loading an expired or invalid
+  certificate into an empty `TlsHolder` if renewal fails)
 
 Default features (`default = []`) remain strictly zero-`rustls` and depend only on `serde_json`.
 
@@ -85,3 +86,34 @@ Default features (`default = []`) remain strictly zero-`rustls` and depend only 
   `ap-proxy` (#110) and `oab-computer` can share the renewal loop without pulling any async
   runtime (`tokio`) into `oab-tailnet-identity`. Callers that prefer their own scheduler/logging
   can call `renew_once_with_config` directly.
+
+### Certificate Lifecycle (Unprivileged Daemon + Host-Side Timer)
+
+Before invoking `tailscale cert`, `renew_once_with_config` inspects the existing certificate pair
+in `cert_dir` for the resolved hostname:
+
+- **Valid beyond safety margin** (`not_before <= now < not_after` and remaining validity strictly
+  greater than `min_validity`, defaulting to `DEFAULT_RENEW_BEFORE` = 30 days to match
+  `MIN_VALIDITY = "720h"`): installs the verified pair into `TlsHolder` (overwriting any prior
+  entry so timer-rotated certificates take effect without restarting), **skips** invoking
+  `tailscale cert`, and returns `Ok(false)`. Only integer `h`/`m`/`s` durations are supported for
+  `min_validity` (e.g., `"720h"`, `"1h30m"`, `"60s"`); unrecognized values log a warning to stderr
+  and fall back to `DEFAULT_RENEW_BEFORE`.
+- **Expiring soon** (not expired, remaining validity `<=` safety margin): refreshes `TlsHolder`
+  with the verified on-disk pair (keeping it available without an empty gap) and invokes
+  `tailscale cert`.
+- **Missing, unparseable, not yet valid, or expired**: invokes `tailscale cert` without loading
+  the invalid/expired pair into an empty `TlsHolder`; if renewal fails, returns `Err` (fail-closed).
+
+Because valid pre-populated certificates bypass `tailscale cert`, the service daemon no longer
+needs Tailscale operator privileges at startup. Host-side certificate issuance and rotation belong
+to a periodic operator-privileged `systemd` timer that writes fresh certificates into `cert_dir`
+(with service-readable permissions) well before the 30-day safety margin is reached.
+
+**Failure mode if the host-side renewal timer stops**: the daemon continues serving the valid
+on-disk certificate with zero `tailscale cert` calls until remaining validity drops to or below
+the safety margin (30 days by default). Once inside the margin, each renewal cycle calls
+`tailscale cert`, which fails without operator privileges and logs the error clearly via
+`spawn_renewal_with_config` while keeping the still-valid certificate loaded. After the
+certificate expires, renewal continues failing closed and a restart refuses to load the expired
+certificate into an empty `TlsHolder`.
