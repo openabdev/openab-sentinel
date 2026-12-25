@@ -282,6 +282,40 @@ where
             .await
             .map_err(RawHeadServeError::Hyper)
     }
+
+    /// Same single-head, `keep_alive(false)` raw-head gate as [`Self::serve_one_http1`], but with
+    /// hyper HTTP/1.1 upgrade support enabled so an allowlisted WebSocket endpoint (for example,
+    /// `GET /api/v1/events/stream` on `[direct_bind]`) can complete `101 Switching Protocols`.
+    ///
+    /// Callers remain responsible for refusing `Upgrade` on every non-allowlisted route.
+    pub async fn serve_one_http1_with_upgrades<Sv, B>(
+        stream: S,
+        limits: RawHeadLimits,
+        service: Sv,
+    ) -> Result<(), RawHeadServeError>
+    where
+        S: Send + 'static,
+        Sv: hyper::service::Service<
+            http::Request<hyper::body::Incoming>,
+            Response = http::Response<B>,
+        >,
+        Sv::Future: Send + 'static,
+        Sv::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+        B: hyper::body::Body + Send + 'static,
+        B::Data: Send,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let gated = Self::accept(stream, limits)
+            .await
+            .map_err(RawHeadServeError::Rejected)?;
+        let io = hyper_util::rt::TokioIo::new(gated);
+        hyper::server::conn::http1::Builder::new()
+            .keep_alive(false)
+            .serve_connection(io, service)
+            .with_upgrades()
+            .await
+            .map_err(RawHeadServeError::Hyper)
+    }
 }
 
 impl<S> AsyncRead for RawHeadGate<S>

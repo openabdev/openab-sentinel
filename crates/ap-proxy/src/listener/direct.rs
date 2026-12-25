@@ -7,7 +7,7 @@
 //!   -> First-hand WhoIs lookup (bounded timeout, cached via `oab_tailnet_identity::WhoIs`)
 //!   -> Fail closed on lookup failure, timeout, missing `Node.StableID`, self-connect, or policy mismatch
 //!   -> TLS handshake (`tokio_rustls::TlsAcceptor` from `TlsHolder`, bounded timeout)
-//!   -> `RawHeadGate::serve_one_http1` (single request per connection, `keep_alive(false)`)
+//!   -> `RawHeadGate::serve_one_http1_with_upgrades` (single request, `keep_alive(false)`; upgrades only for `GET /api/v1/events/stream`)
 //!   -> Strip untrusted identity headers
 //!   -> `passthrough::handle_with_peer` (caller key remains required)
 //!
@@ -392,6 +392,13 @@ async fn handle_accepted_stream(
             strip_identity_headers(req.headers_mut());
             if let Some(router) = gate_router {
                 if is_gate_route(req.method(), req.uri().path()) {
+                    // Only the events WebSocket endpoint may perform an HTTP/1.1 upgrade.
+                    if req.headers().contains_key(http::header::UPGRADE)
+                        && !(req.method() == Method::GET
+                            && req.uri().path() == "/api/v1/events/stream")
+                    {
+                        return Ok(StatusCode::NOT_IMPLEMENTED.into_response());
+                    }
                     // Never trust a pre-existing PeerIdentity extension from any outer layer.
                     req.extensions_mut().remove::<libnearpush::PeerIdentity>();
                     let gate_peer = match libnearpush::verify_whois_enforce(
@@ -417,7 +424,7 @@ async fn handle_accepted_stream(
     // F3: once accepted, let the single HTTP/1 request finish cleanly (bounded by its own
     // `header_read` / handler deadlines and `app.hold.drain_pending()`) instead of racing it
     // against shutdown and dropping the response mid-flight.
-    let _ = RawHeadGate::serve_one_http1(tls_stream, raw_limits, svc).await;
+    let _ = RawHeadGate::serve_one_http1_with_upgrades(tls_stream, raw_limits, svc).await;
 }
 
 /// Remove untrusted forwarded/identity headers before entering the passthrough handler.
@@ -1889,5 +1896,146 @@ decision = "hold"
                 .any(|l| l.contains("\"decision\":\"deny\"")),
             "expected deny audit record on WhoIs rejection"
         );
+    }
+    #[tokio::test]
+    async fn direct_bind_events_stream_supports_websocket_upgrade_and_ping_pong() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        use ring::rand::SystemRandom;
+        use ring::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_ASN1_SIGNING};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut app, _buf, _key, _scratch, _up) = setup_app().await;
+        let store = libnearpush::GateStore::new(libnearpush::GateConfig::new(
+            "sentinel.local",
+            "Sentinel Gate",
+        ));
+        // Enroll a valid device for alice@example.com so /api/v1/events/stream allows WS upgrade.
+        let now = time::OffsetDateTime::now_utc();
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let challenge = store
+            .issue_pairing_challenge("alice@example.com", now)
+            .unwrap();
+        let preimage = libnearpush::canonical_pairing_preimage(
+            "sentinel.local",
+            "alice@example.com",
+            "dev-ws-test",
+            "key-ws-test",
+            &challenge.challenge,
+        )
+        .unwrap();
+        let sig = pair.sign(&rng, preimage.as_bytes()).unwrap();
+        store
+            .enroll_device(
+                &libnearpush::PairingCompleteRequest {
+                    device_id: "dev-ws-test".to_string(),
+                    key_id: "key-ws-test".to_string(),
+                    public_key_x963_b64: STANDARD.encode(pair.public_key().as_ref()),
+                    challenge: challenge.challenge,
+                    challenge_signature_der_b64: STANDARD.encode(sig.as_ref()),
+                    passkey_credential_id: None,
+                    apns_token: None,
+                    apns_environment: None,
+                    simulated: false,
+                },
+                "alice@example.com",
+                now,
+            )
+            .unwrap();
+        let state = Arc::new(crate::apns_wiring::ApnsDaemonState::disabled(store));
+        PtApp::set_apns(&mut app, state);
+
+        let (server_cfg, client_cfg) = make_self_signed_tls();
+        let tls = Arc::new(std::sync::RwLock::new(Some(server_cfg)));
+        let whois = mock_whois(
+            Ok(whois_json(
+                "phone",
+                "node-phone",
+                Some("alice@example.com"),
+                &[],
+            )),
+            Duration::ZERO,
+        );
+        let cfg = DirectListenerConfig {
+            limits: PublicLimits {
+                max_connections: 16,
+                header_read: Duration::from_secs(2),
+            },
+            tls_handshake_timeout: Duration::from_secs(2),
+            self_id: base_self_id(),
+            whois,
+            tls,
+            preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+        };
+        let peer_addr: SocketAddr = "100.64.0.42:55010".parse().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_accepted_stream(stream, peer_addr, app, cfg, rx).await;
+        });
+
+        let tcp = TcpStream::connect(local_addr).await.unwrap();
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+        let server_name = rustls::pki_types::ServerName::try_from("gate.example.test").unwrap();
+        let mut tls_client = connector.connect(server_name, tcp).await.unwrap();
+
+        let req = format!(
+            "GET /api/v1/events/stream HTTP/1.1\r\n\
+             Host: {HOST}\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             \r\n"
+        );
+        tls_client.write_all(req.as_bytes()).await.unwrap();
+        tls_client.flush().await.unwrap();
+
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(3), tls_client.read(&mut byte))
+                .await
+                .expect("timed out waiting for WS 101 response")
+                .unwrap();
+            assert!(n > 0, "connection closed before WS 101 headers completed");
+            head.push(byte[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head_str = String::from_utf8_lossy(&head);
+        assert!(
+            head_str.starts_with("HTTP/1.1 101 Switching Protocols"),
+            "expected 101 Switching Protocols, got: {head_str}"
+        );
+        assert!(
+            head_str.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+            "expected valid Sec-WebSocket-Accept header, got: {head_str}"
+        );
+
+        // Send a real masked RFC 6455 Ping frame (empty payload) and expect a Pong (0x8A, 0x00).
+        let ping_frame = [0x89u8, 0x80, 0x01, 0x02, 0x03, 0x04];
+        tls_client.write_all(&ping_frame).await.unwrap();
+        tls_client.flush().await.unwrap();
+
+        let mut pong = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(3), tls_client.read_exact(&mut pong))
+            .await
+            .expect("timed out waiting for WS Pong frame")
+            .unwrap();
+        assert_eq!(pong, [0x8A, 0x00], "expected empty Pong frame");
+
+        // Close cleanly so the server task finishes.
+        let close_frame = [0x88u8, 0x80, 0x05, 0x06, 0x07, 0x08];
+        let _ = tls_client.write_all(&close_frame).await;
+        let _ = tls_client.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
     }
 }
