@@ -13,17 +13,29 @@
 //!   - Never log raw device tokens, `.p8` keys, JWTs, or sensitive approval details.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::extract::{ConnectInfo, Request, State};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::Router;
+use hyper::server::conn::http1;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
 use libnearpush::{
-    build_router, format_rfc3339, parse_rfc3339, ApnsConfig, ApnsDispatcher, ApnsSendOutcome,
-    DecisionKind, EventStatus, GateError, GateEvent, GateStore, PublishEventInput, PublishedEvent,
-    RiskLevel, ScanSummary,
+    build_router, format_rfc3339, parse_rfc3339, verify_whois_enforce, ApnsConfig, ApnsDispatcher,
+    ApnsSendOutcome, DecisionKind, EventStatus, GateError, GateEvent, GateStore, PeerIdentity,
+    PublishEventInput, PublishedEvent, RiskLevel, ScanSummary,
+};
+use oab_tailnet_identity::{
+    is_identity_header_to_strip, BindingPolicy, SelfIdentity, WhoIs, WHOIS_TIMEOUT,
 };
 use time::OffsetDateTime;
+use tokio::net::TcpListener;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::error::Elapsed;
 
@@ -41,6 +53,208 @@ const MAX_HOLD_MAPPINGS: usize = 1024;
 /// Mirrors `hold_path::NOTIFY_CAP` so a slow or unreachable APNs endpoint never blocks publish
 /// or leaves background tasks hanging indefinitely (`#163`).
 pub const DEFAULT_APNS_DISPATCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Safety margin added on top of `WHOIS_TIMEOUT` for async wrappers around blocking WhoIs.
+pub const WHOIS_ASYNC_MARGIN: Duration = Duration::from_millis(500);
+
+/// Optional environment configuration for mounting the APNs `libnearpush` router on a dedicated
+/// tailnet-authenticated `WhoIs` `Enforce` listener.
+///
+/// Leaving `SENTINEL_APNS_LISTEN` unset disables the listener cleanly so existing deployments
+/// are unaffected.
+///
+/// **Allowlist reload note (`#169` F2):** Whether the allowlist comes from
+/// `SENTINEL_APNS_REQUIRE_USERS` / `SENTINEL_APNS_REQUIRE_TAGS` or is inherited from
+/// `[direct_bind]` at startup, it is captured as a **startup snapshot**. Revoking or modifying
+/// allowed users/tags for the APNs listener requires restarting `auth-proxy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApnsListenEnv {
+    pub listen: SocketAddr,
+    pub require_users: Vec<String>,
+    pub require_tags: Vec<String>,
+}
+
+impl ApnsListenEnv {
+    /// Parses `SENTINEL_APNS_LISTEN`, `SENTINEL_APNS_REQUIRE_USERS`, and
+    /// `SENTINEL_APNS_REQUIRE_TAGS` from the process environment.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        let listen_raw = std::env::var("SENTINEL_APNS_LISTEN").ok();
+        let users_raw = std::env::var("SENTINEL_APNS_REQUIRE_USERS").ok();
+        let tags_raw = std::env::var("SENTINEL_APNS_REQUIRE_TAGS").ok();
+        Self::parse(
+            listen_raw.as_deref(),
+            users_raw.as_deref(),
+            tags_raw.as_deref(),
+        )
+    }
+
+    /// Parses optional APNs listener settings from raw string values.
+    pub fn parse(
+        listen_raw: Option<&str>,
+        users_raw: Option<&str>,
+        tags_raw: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let Some(addr_str) = listen_raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let listen: SocketAddr = addr_str
+            .parse()
+            .map_err(|e| format!("invalid SENTINEL_APNS_LISTEN address '{addr_str}': {e}"))?;
+        let parse_csv = |raw: Option<&str>| -> Vec<String> {
+            raw.unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        Ok(Some(Self {
+            listen,
+            require_users: parse_csv(users_raw),
+            require_tags: parse_csv(tags_raw),
+        }))
+    }
+}
+
+/// Dependencies for the `oab-tailnet-identity` `WhoIs` `Enforce` middleware wrapping the mounted
+/// `ApnsDaemonState::router()`.
+#[derive(Clone)]
+pub struct ApnsWhoIsEnforce {
+    pub whois: Arc<WhoIs>,
+    pub policy: BindingPolicy,
+    pub self_id: Option<SelfIdentity>,
+    /// Upper bound on each blocking WhoIs lookup; defaults to
+    /// `WHOIS_TIMEOUT + WHOIS_ASYNC_MARGIN` via [`ApnsWhoIsEnforce::new`].
+    pub whois_timeout: Duration,
+}
+
+impl ApnsWhoIsEnforce {
+    pub fn new(whois: Arc<WhoIs>, policy: BindingPolicy, self_id: Option<SelfIdentity>) -> Self {
+        Self {
+            whois,
+            policy,
+            self_id,
+            whois_timeout: WHOIS_TIMEOUT.saturating_add(WHOIS_ASYNC_MARGIN),
+        }
+    }
+}
+
+/// Pre-middleware connection and slowloris bounds for the APNs tailnet listener (`#169` F1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApnsListenerLimits {
+    /// Maximum concurrent open TCP connections. Connections beyond this cap are closed
+    /// immediately on accept before spawning a task or running WhoIs/HTTP parsing.
+    pub max_connections: usize,
+    /// Maximum time allowed to receive the complete HTTP/1 request header block.
+    pub header_read: Duration,
+}
+
+/// Remove untrusted forwarded/identity headers before entering `libnearpush` handlers.
+fn strip_identity_headers(headers: &mut http::HeaderMap) {
+    let to_remove: Vec<http::HeaderName> = headers
+        .keys()
+        .filter(|name| is_identity_header_to_strip(name.as_str()))
+        .cloned()
+        .collect();
+    for name in to_remove {
+        headers.remove(&name);
+    }
+}
+
+/// Axum middleware that verifies every incoming request via first-hand `oab-tailnet-identity`
+/// `WhoIs` lookup in strict `WhoIsMode::Enforce` before injecting `libnearpush::PeerIdentity`.
+///
+/// Requests missing `ConnectInfo<SocketAddr>`, failing WhoIs lookup, timing out, or rejected by
+/// `verify_whois_enforce` fail closed with `403 untrusted_peer`.
+async fn whois_enforce_middleware(
+    State(enforce): State<ApnsWhoIsEnforce>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    strip_identity_headers(req.headers_mut());
+    // Never trust a pre-existing PeerIdentity extension from any outer layer.
+    req.extensions_mut().remove::<PeerIdentity>();
+
+    let Some(ConnectInfo(peer_addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>().copied()
+    else {
+        return GateError::untrusted_peer("missing peer socket address").into_response();
+    };
+    let peer_ip = peer_addr.ip();
+
+    let whois = Arc::clone(&enforce.whois);
+    let lookup_res = tokio::time::timeout(
+        enforce.whois_timeout,
+        tokio::task::spawn_blocking(move || whois.lookup(peer_ip)),
+    )
+    .await;
+    let whois_peer = match lookup_res {
+        Ok(Ok(p)) => p,
+        _ => None,
+    };
+
+    match verify_whois_enforce(
+        peer_ip,
+        whois_peer.as_ref(),
+        &enforce.policy,
+        enforce.self_id.as_ref(),
+    ) {
+        Ok(identity) => {
+            req.extensions_mut().insert(identity);
+            next.run(req).await
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
+/// Serves the WhoIs-Enforce-wrapped APNs router on `listener` until `shutdown` becomes `true`.
+///
+/// Enforces [`ApnsListenerLimits`] before entering the WhoIs middleware:
+/// - Rejects (immediately closes) accepted sockets once `max_connections` permits are held.
+/// - Enforces `header_read` timeout on each HTTP/1 request via hyper so partial-header /
+///   slowloris peers cannot hold slots indefinitely.
+/// - Injects `ConnectInfo<SocketAddr>` from the real accepted TCP socket so
+///   `whois_enforce_middleware` verifies the peer address on every request.
+pub async fn serve_until(
+    listener: TcpListener,
+    router: Router,
+    limits: ApnsListenerLimits,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let max_conns = limits.max_connections.max(1);
+    let permits = Arc::new(Semaphore::new(max_conns));
+    loop {
+        let accepted = tokio::select! {
+            res = listener.accept() => res,
+            _ = shutdown.wait_for(|down| *down) => break,
+        };
+        let (stream, peer_addr) = match accepted {
+            Ok(pair) => pair,
+            Err(_) => continue,
+        };
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            // Cap reached: drop immediately before spawning a task or running WhoIs/hyper.
+            drop(stream);
+            continue;
+        };
+        let conn_router = router.clone().layer(middleware::from_fn(
+            move |mut req: Request, next: Next| async move {
+                req.extensions_mut().insert(ConnectInfo(peer_addr));
+                next.run(req).await
+            },
+        ));
+        let header_read = limits.header_read;
+        tokio::spawn(async move {
+            let _permit = permit;
+            let svc = TowerToHyperService::new(conn_router);
+            let _ = http1::Builder::new()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(header_read)
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(stream), svc)
+                .await;
+        });
+    }
+}
 
 /// Background APNs wakeup dispatch task handle returned by [`ApnsDaemonState::publish`].
 pub type ApnsDispatchHandle = JoinHandle<Result<Vec<(String, ApnsSendOutcome)>, Elapsed>>;
@@ -172,16 +386,28 @@ impl ApnsDaemonState {
         build_router(self.store.clone())
     }
 
+    /// Returns the Axum router sharing this state's exact `GateStore`, wrapped in real
+    /// `oab-tailnet-identity` `WhoIs` `Enforce` middleware (`#166`).
+    pub fn router_with_whois_enforce(&self, enforce: ApnsWhoIsEnforce) -> Router {
+        self.router().layer(middleware::from_fn_with_state(
+            enforce,
+            whois_enforce_middleware,
+        ))
+    }
+
     /// Production wiring helper: loads optional APNs config from `SENTINEL_APNS_*` env vars
     /// and ALWAYS attaches the resulting `ApnsDaemonState` to `app` (enabled or disabled) so
     /// events are still persisted to `GateStore` with no APNs task spawned when unconfigured.
+    ///
+    /// Returns the attached `Arc<ApnsDaemonState>` so the optional tailnet `WhoIs` `Enforce`
+    /// listener mounts the router backed by the exact same `GateStore` instance.
     pub(crate) fn wire_from_env(
         app: &mut Arc<crate::passthrough::PtApp>,
         store: GateStore,
-    ) -> Result<(), GateError> {
-        let state = Self::from_env(store)?;
-        crate::passthrough::PtApp::set_apns(app, Arc::new(state));
-        Ok(())
+    ) -> Result<Arc<Self>, GateError> {
+        let state = Arc::new(Self::from_env(store)?);
+        crate::passthrough::PtApp::set_apns(app, Arc::clone(&state));
+        Ok(state)
     }
 
     /// Publishes a hold event into `GateStore` whose expiry matches the authoritative `hold_ttl`
@@ -1588,5 +1814,430 @@ decision = "hold"
             }
         );
         assert_eq!(table.state(&held_3.id), Some(crate::hold::State::Pending));
+    }
+
+    #[tokio::test]
+    async fn b4_apns_routes_via_real_whois_enforce_listener_sharing_gatestore() {
+        use oab_tailnet_identity::{
+            BindingPolicy, CliFn, SelfIdentity, WhoIs, WhoIsConfig, WhoIsMode,
+        };
+
+        let now = OffsetDateTime::now_utc();
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        enroll_alice_with_apns(&store, "sandbox", now);
+
+        // Attach via the exact production helper (wire_from_env) using this single GateStore.
+        let policy_text = r#"version = 1
+
+[listen]
+proxy = "127.0.0.1:8443"
+
+[limits]
+max_body_bytes = 1024
+
+[passthrough]
+public_authority = "127.0.0.1:8443"
+body_read_secs = 5
+hold_secs = 600
+
+[[identity]]
+name = "agent"
+caller_key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[[route]]
+name = "api"
+host = "example.com"
+port = 443
+mode = "passthrough"
+
+[[grant]]
+identity = "agent"
+route = "api"
+methods = ["POST"]
+paths = ["/"]
+"#;
+        let cfg = ap_core::config::load(policy_text).unwrap();
+        let mut app = crate::passthrough::PtApp::new(
+            std::path::PathBuf::from("policy.toml"),
+            cfg,
+            policy_text,
+            crate::audit_sink::AuditSink::new(Box::new(std::io::sink())),
+            reqwest::Client::new(),
+        );
+        let apns_state = ApnsDaemonState::wire_from_env(&mut app, store.clone()).unwrap();
+
+        // Publish a hold event through PtApp's attached ApnsDaemonState to prove the mounted
+        // WhoIs Enforce listener reads and writes the exact same GateStore instance.
+        apns_state
+            .publish_hold_event(
+                "evt_shared_166".to_string(),
+                "example.com".to_string(),
+                "POST /items".to_string(),
+                "sha256:shared".to_string(),
+                Duration::from_secs(600),
+                now,
+            )
+            .unwrap();
+
+        // Controllable mock CLI backing a real oab_tailnet_identity::WhoIs instance with zero TTL
+        // so each HTTP request executes a real WhoIs lookup + verify_whois_enforce decision.
+        let next_whois: Arc<Mutex<Result<String, String>>> =
+            Arc::new(Mutex::new(Err("whois unavailable".to_string())));
+        let cli_state = Arc::clone(&next_whois);
+        let cli: Arc<CliFn> = Arc::new(move |_args, _timeout| cli_state.lock().unwrap().clone());
+        let whois = Arc::new(WhoIs::with_config(
+            cli,
+            WhoIsConfig {
+                positive_ttl: Duration::ZERO,
+                negative_ttl: Duration::ZERO,
+                ..WhoIsConfig::default()
+            },
+        ));
+        let enforce = super::ApnsWhoIsEnforce::new(
+            whois,
+            BindingPolicy::new(WhoIsMode::Enforce, true, [ALICE, BOB], [""; 0]),
+            Some(SelfIdentity {
+                ips: vec!["100.64.0.99".parse().unwrap()],
+                node_id: Some("node-self-proxy".to_string()),
+            }),
+        );
+
+        let alice_whois = json!({
+            "Node": { "Name": "alice-iphone.tailnet.ts.net.", "StableID": "node-alice" },
+            "UserProfile": { "LoginName": ALICE }
+        })
+        .to_string();
+        let bob_whois = json!({
+            "Node": { "Name": "bob-iphone.tailnet.ts.net.", "StableID": "node-bob" },
+            "UserProfile": { "LoginName": BOB }
+        })
+        .to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let router = apns_state.router_with_whois_enforce(enforce);
+        let limits = super::ApnsListenerLimits {
+            max_connections: 16,
+            header_read: Duration::from_secs(5),
+        };
+        let server = tokio::spawn(super::serve_until(listener, router, limits, rx));
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/api/v1/devices/{DEVICE_ID}/apns");
+        let new_token = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+        // 1. Unauthenticated PATCH -> 403 (even with spoofed identity headers).
+        *next_whois.lock().unwrap() = Err("whois unavailable".to_string());
+        let r = client
+            .patch(&url)
+            .header("x-forwarded-user", ALICE)
+            .header("tailscale-user-login", ALICE)
+            .body(json!({"apns_token": TOKEN_A, "apns_environment": "production"}).to_string())
+            .header("content-type", "application/json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 2. Invalid token PATCH (authenticated as owner Alice) -> 400.
+        *next_whois.lock().unwrap() = Ok(alice_whois.clone());
+        let r = client
+            .patch(&url)
+            .body(json!({"apns_token": "not-hex", "apns_environment": "production"}).to_string())
+            .header("content-type", "application/json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // 3. Wrong-owner PATCH (authenticated as Bob) -> 403.
+        *next_whois.lock().unwrap() = Ok(bob_whois.clone());
+        let r = client
+            .patch(&url)
+            .body(json!({"apns_token": TOKEN_A, "apns_environment": "production"}).to_string())
+            .header("content-type", "application/json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 4. Unauthenticated DELETE -> 403.
+        *next_whois.lock().unwrap() = Err("whois unavailable".to_string());
+        let r = client
+            .delete(&url)
+            .header("tailscale-user-login", ALICE)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 5. Wrong-owner DELETE (authenticated as Bob) -> 403.
+        *next_whois.lock().unwrap() = Ok(bob_whois);
+        let r = client.delete(&url).send().await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Happy-path: verify shared GateStore event visibility + owner PATCH 200 + owner DELETE 200.
+        *next_whois.lock().unwrap() = Ok(alice_whois);
+        let evt_resp = client
+            .get(format!("http://{addr}/api/v1/events/evt_shared_166"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evt_resp.status(), reqwest::StatusCode::OK);
+
+        let patch_ok = client
+            .patch(&url)
+            .body(json!({"apns_token": new_token, "apns_environment": "production"}).to_string())
+            .header("content-type", "application/json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(patch_ok.status(), reqwest::StatusCode::OK);
+        let patch_body = patch_ok.bytes().await.unwrap();
+        let updated: Value = serde_json::from_slice(&patch_body).unwrap();
+        assert_eq!(updated["apns_token"], new_token);
+        assert_eq!(updated["apns_environment"], "production");
+        assert_eq!(
+            store.get_device(DEVICE_ID).unwrap().apns_token.as_deref(),
+            Some(new_token),
+            "PATCH must mutate the shared GateStore instance"
+        );
+
+        let delete_ok = client.delete(&url).send().await.unwrap();
+        assert_eq!(delete_ok.status(), reqwest::StatusCode::OK);
+        let delete_body = delete_ok.bytes().await.unwrap();
+        let cleared: Value = serde_json::from_slice(&delete_body).unwrap();
+        assert!(cleared["apns_token"].is_null());
+        assert!(cleared["apns_environment"].is_null());
+        assert!(
+            store.get_device(DEVICE_ID).unwrap().apns_token.is_none(),
+            "DELETE must clear the token in the shared GateStore instance"
+        );
+
+        let _ = tx.send(true);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn b4_whois_enforce_denies_self_identity_and_times_out() {
+        use oab_tailnet_identity::{
+            BindingPolicy, CliFn, SelfIdentity, WhoIs, WhoIsConfig, WhoIsMode,
+        };
+
+        let now = OffsetDateTime::now_utc();
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        enroll_alice_with_apns(&store, "sandbox", now);
+        let state = ApnsDaemonState::disabled(store);
+
+        let delay: Arc<Mutex<Duration>> = Arc::new(Mutex::new(Duration::ZERO));
+        let next_whois: Arc<Mutex<Result<String, String>>> = Arc::new(Mutex::new(Ok(json!({
+            "Node": { "Name": "proxy-self.tailnet.ts.net.", "StableID": "node-self-proxy" },
+            "UserProfile": { "LoginName": ALICE }
+        })
+        .to_string())));
+
+        let cli_delay = Arc::clone(&delay);
+        let cli_state = Arc::clone(&next_whois);
+        let cli: Arc<CliFn> = Arc::new(move |_args, _timeout| {
+            let d = *cli_delay.lock().unwrap();
+            if !d.is_zero() {
+                std::thread::sleep(d);
+            }
+            cli_state.lock().unwrap().clone()
+        });
+        let whois = Arc::new(WhoIs::with_config(
+            cli,
+            WhoIsConfig {
+                positive_ttl: Duration::ZERO,
+                negative_ttl: Duration::ZERO,
+                ..WhoIsConfig::default()
+            },
+        ));
+        let enforce = super::ApnsWhoIsEnforce {
+            whois,
+            policy: BindingPolicy::new(WhoIsMode::Enforce, true, [ALICE], [""; 0]),
+            self_id: Some(SelfIdentity {
+                ips: vec!["100.64.0.99".parse().unwrap()],
+                node_id: Some("node-self-proxy".to_string()),
+            }),
+            whois_timeout: Duration::from_millis(80),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let limits = super::ApnsListenerLimits {
+            max_connections: 16,
+            header_read: Duration::from_secs(5),
+        };
+        let server = tokio::spawn(super::serve_until(
+            listener,
+            state.router_with_whois_enforce(enforce),
+            limits,
+            rx,
+        ));
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/api/v1/devices/{DEVICE_ID}/apns");
+
+        // 1. Self-identity lookup -> 403 untrusted_peer (deny_self).
+        let r_self_patch = client
+            .patch(&url)
+            .body(json!({"apns_token": TOKEN_A, "apns_environment": "production"}).to_string())
+            .header("content-type", "application/json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_self_patch.status(), reqwest::StatusCode::FORBIDDEN);
+        let self_body: Value =
+            serde_json::from_slice(&r_self_patch.bytes().await.unwrap()).unwrap();
+        assert_eq!(self_body["error"]["code"], "untrusted_peer");
+
+        let r_self_del = client.delete(&url).send().await.unwrap();
+        assert_eq!(r_self_del.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 2. WhoIs CLI hanging past whois_timeout -> fails closed with 403 untrusted_peer.
+        *next_whois.lock().unwrap() = Ok(json!({
+            "Node": { "Name": "alice-iphone.tailnet.ts.net.", "StableID": "node-alice" },
+            "UserProfile": { "LoginName": ALICE }
+        })
+        .to_string());
+        *delay.lock().unwrap() = Duration::from_millis(400);
+        let started = Instant::now();
+        let r_timeout = client
+            .patch(&url)
+            .body(json!({"apns_token": TOKEN_A, "apns_environment": "production"}).to_string())
+            .header("content-type", "application/json")
+            .send()
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(r_timeout.status(), reqwest::StatusCode::FORBIDDEN);
+        let timeout_body: Value =
+            serde_json::from_slice(&r_timeout.bytes().await.unwrap()).unwrap();
+        assert_eq!(timeout_body["error"]["code"], "untrusted_peer");
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "WhoIs timeout did not cut off hanging lookup promptly: {elapsed:?}"
+        );
+
+        let _ = tx.send(true);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apns_listener_enforces_connection_cap_and_header_read_timeout() {
+        use oab_tailnet_identity::{
+            BindingPolicy, CliFn, SelfIdentity, WhoIs, WhoIsConfig, WhoIsMode,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let now = OffsetDateTime::now_utc();
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        enroll_alice_with_apns(&store, "sandbox", now);
+        let state = ApnsDaemonState::disabled(store);
+
+        let alice_whois = json!({
+            "Node": { "Name": "alice-iphone.tailnet.ts.net.", "StableID": "node-alice" },
+            "UserProfile": { "LoginName": ALICE }
+        })
+        .to_string();
+        let cli: Arc<CliFn> = Arc::new(move |_args, _timeout| Ok(alice_whois.clone()));
+        let whois = Arc::new(WhoIs::with_config(cli, WhoIsConfig::default()));
+        let enforce = super::ApnsWhoIsEnforce::new(
+            whois,
+            BindingPolicy::new(WhoIsMode::Enforce, true, [ALICE], [""; 0]),
+            Some(SelfIdentity {
+                ips: vec!["100.64.0.99".parse().unwrap()],
+                node_id: Some("node-self-proxy".to_string()),
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let limits = super::ApnsListenerLimits {
+            max_connections: 1,
+            header_read: Duration::from_millis(200),
+        };
+        let server = tokio::spawn(super::serve_until(
+            listener,
+            state.router_with_whois_enforce(enforce),
+            limits,
+            rx,
+        ));
+
+        // 1. Open connection #1 holding partial HTTP headers (consumes the sole permit).
+        let mut slow_conn = TcpStream::connect(addr).await.unwrap();
+        slow_conn
+            .write_all(
+                b"GET /api/v1/events HTTP/1.1
+Host: x
+",
+            )
+            .await
+            .unwrap();
+        // Give the accept loop a moment to register slow_conn's permit.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // 2. Connection #2 arrives while cap is reached -> closed immediately.
+        let mut excess_conn = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 64];
+        let excess_read =
+            tokio::time::timeout(Duration::from_millis(200), excess_conn.read(&mut buf))
+                .await
+                .expect("excess connection must be closed immediately");
+        assert!(
+            matches!(excess_read, Ok(0) | Err(_)),
+            "expected immediate EOF/reset on capped connection, got {excess_read:?}"
+        );
+
+        // 3. Partial-header connection #1 is closed by header_read timeout.
+        let slow_read = tokio::time::timeout(Duration::from_secs(1), slow_conn.read(&mut buf))
+            .await
+            .expect("partial-header connection must close within header_read timeout");
+        assert!(
+            matches!(slow_read, Ok(0) | Err(_)),
+            "expected EOF/reset on timed-out partial-header connection, got {slow_read:?}"
+        );
+
+        // 4. After slot release, a normal authenticated request succeeds with 200.
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{addr}/api/v1/events"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        let _ = tx.send(true);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn apns_listen_env_disabled_when_unset_and_parses_when_set() {
+        assert_eq!(super::ApnsListenEnv::parse(None, None, None).unwrap(), None);
+        assert_eq!(
+            super::ApnsListenEnv::parse(Some("   "), Some("alice@example.ts.net"), None).unwrap(),
+            None
+        );
+
+        let parsed = super::ApnsListenEnv::parse(
+            Some("100.64.0.10:8444"),
+            Some("alice@example.ts.net, bob@example.ts.net"),
+            Some("tag:ios"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.listen, "100.64.0.10:8444".parse().unwrap());
+        assert_eq!(
+            parsed.require_users,
+            vec!["alice@example.ts.net", "bob@example.ts.net"]
+        );
+        assert_eq!(parsed.require_tags, vec!["tag:ios"]);
+
+        assert!(super::ApnsListenEnv::parse(Some("not-a-sockaddr"), None, None).is_err());
     }
 }
