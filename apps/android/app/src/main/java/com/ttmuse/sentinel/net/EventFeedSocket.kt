@@ -8,6 +8,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import kotlin.math.min
@@ -31,8 +32,8 @@ class OkHttpFeedTransport(
 
 /**
  * WebSocket event feed client for `/api/v1/events/stream?since=<cursor>`.
- * Tracks the highest seen event cursor for reconnect catch-up and handles
- * server `{"type":"resync",...}` notifications.
+ * Tracks the highest seen event cursor for reconnect catch-up, handles
+ * server `{"type":"resync",...}` notifications, and triggers catch-up on reconnect.
  */
 class EventFeedSocket(
     private val feedTransport: EventFeedTransport,
@@ -41,8 +42,49 @@ class EventFeedSocket(
     private val onEvent: (GateEvent) -> Unit,
     private val onResyncRequested: (lastCursor: Long) -> Unit,
     private val onStateChange: (connected: Boolean) -> Unit = {},
-    private val onTransportError: (Throwable) -> Unit = {}
+    private val onTransportError: (Throwable) -> Unit = {},
+    private val onDisconnectDetail: (detail: String) -> Unit = {},
+    private val reconnectDelayMillis: (attempt: Int) -> Long = ::defaultReconnectDelayMillis,
+    private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
 ) {
+    companion object {
+        /**
+         * Client WebSocket ping interval (seconds). Must stay shorter than the server
+         * `WS_PING_INTERVAL` (30s) and `WS_IDLE_TIMEOUT` (90s) so idle links stay fresh
+         * and dead peers are detected promptly.
+         */
+        const val DEFAULT_PING_INTERVAL_SECONDS = 15L
+
+        /**
+         * Builds a dedicated [OkHttpClient] for WebSocket event streaming:
+         * - `readTimeout(0)` disables the REST read timeout so idle sockets are not dropped at 20s.
+         * - `pingInterval(15s)` keeps the connection alive and detects silent drops.
+         */
+        fun defaultWebSocketClient(
+            baseClient: OkHttpClient = OkHttpTransport.defaultClient()
+        ): OkHttpClient = baseClient.newBuilder()
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .pingInterval(DEFAULT_PING_INTERVAL_SECONDS, TimeUnit.SECONDS)
+            .build()
+
+        fun defaultReconnectDelayMillis(attempt: Int): Long =
+            min(30L, 1L shl min(attempt, 5)) * 1000L
+
+        internal fun formatCloseDetail(code: Int, reason: String): String {
+            val cleanReason = reason.trim()
+            return if (cleanReason.isNotEmpty()) "closed $code: $cleanReason" else "closed $code"
+        }
+
+        internal fun formatFailureDetail(t: Throwable, response: Response?): String {
+            val httpPrefix = response?.let { "HTTP ${it.code}" }.orEmpty()
+            val errMsg = t.message?.trim().takeUnless { it.isNullOrEmpty() }
+                ?: t::class.simpleName.orEmpty()
+            return listOf(httpPrefix, errMsg).filter { it.isNotEmpty() }.joinToString(" ")
+        }
+    }
+
+    private val lock = Any()
+
     @Volatile
     var lastCursor: Long = initialCursor
         private set
@@ -53,13 +95,18 @@ class EventFeedSocket(
     @Volatile
     private var socket: WebSocket? = null
 
+    private var socketGeneration = 0L
     private var reconnectAttempt = 0
-    private val scheduler = Executors.newSingleThreadScheduledExecutor()
+    private var needsResyncOnOpen = false
     private var reconnectFuture: ScheduledFuture<*>? = null
 
     fun connect() {
-        stopped = false
-        openSocket()
+        synchronized(lock) {
+            stopped = false
+            reconnectFuture?.cancel(false)
+            reconnectFuture = null
+            openSocketLocked()
+        }
     }
 
     fun updateCursor(cursor: Long) {
@@ -69,10 +116,17 @@ class EventFeedSocket(
     }
 
     fun disconnect() {
-        stopped = true
-        reconnectFuture?.cancel(false)
-        socket?.close(1000, "client_disconnect")
-        socket = null
+        val toClose: WebSocket?
+        synchronized(lock) {
+            stopped = true
+            socketGeneration += 1L
+            reconnectFuture?.cancel(false)
+            reconnectFuture = null
+            toClose = socket
+            socket = null
+            needsResyncOnOpen = false
+        }
+        toClose?.close(1000, "client_disconnect")
         onStateChange(false)
     }
 
@@ -81,16 +135,35 @@ class EventFeedSocket(
         scheduler.shutdownNow()
     }
 
-    private fun openSocket() {
+    private fun openSocketLocked() {
         if (stopped) return
+        val previous = socket
+        socket = null
+        val gen = ++socketGeneration
+        previous?.cancel()
+
         val wsUrl = UrlNormalizer.buildEventsStreamUrl(baseUrl, lastCursor)
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                reconnectAttempt = 0
+                val shouldResync: Boolean
+                synchronized(lock) {
+                    if (stopped || gen != socketGeneration) return
+                    reconnectAttempt = 0
+                    reconnectFuture?.cancel(false)
+                    reconnectFuture = null
+                    shouldResync = needsResyncOnOpen
+                    needsResyncOnOpen = false
+                }
                 onStateChange(true)
+                if (shouldResync) {
+                    onResyncRequested(lastCursor)
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                synchronized(lock) {
+                    if (stopped || gen != socketGeneration) return
+                }
                 try {
                     val obj = JSONObject(text)
                     if (obj.optString("type") == "resync") {
@@ -101,34 +174,82 @@ class EventFeedSocket(
                     updateCursor(event.cursor)
                     onEvent(event)
                 } catch (_: Exception) {
-                    // Ignore malformed frames; catch-up REST call keeps state consistent.
+                    onResyncRequested(lastCursor)
                 }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                onStateChange(false)
-                if (!stopped) scheduleReconnect()
+                val shouldNotify = synchronized(lock) {
+                    if (stopped || gen != socketGeneration) return
+                    socket = null
+                    needsResyncOnOpen = true
+                    true
+                }
+                if (shouldNotify) {
+                    onDisconnectDetail(formatCloseDetail(code, reason))
+                    onStateChange(false)
+                    scheduleReconnect(gen)
+                }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                onStateChange(false)
-                if (!stopped) scheduleReconnect()
+                val shouldNotify = synchronized(lock) {
+                    if (stopped || gen != socketGeneration) return
+                    socket = null
+                    needsResyncOnOpen = true
+                    true
+                }
+                if (shouldNotify) {
+                    onTransportError(t)
+                    onDisconnectDetail(formatFailureDetail(t, response))
+                    onStateChange(false)
+                    scheduleReconnect(gen)
+                }
             }
         }
-        socket = try {
+
+        val opened = try {
             feedTransport.openWebSocket(wsUrl, listener)
         } catch (t: Throwable) {
-            onStateChange(false)
+            synchronized(lock) {
+                if (gen == socketGeneration) {
+                    socket = null
+                    needsResyncOnOpen = true
+                }
+            }
             onTransportError(t)
-            null
+            onDisconnectDetail(formatFailureDetail(t, null))
+            onStateChange(false)
+            scheduleReconnect(gen)
+            return
+        }
+
+        synchronized(lock) {
+            if (stopped || gen != socketGeneration) {
+                opened.cancel()
+            } else {
+                socket = opened
+            }
         }
     }
 
-    private fun scheduleReconnect() {
-        if (stopped) return
-        val delaySecs = min(30L, 1L shl min(reconnectAttempt, 5))
-        reconnectAttempt += 1
-        reconnectFuture?.cancel(false)
-        reconnectFuture = scheduler.schedule({ openSocket() }, delaySecs, TimeUnit.SECONDS)
+    private fun scheduleReconnect(expectedGen: Long) {
+        synchronized(lock) {
+            if (stopped || expectedGen != socketGeneration) return
+            val delayMs = reconnectDelayMillis(reconnectAttempt).coerceAtLeast(0L)
+            reconnectAttempt += 1
+            reconnectFuture?.cancel(false)
+            reconnectFuture = scheduler.schedule(
+                {
+                    synchronized(lock) {
+                        if (!stopped && expectedGen == socketGeneration) {
+                            openSocketLocked()
+                        }
+                    }
+                },
+                delayMs,
+                TimeUnit.MILLISECONDS
+            )
+        }
     }
 }

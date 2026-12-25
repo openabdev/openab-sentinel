@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.webkit.WebChromeClient
@@ -106,10 +107,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             }
         )
         val liveTransport = OkHttpTransport()
+        val liveWsClient = EventFeedSocket.defaultWebSocketClient(liveTransport.client)
         sessionRouter = SentinelSessionRouter(
             store = store,
             liveHttpTransport = liveTransport,
-            liveFeedTransport = OkHttpFeedTransport(liveTransport.client),
+            liveFeedTransport = OkHttpFeedTransport(liveWsClient),
             keyStoreProvider = keyStoreProvider,
             demoTransport = demoSession.transport,
             allowSimulatedKey = BuildConfig.DEBUG
@@ -357,14 +359,23 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             onStateChange = { connected ->
                 runOnUiThread {
                     if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
-                        statusLabel.text = if (connected) "Connected (WS)" else "Reconnecting…"
+                        if (connected) {
+                            statusLabel.text = "Connected (WS)"
+                        } else if (!statusLabel.text.toString().startsWith("Reconnecting…")) {
+                            statusLabel.text = "Reconnecting…"
+                        }
                     }
                 }
             },
             onTransportError = { err ->
+                Log.w("SentinelWS", "Event feed transport error", err)
+            },
+            onDisconnectDetail = { detail ->
+                Log.w("SentinelWS", "Event feed disconnected: $detail")
+                val brief = detail.take(64)
                 runOnUiThread {
                     if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
-                        statusLabel.text = "Feed error: ${err.message}"
+                        statusLabel.text = if (brief.isNotBlank()) "Reconnecting… ($brief)" else "Reconnecting…"
                     }
                 }
             }
