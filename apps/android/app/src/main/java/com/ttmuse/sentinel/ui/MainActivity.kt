@@ -51,7 +51,11 @@ import com.ttmuse.sentinel.model.ThemeID
 import com.ttmuse.sentinel.net.EventFeedSocket
 import com.ttmuse.sentinel.net.OkHttpFeedTransport
 import com.ttmuse.sentinel.net.OkHttpTransport
+import com.ttmuse.sentinel.store.LiveFeedState
 import com.ttmuse.sentinel.store.ProfileStore
+import com.ttmuse.sentinel.store.UnpairResult
+import com.ttmuse.sentinel.store.unpairSafely
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -70,7 +74,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var demoSession = DemoSession()
-    private var liveEvents = mutableListOf<GateEvent>()
+    private val liveFeedState = LiveFeedState()
+    private var catchUpJob: Job? = null
+    private var resyncJob: Job? = null
     private var eventSocket: EventFeedSocket? = null
     private var webViewReady = false
 
@@ -120,6 +126,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     override fun onDestroy() {
+        catchUpJob?.cancel()
+        catchUpJob = null
+        resyncJob?.cancel()
+        resyncJob = null
         eventSocket?.shutdown()
         eventSocket = null
         scope.cancel()
@@ -261,12 +271,17 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     private fun refreshMode() {
-        eventSocket?.disconnect()
+        catchUpJob?.cancel()
+        catchUpJob = null
+        resyncJob?.cancel()
+        resyncJob = null
+        eventSocket?.shutdown()
         eventSocket = null
         webViewReady = false
         currentWebViewUrl = WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL
 
         if (store.demoModeEnabled) {
+            liveFeedState.resetFor(null)
             demoBanner.visibility = View.VISIBLE
             keyLostBanner.visibility = View.GONE
             statusLabel.text = "DEMO (Offline)"
@@ -277,13 +292,14 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         demoBanner.visibility = View.GONE
         val profile = store.getActiveProfile()
         if (profile == null || !profile.isPaired) {
+            liveFeedState.resetFor(null)
             keyLostBanner.visibility = View.GONE
             statusLabel.text = "Not paired — open Settings"
-            liveEvents.clear()
             webView.loadUrl(WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL)
             return
         }
 
+        val sessionEpoch = liveFeedState.resetFor(profile.endpoint)
         val existingKey = keyStoreForProfile(profile).peekExistingKeyInfo()
         val keyMissing = existingKey == null || existingKey.keyId != profile.keyId
         keyLostBanner.visibility = if (keyMissing) View.VISIBLE else View.GONE
@@ -291,15 +307,15 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
         // Load card UI shell and start WebSocket + catch-up REST sync.
         webView.loadUrl(WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL)
-        startLiveFeed(profile)
+        startLiveFeed(profile, sessionEpoch)
     }
 
-    private fun startLiveFeed(profile: EndpointProfile) {
+    private fun startLiveFeed(profile: EndpointProfile, sessionEpoch: Long) {
         if (store.demoModeEnabled) return
         val activeGate = sessionRouter.activeGateClient()
         val activeFeed = sessionRouter.activeFeedTransport()
 
-        scope.launch(Dispatchers.IO) {
+        catchUpJob = scope.launch(Dispatchers.IO) {
             try {
                 val caughtUp = activeGate.listEvents(
                     endpointRaw = profile.endpoint,
@@ -307,11 +323,15 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     status = EventStatus.PENDING
                 )
                 withContext(Dispatchers.Main) {
-                    mergeEvents(caughtUp, profile.endpoint)
+                    mergeEvents(caughtUp, profile.endpoint, sessionEpoch)
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    statusLabel.text = "Catch-up error: ${e.message}"
+                    if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
+                        statusLabel.text = "Catch-up error: ${e.message}"
+                    }
                 }
             }
         }
@@ -321,28 +341,29 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             baseUrl = profile.endpoint,
             initialCursor = profile.lastCursor,
             onEvent = { evt ->
-                runOnUiThread { mergeEvents(listOf(evt), profile.endpoint) }
+                runOnUiThread { mergeEvents(listOf(evt), profile.endpoint, sessionEpoch) }
             },
             onResyncRequested = { cursor ->
-                scope.launch(Dispatchers.IO) {
+                resyncJob?.cancel()
+                resyncJob = scope.launch(Dispatchers.IO) {
                     runCatching {
                         sessionRouter.activeGateClient()
                             .listEvents(profile.endpoint, since = cursor, status = EventStatus.PENDING)
                     }.onSuccess { list ->
-                        withContext(Dispatchers.Main) { mergeEvents(list, profile.endpoint) }
+                        withContext(Dispatchers.Main) { mergeEvents(list, profile.endpoint, sessionEpoch) }
                     }
                 }
             },
             onStateChange = { connected ->
                 runOnUiThread {
-                    if (!store.demoModeEnabled) {
+                    if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
                         statusLabel.text = if (connected) "Connected (WS)" else "Reconnecting…"
                     }
                 }
             },
             onTransportError = { err ->
                 runOnUiThread {
-                    if (!store.demoModeEnabled) {
+                    if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
                         statusLabel.text = "Feed error: ${err.message}"
                     }
                 }
@@ -350,22 +371,27 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         ).also { it.connect() }
     }
 
-    private fun mergeEvents(incoming: List<GateEvent>, endpoint: String) {
-        incoming.forEach { evt ->
-            if (evt.cursor > 0L) {
-                store.updateCursor(endpoint, evt.cursor)
-                eventSocket?.updateCursor(evt.cursor)
-            }
-            liveEvents.removeAll { it.id == evt.id }
-            if (evt.status == EventStatus.PENDING) {
-                liveEvents.add(evt)
-            }
+    private fun mergeEvents(incoming: List<GateEvent>, endpoint: String, sessionEpoch: Long) {
+        val activeEndpoint = store.getActiveProfile()?.endpoint
+        if (store.demoModeEnabled || activeEndpoint != endpoint) {
+            return
         }
-        pushStateToWebView()
+        val accepted = liveFeedState.mergeIfActive(
+            endpoint = endpoint,
+            epoch = sessionEpoch,
+            isDemoMode = store.demoModeEnabled,
+            incoming = incoming
+        ) { cursor ->
+            store.updateCursor(endpoint, cursor)
+            eventSocket?.updateCursor(cursor)
+        }
+        if (accepted) {
+            pushStateToWebView()
+        }
     }
 
     private fun currentEvents(): List<GateEvent> =
-        if (store.demoModeEnabled) demoSession.pendingEvents else liveEvents.toList()
+        if (store.demoModeEnabled) demoSession.pendingEvents else liveFeedState.currentEvents
 
     private fun pushStateToWebView() {
         if (!webViewReady) return
@@ -495,7 +521,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 withContext(Dispatchers.IO) {
                     activeGate.submitDecision(profile.endpoint, req)
                 }
-                liveEvents.removeAll { it.id == event.id }
+                liveFeedState.removeEvent(event.id)
                 pushStateToWebView()
                 Toast.makeText(
                     this@MainActivity,
@@ -589,18 +615,32 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     override fun onUnpairProfile(endpoint: String) {
-        val profile = store.getProfile(endpoint)
+        if (store.demoModeEnabled) {
+            Toast.makeText(this, "Disable Demo Mode before unpairing a live endpoint.", Toast.LENGTH_SHORT).show()
+            return
+        }
         val activePairing = sessionRouter.activePairingClient()
         scope.launch(Dispatchers.IO) {
-            if (profile?.deviceId != null) {
-                runCatching { activePairing.revokeDevice(endpoint, profile.deviceId) }
-            }
+            val result = unpairSafely(
+                endpoint = endpoint,
+                store = store,
+                pairingClient = activePairing,
+                keyStoreProvider = keyStoreProvider
+            )
             withContext(Dispatchers.Main) {
-                if (profile != null) {
-                    runCatching { keyStoreForProfile(profile).deleteKey() }
+                when (result) {
+                    is UnpairResult.Success -> {
+                        Toast.makeText(this@MainActivity, "Unpaired successfully.", Toast.LENGTH_SHORT).show()
+                        refreshMode()
+                    }
+                    is UnpairResult.Failed -> {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Unpair failed — server did not revoke device (${result.error.message}). Local key kept; please retry.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                 }
-                store.removeProfile(endpoint)
-                refreshMode()
             }
         }
     }
