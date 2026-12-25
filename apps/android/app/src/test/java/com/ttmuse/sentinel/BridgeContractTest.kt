@@ -2,10 +2,15 @@ package com.ttmuse.sentinel
 
 import com.ttmuse.sentinel.bridge.BridgeAction
 import com.ttmuse.sentinel.bridge.BridgeError
+import com.ttmuse.sentinel.bridge.OpenEventBridgeRequest
 import com.ttmuse.sentinel.bridge.SentinelBridge
+import com.ttmuse.sentinel.bridge.SentinelBridgeDelegate
+import com.ttmuse.sentinel.bridge.SignDecisionBridgeRequest
+import com.ttmuse.sentinel.bridge.WebViewOriginAllowlist
 import com.ttmuse.sentinel.model.DecisionKind
 import com.ttmuse.sentinel.model.ThemeID
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -47,5 +52,39 @@ class BridgeContractTest {
         val js = SentinelBridge.applyThemeJavaScript(ThemeID.STYLE_B)
         assertTrue(js.contains("\"style-b\""))
         assertTrue(js.contains("applyTheme"))
+    }
+
+    @Test
+    fun webViewOriginAllowlistAllowsOnlyPlaceholderAssetOrPairedOrigin() {
+        val paired = "https://gate.example.com"
+        assertTrue(WebViewOriginAllowlist.isAllowedUrl(WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL, null))
+        assertTrue(WebViewOriginAllowlist.isAllowedUrl(WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL + "#cards", paired))
+        assertTrue(WebViewOriginAllowlist.isAllowedUrl("https://gate.example.com/cards", paired))
+        assertTrue(WebViewOriginAllowlist.isAllowedUrl("https://gate.example.com:443/ui", paired))
+
+        assertFalse(WebViewOriginAllowlist.isAllowedUrl("file:///android_asset/other.html", paired))
+        assertFalse(WebViewOriginAllowlist.isAllowedUrl("file:///etc/passwd", paired))
+        assertFalse(WebViewOriginAllowlist.isAllowedUrl("https://evil.example/cards", paired))
+        assertFalse(WebViewOriginAllowlist.isAllowedUrl("http://gate.example.com/cards", paired))
+        assertFalse(WebViewOriginAllowlist.isAllowedUrl("https://gate.example.com:9443/cards", paired))
+        assertFalse(WebViewOriginAllowlist.isAllowedUrl("javascript:alert(1)", paired))
+        assertFalse(WebViewOriginAllowlist.isAllowedUrl("data:text/html,hi", paired))
+        assertFalse(WebViewOriginAllowlist.isAllowedUrl(null, paired))
+        assertFalse(WebViewOriginAllowlist.isAllowedUrl("", paired))
+    }
+
+    @Test
+    fun bridgeRejectsDispatchWhenOriginIsNotAllowed() {
+        var rejectedError: BridgeError? = null
+        var signed = false
+        val delegate = object : SentinelBridgeDelegate {
+            override fun onSignDecision(request: SignDecisionBridgeRequest) { signed = true }
+            override fun onOpenEvent(request: OpenEventBridgeRequest) {}
+            override fun onRejected(error: BridgeError, method: String) { rejectedError = error }
+        }
+        val bridge = SentinelBridge(delegate = delegate, isOriginAllowed = { false })
+        bridge.jsInterface.signDecision("""{"eventId":"evt_1","decision":"approve"}""")
+        assertFalse(signed)
+        assertTrue(rejectedError is BridgeError.DisallowedOrigin)
     }
 }

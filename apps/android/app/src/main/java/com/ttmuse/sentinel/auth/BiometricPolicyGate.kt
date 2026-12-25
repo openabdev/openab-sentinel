@@ -28,6 +28,13 @@ interface BiometricAuthenticator {
  * - `deny` NEVER prompts biometrics at any tier (returns Allowed(verified = false)).
  * - When policy requires biometrics for `approve` and biometrics are unavailable,
  *   this gate FAILS CLOSED (never silently approves).
+ *
+ * Security trade-off (v1): Biometrics are enforced as a UI-layer gate via
+ * `BiometricPrompt` without a `CryptoObject` / `setUserAuthenticationRequired(true)`
+ * binding on the Android Keystore key. This is an accepted v1 trade-off so a single
+ * enrolled EC P-256 key can serve #130's dynamic 4-tier policy (where `deny` never
+ * prompts and `approve` prompts conditionally by risk tier). Hardware-bound
+ * `CryptoObject` signing can be evaluated as a future hardening enhancement.
  */
 class BiometricPolicyGate(
     private val authenticator: BiometricAuthenticator

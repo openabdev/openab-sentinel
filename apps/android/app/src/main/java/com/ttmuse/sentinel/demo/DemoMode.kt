@@ -9,8 +9,15 @@ import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
 import com.ttmuse.sentinel.model.ScanSummary
 import com.ttmuse.sentinel.model.SignedDecisionRequest
+import com.ttmuse.sentinel.crypto.KeyStoreProvider
+import com.ttmuse.sentinel.net.EventFeedTransport
+import com.ttmuse.sentinel.net.GateClient
 import com.ttmuse.sentinel.net.HttpResponse
 import com.ttmuse.sentinel.net.HttpTransport
+import com.ttmuse.sentinel.net.PairingClient
+import com.ttmuse.sentinel.store.ProfileStore
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import java.time.Duration
 import java.time.Instant
 import java.util.Base64
@@ -23,7 +30,7 @@ class DemoNetworkDisabledException :
  * Strictly offline transport used in Demo Mode.
  * Any attempted HTTP call increments [attemptCount] and throws [DemoNetworkDisabledException].
  */
-class DemoTransport : HttpTransport {
+class DemoTransport : HttpTransport, EventFeedTransport {
     @Volatile
     var attemptCount: Int = 0
         private set
@@ -39,6 +46,11 @@ class DemoTransport : HttpTransport {
     }
 
     override fun delete(url: String, headers: Map<String, String>): HttpResponse {
+        attemptCount += 1
+        throw DemoNetworkDisabledException()
+    }
+
+    override fun openWebSocket(url: String, listener: WebSocketListener): WebSocket {
         attemptCount += 1
         throw DemoNetworkDisabledException()
     }
@@ -172,4 +184,38 @@ class DemoSession(
         _events.addAll(DemoFixtures.events(now))
         _decisions.clear()
     }
+}
+
+/**
+ * Single mode-gated transport/client router guaranteeing zero real HTTP or WebSocket
+ * egress while Demo Mode is active. Switching Demo ON -> OFF -> ON routes all calls
+ * dynamically through either [demoTransport] or the live transports.
+ */
+class SentinelSessionRouter(
+    private val store: ProfileStore,
+    private val liveHttpTransport: HttpTransport,
+    private val liveFeedTransport: EventFeedTransport,
+    private val keyStoreProvider: KeyStoreProvider,
+    val demoTransport: DemoTransport = DemoTransport(),
+    private val allowSimulatedKey: Boolean = false,
+    private val allowDebugLoopbackHttp: Boolean = false
+) {
+    fun isDemoActive(): Boolean = store.demoModeEnabled
+
+    fun activeHttpTransport(): HttpTransport =
+        if (isDemoActive()) demoTransport else liveHttpTransport
+
+    fun activeFeedTransport(): EventFeedTransport =
+        if (isDemoActive()) demoTransport else liveFeedTransport
+
+    fun activeGateClient(): GateClient =
+        GateClient(activeHttpTransport(), allowDebugLoopbackHttp = allowDebugLoopbackHttp)
+
+    fun activePairingClient(): PairingClient =
+        PairingClient(
+            transport = activeHttpTransport(),
+            keyStoreProvider = keyStoreProvider,
+            allowSimulatedKey = allowSimulatedKey,
+            allowDebugLoopbackHttp = allowDebugLoopbackHttp
+        )
 }

@@ -13,17 +13,35 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
 /**
+ * WebSocket transport abstraction so Demo Mode and tests can enforce zero real egress
+ * on the event stream path as well as HTTP calls.
+ */
+interface EventFeedTransport {
+    fun openWebSocket(url: String, listener: WebSocketListener): WebSocket
+}
+
+class OkHttpFeedTransport(
+    private val client: OkHttpClient
+) : EventFeedTransport {
+    override fun openWebSocket(url: String, listener: WebSocketListener): WebSocket {
+        val req = Request.Builder().url(url).build()
+        return client.newWebSocket(req, listener)
+    }
+}
+
+/**
  * WebSocket event feed client for `/api/v1/events/stream?since=<cursor>`.
  * Tracks the highest seen event cursor for reconnect catch-up and handles
  * server `{"type":"resync",...}` notifications.
  */
 class EventFeedSocket(
-    private val client: OkHttpClient,
+    private val feedTransport: EventFeedTransport,
     private val baseUrl: String,
     initialCursor: Long = 0L,
     private val onEvent: (GateEvent) -> Unit,
     private val onResyncRequested: (lastCursor: Long) -> Unit,
-    private val onStateChange: (connected: Boolean) -> Unit = {}
+    private val onStateChange: (connected: Boolean) -> Unit = {},
+    private val onTransportError: (Throwable) -> Unit = {}
 ) {
     @Volatile
     var lastCursor: Long = initialCursor
@@ -66,8 +84,7 @@ class EventFeedSocket(
     private fun openSocket() {
         if (stopped) return
         val wsUrl = UrlNormalizer.buildEventsStreamUrl(baseUrl, lastCursor)
-        val req = Request.Builder().url(wsUrl).build()
-        socket = client.newWebSocket(req, object : WebSocketListener() {
+        val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 reconnectAttempt = 0
                 onStateChange(true)
@@ -97,7 +114,14 @@ class EventFeedSocket(
                 onStateChange(false)
                 if (!stopped) scheduleReconnect()
             }
-        })
+        }
+        socket = try {
+            feedTransport.openWebSocket(wsUrl, listener)
+        } catch (t: Throwable) {
+            onStateChange(false)
+            onTransportError(t)
+            null
+        }
     }
 
     private fun scheduleReconnect() {

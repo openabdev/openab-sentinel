@@ -330,6 +330,7 @@ data class EndpointProfile(
     val rpName: String? = null,
     val deviceId: String? = null,
     val keyId: String? = null,
+    val keyAlias: String? = null,
     val tailnetIdentity: String? = null,
     val lastCursor: Long = 0L,
     val wellKnown: WellKnownConfig? = null
@@ -343,6 +344,7 @@ data class EndpointProfile(
         .put("rp_name", rpName ?: JSONObject.NULL)
         .put("device_id", deviceId ?: JSONObject.NULL)
         .put("key_id", keyId ?: JSONObject.NULL)
+        .put("key_alias", keyAlias ?: JSONObject.NULL)
         .put("tailnet_identity", tailnetIdentity ?: JSONObject.NULL)
         .put("last_cursor", lastCursor)
         .put("well_known", wellKnown?.toJson() ?: JSONObject.NULL)
@@ -354,6 +356,7 @@ data class EndpointProfile(
             rpName = if (obj.isNull("rp_name")) null else obj.optString("rp_name"),
             deviceId = if (obj.isNull("device_id")) null else obj.optString("device_id"),
             keyId = if (obj.isNull("key_id")) null else obj.optString("key_id"),
+            keyAlias = if (!obj.has("key_alias") || obj.isNull("key_alias")) null else obj.optString("key_alias").takeIf { it.isNotBlank() },
             tailnetIdentity = if (obj.isNull("tailnet_identity")) null else obj.optString("tailnet_identity"),
             lastCursor = obj.optLong("last_cursor", 0L),
             wellKnown = obj.optJSONObject("well_known")?.let { WellKnownConfig.fromJson(it) }

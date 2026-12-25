@@ -5,6 +5,7 @@ import com.ttmuse.sentinel.model.DecisionKind
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.ThemeID
 import org.json.JSONObject
+import java.net.URI
 
 data class SignDecisionBridgeRequest(val eventId: String, val decision: DecisionKind)
 data class OpenEventBridgeRequest(val id: String)
@@ -19,6 +20,48 @@ sealed class BridgeError(message: String) : Exception(message) {
     class InvalidPayload(detail: String) : BridgeError(detail)
     class EmptyIdentifier(field: String) : BridgeError("Empty identifier: $field")
     class UnexpectedFields(fields: Set<String>) : BridgeError("Unexpected fields: $fields")
+    class DisallowedOrigin(reason: String) : BridgeError("Bridge call rejected: $reason")
+}
+
+/**
+ * Strict URL/origin allowlist for WebView navigation and JS bridge calls.
+ * Only the bundled placeholder asset and the actively paired daemon origin are permitted.
+ */
+object WebViewOriginAllowlist {
+    const val PLACEHOLDER_ASSET_URL = "file:///android_asset/placeholder-card.html"
+
+    fun isAllowedUrl(url: String?, allowedPairedOrigin: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val trimmed = url.trim()
+        if (trimmed == PLACEHOLDER_ASSET_URL ||
+            trimmed.startsWith("$PLACEHOLDER_ASSET_URL?") ||
+            trimmed.startsWith("$PLACEHOLDER_ASSET_URL#")
+        ) {
+            return true
+        }
+        val expectedOrigin = allowedPairedOrigin?.let { extractOrigin(it) } ?: return false
+        val actualOrigin = extractOrigin(trimmed) ?: return false
+        return actualOrigin == expectedOrigin
+    }
+
+    internal fun extractOrigin(rawUrl: String): String? {
+        return try {
+            val uri = URI(rawUrl.trim())
+            val scheme = uri.scheme?.lowercase() ?: return null
+            if (scheme != "https" && scheme != "http") return null
+            val host = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+            val port = when {
+                uri.port != -1 -> uri.port
+                scheme == "https" -> 443
+                scheme == "http" -> 80
+                else -> -1
+            }
+            val formattedHost = if (host.contains(":") && !host.startsWith("[")) "[$host]" else host
+            "$scheme://$formattedHost:$port"
+        } catch (_: Exception) {
+            null
+        }
+    }
 }
 
 interface SentinelBridgeDelegate {
@@ -34,7 +77,8 @@ interface SentinelBridgeDelegate {
  * - Zero key material, tokens, or credentials are ever exposed to JS.
  */
 class SentinelBridge(
-    private val delegate: SentinelBridgeDelegate
+    private val delegate: SentinelBridgeDelegate,
+    private val isOriginAllowed: () -> Boolean = { false }
 ) {
     companion object {
         const val JS_OBJECT_NAME = "SentinelNative"
@@ -149,6 +193,10 @@ class SentinelBridge(
     }
 
     private fun dispatch(method: String, payloadJson: String) {
+        if (!isOriginAllowed()) {
+            delegate.onRejected(BridgeError.DisallowedOrigin("disallowed WebView origin"), method)
+            return
+        }
         try {
             when (val action = parse(method, payloadJson)) {
                 is BridgeAction.SignDecision -> delegate.onSignDecision(action.request)

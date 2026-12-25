@@ -45,11 +45,13 @@ class InMemoryPreferencesStore : PreferencesStore {
 
 /**
  * Manages user settings and endpoint-keyed profiles.
- * Real profiles are strictly separated from Demo Mode state.
+ * Real profiles are stored in [PREFS_REAL], strictly separated from Demo Mode
+ * state stored in [PREFS_DEMO].
  */
 class ProfileStore(
     private val prefs: PreferencesStore,
-    private val allowDebugLoopbackHttp: Boolean = false
+    private val allowDebugLoopbackHttp: Boolean = false,
+    private val demoPrefs: PreferencesStore = prefs
 ) {
     companion object {
         const val PREFS_REAL = "com.ttmuse.sentinel.prefs"
@@ -63,13 +65,15 @@ class ProfileStore(
         private const val KEY_APP_ICON = "app_icon_choice"
         private const val KEY_DEMO_MODE = "demo_mode_enabled"
 
-        fun fromContext(context: Context): ProfileStore =
-            ProfileStore(SharedPreferencesStore(context.getSharedPreferences(PREFS_REAL, Context.MODE_PRIVATE)))
+        fun fromContext(context: Context): ProfileStore = ProfileStore(
+            prefs = SharedPreferencesStore(context.getSharedPreferences(PREFS_REAL, Context.MODE_PRIVATE)),
+            demoPrefs = SharedPreferencesStore(context.getSharedPreferences(PREFS_DEMO, Context.MODE_PRIVATE))
+        )
     }
 
     var demoModeEnabled: Boolean
-        get() = prefs.getBoolean(KEY_DEMO_MODE, false)
-        set(value) = prefs.putBoolean(KEY_DEMO_MODE, value)
+        get() = demoPrefs.getBoolean(KEY_DEMO_MODE, false)
+        set(value) = demoPrefs.putBoolean(KEY_DEMO_MODE, value)
 
     var themeId: ThemeID
         get() = ThemeID.fromWire(prefs.getString(KEY_THEME))

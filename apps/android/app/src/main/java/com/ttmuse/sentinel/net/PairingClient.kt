@@ -2,7 +2,9 @@ package com.ttmuse.sentinel.net
 
 import com.ttmuse.sentinel.crypto.CanonicalPayloads
 import com.ttmuse.sentinel.crypto.DeviceKeyInfo
-import com.ttmuse.sentinel.crypto.DeviceKeyStoring
+import com.ttmuse.sentinel.crypto.KeyAliasPolicy
+import com.ttmuse.sentinel.crypto.KeyStoreError
+import com.ttmuse.sentinel.crypto.KeyStoreProvider
 import com.ttmuse.sentinel.model.EnrolledDeviceProfile
 import com.ttmuse.sentinel.model.PairingOptionsResponse
 import org.json.JSONObject
@@ -14,7 +16,8 @@ data class PairingResult(
     val profile: EnrolledDeviceProfile,
     val rpId: String,
     val rpName: String,
-    val keyInfo: DeviceKeyInfo
+    val keyInfo: DeviceKeyInfo,
+    val keyAlias: String
 )
 
 interface PairingClientProtocol {
@@ -25,13 +28,19 @@ interface PairingClientProtocol {
 /**
  * Live pairing client implementing the frozen `libnearpush` flow:
  * 1. `POST /api/v1/pairing/options`
- * 2. Generate non-exportable EC P-256 device key (StrongBox preferred, TEE fallback)
- * 3. Sign `sentinel-gate-pairing-v1` PoP preimage
- * 4. `POST /api/v1/pairing/complete` (201 Created) and verify echoed enrollment fields
+ * 2. Generate a fresh non-exportable EC P-256 candidate key under a pending alias
+ *    (so any existing working key for this endpoint is NEVER overwritten until
+ *    `/api/v1/pairing/complete` accepts the new enrollment)
+ * 3. Enforce hardware-backed key requirement (fail closed before `/pairing/complete`
+ *    unless explicitly opted into debug-only simulated mode)
+ * 4. Sign `sentinel-gate-pairing-v1` PoP preimage
+ * 5. `POST /api/v1/pairing/complete` (201 Created) and verify echoed enrollment fields
+ * 6. On any error/rejection, delete ONLY the candidate alias.
  */
 class PairingClient(
     private val transport: HttpTransport,
-    private val keyStore: DeviceKeyStoring,
+    private val keyStoreProvider: KeyStoreProvider,
+    private val allowSimulatedKey: Boolean = false,
     private val allowDebugLoopbackHttp: Boolean = false
 ) : PairingClientProtocol {
 
@@ -40,6 +49,10 @@ class PairingClient(
         deviceName: String?,
         simulated: Boolean
     ): PairingResult {
+        if (simulated && !allowSimulatedKey) {
+            throw IllegalStateException("Simulated pairing is disabled in production builds.")
+        }
+
         val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
         val optionsUrl = UrlNormalizer.buildUrl(baseUrl, "/api/v1/pairing/options")
         val optionsBody = JSONObject().apply {
@@ -56,8 +69,28 @@ class PairingClient(
         requireNonEmpty("tailnet_identity", options.tailnetIdentity)
 
         val deviceId = "android-${UUID.randomUUID().toString().lowercase()}"
-        val keyInfo = keyStore.enrollNewKey()
+        val candidateAlias = KeyAliasPolicy.candidateAliasForEndpoint(
+            normalizedEndpoint = baseUrl,
+            nonce = UUID.randomUUID().toString()
+        )
+        val candidateKeyStore = keyStoreProvider.forAlias(candidateAlias)
+        val keyInfo = candidateKeyStore.enrollNewKey()
         try {
+            // Production pairing MUST fail closed on software/unknown/unavailable keys
+            // BEFORE calling /api/v1/pairing/complete.
+            val useSimulated = if (keyInfo.isProductionHardware) {
+                simulated
+            } else {
+                if (simulated && allowSimulatedKey) {
+                    true
+                } else {
+                    throw KeyStoreError.HardwareKeyRequired(
+                        keySource = keyInfo.keySource,
+                        label = keyInfo.securityLevelLabel
+                    )
+                }
+            }
+
             val preimage = CanonicalPayloads.buildPairingPreimage(
                 rpId = options.rpId,
                 tailnetIdentity = options.tailnetIdentity,
@@ -65,7 +98,7 @@ class PairingClient(
                 keyId = keyInfo.keyId,
                 challenge = options.challenge
             )
-            val sigDer = keyStore.sign(preimage)
+            val sigDer = candidateKeyStore.sign(preimage)
             val sigB64 = Base64.getEncoder().encodeToString(sigDer)
 
             val completeUrl = UrlNormalizer.buildUrl(baseUrl, "/api/v1/pairing/complete")
@@ -75,7 +108,7 @@ class PairingClient(
                 .put("public_key_x963_b64", keyInfo.publicKeyX963B64)
                 .put("challenge", options.challenge)
                 .put("challenge_signature_der_b64", sigB64)
-                .put("simulated", simulated)
+                .put("simulated", useSimulated)
                 .toString()
 
             val completeResp = transport.postJson(completeUrl, completeBody)
@@ -104,10 +137,11 @@ class PairingClient(
                 profile = profile,
                 rpId = options.rpId,
                 rpName = options.rpName,
-                keyInfo = keyInfo
+                keyInfo = keyInfo,
+                keyAlias = candidateAlias
             )
         } catch (e: Exception) {
-            runCatching { keyStore.deleteKey() }
+            runCatching { candidateKeyStore.deleteKey() }
             throw e
         }
     }
