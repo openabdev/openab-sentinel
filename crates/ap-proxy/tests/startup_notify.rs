@@ -2,11 +2,13 @@
 //! alongside APNs wiring must not panic in `PtApp::set_notifier` (`Arc::get_mut` ordering).
 
 use std::fs;
-use std::io::Write;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 struct TempDir(PathBuf);
@@ -43,10 +45,10 @@ fn passthrough_startup_with_notify_and_apns_wiring_does_not_panic() {
     let token_path = tmp.0.join("notify-token");
     {
         let mut f = fs::File::create(&token_path).expect("create token file");
-        f.write_all(b"123456:TESTTOKEN\n").expect("write token file");
+        f.write_all(b"123456:TESTTOKEN\n")
+            .expect("write token file");
     }
-    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600))
-        .expect("chmod token file");
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token file");
 
     let proxy_addr = free_loopback_addr();
     let approval_addr = free_loopback_addr();
@@ -93,48 +95,88 @@ approval_url_base = "https://approve.example.test"
     let policy_path = tmp.0.join("policy.toml");
     fs::write(&policy_path, policy).expect("write policy");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_auth-proxy"))
-        .arg("--config")
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_auth-proxy"));
+    cmd.arg("--config")
         .arg(&policy_path)
-        .env_remove("SENTINEL_APNS_MODE")
-        .env_remove("SENTINEL_APNS_LISTEN")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn auth-proxy");
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut ready = false;
-    while Instant::now() < deadline {
-        if let Some(status) = child.try_wait().expect("try_wait auth-proxy") {
-            let output = child.wait_with_output().expect("collect output");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            panic!("auth-proxy exited early with {status}: {stderr}");
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("SENTINEL_APNS_") {
+            cmd.env_remove(key);
         }
-        if TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(100)).is_ok()
-            && TcpStream::connect_timeout(&approval_addr, Duration::from_millis(100)).is_ok()
-        {
-            ready = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
     }
+
+    let mut child = cmd.spawn().expect("spawn auth-proxy");
+    let stderr_pipe = child.stderr.take().expect("stderr piped");
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    let stderr_buf_reader = Arc::clone(&stderr_buf);
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let stderr_thread = std::thread::spawn(move || {
+        let mut sent_ready = false;
+        let reader = BufReader::new(stderr_pipe);
+        for line in reader.lines() {
+            match line {
+                Ok(line) => {
+                    let is_ready = line.contains("auth-proxy: listening");
+                    if let Ok(mut buf) = stderr_buf_reader.lock() {
+                        buf.push_str(&line);
+                        buf.push('\n');
+                    }
+                    if is_ready && !sent_ready {
+                        sent_ready = true;
+                        let _ = ready_tx.send(true);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if !sent_ready {
+            let _ = ready_tx.send(false);
+        }
+    });
+
+    let ready = ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or(false);
 
     let _ = Command::new("kill")
         .arg("-TERM")
         .arg(child.id().to_string())
         .status();
-    let output = child.wait_with_output().expect("wait auth-proxy");
-    let stderr = String::from_utf8_lossy(&output.stderr);
 
-    assert!(ready, "auth-proxy did not become ready in time; stderr={stderr}");
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    let mut exit_status = None;
+    let mut killed = false;
+    while Instant::now() < wait_deadline {
+        if let Some(status) = child.try_wait().expect("try_wait auth-proxy") {
+            exit_status = Some(status);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if exit_status.is_none() {
+        killed = true;
+        let _ = child.kill();
+        exit_status = Some(child.wait().expect("wait auth-proxy after SIGKILL"));
+    }
+
+    let _ = stderr_thread.join();
+    let stderr = stderr_buf.lock().map(|b| b.clone()).unwrap_or_default();
+
+    assert!(
+        ready,
+        "auth-proxy did not log `auth-proxy: listening` in time; status={exit_status:?}; stderr={stderr}"
+    );
+    assert!(
+        !killed,
+        "auth-proxy did not exit within timeout after SIGTERM (escalated to SIGKILL); stderr={stderr}"
+    );
     assert!(
         !stderr.contains("panic"),
         "auth-proxy panicked on startup: {stderr}"
     );
     assert!(
-        output.status.success(),
-        "expected clean SIGTERM exit, got {:?}; stderr={stderr}",
-        output.status
+        exit_status.is_some_and(|s| s.success()),
+        "expected clean SIGTERM exit, got {exit_status:?}; stderr={stderr}"
     );
 }
