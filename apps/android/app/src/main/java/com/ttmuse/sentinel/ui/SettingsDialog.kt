@@ -21,6 +21,7 @@ import com.ttmuse.sentinel.model.BiometricPolicy
 import com.ttmuse.sentinel.model.EndpointProfile
 import com.ttmuse.sentinel.model.ThemeID
 import com.ttmuse.sentinel.store.ProfileStore
+import com.ttmuse.sentinel.store.UnpairResult
 
 /**
  * Immutable UI snapshot for the Endpoint Profiles and Keystore Diagnostics sections
@@ -31,16 +32,18 @@ data class SettingsProfileUiState(
     val activeEndpoint: String?,
     val keyInfo: DeviceKeyInfo?,
     val unpairingEndpoints: Set<String> = emptySet(),
-    val unpairError: String? = null
+    val unpairErrorsByEndpoint: Map<String, String> = emptyMap()
 ) {
     val isEmpty: Boolean get() = profiles.isEmpty()
 
     fun isUnpairing(endpoint: String): Boolean = endpoint in unpairingEndpoints
 
+    fun errorFor(endpoint: String): String? = unpairErrorsByEndpoint[endpoint]
+
     fun withUnpairStarted(endpoint: String): SettingsProfileUiState =
         copy(
             unpairingEndpoints = unpairingEndpoints + endpoint,
-            unpairError = null
+            unpairErrorsByEndpoint = unpairErrorsByEndpoint - endpoint
         )
 
     fun withUnpairSucceeded(
@@ -54,13 +57,13 @@ data class SettingsProfileUiState(
             activeEndpoint = newActiveEndpoint,
             keyInfo = newKeyInfo,
             unpairingEndpoints = unpairingEndpoints - unpairedEndpoint,
-            unpairError = null
+            unpairErrorsByEndpoint = unpairErrorsByEndpoint - unpairedEndpoint
         )
 
     fun withUnpairFailed(endpoint: String, message: String): SettingsProfileUiState =
         copy(
             unpairingEndpoints = unpairingEndpoints - endpoint,
-            unpairError = message
+            unpairErrorsByEndpoint = unpairErrorsByEndpoint + (endpoint to message)
         )
 
     fun formatKeyDiagnostics(): String =
@@ -70,6 +73,108 @@ data class SettingsProfileUiState(
         } else {
             "No hardware device key enrolled yet."
         }
+}
+
+/**
+ * Session-scoped coordinator that owns in-flight unpair tracking and per-endpoint
+ * error messages independently of the [SettingsDialog] lifecycle.
+ *
+ * Ensures duplicate `revokeDevice` calls cannot be launched for the same endpoint
+ * even if the user dismisses and reopens Settings while revocation is in flight (#185).
+ */
+class UnpairCoordinator {
+    companion object {
+        const val DEMO_MODE_UNPAIR_MESSAGE =
+            "Disable Demo Mode before unpairing a live endpoint."
+
+        fun formatFailureMessage(error: Throwable): String =
+            "Unpair failed — server did not revoke device (${error.message}). Local key kept; please retry."
+    }
+
+    private val _inFlightEndpoints = mutableSetOf<String>()
+    private val _errorsByEndpoint = mutableMapOf<String, String>()
+
+    @get:Synchronized
+    val inFlightEndpoints: Set<String>
+        get() = _inFlightEndpoints.toSet()
+
+    @get:Synchronized
+    val errorsByEndpoint: Map<String, String>
+        get() = _errorsByEndpoint.toMap()
+
+    @Synchronized
+    fun isUnpairing(endpoint: String): Boolean = endpoint in _inFlightEndpoints
+
+    @Synchronized
+    fun tryStart(endpoint: String): Boolean {
+        if (!_inFlightEndpoints.add(endpoint)) return false
+        _errorsByEndpoint.remove(endpoint)
+        return true
+    }
+
+    @Synchronized
+    fun recordSuccess(endpoint: String) {
+        _inFlightEndpoints.remove(endpoint)
+        _errorsByEndpoint.remove(endpoint)
+    }
+
+    @Synchronized
+    fun recordFailure(endpoint: String, message: String) {
+        _inFlightEndpoints.remove(endpoint)
+        _errorsByEndpoint[endpoint] = message
+    }
+
+    @Synchronized
+    fun buildState(
+        profiles: List<EndpointProfile>,
+        activeEndpoint: String?,
+        keyInfo: DeviceKeyInfo?
+    ): SettingsProfileUiState = SettingsProfileUiState(
+        profiles = profiles,
+        activeEndpoint = activeEndpoint,
+        keyInfo = keyInfo,
+        unpairingEndpoints = _inFlightEndpoints.toSet(),
+        unpairErrorsByEndpoint = _errorsByEndpoint.toMap()
+    )
+
+    /**
+     * Guards and executes an async unpair request.
+     *
+     * Returns `false` immediately without invoking [runUnpair] if Demo Mode is enabled
+     * or if a revocation for [endpoint] is already in flight.
+     */
+    suspend fun unpair(
+        endpoint: String,
+        isDemoMode: Boolean,
+        runUnpair: suspend () -> UnpairResult,
+        onStarted: () -> Unit = {},
+        onFinished: (UnpairResult, String?) -> Unit = { _, _ -> },
+        onDemoBlocked: (String) -> Unit = {}
+    ): Boolean {
+        if (isDemoMode) {
+            recordFailure(endpoint, DEMO_MODE_UNPAIR_MESSAGE)
+            onDemoBlocked(DEMO_MODE_UNPAIR_MESSAGE)
+            return false
+        }
+        if (!tryStart(endpoint)) {
+            return false
+        }
+        onStarted()
+        val result = runUnpair()
+        val errorMessage = when (result) {
+            is UnpairResult.Success -> {
+                recordSuccess(endpoint)
+                null
+            }
+            is UnpairResult.Failed -> {
+                val msg = formatFailureMessage(result.error)
+                recordFailure(endpoint, msg)
+                msg
+            }
+        }
+        onFinished(result, errorMessage)
+        return true
+    }
 }
 
 object SettingsDialog {
@@ -92,6 +197,7 @@ object SettingsDialog {
     class Handle internal constructor(
         private val renderProfileState: (SettingsProfileUiState) -> Unit,
         private val isShowingProvider: () -> Boolean,
+        private val dismissAction: () -> Unit,
         initialState: SettingsProfileUiState
     ) {
         var state: SettingsProfileUiState = initialState
@@ -103,6 +209,12 @@ object SettingsDialog {
                 renderProfileState(next)
             }
         }
+
+        fun dismiss() {
+            if (isShowingProvider()) {
+                dismissAction()
+            }
+        }
     }
 
     fun show(
@@ -110,7 +222,9 @@ object SettingsDialog {
         store: ProfileStore,
         keyInfo: DeviceKeyInfo?,
         listener: Listener,
-        onDismiss: () -> Unit = {}
+        initialUnpairingEndpoints: Set<String> = emptySet(),
+        initialUnpairErrors: Map<String, String> = emptyMap(),
+        onDismiss: (Handle) -> Unit = {}
     ): Handle {
         val density = context.resources.displayMetrics.density
         val pad = (16 * density).toInt()
@@ -256,20 +370,14 @@ object SettingsDialog {
         val initialState = SettingsProfileUiState(
             profiles = store.listProfiles(),
             activeEndpoint = store.activeEndpoint,
-            keyInfo = keyInfo
+            keyInfo = keyInfo,
+            unpairingEndpoints = initialUnpairingEndpoints,
+            unpairErrorsByEndpoint = initialUnpairErrors
         )
         lateinit var handle: Handle
 
         val renderProfileState: (SettingsProfileUiState) -> Unit = { state ->
             profilesContainer.removeAllViews()
-            if (!state.unpairError.isNullOrBlank()) {
-                profilesContainer.addView(TextView(context).apply {
-                    text = state.unpairError
-                    textSize = 12f
-                    setTextColor(Color.parseColor("#FCA5A5"))
-                    setPadding(0, 2, 0, 6)
-                })
-            }
             if (state.isEmpty) {
                 profilesContainer.addView(TextView(context).apply {
                     text = "No paired endpoints yet."
@@ -280,6 +388,7 @@ object SettingsDialog {
                 state.profiles.forEach { p ->
                     val activeMark = if (p.endpoint == state.activeEndpoint) " [Active]" else ""
                     val unpairing = state.isUnpairing(p.endpoint)
+                    val rowError = state.errorFor(p.endpoint)
                     profilesContainer.addView(TextView(context).apply {
                         text = "${p.endpoint}$activeMark\nkey: ${p.keyId ?: "none"}  device: ${p.deviceId ?: "none"}"
                         textSize = 12f
@@ -295,13 +404,17 @@ object SettingsDialog {
                     row.addView(Button(context).apply {
                         text = if (unpairing) "Unpairing…" else "Unpair"
                         isEnabled = !unpairing
-                        setOnClickListener {
-                            // Disable immediately to prevent duplicate unpair taps while async revoke runs.
-                            handle.updateProfileState(handle.state.withUnpairStarted(p.endpoint))
-                            listener.onUnpairProfile(p.endpoint)
-                        }
+                        setOnClickListener { listener.onUnpairProfile(p.endpoint) }
                     })
                     profilesContainer.addView(row)
+                    if (!rowError.isNullOrBlank()) {
+                        profilesContainer.addView(TextView(context).apply {
+                            text = rowError
+                            textSize = 12f
+                            setTextColor(Color.parseColor("#FCA5A5"))
+                            setPadding(0, 2, 0, 6)
+                        })
+                    }
                 }
             }
             diagView.text = state.formatKeyDiagnostics()
@@ -310,11 +423,12 @@ object SettingsDialog {
         handle = Handle(
             renderProfileState = renderProfileState,
             isShowingProvider = { dialog.isShowing },
+            dismissAction = { dialog.dismiss() },
             initialState = initialState
         )
         renderProfileState(initialState)
 
-        dialog.setOnDismissListener { onDismiss() }
+        dialog.setOnDismissListener { onDismiss(handle) }
         dialog.show()
         dialog.window?.let { win ->
             WindowInsetsControllerCompat(win, win.decorView).apply {

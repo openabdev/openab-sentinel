@@ -78,6 +78,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private var catchUpJob: Job? = null
     private var resyncJob: Job? = null
     private var eventSocket: EventFeedSocket? = null
+    private val unpairCoordinator = UnpairCoordinator()
     private var settingsDialogHandle: SettingsDialog.Handle? = null
     private var webViewReady = false
 
@@ -127,6 +128,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     override fun onDestroy() {
+        settingsDialogHandle?.dismiss()
         settingsDialogHandle = null
         catchUpJob?.cancel()
         catchUpJob = null
@@ -409,13 +411,29 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             store.getActiveProfile()?.let { keyStoreForProfile(it).peekExistingKeyInfo() }
         }
 
+    private fun refreshOpenSettingsDialog() {
+        settingsDialogHandle?.updateProfileState(
+            unpairCoordinator.buildState(
+                profiles = store.listProfiles(),
+                activeEndpoint = store.activeEndpoint,
+                keyInfo = currentActiveKeyInfo()
+            )
+        )
+    }
+
     private fun openSettings() {
         settingsDialogHandle = SettingsDialog.show(
             context = this,
             store = store,
             keyInfo = currentActiveKeyInfo(),
             listener = this,
-            onDismiss = { settingsDialogHandle = null }
+            initialUnpairingEndpoints = unpairCoordinator.inFlightEndpoints,
+            initialUnpairErrors = unpairCoordinator.errorsByEndpoint,
+            onDismiss = { dismissed ->
+                if (settingsDialogHandle === dismissed) {
+                    settingsDialogHandle = null
+                }
+            }
         )
     }
 
@@ -620,54 +638,47 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     override fun onUnpairProfile(endpoint: String) {
-        if (store.demoModeEnabled) {
-            val msg = "Disable Demo Mode before unpairing a live endpoint."
-            settingsDialogHandle?.let { h ->
-                h.updateProfileState(h.state.withUnpairFailed(endpoint, msg))
-            }
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-            return
-        }
-        settingsDialogHandle?.let { h ->
-            if (!h.state.isUnpairing(endpoint)) {
-                h.updateProfileState(h.state.withUnpairStarted(endpoint))
-            }
-        }
         val activePairing = sessionRouter.activePairingClient()
-        scope.launch(Dispatchers.IO) {
-            val result = unpairSafely(
+        scope.launch(Dispatchers.Main.immediate) {
+            unpairCoordinator.unpair(
                 endpoint = endpoint,
-                store = store,
-                pairingClient = activePairing,
-                keyStoreProvider = keyStoreProvider
-            )
-            withContext(Dispatchers.Main) {
-                when (result) {
-                    is UnpairResult.Success -> {
-                        // Refresh the open Settings dialog immediately so the [Active] row
-                        // and Keystore Diagnostics update without closing/reopening Settings (#185).
-                        settingsDialogHandle?.let { h ->
-                            h.updateProfileState(
-                                h.state.withUnpairSucceeded(
-                                    remainingProfiles = store.listProfiles(),
-                                    newActiveEndpoint = store.activeEndpoint,
-                                    newKeyInfo = currentActiveKeyInfo(),
-                                    unpairedEndpoint = endpoint
-                                )
-                            )
-                        }
-                        Toast.makeText(this@MainActivity, "Unpaired successfully.", Toast.LENGTH_SHORT).show()
-                        refreshMode()
+                isDemoMode = store.demoModeEnabled,
+                onDemoBlocked = { msg ->
+                    refreshOpenSettingsDialog()
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                },
+                onStarted = {
+                    refreshOpenSettingsDialog()
+                },
+                runUnpair = {
+                    withContext(Dispatchers.IO) {
+                        unpairSafely(
+                            endpoint = endpoint,
+                            store = store,
+                            pairingClient = activePairing,
+                            keyStoreProvider = keyStoreProvider
+                        )
                     }
-                    is UnpairResult.Failed -> {
-                        val msg = "Unpair failed — server did not revoke device (${result.error.message}). Local key kept; please retry."
-                        settingsDialogHandle?.let { h ->
-                            h.updateProfileState(h.state.withUnpairFailed(endpoint, msg))
+                },
+                onFinished = { result, errorMessage ->
+                    // Refresh the open Settings dialog immediately so the [Active] row
+                    // and Keystore Diagnostics update without closing/reopening Settings (#185).
+                    refreshOpenSettingsDialog()
+                    when (result) {
+                        is UnpairResult.Success -> {
+                            Toast.makeText(this@MainActivity, "Unpaired successfully.", Toast.LENGTH_SHORT).show()
+                            refreshMode()
                         }
-                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                        is UnpairResult.Failed -> {
+                            Toast.makeText(
+                                this@MainActivity,
+                                errorMessage ?: UnpairCoordinator.formatFailureMessage(result.error),
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                     }
                 }
-            }
+            )
         }
     }
 
