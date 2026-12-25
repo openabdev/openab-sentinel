@@ -525,6 +525,55 @@ a passthrough-only config has no per-UID rules"
     if let Some(d) = durable {
         passthrough::PtApp::set_durable(&mut app, d);
     }
+    // Every `Arc::get_mut(&mut app)` mutation (`set_durable`, `set_enrichment_tokens`,
+    // `set_notifier`, `set_apns`) must complete before any handle to `app` is cloned into
+    // `policy_source()`, `direct_bind_policy_source()`, or spawned tasks.
+    if !enrichment_tokens.is_empty() {
+        passthrough::PtApp::set_enrichment_tokens(&mut app, enrichment_tokens);
+    }
+    // Buttons mode polls Telegram for the owner's presses. The poller is built here and its task
+    // starts below, once the app is shared. Config validation has already required the owner id
+    // and the view base when buttons are on.
+    let mut poller: Option<notify::poll::TelegramPoller> = None;
+    if let Some(n) = notify_cfg {
+        if approval_cfg.is_none() {
+            eprintln!("auth-proxy: [notify] needs an [approval] block to link to");
+            return 2;
+        }
+        let token = match notify::read_secret_file(std::path::Path::new(&n.token_file)) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("auth-proxy: notify token file: {e}");
+                return 2;
+            }
+        };
+        let view_base = if n.buttons {
+            n.view_base_url.as_deref()
+        } else {
+            None
+        };
+        match notify::TelegramNotifier::new(&token, &n.chat_id) {
+            Ok(nt) => passthrough::PtApp::set_notifier(
+                &mut app,
+                Arc::new(nt),
+                &n.approval_url_base,
+                view_base,
+            ),
+            Err(e) => {
+                eprintln!("auth-proxy: cannot build the notifier: {e}");
+                return 2;
+            }
+        }
+        if let Some(owner) = n.owner_chat_id.filter(|_| n.buttons) {
+            match notify::poll::TelegramPoller::new(&token, owner) {
+                Ok(p) => poller = Some(p),
+                Err(e) => {
+                    eprintln!("auth-proxy: cannot build the telegram poller: {e}");
+                    return 2;
+                }
+            }
+        }
+    }
     let apns_store = libnearpush::GateStore::new(libnearpush::GateConfig::new(
         "sentinel.local",
         "Sentinel Gate",
@@ -623,52 +672,6 @@ a passthrough-only config has no per-UID rules"
     } else {
         None
     };
-    if !enrichment_tokens.is_empty() {
-        passthrough::PtApp::set_enrichment_tokens(&mut app, enrichment_tokens);
-    }
-    // Buttons mode polls Telegram for the owner's presses. The poller is built here and its task
-    // starts below, once the app is shared. Config validation has already required the owner id
-    // and the view base when buttons are on.
-    let mut poller: Option<notify::poll::TelegramPoller> = None;
-    if let Some(n) = notify_cfg {
-        if approval_cfg.is_none() {
-            eprintln!("auth-proxy: [notify] needs an [approval] block to link to");
-            return 2;
-        }
-        let token = match notify::read_secret_file(std::path::Path::new(&n.token_file)) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("auth-proxy: notify token file: {e}");
-                return 2;
-            }
-        };
-        let view_base = if n.buttons {
-            n.view_base_url.as_deref()
-        } else {
-            None
-        };
-        match notify::TelegramNotifier::new(&token, &n.chat_id) {
-            Ok(nt) => passthrough::PtApp::set_notifier(
-                &mut app,
-                Arc::new(nt),
-                &n.approval_url_base,
-                view_base,
-            ),
-            Err(e) => {
-                eprintln!("auth-proxy: cannot build the notifier: {e}");
-                return 2;
-            }
-        }
-        if let Some(owner) = n.owner_chat_id.filter(|_| n.buttons) {
-            match notify::poll::TelegramPoller::new(&token, owner) {
-                Ok(p) => poller = Some(p),
-                Err(e) => {
-                    eprintln!("auth-proxy: cannot build the telegram poller: {e}");
-                    return 2;
-                }
-            }
-        }
-    }
     let poll_task =
         poller.map(|p| approval::telegram::spawn(Arc::clone(&app.hold), app.policy_source(), p));
     let limits = listener::public::PublicLimits {
