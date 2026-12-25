@@ -1,0 +1,767 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>Sentinel Gate Cards</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --surface: #171a21;
+    --surface-2: #1f2430;
+    --border: #2a3140;
+    --text: #f3f4f6;
+    --muted: #9ca3af;
+    --accent: #3b82f6;
+    --approve: #16a34a;
+    --reject: #dc2626;
+    --orange: #f59e0b;
+    --red: #ef4444;
+    --green: #22c55e;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0;
+    padding: 8px 12px 6px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", sans-serif;
+    line-height: 1.4;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 12px 14px;
+    margin-bottom: 8px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.28);
+  }
+  .card.risk-orange { border-left: 4px solid var(--orange); }
+  .card.risk-red { border-left: 4px solid var(--red); }
+  .card.risk-none { border-left: 4px solid var(--green); }
+
+  /* Layout switcher driven strictly by themeId (owned by libnearpush) */
+  .header-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .action-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 700;
+    font-size: 13px;
+    padding: 4px 10px;
+    border-radius: 8px;
+    background: rgba(59,130,246,0.18);
+    color: #bfdbfe;
+  }
+  .risk-badge {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 3px 8px;
+    border-radius: 999px;
+  }
+  .risk-badge.orange { background: rgba(245,158,11,0.18); color: #fcd34d; }
+  .risk-badge.red { background: rgba(239,68,68,0.22); color: #fca5a5; }
+  .risk-badge.none { background: rgba(34,197,94,0.18); color: #86efac; }
+
+  /* Style B: Official Sentinel Gate (Near Push-style) */
+  body[data-theme="style-b"] .sg-topbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    margin: 0 0 8px 0;
+  }
+  body[data-theme="style-b"] .sg-brand {
+    letter-spacing: 0.02em;
+    color: #9ca3af;
+  }
+  body[data-theme="style-b"] .caller-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    font-weight: 500;
+    color: #93c5fd;
+  }
+  body[data-theme="style-b"] .caller-icon {
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
+    stroke: currentColor;
+  }
+  body[data-theme="style-b"] .hero-action {
+    font-size: 30px;
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    line-height: 1.1;
+    margin: 0 0 4px 0;
+    color: #fff;
+    text-transform: uppercase;
+  }
+  body[data-theme="style-b"] .hero-repo {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--muted);
+    margin: 0 0 10px 0;
+  }
+  body[data-theme="style-b"] .card-title {
+    font-size: 19px;
+    font-weight: 700;
+    line-height: 1.3;
+    color: #fff;
+    margin: 0 0 6px 0;
+  }
+  body[data-theme="style-b"] .sg-reason {
+    font-size: 13px;
+    color: var(--muted);
+    margin: 0 0 10px 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  body[data-theme="style-b"] .sg-scan {
+    border-top: 1px solid var(--border);
+    padding-top: 8px;
+    margin: 0 0 10px 0;
+  }
+  body[data-theme="style-b"] .sg-scan-heading {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    margin: 0 0 5px 0;
+  }
+  body[data-theme="style-b"] .sg-scan-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  body[data-theme="style-b"] .sg-scan-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 3px 0;
+    font-size: 13px;
+    color: #e5e7eb;
+    border-bottom: 1px solid rgba(42, 49, 64, 0.55);
+  }
+  body[data-theme="style-b"] .sg-scan-item:last-child {
+    border-bottom: none;
+  }
+  body[data-theme="style-b"] .sg-scan-count {
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    color: #d1d5db;
+  }
+  body[data-theme="style-b"] .sg-status {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    font-weight: 600;
+    margin: 0 0 10px 0;
+  }
+  body[data-theme="style-b"] .sg-status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  body[data-theme="style-b"] .sg-status.red { color: #fca5a5; }
+  body[data-theme="style-b"] .sg-status.red .sg-status-dot { background: var(--red); }
+  body[data-theme="style-b"] .sg-status.orange { color: #fcd34d; }
+  body[data-theme="style-b"] .sg-status.orange .sg-status-dot { background: var(--orange); }
+  body[data-theme="style-b"] .sg-status.none { color: #86efac; }
+  body[data-theme="style-b"] .sg-status.none .sg-status-dot { background: var(--green); }
+
+  /* Swipeable card deck */
+  .deck-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    font-size: 10.5px;
+    line-height: 1.2;
+    color: var(--muted);
+    margin: 0 2px 6px 2px;
+    white-space: nowrap;
+  }
+  .card-deck {
+    position: relative;
+    width: 100%;
+    min-height: 0;
+    padding-bottom: 22px;
+  }
+  .card-deck .deck-card {
+    position: relative;
+    margin-bottom: 0;
+    touch-action: pan-y;
+    user-select: none;
+    -webkit-user-select: none;
+    will-change: transform, opacity;
+    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease;
+  }
+  .card-deck .deck-card.is-top {
+    z-index: 3;
+    cursor: grab;
+  }
+  .card-deck .deck-card.is-top.dragging {
+    transition: none;
+    cursor: grabbing;
+  }
+  .card-deck .deck-card.is-next {
+    position: absolute;
+    inset: 0 0 auto 0;
+    z-index: 2;
+    transform: translate3d(0, 12px, 0) scale(0.96);
+    opacity: 0.68;
+    pointer-events: none;
+  }
+  .card-deck .deck-card.is-back {
+    position: absolute;
+    inset: 0 0 auto 0;
+    z-index: 1;
+    transform: translate3d(0, 22px, 0) scale(0.92);
+    opacity: 0.38;
+    pointer-events: none;
+  }
+  .swipe-stamp {
+    position: absolute;
+    top: 18px;
+    padding: 4px 12px;
+    border-radius: 8px;
+    font-size: 16px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    opacity: 0;
+    pointer-events: none;
+    z-index: 10;
+    transition: opacity 0.1s ease;
+  }
+  .swipe-stamp.approve {
+    left: 16px;
+    color: #86efac;
+    border: 2px solid var(--approve);
+    background: rgba(22, 163, 74, 0.22);
+    transform: rotate(-8deg);
+  }
+  .swipe-stamp.reject {
+    right: 16px;
+    color: #fca5a5;
+    border: 2px solid var(--reject);
+    background: rgba(220, 38, 38, 0.22);
+    transform: rotate(8deg);
+  }
+  .swipe-stamp.locked {
+    left: 16px;
+    color: #fcd34d;
+    border: 2px solid var(--orange);
+    background: rgba(245, 158, 11, 0.22);
+    transform: rotate(-4deg);
+  }
+  .swipe-feedback {
+    font-size: 12px;
+    color: #fca5a5;
+    text-align: center;
+    min-height: 0;
+    margin-top: 4px;
+  }
+
+  /* Style A: Title-first */
+  body[data-theme="style-a"] .card {
+    background: linear-gradient(180deg, #1b202b 0%, #151820 100%);
+  }
+  body[data-theme="style-a"] .card-title {
+    font-size: 20px;
+    font-weight: 700;
+    color: #fff;
+    margin: 4px 0 10px 0;
+  }
+  body[data-theme="style-a"] .meta-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  body[data-theme="style-a"] .meta-chip {
+    font-size: 12px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    padding: 4px 8px;
+    border-radius: 8px;
+    color: #d1d5db;
+  }
+
+  /* Style C / D lightweight variants */
+  body[data-theme="style-c"] .card-title { font-size: 16px; font-weight: 600; margin: 6px 0; }
+  body[data-theme="style-d"] .card { padding: 12px; }
+  body[data-theme="style-d"] .card-title { font-size: 15px; font-weight: 600; margin: 4px 0; }
+
+  .meta-line {
+    font-size: 13px;
+    color: var(--muted);
+    margin: 4px 0;
+  }
+  .meta-line strong { color: #e5e7eb; font-weight: 600; }
+  .reason {
+    margin: 10px 0;
+    padding: 10px 12px;
+    background: var(--surface-2);
+    border-radius: 10px;
+    font-size: 13px;
+    color: #e5e7eb;
+  }
+  .scan-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 10px 0 12px 0;
+  }
+  .scan-chip {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: rgba(245,158,11,0.14);
+    color: #fde68a;
+    border: 1px solid rgba(245,158,11,0.28);
+  }
+  .scan-chip.red {
+    background: rgba(239,68,68,0.14);
+    color: #fecaca;
+    border-color: rgba(239,68,68,0.32);
+  }
+  .scan-chip.none {
+    background: rgba(34,197,94,0.14);
+    color: #bbf7d0;
+    border-color: rgba(34,197,94,0.3);
+  }
+  .expiry {
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 12px;
+  }
+  .actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr auto;
+    gap: 8px;
+  }
+  button {
+    appearance: none;
+    border: 0;
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+    color: #fff;
+  }
+  button:active { transform: scale(0.98); opacity: 0.9; }
+  .btn-approve { background: var(--approve); }
+  .btn-reject { background: var(--reject); }
+  .btn-view {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: #e5e7eb;
+    padding: 10px 14px;
+  }
+  .btn-approve:disabled {
+    background: #374151;
+    color: #9ca3af;
+    cursor: not-allowed;
+  }
+  .lock-note {
+    font-size: 11px;
+    color: #fca5a5;
+    margin-bottom: 6px;
+  }
+</style>
+</head>
+<body data-theme="style-b">
+  <div id="cards"></div>
+
+<script>
+  let state = {
+    theme: 'style-b',
+    events: [],
+    swapSwipeDirection: false // false (default): Left=approve (Go), Right=reject (No Go)
+  };
+
+  function escapeHtml(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  // Strictly calls ONLY the 2 allowed native bridge methods.
+  function sendSignDecision(eventId, decision) {
+    window.webkit?.messageHandlers?.signDecision?.postMessage({ eventId, decision });
+  }
+
+  function sendOpenEvent(id) {
+    window.webkit?.messageHandlers?.openEvent?.postMessage({ id });
+  }
+
+  function riskLabel(risk) {
+    if (risk === 'red') return '🔴 紅色鎖定';
+    if (risk === 'orange') return '🟠 橘色警示';
+    return '🟢 無命中';
+  }
+
+  // Deterministic hardcoded category mapping for human-readable Traditional Chinese labels.
+  const SCAN_CATEGORY_LABELS = {
+    node_name: '節點名稱',
+    internal_path: '內部路徑',
+    infra_ip_placeholder: '具體 IP 位址',
+    ip: '具體 IP 位址',
+    storage_config: 'Pod / 儲存配置',
+    credential_pattern: '憑證特徵'
+  };
+
+  function formatScanCategory(category) {
+    if (SCAN_CATEGORY_LABELS[category]) return SCAN_CATEGORY_LABELS[category];
+    return String(category ?? '').replace(/_/g, ' ');
+  }
+
+  function normalizeScanHits(scan) {
+    if (!scan) return [];
+    if (Array.isArray(scan)) return scan;
+    if (scan.hits && typeof scan.hits === 'object') {
+      return Object.keys(scan.hits).sort().map(k => ({ category: k, count: scan.hits[k] }));
+    }
+    return [];
+  }
+
+  function renderScanBadges(event) {
+    const hits = normalizeScanHits(event.scan);
+    if (hits.length === 0) {
+      return '<span class="scan-chip none">無命中</span>';
+    }
+    return hits.map(h => {
+      const cls = event.risk === 'red' ? 'scan-chip red' : 'scan-chip';
+      return `<span class="${cls}">${escapeHtml(formatScanCategory(h.category))} × ${escapeHtml(h.count)}</span>`;
+    }).join('');
+  }
+
+  function renderScanRows(event) {
+    const hits = normalizeScanHits(event.scan);
+    if (hits.length === 0) {
+      return '<li class="sg-scan-item"><span>無命中</span><span class="sg-scan-count">×0</span></li>';
+    }
+    return hits.map(h => `
+      <li class="sg-scan-item">
+        <span>${escapeHtml(formatScanCategory(h.category))}</span>
+        <span class="sg-scan-count">×${escapeHtml(h.count)}</span>
+      </li>
+    `).join('');
+  }
+
+  function riskStatusSentence(risk) {
+    if (risk === 'red') return '命中密集，已升級——核准前須開啟';
+    if (risk === 'orange') return '偵測到敏感項目——建議檢視詳情後決定';
+    return '未偵測到敏感項目';
+  }
+
+  function swipeDirectionMap() {
+    // Default (false): Left = approve (Go), Right = reject (No Go)
+    // Swapped (true):  Right = approve (Go), Left = reject (No Go)
+    return state.swapSwipeDirection
+      ? { left: 'deny', right: 'approve' }
+      : { left: 'approve', right: 'deny' };
+  }
+
+  function renderCard(event, deckClass = 'is-top') {
+    const locked = event.risk === 'red';
+    const dirMap = swipeDirectionMap();
+    const leftIsLocked = locked && dirMap.left === 'approve';
+    const rightIsLocked = locked && dirMap.right === 'approve';
+    const leftClass = leftIsLocked ? 'locked' : dirMap.left;
+    const rightClass = rightIsLocked ? 'locked' : dirMap.right;
+    const leftText = leftIsLocked ? '高風險鎖定' : (dirMap.left === 'approve' ? '✓' : '✗');
+    const rightText = rightIsLocked ? '高風險鎖定' : (dirMap.right === 'approve' ? '✓' : '✗');
+    const stampHtml = `
+      <div class="swipe-stamp ${leftClass}" data-stamp="left">${leftText}</div>
+      <div class="swipe-stamp ${rightClass}" data-stamp="right">${rightText}</div>
+    `;
+    const actionsHtml = `
+      ${locked ? '<div class="lock-note">開啟詳情檢視後可於詳情內核准</div>' : ''}
+      <div class="actions">
+        <button class="btn-approve" ${locked ? 'disabled' : ''} data-action="approve">✓</button>
+        <button class="btn-reject" data-action="deny">✗</button>
+        <button class="btn-view" data-action="view">看詳情</button>
+      </div>
+    `;
+
+    if (state.theme === 'style-a') {
+      // Style A: Title-first layout
+      return `
+        <article class="card deck-card ${deckClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}">
+          ${stampHtml}
+          <div class="header-row">
+            <span class="meta-line" style="margin:0;">標題領銜 · ${escapeHtml(event.id)}</span>
+            <span class="risk-badge ${escapeHtml(event.risk)}">${riskLabel(event.risk)}</span>
+          </div>
+          <div class="card-title">${escapeHtml(event.title)}</div>
+          <div class="meta-strip">
+            <span class="meta-chip">動作：<strong>${escapeHtml(event.action)}</strong></span>
+            <span class="meta-chip">目標：<strong>${escapeHtml(event.target)}</strong></span>
+            <span class="meta-chip">呼叫者：<strong>${escapeHtml(event.caller)}</strong></span>
+          </div>
+          <div class="reason">${escapeHtml(event.reason)}</div>
+          <div class="scan-row">${renderScanBadges(event)}</div>
+          <div class="expiry">逾時自動拒絕：${escapeHtml(event.expiryLabel || event.expiry)}</div>
+          ${actionsHtml}
+        </article>
+      `;
+    }
+
+    // Default Style B: Official Sentinel Gate (Near Push-style) layout
+    const callerSvg = '<svg class="caller-icon" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"></circle><path d="M5 20a7 7 0 0 1 14 0"></path></svg>';
+    const repoVisibility = event.visibility || '公開 repo';
+    const actionHeadline = String(event.action ?? '').toUpperCase();
+    return `
+      <article class="card deck-card ${deckClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}">
+        ${stampHtml}
+        <div class="sg-topbar">
+          <span class="sg-brand">Sentinel Gate</span>
+          <span class="caller-row">${callerSvg}<span>${escapeHtml(event.caller)}</span></span>
+        </div>
+        <div class="hero-action">${escapeHtml(actionHeadline)}</div>
+        <div class="hero-repo">${escapeHtml(event.target)} · ${escapeHtml(repoVisibility)}</div>
+        <div class="card-title">${escapeHtml(event.title)}</div>
+        <div class="sg-reason">理由　${escapeHtml(event.reason)}</div>
+        <div class="sg-scan">
+          <div class="sg-scan-heading">Pattern 掃描</div>
+          <ul class="sg-scan-list">${renderScanRows(event)}</ul>
+        </div>
+        <div class="sg-status ${escapeHtml(event.risk)}">
+          <span class="sg-status-dot" aria-hidden="true"></span>
+          <span>${escapeHtml(riskStatusSentence(event.risk))}</span>
+        </div>
+        ${actionsHtml}
+      </article>
+    `;
+  }
+
+  function attachSwipeHandlers(cardEl) {
+    if (!cardEl) return;
+    const eventId = cardEl.getAttribute('data-event-id');
+    const isLocked = cardEl.getAttribute('data-risk') === 'red';
+    const rightStamp = cardEl.querySelector('[data-stamp="right"]');
+    const leftStamp = cardEl.querySelector('[data-stamp="left"]');
+    const feedback = document.getElementById('swipeFeedback');
+
+    let startX = 0;
+    let startY = 0;
+    let dx = 0;
+    let isDragging = false;
+    let axisLocked = null;
+    let activePointerId = null;
+
+    function resetVisuals() {
+      cardEl.classList.remove('dragging');
+      cardEl.style.transform = '';
+      cardEl.style.opacity = '';
+      if (rightStamp) rightStamp.style.opacity = '0';
+      if (leftStamp) leftStamp.style.opacity = '0';
+    }
+
+    function onStart(x, y, target, pointerId) {
+      if (target && target.closest('button')) return;
+      startX = x;
+      startY = y;
+      dx = 0;
+      axisLocked = null;
+      isDragging = true;
+      activePointerId = pointerId ?? null;
+      if (feedback) feedback.textContent = '';
+    }
+
+    function onMove(x, y, preventDefaultFn) {
+      if (!isDragging) return;
+      const deltaX = x - startX;
+      const deltaY = y - startY;
+
+      if (!axisLocked) {
+        if (Math.abs(deltaX) > 8 && Math.abs(deltaX) > Math.abs(deltaY)) {
+          axisLocked = 'x';
+          cardEl.classList.add('dragging');
+        } else if (Math.abs(deltaY) > 10) {
+          isDragging = false;
+          resetVisuals();
+          return;
+        } else {
+          return;
+        }
+      }
+
+      if (axisLocked === 'x' && preventDefaultFn) preventDefaultFn();
+
+      const dirMap = swipeDirectionMap();
+      const tryingLockedApprove = isLocked && (
+        (deltaX < 0 && dirMap.left === 'approve') ||
+        (deltaX > 0 && dirMap.right === 'approve')
+      );
+
+      if (tryingLockedApprove) {
+        // Red card cannot be swiped toward the approve direction: clamp tightly & show locked stamp.
+        const sign = deltaX < 0 ? -1 : 1;
+        dx = sign * Math.min(Math.abs(deltaX) * 0.22, 36);
+        cardEl.style.transform = `translate3d(${dx}px, 0, 0) rotate(${dx * 0.04}deg)`;
+        if (deltaX < 0) {
+          if (leftStamp) leftStamp.style.opacity = String(Math.min(1, Math.abs(deltaX) / 48));
+          if (rightStamp) rightStamp.style.opacity = '0';
+        } else {
+          if (rightStamp) rightStamp.style.opacity = String(Math.min(1, Math.abs(deltaX) / 48));
+          if (leftStamp) leftStamp.style.opacity = '0';
+        }
+        return;
+      }
+
+      dx = deltaX;
+      const rotate = dx * 0.035;
+      cardEl.style.transform = `translate3d(${dx}px, 0, 0) rotate(${rotate}deg)`;
+      if (dx > 0) {
+        if (rightStamp) rightStamp.style.opacity = String(Math.min(1, Math.max(0, (dx - 16) / 70)));
+        if (leftStamp) leftStamp.style.opacity = '0';
+      } else {
+        if (leftStamp) leftStamp.style.opacity = String(Math.min(1, Math.max(0, (-dx - 16) / 70)));
+        if (rightStamp) rightStamp.style.opacity = '0';
+      }
+    }
+
+    function onEnd() {
+      if (!isDragging) return;
+      isDragging = false;
+      activePointerId = null;
+
+      if (axisLocked !== 'x') {
+        resetVisuals();
+        return;
+      }
+
+      const dirMap = swipeDirectionMap();
+      const tryingLockedApprove = isLocked && (
+        (dx < 0 && dirMap.left === 'approve') ||
+        (dx > 0 && dirMap.right === 'approve')
+      );
+
+      if (tryingLockedApprove) {
+        resetVisuals();
+        if (feedback) feedback.textContent = '高風險卡片已鎖定，禁止滑動核准，請先點「看詳情」。';
+        return;
+      }
+
+      const threshold = Math.max(85, cardEl.offsetWidth * 0.26);
+
+      if (dx >= threshold) {
+        cardEl.classList.remove('dragging');
+        cardEl.style.transform = 'translate3d(125%, 0, 0) rotate(14deg)';
+        cardEl.style.opacity = '0';
+        setTimeout(() => sendSignDecision(eventId, dirMap.right), 180);
+        return;
+      }
+
+      if (dx <= -threshold) {
+        cardEl.classList.remove('dragging');
+        cardEl.style.transform = 'translate3d(-125%, 0, 0) rotate(-14deg)';
+        cardEl.style.opacity = '0';
+        setTimeout(() => sendSignDecision(eventId, dirMap.left), 180);
+        return;
+      }
+
+      resetVisuals();
+    }
+
+    cardEl.addEventListener('pointerdown', (e) => {
+      if (activePointerId !== null) return;
+      onStart(e.clientX, e.clientY, e.target, e.pointerId);
+    });
+    window.addEventListener('pointermove', (e) => {
+      if (activePointerId !== null && e.pointerId !== activePointerId) return;
+      onMove(e.clientX, e.clientY, () => e.preventDefault());
+    });
+    window.addEventListener('pointerup', (e) => {
+      if (activePointerId !== null && e.pointerId !== activePointerId) return;
+      onEnd();
+    });
+    window.addEventListener('pointercancel', onEnd);
+  }
+
+  function render() {
+    document.body.setAttribute('data-theme', state.theme);
+    const container = document.getElementById('cards');
+    if (!container) return;
+    if (!state.events.length) {
+      container.innerHTML = '<div class="card"><div class="meta-line">目前沒有待決 Gate 事件。可從左上角選單點「模擬事件」測試。</div></div>';
+      return;
+    }
+    const visible = state.events.slice(0, 3);
+    const cardsHtml = visible.map((ev, idx) => {
+      const cls = idx === 0 ? 'is-top' : (idx === 1 ? 'is-next' : 'is-back');
+      return renderCard(ev, cls);
+    }).join('');
+    const hintText = state.swapSwipeDirection
+      ? '← 左滑駁回 · 右滑核准 →'
+      : '← 左滑核准 · 右滑駁回 →';
+    container.innerHTML = `
+      <div class="deck-meta">
+        <span>剩餘 ${state.events.length} 張待決</span>
+        <span>${hintText}</span>
+      </div>
+      <div class="card-deck">${cardsHtml}</div>
+      <div class="swipe-feedback" id="swipeFeedback" role="status" aria-live="polite"></div>
+    `;
+    const topCard = container.querySelector('.deck-card.is-top');
+    attachActionHandlers(container);
+    attachSwipeHandlers(topCard);
+  }
+
+  function attachActionHandlers(container) {
+    container.querySelectorAll('button[data-action]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const card = btn.closest('[data-event-id]');
+        if (!card) return;
+        const eventId = card.getAttribute('data-event-id');
+        if (!eventId) return;
+        const action = btn.getAttribute('data-action');
+        if (action === 'approve' || action === 'deny') {
+          sendSignDecision(eventId, action);
+        } else if (action === 'view') {
+          sendOpenEvent(eventId);
+        }
+      });
+    });
+  }
+
+  window.SentinelApp = {
+    applyTheme(themeId) {
+      state.theme = themeId || 'style-b';
+      render();
+    },
+    setEvents(events) {
+      state.events = Array.isArray(events) ? events : [];
+      render();
+    },
+    setSwipeConfig(config) {
+      state.swapSwipeDirection = Boolean(config && config.swapSwipeDirection);
+      render();
+    }
+  };
+
+  render();
+</script>
+</body>
+</html>
