@@ -673,7 +673,10 @@ fn parse_asn1_time(input: &[u8]) -> Result<(i64, &[u8]), CertError> {
     Ok((secs, rest))
 }
 
-fn cert_validity_epoch_secs(der: &[u8]) -> Result<(i64, i64), CertError> {
+/// DER encoding of OID 2.5.29.17 (Subject Alternative Name).
+const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
+
+fn parse_tbs_after_validity(der: &[u8]) -> Result<(&[u8], &[u8]), CertError> {
     let (cert_tag, cert_body, _) = parse_der_tlv(der)?;
     if cert_tag != 0x30 {
         return Err(CertError::new("certificate DER: outer SEQUENCE missing"));
@@ -694,13 +697,140 @@ fn cert_validity_epoch_secs(der: &[u8]) -> Result<(i64, i64), CertError> {
         let (_, _, rest) = parse_der_tlv(tbs)?;
         tbs = rest;
     }
-    let (val_tag, val_body, _) = parse_der_tlv(tbs)?;
+    let (val_tag, val_body, rest) = parse_der_tlv(tbs)?;
     if val_tag != 0x30 {
         return Err(CertError::new("certificate DER: validity SEQUENCE missing"));
     }
+    Ok((val_body, rest))
+}
+
+fn cert_validity_epoch_secs(der: &[u8]) -> Result<(i64, i64), CertError> {
+    let (val_body, _) = parse_tbs_after_validity(der)?;
     let (not_before, rest) = parse_asn1_time(val_body)?;
     let (not_after, _) = parse_asn1_time(rest)?;
     Ok((not_before, not_after))
+}
+
+fn parse_san_extension_dns_names(extn_value: &[u8]) -> Result<Vec<String>, CertError> {
+    let (tag, mut general_names, trailing) = parse_der_tlv(extn_value)?;
+    if tag != 0x30 || !trailing.is_empty() {
+        return Err(CertError::new(
+            "certificate DER: malformed SAN GeneralNames SEQUENCE",
+        ));
+    }
+    let mut dns_names = Vec::new();
+    while !general_names.is_empty() {
+        let (name_tag, name_val, rest) = parse_der_tlv(general_names)?;
+        general_names = rest;
+        // [2] IMPLICIT IA5String => dNSName (context-specific primitive tag 0x82).
+        if name_tag == 0x82 {
+            if !name_val.is_ascii() || name_val.contains(&0) {
+                return Err(CertError::new(
+                    "certificate DER: invalid ASCII in SAN dNSName",
+                ));
+            }
+            let s = std::str::from_utf8(name_val)
+                .map_err(|_| CertError::new("certificate DER: invalid UTF-8 in SAN dNSName"))?;
+            dns_names.push(s.to_string());
+        }
+    }
+    Ok(dns_names)
+}
+
+/// Extracts `dNSName` entries from the leaf certificate's X.509v3 Subject Alternative Name
+/// extension (OID 2.5.29.17). Fails closed when the extension is absent, duplicated, or malformed.
+fn cert_dns_sans(der: &[u8]) -> Result<Vec<String>, CertError> {
+    let (_, mut rest) = parse_tbs_after_validity(der)?;
+    // Skip subject and subjectPublicKeyInfo.
+    for _ in 0..2 {
+        let (_, _, next) = parse_der_tlv(rest)?;
+        rest = next;
+    }
+    let mut extensions_body = None;
+    while !rest.is_empty() {
+        let (tag, value, next) = parse_der_tlv(rest)?;
+        rest = next;
+        match tag {
+            // Optional issuerUniqueID [1] / subjectUniqueID [2].
+            0x81 | 0x82 => continue,
+            // Optional extensions [3] EXPLICIT Extensions.
+            0xa3 => {
+                extensions_body = Some(value);
+                break;
+            }
+            _ => {
+                return Err(CertError::new(
+                    "certificate DER: unexpected field in tbsCertificate",
+                ));
+            }
+        }
+    }
+    let Some(ext_wrapper) = extensions_body else {
+        return Err(CertError::new(
+            "certificate has no Subject Alternative Name extension",
+        ));
+    };
+    let (ext_seq_tag, mut ext_seq, trailing) = parse_der_tlv(ext_wrapper)?;
+    if ext_seq_tag != 0x30 || !trailing.is_empty() {
+        return Err(CertError::new(
+            "certificate DER: malformed extensions SEQUENCE",
+        ));
+    }
+    let mut found_sans = None;
+    while !ext_seq.is_empty() {
+        let (item_tag, mut item, next) = parse_der_tlv(ext_seq)?;
+        ext_seq = next;
+        if item_tag != 0x30 {
+            return Err(CertError::new(
+                "certificate DER: malformed extension SEQUENCE",
+            ));
+        }
+        let (oid_tag, oid_bytes, after_oid) = parse_der_tlv(item)?;
+        if oid_tag != 0x06 {
+            return Err(CertError::new("certificate DER: extension OID missing"));
+        }
+        item = after_oid;
+        // Optional critical BOOLEAN DEFAULT FALSE (DER: 1 byte, 0x00 or 0xFF).
+        if let Some(&0x01) = item.first() {
+            let (_, crit_val, after_crit) = parse_der_tlv(item)?;
+            if crit_val.len() != 1 || !matches!(crit_val[0], 0x00 | 0xff) {
+                return Err(CertError::new(
+                    "certificate DER: invalid extension critical BOOLEAN",
+                ));
+            }
+            item = after_crit;
+        }
+        let (val_tag, val_bytes, item_trailing) = parse_der_tlv(item)?;
+        if val_tag != 0x04 || !item_trailing.is_empty() {
+            return Err(CertError::new(
+                "certificate DER: extension extnValue OCTET STRING missing",
+            ));
+        }
+        if oid_bytes == OID_SUBJECT_ALT_NAME {
+            if found_sans.is_some() {
+                return Err(CertError::new("certificate DER: duplicate SAN extension"));
+            }
+            found_sans = Some(parse_san_extension_dns_names(val_bytes)?);
+        }
+    }
+    found_sans
+        .ok_or_else(|| CertError::new("certificate has no Subject Alternative Name extension"))
+}
+
+/// Matches `fqdn` against extracted DNS SAN entries using case-insensitive ASCII exact
+/// comparison, ignoring an optional trailing dot on either side.
+///
+/// Wildcard SANs are intentionally not accepted (fail-closed) because Tailscale issues exact-host
+/// certificates.
+fn dns_san_matches_fqdn(dns_names: &[String], fqdn: &str) -> bool {
+    let target = fqdn.strip_suffix('.').unwrap_or(fqdn);
+    if target.is_empty() {
+        return false;
+    }
+    dns_names.iter().any(|san| {
+        let candidate = san.strip_suffix('.').unwrap_or(san);
+        !candidate.is_empty() && candidate.eq_ignore_ascii_case(target)
+    })
 }
 
 fn inspect_existing_cert(
@@ -736,6 +866,12 @@ fn inspect_existing_cert(
         }
         if now_secs >= not_after {
             return Err(CertError::new("certificate is expired"));
+        }
+        let dns_sans = cert_dns_sans(certs[0].as_ref())?;
+        if !dns_san_matches_fqdn(&dns_sans, fqdn) {
+            return Err(CertError::new(format!(
+                "certificate SAN DNS names do not match {fqdn}"
+            )));
         }
         let cfg = ServerConfig::builder()
             .with_no_client_auth()
@@ -1819,6 +1955,392 @@ mod tests {
         let pem_b = self_signed_pem_days_from_now(fqdn, -1, 60);
         assert_fails_closed_and_calls_cli("mismatched", &pem_a.0, &pem_b.1);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = body.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push(len as u8);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn build_synthetic_cert_der_with_san_ext(san_extn_value: &[u8]) -> Vec<u8> {
+        let version = der_tlv(0xa0, &der_tlv(0x02, &[2]));
+        let serial = der_tlv(0x02, &[1]);
+        let sig_alg = der_tlv(0x30, &der_tlv(0x06, &[0x2a, 0x86, 0x48]));
+        let name = der_tlv(0x30, &[]);
+        let validity = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x17, b"250101000000Z"),
+                der_tlv(0x17, b"350101000000Z"),
+            ]
+            .concat(),
+        );
+        let spki = der_tlv(0x30, &[]);
+        let san_ext = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x06, OID_SUBJECT_ALT_NAME),
+                der_tlv(0x04, san_extn_value),
+            ]
+            .concat(),
+        );
+        let extensions = der_tlv(0xa3, &der_tlv(0x30, &san_ext));
+        let tbs = der_tlv(
+            0x30,
+            &[
+                version,
+                serial,
+                sig_alg.clone(),
+                name.clone(),
+                validity,
+                name,
+                spki,
+                extensions,
+            ]
+            .concat(),
+        );
+        der_tlv(0x30, &[tbs, sig_alg, der_tlv(0x03, &[0x00])].concat())
+    }
+
+    #[test]
+    fn dns_san_matches_fqdn_is_case_insensitive_trailing_dot_and_no_wildcards() {
+        let sans = vec!["NODE.Example.Invalid.".to_string()];
+        assert!(dns_san_matches_fqdn(&sans, "node.example.invalid"));
+        assert!(dns_san_matches_fqdn(&sans, "node.example.invalid."));
+        assert!(dns_san_matches_fqdn(&sans, "NODE.EXAMPLE.INVALID"));
+        assert!(!dns_san_matches_fqdn(&sans, "other.example.invalid"));
+
+        // At most one trailing dot is stripped on either side.
+        assert!(!dns_san_matches_fqdn(
+            &["node.example.invalid..".to_string()],
+            "node.example.invalid"
+        ));
+        assert!(!dns_san_matches_fqdn(
+            &["node.example.invalid...".to_string()],
+            "node.example.invalid"
+        ));
+        assert!(!dns_san_matches_fqdn(
+            &["node.example.invalid".to_string()],
+            "node.example.invalid.."
+        ));
+        assert!(!dns_san_matches_fqdn(
+            &["node.example.invalid".to_string()],
+            "node.example.invalid..."
+        ));
+
+        // Wildcards are intentionally rejected (fail-closed).
+        let wildcard = vec!["*.example.invalid".to_string()];
+        assert!(!dns_san_matches_fqdn(&wildcard, "node.example.invalid"));
+    }
+
+    #[test]
+    fn renew_once_skips_cli_when_san_matches_case_and_trailing_dot() {
+        let root =
+            std::env::temp_dir().join(format!("oab-tid-san-case-dot-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.invalid";
+        let status = format!(r#"{{"Self":{{"DNSName":"{fqdn}."}}}}"#);
+        let pem = self_signed_pem_days_from_now("NODE.Example.Invalid", -1, 60);
+        let install_cli = write_pem_cli(pem);
+        assert_eq!(issue_or_renew(&install_cli, &dir, fqdn), Ok(true));
+
+        let cert_calls = Arc::new(AtomicU64::new(0));
+        let cert_calls_cli = Arc::clone(&cert_calls);
+        let cli = move |args: &[&str], _: Duration| -> Result<String, String> {
+            if args == ["status", "--json"] {
+                return Ok(status.clone());
+            }
+            if args.first() == Some(&"cert") {
+                cert_calls_cli.fetch_add(1, Ordering::SeqCst);
+            }
+            Err("tailscale cert must not be called when SAN matches".into())
+        };
+        let holder: TlsHolder = Arc::new(RwLock::new(None));
+        let mut cached_fqdn = None;
+        assert_eq!(renew_once(&cli, &dir, &mut cached_fqdn, &holder), Ok(false));
+        assert_eq!(cert_calls.load(Ordering::SeqCst), 0);
+        assert!(holder.read().unwrap().is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renew_once_invokes_cli_when_san_hostname_mismatches() {
+        let root =
+            std::env::temp_dir().join(format!("oab-tid-san-mismatch-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.invalid";
+        let status = format!(r#"{{"Self":{{"DNSName":"{fqdn}."}}}}"#);
+        let wrong_pem = self_signed_pem_days_from_now("other.example.invalid", -1, 60);
+        let install_wrong = write_pem_cli(wrong_pem);
+        assert_eq!(issue_or_renew(&install_wrong, &dir, fqdn), Ok(true));
+
+        let fail_calls = Arc::new(AtomicU64::new(0));
+        let fail_calls_cli = Arc::clone(&fail_calls);
+        let status_fail = status.clone();
+        let fail_cli = move |args: &[&str], _: Duration| -> Result<String, String> {
+            if args == ["status", "--json"] {
+                return Ok(status_fail.clone());
+            }
+            if args.first() == Some(&"cert") {
+                fail_calls_cli.fetch_add(1, Ordering::SeqCst);
+            }
+            Err("tailscale cert failed".into())
+        };
+        let holder: TlsHolder = Arc::new(RwLock::new(None));
+        let mut cached_fqdn = None;
+        assert!(renew_once(&fail_cli, &dir, &mut cached_fqdn, &holder).is_err());
+        assert_eq!(fail_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            holder.read().unwrap().is_none(),
+            "wrong-hostname cert must not be loaded into empty holder"
+        );
+
+        let right_pem = self_signed_pem_days_from_now(fqdn, -1, 60);
+        let ok_calls = Arc::new(AtomicU64::new(0));
+        let ok_calls_cli = Arc::clone(&ok_calls);
+        let ok_cli = move |args: &[&str], _: Duration| -> Result<String, String> {
+            if args == ["status", "--json"] {
+                return Ok(status.clone());
+            }
+            if args.first() == Some(&"cert") {
+                ok_calls_cli.fetch_add(1, Ordering::SeqCst);
+                fs::write(Path::new(args[2]), &right_pem.0).unwrap();
+                fs::write(Path::new(args[4]), &right_pem.1).unwrap();
+            }
+            Ok(String::new())
+        };
+        assert_eq!(
+            renew_once(&ok_cli, &dir, &mut cached_fqdn, &holder),
+            Ok(true)
+        );
+        assert_eq!(ok_calls.load(Ordering::SeqCst), 1);
+        assert!(holder.read().unwrap().is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renew_once_invokes_cli_when_cert_has_no_san_extension() {
+        let root = std::env::temp_dir().join(format!("oab-tid-san-missing-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.invalid";
+        let status = format!(r#"{{"Self":{{"DNSName":"{fqdn}."}}}}"#);
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let to_ymd = |epoch_secs: i64| -> (i32, u8, u8) {
+            let z = epoch_secs.div_euclid(86_400) + 719_468;
+            let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+            let doe = z - era * 146_097;
+            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+            let y = yoe + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let year = y + if m <= 2 { 1 } else { 0 };
+            (year as i32, m as u8, d as u8)
+        };
+        let (sy, sm, sd) = to_ymd(now_secs - 86_400);
+        let (ey, em, ed) = to_ymd(now_secs + 60 * 86_400);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::default();
+        params.not_before = rcgen::date_time_ymd(sy, sm, sd);
+        params.not_after = rcgen::date_time_ymd(ey, em, ed);
+        let cert = params.self_signed(&key).unwrap();
+        let no_san_pem = (
+            pem_block("CERTIFICATE", cert.der()),
+            pem_block("PRIVATE KEY", &key.serialize_der()),
+        );
+        let install = write_pem_cli(no_san_pem);
+        assert_eq!(issue_or_renew(&install, &dir, fqdn), Ok(true));
+
+        let cert_calls = Arc::new(AtomicU64::new(0));
+        let cert_calls_cli = Arc::clone(&cert_calls);
+        let cli = move |args: &[&str], _: Duration| -> Result<String, String> {
+            if args == ["status", "--json"] {
+                return Ok(status.clone());
+            }
+            if args.first() == Some(&"cert") {
+                cert_calls_cli.fetch_add(1, Ordering::SeqCst);
+            }
+            Err("tailscale cert failed".into())
+        };
+        let holder: TlsHolder = Arc::new(RwLock::new(None));
+        let mut cached_fqdn = None;
+        assert!(renew_once(&cli, &dir, &mut cached_fqdn, &holder).is_err());
+        assert_eq!(cert_calls.load(Ordering::SeqCst), 1);
+        assert!(holder.read().unwrap().is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cert_dns_sans_rejects_malformed_san_extension_der() {
+        // Wrong outer tag (not SEQUENCE).
+        let wrong_tag = build_synthetic_cert_der_with_san_ext(&der_tlv(0x04, b"bad"));
+        assert!(cert_dns_sans(&wrong_tag).is_err());
+
+        // Truncated GeneralNames entry.
+        let truncated = build_synthetic_cert_der_with_san_ext(&[0x30, 0x05, 0x82, 0x03, b'a']);
+        assert!(cert_dns_sans(&truncated).is_err());
+
+        // Trailing garbage after GeneralNames SEQUENCE.
+        let mut with_trailing = der_tlv(0x30, &der_tlv(0x82, b"node.example.invalid"));
+        with_trailing.push(0x00);
+        let trailing_der = build_synthetic_cert_der_with_san_ext(&with_trailing);
+        assert!(cert_dns_sans(&trailing_der).is_err());
+
+        // Valid synthetic SAN parses cleanly.
+        let valid = build_synthetic_cert_der_with_san_ext(&der_tlv(
+            0x30,
+            &der_tlv(0x82, b"node.example.invalid"),
+        ));
+        assert_eq!(
+            cert_dns_sans(&valid).unwrap(),
+            vec!["node.example.invalid".to_string()]
+        );
+    }
+
+    #[test]
+    fn cert_dns_sans_rejects_duplicate_san_nul_non_ascii_and_bad_critical_bool() {
+        let build_cert_with_extensions = |ext_seq_items: &[Vec<u8>]| -> Vec<u8> {
+            let version = der_tlv(0xa0, &der_tlv(0x02, &[2]));
+            let serial = der_tlv(0x02, &[1]);
+            let sig_alg = der_tlv(0x30, &der_tlv(0x06, &[0x2a, 0x86, 0x48]));
+            let name = der_tlv(0x30, &[]);
+            let validity = der_tlv(
+                0x30,
+                &[
+                    der_tlv(0x17, b"250101000000Z"),
+                    der_tlv(0x17, b"350101000000Z"),
+                ]
+                .concat(),
+            );
+            let spki = der_tlv(0x30, &[]);
+            let extensions = der_tlv(0xa3, &der_tlv(0x30, &ext_seq_items.concat()));
+            let tbs = der_tlv(
+                0x30,
+                &[
+                    version,
+                    serial,
+                    sig_alg.clone(),
+                    name.clone(),
+                    validity,
+                    name,
+                    spki,
+                    extensions,
+                ]
+                .concat(),
+            );
+            der_tlv(0x30, &[tbs, sig_alg, der_tlv(0x03, &[0x00])].concat())
+        };
+
+        let san_ext_bytes = der_tlv(0x30, &der_tlv(0x82, b"node.example.invalid"));
+        let san_ext = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x06, OID_SUBJECT_ALT_NAME),
+                der_tlv(0x04, &san_ext_bytes),
+            ]
+            .concat(),
+        );
+        // Duplicate SAN extension must be rejected.
+        let dup_cert = build_cert_with_extensions(&[san_ext.clone(), san_ext]);
+        assert!(cert_dns_sans(&dup_cert).is_err());
+
+        // dNSName containing NUL byte must be rejected.
+        let nul_san = build_synthetic_cert_der_with_san_ext(&der_tlv(
+            0x30,
+            &der_tlv(0x82, b"node.example.invalid\0evil"),
+        ));
+        assert!(cert_dns_sans(&nul_san).is_err());
+
+        // dNSName containing non-ASCII bytes must be rejected.
+        let non_ascii_san = build_synthetic_cert_der_with_san_ext(&der_tlv(
+            0x30,
+            &der_tlv(0x82, b"node.ex\xc3\xa4mple.invalid"),
+        ));
+        assert!(cert_dns_sans(&non_ascii_san).is_err());
+
+        // Invalid DER critical BOOLEAN value (0x01 instead of 0x00/0xFF) must be rejected.
+        let bad_crit_ext = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x06, OID_SUBJECT_ALT_NAME),
+                der_tlv(0x01, &[0x01]),
+                der_tlv(0x04, &san_ext_bytes),
+            ]
+            .concat(),
+        );
+        let bad_crit_cert = build_cert_with_extensions(&[bad_crit_ext]);
+        assert!(cert_dns_sans(&bad_crit_cert).is_err());
+
+        // Valid DER critical BOOLEAN (0xFF) is accepted.
+        let ok_crit_ext = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x06, OID_SUBJECT_ALT_NAME),
+                der_tlv(0x01, &[0xff]),
+                der_tlv(0x04, &san_ext_bytes),
+            ]
+            .concat(),
+        );
+        let ok_crit_cert = build_cert_with_extensions(&[ok_crit_ext]);
+        assert_eq!(
+            cert_dns_sans(&ok_crit_cert).unwrap(),
+            vec!["node.example.invalid".to_string()]
+        );
+    }
+
+    #[test]
+    fn renew_once_with_config_rejects_wildcard_san_and_invokes_cli() {
+        let root =
+            std::env::temp_dir().join(format!("oab-tid-san-wildcard-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.invalid";
+        let status = format!(r#"{{"Self":{{"DNSName":"{fqdn}."}}}}"#);
+        let wildcard_pem = self_signed_pem_days_from_now("*.example.invalid", -1, 60);
+        let install = write_pem_cli(wildcard_pem);
+        assert_eq!(issue_or_renew(&install, &dir, fqdn), Ok(true));
+
+        let cert_calls = Arc::new(AtomicU64::new(0));
+        let cert_calls_cli = Arc::clone(&cert_calls);
+        let cli = move |args: &[&str], _: Duration| -> Result<String, String> {
+            if args == ["status", "--json"] {
+                return Ok(status.clone());
+            }
+            if args.first() == Some(&"cert") {
+                cert_calls_cli.fetch_add(1, Ordering::SeqCst);
+            }
+            Err("tailscale cert failed".into())
+        };
+        let config = CertConfig::new(&dir);
+        let holder: TlsHolder = Arc::new(RwLock::new(None));
+        let mut cached_fqdn = None;
+        assert!(renew_once_with_config(&cli, &config, &mut cached_fqdn, &holder).is_err());
+        assert_eq!(cert_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            holder.read().unwrap().is_none(),
+            "wildcard SAN cert must not be loaded into empty holder"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
