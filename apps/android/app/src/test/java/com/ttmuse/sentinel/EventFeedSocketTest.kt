@@ -454,4 +454,40 @@ class EventFeedSocketTest {
         assertTrue(warnings[0].contains("Malformed WS frame"))
         feed.shutdown()
     }
+
+    @Test
+    fun resetCursorAndReconnectForcesFreshSocketWithResetSinceWithoutResyncLoop() {
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        val resyncCursors = mutableListOf<Long>()
+
+        val feed = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate.example.com",
+            initialCursor = 50L,
+            onEvent = {},
+            onResyncRequested = { resyncCursors.add(it) },
+            reconnectDelayMillis = { 0L },
+            scheduler = scheduler
+        )
+
+        feed.connect()
+        assertEquals("wss://gate.example.com/api/v1/events/stream?since=50", transport.openedUrls[0])
+        val (ws1, listener1) = transport.openedSockets[0]
+        listener1.onOpen(ws1, ok101Response())
+
+        // Daemon restart regressed cursor to 1 -> force reconnect with ?since=1.
+        feed.resetCursorAndReconnect(1L)
+        assertTrue("Old socket must be cancelled on cursor reset reconnect", ws1.cancelled)
+        assertEquals(1L, feed.lastCursor)
+        assertEquals(2, transport.openedSockets.size)
+        assertEquals("wss://gate.example.com/api/v1/events/stream?since=1", transport.openedUrls[1])
+
+        // Opening the fresh socket after a snapshot-driven reset must not loop another resync.
+        val (ws2, listener2) = transport.openedSockets[1]
+        listener2.onOpen(ws2, ok101Response())
+        assertTrue(resyncCursors.isEmpty())
+
+        feed.shutdown()
+    }
 }

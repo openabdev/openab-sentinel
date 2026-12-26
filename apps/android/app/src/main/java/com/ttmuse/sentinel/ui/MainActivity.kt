@@ -317,6 +317,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         val activeGate = sessionRouter.activeGateClient()
         val activeFeed = sessionRouter.activeFeedTransport()
 
+        val initialSnapshotStartSeq = liveFeedState.markSnapshotStart()
         catchUpJob = scope.launch(Dispatchers.IO) {
             try {
                 val caughtUp = activeGate.listEvents(
@@ -325,7 +326,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     status = EventStatus.PENDING
                 )
                 withContext(Dispatchers.Main) {
-                    reconcileSnapshot(caughtUp, profile.endpoint, sessionEpoch)
+                    reconcileSnapshot(caughtUp, profile.endpoint, sessionEpoch, initialSnapshotStartSeq)
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -347,13 +348,16 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 runOnUiThread { mergeEvents(listOf(evt), profile.endpoint, sessionEpoch) }
             },
             onResyncRequested = { _ ->
+                val resyncSnapshotStartSeq = liveFeedState.markSnapshotStart()
                 resyncJob?.cancel()
                 resyncJob = scope.launch(Dispatchers.IO) {
                     runCatching {
                         sessionRouter.activeGateClient()
                             .listEvents(profile.endpoint, since = null, status = EventStatus.PENDING)
                     }.onSuccess { list ->
-                        withContext(Dispatchers.Main) { reconcileSnapshot(list, profile.endpoint, sessionEpoch) }
+                        withContext(Dispatchers.Main) {
+                            reconcileSnapshot(list, profile.endpoint, sessionEpoch, resyncSnapshotStartSeq)
+                        }
                     }.onFailure { err ->
                         Log.w("SentinelWS", "REST resync failed", err)
                     }
@@ -407,20 +411,32 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         }
     }
 
-    private fun reconcileSnapshot(snapshot: List<GateEvent>, endpoint: String, sessionEpoch: Long) {
-        val activeEndpoint = store.getActiveProfile()?.endpoint
-        if (store.demoModeEnabled || activeEndpoint != endpoint) {
+    private fun reconcileSnapshot(
+        snapshot: List<GateEvent>,
+        endpoint: String,
+        sessionEpoch: Long,
+        snapshotStartSeq: Long
+    ) {
+        val activeProfile = store.getActiveProfile()
+        if (store.demoModeEnabled || activeProfile?.endpoint != endpoint) {
             return
         }
         val accepted = liveFeedState.reconcileSnapshotIfActive(
             endpoint = endpoint,
             epoch = sessionEpoch,
             isDemoMode = store.demoModeEnabled,
-            snapshot = snapshot
-        ) { cursor ->
-            store.setCursor(endpoint, cursor)
-            eventSocket?.setCursor(cursor)
-        }
+            snapshot = snapshot,
+            snapshotStartSeq = snapshotStartSeq,
+            previousCursor = activeProfile.lastCursor,
+            onCursorReset = { cursor ->
+                store.setCursor(endpoint, cursor)
+                eventSocket?.setCursor(cursor)
+            },
+            onCursorRegressed = { resetCursor ->
+                Log.w("SentinelWS", "Cursor regression detected (new=$resetCursor); reconnecting WS")
+                eventSocket?.resetCursorAndReconnect(resetCursor)
+            }
+        )
         if (accepted) {
             pushStateToWebView()
         }

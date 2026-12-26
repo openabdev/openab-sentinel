@@ -133,6 +133,23 @@ class EventFeedSocket(
         }
     }
 
+    /**
+     * Resets [lastCursor] (for example, after a daemon restart regressed cursors)
+     * and forces a fresh WebSocket reconnect using the reset `since` cursor so the
+     * server stream does not remain stuck filtering against its old `last_sent_cursor`.
+     */
+    fun resetCursorAndReconnect(cursor: Long) {
+        synchronized(lock) {
+            lastCursor = cursor.coerceAtLeast(0L)
+            if (stopped) return
+            reconnectAttempt = 0
+            needsResyncOnOpen = false
+            reconnectFuture?.cancel(false)
+            reconnectFuture = null
+            openSocketLocked()
+        }
+    }
+
     fun disconnect() {
         val toClose: WebSocket?
         synchronized(lock) {

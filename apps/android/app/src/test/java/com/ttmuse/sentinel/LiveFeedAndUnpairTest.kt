@@ -215,4 +215,94 @@ class LiveFeedAndUnpairTest {
         )
         assertEquals(1L, store.getProfile(endpoint)?.lastCursor)
     }
+
+    @Test
+    fun slowSnapshotPreservesPostStartLiveEventsAndNeverRollsBackCursor() {
+        val store = ProfileStore(InMemoryPreferencesStore())
+        val endpoint = "https://gate.example.com"
+        store.saveProfile(
+            EndpointProfile(
+                endpoint = endpoint,
+                rpId = "gate.example.com",
+                deviceId = "android-test-1",
+                keyId = "key-1",
+                lastCursor = 9L
+            )
+        )
+
+        val state = LiveFeedState()
+        val epoch = state.resetFor(endpoint)
+
+        // Pre-snapshot ghost card E_ghost (cursor 9) already buffered.
+        state.mergeIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            incoming = listOf(event("evt_ghost", 9L, "Ghost card"))
+        )
+
+        // Capture snapshot-start marker right BEFORE REST snapshot [E1 (cursor 10)] starts.
+        val snapshotStartSeq = state.markSnapshotStart()
+
+        // While the snapshot is in-flight, live WS delivers E2 (cursor 11).
+        state.mergeIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            incoming = listOf(event("evt_2", 11L, "Live event during snapshot"))
+        )
+
+        // Now the slow snapshot [E1 (cursor 10)] arrives (omits E_ghost and E2).
+        var regressedCalled = false
+        val accepted = state.reconcileSnapshotIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = listOf(event("evt_1", 10L, "Snapshot event")),
+            snapshotStartSeq = snapshotStartSeq,
+            previousCursor = 11L,
+            onCursorReset = { cursor -> store.setCursor(endpoint, cursor) },
+            onCursorRegressed = { regressedCalled = true }
+        )
+
+        assertTrue(accepted)
+        assertFalse("Cursor must NOT be flagged regressed when live WS event is newer", regressedCalled)
+        assertEquals(setOf("evt_1", "evt_2"), state.currentEvents.map { it.id }.toSet())
+        assertEquals(11L, store.getProfile(endpoint)?.lastCursor)
+    }
+
+    @Test
+    fun daemonRestartCursorRegressionTriggersCallbackWithResetCursor() {
+        val store = ProfileStore(InMemoryPreferencesStore())
+        val endpoint = "https://gate.example.com"
+        store.saveProfile(
+            EndpointProfile(
+                endpoint = endpoint,
+                rpId = "gate.example.com",
+                deviceId = "android-test-1",
+                keyId = "key-1",
+                lastCursor = 50L
+            )
+        )
+
+        val state = LiveFeedState()
+        val epoch = state.resetFor(endpoint)
+        val snapshotStartSeq = state.markSnapshotStart()
+
+        var regressedTo: Long? = null
+        state.reconcileSnapshotIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = listOf(event("evt_after_restart", 1L, "Restarted")),
+            snapshotStartSeq = snapshotStartSeq,
+            previousCursor = 50L,
+            onCursorReset = { cursor -> store.setCursor(endpoint, cursor) },
+            onCursorRegressed = { cursor -> regressedTo = cursor }
+        )
+
+        assertEquals(1L, regressedTo)
+        assertEquals(1L, store.getProfile(endpoint)?.lastCursor)
+        assertEquals(listOf("evt_after_restart"), state.currentEvents.map { it.id })
+    }
 }
