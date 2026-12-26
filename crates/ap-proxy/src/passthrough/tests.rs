@@ -1392,4 +1392,238 @@ paths = ["/api/"]
         assert_refusal("invalid utf8", &p, &b, 401, "rejected", "caller_rejected");
         assert_eq!(t.hits(), 0);
     }
+
+    #[tokio::test]
+    async fn lowercase_bearer_scheme_is_case_sensitive() {
+        let lower_auth = format!("bearer {BARE_TOKEN}");
+
+        // Policy hashed over "Bearer <token>" rejects "bearer <token>".
+        let (t_upper, _) = setup("auth-sha-case-upper", false).await;
+        let r = Request::builder()
+            .method("GET")
+            .uri("/discord/api/v10/users/@me")
+            .header("host", AUTH)
+            .header("authorization", lower_auth.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let (p, b) = t_upper.send(r).await.unwrap();
+        assert_refusal("lowercase vs Bearer", &p, &b, 401, "rejected", "caller_rejected");
+        assert_eq!(t_upper.hits(), 0);
+        let text = t_upper.audit_text();
+        assert!(!text.contains(BARE_TOKEN), "token leaked into audit: {text}");
+
+        // Policy hashed over "bearer <token>" admits "bearer <token>" and rejects "Bearer <token>".
+        let up = start_upstream().await;
+        let s = Scratch::new("auth-sha-case-lower");
+        let policy_text = format!(
+            r#"version = 1
+
+[listen]
+proxy = "127.0.0.1:8443"
+
+[limits]
+max_body_bytes = 1024
+
+[passthrough]
+public_authority = "{AUTH}"
+body_read_secs = 1
+
+[[identity]]
+name = "auth-lower"
+authorization_sha256 = "{auth_sha}"
+
+[[route]]
+name = "discord"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+
+[[grant]]
+identity = "auth-lower"
+route = "discord"
+methods = ["GET"]
+paths = ["/api/"]
+"#,
+            auth_sha = sha256_hex(&lower_auth),
+            port = up.addr.port()
+        );
+        let path = s.path().join("policy.toml");
+        std::fs::write(&path, &policy_text).unwrap();
+        let cfg = ap_core::config::load(&policy_text).expect("valid");
+        let (sink, audit) = buffer_sink();
+        let app = PtApp::new(path, cfg, &policy_text, sink, client_for(&up));
+        let t_lower = Pt {
+            app,
+            key: caller_key(),
+            audit,
+            up,
+            _s: s,
+        };
+
+        let r_ok = Request::builder()
+            .method("GET")
+            .uri("/discord/api/echo2")
+            .header("host", AUTH)
+            .header("authorization", lower_auth.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let (p_ok, _) = t_lower.send(r_ok).await.unwrap();
+        assert_eq!(p_ok.status.as_u16(), 200);
+        assert_eq!(t_lower.hits(), 1);
+
+        let r_bad = Request::builder()
+            .method("GET")
+            .uri("/discord/api/v10/users/@me")
+            .header("host", AUTH)
+            .header("authorization", AUTH_VALUE)
+            .body(Body::empty())
+            .unwrap();
+        let (p_bad, b_bad) = t_lower.send(r_bad).await.unwrap();
+        assert_refusal("Bearer vs lowercase", &p_bad, &b_bad, 401, "rejected", "caller_rejected");
+        assert_eq!(t_lower.hits(), 1);
+        let text = t_lower.audit_text();
+        assert!(!text.contains(BARE_TOKEN), "token leaked into audit: {text}");
+    }
+
+    #[tokio::test]
+    async fn invalid_path_form_caller_key_does_not_fall_back_to_valid_authorization() {
+        let (t, auth_val) = setup("auth-sha-path-nofallback", true).await;
+        let bad_key = caller_key();
+        let r = Request::builder()
+            .method("GET")
+            .uri(format!("/ap/{bad_key}/discord/api/v10/users/@me"))
+            .header("host", AUTH)
+            .header("authorization", auth_val.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let (p, b) = t.send(r).await.unwrap();
+        assert_refusal(
+            "path-form no fallback",
+            &p,
+            &b,
+            401,
+            "rejected",
+            "caller_rejected",
+        );
+        assert_eq!(t.hits(), 0);
+        let text = t.audit_text();
+        assert!(!text.contains(BARE_TOKEN), "token leaked into audit: {text}");
+    }
+
+    #[tokio::test]
+    async fn held_request_admitted_via_authorization_sha256_has_token_admitted_false() {
+        let up = start_upstream().await;
+        let s = Scratch::new("auth-sha-hold");
+        let policy_text = format!(
+            r#"version = 1
+
+[listen]
+proxy = "127.0.0.1:8443"
+
+[limits]
+max_body_bytes = 1024
+
+[passthrough]
+public_authority = "{AUTH}"
+body_read_secs = 1
+hold_secs = 5
+held_body_max_bytes = 1024
+
+[[identity]]
+name = "auth-caller"
+authorization_sha256 = "{auth_sha}"
+
+[[route]]
+name = "discord"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+
+[[grant]]
+identity = "auth-caller"
+route = "discord"
+methods = ["POST"]
+decision = "hold"
+path_patterns = ["/hold/*"]
+"#,
+            auth_sha = sha256_hex(AUTH_VALUE),
+            port = up.addr.port()
+        );
+        let path = s.path().join("policy.toml");
+        std::fs::write(&path, &policy_text).unwrap();
+        let cfg = ap_core::config::load(&policy_text).expect("valid");
+        let (sink, audit) = buffer_sink();
+        let app = PtApp::new(path, cfg, &policy_text, sink, client_for(&up));
+        let t = Pt {
+            app,
+            key: caller_key(),
+            audit,
+            up,
+            _s: s,
+        };
+
+        let app_clone = Arc::clone(&t.app);
+        let req_task = tokio::spawn(async move {
+            let r = Request::builder()
+                .method("POST")
+                .uri("/discord/hold/item")
+                .header("host", AUTH)
+                .header("authorization", AUTH_VALUE)
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let resp = handle(app_clone, r).await.expect("response");
+            let (parts, body) = resp.into_parts();
+            let bytes = body.collect().await.expect("body").to_bytes();
+            (parts, bytes)
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while t.app.hold.pending_len() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for held entry; audit={}",
+                t.audit_text()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut seen_token_admitted = None;
+        t.app.hold.drop_unless(|_, req| {
+            seen_token_admitted = Some(req.token_admitted);
+            true
+        });
+        assert_eq!(
+            seen_token_admitted,
+            Some(false),
+            "authorization_sha256-admitted hold must set token_admitted = false"
+        );
+
+        let views = t.app.hold.list();
+        assert_eq!(views.len(), 1);
+        let hold_id = views[0].id.clone();
+        let res = t.app.hold.approve(&hold_id, "approver").await;
+        assert!(
+            matches!(res, crate::hold::ApproveResult::Success),
+            "expected Success, got {res:?}"
+        );
+
+        let (p, _) = req_task.await.expect("join req task");
+        assert_eq!(p.status.as_u16(), 200);
+        assert_eq!(t.hits(), 1);
+
+        let text = t.audit_text();
+        assert!(text.contains("\"identity\":\"auth-caller\""), "{text}");
+        let transitions: Vec<String> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|v| v["transition"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            transitions,
+            vec!["held", "approved", "forward_started", "completed"],
+            "{text}"
+        );
+        assert!(!text.contains(BARE_TOKEN), "token leaked into audit: {text}");
+    }
 }
