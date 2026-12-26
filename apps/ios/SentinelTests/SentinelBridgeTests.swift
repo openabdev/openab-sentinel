@@ -1054,4 +1054,86 @@ final class SentinelBridgeTests: XCTestCase {
         XCTAssertFalse(state.events.contains(where: { $0.id == redEvent.id }))
         XCTAssertEqual(state.decisionHistory.count, 1)
     }
+
+    func testGateEventVisibilityDisplayLabelOmitsUnknown() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let priv = GateEvent(
+            id: "evt-priv", caller: "agent", target: "org/repo", action: "開 Issue",
+            title: "T", reason: "R", bodyRef: nil, scan: .init(), risk: .none, expiry: baseDate,
+            visibility: "private"
+        )
+        XCTAssertEqual(priv.visibilityDisplayLabel, "私人 repo")
+
+        let pub = GateEvent(
+            id: "evt-pub", caller: "agent", target: "org/repo", action: "開 Issue",
+            title: "T", reason: "R", bodyRef: nil, scan: .init(), risk: .none, expiry: baseDate,
+            visibility: "public"
+        )
+        XCTAssertEqual(pub.visibilityDisplayLabel, "公開 repo")
+
+        let missing = GateEvent(
+            id: "evt-unknown", caller: "agent", target: "org/repo", action: "開 Issue",
+            title: "T", reason: "R", bodyRef: nil, scan: .init(), risk: .none, expiry: baseDate,
+            visibility: nil
+        )
+        XCTAssertNil(missing.visibilityDisplayLabel, "Unknown visibility must not default to 公開 repo")
+
+        let jsonMissing = """
+        {"id":"evt-dec","caller":"a","target":"o/r","action":"act","title":"T","reason":"R","scan":{"hits":{},"escalated":false},"risk":"none","expiry":"2026-12-26T12:00:00Z"}
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(GateEvent.self, from: Data(jsonMissing.utf8))
+        XCTAssertNil(decoded.visibility)
+        XCTAssertNil(decoded.visibilityDisplayLabel)
+
+        let jsonPrivate = """
+        {"id":"evt-dec-p","caller":"a","target":"o/r","action":"act","title":"T","reason":"R","visibility":"private","scan":{"hits":{},"escalated":false},"risk":"none","expiry":"2026-12-26T12:00:00Z"}
+        """
+        let decodedPriv = try decoder.decode(GateEvent.self, from: Data(jsonPrivate.utf8))
+        XCTAssertEqual(decodedPriv.visibility, "private")
+        XCTAssertEqual(decodedPriv.visibilityDisplayLabel, "私人 repo")
+    }
+
+    func testGateEventIsReasonMissingDetection() {
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let empty = GateEvent(
+            id: "e1", caller: "a", target: "o/r", action: "act",
+            title: "T", reason: "", bodyRef: nil, scan: .init(), risk: .none, expiry: baseDate
+        )
+        XCTAssertTrue(empty.isReasonMissing)
+
+        let whitespace = GateEvent(
+            id: "e2", caller: "a", target: "o/r", action: "act",
+            title: "T", reason: "   \n\t ", bodyRef: nil, scan: .init(), risk: .none, expiry: baseDate
+        )
+        XCTAssertTrue(whitespace.isReasonMissing)
+
+        let sentinelMissing = GateEvent(
+            id: "e3", caller: "a", target: "o/r", action: "act",
+            title: "T", reason: "未提供理由", bodyRef: nil, scan: .init(), risk: .none, expiry: baseDate
+        )
+        XCTAssertTrue(sentinelMissing.isReasonMissing)
+
+        let provided = GateEvent(
+            id: "e4", caller: "a", target: "o/r", action: "act",
+            title: "T", reason: "Fix CI timeout", bodyRef: nil, scan: .init(), risk: .none, expiry: baseDate
+        )
+        XCTAssertFalse(provided.isReasonMissing)
+    }
+
+    func testPlaceholderCardHTMLUsesLabeledReasonAndOmitsUnknownVisibility() throws {
+        let htmlURL = try XCTUnwrap(
+            Bundle(for: AppState.self).url(forResource: "placeholder-card", withExtension: "html"),
+            "placeholder-card.html must be bundled"
+        )
+        let html = try String(contentsOf: htmlURL, encoding: .utf8)
+        XCTAssertTrue(html.contains("理由（agent 自述）"))
+        XCTAssertTrue(html.contains("未提供理由"))
+        XCTAssertTrue(html.contains("sg-reason-missing"))
+        XCTAssertFalse(html.contains("event.visibility || '公開 repo'"), "Must not default missing visibility to 公開 repo")
+        XCTAssertFalse(html.contains("body[data-theme=\"style-b\"] .sg-reason {"), "Reason styles must be unscoped for Style A parity")
+    }
 }

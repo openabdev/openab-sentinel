@@ -481,6 +481,9 @@ private struct EventDetailStubView: View {
                         LabeledContent("ID", value: event.id)
                         LabeledContent("動作 (action)", value: event.action)
                         LabeledContent("目標 (target)", value: event.target)
+                        if let visibilityLabel = event.visibilityDisplayLabel {
+                            LabeledContent("可見度 (visibility)", value: visibilityLabel)
+                        }
                         LabeledContent("呼叫者 (caller)", value: event.caller)
                         LabeledContent("風險 (risk)", value: event.risk.displayLabel)
                     }
@@ -488,7 +491,19 @@ private struct EventDetailStubView: View {
 
                     Section("標題與理由") {
                         Text(event.title).font(.headline)
-                        Text(event.reason).font(.subheadline)
+                        if event.isReasonMissing {
+                            Text("未提供理由")
+                                .font(.subheadline.bold())
+                                .foregroundStyle(.orange)
+                        } else {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("理由（agent 自述）")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.secondary)
+                                Text("「\(event.reason.trimmingCharacters(in: .whitespacesAndNewlines))」")
+                                    .font(.subheadline)
+                            }
+                        }
                     }
                     .listRowBackground(SentinelShellPalette.surface)
 

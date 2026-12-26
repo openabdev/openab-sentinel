@@ -86,6 +86,14 @@ pub fn outbound_headers(
 ) -> Result<HeaderMap, HeaderBuildError> {
     let mut h = inbound.clone();
     strip_request_headers(&mut h, &route.pass_headers);
+    let sentinel_headers: Vec<HeaderName> = h
+        .keys()
+        .filter(|name| name.as_str().starts_with("x-sentinel-"))
+        .cloned()
+        .collect();
+    for name in sentinel_headers {
+        h.remove(name);
+    }
     h.remove(HOST);
     if let Some(len) = inbound.get(CONTENT_LENGTH) {
         h.insert(CONTENT_LENGTH, len.clone());
@@ -561,6 +569,53 @@ paths = ["/"]
         mut rx: tokio::sync::mpsc::Receiver<Result<Bytes, io::Error>>,
     ) -> impl futures_util::Stream<Item = Result<Bytes, io::Error>> {
         futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
+    }
+
+    #[test]
+    fn outbound_headers_strips_x_sentinel_namespace() {
+        let c = load(
+            r#"version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[[identity]]
+name = "m"
+caller_key_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+[[credential]]
+id = "demo-cred"
+source = "file:/dev/null"
+routes = ["demo"]
+[[route]]
+name = "demo"
+host = "api.example.test"
+pass_headers = ["x-custom"]
+[[grant]]
+identity = "m"
+route = "demo"
+credential = "demo-cred"
+methods = ["GET"]
+paths = ["/"]
+"#,
+        )
+        .expect("valid swap config");
+        let mut inbound = HeaderMap::new();
+        inbound.insert(
+            HeaderName::from_static("x-sentinel-reason"),
+            HeaderValue::from_static("demo-reason"),
+        );
+        inbound.insert(
+            HeaderName::from_static("x-sentinel-foo"),
+            HeaderValue::from_static("bar"),
+        );
+        inbound.insert(
+            HeaderName::from_static("x-custom"),
+            HeaderValue::from_static("kept"),
+        );
+        let secret = SecretBytes::new(b"tok-demo".to_vec());
+        let out = outbound_headers(&inbound, &c.routes[0], &secret).expect("headers built");
+        assert!(out.get("x-sentinel-reason").is_none());
+        assert!(out.get("x-sentinel-foo").is_none());
+        assert_eq!(out.get("x-custom").unwrap(), "kept");
+        assert!(out.get("authorization").is_some());
     }
 
     #[test]

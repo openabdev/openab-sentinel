@@ -16,6 +16,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
     let risk: RiskLevel
     let expiry: Date
     let status: EventStatus
+    let visibility: String?
 
     init(
         id: String,
@@ -29,7 +30,8 @@ struct GateEvent: Codable, Equatable, Identifiable {
         scan: ScanSummary,
         risk: RiskLevel,
         expiry: Date,
-        status: EventStatus = .pending
+        status: EventStatus = .pending,
+        visibility: String? = nil
     ) {
         self.id = id
         self.cursor = cursor
@@ -43,6 +45,29 @@ struct GateEvent: Codable, Equatable, Identifiable {
         self.risk = risk
         self.expiry = expiry
         self.status = status
+        self.visibility = visibility
+    }
+
+    /// Display label for repo visibility, returning `nil` when unknown (never defaults to public).
+    var visibilityDisplayLabel: String? {
+        guard let raw = visibility?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return nil
+        }
+        switch raw {
+        case "private", "私人 repo":
+            return "私人 repo"
+        case "public", "公開 repo":
+            return "公開 repo"
+        default:
+            return nil
+        }
+    }
+
+    /// `true` when the agent did not provide a reason (empty, blank, or sentinel placeholder).
+    var isReasonMissing: Bool {
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || trimmed == "未提供理由"
     }
 
     init(from decoder: Decoder) throws {
@@ -73,6 +98,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         } else {
             self.status = .pending
         }
+        self.visibility = try container.decodeIfPresent(String.self, forKey: .visibility)
     }
 
     /// Pattern scan summary matching frozen #135 contract:
@@ -126,6 +152,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         case risk
         case expiry
         case status
+        case visibility
     }
 }
 
