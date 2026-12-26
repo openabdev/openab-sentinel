@@ -78,6 +78,14 @@ final class DemoModeTests: XCTestCase {
         // 4. Non-merge action (issue creation)
         XCTAssertTrue(events.contains(where: { $0.action == "開 issue" }))
 
+        let banned = ["調整設定", "更新資源", "執行操作", "修改設定", "一般操作", "其他操作", "未知操作"]
+        let allowedVerbs = ["開", "改", "刪", "合併"]
+        for event in events {
+            XCTAssertFalse(banned.contains(where: { event.action.contains($0) }), "Action \(event.action) must not be vague")
+            let firstWord = event.action.split(separator: " ").first.map(String.init) ?? ""
+            XCTAssertTrue(allowedVerbs.contains(firstWord), "Action \(event.action) must start with closed grammar verb")
+        }
+
         var foundIPs: [String] = []
         for event in events {
             XCTAssertEqual(event.target, "demo-org/demo-repo")

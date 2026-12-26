@@ -14,6 +14,22 @@ pub const MAX_GITHUB_LOGIN_CHARS: usize = 39;
 pub const SENTINEL_REASON_HEADER: &str = "x-sentinel-reason";
 pub const MISSING_REASON_LABEL: &str = "未提供理由";
 
+/// Closed verb set allowed for mapped card-face headlines (`#229`).
+/// Action titles MUST strictly follow `動詞＋名詞（＋編號）` using only these 4 verbs.
+pub const ALLOWED_ACTION_VERBS: &[&str] = &["開", "改", "刪", "合併"];
+
+/// Generic zero-information titles banned from approval card headlines (`#229`).
+/// Every card title must state a concrete operation and resource.
+pub const BANNED_VAGUE_TITLES: &[&str] = &[
+    "調整設定",
+    "更新資源",
+    "執行操作",
+    "修改設定",
+    "一般操作",
+    "其他操作",
+    "未知操作",
+];
+
 /// Sanitize an acting GitHub login string strictly to `[A-Za-z0-9-]`, max 39 chars.
 /// Returns `None` if empty, overlong, or containing invalid characters (spaces, `@`, `/`, etc.).
 pub fn sanitize_github_login(raw: &str) -> Option<String> {
@@ -188,6 +204,13 @@ pub fn map_card_display(
 }
 
 /// Pure version of [`map_card_display`] without stderr logging (for direct unit testing).
+///
+/// Mapped titles strictly obey the `#229` closed grammar: `動詞＋名詞（＋編號）`, where `動詞`
+/// is strictly one of [`ALLOWED_ACTION_VERBS`] (`開` / `改` / `刪` / `合併`).
+/// Repository identity (`owner/repo`) is always placed in [`CardDisplay::target`] which is
+/// rendered directly on the card face beneath the headline.
+/// Operations that do not fit the 4-verb grammar fall back to `"METHOD resource_type"` and
+/// remain flagged `mapped: false` pending Owner ruling.
 pub fn build_card_display(
     method: &str,
     path: &str,
@@ -210,6 +233,29 @@ pub fn build_card_display(
         .filter(|s| !s.is_empty())
         .collect();
 
+    // GraphQL endpoint: POST /graphql
+    if method_upper == "POST" && segs.as_slice() == ["graphql"] {
+        let json_body = body.and_then(|b| serde_json::from_slice::<Value>(b).ok());
+        if let Some((action, title)) = map_graphql_display(json_body.as_ref()) {
+            return CardDisplay {
+                action,
+                title,
+                target: fallback_target.to_string(),
+                raw_action,
+                visibility,
+                mapped: true,
+            };
+        }
+        return CardDisplay {
+            action: "POST graphql".to_string(),
+            title: String::new(),
+            target: fallback_target.to_string(),
+            raw_action,
+            visibility,
+            mapped: false,
+        };
+    }
+
     if segs.len() >= 3 && segs[0] == "repos" {
         let owner = segs[1];
         let repo = segs[2];
@@ -218,96 +264,250 @@ pub fn build_card_display(
         let json_body = body.and_then(|b| serde_json::from_slice::<Value>(b).ok());
 
         let mapped = match (method_upper.as_str(), rest) {
-            // POST /repos/{o}/{r}/issues
+            // --- Issues ---
             ("POST", ["issues"]) => {
-                let body_title =
-                    json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS);
-                let action = match body_title {
-                    Some(t) => format!("發 Issue：{t}"),
-                    None => "發 Issue".to_string(),
+                let title = json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS)
+                    .unwrap_or_default();
+                Some(("開 issue".to_string(), title))
+            }
+            ("PATCH", ["issues", n]) => {
+                let title = enriched
+                    .clone()
+                    .or_else(|| json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS))
+                    .unwrap_or_default();
+                Some((format!("改 issue #{n}"), title))
+            }
+            ("DELETE", ["issues", n]) => Some((format!("刪 issue #{n}"), String::new())),
+
+            // --- Issue / PR Comments ---
+            ("POST", ["issues", n, "comments"]) => {
+                Some((format!("開 issue #{n} 評論"), String::new()))
+            }
+            ("PATCH", ["issues", "comments", id]) => {
+                Some((format!("改 評論 #{id}"), String::new()))
+            }
+            ("DELETE", ["issues", "comments", id]) => {
+                Some((format!("刪 評論 #{id}"), String::new()))
+            }
+
+            // --- Issue Labels ---
+            ("POST", ["issues", n, "labels"]) => {
+                let labels = extract_label_names(json_body.as_ref());
+                let action = match labels {
+                    Some(l) => format!("開 issue #{n} label {l}"),
+                    None => format!("開 issue #{n} label"),
                 };
                 Some((action, String::new()))
             }
+            ("PUT", ["issues", n, "labels"]) => {
+                let labels = extract_label_names(json_body.as_ref());
+                let action = match labels {
+                    Some(l) => format!("改 issue #{n} label {l}"),
+                    None => format!("改 issue #{n} label"),
+                };
+                Some((action, String::new()))
+            }
+            ("DELETE", ["issues", n, "labels", name]) => {
+                let label_name = sanitize_single_line(&percent_decode_utf8(name), MAX_REF_CHARS);
+                Some((format!("刪 issue #{n} label {label_name}"), String::new()))
+            }
+            ("DELETE", ["issues", n, "labels"]) => {
+                Some((format!("刪 issue #{n} 全部 label"), String::new()))
+            }
 
-            // DELETE /repos/{o}/{r}/issues/{n}
-            ("DELETE", ["issues", n]) => Some((format!("刪除 Issue #{n}"), String::new())),
+            // --- Issue Assignees ---
+            ("POST", ["issues", n, "assignees"]) => {
+                Some((format!("開 issue #{n} assignee"), String::new()))
+            }
+            ("DELETE", ["issues", n, "assignees"]) => {
+                Some((format!("刪 issue #{n} assignee"), String::new()))
+            }
 
-            // PUT /repos/{o}/{r}/pulls/{n}/merge
+            // --- Reactions ---
+            ("POST", ["issues", n, "reactions"]) => {
+                Some((format!("開 issue #{n} reaction"), String::new()))
+            }
+            ("DELETE", ["issues", n, "reactions", id]) => {
+                Some((format!("刪 issue #{n} reaction #{id}"), String::new()))
+            }
+            ("POST", ["issues", "comments", id, "reactions"]) => {
+                Some((format!("開 評論 #{id} reaction"), String::new()))
+            }
+            ("DELETE", ["issues", "comments", id, "reactions", rid]) => {
+                Some((format!("刪 評論 #{id} reaction #{rid}"), String::new()))
+            }
+
+            // --- Sub-issues ---
+            ("POST", ["issues", n, "sub_issues"]) => {
+                Some((format!("開 issue #{n} sub-issue"), String::new()))
+            }
+            ("DELETE", ["issues", n, "sub_issue"]) => {
+                Some((format!("刪 issue #{n} sub-issue"), String::new()))
+            }
+
+            // --- Repository Labels CRUD ---
+            ("POST", ["labels"]) => {
+                let name = json_str_field(json_body.as_ref(), "name", MAX_REF_CHARS);
+                let action = match name {
+                    Some(n) => format!("開 label {n}"),
+                    None => "開 label".to_string(),
+                };
+                Some((action, String::new()))
+            }
+            ("PATCH", ["labels", name]) => {
+                let label_name = sanitize_single_line(&percent_decode_utf8(name), MAX_REF_CHARS);
+                Some((format!("改 label {label_name}"), String::new()))
+            }
+            ("DELETE", ["labels", name]) => {
+                let label_name = sanitize_single_line(&percent_decode_utf8(name), MAX_REF_CHARS);
+                Some((format!("刪 label {label_name}"), String::new()))
+            }
+
+            // --- Milestones ---
+            ("POST", ["milestones"]) => {
+                let title = json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS)
+                    .unwrap_or_default();
+                Some(("開 milestone".to_string(), title))
+            }
+            ("PATCH", ["milestones", n]) => {
+                let title = json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS)
+                    .unwrap_or_default();
+                Some((format!("改 milestone #{n}"), title))
+            }
+            ("DELETE", ["milestones", n]) => Some((format!("刪 milestone #{n}"), String::new())),
+
+            // --- Pull Requests ---
+            ("POST", ["pulls"]) => {
+                let title = json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS)
+                    .unwrap_or_default();
+                Some(("開 PR".to_string(), title))
+            }
+            ("PATCH", ["pulls", n]) => {
+                let title = enriched
+                    .clone()
+                    .or_else(|| json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS))
+                    .unwrap_or_default();
+                Some((format!("改 PR #{n}"), title))
+            }
             ("PUT", ["pulls", n, "merge"]) => Some((
                 format!("合併 PR #{n}"),
                 enriched.clone().unwrap_or_default(),
             )),
+            ("PUT", ["pulls", n, "update-branch"]) => {
+                Some((format!("改 PR #{n} 分支"), String::new()))
+            }
 
-            // POST /repos/{o}/{r}/pulls
-            ("POST", ["pulls"]) => {
-                let body_title =
-                    json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS);
-                let action = match body_title {
-                    Some(t) => format!("開 PR：{t}"),
-                    None => "開 PR".to_string(),
+            // --- PR Reviews ---
+            ("POST", ["pulls", n, "reviews"]) => {
+                let event = json_str_field(json_body.as_ref(), "event", 32).unwrap_or_default();
+                Some((format!("開 PR #{n} review"), event))
+            }
+            ("PUT", ["pulls", n, "reviews", id]) => {
+                Some((format!("改 PR #{n} review #{id}"), String::new()))
+            }
+            ("DELETE", ["pulls", n, "reviews", id]) => {
+                Some((format!("刪 PR #{n} review #{id}"), String::new()))
+            }
+
+            // --- PR Review Comments ---
+            ("POST", ["pulls", n, "comments"]) => {
+                Some((format!("開 PR #{n} 評論"), String::new()))
+            }
+            ("POST", ["pulls", n, "comments", id, "replies"]) => {
+                Some((format!("開 PR #{n} 評論 #{id} 回覆"), String::new()))
+            }
+            ("PATCH", ["pulls", "comments", id]) => {
+                Some((format!("改 PR 評論 #{id}"), String::new()))
+            }
+            ("DELETE", ["pulls", "comments", id]) => {
+                Some((format!("刪 PR 評論 #{id}"), String::new()))
+            }
+
+            // --- PR Requested Reviewers ---
+            ("POST", ["pulls", n, "requested_reviewers"]) => {
+                Some((format!("開 PR #{n} reviewer"), String::new()))
+            }
+            ("DELETE", ["pulls", n, "requested_reviewers"]) => {
+                Some((format!("刪 PR #{n} reviewer"), String::new()))
+            }
+
+            // --- Git Refs / Branches ---
+            ("POST", ["git", "refs"]) => {
+                let git_ref = json_str_field(json_body.as_ref(), "ref", MAX_REF_CHARS);
+                let action = match git_ref {
+                    Some(r) => format!("開 ref {r}"),
+                    None => "開 ref".to_string(),
                 };
                 Some((action, String::new()))
             }
-
-            // POST /repos/{o}/{r}/issues/{n}/comments
-            ("POST", ["issues", n, "comments"]) => {
-                Some((format!("在 issue/PR #{n} 留言"), String::new()))
+            ("PATCH", ["git", "refs", "heads", branch @ ..]) if !branch.is_empty() => {
+                let branch_name = sanitize_single_line(&branch.join("/"), MAX_REF_CHARS);
+                Some((format!("改 分支 {branch_name}"), String::new()))
             }
-
-            // PATCH /repos/{o}/{r}/pulls/{n}
-            ("PATCH", ["pulls", n]) => {
-                let title = enriched
-                    .clone()
-                    .or_else(|| {
-                        json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS)
-                    })
-                    .unwrap_or_default();
-                Some((format!("修改 PR #{n}"), title))
+            ("PATCH", ["git", "refs", resource, rest_id @ ..]) if !rest_id.is_empty() => {
+                let ident = sanitize_single_line(&rest_id.join("/"), MAX_REF_CHARS);
+                Some((format!("改 {resource} {ident}"), String::new()))
             }
-
-            // PATCH /repos/{o}/{r}/issues/{n}
-            ("PATCH", ["issues", n]) => {
-                let title = enriched
-                    .clone()
-                    .or_else(|| {
-                        json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS)
-                    })
-                    .unwrap_or_default();
-                Some((format!("修改 Issue #{n}"), title))
-            }
-
-            // DELETE /repos/{o}/{r}/git/refs/heads/{branch...} (preserves `/` in branch names)
             ("DELETE", ["git", "refs", "heads", branch @ ..]) if !branch.is_empty() => {
                 let branch_name = sanitize_single_line(&branch.join("/"), MAX_REF_CHARS);
-                Some((format!("刪除分支 {branch_name}"), String::new()))
+                Some((format!("刪 分支 {branch_name}"), String::new()))
             }
-
-            // DELETE any other /repos/{o}/{r}/... resource
-            ("DELETE", []) => Some((format!("刪除 repo {target}"), String::new())),
-            ("DELETE", [resource]) => Some((format!("刪除 {resource}"), String::new())),
             ("DELETE", ["git", "refs", resource, rest_id @ ..]) if !rest_id.is_empty() => {
                 let ident = sanitize_single_line(&rest_id.join("/"), MAX_REF_CHARS);
-                Some((format!("刪除 {resource} {ident}"), String::new()))
+                Some((format!("刪 {resource} {ident}"), String::new()))
             }
+            ("PUT", ["branches", branch @ .., "protection"]) if !branch.is_empty() => {
+                let branch_name = sanitize_single_line(&branch.join("/"), MAX_REF_CHARS);
+                Some((format!("改 分支 {branch_name} 保護規則"), String::new()))
+            }
+            ("DELETE", ["branches", branch @ .., "protection"]) if !branch.is_empty() => {
+                let branch_name = sanitize_single_line(&branch.join("/"), MAX_REF_CHARS);
+                Some((format!("刪 分支 {branch_name} 保護規則"), String::new()))
+            }
+
+            // --- Contents ---
+            ("PUT", ["contents", file_path @ ..]) if !file_path.is_empty() => {
+                let p = sanitize_single_line(&file_path.join("/"), MAX_REF_CHARS);
+                Some((format!("改 檔案 {p}"), String::new()))
+            }
+            ("DELETE", ["contents", file_path @ ..]) if !file_path.is_empty() => {
+                let p = sanitize_single_line(&file_path.join("/"), MAX_REF_CHARS);
+                Some((format!("刪 檔案 {p}"), String::new()))
+            }
+
+            // --- Releases ---
+            ("POST", ["releases"]) => {
+                let tag = json_str_field(json_body.as_ref(), "tag_name", MAX_REF_CHARS);
+                let action = match tag {
+                    Some(t) => format!("開 release {t}"),
+                    None => "開 release".to_string(),
+                };
+                Some((action, String::new()))
+            }
+            ("PATCH", ["releases", id]) => Some((format!("改 release #{id}"), String::new())),
+            ("DELETE", ["releases", id]) => Some((format!("刪 release #{id}"), String::new())),
+
+            // --- Repository ---
+            ("PATCH", []) => Some((format!("改 repo {target}"), String::new())),
+            ("DELETE", []) => Some((format!("刪 repo {target}"), String::new())),
+            // Generic DELETE any other /repos/{o}/{r}/... resource (excluding lock/dismissals/etc. ruled separately)
+            ("DELETE", ["issues", _, "lock"]) => None,
+            ("DELETE", [resource]) => Some((format!("刪 {resource}"), String::new())),
             ("DELETE", other) => {
                 let ident = sanitize_single_line(other[other.len() - 1], MAX_REF_CHARS);
                 let resource = other[..other.len() - 1].join("/");
-                Some((format!("刪除 {resource} {ident}"), String::new()))
+                Some((format!("刪 {resource} {ident}"), String::new()))
             }
 
-            // POST /repos/{o}/{r}/merges
-            ("POST", ["merges"]) => {
-                let head = json_str_field(json_body.as_ref(), "head", MAX_REF_CHARS);
-                let base = json_str_field(json_body.as_ref(), "base", MAX_REF_CHARS);
-                let action = match (head, base) {
-                    (Some(h), Some(b)) => format!("合併分支 {h} → {b}"),
-                    (Some(h), None) => format!("合併分支 {h}"),
-                    (None, Some(b)) => format!("合併分支 → {b}"),
-                    (None, None) => "合併分支".to_string(),
-                };
-                Some((action, String::new()))
-            }
-
+            // Operations that do not fit the closed 4-verb grammar (`開`/`改`/`刪`/`合併` for PR):
+            // - PUT/DELETE /issues/{n}/lock
+            // - POST /pulls/{n}/reviews/{id}/events
+            // - PUT /pulls/{n}/reviews/{id}/dismissals
+            // - POST /branches/{branch}/rename
+            // - POST /merges
+            // - POST /dispatches
+            // - POST /actions/workflows/{wf}/dispatches
+            // Fall through intentionally to `METHOD resource_type` (mapped: false) for Owner ruling.
             _ => None,
         };
 
@@ -322,9 +522,10 @@ pub fn build_card_display(
             };
         }
 
-        // Unmapped route under /repos/{o}/{r}/...
+        // Unmapped route under /repos/{o}/{r}/... -> HTTP method + parsed resource type
+        let resource_type = parse_resource_type(rest);
         return CardDisplay {
-            action: raw_action.clone(),
+            action: format!("{method_upper} {resource_type}"),
             title: String::new(),
             target,
             raw_action,
@@ -333,13 +534,96 @@ pub fn build_card_display(
         };
     }
 
+    // Unmapped route outside /repos/... -> HTTP method + parsed resource type
+    let resource_type = parse_resource_type(&segs);
     CardDisplay {
-        action: raw_action.clone(),
+        action: format!("{method_upper} {resource_type}"),
         title: String::new(),
         target: fallback_target.to_string(),
         raw_action,
         visibility,
         mapped: false,
+    }
+}
+
+/// Extract a concise resource type segment from a path slice for unmapped fallback titles.
+/// Always returns a non-empty token (e.g. `issues`, `check-runs`, `pulls`, or `resource`).
+fn parse_resource_type(segs: &[&str]) -> String {
+    if segs.is_empty() {
+        return "resource".to_string();
+    }
+    let meaningful: Vec<&str> = segs
+        .iter()
+        .copied()
+        .filter(|s| !s.is_empty() && !s.bytes().all(|b| b.is_ascii_digit()))
+        .collect();
+    let chosen = meaningful.last().copied().unwrap_or(segs[0]);
+    sanitize_single_line(&percent_decode_utf8(chosen), MAX_REF_CHARS)
+}
+
+/// Map `POST /graphql` mutations that cleanly fit the closed 4-verb grammar.
+/// Other GraphQL mutations fall back to `POST graphql` pending Owner ruling.
+fn map_graphql_display(body: Option<&Value>) -> Option<(String, String)> {
+    let query = body?.get("query")?.as_str()?;
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("mergePullRequest") {
+        Some(("合併 PR".to_string(), "GraphQL mergePullRequest".to_string()))
+    } else if trimmed.contains("createPullRequest") {
+        Some(("開 PR".to_string(), "GraphQL createPullRequest".to_string()))
+    } else if trimmed.contains("updatePullRequest") || trimmed.contains("closePullRequest") {
+        Some(("改 PR".to_string(), "GraphQL pullRequest".to_string()))
+    } else if trimmed.contains("createIssue") {
+        Some(("開 issue".to_string(), "GraphQL createIssue".to_string()))
+    } else if trimmed.contains("updateIssue") || trimmed.contains("closeIssue") {
+        Some(("改 issue".to_string(), "GraphQL issue".to_string()))
+    } else if trimmed.contains("addComment") {
+        Some(("開 評論".to_string(), "GraphQL addComment".to_string()))
+    } else if trimmed.contains("updateIssueComment") {
+        Some(("改 評論".to_string(), "GraphQL updateIssueComment".to_string()))
+    } else if trimmed.contains("deleteIssueComment") {
+        Some(("刪 評論".to_string(), "GraphQL deleteIssueComment".to_string()))
+    } else if trimmed.contains("addLabelsToLabelable") {
+        Some(("開 label".to_string(), "GraphQL addLabelsToLabelable".to_string()))
+    } else if trimmed.contains("removeLabelsFromLabelable") {
+        Some(("刪 label".to_string(), "GraphQL removeLabelsFromLabelable".to_string()))
+    } else if trimmed.contains("createRef") {
+        Some(("開 ref".to_string(), "GraphQL createRef".to_string()))
+    } else if trimmed.contains("updateRef") {
+        Some(("改 ref".to_string(), "GraphQL updateRef".to_string()))
+    } else if trimmed.contains("deleteRef") {
+        Some(("刪 ref".to_string(), "GraphQL deleteRef".to_string()))
+    } else if trimmed.contains("addPullRequestReview") {
+        Some(("開 review".to_string(), "GraphQL addPullRequestReview".to_string()))
+    } else {
+        None
+    }
+}
+
+/// Extract label names from a GitHub REST issue-labels JSON body (`["bug","docs"]` or `{"labels":["bug"]}`).
+fn extract_label_names(body: Option<&Value>) -> Option<String> {
+    let val = body?;
+    let arr = match val {
+        Value::Array(a) => a,
+        Value::Object(map) => map.get("labels")?.as_array()?,
+        _ => return None,
+    };
+    let names: Vec<String> = arr
+        .iter()
+        .filter_map(|item| {
+            item.as_str()
+                .or_else(|| item.get("name").and_then(|n| n.as_str()))
+        })
+        .map(|s| sanitize_single_line(s, 32))
+        .filter(|s| !s.is_empty())
+        .take(5)
+        .collect();
+    if names.is_empty() {
+        None
+    } else {
+        Some(names.join(", "))
     }
 }
 
@@ -376,6 +660,24 @@ fn sanitize_single_line(input: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
 
+    fn assert_not_vague(action: &str) {
+        assert!(!action.trim().is_empty(), "action must not be empty");
+        for banned in BANNED_VAGUE_TITLES {
+            assert!(
+                !action.contains(banned),
+                "action {action:?} contains banned vague title {banned:?}"
+            );
+        }
+    }
+
+    fn assert_closed_verb_grammar(action: &str) {
+        let first_word = action.split_whitespace().next().unwrap_or("");
+        assert!(
+            ALLOWED_ACTION_VERBS.contains(&first_word),
+            "mapped action {action:?} must start with one of {ALLOWED_ACTION_VERBS:?}, got {first_word:?}"
+        );
+    }
+
     #[test]
     fn maps_post_issue_with_and_without_title() {
         let with_title = build_card_display(
@@ -387,8 +689,8 @@ mod tests {
             Some(false),
         );
         assert!(with_title.mapped);
-        assert_eq!(with_title.action, "發 Issue：Fix login bug");
-        assert_eq!(with_title.title, "");
+        assert_eq!(with_title.action, "開 issue");
+        assert_eq!(with_title.title, "Fix login bug");
         assert_eq!(with_title.target, "org/demo-repo");
         assert_eq!(with_title.raw_action, "POST /repos/org/demo-repo/issues");
         assert_eq!(with_title.visibility.as_deref(), Some("public"));
@@ -402,7 +704,8 @@ mod tests {
             None,
         );
         assert!(no_title.mapped);
-        assert_eq!(no_title.action, "發 Issue");
+        assert_eq!(no_title.action, "開 issue");
+        assert_eq!(no_title.title, "");
         assert_eq!(no_title.visibility, None);
 
         let no_body = build_card_display(
@@ -414,7 +717,7 @@ mod tests {
             Some(true),
         );
         assert!(no_body.mapped);
-        assert_eq!(no_body.action, "發 Issue");
+        assert_eq!(no_body.action, "開 issue");
         assert_eq!(no_body.visibility.as_deref(), Some("private"));
     }
 
@@ -429,7 +732,7 @@ mod tests {
             Some(true),
         );
         assert!(d.mapped);
-        assert_eq!(d.action, "刪除 Issue #7");
+        assert_eq!(d.action, "刪 issue #7");
         assert_eq!(d.target, "org/demo-private");
         assert_eq!(d.raw_action, "DELETE /repos/org/demo-private/issues/7");
         assert_eq!(d.visibility.as_deref(), Some("private"));
@@ -484,7 +787,8 @@ mod tests {
             Some(false),
         );
         assert!(with_title.mapped);
-        assert_eq!(with_title.action, "開 PR：Add retry jitter");
+        assert_eq!(with_title.action, "開 PR");
+        assert_eq!(with_title.title, "Add retry jitter");
 
         let no_title = build_card_display(
             "POST",
@@ -496,6 +800,7 @@ mod tests {
         );
         assert!(no_title.mapped);
         assert_eq!(no_title.action, "開 PR");
+        assert_eq!(no_title.title, "");
     }
 
     #[test]
@@ -509,8 +814,77 @@ mod tests {
             Some(true),
         );
         assert!(d.mapped);
-        assert_eq!(d.action, "在 issue/PR #19 留言");
+        assert_eq!(d.action, "開 issue #19 評論");
         assert_eq!(d.target, "org/demo-repo");
+    }
+
+    #[test]
+    fn maps_issue_labels_and_repo_labels_crud() {
+        let add = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/issues/12/labels",
+            Some(br#"{"labels":["bug","p1"]}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(add.mapped);
+        assert_eq!(add.action, "開 issue #12 label bug, p1");
+
+        let replace = build_card_display(
+            "PUT",
+            "/repos/org/demo-repo/issues/12/labels",
+            Some(br#"["docs"]"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(replace.mapped);
+        assert_eq!(replace.action, "改 issue #12 label docs");
+
+        let remove_one = build_card_display(
+            "DELETE",
+            "/repos/org/demo-repo/issues/12/labels/good%20first%20issue",
+            None,
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(remove_one.mapped);
+        assert_eq!(remove_one.action, "刪 issue #12 label good first issue");
+
+        let clear_all = build_card_display(
+            "DELETE",
+            "/repos/org/demo-repo/issues/12/labels",
+            None,
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(clear_all.mapped);
+        assert_eq!(clear_all.action, "刪 issue #12 全部 label");
+
+        let create_repo_label = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/labels",
+            Some(br#"{"name":"needs-triage","color":"ededed"}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(create_repo_label.mapped);
+        assert_eq!(create_repo_label.action, "開 label needs-triage");
+
+        let patch_repo_label = build_card_display(
+            "PATCH",
+            "/repos/org/demo-repo/labels/bug",
+            Some(br#"{"color":"ff0000"}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(patch_repo_label.mapped);
+        assert_eq!(patch_repo_label.action, "改 label bug");
     }
 
     #[test]
@@ -524,7 +898,7 @@ mod tests {
             Some(false),
         );
         assert!(pr.mapped);
-        assert_eq!(pr.action, "修改 PR #11");
+        assert_eq!(pr.action, "改 PR #11");
         assert_eq!(pr.title, "Refactor parser");
 
         let issue = build_card_display(
@@ -536,7 +910,7 @@ mod tests {
             None,
         );
         assert!(issue.mapped);
-        assert_eq!(issue.action, "修改 Issue #12");
+        assert_eq!(issue.action, "改 issue #12");
         assert_eq!(issue.title, "Updated issue title");
     }
 
@@ -551,7 +925,7 @@ mod tests {
             Some(true),
         );
         assert!(nested.mapped);
-        assert_eq!(nested.action, "刪除分支 feature/team/old-branch");
+        assert_eq!(nested.action, "刪 分支 feature/team/old-branch");
         assert_eq!(nested.target, "org/demo-repo");
         assert_eq!(
             nested.raw_action,
@@ -570,7 +944,7 @@ mod tests {
             None,
         );
         assert!(tag.mapped);
-        assert_eq!(tag.action, "刪除 tags v1.2.3");
+        assert_eq!(tag.action, "刪 tags v1.2.3");
 
         let label = build_card_display(
             "DELETE",
@@ -581,7 +955,7 @@ mod tests {
             None,
         );
         assert!(label.mapped);
-        assert_eq!(label.action, "刪除 labels bug");
+        assert_eq!(label.action, "刪 label bug");
 
         let release = build_card_display(
             "DELETE",
@@ -592,7 +966,7 @@ mod tests {
             None,
         );
         assert!(release.mapped);
-        assert_eq!(release.action, "刪除 releases 99");
+        assert_eq!(release.action, "刪 release #99");
 
         let comment = build_card_display(
             "DELETE",
@@ -603,7 +977,7 @@ mod tests {
             None,
         );
         assert!(comment.mapped);
-        assert_eq!(comment.action, "刪除 issues/comments 55");
+        assert_eq!(comment.action, "刪 評論 #55");
 
         let repo = build_card_display(
             "DELETE",
@@ -614,63 +988,223 @@ mod tests {
             None,
         );
         assert!(repo.mapped);
-        assert_eq!(repo.action, "刪除 repo org/demo-repo");
+        assert_eq!(repo.action, "刪 repo org/demo-repo");
     }
 
     #[test]
-    fn maps_post_merges_head_and_base() {
-        let full = build_card_display(
+    fn maps_reviews_contents_releases_and_graphql() {
+        let approve = build_card_display(
             "POST",
-            "/repos/org/demo-repo/merges",
-            Some(br#"{"head":"feature/a","base":"main"}"#),
-            "api.example.test",
-            None,
-            Some(false),
-        );
-        assert!(full.mapped);
-        assert_eq!(full.action, "合併分支 feature/a → main");
-
-        let missing = build_card_display(
-            "POST",
-            "/repos/org/demo-repo/merges",
-            Some(br#"{}"#),
+            "/repos/org/demo-repo/pulls/9/reviews",
+            Some(br#"{"event":"APPROVE"}"#),
             "api.example.test",
             None,
             None,
         );
-        assert!(missing.mapped);
-        assert_eq!(missing.action, "合併分支");
+        assert!(approve.mapped);
+        assert_eq!(approve.action, "開 PR #9 review");
+        assert_eq!(approve.title, "APPROVE");
+
+        let put_file = build_card_display(
+            "PUT",
+            "/repos/org/demo-repo/contents/docs/guide.md",
+            None,
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(put_file.mapped);
+        assert_eq!(put_file.action, "改 檔案 docs/guide.md");
+
+        let rel = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/releases",
+            Some(br#"{"tag_name":"v2.0.0"}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(rel.mapped);
+        assert_eq!(rel.action, "開 release v2.0.0");
+
+        let gql_merge = build_card_display(
+            "POST",
+            "/graphql",
+            Some(br#"{"query":"mutation { mergePullRequest(input:{pullRequestId:\"PR_1\"}) { clientMutationId } }"}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(gql_merge.mapped);
+        assert_eq!(gql_merge.action, "合併 PR");
+        assert_eq!(gql_merge.title, "GraphQL mergePullRequest");
+
+        let gql_unknown = build_card_display(
+            "POST",
+            "/graphql",
+            None,
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(!gql_unknown.mapped);
+        assert_eq!(gql_unknown.action, "POST graphql");
     }
 
     #[test]
-    fn unmapped_routes_fall_back_to_method_and_path() {
+    fn non_closed_grammar_ops_fall_back_to_method_and_resource_for_owner_ruling() {
+        let cases = [
+            ("PUT", "/repos/org/demo-repo/issues/1/lock", "PUT lock"),
+            ("DELETE", "/repos/org/demo-repo/issues/1/lock", "DELETE lock"),
+            ("POST", "/repos/org/demo-repo/pulls/1/reviews/2/events", "POST events"),
+            ("PUT", "/repos/org/demo-repo/pulls/1/reviews/2/dismissals", "PUT dismissals"),
+            ("POST", "/repos/org/demo-repo/branches/main/rename", "POST rename"),
+            ("POST", "/repos/org/demo-repo/merges", "POST merges"),
+            ("POST", "/repos/org/demo-repo/dispatches", "POST dispatches"),
+            ("POST", "/repos/org/demo-repo/actions/workflows/ci.yml/dispatches", "POST dispatches"),
+        ];
+        for (method, path, expected) in cases {
+            let d = build_card_display(method, path, None, "api.example.test", None, None);
+            assert!(!d.mapped, "{method} {path} should stay unmapped pending owner verb ruling");
+            assert_eq!(d.action, expected);
+            assert_eq!(d.target, "org/demo-repo");
+            assert_not_vague(&d.action);
+        }
+    }
+
+    #[test]
+    fn unmapped_routes_fall_back_to_method_and_resource_type() {
         let repo_unmapped = build_card_display(
             "POST",
-            "/repos/org/demo-repo/dispatches?ref=main",
+            "/repos/org/demo-repo/check-runs/42?ref=main",
             None,
             "api.example.test",
             None,
             None,
         );
         assert!(!repo_unmapped.mapped);
-        assert_eq!(repo_unmapped.action, "POST /repos/org/demo-repo/dispatches");
+        assert_eq!(repo_unmapped.action, "POST check-runs");
         assert_eq!(repo_unmapped.target, "org/demo-repo");
         assert_eq!(
             repo_unmapped.raw_action,
-            "POST /repos/org/demo-repo/dispatches"
+            "POST /repos/org/demo-repo/check-runs/42"
         );
+        assert_not_vague(&repo_unmapped.action);
 
         let other = build_card_display(
-            "POST",
-            "/custom/endpoint",
+            "PATCH",
+            "/orgs/my-org/teams/core",
             None,
             "service.example.test",
             None,
             None,
         );
         assert!(!other.mapped);
-        assert_eq!(other.action, "POST /custom/endpoint");
+        assert_eq!(other.action, "PATCH core");
         assert_eq!(other.target, "service.example.test");
+        assert_not_vague(&other.action);
+
+        let root = build_card_display(
+            "POST",
+            "/",
+            None,
+            "service.example.test",
+            None,
+            None,
+        );
+        assert!(!root.mapped);
+        assert_eq!(root.action, "POST resource");
+        assert_not_vague(&root.action);
+    }
+
+    #[test]
+    fn lint_guard_closed_grammar_and_no_banned_vague_titles() {
+        let cases: &[(&str, &str, Option<&[u8]>)] = &[
+            ("POST", "/repos/org/demo-repo/issues", Some(br#"{"title":"T"}"#)),
+            ("PATCH", "/repos/org/demo-repo/issues/1", None),
+            ("DELETE", "/repos/org/demo-repo/issues/1", None),
+            ("PUT", "/repos/org/demo-repo/issues/1/lock", None),
+            ("DELETE", "/repos/org/demo-repo/issues/1/lock", None),
+            ("POST", "/repos/org/demo-repo/issues/1/comments", None),
+            ("PATCH", "/repos/org/demo-repo/issues/comments/2", None),
+            ("DELETE", "/repos/org/demo-repo/issues/comments/2", None),
+            ("POST", "/repos/org/demo-repo/issues/1/labels", Some(br#"["bug"]"#)),
+            ("PUT", "/repos/org/demo-repo/issues/1/labels", Some(br#"["docs"]"#)),
+            ("DELETE", "/repos/org/demo-repo/issues/1/labels/bug", None),
+            ("DELETE", "/repos/org/demo-repo/issues/1/labels", None),
+            ("POST", "/repos/org/demo-repo/issues/1/assignees", None),
+            ("DELETE", "/repos/org/demo-repo/issues/1/assignees", None),
+            ("POST", "/repos/org/demo-repo/issues/1/reactions", None),
+            ("DELETE", "/repos/org/demo-repo/issues/1/reactions/9", None),
+            ("POST", "/repos/org/demo-repo/issues/comments/2/reactions", None),
+            ("DELETE", "/repos/org/demo-repo/issues/comments/2/reactions/9", None),
+            ("POST", "/repos/org/demo-repo/issues/1/sub_issues", None),
+            ("DELETE", "/repos/org/demo-repo/issues/1/sub_issue", None),
+            ("POST", "/repos/org/demo-repo/labels", Some(br#"{"name":"x"}"#)),
+            ("PATCH", "/repos/org/demo-repo/labels/x", None),
+            ("DELETE", "/repos/org/demo-repo/labels/x", None),
+            ("POST", "/repos/org/demo-repo/milestones", None),
+            ("PATCH", "/repos/org/demo-repo/milestones/3", None),
+            ("DELETE", "/repos/org/demo-repo/milestones/3", None),
+            ("POST", "/repos/org/demo-repo/pulls", None),
+            ("PATCH", "/repos/org/demo-repo/pulls/4", None),
+            ("PUT", "/repos/org/demo-repo/pulls/4/merge", None),
+            ("PUT", "/repos/org/demo-repo/pulls/4/update-branch", None),
+            ("POST", "/repos/org/demo-repo/pulls/4/reviews", None),
+            ("PUT", "/repos/org/demo-repo/pulls/4/reviews/5", None),
+            ("POST", "/repos/org/demo-repo/pulls/4/reviews/5/events", None),
+            ("PUT", "/repos/org/demo-repo/pulls/4/reviews/5/dismissals", None),
+            ("DELETE", "/repos/org/demo-repo/pulls/4/reviews/5", None),
+            ("POST", "/repos/org/demo-repo/pulls/4/comments", None),
+            ("POST", "/repos/org/demo-repo/pulls/4/comments/6/replies", None),
+            ("PATCH", "/repos/org/demo-repo/pulls/comments/6", None),
+            ("DELETE", "/repos/org/demo-repo/pulls/comments/6", None),
+            ("POST", "/repos/org/demo-repo/pulls/4/requested_reviewers", None),
+            ("DELETE", "/repos/org/demo-repo/pulls/4/requested_reviewers", None),
+            ("POST", "/repos/org/demo-repo/merges", None),
+            ("POST", "/repos/org/demo-repo/git/refs", None),
+            ("PATCH", "/repos/org/demo-repo/git/refs/heads/main", None),
+            ("DELETE", "/repos/org/demo-repo/git/refs/heads/main", None),
+            ("POST", "/repos/org/demo-repo/branches/main/rename", None),
+            ("PUT", "/repos/org/demo-repo/branches/main/protection", None),
+            ("DELETE", "/repos/org/demo-repo/branches/main/protection", None),
+            ("PUT", "/repos/org/demo-repo/contents/README.md", None),
+            ("DELETE", "/repos/org/demo-repo/contents/README.md", None),
+            ("POST", "/repos/org/demo-repo/releases", None),
+            ("PATCH", "/repos/org/demo-repo/releases/7", None),
+            ("DELETE", "/repos/org/demo-repo/releases/7", None),
+            ("POST", "/repos/org/demo-repo/dispatches", None),
+            ("POST", "/repos/org/demo-repo/actions/workflows/ci.yml/dispatches", None),
+            ("PATCH", "/repos/org/demo-repo", None),
+            ("DELETE", "/repos/org/demo-repo", None),
+            ("POST", "/graphql", Some(br#"{"query":"mutation { mergePullRequest(input:{}) { id } }"}"#)),
+            ("POST", "/graphql", Some(br#"{"query":"mutation { createIssue(input:{}) { id } }"}"#)),
+            ("POST", "/graphql", None),
+            ("POST", "/repos/org/demo-repo/unknown-resource/123", None),
+            ("PUT", "/custom/endpoint", None),
+        ];
+
+        for &(method, path, body) in cases {
+            let d = build_card_display(method, path, body, "api.example.test", None, None);
+            assert_not_vague(&d.action);
+            if d.mapped {
+                assert_closed_verb_grammar(&d.action);
+            } else {
+                assert!(
+                    d.action.starts_with(&method.to_ascii_uppercase()),
+                    "unmapped fallback {0:?} must start with HTTP method {method}",
+                    d.action
+                );
+                assert!(
+                    d.action.split_whitespace().count() >= 2,
+                    "unmapped fallback {0:?} must include method + resource type",
+                    d.action
+                );
+            }
+            if path.starts_with("/repos/") {
+                assert_eq!(d.target, "org/demo-repo");
+            }
+        }
     }
 
     #[test]
@@ -690,7 +1224,8 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(d.action, "發 Issue：Line1 Line2 extra");
+        assert_eq!(d.action, "開 issue");
+        assert_eq!(d.title, "Line1 Line2 extra");
     }
 
     #[test]
@@ -751,10 +1286,7 @@ mod tests {
     #[test]
     fn sentinel_reason_strips_unicode_format_and_bidi_chars() {
         let raw = "abc\u{200B}def\u{202E}ghi\u{2066}jkl\u{FEFF}\u{00AD}\u{061C}mno";
-        assert_eq!(
-            sanitize_sentinel_reason(raw).as_deref(),
-            Some("abcdefghijklmno")
-        );
+        assert_eq!(sanitize_sentinel_reason(raw).as_deref(), Some("abcdefghijklmno"));
         // Only format/bidi chars -> None
         assert_eq!(
             sanitize_sentinel_reason("\u{200B}\u{202E}\u{FEFF}\u{2069}"),
@@ -765,11 +1297,13 @@ mod tests {
             sanitize_sentinel_reason("ok%F3%A0%81%94").as_deref(),
             Some("ok")
         );
-        assert_eq!(sanitize_sentinel_reason("%F3%A0%81%94%F3%A0%81%A1"), None);
+        assert_eq!(
+            sanitize_sentinel_reason("%F3%A0%81%94%F3%A0%81%A1"),
+            None
+        );
         // Arabic number/sign format characters U+0600..=U+0605
         assert_eq!(
-            sanitize_sentinel_reason("a\u{0600}\u{0601}\u{0602}\u{0603}\u{0604}\u{0605}b")
-                .as_deref(),
+            sanitize_sentinel_reason("a\u{0600}\u{0601}\u{0602}\u{0603}\u{0604}\u{0605}b").as_deref(),
             Some("ab")
         );
         assert_eq!(
@@ -800,8 +1334,14 @@ mod tests {
     #[test]
     fn sentinel_reason_duplicate_headers_uses_first_value() {
         let mut headers = HeaderMap::new();
-        headers.append(SENTINEL_REASON_HEADER, "first reason".parse().unwrap());
-        headers.append(SENTINEL_REASON_HEADER, "second reason".parse().unwrap());
+        headers.append(
+            SENTINEL_REASON_HEADER,
+            "first reason".parse().unwrap(),
+        );
+        headers.append(
+            SENTINEL_REASON_HEADER,
+            "second reason".parse().unwrap(),
+        );
         assert_eq!(
             extract_sentinel_reason(&headers).as_deref(),
             Some("first reason")
@@ -824,10 +1364,7 @@ mod tests {
             sanitize_github_login("demo-bot-login").as_deref(),
             Some("demo-bot-login")
         );
-        assert_eq!(
-            sanitize_github_login("  OctoCat1  ").as_deref(),
-            Some("OctoCat1")
-        );
+        assert_eq!(sanitize_github_login("  OctoCat1  ").as_deref(), Some("OctoCat1"));
         assert_eq!(sanitize_github_login(""), None);
         assert_eq!(sanitize_github_login("   "), None);
         assert_eq!(sanitize_github_login("-bad"), None);
@@ -835,10 +1372,7 @@ mod tests {
         assert_eq!(sanitize_github_login("user@example.test"), None);
         assert_eq!(sanitize_github_login("bad login"), None);
         assert_eq!(sanitize_github_login("bad/login"), None);
-        assert_eq!(
-            sanitize_github_login(&"a".repeat(39)).as_deref(),
-            Some("a".repeat(39).as_str())
-        );
+        assert_eq!(sanitize_github_login(&"a".repeat(39)).as_deref(), Some("a".repeat(39).as_str()));
         assert_eq!(sanitize_github_login(&"a".repeat(40)), None);
     }
 }

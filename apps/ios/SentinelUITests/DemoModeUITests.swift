@@ -45,14 +45,14 @@ final class DemoModeUITests: XCTestCase {
         let tryDemoButton = app.buttons["tryDemoButton"]
         let webView = enterDemoAndResetHistory()
 
-        // Card 1: clean green merge ("合併 PR" / "demo-org/demo-repo")
-        XCTAssertTrue(webView.staticTexts["合併 PR"].firstMatch.waitForExistence(timeout: 6), "Clean green merge card should appear first")
+        // Card 1: clean green merge ("合併 PR #42" / "demo-org/demo-repo")
+        XCTAssertTrue(webView.staticTexts["合併 PR #42"].firstMatch.waitForExistence(timeout: 6), "Clean green merge card should appear first")
         let start = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.80, dy: 0.35))
         let endLeft = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.35))
         start.press(forDuration: 0.05, thenDragTo: endLeft)
 
         // Card 2: infra orange hit (192.0.2.10, swipe-approvable)
-        XCTAssertTrue(webView.staticTexts["調整設定"].firstMatch.waitForExistence(timeout: 6), "Orange infra card should promote to top")
+        XCTAssertTrue(webView.staticTexts["改 檔案 config/staging.toml"].firstMatch.waitForExistence(timeout: 6), "Orange infra card should promote to top")
         start.press(forDuration: 0.05, thenDragTo: endLeft)
 
         // Card 3: credential red hit (locked on card list — deny inside detail)
@@ -96,11 +96,11 @@ final class DemoModeUITests: XCTestCase {
         app.buttons["drawerItem_cards"].tap()
 
         // Swipe past green & orange cards to reach red locked card
-        XCTAssertTrue(webView.staticTexts["合併 PR"].firstMatch.waitForExistence(timeout: 6))
+        XCTAssertTrue(webView.staticTexts["合併 PR #42"].firstMatch.waitForExistence(timeout: 6))
         let start = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.80, dy: 0.35))
         let endLeft = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.35))
         start.press(forDuration: 0.05, thenDragTo: endLeft)
-        XCTAssertTrue(webView.staticTexts["調整設定"].firstMatch.waitForExistence(timeout: 6))
+        XCTAssertTrue(webView.staticTexts["改 檔案 config/staging.toml"].firstMatch.waitForExistence(timeout: 6))
         start.press(forDuration: 0.05, thenDragTo: endLeft)
         XCTAssertTrue(webView.staticTexts["Rotate placeholder token fixture (locked)"].firstMatch.waitForExistence(timeout: 6))
 
