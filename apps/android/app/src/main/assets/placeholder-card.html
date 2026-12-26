@@ -98,11 +98,19 @@
     flex-shrink: 0;
     stroke: currentColor;
   }
+  .hero-action,
+  .hero-repo,
+  .card-title {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
   body[data-theme="style-b"] .hero-action {
     font-size: 30px;
     font-weight: 800;
     letter-spacing: -0.025em;
-    line-height: 1.1;
+    line-height: 1.15;
     margin: 0 0 4px 0;
     color: #fff;
     text-transform: uppercase;
