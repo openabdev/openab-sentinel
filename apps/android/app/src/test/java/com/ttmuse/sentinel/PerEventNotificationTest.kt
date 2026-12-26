@@ -95,4 +95,40 @@ class PerEventNotificationTest {
         assertTrue(ApprovalNotifier.removedEventIds(emptyList(), reconciled).isEmpty())
         assertTrue(ApprovalNotifier.removedEventIds(previous, previous).isEmpty())
     }
+
+    @Test
+    fun staleNotificationTagsReconcilesZombiesAfterProcessDeath() {
+        val activePendingTag = ApprovalNotifier.notificationTagForEvent("evt-still-pending")
+        val zombieTag = ApprovalNotifier.notificationTagForEvent("evt-decided-while-dead")
+        val activeTagsFromOs = listOf(
+            activePendingTag,
+            zombieTag,
+            ApprovalNotifier.FALLBACK_NOTIFICATION_TAG,
+            "other_channel_notification",
+            null
+        )
+        // Simulate process recreation: no in-memory previousPendingIds, only OS active tags
+        // vs authoritative snapshot containing evt-still-pending.
+        val stale = ApprovalNotifier.staleNotificationTags(
+            activeTags = activeTagsFromOs,
+            activePendingIds = listOf("evt-still-pending")
+        )
+        assertEquals(
+            setOf(zombieTag, ApprovalNotifier.FALLBACK_NOTIFICATION_TAG),
+            stale
+        )
+        assertFalse(stale.contains(activePendingTag))
+        assertFalse(stale.contains("other_channel_notification"))
+    }
+
+    @Test
+    fun staleNotificationTagsCancelsAllSentinelTagsWhenSnapshotEmpty() {
+        val tagA = ApprovalNotifier.notificationTagForEvent("evt-a")
+        val tagB = ApprovalNotifier.notificationTagForEvent("evt-b")
+        val stale = ApprovalNotifier.staleNotificationTags(
+            activeTags = listOf(tagA, tagB, "unrelated_tag"),
+            activePendingIds = emptyList()
+        )
+        assertEquals(setOf(tagA, tagB), stale)
+    }
 }

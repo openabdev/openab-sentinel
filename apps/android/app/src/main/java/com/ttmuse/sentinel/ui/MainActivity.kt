@@ -522,7 +522,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         }
         if (accepted) {
             incoming.forEach { evt ->
-                if (evt.status != EventStatus.PENDING) {
+                if (evt.status != EventStatus.PENDING || evt.isExpired()) {
                     ApprovalNotifier.cancelNotification(this, evt.id)
                 }
             }
@@ -572,6 +572,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             ApprovalNotifier.removedEventIds(previousPendingIds, reconciledPendingIds).forEach { dismissedId ->
                 ApprovalNotifier.cancelNotification(this, dismissedId)
             }
+            ApprovalNotifier.reconcileActiveNotifications(this, reconciledPendingIds)
             initialCatchUpFailed = false
             if (isWakeupResync) {
                 val newPending = newCardTracker.reconcileWakeupSnapshot(snapshot)

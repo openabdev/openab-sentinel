@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -33,8 +34,12 @@ data class NotificationContent(
  * - Each `event_id` is posted under a distinct deterministic notification tag and
  *   `PendingIntent` request code so concurrent pending events never overwrite one another.
  * - `setOnlyAlertOnce(false)` ensures every newly held event alerts per channel settings.
+ * - All `NotificationManager` / `NotificationManagerCompat` side-effect calls are wrapped
+ *   in `runCatching` so permission TOCTOU or `SecurityException` cannot crash background
+ *   services.
  */
 object ApprovalNotifier {
+    private const val TAG = "SentinelNotify"
     const val CHANNEL_ID = "sentinel_approval_requests"
     const val CHANNEL_NAME = "Approval Requests"
     const val CHANNEL_DESCRIPTION = "Alerts when a new approval request arrives"
@@ -97,6 +102,26 @@ object ApprovalNotifier {
         return previousIds.filterTo(LinkedHashSet()) { it !in remaining }
     }
 
+    /**
+     * Returns active notification tags belonging to Sentinel (`sentinel_event_*`, including
+     * [FALLBACK_NOTIFICATION_TAG]) that are NOT associated with any currently pending event
+     * in [activePendingIds].
+     *
+     * Used after an authoritative `status=pending` snapshot so zombie notifications that
+     * survived process death (when in-memory previous IDs are empty) are dismissed.
+     */
+    fun staleNotificationTags(
+        activeTags: Collection<String?>,
+        activePendingIds: Collection<String>
+    ): Set<String> {
+        val keepTags = activePendingIds.mapTo(mutableSetOf()) { notificationTagForEvent(it) }
+        return activeTags
+            .filterNotNull()
+            .filterTo(LinkedHashSet()) { tag ->
+                tag.startsWith(EVENT_TAG_PREFIX) && tag !in keepTags
+            }
+    }
+
     private fun fnv1a32(value: String): Int {
         var hash = 0x811c9dc5.toInt()
         for (byte in value.toByteArray(Charsets.UTF_8)) {
@@ -107,17 +132,21 @@ object ApprovalNotifier {
     }
 
     fun ensureChannel(context: Context) {
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            CHANNEL_NAME,
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = CHANNEL_DESCRIPTION
-            enableVibration(true)
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        runCatching {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                CHANNEL_NAME,
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = CHANNEL_DESCRIPTION
+                enableVibration(true)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+            manager.createNotificationChannel(channel)
+        }.onFailure {
+            Log.w(TAG, "Failed to ensure notification channel")
         }
-        manager.createNotificationChannel(channel)
     }
 
     fun hasNotificationPermission(context: Context): Boolean {
@@ -131,7 +160,11 @@ object ApprovalNotifier {
         }
     }
 
-    fun showWakeupNotification(context: Context, eventId: String? = null) {
+    fun showWakeupNotification(
+        context: Context,
+        eventId: String? = null,
+        timeoutAfterMs: Long? = null
+    ) {
         ensureChannel(context)
         if (!hasNotificationPermission(context)) return
 
@@ -157,7 +190,7 @@ object ApprovalNotifier {
             .build()
 
         val allowVibration = NewCardHaptics.shouldVibrate(context)
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_sentinel)
             .setContentTitle(content.title)
             .setContentText(content.text)
@@ -169,23 +202,63 @@ object ApprovalNotifier {
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
             .setDefaults(if (allowVibration) NotificationCompat.DEFAULT_ALL else NotificationCompat.DEFAULT_LIGHTS)
-            .build()
 
-        NotificationManagerCompat.from(context).notify(tag, NOTIFICATION_ID, notification)
+        if (timeoutAfterMs != null && timeoutAfterMs > 0L) {
+            builder.setTimeoutAfter(timeoutAfterMs)
+        }
+
+        val notification = builder.build()
+        runCatching {
+            NotificationManagerCompat.from(context).notify(tag, NOTIFICATION_ID, notification)
+        }.onFailure {
+            Log.w(TAG, "Failed to post wake-up notification")
+        }
     }
 
     /**
      * Dismisses the notification slot associated with [eventId].
      */
     fun cancelNotification(context: Context, eventId: String?) {
-        NotificationManagerCompat.from(context)
-            .cancel(notificationTagForEvent(eventId), NOTIFICATION_ID)
+        runCatching {
+            NotificationManagerCompat.from(context)
+                .cancel(notificationTagForEvent(eventId), NOTIFICATION_ID)
+        }.onFailure {
+            Log.w(TAG, "Failed to cancel notification")
+        }
+    }
+
+    /**
+     * Dismisses any active `sentinel_event_*` system notifications that are not in
+     * [activePendingIds].
+     *
+     * Call ONLY after an authoritative `status=pending` snapshot succeeds — never when
+     * the snapshot fetch fails.
+     */
+    fun reconcileActiveNotifications(context: Context, activePendingIds: Collection<String>) {
+        runCatching {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            val activeTags = manager.activeNotifications
+                .filter { it.id == NOTIFICATION_ID }
+                .map { it.tag }
+            val staleTags = staleNotificationTags(activeTags, activePendingIds)
+            val compat = NotificationManagerCompat.from(context)
+            staleTags.forEach { tag ->
+                runCatching { compat.cancel(tag, NOTIFICATION_ID) }
+                    .onFailure { Log.w(TAG, "Failed to cancel stale notification") }
+            }
+        }.onFailure {
+            Log.w(TAG, "Failed to reconcile active notifications")
+        }
     }
 
     /**
      * Dismisses all active Sentinel notifications (e.g. on unpair/sign-out).
      */
     fun cancelAllNotifications(context: Context) {
-        NotificationManagerCompat.from(context).cancelAll()
+        runCatching {
+            NotificationManagerCompat.from(context).cancelAll()
+        }.onFailure {
+            Log.w(TAG, "Failed to cancel all notifications")
+        }
     }
 }
