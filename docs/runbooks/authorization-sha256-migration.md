@@ -17,14 +17,24 @@ Output must be 64 lowercase hex characters.
 
 ## Guardrail: Cross-Table Hash Uniqueness
 
-`Config::validate` rejects any policy where an `[[identity]].authorization_sha256` equals any `[[token_identity]].token_sha256`. This prevents accidental shadow matching between the two admission paths and fails fast on startup without echoing the hash value.
+`Config::validate` rejects any policy where an `[[identity]].authorization_sha256` equals any `[[token_identity]].token_sha256`. This prevents accidental shadow matching between the two admission paths and fails fast on startup/reload using numeric indices only (`token_identity[i].token_sha256` / `identity[j].authorization_sha256`) without echoing user-controlled names or hash values.
+
+## Zero-Downtime Policy Reload
+
+`auth-proxy` hot-reloads the policy file automatically on file change via `reload_tick` (`crates/ap-proxy/src/passthrough.rs`). For valid policy updates:
+
+- No process restart is required.
+- The in-memory hold table is preserved; pending holds remain active as long as the updated policy still yields `hold` for that identity, route, method, and path.
+- Any hold no longer matched by the updated policy (or all holds if the policy file becomes missing or invalid) is dropped by `reload_tick`.
+
+> **Note on process restarts:** If a full process restart is ever required (for example, when upgrading the binary itself), restarting clears the in-memory hold table. Confirm zero active pending holds before restarting.
 
 ## Zero-Downtime Migration Steps
 
 ### 1. Pre-flight
 - [ ] Confirm the deployed `auth-proxy` binary supports `[[identity]].authorization_sha256`.
-- [ ] Confirm zero active pending holds before any restart (restarting clears the in-memory hold table).
 - [ ] Confirm the target identity name does **not** reuse the existing `[[token_identity]].name` while both tables are present (names share the audit namespace).
+- [ ] Confirm the candidate policy file is valid before replacing the active file (an invalid file causes `reload_tick` to drop pending holds and fail closed).
 
 ### 2. Provision a New Credential (Recommended) or Cut Over Atomically
 
@@ -43,16 +53,16 @@ Output must be 64 lowercase hex characters.
   decision = "hold"
   path_patterns = ["/<example-path>/*"]
   ```
-- [ ] Validate the candidate policy before reload/restart (fails closed if any hash collides across tables).
-- [ ] Restart `auth-proxy` and confirm both the legacy `[[token_identity]]` and the new `[[identity]]` load cleanly.
+- [ ] Validate the candidate policy before atomically replacing the live policy file (fails closed if any hash collides across tables).
+- [ ] Wait for `reload_tick` to load the updated policy file (zero downtime; pending holds for the existing `[[token_identity]]` are preserved because its block and grants remain intact).
 - [ ] Switch the caller to send the new `Authorization` header and verify audit logs attribute requests to `<new-identity-name>`.
-- [ ] Once zero traffic matches the legacy `[[token_identity]]`, remove the `[[token_identity]]` block and its grants, then restart `auth-proxy`.
+- [ ] Once zero traffic matches the legacy `[[token_identity]]`, remove the `[[token_identity]]` block and its grants, validate, and atomically update the policy file so `reload_tick` drops only the retired entry.
 - [ ] Revoke the old credential upstream.
 
-**Option B — Reusing the same credential (maintenance window):**
-- [ ] Because `Config::validate` forbids the same hash in both tables simultaneously, replace `[[token_identity]]` with `[[identity]].authorization_sha256` in a single atomic policy edit.
+**Option B — Reusing the same credential (brief atomic cutover):**
+- [ ] Because `Config::validate` forbids the same hash in both tables simultaneously, replace `[[token_identity]]` with `[[identity]].authorization_sha256` in a single atomic policy file edit.
 - [ ] Update the corresponding `[[grant]]` entries (`identity = "<identity-name>"`).
-- [ ] Validate the candidate policy, confirm zero active pending holds, and restart `auth-proxy`.
+- [ ] Validate the candidate policy and atomically replace the live policy file. Note that `reload_tick` will drop any pending holds tied to the old `[[token_identity]]` name if the name changes; drain pending holds first if you need zero dropped holds.
 
 ### 3. Post-Switch Verification
 - [ ] Confirm requests with the migrated `Authorization` header match the expected `[[identity]]` name and policy verdict (`allow` / `hold` / `deny`).
@@ -61,5 +71,5 @@ Output must be 64 lowercase hex characters.
 - [ ] Confirm the old `[[token_identity]]` entry (if rotated) is removed and its credential revoked.
 
 ### 4. Rollback
-- **During Option A (before removing `[[token_identity]]`):** Point the caller back to the previous credential; no restart required.
-- **After removing `[[token_identity]]` (or Option B):** Restore the previous `[[token_identity]]` block and grants, remove the conflicting `[[identity]].authorization_sha256`, validate the policy, verify zero pending holds, and restart `auth-proxy`.
+- **During Option A (before removing `[[token_identity]]`):** Point the caller back to the previous credential; no policy reload or restart required.
+- **After removing `[[token_identity]]` (or Option B):** Restore the previous `[[token_identity]]` block and grants, remove the conflicting `[[identity]].authorization_sha256`, validate the policy, and atomically replace the live policy file for `reload_tick` to pick up. (If a full process restart is ever needed during rollback, confirm zero active pending holds first.)
