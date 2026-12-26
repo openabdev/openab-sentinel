@@ -14,6 +14,7 @@ use crate::crypto::{
     verify_decision_signature,
 };
 use crate::error::GateError;
+use crate::fcm::validate_fcm_token;
 use crate::types::{
     AuditRecord, DecisionKind, DecisionOutcome, DeviceProfile, EventStatus, GateEvent,
     PairingCompleteRequest, PairingOptionsResponse, PasskeyAuthCompleteRequest,
@@ -114,7 +115,11 @@ impl GateConfig {
             rp_id: self.rp_id.clone(),
             rp_name: self.rp_name.clone(),
             server_public_key_b64: self.server_public_key_b64.clone(),
-            supported_modes: vec!["apns".to_string(), "websocket".to_string()],
+            supported_modes: vec![
+                "apns".to_string(),
+                "fcm".to_string(),
+                "websocket".to_string(),
+            ],
             default_theme: "style-b".to_string(),
             auth_extensions: vec!["session-bearer-v2".to_string()],
         }
@@ -128,6 +133,9 @@ pub struct PublishedEvent {
     /// Map of active `device_id` -> `should_send_apns` computed atomically under the write lock
     /// when the event was inserted (`false` if that device has an active WebSocket).
     pub should_send_apns: BTreeMap<String, bool>,
+    /// Map of active `device_id` -> `should_send_fcm` computed atomically under the write lock
+    /// when the event was inserted (`false` if that device has an active WebSocket).
+    pub should_send_fcm: BTreeMap<String, bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -390,6 +398,10 @@ impl GateStore {
             Some(env) => Some(validate_apns_environment(env)?),
             None => None,
         };
+        let validated_fcm_token = match req.fcm_token.as_deref() {
+            Some(tok) => Some(validate_fcm_token(tok)?),
+            None => None,
+        };
 
         let preimage = canonical_pairing_preimage(
             &self.config.rp_id,
@@ -508,6 +520,7 @@ impl GateStore {
             passkey_credential_id: req.passkey_credential_id.clone(),
             apns_token: validated_apns_token,
             apns_environment: validated_apns_env,
+            fcm_token: validated_fcm_token,
             enrolled_at: format_rfc3339(now),
             revoked: false,
         };
@@ -678,6 +691,146 @@ impl GateStore {
         );
     }
 
+    /// Updates the FCM registration token for `device_id` (owner-authenticated).
+    pub fn update_fcm(
+        &self,
+        device_id: &str,
+        tailnet_identity: &str,
+        fcm_token: String,
+        now: OffsetDateTime,
+    ) -> Result<DeviceProfile, GateError> {
+        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        let Some(device) = guard.devices.get_mut(device_id) else {
+            return Err(GateError::device_not_found(format!(
+                "device '{device_id}' not found"
+            )));
+        };
+        if device.tailnet_identity != norm_id {
+            return Err(GateError::device_identity_mismatch(
+                "authenticated peer does not own this device",
+            ));
+        }
+        if device.revoked {
+            return Err(GateError::device_revoked("device has been revoked"));
+        }
+        let validated_token = validate_fcm_token(&fcm_token)?;
+        device.fcm_token = Some(validated_token);
+        let updated = device.clone();
+        Self::push_audit(
+            &mut guard,
+            now,
+            "fcm_update",
+            Some(&norm_id),
+            Some(device_id),
+            None,
+            None,
+            "accepted",
+            None,
+        );
+        Ok(updated)
+    }
+
+    /// Unregisters the FCM registration token for `device_id` (owner-authenticated).
+    pub fn clear_fcm(
+        &self,
+        device_id: &str,
+        tailnet_identity: &str,
+        now: OffsetDateTime,
+    ) -> Result<DeviceProfile, GateError> {
+        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        let Some(device) = guard.devices.get_mut(device_id) else {
+            return Err(GateError::device_not_found(format!(
+                "device '{device_id}' not found"
+            )));
+        };
+        if device.tailnet_identity != norm_id {
+            return Err(GateError::device_identity_mismatch(
+                "authenticated peer does not own this device",
+            ));
+        }
+        if device.revoked {
+            return Err(GateError::device_revoked("device has been revoked"));
+        }
+        device.fcm_token = None;
+        let updated = device.clone();
+        Self::push_audit(
+            &mut guard,
+            now,
+            "fcm_unregister",
+            Some(&norm_id),
+            Some(device_id),
+            None,
+            None,
+            "accepted",
+            None,
+        );
+        Ok(updated)
+    }
+
+    /// Removes `failing_token` from `device_id` only if it still matches the currently
+    /// stored token (prevents clobbering a concurrent token rotation).
+    ///
+    /// Returns `true` if a token was removed. Never logs the raw token.
+    pub fn invalidate_fcm_token(
+        &self,
+        device_id: &str,
+        failing_token: &str,
+        now: OffsetDateTime,
+    ) -> bool {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        let Some(device) = guard.devices.get_mut(device_id) else {
+            return false;
+        };
+        let matches = device
+            .fcm_token
+            .as_deref()
+            .map(|t| t == failing_token)
+            .unwrap_or(false);
+        if !matches {
+            return false;
+        }
+        device.fcm_token = None;
+        let tailnet_identity = device.tailnet_identity.clone();
+        Self::push_audit(
+            &mut guard,
+            now,
+            "fcm_invalidated",
+            Some(&tailnet_identity),
+            Some(device_id),
+            None,
+            None,
+            "removed",
+            Some("fcm_unregistered"),
+        );
+        true
+    }
+
+    /// Records an FCM push dispatch outcome in the bounded audit log (never logs tokens).
+    pub fn record_fcm_audit(
+        &self,
+        now: OffsetDateTime,
+        tailnet_identity: &str,
+        device_id: &str,
+        event_id: &str,
+        outcome: &str,
+        reason: Option<&str>,
+    ) {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        Self::push_audit(
+            &mut guard,
+            now,
+            "fcm_push",
+            Some(tailnet_identity),
+            Some(device_id),
+            Some(event_id),
+            None,
+            outcome,
+            reason,
+        );
+    }
+
     pub fn revoke_device(
         &self,
         device_id: &str,
@@ -698,6 +851,7 @@ impl GateStore {
         }
         device.revoked = true;
         device.apns_token = None;
+        device.fcm_token = None;
         let updated = device.clone();
 
         // Invalidate all Passkey credentials and sessions for this revoked device.
@@ -850,12 +1004,14 @@ impl GateStore {
         guard.event_cursors.insert(event.id.clone(), cursor);
         guard.events.insert(cursor, event.clone());
 
-        // Atomic APNs suppression decision per active enrolled device.
+        // Atomic APNs/FCM suppression decision per active enrolled device.
         let mut should_send_apns = BTreeMap::new();
+        let mut should_send_fcm = BTreeMap::new();
         for device in guard.devices.values() {
             if !device.revoked {
                 let online = guard.active_ws.get(&device.device_id).copied().unwrap_or(0) > 0;
                 should_send_apns.insert(device.device_id.clone(), !online);
+                should_send_fcm.insert(device.device_id.clone(), !online);
             }
         }
 
@@ -863,6 +1019,7 @@ impl GateStore {
         Ok(PublishedEvent {
             event,
             should_send_apns,
+            should_send_fcm,
         })
     }
 
@@ -1056,6 +1213,11 @@ impl GateStore {
 
     /// Presence policy helper: `true` if APNs push should be sent for `tailnet_identity`.
     pub fn should_send_apns(&self, tailnet_identity: &str) -> bool {
+        !self.is_peer_online(tailnet_identity)
+    }
+
+    /// Presence policy helper: `true` if FCM push should be sent for `tailnet_identity`.
+    pub fn should_send_fcm(&self, tailnet_identity: &str) -> bool {
         !self.is_peer_online(tailnet_identity)
     }
 

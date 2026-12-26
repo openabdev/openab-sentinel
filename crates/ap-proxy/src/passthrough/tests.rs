@@ -1347,11 +1347,21 @@ paths = ["/api/"]
                 .body(Body::empty())
                 .unwrap();
             let (p, b) = t.send(r).await.unwrap();
-            assert_refusal("echo full auth", &p, &b, 400, "denied", "caller_key_ambiguous");
+            assert_refusal(
+                "echo full auth",
+                &p,
+                &b,
+                400,
+                "denied",
+                "caller_key_ambiguous",
+            );
         }
         assert_eq!(t.hits(), 0);
         let text = t.audit_text();
-        assert!(!text.contains(BARE_TOKEN), "token leaked into audit: {text}");
+        assert!(
+            !text.contains(BARE_TOKEN),
+            "token leaked into audit: {text}"
+        );
     }
 
     #[tokio::test]
@@ -1369,11 +1379,21 @@ paths = ["/api/"]
                 .body(Body::empty())
                 .unwrap();
             let (p, b) = t.send(r).await.unwrap();
-            assert_refusal("echo bare token", &p, &b, 400, "denied", "caller_key_ambiguous");
+            assert_refusal(
+                "echo bare token",
+                &p,
+                &b,
+                400,
+                "denied",
+                "caller_key_ambiguous",
+            );
         }
         assert_eq!(t.hits(), 0);
         let text = t.audit_text();
-        assert!(!text.contains(BARE_TOKEN), "token leaked into audit: {text}");
+        assert!(
+            !text.contains(BARE_TOKEN),
+            "token leaked into audit: {text}"
+        );
     }
 
     #[tokio::test]
@@ -1407,10 +1427,20 @@ paths = ["/api/"]
             .body(Body::empty())
             .unwrap();
         let (p, b) = t_upper.send(r).await.unwrap();
-        assert_refusal("lowercase vs Bearer", &p, &b, 401, "rejected", "caller_rejected");
+        assert_refusal(
+            "lowercase vs Bearer",
+            &p,
+            &b,
+            401,
+            "rejected",
+            "caller_rejected",
+        );
         assert_eq!(t_upper.hits(), 0);
         let text = t_upper.audit_text();
-        assert!(!text.contains(BARE_TOKEN), "token leaked into audit: {text}");
+        assert!(
+            !text.contains(BARE_TOKEN),
+            "token leaked into audit: {text}"
+        );
 
         // Policy hashed over "bearer <token>" admits "bearer <token>" and rejects "Bearer <token>".
         let up = start_upstream().await;
@@ -1479,10 +1509,20 @@ paths = ["/api/"]
             .body(Body::empty())
             .unwrap();
         let (p_bad, b_bad) = t_lower.send(r_bad).await.unwrap();
-        assert_refusal("Bearer vs lowercase", &p_bad, &b_bad, 401, "rejected", "caller_rejected");
+        assert_refusal(
+            "Bearer vs lowercase",
+            &p_bad,
+            &b_bad,
+            401,
+            "rejected",
+            "caller_rejected",
+        );
         assert_eq!(t_lower.hits(), 1);
         let text = t_lower.audit_text();
-        assert!(!text.contains(BARE_TOKEN), "token leaked into audit: {text}");
+        assert!(
+            !text.contains(BARE_TOKEN),
+            "token leaked into audit: {text}"
+        );
     }
 
     #[tokio::test]
@@ -1507,7 +1547,10 @@ paths = ["/api/"]
         );
         assert_eq!(t.hits(), 0);
         let text = t.audit_text();
-        assert!(!text.contains(BARE_TOKEN), "token leaked into audit: {text}");
+        assert!(
+            !text.contains(BARE_TOKEN),
+            "token leaked into audit: {text}"
+        );
     }
 
     #[tokio::test]
@@ -1624,6 +1667,9 @@ path_patterns = ["/hold/*"]
             vec!["held", "approved", "forward_started", "completed"],
             "{text}"
         );
-        assert!(!text.contains(BARE_TOKEN), "token leaked into audit: {text}");
+        assert!(
+            !text.contains(BARE_TOKEN),
+            "token leaked into audit: {text}"
+        );
     }
 }

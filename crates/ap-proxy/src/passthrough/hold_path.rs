@@ -147,10 +147,7 @@ fn announce(
         );
         let (reason_present, reason_text) = match ctx.caller_reason.clone() {
             Some(r) => (true, r),
-            None => (
-                false,
-                crate::card_display::MISSING_REASON_LABEL.to_string(),
-            ),
+            None => (false, crate::card_display::MISSING_REASON_LABEL.to_string()),
         };
         eprintln!(
             "auth-proxy: hold_card event_id={} mapped={} reason_present={} reason={:?}",

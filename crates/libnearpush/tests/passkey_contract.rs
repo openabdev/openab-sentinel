@@ -71,6 +71,7 @@ fn enroll_device(store: &GateStore, peer: &str, device_id: &str, key_id: &str) -
         passkey_credential_id: None,
         apns_token: None,
         apns_environment: None,
+        fcm_token: None,
         simulated: false,
     };
     store.enroll_device(&req, peer, now).unwrap();

@@ -184,11 +184,7 @@ pub(super) async fn enrich_card(
 
 /// Fetch repository visibility (`private` boolean) via `GET /repos/{org_repo}` using only
 /// the route's proxy-owned `enrichment_token_file`. Returns `None` on missing credential or error.
-pub(super) async fn fetch_repo_private(
-    app: &PtApp,
-    route: &Route,
-    org_repo: &str,
-) -> Option<bool> {
+pub(super) async fn fetch_repo_private(app: &PtApp, route: &Route, org_repo: &str) -> Option<bool> {
     let enrichment_auth = app.enrichment_tokens.get(&route.name)?;
     let url = forward::upstream_url(route, &format!("/repos/{org_repo}"));
     let req = enrichment_request(&app.client, reqwest::Method::GET, &url, enrichment_auth);
@@ -285,7 +281,8 @@ async fn resolve_github_login_url(
     let cache_key = hash_token_hex(outbound_auth);
     let now = std::time::Instant::now();
     if let Ok(mut guard) = github_login_cache().lock() {
-        if let Some(cached) = get_cached_login(&mut guard, &cache_key, now, GITHUB_LOGIN_CACHE_TTL) {
+        if let Some(cached) = get_cached_login(&mut guard, &cache_key, now, GITHUB_LOGIN_CACHE_TTL)
+        {
             return Some(cached);
         }
     }
@@ -308,7 +305,12 @@ async fn resolve_github_login_url(
     let raw_login = json.get("login").and_then(|v| v.as_str())?;
     let sanitized = crate::card_display::sanitize_github_login(raw_login)?;
     if let Ok(mut guard) = github_login_cache().lock() {
-        insert_cached_login(&mut guard, cache_key, sanitized.clone(), std::time::Instant::now());
+        insert_cached_login(
+            &mut guard,
+            cache_key,
+            sanitized.clone(),
+            std::time::Instant::now(),
+        );
     }
     Some(sanitized)
 }
@@ -754,12 +756,7 @@ mod tests {
         let mut cache = HashMap::new();
         let t0 = std::time::Instant::now();
         let ttl = Duration::from_secs(300);
-        insert_cached_login(
-            &mut cache,
-            "k1".to_string(),
-            "old-login".to_string(),
-            t0,
-        );
+        insert_cached_login(&mut cache, "k1".to_string(), "old-login".to_string(), t0);
         assert_eq!(
             get_cached_login(&mut cache, "k1", t0 + Duration::from_secs(299), ttl).as_deref(),
             Some("old-login")
@@ -934,8 +931,12 @@ mod tests {
         let user_auths = seen_user_auth.lock().unwrap().clone();
         let enrich_auths = seen_enrich_auth.lock().unwrap().clone();
         assert_eq!(user_auths, vec!["Bearer caller-outbound-tok-s3"]);
-        assert!(user_auths.iter().all(|a| !a.contains("proxy-enrichment-tok")));
+        assert!(user_auths
+            .iter()
+            .all(|a| !a.contains("proxy-enrichment-tok")));
         assert_eq!(enrich_auths, vec!["Bearer proxy-enrichment-tok-s3"]);
-        assert!(enrich_auths.iter().all(|a| !a.contains("caller-outbound-tok")));
+        assert!(enrich_auths
+            .iter()
+            .all(|a| !a.contains("caller-outbound-tok")));
     }
 }

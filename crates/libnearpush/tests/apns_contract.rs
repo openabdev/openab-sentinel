@@ -104,6 +104,7 @@ fn enroll_alice(store: &GateStore, key: &TestDeviceKey, initial_token: Option<&s
         passkey_credential_id: None,
         apns_token: initial_token.map(str::to_string),
         apns_environment: initial_token.map(|_| "production".to_string()),
+        fcm_token: None,
         simulated: false,
     };
     store.enroll_device(&req, ALICE, now).unwrap();
@@ -321,8 +322,13 @@ async fn device_token_register_overwrite_unregister_and_validation() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+    let profile_json: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(profile_json.get("apns_token").is_none());
     let profile: DeviceProfile = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(profile.apns_token.as_deref(), Some(TOKEN_A));
+    assert_eq!(
+        store.get_device(DEVICE_ID).unwrap().apns_token.as_deref(),
+        Some(TOKEN_A)
+    );
     assert_eq!(profile.apns_environment.as_deref(), Some("sandbox"));
 
     // Overwrite token
@@ -789,6 +795,7 @@ fn enroll_device_validates_and_normalizes_apns_fields() {
             passkey_credential_id: None,
             apns_token: apns_token.map(str::to_string),
             apns_environment: apns_environment.map(str::to_string),
+            fcm_token: None,
             simulated: false,
         }
     };
@@ -840,6 +847,7 @@ async fn env_mismatch_and_unset_env_skip_without_invalidating_token() {
                 passkey_credential_id: None,
                 apns_token: Some(TOKEN_A.to_string()),
                 apns_environment: Some("sandbox".to_string()),
+                fcm_token: None,
                 simulated: false,
             },
             ALICE,
@@ -908,6 +916,7 @@ async fn env_mismatch_and_unset_env_skip_without_invalidating_token() {
                 passkey_credential_id: None,
                 apns_token: Some(TOKEN_B.to_string()),
                 apns_environment: None,
+                fcm_token: None,
                 simulated: false,
             },
             ALICE,

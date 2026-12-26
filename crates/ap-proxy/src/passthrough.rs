@@ -881,8 +881,7 @@ async fn handle_inner(
             return Ok(refuse(&app, &trail, Code::AuthorizationDuplicate));
         }
         if let Some(identity) = authorization_identity(&policy.cfg, &parts.headers) {
-            let echoed =
-                authorization_echoed(&parts.headers, parts.uri.path(), parts.uri.query());
+            let echoed = authorization_echoed(&parts.headers, parts.uri.path(), parts.uri.query());
             (
                 identity.name.clone(),
                 parts.uri.path().to_string(),

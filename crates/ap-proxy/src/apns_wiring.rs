@@ -435,6 +435,7 @@ pub enum GateDecisionOutcome {
 pub struct ApnsDaemonState {
     store: GateStore,
     dispatcher: Arc<ApnsDispatcher>,
+    fcm_dispatcher: Arc<libnearpush::FcmDispatcher>,
     dispatch_timeout: Duration,
     hold_map: Arc<Mutex<HoldMap>>,
     lagged_skipped_total: Arc<AtomicU64>,
@@ -469,7 +470,19 @@ impl ApnsDaemonState {
     /// continue working unaffected.
     pub fn from_env(store: GateStore) -> Result<Self, GateError> {
         let cfg = ApnsConfig::from_env()?;
-        Self::with_config(store, cfg, DEFAULT_APNS_DISPATCH_TIMEOUT)
+        let fcm_dispatcher = Arc::new(crate::fcm_wiring::dispatcher_from_env(store.clone())?);
+        if fcm_dispatcher.is_enabled() {
+            eprintln!("libnearpush: FCM push enabled");
+        }
+        let dispatcher = Arc::new(ApnsDispatcher::new(store.clone(), cfg)?);
+        Ok(Self {
+            store,
+            dispatcher,
+            fcm_dispatcher,
+            dispatch_timeout: DEFAULT_APNS_DISPATCH_TIMEOUT,
+            hold_map: Arc::new(Mutex::new(HoldMap::default())),
+            lagged_skipped_total: Arc::new(AtomicU64::new(0)),
+        })
     }
 
     /// Constructs state from an explicit optional `ApnsConfig` and overall dispatch timeout.
@@ -479,9 +492,11 @@ impl ApnsDaemonState {
         dispatch_timeout: Duration,
     ) -> Result<Self, GateError> {
         let dispatcher = Arc::new(ApnsDispatcher::new(store.clone(), config)?);
+        let fcm_dispatcher = Arc::new(libnearpush::FcmDispatcher::disabled(store.clone()));
         Ok(Self {
             store,
             dispatcher,
+            fcm_dispatcher,
             dispatch_timeout,
             hold_map: Arc::new(Mutex::new(HoldMap::default())),
             lagged_skipped_total: Arc::new(AtomicU64::new(0)),
@@ -492,6 +507,7 @@ impl ApnsDaemonState {
     pub fn disabled(store: GateStore) -> Self {
         Self {
             dispatcher: Arc::new(ApnsDispatcher::disabled(store.clone())),
+            fcm_dispatcher: Arc::new(libnearpush::FcmDispatcher::disabled(store.clone())),
             store,
             dispatch_timeout: DEFAULT_APNS_DISPATCH_TIMEOUT,
             hold_map: Arc::new(Mutex::new(HoldMap::default())),
@@ -960,6 +976,13 @@ impl ApnsDaemonState {
     ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
         let published = self.store.publish_event_atomic(input, now)?;
 
+        let _ = crate::fcm_wiring::spawn_fcm_dispatch(
+            &self.fcm_dispatcher,
+            &published,
+            now,
+            self.dispatch_timeout,
+        );
+
         if !self.dispatcher.is_enabled()
             || published.event.status != EventStatus::Pending
             || !published.should_send_apns.iter().any(|(_, send)| *send)
@@ -1082,6 +1105,7 @@ mod tests {
             passkey_credential_id: None,
             apns_token: Some(TOKEN_A.to_string()),
             apns_environment: Some(env.to_string()),
+            fcm_token: None,
             simulated: false,
         };
         store.enroll_device(&req, ALICE, now).unwrap();
@@ -1284,7 +1308,11 @@ mod tests {
         assert_eq!(patch_resp.status(), StatusCode::OK);
         let body = to_bytes(patch_resp.into_body(), 4096).await.unwrap();
         let profile: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(profile["apns_token"], new_token);
+        assert!(profile.get("apns_token").is_none());
+        assert_eq!(
+            store.get_device(DEVICE_ID).unwrap().apns_token.as_deref(),
+            Some(new_token)
+        );
         assert_eq!(profile["apns_environment"], "production");
 
         // 4. DELETE by different peer fails with 403.
@@ -1567,6 +1595,7 @@ paths = ["/"]
             passkey_credential_id: None,
             apns_token: None,
             apns_environment: None,
+            fcm_token: None,
             simulated: false,
         };
         store.enroll_device(&req, ALICE, now).unwrap();
@@ -2345,7 +2374,7 @@ paths = ["/"]
         assert_eq!(patch_ok.status(), reqwest::StatusCode::OK);
         let patch_body = patch_ok.bytes().await.unwrap();
         let updated: Value = serde_json::from_slice(&patch_body).unwrap();
-        assert_eq!(updated["apns_token"], new_token);
+        assert!(updated.get("apns_token").is_none());
         assert_eq!(updated["apns_environment"], "production");
         assert_eq!(
             store.get_device(DEVICE_ID).unwrap().apns_token.as_deref(),
@@ -3513,7 +3542,12 @@ paths = ["/api/"]
             None
         ));
         assert_eq!(
-            super::hold_risk_level(RiskLevel::Orange, "PUT", "/repos/org/repo/pulls/42/merge", None),
+            super::hold_risk_level(
+                RiskLevel::Orange,
+                "PUT",
+                "/repos/org/repo/pulls/42/merge",
+                None
+            ),
             RiskLevel::Red
         );
         // Never lowers an already-red base risk
@@ -3542,7 +3576,11 @@ paths = ["/api/"]
         let gql_merge = br#"{"query":"mutation M { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#;
         let gql_aliased = br#"{"operationName":"GetViewer","query":"mutation GetViewer { harmless: mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#;
         assert!(super::is_merge_action("POST", "/graphql", Some(gql_merge)));
-        assert!(super::is_merge_action("POST", "/GraphQL?x=1", Some(gql_aliased)));
+        assert!(super::is_merge_action(
+            "POST",
+            "/GraphQL?x=1",
+            Some(gql_aliased)
+        ));
         assert_eq!(
             super::hold_risk_level(RiskLevel::Orange, "POST", "/graphql", Some(gql_merge)),
             RiskLevel::Red
@@ -3553,14 +3591,25 @@ paths = ["/api/"]
         let gql_other_mut = br#"{"query":"mutation { addComment(input: {subjectId: \"I_1\", body: \"hi\"}) { clientMutationId } }"}"#;
         for (method, path, body) in [
             ("DELETE", "/repos/org/repo/issues/7", None),
-            ("POST", "/repos/org/repo/issues", Some(br#"{"title":"hi"}"#.as_slice())),
-            ("PATCH", "/repos/org/repo/pulls/1", Some(br#"{"title":"t"}"#.as_slice())),
+            (
+                "POST",
+                "/repos/org/repo/issues",
+                Some(br#"{"title":"hi"}"#.as_slice()),
+            ),
+            (
+                "PATCH",
+                "/repos/org/repo/pulls/1",
+                Some(br#"{"title":"t"}"#.as_slice()),
+            ),
             ("POST", "/repos/org/repo/pulls/42/merge", None),
             ("PUT", "/repos/org/repo/pulls/abc/merge", None),
             ("POST", "/graphql", Some(gql_query.as_slice())),
             ("POST", "/graphql", Some(gql_other_mut.as_slice())),
         ] {
-            assert!(!super::is_merge_action(method, path, body), "{method} {path} must not be merge");
+            assert!(
+                !super::is_merge_action(method, path, body),
+                "{method} {path} must not be merge"
+            );
             assert_eq!(
                 super::hold_risk_level(RiskLevel::Orange, method, path, body),
                 RiskLevel::Orange,

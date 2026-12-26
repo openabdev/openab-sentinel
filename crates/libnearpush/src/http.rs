@@ -21,6 +21,7 @@ use crate::types::{
     EventStatus, PairingCompleteRequest, PairingOptionsRequest, PairingOptionsResponse,
     PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest, PasskeyRegisterCompleteRequest,
     PasskeyRegisterOptionsRequest, RevokeDeviceResponse, SignedDecisionRequest, UpdateApnsRequest,
+    UpdateFcmRequest,
 };
 
 /// Maximum body size allowed on `POST /api/v1/pairing/complete` (16 KiB).
@@ -83,6 +84,10 @@ pub fn build_router(store: GateStore) -> Router {
         .route(
             "/api/v1/devices/{device_id}/apns",
             patch(update_apns).delete(delete_apns),
+        )
+        .route(
+            "/api/v1/devices/{device_id}/fcm",
+            patch(update_fcm).delete(delete_fcm),
         )
         .route("/api/v1/devices/{device_id}", delete(revoke_device))
         .route("/api/v1/events/stream", get(events_stream))
@@ -248,6 +253,37 @@ async fn delete_apns(
 ) -> Result<impl IntoResponse, GateError> {
     let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
     let updated = store.clear_apns(
+        &device_id,
+        &peer.tailnet_identity,
+        OffsetDateTime::now_utc(),
+    )?;
+    Ok((StatusCode::OK, Json(updated)))
+}
+
+async fn update_fcm(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    Path(device_id): Path<String>,
+    body: Body,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let req: UpdateFcmRequest = read_json_body(body, DEFAULT_JSON_MAX_BYTES).await?;
+    let updated = store.update_fcm(
+        &device_id,
+        &peer.tailnet_identity,
+        req.fcm_token,
+        OffsetDateTime::now_utc(),
+    )?;
+    Ok((StatusCode::OK, Json(updated)))
+}
+
+async fn delete_fcm(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    Path(device_id): Path<String>,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let updated = store.clear_fcm(
         &device_id,
         &peer.tailnet_identity,
         OffsetDateTime::now_utc(),

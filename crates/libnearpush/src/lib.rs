@@ -8,6 +8,7 @@ pub mod apns;
 pub mod auth;
 pub mod crypto;
 pub mod error;
+pub mod fcm;
 pub mod http;
 pub mod store;
 pub mod types;
@@ -28,6 +29,13 @@ pub use crypto::{
     CANONICAL_PREIMAGE_DOMAIN, MAX_CLOCK_SKEW_FUTURE_SECS, MAX_CLOCK_SKEW_PAST_SECS,
 };
 pub use error::GateError;
+pub use fcm::{
+    validate_fcm_token, FcmAndroidConfig, FcmClient, FcmConfig, FcmDispatcher, FcmJwtSigner,
+    FcmMessage, FcmSendOutcome, FcmWakeupData, FcmWakeupPayload, FCM_DEFAULT_BASE_BACKOFF,
+    FCM_DEFAULT_ENDPOINT, FCM_DEFAULT_MAX_RETRIES, FCM_DEFAULT_REQUEST_TIMEOUT,
+    FCM_DEFAULT_TOKEN_URI, FCM_JWT_LIFETIME_SECS, FCM_OAUTH_SCOPE, FCM_TOKEN_MAX_LEN,
+    FCM_TOKEN_MIN_LEN, FCM_TOKEN_REFRESH_MARGIN_SECS, MAX_FCM_RETRIES,
+};
 pub use http::{
     build_router, HEADER_INSTANCE_ID, HEADER_LATEST_CURSOR, PAIRING_COMPLETE_MAX_BYTES,
     PASSKEY_COMPLETE_MAX_BYTES, WS_IDLE_TIMEOUT, WS_PING_INTERVAL,
@@ -45,5 +53,5 @@ pub use types::{
     PasskeyCredentialRecord, PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsRequest,
     PasskeyRegisterOptionsResponse, PasskeySessionResponse, PublishEventInput,
     RevokeDeviceResponse, RiskLevel, ScanSummary, SignedDecisionRequest, UpdateApnsRequest,
-    WellKnownConfig,
+    UpdateFcmRequest, WellKnownConfig,
 };
