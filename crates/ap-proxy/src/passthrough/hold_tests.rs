@@ -3621,6 +3621,7 @@ decision = "allow"
             headers: vec![],
             body: Bytes::from_static(body),
             token_admitted: false,
+            risk: libnearpush::RiskLevel::Orange,
         };
         assert!(still_held(
             &snap,
@@ -5492,4 +5493,56 @@ decision = "hold"
             let _ = f.app.hold.deny(&id, "test-cleanup");
         }
     }
+}
+
+#[tokio::test]
+async fn identity_cap_refusal_emits_audit_and_notifies_owner() {
+    let mock = Mock::start().await;
+    let n = MockNotifier::new(false);
+    let mut o = Opts::default();
+    o.limits.max_per_identity = 1;
+    o.limits.max_total = 4;
+    o.notifier = Some(Arc::clone(&n));
+    let t = Ht::with("cap-notify", &mock.up, o).await;
+    let _a1 = t.spawn(t.post("/discord/hold/ok", r#"{"n":1}"#));
+    t.held(1).await;
+    let calls_before = n.calls.lock().unwrap().len();
+
+    let (p, b) = t
+        .send(t.post("/discord/hold/ok", r#"{"n":2}"#))
+        .await
+        .unwrap();
+    assert_eq!(
+        (p.status.as_u16(), decision(&p), code(&b)),
+        (503, "unavailable".into(), "identity_cap".into())
+    );
+
+    // Wait briefly for the spawned owner notification task to run.
+    let mut notified = false;
+    for _ in 0..50 {
+        let calls = n.calls.lock().unwrap();
+        if calls.len() > calls_before {
+            let (_, text, _) = calls.last().unwrap();
+            assert!(text.contains("identity_cap"), "unexpected text: {text}");
+            let with_buttons = n.with_buttons.lock().unwrap();
+            assert_eq!(with_buttons.last(), Some(&false));
+            notified = true;
+            break;
+        }
+        drop(calls);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        notified,
+        "expected owner-visible notification on identity_cap refusal"
+    );
+
+    // Audit record must contain a deny entry with code = "identity_cap" and status = 503.
+    let lines = t.lines();
+    assert!(
+        lines.iter().any(|v| {
+            v["decision"] == "deny" && v["code"] == "identity_cap" && v["status"] == 503
+        }),
+        "expected deny/identity_cap audit record in: {lines:?}"
+    );
 }

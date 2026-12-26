@@ -25,6 +25,7 @@ use std::time::Duration;
 use ap_core::canon::redact_path;
 use ap_core::config::Passthrough;
 use ap_core::error::Code;
+use libnearpush::RiskLevel;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -206,6 +207,94 @@ impl Table {
         }
     }
 
+    pub(crate) fn risk_rank(risk: RiskLevel) -> u8 {
+        match risk {
+            RiskLevel::None => 0,
+            RiskLevel::Orange => 1,
+            RiskLevel::Red => 2,
+        }
+    }
+
+    /// Enforce per-identity and total hold caps. When a cap is reached and `incoming` is
+    /// `Orange` or `Red`, evict (early-expire) the oldest strictly lower-tier pending hold
+    /// (preferring the same identity first, then any identity if needed for `max_total`).
+    ///
+    /// Preemption does **not** start cooldown for the evicted identity.
+    fn enforce_caps_with_preemption(
+        &self,
+        g: &mut Inner,
+        identity: &str,
+        incoming: RiskLevel,
+        check_per_identity: bool,
+    ) -> Result<(), Code> {
+        let incoming_rank = Self::risk_rank(incoming);
+        if check_per_identity {
+            let own = g
+                .pending
+                .values()
+                .filter(|e| e.identity == identity)
+                .count()
+                + g.reserved.values().filter(|i| *i == identity).count();
+            if own >= self.limits.max_per_identity {
+                let victim = (incoming_rank >= 1)
+                    .then(|| {
+                        g.pending
+                            .iter()
+                            .filter(|(_, e)| {
+                                e.identity == identity
+                                    && Self::risk_rank(e.req.risk) < incoming_rank
+                            })
+                            .min_by_key(|(_, e)| e.seq)
+                            .map(|(id, _)| id.clone())
+                    })
+                    .flatten();
+                match victim {
+                    Some(victim_id) => {
+                        if let Some(mut old) = g.finish(&victim_id, State::Expired, None) {
+                            if let Some(tx) = old.tx.take() {
+                                let _ = tx.send(Decision::Preempted);
+                            }
+                        }
+                    }
+                    None => return Err(Code::IdentityCap),
+                }
+            }
+        }
+        let total = g.pending.len() + g.reserved.len();
+        if total >= self.limits.max_total {
+            let victim = if incoming_rank >= 1 {
+                let same_id = g
+                    .pending
+                    .iter()
+                    .filter(|(_, e)| {
+                        e.identity == identity && Self::risk_rank(e.req.risk) < incoming_rank
+                    })
+                    .min_by_key(|(_, e)| e.seq)
+                    .map(|(id, _)| id.clone());
+                same_id.or_else(|| {
+                    g.pending
+                        .iter()
+                        .filter(|(_, e)| Self::risk_rank(e.req.risk) < incoming_rank)
+                        .min_by_key(|(_, e)| e.seq)
+                        .map(|(id, _)| id.clone())
+                })
+            } else {
+                None
+            };
+            match victim {
+                Some(victim_id) => {
+                    if let Some(mut old) = g.finish(&victim_id, State::Expired, None) {
+                        if let Some(tx) = old.tx.take() {
+                            let _ = tx.send(Decision::Preempted);
+                        }
+                    }
+                }
+                None => return Err(Code::TableFull),
+            }
+        }
+        Ok(())
+    }
+
     /// Admit a new hold, in the order of design 3.4 step 5: cooldown, then dedupe, then the caps.
     ///
     /// `persist` writes the fallible `held` audit record. It runs under the table lock, after
@@ -233,16 +322,31 @@ impl Table {
             .find(|(_, e)| e.identity == identity && e.fingerprint == fingerprint)
             .map(|(id, _)| id.clone());
         if duplicate.is_none() {
+            let incoming_rank = Self::risk_rank(req.risk);
             let own = g
                 .pending
                 .values()
                 .filter(|e| e.identity == identity)
                 .count();
-            if own >= self.limits.max_per_identity {
-                return Admission::Refused(Code::IdentityCap);
+            let own_full = own >= self.limits.max_per_identity;
+            let total_full = g.pending.len() >= self.limits.max_total;
+            if own_full {
+                let can_evict = incoming_rank >= 1
+                    && g.pending.values().any(|e| {
+                        e.identity == identity && Self::risk_rank(e.req.risk) < incoming_rank
+                    });
+                if !can_evict {
+                    return Admission::Refused(Code::IdentityCap);
+                }
             }
-            if g.pending.len() >= self.limits.max_total {
-                return Admission::Refused(Code::TableFull);
+            if total_full {
+                let can_evict = incoming_rank >= 1
+                    && g.pending
+                        .values()
+                        .any(|e| Self::risk_rank(e.req.risk) < incoming_rank);
+                if !can_evict {
+                    return Admission::Refused(Code::TableFull);
+                }
             }
         }
         let id = digest::random_hex(16);
@@ -250,6 +354,11 @@ impl Table {
         let view_token = digest::random_hex(16);
         if persist(&id, &digest).is_err() {
             return Admission::Refused(Code::AuditUnavailable);
+        }
+        if duplicate.is_none() {
+            if let Err(code) = self.enforce_caps_with_preemption(&mut g, identity, req.risk, true) {
+                return Admission::Refused(code);
+            }
         }
         if let Some(old_id) = &duplicate {
             if let Some(mut old) = g.finish(old_id, State::Superseded, Some(id.clone())) {
@@ -323,19 +432,11 @@ impl Table {
             return Admission::Refused(Code::AuditUnavailable);
         }
         g.cooldown.retain(|_, until| *until > now);
-        let own = g
-            .pending
-            .values()
-            .filter(|e| e.identity == identity)
-            .count();
         let refusal = if g.cooldown.contains_key(identity) {
             Some(Code::Cooldown)
-        } else if own >= self.limits.max_per_identity {
-            Some(Code::IdentityCap)
-        } else if g.pending.len() >= self.limits.max_total {
-            Some(Code::TableFull)
         } else {
-            None
+            self.enforce_caps_with_preemption(&mut g, identity, req.risk, true)
+                .err()
         };
         if let Some(code) = refusal {
             refused(&id, &digest, code);

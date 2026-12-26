@@ -150,7 +150,7 @@ impl Table {
         if g.cooldown.contains_key(identity) {
             return Err(Code::Cooldown);
         }
-        self.check_caps(&g, identity)?;
+        self.enforce_caps_with_preemption(&mut g, identity, req.risk, true)?;
         Ok(self.take(&mut g, identity, req, digest, fingerprint, Mode::Blocking))
     }
 
@@ -172,26 +172,11 @@ impl Table {
         if g.cooldown.contains_key(identity) {
             return Err(Code::Cooldown);
         }
-        self.check_caps(&g, identity)?;
+        self.enforce_caps_with_preemption(&mut g, identity, req.risk, true)?;
         Ok(self.take(&mut g, identity, req, digest, fingerprint, Mode::Async))
     }
 
-    /// Pending entries plus reservations against the caps.
-    fn check_caps(&self, g: &Inner, identity: &str) -> Result<(), Code> {
-        let own = g
-            .pending
-            .values()
-            .filter(|e| e.identity == identity)
-            .count()
-            + g.reserved.values().filter(|i| *i == identity).count();
-        if own >= self.limits.max_per_identity {
-            return Err(Code::IdentityCap);
-        }
-        if g.pending.len() + g.reserved.len() >= self.limits.max_total {
-            return Err(Code::TableFull);
-        }
-        Ok(())
-    }
+    // Cap enforcement with tiered preemption lives on `Table::enforce_caps_with_preemption`.
 
     fn take(
         self: &Arc<Self>,
@@ -250,7 +235,7 @@ impl Table {
             // The caps were checked at reserve time against the table as it was then. Another
             // commit may have taken the slot since (a reservation that skipped the caps because
             // it duplicated an entry that has since gone), so check once more.
-            self.check_caps(&g, &r.identity)?;
+            self.enforce_caps_with_preemption(&mut g, &r.identity, r.req.risk, true)?;
         }
         let id = r.id.clone();
         if let Some(old_id) = &duplicate {

@@ -163,12 +163,7 @@ fn announce(
         } else {
             ctx.identity.clone()
         };
-        let risk = crate::apns_wiring::hold_risk_level(
-            libnearpush::RiskLevel::Orange,
-            &req.method,
-            &req.path,
-            Some(&req.body),
-        );
+        let risk = req.risk;
         let initial_github_login = if github_route {
             outbound_auth
                 .as_deref()
@@ -426,6 +421,9 @@ impl Guard {
                 );
             }
             // Shutdown has no transition of its own; the handler writes a refusal line.
+            Decision::Preempted => {
+                self.write("expired", None, Some("preempted"), Some(410));
+            }
             Decision::Shutdown => {}
         }
     }
@@ -668,6 +666,12 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
     }
     let query = parts.uri.query().map(str::to_string);
+    let risk = crate::apns_wiring::hold_risk_level(
+        libnearpush::RiskLevel::Orange,
+        parts.method.as_str(),
+        rel,
+        Some(&bytes),
+    );
     let req = Arc::new(HeldRequest {
         method: parts.method.as_str().to_string(),
         route: route.name.clone(),
@@ -681,6 +685,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
             .collect(),
         body: bytes.clone(),
         token_admitted,
+        risk,
     });
     let ctx = Ctx {
         identity: identity.to_string(),
@@ -851,6 +856,10 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
         Decision::Dropped => {
             guard.phase = Phase::Done;
             Ok(finish(&app, &trail, Code::DroppedOnReload))
+        }
+        Decision::Preempted => {
+            guard.phase = Phase::Done;
+            Ok(finish(&app, &trail, Code::Expired))
         }
         Decision::Shutdown => {
             guard.phase = Phase::Done;

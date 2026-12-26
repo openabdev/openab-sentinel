@@ -48,6 +48,7 @@ fn req(auth: &str, body: &str) -> Arc<HeldRequest> {
         ],
         body: Bytes::copy_from_slice(body.as_bytes()),
         token_admitted: false,
+        risk: libnearpush::RiskLevel::Orange,
     })
 }
 
@@ -97,6 +98,7 @@ fn handler(h: Held, mode: Mode) -> tokio::task::JoinHandle<&'static str> {
             Ok(Decision::Denied { .. }) => "denied",
             Ok(Decision::Superseded { .. }) => "superseded",
             Ok(Decision::Dropped) => "dropped",
+            Ok(Decision::Preempted) => "preempted",
             Ok(Decision::Shutdown) => "shutdown",
             Err(_) => "no_decision",
         }
@@ -993,4 +995,105 @@ async fn an_approved_entry_in_a_claim_is_invisible_to_the_table() {
     assert!(t.list().is_empty());
     assert_eq!(t.approve(&id, "b").await, ApproveResult::AlreadyDecided);
     drop(c);
+}
+
+fn req_with_risk(auth: &str, body: &str, risk: libnearpush::RiskLevel) -> Arc<HeldRequest> {
+    Arc::new(HeldRequest {
+        method: "POST".into(),
+        route: "discord".into(),
+        upstream: Upstream {
+            scheme: "https".into(),
+            host: "discord.example.test".into(),
+            port: 443,
+            keep_auth: Vec::new(),
+        },
+        generation: 1,
+        path: "/channels/1/messages".into(),
+        query: Some("wait=true".into()),
+        headers: vec![
+            ("authorization".into(), auth.as_bytes().to_vec()),
+            ("content-type".into(), b"application/json".to_vec()),
+            ("x-api-key".into(), SECRET_KEY.as_bytes().to_vec()),
+        ],
+        body: Bytes::copy_from_slice(body.as_bytes()),
+        token_admitted: false,
+        risk,
+    })
+}
+
+#[tokio::test]
+async fn tiered_preemption_admits_red_and_evicts_oldest_lower_tier() {
+    let t = table(4, 2, 60);
+    let mut first = held(
+        &t,
+        "alice",
+        req_with_risk("a", "1", libnearpush::RiskLevel::Orange),
+    );
+    let second = held(
+        &t,
+        "alice",
+        req_with_risk("a", "2", libnearpush::RiskLevel::Orange),
+    );
+    // Incoming Red request must succeed even though alice is at max_per_identity=2.
+    let red1 = held(
+        &t,
+        "alice",
+        req_with_risk("a", "3", libnearpush::RiskLevel::Red),
+    );
+    // Oldest lower-tier hold is early-expired (Preempted) and no cooldown is started.
+    assert!(matches!(first.decision.try_recv(), Ok(Decision::Preempted)));
+    assert_eq!(t.state(&first.id), Some(State::Expired));
+    assert_eq!(t.state(&second.id), Some(State::Pending));
+    assert_eq!(t.state(&red1.id), Some(State::Pending));
+
+    // A second Red request preempts the remaining Orange hold.
+    let red2 = held(
+        &t,
+        "alice",
+        req_with_risk("a", "4", libnearpush::RiskLevel::Red),
+    );
+    assert_eq!(t.state(&second.id), Some(State::Expired));
+    assert_eq!(t.state(&red2.id), Some(State::Pending));
+
+    // Equal-or-higher tier holds are never evicted: another Red or Orange is refused.
+    assert_eq!(
+        refused(t.admit(
+            "alice",
+            req_with_risk("a", "5", libnearpush::RiskLevel::Red),
+            |_, _| Ok(())
+        )),
+        Code::IdentityCap
+    );
+    assert_eq!(
+        refused(t.admit(
+            "alice",
+            req_with_risk("a", "6", libnearpush::RiskLevel::Orange),
+            |_, _| Ok(())
+        )),
+        Code::IdentityCap
+    );
+}
+
+#[tokio::test]
+async fn tiered_preemption_table_full_evicts_oldest_lower_tier_overall() {
+    let t = table(2, 2, 0);
+    let mut bob = held(
+        &t,
+        "bob",
+        req_with_risk("b", "1", libnearpush::RiskLevel::Orange),
+    );
+    let carol = held(
+        &t,
+        "carol",
+        req_with_risk("c", "2", libnearpush::RiskLevel::Orange),
+    );
+    let alice_red = held(
+        &t,
+        "alice",
+        req_with_risk("a", "3", libnearpush::RiskLevel::Red),
+    );
+    assert!(matches!(bob.decision.try_recv(), Ok(Decision::Preempted)));
+    assert_eq!(t.state(&bob.id), Some(State::Expired));
+    assert_eq!(t.state(&carol.id), Some(State::Pending));
+    assert_eq!(t.state(&alice_red.id), Some(State::Pending));
 }

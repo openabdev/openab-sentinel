@@ -169,12 +169,17 @@ fn default_held_body_max_bytes() -> u64 {
     1024 * 1024
 }
 
+/// Runaway/abuse fuse for total concurrent holds across all identities.
+/// Sized well above normal burst traffic so routine queued approvals are never throttled.
 fn default_max_held_total() -> usize {
-    32
+    256
 }
 
+/// Runaway/abuse fuse for concurrent holds per identity (1..=`max_held_total`).
+/// Sized high enough that normal burst traffic never hits the cap; higher-tier
+/// (`Red` / `Orange`) requests also preempt older lower-tier pending holds.
 fn default_max_held_per_identity() -> usize {
-    4
+    100
 }
 
 fn default_cooldown_secs() -> u64 {
@@ -3055,8 +3060,8 @@ paths = ["/api/v10/channels/", "/api/v10/users/@me"]
         let p = cfg.passthrough.unwrap();
         assert_eq!(p.hold_secs, 120);
         assert_eq!(p.held_body_max_bytes, 1024 * 1024);
-        assert_eq!(p.max_held_total, 32);
-        assert_eq!(p.max_held_per_identity, 4);
+        assert_eq!(p.max_held_total, 256);
+        assert_eq!(p.max_held_per_identity, 100);
         assert_eq!(p.cooldown_secs, 60);
         assert!(cfg.approval.is_none() && cfg.notify.is_none());
     }
@@ -3234,7 +3239,7 @@ paths = ["/api/v10/channels/", "/api/v10/users/@me"]
             ("max_held_total", "0"),
             ("max_held_total", "1025"),
             ("max_held_per_identity", "0"),
-            ("max_held_per_identity", "33"),
+            ("max_held_per_identity", "257"),
             ("cooldown_secs", "3601"),
         ] {
             let text = hold_text().replace(

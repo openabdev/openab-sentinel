@@ -38,6 +38,7 @@ fn request(body: &'static [u8]) -> Arc<HeldRequest> {
         headers: vec![("authorization".into(), b"Bot SYNTHETIC-AUTH-0011".to_vec())],
         body: Bytes::from_static(body),
         token_admitted: false,
+        risk: libnearpush::RiskLevel::Orange,
     })
 }
 

@@ -440,11 +440,46 @@ impl std::fmt::Debug for Trail {
 }
 
 /// A gate refusal: audit line, evidence line, status, `X-AP-Decision` and JSON body.
+fn notify_identity_cap(app: &PtApp, trail: &Trail) {
+    let route = trail.route.as_deref().unwrap_or("-");
+    eprintln!(
+        "auth-proxy: identity_cap_denied identity={} route={} method={} path={}",
+        trail.identity, route, trail.method, trail.path
+    );
+    let Some(notifier) = app.notifier.clone() else {
+        return;
+    };
+    let approval_url = app.approval_base.clone().unwrap_or_default();
+    let method = trail.method.clone();
+    let host = route.to_string();
+    let path = trail.path.clone();
+    let request_id = format!("cap-{}", crate::hold::digest::random_hex(6));
+    let text = "Request rejected: identity_cap reached for this caller.";
+    let _ = tokio::spawn(async move {
+        let summary = crate::notify::RequestSummary {
+            method: &method,
+            host: &host,
+            path: &path,
+        };
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            notifier.notify(&request_id, text, summary, &approval_url, None),
+        )
+        .await;
+        if !matches!(res, Ok(Ok(()))) {
+            eprintln!("auth-proxy: identity_cap_notify_failed request_id={request_id}");
+        }
+    });
+}
+
 pub(crate) fn refuse(app: &PtApp, trail: &Trail, code: Code) -> Response<Body> {
     let (status, _, _) = render_passthrough(code);
     app.audit
         .write_rec(&trail.rec("deny", Some(code.code_str()), status));
     trail.write_evidence(&app.audit, status);
+    if code == Code::IdentityCap {
+        notify_identity_cap(app, trail);
+    }
     refusal_response(code)
 }
 
@@ -454,6 +489,9 @@ pub(crate) fn refuse_held(app: &PtApp, trail: &Trail, code: Code) -> Response<Bo
     let (status, _, _) = render_passthrough(code);
     app.hold_deny(&trail.rec("deny", Some(code.code_str()), status));
     trail.write_evidence(&app.audit, status);
+    if code == Code::IdentityCap {
+        notify_identity_cap(app, trail);
+    }
     refusal_response(code)
 }
 
