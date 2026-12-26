@@ -2,14 +2,37 @@ package com.ttmuse.sentinel.push
 
 /**
  * Lightweight process-level visibility tracker updated by MainActivity.onStart/onStop.
- * Used by [SentinelMessagingService] to decide between showing a wake-up heads-up
- * notification (background / screen off / another app) and requesting a gentle refresh
- * (already in foreground where the WebSocket + single haptic pulse handle new cards).
+ * Uses an owner token so overlapping Activity stop/start transitions cannot falsely
+ * mark the app backgrounded or clear the newer Activity's wake-up handler.
  */
 object AppVisibility {
     @Volatile
-    var isInForeground: Boolean = false
+    private var activeOwner: Any? = null
 
     @Volatile
     var onForegroundWakeup: (() -> Unit)? = null
+        private set
+
+    val isInForeground: Boolean
+        get() = activeOwner != null
+
+    @Synchronized
+    fun enterForeground(owner: Any, onWakeup: (() -> Unit)? = null) {
+        activeOwner = owner
+        onForegroundWakeup = onWakeup
+    }
+
+    @Synchronized
+    fun exitForeground(owner: Any) {
+        if (activeOwner === owner) {
+            activeOwner = null
+            onForegroundWakeup = null
+        }
+    }
+
+    @Synchronized
+    fun reset() {
+        activeOwner = null
+        onForegroundWakeup = null
+    }
 }

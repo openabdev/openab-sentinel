@@ -55,6 +55,7 @@ import com.ttmuse.sentinel.model.RiskLevel
 import com.ttmuse.sentinel.model.SignedDecisionRequest
 import com.ttmuse.sentinel.model.ThemeID
 import com.ttmuse.sentinel.net.EventFeedSocket
+import com.ttmuse.sentinel.net.GateHttpException
 import com.ttmuse.sentinel.net.OkHttpFeedTransport
 import com.ttmuse.sentinel.net.OkHttpTransport
 import com.ttmuse.sentinel.push.AppVisibility
@@ -90,6 +91,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private var demoSession = DemoSession()
     private val liveFeedState = LiveFeedState()
     private val newCardTracker = NewCardTracker()
+    @Volatile
+    private var initialCatchUpFailed = false
+    @Volatile
+    private var wsConnected = false
     private var catchUpJob: Job? = null
     private var resyncJob: Job? = null
     private var expiryTickerJob: Job? = null
@@ -148,16 +153,14 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     override fun onStart() {
         super.onStart()
-        AppVisibility.isInForeground = true
-        AppVisibility.onForegroundWakeup = { runOnUiThread { requestGentleRefresh() } }
+        AppVisibility.enterForeground(this) { runOnUiThread { requestGentleRefresh() } }
         FcmRegistration.syncTokenIfAvailable(this, store, sessionRouter.activePairingClient(), scope)
         pruneExpiredEventsIfNeeded()
         ensureExpiryTicker()
     }
 
     override fun onStop() {
-        AppVisibility.isInForeground = false
-        AppVisibility.onForegroundWakeup = null
+        AppVisibility.exitForeground(this)
         expiryTickerJob?.cancel()
         expiryTickerJob = null
         super.onStop()
@@ -198,11 +201,13 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                         sessionEpoch = sessionEpoch,
                         snapshotStartSeq = snapshotStartSeq,
                         latestCursor = snap.latestCursor,
-                        instanceId = snap.instanceId
+                        instanceId = snap.instanceId,
+                        isWakeupResync = true
                     )
                 }
             }.onFailure { err ->
-                Log.w("SentinelFCM", "Foreground wake-up refresh failed", err)
+                val detail = if (err is GateHttpException) " (HTTP ${err.statusCode})" else ""
+                Log.w("SentinelFCM", "Foreground wake-up refresh failed$detail")
             }
         }
     }
@@ -386,6 +391,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         }
 
         newCardTracker.reset()
+        initialCatchUpFailed = false
+        wsConnected = false
         val sessionEpoch = liveFeedState.resetFor(profile.endpoint, profile.lastInstanceId)
         val existingKey = keyStoreForProfile(profile).peekExistingKeyInfo()
         val keyMissing = existingKey == null || existingKey.keyId != profile.keyId
@@ -426,6 +433,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 Log.w("SentinelWS", "Initial catch-up failed", e)
                 withContext(Dispatchers.Main) {
                     if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
+                        initialCatchUpFailed = true
+                        if (wsConnected) {
+                            newCardTracker.markSeededIfUnseeded()
+                        }
                         statusLabel.text = "Catch-up error: ${e.message}"
                     }
                 }
@@ -465,7 +476,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             onStateChange = { connected ->
                 runOnUiThread {
                     if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
+                        wsConnected = connected
                         if (connected) {
+                            if (initialCatchUpFailed) {
+                                newCardTracker.markSeededIfUnseeded()
+                            }
                             statusLabel.text = "Connected (WS)"
                         } else if (!statusLabel.text.toString().startsWith("Reconnecting…")) {
                             statusLabel.text = "Reconnecting…"
@@ -521,7 +536,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         sessionEpoch: Long,
         snapshotStartSeq: Long,
         latestCursor: Long? = null,
-        instanceId: String? = null
+        instanceId: String? = null,
+        isWakeupResync: Boolean = false
     ) {
         val activeProfile = store.getActiveProfile()
         if (store.demoModeEnabled || activeProfile?.endpoint != endpoint) {
@@ -546,7 +562,15 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             }
         )
         if (accepted) {
-            newCardTracker.seedFromSnapshot(snapshot)
+            initialCatchUpFailed = false
+            if (isWakeupResync) {
+                val newPending = newCardTracker.reconcileWakeupSnapshot(snapshot)
+                if (newPending.isNotEmpty() && AppVisibility.isInForeground) {
+                    NewCardHaptics.pulseNewCard(this)
+                }
+            } else {
+                newCardTracker.seedFromSnapshot(snapshot)
+            }
             pushStateToWebView()
             ensureExpiryTicker()
         }

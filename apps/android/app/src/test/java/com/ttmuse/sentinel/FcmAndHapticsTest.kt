@@ -12,8 +12,10 @@ import com.ttmuse.sentinel.net.HttpTransport
 import com.ttmuse.sentinel.net.PairingClient
 import com.ttmuse.sentinel.net.PairingClientProtocol
 import com.ttmuse.sentinel.net.PairingResult
+import com.ttmuse.sentinel.push.AppVisibility
 import com.ttmuse.sentinel.push.ApprovalNotifier
 import com.ttmuse.sentinel.push.NewCardTracker
+import com.ttmuse.sentinel.push.SentinelMessagingService
 import com.ttmuse.sentinel.push.VibrationPolicy
 import com.ttmuse.sentinel.store.InMemoryPreferencesStore
 import com.ttmuse.sentinel.store.ProfileStore
@@ -118,6 +120,37 @@ class FcmAndHapticsTest {
     }
 
     @Test
+    fun wakeupResyncPulsesOnceForNewCardWhenSeeded() {
+        val tracker = NewCardTracker()
+        // Before first seed, wake-up resync seeds quietly without spamming.
+        val beforeSeed = tracker.reconcileWakeupSnapshot(listOf(sampleEvent("evt-1")))
+        assertTrue(beforeSeed.isEmpty())
+        assertTrue(tracker.isSeeded)
+
+        // After seed, a genuinely new card arriving via wake-up resync pulses once.
+        val afterSeed = tracker.reconcileWakeupSnapshot(
+            listOf(sampleEvent("evt-1"), sampleEvent("evt-2", cursor = 2L))
+        )
+        assertEquals(listOf("evt-2"), afterSeed.map { it.id })
+
+        // Subsequent wake-up resync or WS frame for evt-2 does NOT re-vibrate.
+        assertTrue(tracker.reconcileWakeupSnapshot(listOf(sampleEvent("evt-2"))).isEmpty())
+        assertTrue(tracker.onLiveEvents(listOf(sampleEvent("evt-2"))).isEmpty())
+    }
+
+    @Test
+    fun markSeededIfUnseededUnlocksLivePulseAfterFailedCatchUp() {
+        val tracker = NewCardTracker()
+        assertFalse(tracker.isSeeded)
+
+        tracker.markSeededIfUnseeded()
+        assertTrue(tracker.isSeeded)
+
+        val arrived = tracker.onLiveEvents(listOf(sampleEvent("evt-after-ws-open")))
+        assertEquals(listOf("evt-after-ws-open"), arrived.map { it.id })
+    }
+
+    @Test
     fun nonPendingIncomingEventDoesNotVibrate() {
         val tracker = NewCardTracker()
         tracker.seedFromSnapshot(emptyList())
@@ -150,6 +183,38 @@ class FcmAndHapticsTest {
         tracker.reset()
         assertFalse(tracker.isSeeded)
         assertFalse(tracker.hasSeen("evt-1"))
+    }
+
+    @Test
+    fun wakeupClassifierFailsClosed() {
+        assertTrue(SentinelMessagingService.isWakeupMessage("approval_wakeup"))
+        assertFalse(SentinelMessagingService.isWakeupMessage(null))
+        assertFalse(SentinelMessagingService.isWakeupMessage(""))
+        assertFalse(SentinelMessagingService.isWakeupMessage("other"))
+        assertFalse(SentinelMessagingService.isWakeupMessage("APPROVAL_WAKEUP"))
+    }
+
+    @Test
+    fun appVisibilityUsesOwnerTokenForOverlappingTransitions() {
+        AppVisibility.reset()
+        val ownerA = Any()
+        val ownerB = Any()
+        var calledB = false
+
+        AppVisibility.enterForeground(ownerA) {}
+        assertTrue(AppVisibility.isInForeground)
+
+        // Activity B starts before Activity A stops.
+        AppVisibility.enterForeground(ownerB) { calledB = true }
+        AppVisibility.exitForeground(ownerA)
+
+        assertTrue(AppVisibility.isInForeground)
+        AppVisibility.onForegroundWakeup?.invoke()
+        assertTrue(calledB)
+
+        AppVisibility.exitForeground(ownerB)
+        assertFalse(AppVisibility.isInForeground)
+        assertEquals(null, AppVisibility.onForegroundWakeup)
     }
 
     @Test
@@ -216,7 +281,7 @@ class FcmAndHapticsTest {
     }
 
     @Test
-    fun unpairClearsFcmTokenBestEffort() {
+    fun unpairClearsFcmTokenOnlyAfterRevokeSucceeds() {
         val store = ProfileStore(InMemoryPreferencesStore())
         val profile = EndpointProfile(
             endpoint = "https://gate.example.com",
@@ -230,26 +295,43 @@ class FcmAndHapticsTest {
         store.saveProfile(profile)
         store.activeEndpoint = profile.endpoint
 
-        var clearCalled = false
-        var revokeCalled = false
-        val fakeClient = object : PairingClientProtocol {
+        // 1. If revoke fails, clearFcmToken MUST NOT be called.
+        var clearCalledOnFailure = false
+        val failingClient = object : PairingClientProtocol {
             override fun pair(endpointRaw: String, deviceName: String?, simulated: Boolean): PairingResult {
                 throw UnsupportedOperationException()
             }
 
             override fun revokeDevice(endpointRaw: String, deviceId: String) {
-                revokeCalled = true
+                throw RuntimeException("Revoke HTTP 500")
             }
 
             override fun clearFcmToken(endpointRaw: String, deviceId: String) {
-                clearCalled = true
+                clearCalledOnFailure = true
+            }
+        }
+        val failedResult = unpairSafely(profile.endpoint, store, failingClient, InMemoryKeyStoreProvider())
+        assertTrue(failedResult is UnpairResult.Failed)
+        assertFalse(clearCalledOnFailure)
+
+        // 2. When revoke succeeds, clearFcmToken IS called afterward (best-effort).
+        val order = mutableListOf<String>()
+        val okClient = object : PairingClientProtocol {
+            override fun pair(endpointRaw: String, deviceName: String?, simulated: Boolean): PairingResult {
+                throw UnsupportedOperationException()
+            }
+
+            override fun revokeDevice(endpointRaw: String, deviceId: String) {
+                order.add("revoke")
+            }
+
+            override fun clearFcmToken(endpointRaw: String, deviceId: String) {
+                order.add("clear")
                 throw RuntimeException("Endpoint FCM endpoint not yet deployed")
             }
         }
-
-        val result = unpairSafely(profile.endpoint, store, fakeClient, InMemoryKeyStoreProvider())
-        assertTrue(clearCalled)
-        assertTrue(revokeCalled)
-        assertTrue(result is UnpairResult.Success)
+        val okResult = unpairSafely(profile.endpoint, store, okClient, InMemoryKeyStoreProvider())
+        assertTrue(okResult is UnpairResult.Success)
+        assertEquals(listOf("revoke", "clear"), order)
     }
 }

@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
+import com.ttmuse.sentinel.net.GateHttpException
 import com.ttmuse.sentinel.net.PairingClientProtocol
 import com.ttmuse.sentinel.store.ProfileStore
 import kotlinx.coroutines.CoroutineScope
@@ -18,6 +19,9 @@ import kotlinx.coroutines.launch
 object FcmRegistration {
     private const val TAG = "SentinelFCM"
 
+    fun isFirebaseConfigured(context: Context): Boolean =
+        runCatching { FirebaseApp.getApps(context).isNotEmpty() }.getOrDefault(false)
+
     fun syncTokenIfAvailable(
         context: Context,
         store: ProfileStore,
@@ -28,9 +32,7 @@ object FcmRegistration {
         val profile = store.getActiveProfile()
         if (profile == null || !profile.isPaired || profile.deviceId.isNullOrBlank()) return
 
-        val appConfigured = runCatching { FirebaseApp.getApps(context).isNotEmpty() }
-            .getOrDefault(false)
-        if (!appConfigured) {
+        if (!isFirebaseConfigured(context)) {
             Log.d(TAG, "Firebase not configured; skipping FCM token sync")
             return
         }
@@ -38,15 +40,14 @@ object FcmRegistration {
         runCatching {
             FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
                 if (!task.isSuccessful) {
-                    Log.w(TAG, "Failed to fetch FCM token", task.exception)
+                    Log.w(TAG, "Failed to fetch FCM token")
                     return@addOnCompleteListener
                 }
                 val token = task.result?.takeIf { it.isNotBlank() } ?: return@addOnCompleteListener
-                store.fcmToken = token
                 uploadToken(store, pairingClient, token, scope)
             }
-        }.onFailure { err ->
-            Log.w(TAG, "FirebaseMessaging unavailable", err)
+        }.onFailure {
+            Log.w(TAG, "FirebaseMessaging unavailable")
         }
     }
 
@@ -64,7 +65,8 @@ object FcmRegistration {
             runCatching {
                 pairingClient.updateFcmToken(profile.endpoint, deviceId, token)
             }.onFailure { err ->
-                Log.w(TAG, "Failed to upload FCM token", err)
+                val detail = if (err is GateHttpException) " (HTTP ${err.statusCode})" else ""
+                Log.w(TAG, "Failed to upload FCM token$detail")
             }
         }
     }

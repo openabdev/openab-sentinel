@@ -311,12 +311,12 @@ fun unpairSafely(
     val profile = store.getProfile(endpoint)
         ?: return UnpairResult.Success(endpoint)
     if (!profile.deviceId.isNullOrBlank()) {
-        runCatching { pairingClient.clearFcmToken(profile.endpoint, profile.deviceId) }
         try {
             pairingClient.revokeDevice(profile.endpoint, profile.deviceId)
         } catch (e: Throwable) {
             return UnpairResult.Failed(profile.endpoint, e)
         }
+        runCatching { pairingClient.clearFcmToken(profile.endpoint, profile.deviceId) }
     }
     val alias = profile.keyAlias ?: KeyAliasPolicy.aliasForEndpoint(profile.endpoint)
     runCatching { keyStoreProvider.forAlias(alias).deleteKey() }

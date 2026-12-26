@@ -51,6 +51,39 @@ class NewCardTracker {
     }
 
     /**
+     * Fallback seeding when initial catch-up fails and the WebSocket connects cleanly.
+     * Guarantees genuinely new WS events arriving afterward are not silently swallowed forever.
+     */
+    @Synchronized
+    fun markSeededIfUnseeded() {
+        if (!seeded) {
+            seeded = true
+        }
+    }
+
+    /**
+     * Reconciles a foreground wake-up resync snapshot.
+     * - If the session has not yet been seeded, behaves like [seedFromSnapshot] (no spam).
+     * - If already seeded, marks all IDs seen and returns genuinely new PENDING events
+     *   so foreground wake-up arrivals trigger exactly one pulse.
+     */
+    @Synchronized
+    fun reconcileWakeupSnapshot(snapshot: List<GateEvent>): List<GateEvent> {
+        if (!seeded) {
+            seedFromSnapshot(snapshot)
+            return emptyList()
+        }
+        val newlyArrived = mutableListOf<GateEvent>()
+        snapshot.forEach { evt ->
+            val isNew = seenIds.add(evt.id)
+            if (isNew && evt.status == EventStatus.PENDING) {
+                newlyArrived.add(evt)
+            }
+        }
+        return newlyArrived
+    }
+
+    /**
      * Processes live WebSocket events and returns ONLY genuinely new PENDING events
      * that arrived after the session was seeded.
      */
