@@ -143,6 +143,7 @@ pub struct Passthrough {
     #[serde(default = "default_max_held_per_identity")]
     pub max_held_per_identity: usize,
     /// Seconds an identity is refused after a human deny, 0..=3600 (0 disables).
+    /// Only a human deny triggers cooldown; hold expiry does not.
     #[serde(default = "default_cooldown_secs")]
     pub cooldown_secs: u64,
     /// Optional display labels for channel ids, shown next to the id on the approval view page.

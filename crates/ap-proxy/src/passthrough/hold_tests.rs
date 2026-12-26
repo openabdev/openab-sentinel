@@ -1186,9 +1186,9 @@ async fn expiry_answers_410_without_retry_after_and_sends_nothing() {
         t.app.hold.approve(&id, "alice").await,
         ApproveResult::Expired
     );
-    // An expiry starts the cooldown.
+    // An expiry does NOT start cooldown: the next request is held and expires normally (410), not 503 cooldown.
     let (p, b) = t.send(t.post("/discord/hold/ok", "{}")).await.unwrap();
-    assert_eq!((p.status.as_u16(), code(&b)), (503, "cooldown".into()));
+    assert_eq!((p.status.as_u16(), code(&b)), (410, "expired".into()));
 }
 
 // ---------------------------------------------------------------- 6, 14, 20

@@ -49,7 +49,7 @@ pub struct Limits {
     pub hold: Duration,
     pub max_total: usize,
     pub max_per_identity: usize,
-    /// Refusal window after a human deny or an expiry. Zero disables it.
+    /// Refusal window after a human deny (hold expiry does not trigger cooldown). Zero disables it.
     pub cooldown: Duration,
 }
 
@@ -579,17 +579,12 @@ impl Table {
     }
 
     /// `hold_secs` elapsed. Called by the handler whose timer fired. Returns `true` when the
-    /// entry moved to `Expired`, which also starts the cooldown; `false` means another
-    /// transition won first and the decision is already in the handler's channel.
+    /// entry moved to `Expired`; `false` means another transition won first and the decision is
+    /// already in the handler's channel. Expiry does **not** start cooldown — only a human deny
+    /// triggers cooldown.
     pub fn expire(&self, id: &str) -> bool {
         let mut g = self.lock();
-        match g.finish(id, State::Expired, None) {
-            Some(entry) => {
-                self.start_cooldown(&mut g, &entry.identity);
-                true
-            }
-            None => false,
-        }
+        g.finish(id, State::Expired, None).is_some()
     }
 
     /// The caller went away. Called from the handler's drop guard. Returns `true` when the entry

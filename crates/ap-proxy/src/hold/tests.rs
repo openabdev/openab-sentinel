@@ -460,14 +460,30 @@ async fn deny_starts_a_cooldown_that_ends() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn expiry_starts_a_cooldown() {
+async fn expiry_does_not_start_a_cooldown() {
     let t = table(8, 4, 60);
     let a = held(&t, "muse", req(SECRET_AUTH, "1"));
     assert!(t.expire(&a.id));
+    // Immediately after hold expiry, the same identity is NOT blocked by cooldown.
+    let _b = held(&t, "muse", req(SECRET_AUTH, "2"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn human_deny_still_blocks_within_cooldown_window() {
+    let t = table(8, 4, 60);
+    let a = held(&t, "muse", req(SECRET_AUTH, "1"));
+    assert_eq!(t.deny(&a.id, "owner"), DenyResult::Denied);
     assert_eq!(
         refused(admit(&t, "muse", req(SECRET_AUTH, "2"))),
         Code::Cooldown
     );
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert_eq!(
+        refused(admit(&t, "muse", req(SECRET_AUTH, "3"))),
+        Code::Cooldown
+    );
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let _ok = held(&t, "muse", req(SECRET_AUTH, "4"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -479,7 +495,7 @@ async fn cooldown_zero_disables_it() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_deny_and_expiry_start_a_cooldown() {
+async fn only_deny_starts_a_cooldown() {
     let t = table(8, 4, 60);
 
     let a = held(&t, "muse", req(SECRET_AUTH, "abandon"));
