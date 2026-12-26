@@ -5140,6 +5140,7 @@ decision = "hold"
         .await;
 
         let ev = store.get_event(&id, now).unwrap();
+        assert_eq!(ev.risk, libnearpush::RiskLevel::Red);
         assert_eq!(ev.action, "合併 PR #42");
         assert_eq!(ev.target, "s4-org/s4-private");
         assert_eq!(ev.title, "S4 Private PR");
@@ -5199,5 +5200,134 @@ decision = "hold"
                 .all(|(k, _)| !k.eq_ignore_ascii_case("x-sentinel-reason")),
             "x-sentinel-reason must be stripped before forwarding upstream"
         );
+    }
+
+    #[tokio::test]
+    async fn merge_and_non_merge_events_set_expected_risk_level() {
+        let mock = Mock::start().await;
+        let port = mock.up.addr.port();
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT", "POST", "DELETE"]
+path_patterns = ["/repos/*/*/pulls/*/merge", "/repos/*/*/merges", "/graphql", "/repos/*/*/issues", "/repos/*/*/issues/*"]
+decision = "hold"
+"#
+        );
+        let opts = Opts {
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f = Ht::with("merge_risk_levels", &mock.up, opts).await;
+        let store = libnearpush::GateStore::new(libnearpush::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: true,
+            require_passkey_session: false,
+        });
+        let _apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+            .expect("attach GateStore");
+
+        let cases: Vec<(&str, &str, &'static [u8], libnearpush::RiskLevel)> = vec![
+            (
+                "PUT",
+                "/github/repos/org/repo/pulls/42/merge",
+                br#"{"commit_title":"Merge PR #42"}"#,
+                libnearpush::RiskLevel::Red,
+            ),
+            (
+                "PUT",
+                "/github/repos/org/repo/pulls/1/merge;x=1",
+                br#"{"commit_title":"Merge PR #1"}"#,
+                libnearpush::RiskLevel::Red,
+            ),
+            (
+                "PUT",
+                "/github/repos/org/repo/pulls/1/merge;x=1/",
+                br#"{"commit_title":"Merge PR #1"}"#,
+                libnearpush::RiskLevel::Red,
+            ),
+            (
+                "POST",
+                "/github/repos/org/repo/merges",
+                br#"{"base":"main","head":"feat"}"#,
+                libnearpush::RiskLevel::Red,
+            ),
+            (
+                "POST",
+                "/github/repos/org/repo/merges;x=1/",
+                br#"{"base":"main","head":"feat"}"#,
+                libnearpush::RiskLevel::Red,
+            ),
+            (
+                "POST",
+                "/github/graphql",
+                br#"{"query":"mutation M { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#,
+                libnearpush::RiskLevel::Red,
+            ),
+            (
+                "POST",
+                "/github/graphql;v=1",
+                br#"{"query":"mutation M { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#,
+                libnearpush::RiskLevel::Red,
+            ),
+            (
+                "POST",
+                "/github/graphql",
+                br#"{"query":"query { viewer { login } }","query":"mutation M { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#,
+                libnearpush::RiskLevel::Red,
+            ),
+            (
+                "POST",
+                "/github/graphql",
+                br#"{"query":"mutation M { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }","query":"query { viewer { login } }"}"#,
+                libnearpush::RiskLevel::Red,
+            ),
+            (
+                "DELETE",
+                "/github/repos/org/repo/issues/7",
+                b"",
+                libnearpush::RiskLevel::Orange,
+            ),
+            (
+                "POST",
+                "/github/repos/org/repo/issues",
+                br#"{"title":"New issue"}"#,
+                libnearpush::RiskLevel::Orange,
+            ),
+        ];
+
+        let now = time::OffsetDateTime::now_utc();
+        for (method, path, body, expected_risk) in cases {
+            let req = f
+                .builder(&f.key, method, path)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let (p, b) = f.send(req).await.unwrap();
+            assert_eq!(p.status.as_u16(), 202, "{method} {path}");
+            let accepted: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            let id = accepted["request_id"].as_str().unwrap().to_string();
+            let ev = store.get_event(&id, now).expect("gate event stored");
+            assert_eq!(ev.risk, expected_risk, "{method} {path}");
+            let _ = f.app.hold.deny(&id, "test-cleanup");
+        }
     }
 }

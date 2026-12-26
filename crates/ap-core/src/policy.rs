@@ -321,7 +321,7 @@ impl Snapshot {
 
 /// Parse JSON while rejecting duplicate object keys at any nesting depth.
 /// Returns `Err(())` on malformed JSON, duplicate keys, non-finite numbers, or trailing bytes.
-fn parse_json_no_dup_keys(bytes: &[u8]) -> Result<serde_json::Value, ()> {
+pub fn parse_json_no_dup_keys(bytes: &[u8]) -> Result<serde_json::Value, ()> {
     use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
     use std::fmt;
 
