@@ -521,6 +521,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             eventSocket?.updateCursor(cursor)
         }
         if (accepted) {
+            incoming.forEach { evt ->
+                if (evt.status != EventStatus.PENDING) {
+                    ApprovalNotifier.cancelNotification(this, evt.id)
+                }
+            }
             val newPending = newCardTracker.onLiveEvents(incoming)
             if (newPending.isNotEmpty() && AppVisibility.isInForeground) {
                 NewCardHaptics.pulseNewCard(this)
@@ -543,6 +548,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         if (store.demoModeEnabled || activeProfile?.endpoint != endpoint) {
             return
         }
+        val previousPendingIds = liveFeedState.currentEvents.mapTo(mutableSetOf()) { it.id }
         val accepted = liveFeedState.reconcileSnapshotIfActive(
             endpoint = endpoint,
             epoch = sessionEpoch,
@@ -562,6 +568,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             }
         )
         if (accepted) {
+            val reconciledPendingIds = liveFeedState.currentEvents.mapTo(mutableSetOf()) { it.id }
+            ApprovalNotifier.removedEventIds(previousPendingIds, reconciledPendingIds).forEach { dismissedId ->
+                ApprovalNotifier.cancelNotification(this, dismissedId)
+            }
             initialCatchUpFailed = false
             if (isWakeupResync) {
                 val newPending = newCardTracker.reconcileWakeupSnapshot(snapshot)
@@ -583,6 +593,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         if (store.demoModeEnabled) return false
         val pruned = liveFeedState.pruneExpired()
         if (pruned.isNotEmpty()) {
+            pruned.forEach { expired ->
+                ApprovalNotifier.cancelNotification(this, expired.id)
+            }
             pushStateToWebView()
             return true
         }
@@ -608,6 +621,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private fun discardExpiredLocally(eventId: String, showToast: Boolean = true) {
         if (!store.demoModeEnabled) {
             liveFeedState.discardExpiredEvent(eventId)
+            ApprovalNotifier.cancelNotification(this, eventId)
         }
         pushStateToWebView()
         if (showToast) {
@@ -778,6 +792,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     activeGate.submitDecision(profile.endpoint, req)
                 }
                 liveFeedState.removeEvent(event.id)
+                ApprovalNotifier.cancelNotification(this@MainActivity, event.id)
                 pushStateToWebView()
                 Toast.makeText(
                     this@MainActivity,
@@ -792,6 +807,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             } catch (e: Exception) {
                 if (ExpiryPolicy.isExpiredHttpError(e)) {
                     liveFeedState.discardExpiredEvent(event.id)
+                    ApprovalNotifier.cancelNotification(this@MainActivity, event.id)
                     pushStateToWebView()
                     Toast.makeText(this@MainActivity, ExpiryPolicy.MESSAGE_EXPIRED, Toast.LENGTH_LONG).show()
                 } else {
@@ -906,6 +922,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     refreshOpenSettingsDialog()
                     when (result) {
                         is UnpairResult.Success -> {
+                            ApprovalNotifier.cancelAllNotifications(this@MainActivity)
                             Toast.makeText(this@MainActivity, "Unpaired successfully.", Toast.LENGTH_SHORT).show()
                             refreshMode()
                         }
