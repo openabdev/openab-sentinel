@@ -528,15 +528,71 @@ fn caller_identity<'a>(cfg: &'a Config, caller_key: &str) -> Option<&'a Identity
     let presented = sha256_hex(caller_key);
     let mut found = None;
     for id in &cfg.identities {
-        let same: bool = presented
-            .as_bytes()
-            .ct_eq(id.caller_key_sha256.as_bytes())
-            .into();
+        let Some(expected) = &id.caller_key_sha256 else {
+            continue;
+        };
+        let same: bool = presented.as_bytes().ct_eq(expected.as_bytes()).into();
         if same && found.is_none() {
             found = Some(id);
         }
     }
     found
+}
+
+/// The caller whose `authorization_sha256` matches the presented `Authorization` header value.
+///
+/// Exact hash contract: SHA-256 of the exact UTF-8 bytes of the full `Authorization` header value
+/// (case-sensitive, including the scheme prefix such as `"Bearer "`, no trailing newline).
+/// Uses `std::str::from_utf8(v.as_bytes())` instead of `HeaderValue::to_str()`, so valid
+/// non-ASCII UTF-8 bytes are accepted strictly per contract while invalid UTF-8 is rejected with
+/// `401 caller_rejected`. Requires the header to appear exactly once. Every identity with
+/// `authorization_sha256` is compared in constant time so timing does not reveal which matched.
+/// The header value is never logged or exposed in error bodies.
+fn authorization_identity<'a>(cfg: &'a Config, headers: &http::HeaderMap) -> Option<&'a Identity> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let value = match (values.next(), values.next()) {
+        (Some(v), None) => std::str::from_utf8(v.as_bytes()).ok()?,
+        _ => return None,
+    };
+    let presented = sha256_hex(value);
+    let mut found = None;
+    for id in &cfg.identities {
+        let Some(expected) = &id.authorization_sha256 else {
+            continue;
+        };
+        let same: bool = presented.as_bytes().ct_eq(expected.as_bytes()).into();
+        if same && found.is_none() {
+            found = Some(id);
+        }
+    }
+    found
+}
+
+/// Whether the presented `Authorization` header value (or its credential portion after the
+/// scheme prefix, e.g. `Bearer <token>`) is repeated in the route-relative path or query in any
+/// percent-encoded spelling.
+fn authorization_echoed(headers: &http::HeaderMap, path: &str, query: Option<&str>) -> bool {
+    let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+    else {
+        return false;
+    };
+    let echoes = |needle: &str| {
+        !needle.is_empty()
+            && (canon::echoes_caller_key(path, needle)
+                || query.is_some_and(|q| canon::echoes_caller_key(q, needle)))
+    };
+    if echoes(value) {
+        return true;
+    }
+    if let Some((_, credential)) = value.split_once(' ') {
+        let credential = credential.trim_start();
+        if echoes(credential) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `identity` is an option B token identity whose last accepted second has passed at `now`.
@@ -808,23 +864,40 @@ async fn handle_inner(
     if header_present && path_form {
         return Ok(refuse(&app, &trail, Code::CallerKeyAmbiguous));
     }
-    // Option B (design 4.5): a request with no caller key at all may authenticate by the token
-    // bound to its route, and only for a hold. Every other keyless request is refused as before.
-    let pilot = !path_form && !header_present;
-    let (identity_name, eff_path, key_echoed) = if pilot {
-        match pilot_identity(
-            &policy.cfg,
-            &policy.snap,
-            parts.uri.path(),
-            &parts.method,
-            &parts.headers,
-            app.clock.now(),
-        ) {
-            Ok(name) => {
-                let echoed = token_echoed(&parts.headers, parts.uri.path(), parts.uri.query());
-                (name, parts.uri.path().to_string(), echoed)
+    if let http::header::Entry::Occupied(mut e) = parts.headers.entry(header::AUTHORIZATION) {
+        for v in e.iter_mut() {
+            v.set_sensitive(true);
+        }
+    }
+    // When no caller key is presented (neither header nor `/ap/<key>/` path form), first check
+    // `[[identity]].authorization_sha256`, then Option B pilot `[[token_identity]]` (design 4.5).
+    // When a caller key IS explicitly presented, never fall back to `authorization_sha256`.
+    let keyless = !path_form && !header_present;
+    let (identity_name, eff_path, key_echoed, token_admitted) = if keyless {
+        if let Some(identity) = authorization_identity(&policy.cfg, &parts.headers) {
+            let echoed =
+                authorization_echoed(&parts.headers, parts.uri.path(), parts.uri.query());
+            (
+                identity.name.clone(),
+                parts.uri.path().to_string(),
+                echoed,
+                false,
+            )
+        } else {
+            match pilot_identity(
+                &policy.cfg,
+                &policy.snap,
+                parts.uri.path(),
+                &parts.method,
+                &parts.headers,
+                app.clock.now(),
+            ) {
+                Ok(name) => {
+                    let echoed = token_echoed(&parts.headers, parts.uri.path(), parts.uri.query());
+                    (name, parts.uri.path().to_string(), echoed, true)
+                }
+                Err(code) => return Ok(refuse(&app, &trail, code)),
             }
-            Err(code) => return Ok(refuse(&app, &trail, code)),
         }
     } else {
         let (key, eff_path) = if path_form {
@@ -862,7 +935,7 @@ async fn handle_inner(
                 .uri
                 .query()
                 .is_some_and(|q| canon::echoes_caller_key(q, &key));
-        (identity.name.clone(), eff_path, key_echoed)
+        (identity.name.clone(), eff_path, key_echoed, false)
     };
     trail.identity.clone_from(&identity_name);
     trail.evidence = Some(Evidence::collect(
@@ -987,7 +1060,7 @@ async fn handle_inner(
                 rel: &rel,
                 identity: &identity_name,
                 drain,
-                token_admitted: pilot,
+                token_admitted,
             })
             .await;
         }
