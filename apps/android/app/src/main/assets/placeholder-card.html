@@ -577,6 +577,11 @@
       </div>
     `;
 
+    const reasonText = typeof event.reason === 'string' ? event.reason.trim() : '';
+    const reasonHtml = (!reasonText || reasonText === '未提供理由')
+      ? '<div class="sg-reason-missing">未提供理由</div>'
+      : `<div class="sg-reason"><span class="sg-reason-label">理由（agent 自述）</span><span class="sg-reason-text">「${escapeHtml(reasonText)}」</span></div>`;
+
     if (state.theme === 'style-a') {
       // Style A: Title-first layout
       return `
@@ -592,7 +597,7 @@
             <span class="meta-chip">目標：<strong>${escapeHtml(event.target)}</strong></span>
             <span class="meta-chip">呼叫者：<strong>${escapeHtml(event.caller)}</strong></span>
           </div>
-          <div class="reason">${escapeHtml(event.reason)}</div>
+          ${reasonHtml}
           <div class="scan-row">${renderScanBadges(event)}</div>
           <div class="expiry">逾時自動拒絕：${escapeHtml(event.expiryLabel || event.expiry)}</div>
           ${actionsHtml}
@@ -611,10 +616,6 @@
     const actionHeadline = String(event.action ?? '');
     const cardTitle = typeof event.title === 'string' ? event.title.trim() : '';
     const titleHtml = cardTitle ? `<div class="card-title">${escapeHtml(cardTitle)}</div>` : '';
-    const reasonText = typeof event.reason === 'string' ? event.reason.trim() : '';
-    const reasonHtml = (!reasonText || reasonText === '未提供理由')
-      ? '<div class="sg-reason-missing">未提供理由</div>'
-      : `<div class="sg-reason"><span class="sg-reason-label">理由（agent 自述）</span><span class="sg-reason-text">「${escapeHtml(reasonText)}」</span></div>`;
     const ghLogin = typeof event.github_login === 'string' ? event.github_login.trim() : '';
     const ghIdentityHtml = ghLogin
       ? `<div class="sg-github-identity">以 GitHub 身分 ${escapeHtml(ghLogin)} 執行</div>`

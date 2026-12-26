@@ -72,6 +72,8 @@ struct Ctx {
     auth_present: bool,
     started: Instant,
     peer: Option<ap_core::audit::PeerAudit>,
+    /// Sanitized `X-Sentinel-Reason` extracted from inbound headers before outbound stripping.
+    caller_reason: Option<String>,
 }
 
 impl Ctx {
@@ -143,9 +145,7 @@ fn announce(
             None,
             None,
         );
-        let caller_reason =
-            crate::card_display::extract_sentinel_reason_from_pairs(&req.headers);
-        let (reason_present, reason_text) = match caller_reason {
+        let (reason_present, reason_text) = match ctx.caller_reason.clone() {
             Some(r) => (true, r),
             None => (
                 false,
@@ -638,6 +638,8 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
     };
 
     // 5. The complete outbound request, as it will be sent. The entry names exactly these bytes.
+    // Extract X-Sentinel-Reason from inbound headers BEFORE passthrough_headers strips it.
+    let caller_reason = crate::card_display::extract_sentinel_reason(&parts.headers);
     let mut headers = forward::passthrough_headers(&parts.headers, route, pt);
     // The body is buffered, so its length is known. An empty body gets no `Content-Length`: hyper
     // never polls the body of a zero-length request, so milestone 1 would not happen, and the
@@ -670,6 +672,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
         auth_present: req.auth_present(),
         started: trail.started,
         peer: trail.peer.clone(),
+        caller_reason,
     };
 
     if route.hold_mode == HoldMode::Async {

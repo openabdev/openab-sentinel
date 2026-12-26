@@ -4,6 +4,12 @@
 //! Security invariant (F4 Option A): enrichment requests use ONLY the proxy-owned read-only
 //! credential configured on the route (`enrichment_token_file`). Caller `Authorization` headers
 //! are NEVER used or forwarded for enrichment.
+//!
+//! Narrow exception (acting identity lookup, `#204`): `resolve_github_login` performs ONLY a
+//! read-only `GET /user` using the actual outbound `Authorization` credential so the gate card
+//! accurately identifies who will execute the held write. It is NEVER used for other enrichment
+//! endpoints (PR/issue/repo lookups), is bounded by `ENRICH_TIMEOUT` and `MAX_ENRICHMENT_BODY_BYTES`,
+//! caches results strictly by `sha256(token)`, and fails closed to unknown (`None`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -789,5 +795,86 @@ mod tests {
             updated.raw_action.as_deref(),
             Some("PUT /repos/org/demo-private/pulls/42/merge")
         );
+    }
+
+    #[tokio::test]
+    async fn credential_separation_bidirectional_user_vs_enrichment_endpoints() {
+        // S3 bidirectional regression test:
+        // - `enrichment_token_file` credential is NEVER sent to `GET /user`
+        // - caller outbound credential is NEVER sent to PR/repo enrichment endpoints
+        let seen_user_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_enrich_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+        let user_log = Arc::clone(&seen_user_auth);
+        let enrich_log = Arc::clone(&seen_enrich_auth);
+
+        let app = Router::new()
+            .route(
+                "/user",
+                get(move |headers: http::HeaderMap| {
+                    let user_log = Arc::clone(&user_log);
+                    async move {
+                        if let Some(v) = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            user_log.lock().unwrap().push(v.to_string());
+                        }
+                        Json(serde_json::json!({ "login": "caller-actor" }))
+                    }
+                }),
+            )
+            .route(
+                "/repos/org/priv/pulls/42",
+                get(move |headers: http::HeaderMap| {
+                    let enrich_log = Arc::clone(&enrich_log);
+                    async move {
+                        if let Some(v) = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            enrich_log.lock().unwrap().push(v.to_string());
+                        }
+                        Json(serde_json::json!({
+                            "title": "PR title",
+                            "base": { "repo": { "private": true } }
+                        }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let caller_auth = b"Bearer caller-outbound-tok-s3";
+        let proxy_enrich_auth = http::HeaderValue::from_static("Bearer proxy-enrichment-tok-s3");
+
+        let login = resolve_github_login_url(
+            &client,
+            &format!("http://127.0.0.1:{port}/user"),
+            caller_auth,
+        )
+        .await;
+        assert_eq!(login.as_deref(), Some("caller-actor"));
+
+        let pr_resp = enrichment_request(
+            &client,
+            reqwest::Method::GET,
+            &format!("http://127.0.0.1:{port}/repos/org/priv/pulls/42"),
+            &proxy_enrich_auth,
+        )
+        .send()
+        .await
+        .unwrap();
+        assert!(pr_resp.status().is_success());
+
+        let user_auths = seen_user_auth.lock().unwrap().clone();
+        let enrich_auths = seen_enrich_auth.lock().unwrap().clone();
+        assert_eq!(user_auths, vec!["Bearer caller-outbound-tok-s3"]);
+        assert!(user_auths.iter().all(|a| !a.contains("proxy-enrichment-tok")));
+        assert_eq!(enrich_auths, vec!["Bearer proxy-enrichment-tok-s3"]);
+        assert!(enrich_auths.iter().all(|a| !a.contains("caller-outbound-tok")));
     }
 }
