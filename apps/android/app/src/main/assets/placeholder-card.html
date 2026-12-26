@@ -521,17 +521,25 @@
 
   function riskStatusSentence(event) {
     const risk = event?.risk;
-    if (risk === 'red') return '命中密集，已升級——核准前須開啟';
+    const hits = totalScanHits(event);
+    const actionStr = String(event?.action ?? '');
+    const rawStr = String(event?.raw_action ?? '').toUpperCase();
+    const isDelete = actionStr.startsWith('刪除') || rawStr.startsWith('DELETE ');
+    const isMerge = actionStr.startsWith('合併') || rawStr.includes('/MERGE');
+    if (risk === 'red') {
+      if (hits > 0) return '命中密集，已升級——核准前須開啟';
+      if (isDelete) return '刪除操作屬高風險類別——核准前須開啟';
+      if (isMerge) return '合併操作屬高風險類別——核准前須開啟';
+      return '此操作屬高風險類別——核准前須開啟';
+    }
     if (risk === 'orange') {
-      if (totalScanHits(event) > 0) {
+      if (hits > 0) {
         return '偵測到敏感項目——建議檢視詳情後決定';
       }
-      const actionStr = String(event?.action ?? '');
-      const rawStr = String(event?.raw_action ?? '').toUpperCase();
-      if (actionStr.startsWith('刪除') || rawStr.startsWith('DELETE ')) {
+      if (isDelete) {
         return '刪除操作屬敏感類別——建議檢視詳情後決定';
       }
-      if (actionStr.startsWith('合併') || rawStr.includes('/MERGE')) {
+      if (isMerge) {
         return '合併操作屬敏感類別——建議檢視詳情後決定';
       }
       return '此操作屬敏感類別——建議檢視詳情後決定';

@@ -196,10 +196,15 @@ fn announce(
         held.digest.clone(),
     );
     let (req_method, req_path, req_body) = (req.method.clone(), req.path.clone(), req.body.clone());
+    let outbound_auth: Option<Vec<u8>> = req
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .map(|(_, val)| val.clone());
     let (nonce, token) = (held.nonce.clone(), held.view_token.clone());
     tokio::spawn(async move {
         let text = if github_route {
-            let card = super::github_enrich::enrich_card(
+            let mut card = super::github_enrich::enrich_card(
                 &app,
                 &route_clone,
                 &req_method,
@@ -207,6 +212,29 @@ fn announce(
                 Some(&req_body),
             )
             .await;
+            if card.repo_private.is_none() {
+                if let Some(org_repo) = card.org_repo.as_deref() {
+                    card.repo_private =
+                        super::github_enrich::fetch_repo_private(&app, &route_clone, org_repo)
+                            .await;
+                }
+            }
+            if let Some(ref apns) = app.apns {
+                let github_login = match outbound_auth.as_deref() {
+                    Some(auth) => {
+                        super::github_enrich::resolve_github_login(&app.client, &route_clone, auth)
+                            .await
+                    }
+                    None => None,
+                };
+                let visibility = crate::card_display::visibility_from_bool(card.repo_private);
+                let _ = apns.update_hold_display_metadata(
+                    &id,
+                    card.pr_title.clone(),
+                    visibility,
+                    github_login,
+                );
+            }
             let formatted = card.format_notification_text();
             app.hold.set_github_card(&id, card);
             formatted

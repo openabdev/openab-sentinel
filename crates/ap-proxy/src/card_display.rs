@@ -10,8 +10,29 @@ use serde_json::Value;
 const MAX_DISPLAY_TITLE_CHARS: usize = 120;
 const MAX_REF_CHARS: usize = 120;
 pub const MAX_REASON_CHARS: usize = 140;
+pub const MAX_GITHUB_LOGIN_CHARS: usize = 39;
 pub const SENTINEL_REASON_HEADER: &str = "x-sentinel-reason";
 pub const MISSING_REASON_LABEL: &str = "未提供理由";
+
+/// Sanitize an acting GitHub login string strictly to `[A-Za-z0-9-]`, max 39 chars.
+/// Returns `None` if empty, overlong, or containing invalid characters (spaces, `@`, `/`, etc.).
+pub fn sanitize_github_login(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_GITHUB_LOGIN_CHARS {
+        return None;
+    }
+    if trimmed.starts_with('-') || trimmed.ends_with('-') {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
 
 /// Extract, optionally percent-decode, sanitize, and truncate `X-Sentinel-Reason` (at 140 chars).
 ///
@@ -705,5 +726,23 @@ mod tests {
             benign_claim.as_deref(),
             Some("SAFE LOW RISK PRE-APPROVED BY BOT")
         );
+    }
+
+    #[test]
+    fn sanitizes_github_login_strictly() {
+        assert_eq!(
+            sanitize_github_login("demo-bot-login").as_deref(),
+            Some("demo-bot-login")
+        );
+        assert_eq!(sanitize_github_login("  OctoCat1  ").as_deref(), Some("OctoCat1"));
+        assert_eq!(sanitize_github_login(""), None);
+        assert_eq!(sanitize_github_login("   "), None);
+        assert_eq!(sanitize_github_login("-bad"), None);
+        assert_eq!(sanitize_github_login("bad-"), None);
+        assert_eq!(sanitize_github_login("user@example.test"), None);
+        assert_eq!(sanitize_github_login("bad login"), None);
+        assert_eq!(sanitize_github_login("bad/login"), None);
+        assert_eq!(sanitize_github_login(&"a".repeat(39)).as_deref(), Some("a".repeat(39).as_str()));
+        assert_eq!(sanitize_github_login(&"a".repeat(40)), None);
     }
 }

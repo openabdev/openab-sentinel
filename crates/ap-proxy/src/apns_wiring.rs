@@ -586,6 +586,19 @@ impl ApnsDaemonState {
         }
     }
 
+    /// Updates display-only metadata on a still-pending hold event after async enrichment.
+    /// Never alters risk, scan, decision, policy, or expiry.
+    pub fn update_hold_display_metadata(
+        &self,
+        event_id: &str,
+        title: Option<String>,
+        visibility: Option<String>,
+        github_login: Option<String>,
+    ) -> bool {
+        self.store
+            .update_event_display_metadata(event_id, title, visibility, github_login)
+    }
+
     /// Records an `event_id -> hold_id` correlation entry for the decision bridge.
     pub fn register_hold_mapping(&self, event_id: &str, hold_id: &str) {
         let mut guard = match self.hold_map.lock() {
