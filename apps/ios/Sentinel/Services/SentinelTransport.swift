@@ -17,6 +17,19 @@ final class RejectRedirectsDelegate: NSObject, URLSessionTaskDelegate {
 /// Shared fail-closed HTTPS transport helpers used by `PairingClient` and
 /// `GateDiscoveryAndDecisionClient` so both clients enforce the exact same security boundary.
 enum SentinelTransport {
+    /// Client WebSocket ping interval (seconds). Must stay shorter than the server
+    /// `WS_PING_INTERVAL` (30s) and `WS_IDLE_TIMEOUT` (90s) so idle links stay fresh
+    /// and dead peers are detected promptly.
+    static let webSocketPingInterval: TimeInterval = 15
+
+    /// Idle request timeout for the dedicated WebSocket session. Must exceed server
+    /// `WS_PING_INTERVAL` (30s) and `WS_IDLE_TIMEOUT` (90s) so idle streams never drop
+    /// on the short 15s/20s REST timeouts.
+    static let webSocketRequestTimeout: TimeInterval = 300
+
+    /// Overall resource timeout for the dedicated WebSocket session (24 hours).
+    static let webSocketResourceTimeout: TimeInterval = 86_400
+
     static func makeEphemeralSession(
         delegate: URLSessionTaskDelegate = RejectRedirectsDelegate()
     ) -> URLSession {
@@ -27,6 +40,29 @@ enum SentinelTransport {
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 20
         return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }
+
+    /// Ephemeral configuration dedicated to WebSocket event streaming, decoupled from
+    /// the short 15s/20s REST timeouts.
+    static func makeWebSocketConfiguration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = webSocketRequestTimeout
+        config.timeoutIntervalForResource = webSocketResourceTimeout
+        return config
+    }
+
+    /// Dedicated `URLSession` for `/api/v1/events/stream`. Never shares the REST session.
+    static func makeWebSocketSession(
+        delegate: URLSessionDelegate = RejectRedirectsDelegate()
+    ) -> URLSession {
+        URLSession(
+            configuration: makeWebSocketConfiguration(),
+            delegate: delegate,
+            delegateQueue: nil
+        )
     }
 
     static func validateBaseURL(_ rawEndpoint: String) throws -> URL {

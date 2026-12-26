@@ -1,0 +1,158 @@
+import Foundation
+
+/// Thread-contained live feed state for a single endpoint session.
+/// Mirrors Android `LiveFeedState` (PR #190) so iOS and Android converge on the exact same
+/// `status=pending` snapshot reconcile, ghost pruning, E13 non-resurrection, post-snapshot
+/// live WS preservation, and daemon cursor reset handling.
+final class LiveFeedState {
+    private(set) var activeEndpoint: String = ""
+    private(set) var activeEpoch: UInt64 = 0
+    private(set) var highestCursor: Int64 = 0
+    private(set) var currentEvents: [GateEvent] = []
+
+    private var decidedIds: Set<String> = []
+    private var liveSeq: Int64 = 0
+    private var eventLiveSeq: [String: Int64] = [:]
+
+    func reset(endpoint: String, epoch: UInt64, initialCursor: Int64 = 0) {
+        activeEndpoint = endpoint
+        activeEpoch = epoch
+        highestCursor = max(0, initialCursor)
+        currentEvents.removeAll()
+        decidedIds.removeAll()
+        liveSeq = 0
+        eventLiveSeq.removeAll()
+    }
+
+    /// Captures the live WS sequence marker immediately before issuing a REST snapshot request.
+    /// Pass the returned token to `reconcileSnapshotIfActive` so undecided live WS events that
+    /// arrive while the snapshot is in flight are preserved.
+    func markSnapshotStart() -> Int64 {
+        liveSeq
+    }
+
+    /// Merges live WS events if the session is still active.
+    /// - Advances `highestCursor` and invokes `onCursorAdvanced` only for `cursor > 0`.
+    /// - Never resurrects locally decided cards (E13).
+    /// - Drops non-pending events and records `liveSeq` for pending events.
+    @discardableResult
+    func mergeEventsIfActive(
+        endpoint: String,
+        epoch: UInt64,
+        isDemoMode: Bool,
+        incoming: [GateEvent],
+        onCursorAdvanced: (Int64) -> Void = { _ in }
+    ) -> Bool {
+        guard !isDemoMode, epoch == activeEpoch, activeEndpoint == endpoint else {
+            return false
+        }
+        for evt in incoming {
+            if evt.cursor > 0 {
+                if evt.cursor > highestCursor {
+                    highestCursor = evt.cursor
+                }
+                onCursorAdvanced(evt.cursor)
+            }
+            if decidedIds.contains(evt.id) {
+                currentEvents.removeAll { $0.id == evt.id }
+                eventLiveSeq.removeValue(forKey: evt.id)
+                continue
+            }
+            currentEvents.removeAll { $0.id == evt.id }
+            if evt.status == .pending {
+                liveSeq += 1
+                eventLiveSeq[evt.id] = liveSeq
+                currentEvents.append(evt)
+            } else {
+                eventLiveSeq.removeValue(forKey: evt.id)
+            }
+        }
+        return true
+    }
+
+    /// Replaces the buffered pending deck with a full `status=pending` server snapshot.
+    /// - Prunes ghost cards that were already present at `snapshotStartSeq` and are absent from `snapshot`.
+    /// - Preserves undecided live WS events that arrived after `snapshotStartSeq`.
+    /// - Never resurrects locally decided cards (E13).
+    /// - Never rolls cursor below the high-water mark of preserved post-snapshot live events.
+    /// - Invokes `onCursorRegressed` when the server cursor regressed below `previousCursor`
+    ///   (e.g. after a daemon restart) so the caller can force-reconnect the WebSocket.
+    @discardableResult
+    func reconcileSnapshotIfActive(
+        endpoint: String,
+        epoch: UInt64,
+        isDemoMode: Bool,
+        snapshot: [GateEvent],
+        snapshotStartSeq: Int64? = nil,
+        previousCursor: Int64? = nil,
+        onCursorReset: (Int64) -> Void = { _ in },
+        onCursorRegressed: (Int64) -> Void = { _ in }
+    ) -> Bool {
+        guard !isDemoMode, epoch == activeEpoch, activeEndpoint == endpoint else {
+            return false
+        }
+        let startSeq = snapshotStartSeq ?? liveSeq
+        let prevCursor = previousCursor ?? highestCursor
+
+        var reconciledById: [String: GateEvent] = [:]
+        var orderedIds: [String] = []
+        var snapshotMax: Int64 = 0
+
+        for evt in snapshot {
+            if evt.cursor > snapshotMax {
+                snapshotMax = evt.cursor
+            }
+            if decidedIds.contains(evt.id) {
+                continue
+            }
+            guard evt.status == .pending else {
+                continue
+            }
+            if reconciledById[evt.id] == nil {
+                orderedIds.append(evt.id)
+            }
+            reconciledById[evt.id] = evt
+        }
+
+        // Preserve any undecided live WS events that arrived after snapshotStartSeq.
+        var postSnapshotLiveMax: Int64 = 0
+        var preservedLiveIds: Set<String> = []
+        for existing in currentEvents {
+            let seq = eventLiveSeq[existing.id] ?? -1
+            if !decidedIds.contains(existing.id), seq > startSeq {
+                if reconciledById[existing.id] == nil {
+                    orderedIds.append(existing.id)
+                }
+                reconciledById[existing.id] = existing
+                preservedLiveIds.insert(existing.id)
+                if existing.cursor > postSnapshotLiveMax {
+                    postSnapshotLiveMax = existing.cursor
+                }
+            }
+        }
+
+        let effectiveCursor = max(snapshotMax, postSnapshotLiveMax)
+        let baselineCursor = max(max(0, prevCursor), highestCursor)
+        let regressed = baselineCursor > 0
+            && snapshotMax < baselineCursor
+            && postSnapshotLiveMax < baselineCursor
+
+        currentEvents = orderedIds.compactMap { reconciledById[$0] }
+        eventLiveSeq = eventLiveSeq.filter { preservedLiveIds.contains($0.key) }
+        highestCursor = effectiveCursor
+
+        onCursorReset(effectiveCursor)
+        if regressed {
+            onCursorRegressed(effectiveCursor)
+        }
+        return true
+    }
+
+    /// Marks an event as locally decided so in-flight snapshots or late WS frames
+    /// cannot resurrect it (E13).
+    func removeEvent(eventId: String) {
+        decidedIds.insert(eventId)
+        eventLiveSeq.removeValue(forKey: eventId)
+        currentEvents.removeAll { $0.id == eventId }
+    }
+}

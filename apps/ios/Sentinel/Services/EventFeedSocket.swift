@@ -1,0 +1,567 @@
+import Foundation
+import os
+
+/// Abstracts an active WebSocket connection so tests can drive callbacks deterministically
+/// without opening real network sockets.
+protocol EventFeedWebSocketHandle: AnyObject {
+    func resume()
+    func sendPing(pongReceiveHandler: @escaping (Error?) -> Void)
+    func receive(completionHandler: @escaping (Result<URLSessionWebSocketTask.Message, Error>) -> Void)
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
+}
+
+/// Callbacks delivered by an `EventFeedTransport` implementation.
+struct EventFeedSocketListener {
+    let onOpen: (_ protocolName: String?) -> Void
+    let onMessage: (_ text: String) -> Void
+    let onClosed: (_ code: Int, _ reason: String) -> Void
+    let onFailure: (_ error: Error, _ httpStatusCode: Int?) -> Void
+}
+
+/// Transport abstraction so Demo Mode and unit tests can enforce zero real egress
+/// on the WebSocket event stream path.
+protocol EventFeedTransport: AnyObject {
+    func openWebSocket(
+        request: URLRequest,
+        listener: EventFeedSocketListener
+    ) -> EventFeedWebSocketHandle
+}
+
+private final class URLSessionWebSocketHandle: EventFeedWebSocketHandle {
+    private let task: URLSessionWebSocketTask
+
+    init(task: URLSessionWebSocketTask) {
+        self.task = task
+    }
+
+    func resume() { task.resume() }
+
+    func sendPing(pongReceiveHandler: @escaping (Error?) -> Void) {
+        task.sendPing(pongReceiveHandler: pongReceiveHandler)
+    }
+
+    func receive(completionHandler: @escaping (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {
+        task.receive(completionHandler: completionHandler)
+    }
+
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        task.cancel(with: closeCode, reason: reason)
+    }
+}
+
+private final class WebSocketDelegateRouter: NSObject, URLSessionWebSocketDelegate, URLSessionTaskDelegate {
+    private let lock = NSLock()
+    private var listeners: [Int: EventFeedSocketListener] = [:]
+
+    func register(taskIdentifier: Int, listener: EventFeedSocketListener) {
+        lock.lock()
+        listeners[taskIdentifier] = listener
+        lock.unlock()
+    }
+
+    func listener(for taskIdentifier: Int) -> EventFeedSocketListener? {
+        lock.lock()
+        defer { lock.unlock() }
+        return listeners[taskIdentifier]
+    }
+
+    func removeListener(for taskIdentifier: Int) -> EventFeedSocketListener? {
+        lock.lock()
+        defer { lock.unlock() }
+        return listeners.removeValue(forKey: taskIdentifier)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        // Refuse all 3xx redirects so bearer tokens never leave the pinned origin.
+        completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didOpenWithProtocol protocol: String?
+    ) {
+        listener(for: webSocketTask.taskIdentifier)?.onOpen(`protocol`)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+        reason: Data?
+    ) {
+        let reasonText = reason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        removeListener(for: webSocketTask.taskIdentifier)?.onClosed(closeCode.rawValue, reasonText)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        guard let error else { return }
+        let statusCode = (task.response as? HTTPURLResponse)?.statusCode
+        removeListener(for: task.taskIdentifier)?.onFailure(error, statusCode)
+    }
+}
+
+/// Live `URLSession` WebSocket transport using a dedicated session decoupled from REST timeouts.
+final class URLSessionWebSocketTransport: EventFeedTransport {
+    let session: URLSession
+    private let router: WebSocketDelegateRouter
+
+    init(session: URLSession? = nil) {
+        let router = WebSocketDelegateRouter()
+        self.router = router
+        self.session = session ?? SentinelTransport.makeWebSocketSession(delegate: router)
+    }
+
+    func openWebSocket(
+        request: URLRequest,
+        listener: EventFeedSocketListener
+    ) -> EventFeedWebSocketHandle {
+        let task = session.webSocketTask(with: request)
+        router.register(taskIdentifier: task.taskIdentifier, listener: listener)
+        let handle = URLSessionWebSocketHandle(task: task)
+        handle.resume()
+        return handle
+    }
+}
+
+/// WebSocket event feed client for `/api/v1/events/stream?since=<cursor>`.
+/// Mirrors Android `EventFeedSocket`:
+/// - Uses a dedicated `URLSession` (via `URLSessionWebSocketTransport`) decoupled from REST timeouts.
+/// - Sends client pings at `pingInterval` (default 15s < server 30s ping / 90s idle timeout).
+/// - Attaches `Authorization: Bearer <token>` when a passkey feed session token is present.
+/// - Guards all callbacks with `socketGeneration` + lock so stale sockets cannot race.
+/// - Advances `lastCursor` only after the delivery path calls `updateCursor(_:)`.
+/// - Requests full snapshot resync on reconnect, server `{"type":"resync"}`, or malformed frames.
+/// - Supports immediate cursor reset + reconnect when a daemon restart resets event cursors.
+final class EventFeedSocket {
+    private static let logger = Logger(subsystem: "com.ttmuse.sentinel", category: "SentinelWS")
+
+    private let feedTransport: EventFeedTransport
+    private let baseUrl: String
+    private let onEvent: (GateEvent) -> Void
+    private let onResyncRequested: (_ lastCursor: Int64) -> Void
+    private let onStateChange: (_ connected: Bool) -> Void
+    private let onTransportError: (_ error: Error) -> Void
+    private let onDisconnectDetail: (_ detail: String) -> Void
+    private let onProtocolWarning: (_ warning: String) -> Void
+    private let pingInterval: TimeInterval
+    private let reconnectDelay: (_ attempt: Int) -> TimeInterval
+    private let decoder: JSONDecoder
+    private let scheduleWork: (_ delay: TimeInterval, _ work: @escaping () -> Void) -> DispatchWorkItem
+
+    private let lock = NSLock()
+    private var _lastCursor: Int64
+    private var _bearerToken: String?
+    private var stopped = false
+    private var activeHandle: EventFeedWebSocketHandle?
+    private var socketGeneration: UInt64 = 0
+    private var reconnectAttempt = 0
+    private var needsResyncOnOpen = false
+    private var reconnectWorkItem: DispatchWorkItem?
+    private var pingWorkItem: DispatchWorkItem?
+
+    var lastCursor: Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastCursor
+    }
+
+    var bearerToken: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _bearerToken
+    }
+
+    init(
+        feedTransport: EventFeedTransport,
+        baseUrl: String,
+        bearerToken: String? = nil,
+        initialCursor: Int64 = 0,
+        pingInterval: TimeInterval = SentinelTransport.webSocketPingInterval,
+        onEvent: @escaping (GateEvent) -> Void,
+        onResyncRequested: @escaping (_ lastCursor: Int64) -> Void,
+        onStateChange: @escaping (_ connected: Bool) -> Void = { _ in },
+        onTransportError: @escaping (_ error: Error) -> Void = { _ in },
+        onDisconnectDetail: @escaping (_ detail: String) -> Void = { _ in },
+        onProtocolWarning: @escaping (_ warning: String) -> Void = { _ in },
+        reconnectDelay: @escaping (_ attempt: Int) -> TimeInterval = EventFeedSocket.defaultReconnectDelay,
+        decoder: JSONDecoder = GateDiscoveryAndDecisionClient.makeDecoder(),
+        scheduleWork: @escaping (_ delay: TimeInterval, _ work: @escaping () -> Void) -> DispatchWorkItem = EventFeedSocket.defaultScheduler
+    ) {
+        self.feedTransport = feedTransport
+        self.baseUrl = baseUrl
+        let trimmedToken = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self._bearerToken = (trimmedToken?.isEmpty == false) ? trimmedToken : nil
+        self._lastCursor = max(0, initialCursor)
+        self.pingInterval = pingInterval
+        self.onEvent = onEvent
+        self.onResyncRequested = onResyncRequested
+        self.onStateChange = onStateChange
+        self.onTransportError = onTransportError
+        self.onDisconnectDetail = onDisconnectDetail
+        self.onProtocolWarning = onProtocolWarning
+        self.reconnectDelay = reconnectDelay
+        self.decoder = decoder
+        self.scheduleWork = scheduleWork
+    }
+
+    static func defaultReconnectDelay(attempt: Int) -> TimeInterval {
+        let clamped = min(max(attempt, 0), 5)
+        return TimeInterval(min(30, 1 << clamped))
+    }
+
+    static func defaultScheduler(delay: TimeInterval, work: @escaping () -> Void) -> DispatchWorkItem {
+        let item = DispatchWorkItem(block: work)
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0, delay), execute: item)
+        return item
+    }
+
+    static func formatCloseDetail(code: Int, reason: String) -> String {
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "closed \(code)" : "closed \(code): \(trimmed)"
+    }
+
+    static func formatFailureDetail(error: Error, httpStatusCode: Int?) -> String {
+        let httpPrefix = httpStatusCode.map { "HTTP \($0)" } ?? ""
+        let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        return [httpPrefix, message].filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    /// Builds the `wss://.../api/v1/events/stream?since=<cursor>` request (or `ws://` for DEBUG loopback).
+    static func buildStreamRequest(
+        baseUrl: String,
+        since: Int64,
+        bearerToken: String? = nil
+    ) throws -> URLRequest {
+        let validated = try SentinelTransport.validateBaseURL(baseUrl)
+        guard var components = URLComponents(url: validated, resolvingAgainstBaseURL: false) else {
+            throw PairingError.invalidEndpoint(baseUrl)
+        }
+        let scheme = components.scheme?.lowercased()
+        components.scheme = (scheme == "http") ? "ws" : "wss"
+        let basePath = components.path.hasSuffix("/") ? String(components.path.dropLast()) : components.path
+        components.path = "\(basePath)/api/v1/events/stream"
+        components.queryItems = [URLQueryItem(name: "since", value: "\(max(0, since))")]
+        guard let url = components.url else {
+            throw PairingError.invalidEndpoint(baseUrl)
+        }
+        var request = URLRequest(url: url)
+        if let token = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    func connect() {
+        lock.lock()
+        stopped = false
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        openSocketLocked()
+        lock.unlock()
+    }
+
+    func disconnect() {
+        lock.lock()
+        stopped = true
+        socketGeneration &+= 1
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        pingWorkItem?.cancel()
+        pingWorkItem = nil
+        let handle = activeHandle
+        activeHandle = nil
+        lock.unlock()
+        handle?.cancel(with: .normalClosure, reason: nil)
+    }
+
+    /// Updates the bearer token for subsequent connections. If `reconnect` is true and the
+    /// socket is active, immediately reconnects so the new session header takes effect.
+    func updateBearerToken(_ token: String?, reconnect: Bool = false) {
+        let trimmed = token?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
+        lock.lock()
+        let changed = _bearerToken != normalized
+        _bearerToken = normalized
+        let shouldReconnect = reconnect && changed && !stopped
+        if shouldReconnect {
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+            openSocketLocked()
+        }
+        lock.unlock()
+    }
+
+    /// Advances `lastCursor` monotonically. Call only AFTER the delivery path accepts an event.
+    func updateCursor(_ cursor: Int64) {
+        lock.lock()
+        if cursor > _lastCursor {
+            _lastCursor = cursor
+        }
+        lock.unlock()
+    }
+
+    /// Sets `lastCursor` directly (used by full `status=pending` snapshot reconcile).
+    func setCursor(_ cursor: Int64) {
+        lock.lock()
+        _lastCursor = max(0, cursor)
+        lock.unlock()
+    }
+
+    /// Resets `lastCursor` and immediately reconnects with `since=<cursor>` so the server
+    /// replays from the new cursor after a daemon restart.
+    func resetCursorAndReconnect(_ cursor: Int64) {
+        lock.lock()
+        _lastCursor = max(0, cursor)
+        guard !stopped else {
+            lock.unlock()
+            return
+        }
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        reconnectAttempt = 0
+        needsResyncOnOpen = false
+        openSocketLocked()
+        lock.unlock()
+    }
+
+    private func openSocketLocked() {
+        socketGeneration &+= 1
+        let generation = socketGeneration
+        pingWorkItem?.cancel()
+        pingWorkItem = nil
+        let previous = activeHandle
+        activeHandle = nil
+        previous?.cancel(with: .normalClosure, reason: nil)
+
+        let request: URLRequest
+        do {
+            request = try Self.buildStreamRequest(
+                baseUrl: baseUrl,
+                since: _lastCursor,
+                bearerToken: _bearerToken
+            )
+        } catch {
+            needsResyncOnOpen = true
+            let detail = Self.formatFailureDetail(error: error, httpStatusCode: nil)
+            Self.logger.warning("WS request build failed: \(detail, privacy: .public)")
+            lock.unlock()
+            onTransportError(error)
+            onDisconnectDetail(detail)
+            onStateChange(false)
+            lock.lock()
+            scheduleReconnectLocked(generation: generation)
+            return
+        }
+
+        let listener = EventFeedSocketListener(
+            onOpen: { [weak self] _ in
+                self?.handleOpen(generation: generation)
+            },
+            onMessage: { [weak self] text in
+                self?.handleMessage(text: text, generation: generation)
+            },
+            onClosed: { [weak self] code, reason in
+                self?.handleClosed(code: code, reason: reason, generation: generation)
+            },
+            onFailure: { [weak self] error, httpStatusCode in
+                self?.handleFailure(error: error, httpStatusCode: httpStatusCode, generation: generation)
+            }
+        )
+
+        let handle = feedTransport.openWebSocket(request: request, listener: listener)
+        activeHandle = handle
+        receiveNext(handle: handle, generation: generation)
+    }
+
+    private func receiveNext(handle: EventFeedWebSocketHandle, generation: UInt64) {
+        handle.receive { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let message):
+                guard self.isActive(generation: generation) else { return }
+                switch message {
+                case .string(let text):
+                    self.handleMessage(text: text, generation: generation)
+                case .data(let data):
+                    if let text = String(data: data, encoding: .utf8) {
+                        self.handleMessage(text: text, generation: generation)
+                    } else {
+                        self.handleMalformedMessage("non-UTF8 binary frame", generation: generation)
+                    }
+                @unknown default:
+                    break
+                }
+                if self.isActive(generation: generation) {
+                    self.receiveNext(handle: handle, generation: generation)
+                }
+            case .failure(let error):
+                self.handleFailure(error: error, httpStatusCode: nil, generation: generation)
+            }
+        }
+    }
+
+    private func isActive(generation: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !stopped && socketGeneration == generation
+    }
+
+    private func handleOpen(generation: UInt64) {
+        lock.lock()
+        guard !stopped, socketGeneration == generation else {
+            lock.unlock()
+            return
+        }
+        reconnectAttempt = 0
+        let shouldResync = needsResyncOnOpen
+        needsResyncOnOpen = false
+        let cursor = _lastCursor
+        schedulePingLocked(generation: generation)
+        lock.unlock()
+
+        onStateChange(true)
+        if shouldResync {
+            onResyncRequested(cursor)
+        }
+    }
+
+    private func schedulePingLocked(generation: UInt64) {
+        pingWorkItem?.cancel()
+        guard !stopped, socketGeneration == generation, pingInterval > 0 else { return }
+        pingWorkItem = scheduleWork(pingInterval) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            guard !self.stopped, self.socketGeneration == generation, let handle = self.activeHandle else {
+                self.lock.unlock()
+                return
+            }
+            self.lock.unlock()
+            handle.sendPing { [weak self] error in
+                guard let self else { return }
+                if let error {
+                    self.handleFailure(error: error, httpStatusCode: nil, generation: generation)
+                    return
+                }
+                self.lock.lock()
+                if !self.stopped, self.socketGeneration == generation {
+                    self.schedulePingLocked(generation: generation)
+                }
+                self.lock.unlock()
+            }
+        }
+    }
+
+    private func handleMessage(text: String, generation: UInt64) {
+        lock.lock()
+        guard !stopped, socketGeneration == generation else {
+            lock.unlock()
+            return
+        }
+        let cursor = _lastCursor
+        lock.unlock()
+
+        guard let data = text.data(using: .utf8) else {
+            handleMalformedMessage("non-UTF8 message", generation: generation)
+            return
+        }
+
+        if let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let type = envelope["type"] as? String {
+            if type == "resync" {
+                onResyncRequested(cursor)
+                return
+            }
+            // Ignore unknown non-event control frames without crashing.
+            return
+        }
+
+        do {
+            let event = try decoder.decode(GateEvent.self, from: data)
+            onEvent(event)
+        } catch {
+            handleMalformedMessage(error.localizedDescription, generation: generation)
+        }
+    }
+
+    private func handleMalformedMessage(_ description: String, generation: UInt64) {
+        lock.lock()
+        guard !stopped, socketGeneration == generation else {
+            lock.unlock()
+            return
+        }
+        let cursor = _lastCursor
+        lock.unlock()
+
+        let warning = "Malformed WS frame: \(description)"
+        Self.logger.warning("\(warning, privacy: .public)")
+        onProtocolWarning(warning)
+        onResyncRequested(cursor)
+    }
+
+    private func handleClosed(code: Int, reason: String, generation: UInt64) {
+        lock.lock()
+        guard !stopped, socketGeneration == generation else {
+            lock.unlock()
+            return
+        }
+        pingWorkItem?.cancel()
+        pingWorkItem = nil
+        activeHandle = nil
+        needsResyncOnOpen = true
+        let detail = Self.formatCloseDetail(code: code, reason: reason)
+        scheduleReconnectLocked(generation: generation)
+        lock.unlock()
+
+        Self.logger.warning("Event feed disconnected: \(detail, privacy: .public)")
+        onDisconnectDetail(detail)
+        onStateChange(false)
+    }
+
+    private func handleFailure(error: Error, httpStatusCode: Int?, generation: UInt64) {
+        lock.lock()
+        guard !stopped, socketGeneration == generation else {
+            lock.unlock()
+            return
+        }
+        pingWorkItem?.cancel()
+        pingWorkItem = nil
+        activeHandle = nil
+        needsResyncOnOpen = true
+        let detail = Self.formatFailureDetail(error: error, httpStatusCode: httpStatusCode)
+        scheduleReconnectLocked(generation: generation)
+        lock.unlock()
+
+        Self.logger.warning("Event feed failure: \(detail, privacy: .public)")
+        onTransportError(error)
+        onDisconnectDetail(detail)
+        onStateChange(false)
+    }
+
+    private func scheduleReconnectLocked(generation: UInt64) {
+        guard !stopped, socketGeneration == generation else { return }
+        reconnectWorkItem?.cancel()
+        let delay = reconnectDelay(reconnectAttempt)
+        reconnectAttempt += 1
+        reconnectWorkItem = scheduleWork(delay) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            guard !self.stopped, self.socketGeneration == generation else {
+                self.lock.unlock()
+                return
+            }
+            self.openSocketLocked()
+            self.lock.unlock()
+        }
+    }
+}

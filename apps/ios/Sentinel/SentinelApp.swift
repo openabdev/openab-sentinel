@@ -48,6 +48,7 @@ final class SentinelAppDelegate: NSObject, UIApplicationDelegate {
 @main
 struct SentinelApp: App {
     @UIApplicationDelegateAdaptor(SentinelAppDelegate.self) private var appDelegate
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var appState: AppState
 
     init() {
@@ -93,6 +94,9 @@ struct SentinelApp: App {
             .task {
                 appDelegate.apnsService = appState.apnsService
                 await appState.registerForPushIfNeeded()
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                appState.handleScenePhaseChanged(newPhase)
             }
         }
     }
