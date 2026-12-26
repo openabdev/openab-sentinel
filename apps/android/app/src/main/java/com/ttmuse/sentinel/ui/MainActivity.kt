@@ -78,6 +78,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private var catchUpJob: Job? = null
     private var resyncJob: Job? = null
     private var eventSocket: EventFeedSocket? = null
+    private val unpairCoordinator = UnpairCoordinator(UnpairSessionRegistry.shared)
+    private var settingsDialogHandle: SettingsDialog.Handle? = null
     private var webViewReady = false
 
     @Volatile
@@ -126,6 +128,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     override fun onDestroy() {
+        settingsDialogHandle?.dismiss()
+        settingsDialogHandle = null
         catchUpJob?.cancel()
         catchUpJob = null
         resyncJob?.cancel()
@@ -400,17 +404,36 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         webView.evaluateJavascript(SentinelBridge.setEventsJavaScript(currentEvents()), null)
     }
 
-    private fun openSettings() {
-        val activeKey = if (store.demoModeEnabled) {
+    private fun currentActiveKeyInfo() =
+        if (store.demoModeEnabled) {
             null
         } else {
             store.getActiveProfile()?.let { keyStoreForProfile(it).peekExistingKeyInfo() }
         }
-        SettingsDialog.show(
+
+    private fun refreshOpenSettingsDialog() {
+        settingsDialogHandle?.updateProfileState(
+            unpairCoordinator.buildState(
+                profiles = store.listProfiles(),
+                activeEndpoint = store.activeEndpoint,
+                keyInfo = currentActiveKeyInfo()
+            )
+        )
+    }
+
+    private fun openSettings() {
+        settingsDialogHandle = SettingsDialog.show(
             context = this,
             store = store,
-            keyInfo = activeKey,
-            listener = this
+            keyInfo = currentActiveKeyInfo(),
+            listener = this,
+            initialUnpairingEndpoints = unpairCoordinator.inFlightEndpoints,
+            initialUnpairErrors = unpairCoordinator.errorsByEndpoint,
+            onDismiss = { dismissed ->
+                if (settingsDialogHandle === dismissed) {
+                    settingsDialogHandle = null
+                }
+            }
         )
     }
 
@@ -615,33 +638,47 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     override fun onUnpairProfile(endpoint: String) {
-        if (store.demoModeEnabled) {
-            Toast.makeText(this, "Disable Demo Mode before unpairing a live endpoint.", Toast.LENGTH_SHORT).show()
-            return
-        }
         val activePairing = sessionRouter.activePairingClient()
-        scope.launch(Dispatchers.IO) {
-            val result = unpairSafely(
+        scope.launch(Dispatchers.Main.immediate) {
+            unpairCoordinator.unpair(
                 endpoint = endpoint,
-                store = store,
-                pairingClient = activePairing,
-                keyStoreProvider = keyStoreProvider
-            )
-            withContext(Dispatchers.Main) {
-                when (result) {
-                    is UnpairResult.Success -> {
-                        Toast.makeText(this@MainActivity, "Unpaired successfully.", Toast.LENGTH_SHORT).show()
-                        refreshMode()
+                isDemoMode = store.demoModeEnabled,
+                onDemoBlocked = { msg ->
+                    refreshOpenSettingsDialog()
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                },
+                onStarted = {
+                    refreshOpenSettingsDialog()
+                },
+                runUnpair = {
+                    withContext(Dispatchers.IO) {
+                        unpairSafely(
+                            endpoint = endpoint,
+                            store = store,
+                            pairingClient = activePairing,
+                            keyStoreProvider = keyStoreProvider
+                        )
                     }
-                    is UnpairResult.Failed -> {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "Unpair failed — server did not revoke device (${result.error.message}). Local key kept; please retry.",
-                            Toast.LENGTH_LONG
-                        ).show()
+                },
+                onFinished = { result, errorMessage ->
+                    // Refresh the open Settings dialog immediately so the [Active] row
+                    // and Keystore Diagnostics update without closing/reopening Settings (#185).
+                    refreshOpenSettingsDialog()
+                    when (result) {
+                        is UnpairResult.Success -> {
+                            Toast.makeText(this@MainActivity, "Unpaired successfully.", Toast.LENGTH_SHORT).show()
+                            refreshMode()
+                        }
+                        is UnpairResult.Failed -> {
+                            Toast.makeText(
+                                this@MainActivity,
+                                errorMessage ?: UnpairCoordinator.formatFailureMessage(result.error),
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                     }
                 }
-            }
+            )
         }
     }
 
