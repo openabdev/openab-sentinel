@@ -1209,4 +1209,141 @@ paths = ["/api/"]
             "token leaked into audit: {text}"
         );
     }
+
+    #[tokio::test]
+    async fn valid_non_ascii_utf8_authorization_is_admitted_and_forwarded() {
+        let auth_val = "Bearer caf\u{00e9}-placeholder-token-0001";
+        let up = start_upstream().await;
+        let s = Scratch::new("auth-sha-utf8");
+        let text = format!(
+            r#"version = 1
+
+[listen]
+proxy = "127.0.0.1:8443"
+
+[limits]
+max_body_bytes = 1024
+
+[passthrough]
+public_authority = "{AUTH}"
+body_read_secs = 1
+
+[[identity]]
+name = "auth-utf8"
+authorization_sha256 = "{auth_sha}"
+
+[[route]]
+name = "discord"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+
+[[grant]]
+identity = "auth-utf8"
+route = "discord"
+methods = ["GET"]
+paths = ["/api/"]
+"#,
+            auth_sha = sha256_hex(auth_val),
+            port = up.addr.port()
+        );
+        let path = s.path().join("policy.toml");
+        std::fs::write(&path, &text).unwrap();
+        let cfg = ap_core::config::load(&text).expect("valid");
+        let (sink, audit) = buffer_sink();
+        let app = PtApp::new(path, cfg, &text, sink, client_for(&up));
+        let t = Pt {
+            app,
+            key: caller_key(),
+            audit,
+            up,
+            _s: s,
+        };
+        let hv = http::HeaderValue::from_bytes(auth_val.as_bytes()).expect("raw utf8 header bytes");
+        assert!(
+            hv.to_str().is_err(),
+            "precondition: HeaderValue::to_str rejects non-ASCII"
+        );
+        let r = Request::builder()
+            .method("GET")
+            .uri("/discord/api/echo2")
+            .header("host", AUTH)
+            .header("authorization", hv)
+            .body(Body::empty())
+            .unwrap();
+        let (p, _b) = t.send(r).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+        assert_eq!(t.hits(), 1);
+        let audit_text = t.audit_text();
+        assert!(
+            audit_text.contains("\"identity\":\"auth-utf8\""),
+            "{audit_text}"
+        );
+        assert!(
+            !audit_text.contains("placeholder-token-0001"),
+            "token leaked into audit: {audit_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn echoed_full_authorization_in_path_or_query_is_refused() {
+        let (t, auth_val) = setup("auth-sha-echo-full", false).await;
+        let encoded_full = format!("Bearer%20{BARE_TOKEN}");
+        for uri in [
+            format!("/discord/api/{encoded_full}"),
+            format!("/discord/api/echo2?x={encoded_full}"),
+        ] {
+            let r = Request::builder()
+                .method("GET")
+                .uri(&uri)
+                .header("host", AUTH)
+                .header("authorization", auth_val.as_str())
+                .body(Body::empty())
+                .unwrap();
+            let (p, b) = t.send(r).await.unwrap();
+            assert_refusal("echo full auth", &p, &b, 400, "denied", "caller_key_ambiguous");
+        }
+        assert_eq!(t.hits(), 0);
+        let text = t.audit_text();
+        assert!(!text.contains(BARE_TOKEN), "token leaked into audit: {text}");
+    }
+
+    #[tokio::test]
+    async fn echoed_bearer_token_in_path_or_query_is_refused() {
+        let (t, auth_val) = setup("auth-sha-echo-tok", false).await;
+        for uri in [
+            format!("/discord/api/{BARE_TOKEN}"),
+            format!("/discord/api/echo2?token={BARE_TOKEN}"),
+        ] {
+            let r = Request::builder()
+                .method("GET")
+                .uri(&uri)
+                .header("host", AUTH)
+                .header("authorization", auth_val.as_str())
+                .body(Body::empty())
+                .unwrap();
+            let (p, b) = t.send(r).await.unwrap();
+            assert_refusal("echo bare token", &p, &b, 400, "denied", "caller_key_ambiguous");
+        }
+        assert_eq!(t.hits(), 0);
+        let text = t.audit_text();
+        assert!(!text.contains(BARE_TOKEN), "token leaked into audit: {text}");
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_authorization_is_rejected() {
+        let (t, _) = setup("auth-sha-invalid-utf8", false).await;
+        let hv = http::HeaderValue::from_bytes(b"Bearer \xff\xfe").expect("raw bytes header");
+        assert!(std::str::from_utf8(hv.as_bytes()).is_err());
+        let r = Request::builder()
+            .method("GET")
+            .uri("/discord/api/echo2")
+            .header("host", AUTH)
+            .header("authorization", hv)
+            .body(Body::empty())
+            .unwrap();
+        let (p, b) = t.send(r).await.unwrap();
+        assert_refusal("invalid utf8", &p, &b, 401, "rejected", "caller_rejected");
+        assert_eq!(t.hits(), 0);
+    }
 }

@@ -543,13 +543,15 @@ fn caller_identity<'a>(cfg: &'a Config, caller_key: &str) -> Option<&'a Identity
 ///
 /// Exact hash contract: SHA-256 of the exact UTF-8 bytes of the full `Authorization` header value
 /// (case-sensitive, including the scheme prefix such as `"Bearer "`, no trailing newline).
-/// Requires the header to appear exactly once and be valid UTF-8. Every identity with
+/// Uses `std::str::from_utf8(v.as_bytes())` instead of `HeaderValue::to_str()`, so valid
+/// non-ASCII UTF-8 bytes are accepted strictly per contract while invalid UTF-8 is rejected with
+/// `401 caller_rejected`. Requires the header to appear exactly once. Every identity with
 /// `authorization_sha256` is compared in constant time so timing does not reveal which matched.
 /// The header value is never logged or exposed in error bodies.
 fn authorization_identity<'a>(cfg: &'a Config, headers: &http::HeaderMap) -> Option<&'a Identity> {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let value = match (values.next(), values.next()) {
-        (Some(v), None) => v.to_str().ok()?,
+        (Some(v), None) => std::str::from_utf8(v.as_bytes()).ok()?,
         _ => return None,
     };
     let presented = sha256_hex(value);
@@ -564,6 +566,33 @@ fn authorization_identity<'a>(cfg: &'a Config, headers: &http::HeaderMap) -> Opt
         }
     }
     found
+}
+
+/// Whether the presented `Authorization` header value (or its credential portion after the
+/// scheme prefix, e.g. `Bearer <token>`) is repeated in the route-relative path or query in any
+/// percent-encoded spelling.
+fn authorization_echoed(headers: &http::HeaderMap, path: &str, query: Option<&str>) -> bool {
+    let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+    else {
+        return false;
+    };
+    let echoes = |needle: &str| {
+        !needle.is_empty()
+            && (canon::echoes_caller_key(path, needle)
+                || query.is_some_and(|q| canon::echoes_caller_key(q, needle)))
+    };
+    if echoes(value) {
+        return true;
+    }
+    if let Some((_, credential)) = value.split_once(' ') {
+        let credential = credential.trim_start();
+        if echoes(credential) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `identity` is an option B token identity whose last accepted second has passed at `now`.
@@ -846,10 +875,12 @@ async fn handle_inner(
     let keyless = !path_form && !header_present;
     let (identity_name, eff_path, key_echoed, token_admitted) = if keyless {
         if let Some(identity) = authorization_identity(&policy.cfg, &parts.headers) {
+            let echoed =
+                authorization_echoed(&parts.headers, parts.uri.path(), parts.uri.query());
             (
                 identity.name.clone(),
                 parts.uri.path().to_string(),
-                false,
+                echoed,
                 false,
             )
         } else {
