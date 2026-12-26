@@ -761,6 +761,12 @@ impl GateStore {
         guard.devices.get(device_id).cloned()
     }
 
+    /// Returns the recorded [`DecisionOutcome`] for a previously submitted `decision_id`.
+    pub fn get_decision(&self, decision_id: &str) -> Option<DecisionOutcome> {
+        let guard = self.inner.read().expect("store lock poisoned");
+        guard.decisions.get(decision_id).map(|d| d.outcome.clone())
+    }
+
     /// Publishes a new `GateEvent` atomically and returns per-device APNs suppression flags
     /// computed under the same write lock as the insert.
     pub fn publish_event_atomic(

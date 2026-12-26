@@ -369,6 +369,28 @@ pub struct ApnsDaemonState {
     lagged_skipped_total: Arc<AtomicU64>,
 }
 
+/// Formats the redacted gate decision log line.
+///
+/// In v1, `owner_presence_verified` is an **unauthenticated client-reported flag** (not part of
+/// the canonical signed preimage and not cryptographic proof of owner presence). Operators must not
+/// interpret it as server-attested hardware proof.
+fn format_gate_decision_log(
+    event_id: &str,
+    hold_id: &str,
+    decision_id: &str,
+    outcome: &str,
+    owner_presence_verified: Option<bool>,
+) -> String {
+    let presence = match owner_presence_verified {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    };
+    format!(
+        "auth-proxy: gate decision event_id={event_id} hold_id={hold_id} decision_id={decision_id} outcome={outcome} owner_presence_verified={presence}"
+    )
+}
+
 impl ApnsDaemonState {
     /// Loads optional APNs config from environment variables (`SENTINEL_APNS_*`).
     ///
@@ -595,6 +617,18 @@ impl ApnsDaemonState {
         policy: &PolicySource,
         now: OffsetDateTime,
     ) -> GateDecisionOutcome {
+        self.apply_gate_event_with_sink(event, table, policy, now, |line| eprintln!("{line}"))
+            .await
+    }
+
+    async fn apply_gate_event_with_sink(
+        &self,
+        event: &GateEvent,
+        table: &Table,
+        policy: &PolicySource,
+        now: OffsetDateTime,
+        mut log: impl FnMut(&str),
+    ) -> GateDecisionOutcome {
         if event.status == EventStatus::Pending {
             return GateDecisionOutcome::IgnoredPending;
         }
@@ -642,13 +676,17 @@ impl ApnsDaemonState {
                 }
                 let result =
                     crate::approval::approve_checked(table, policy, &hold_id, GATE_APPROVER).await;
-                eprintln!(
-                    "auth-proxy: gate decision event_id={} hold_id={} decision_id={} outcome={}",
-                    event.id,
-                    hold_id,
+                let owner_presence_verified = self
+                    .store
+                    .get_decision(decision_id)
+                    .map(|decision| decision.owner_presence_verified);
+                log(&format_gate_decision_log(
+                    &event.id,
+                    &hold_id,
                     decision_id,
-                    result.as_str()
-                );
+                    result.as_str(),
+                    owner_presence_verified,
+                ));
                 GateDecisionOutcome::Approved { hold_id, result }
             }
             EventStatus::Denied => {
@@ -672,13 +710,17 @@ impl ApnsDaemonState {
                     return GateDecisionOutcome::MalformedEvent { hold_id };
                 }
                 let result = table.deny(&hold_id, GATE_APPROVER);
-                eprintln!(
-                    "auth-proxy: gate decision event_id={} hold_id={} decision_id={} outcome={}",
-                    event.id,
-                    hold_id,
+                let owner_presence_verified = self
+                    .store
+                    .get_decision(decision_id)
+                    .map(|decision| decision.owner_presence_verified);
+                log(&format_gate_decision_log(
+                    &event.id,
+                    &hold_id,
                     decision_id,
-                    result.as_str()
-                );
+                    result.as_str(),
+                    owner_presence_verified,
+                ));
                 GateDecisionOutcome::Denied { hold_id, result }
             }
         }
@@ -3123,5 +3165,165 @@ paths = ["/api/"]
         let _ = tx.send(true);
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gate_decision_log_includes_owner_presence_verified() {
+        let now = OffsetDateTime::now_utc();
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let (pair, rng) = enroll_alice_returning_key(&store, now);
+        let state = ApnsDaemonState::disabled(store.clone());
+        let table = test_hold_table();
+        let policy = allow_policy_source();
+
+        // 1. Approved branch with owner_presence_verified = true
+        let held_true = match table.admit("agent", test_held_request(b"{\"ok\":1}"), |_, _| Ok(()))
+        {
+            crate::hold::Admission::Held(h) => h,
+            crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+        };
+        let event_true_id = "evt_presence_true";
+        state
+            .publish_hold_event_mapped(
+                event_true_id.to_string(),
+                held_true.id.clone(),
+                "example.com".to_string(),
+                "POST /items".to_string(),
+                held_true.digest.clone(),
+                Duration::from_secs(600),
+                now,
+            )
+            .unwrap();
+        let mut req_true = sign_decision(
+            &pair,
+            &rng,
+            "dec_presence_true",
+            event_true_id,
+            libnearpush::DecisionKind::Approve,
+            now,
+        );
+        req_true.owner_presence_verified = true;
+        store.submit_decision(&req_true, ALICE, now).unwrap();
+        let responder = tokio::spawn(async move {
+            if let Ok(crate::hold::Decision::Approved { confirm, .. }) = held_true.decision.await {
+                confirm.send(crate::hold::Confirm::Started);
+            }
+        });
+        let resolved_true = store.get_event(event_true_id, now).unwrap();
+        let mut logs_true = Vec::new();
+        let outcome_true = state
+            .apply_gate_event_with_sink(&resolved_true, &table, &policy, now, |line| {
+                logs_true.push(line.to_string());
+            })
+            .await;
+        responder.await.unwrap();
+        assert!(matches!(
+            outcome_true,
+            super::GateDecisionOutcome::Approved {
+                result: crate::hold::ApproveResult::Success,
+                ..
+            }
+        ));
+        assert_eq!(
+            logs_true,
+            vec![format!(
+                "auth-proxy: gate decision event_id={event_true_id} hold_id={} decision_id=dec_presence_true outcome=success owner_presence_verified=true",
+                held_true.id
+            )]
+        );
+
+        // 2. Denied branch with owner_presence_verified = false
+        let held_false = match table.admit("agent", test_held_request(b"{\"ok\":2}"), |_, _| Ok(()))
+        {
+            crate::hold::Admission::Held(h) => h,
+            crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+        };
+        let event_false_id = "evt_presence_false";
+        state
+            .publish_hold_event_mapped(
+                event_false_id.to_string(),
+                held_false.id.clone(),
+                "example.com".to_string(),
+                "POST /items".to_string(),
+                held_false.digest.clone(),
+                Duration::from_secs(600),
+                now,
+            )
+            .unwrap();
+        let mut req_false = sign_decision(
+            &pair,
+            &rng,
+            "dec_presence_false",
+            event_false_id,
+            libnearpush::DecisionKind::Deny,
+            now,
+        );
+        req_false.owner_presence_verified = false;
+        store.submit_decision(&req_false, ALICE, now).unwrap();
+        let resolved_false = store.get_event(event_false_id, now).unwrap();
+        let mut logs_false = Vec::new();
+        let outcome_false = state
+            .apply_gate_event_with_sink(&resolved_false, &table, &policy, now, |line| {
+                logs_false.push(line.to_string());
+            })
+            .await;
+        assert!(matches!(
+            outcome_false,
+            super::GateDecisionOutcome::Denied {
+                result: crate::hold::DenyResult::Denied,
+                ..
+            }
+        ));
+        assert_eq!(
+            logs_false,
+            vec![format!(
+                "auth-proxy: gate decision event_id={event_false_id} hold_id={} decision_id=dec_presence_false outcome=denied owner_presence_verified=false",
+                held_false.id
+            )]
+        );
+
+        // 3. Missing/evicted decision record through apply_gate_event_with_sink -> unknown
+        let held_missing =
+            match table.admit("agent", test_held_request(b"{\"ok\":3}"), |_, _| Ok(())) {
+                crate::hold::Admission::Held(h) => h,
+                crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+            };
+        let event_missing_id = "evt_presence_missing";
+        let (published_missing, _) = state
+            .publish_hold_event_mapped(
+                event_missing_id.to_string(),
+                held_missing.id.clone(),
+                "example.com".to_string(),
+                "POST /items".to_string(),
+                held_missing.digest.clone(),
+                Duration::from_secs(600),
+                now,
+            )
+            .unwrap();
+        let mut missing_event = published_missing.event;
+        missing_event.status = libnearpush::EventStatus::Denied;
+        missing_event.resolved_decision = Some(libnearpush::DecisionKind::Deny);
+        missing_event.resolved_decision_id = Some("dec_missing".to_string());
+        missing_event.resolved_at = Some(format_rfc3339(now));
+        let mut logs_missing = Vec::new();
+        let outcome_missing = state
+            .apply_gate_event_with_sink(&missing_event, &table, &policy, now, |line| {
+                logs_missing.push(line.to_string());
+            })
+            .await;
+        assert!(matches!(
+            outcome_missing,
+            super::GateDecisionOutcome::Denied {
+                result: crate::hold::DenyResult::Denied,
+                ..
+            }
+        ));
+        assert_eq!(
+            logs_missing,
+            vec![format!(
+                "auth-proxy: gate decision event_id={event_missing_id} hold_id={} decision_id=dec_missing outcome=denied owner_presence_verified=unknown",
+                held_missing.id
+            )]
+        );
     }
 }
