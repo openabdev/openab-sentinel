@@ -305,7 +305,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             return
         }
 
-        val sessionEpoch = liveFeedState.resetFor(profile.endpoint)
+        val sessionEpoch = liveFeedState.resetFor(profile.endpoint, profile.lastInstanceId)
         val existingKey = keyStoreForProfile(profile).peekExistingKeyInfo()
         val keyMissing = existingKey == null || existingKey.keyId != profile.keyId
         keyLostBanner.visibility = if (keyMissing) View.VISIBLE else View.GONE
@@ -451,7 +451,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             latestCursor = latestCursor,
             instanceId = instanceId,
             onCursorReset = { cursor ->
-                store.setCursor(endpoint, cursor)
+                store.setCursorAndInstanceId(endpoint, cursor, instanceId)
                 eventSocket?.setCursor(cursor)
             },
             onCursorRegressed = { resetCursor ->

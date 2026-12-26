@@ -41,7 +41,7 @@ class LiveFeedState {
      * Clears buffered events and advances the epoch for [endpoint] (or null when
      * unpaired / Demo Mode is active). Returns the new epoch token.
      */
-    fun resetFor(endpoint: String?): Long {
+    fun resetFor(endpoint: String?, initialInstanceId: String? = null): Long {
         activeEpoch += 1L
         activeEndpoint = endpoint
         events.clear()
@@ -49,7 +49,7 @@ class LiveFeedState {
         liveSeq = 0L
         eventLiveSeq.clear()
         highestCursor = 0L
-        lastKnownInstanceId = null
+        lastKnownInstanceId = initialInstanceId?.trim()?.takeIf { it.isNotEmpty() }
         return activeEpoch
     }
 
@@ -117,10 +117,28 @@ class LiveFeedState {
         if (isDemoMode || epoch != activeEpoch || activeEndpoint != endpoint) {
             return false
         }
-        val instanceChanged = instanceId != null &&
+        val normalizedInstanceId = instanceId?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedLatestCursor = latestCursor?.takeIf { it >= 0L }
+        val baselineCursor = maxOf(previousCursor.coerceAtLeast(0L), highestCursor)
+
+        // Compute post-snapshot live high-water before deciding regression so a live event
+        // from the current boot prevents a false regression signal.
+        var postSnapshotLiveMax = 0L
+        events.forEach { existing ->
+            val seq = eventLiveSeq[existing.id] ?: -1L
+            if (existing.id !in decidedIds && seq > snapshotStartSeq && existing.cursor > postSnapshotLiveMax) {
+                postSnapshotLiveMax = existing.cursor
+            }
+        }
+
+        val instanceChanged = normalizedInstanceId != null &&
             lastKnownInstanceId != null &&
-            instanceId != lastKnownInstanceId
-        if (instanceChanged) {
+            normalizedInstanceId != lastKnownInstanceId
+        val latestCursorRegressed = normalizedLatestCursor != null &&
+            baselineCursor > 0L &&
+            normalizedLatestCursor < baselineCursor &&
+            postSnapshotLiveMax < baselineCursor
+        if (instanceChanged || latestCursorRegressed) {
             decidedIds.clear()
         }
 
@@ -139,7 +157,6 @@ class LiveFeedState {
         }
 
         // Preserve any undecided live WS events that arrived after snapshotStartSeq.
-        var postSnapshotLiveMax = 0L
         val preservedLiveIds = mutableSetOf<String>()
         events.forEach { existing ->
             val seq = eventLiveSeq[existing.id] ?: -1L
@@ -152,26 +169,47 @@ class LiveFeedState {
             }
         }
 
-        val serverCursor = latestCursor?.coerceAtLeast(0L) ?: snapshotMax
-        val baselineCursor = maxOf(previousCursor.coerceAtLeast(0L), highestCursor)
+        val serverCursor = normalizedLatestCursor ?: snapshotMax
         val effectiveCursor: Long
         val regressed: Boolean
-        if (instanceId != null) {
-            lastKnownInstanceId = instanceId
-            if (instanceChanged) {
-                // Unambiguous daemon restart: reset cursor to the new boot's high-water mark.
-                effectiveCursor = maxOf(serverCursor, postSnapshotLiveMax)
-                regressed = true
-            } else {
-                // Same daemon boot: never falsely trigger cursor-reset reconnect just because
-                // status=pending is empty or only holds older pending rows (#198).
-                effectiveCursor = maxOf(baselineCursor, serverCursor, postSnapshotLiveMax)
-                regressed = false
+        when {
+            // 1. Both instance_id and latest_cursor present.
+            normalizedInstanceId != null && normalizedLatestCursor != null -> {
+                lastKnownInstanceId = normalizedInstanceId
+                if (instanceChanged || latestCursorRegressed) {
+                    effectiveCursor = maxOf(normalizedLatestCursor, postSnapshotLiveMax)
+                    regressed = true
+                } else {
+                    effectiveCursor = maxOf(baselineCursor, normalizedLatestCursor, postSnapshotLiveMax)
+                    regressed = false
+                }
             }
-        } else {
-            // Backward-compatible fallback for older servers without x-sentinel-instance-id.
-            effectiveCursor = maxOf(serverCursor, postSnapshotLiveMax)
-            regressed = baselineCursor > 0L && serverCursor < baselineCursor && postSnapshotLiveMax < baselineCursor
+            // 2. Only instance_id present (latest_cursor absent or malformed).
+            normalizedInstanceId != null -> {
+                lastKnownInstanceId = normalizedInstanceId
+                if (instanceChanged) {
+                    effectiveCursor = maxOf(snapshotMax, postSnapshotLiveMax)
+                    regressed = true
+                } else {
+                    effectiveCursor = maxOf(baselineCursor, snapshotMax, postSnapshotLiveMax)
+                    regressed = false
+                }
+            }
+            // 3. Only latest_cursor present (instance_id absent or malformed).
+            normalizedLatestCursor != null -> {
+                if (latestCursorRegressed) {
+                    effectiveCursor = maxOf(normalizedLatestCursor, postSnapshotLiveMax)
+                    regressed = true
+                } else {
+                    effectiveCursor = maxOf(baselineCursor, normalizedLatestCursor, postSnapshotLiveMax)
+                    regressed = false
+                }
+            }
+            // 4. Neither present (older server): preserve PR #190 heuristic.
+            else -> {
+                effectiveCursor = maxOf(serverCursor, postSnapshotLiveMax)
+                regressed = baselineCursor > 0L && snapshotMax < baselineCursor && postSnapshotLiveMax < baselineCursor
+            }
         }
 
         events.clear()

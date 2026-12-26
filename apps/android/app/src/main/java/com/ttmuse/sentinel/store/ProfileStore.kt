@@ -154,6 +154,20 @@ class ProfileStore(
         }
     }
 
+    /**
+     * Atomically persists [cursor] and optional [instanceId] for [endpointRaw] in a single write.
+     * When [instanceId] is non-blank it replaces the stored `lastInstanceId`; when null/blank
+     * the existing `lastInstanceId` is preserved.
+     */
+    fun setCursorAndInstanceId(endpointRaw: String, cursor: Long, instanceId: String?) {
+        val existing = getProfile(endpointRaw) ?: return
+        val normalizedCursor = cursor.coerceAtLeast(0L)
+        val normalizedInstanceId = instanceId?.trim()?.takeIf { it.isNotEmpty() } ?: existing.lastInstanceId
+        if (normalizedCursor != existing.lastCursor || normalizedInstanceId != existing.lastInstanceId) {
+            saveProfile(existing.copy(lastCursor = normalizedCursor, lastInstanceId = normalizedInstanceId))
+        }
+    }
+
     private fun normalizeKey(raw: String): String =
         UrlNormalizer.normalizeBaseUrl(raw, allowDebugLoopbackHttp)
 
