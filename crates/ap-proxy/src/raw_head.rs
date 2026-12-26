@@ -13,6 +13,7 @@
 use std::fmt;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -289,8 +290,10 @@ where
     ///
     /// Sets `keep_alive(true)` on hyper's HTTP/1.1 builder so `101 Switching Protocols` emits exact
     /// `connection: upgrade` (without a `, close` token required to be absent by strict RFC 6455
-    /// clients such as OkHttp), while wrapping `service` to force `Connection: close` on every
-    /// non-`101` response so ordinary requests still close after a single request.
+    /// clients such as OkHttp), while wrapping `service` in [`ForceCloseNonUpgrade`] to:
+    /// - dispatch at most one request head per connection (rejecting any pipelined second head
+    ///   before it reaches `service`), and
+    /// - force `Connection: close` on every non-`101` response so ordinary requests close promptly.
     ///
     /// Callers remain responsible for refusing `Upgrade` on every non-allowlisted route.
     pub async fn serve_one_http1_with_upgrades<Sv, B>(
@@ -314,19 +317,47 @@ where
             .await
             .map_err(RawHeadServeError::Rejected)?;
         let io = hyper_util::rt::TokioIo::new(gated);
+        let wrapped = ForceCloseNonUpgrade {
+            inner: service,
+            dispatched: AtomicBool::new(false),
+        };
         hyper::server::conn::http1::Builder::new()
             .keep_alive(true)
-            .serve_connection(io, ForceCloseNonUpgrade(service))
+            .serve_connection(io, wrapped)
             .with_upgrades()
             .await
             .map_err(RawHeadServeError::Hyper)
     }
 }
 
-/// Service wrapper for [`RawHeadGate::serve_one_http1_with_upgrades`] that forces
-/// `Connection: close` on every non-`101` response while leaving `101 Switching Protocols`
-/// untouched so hyper emits exact `connection: upgrade` with no `close` token.
-struct ForceCloseNonUpgrade<Sv>(Sv);
+/// Error returned by [`ForceCloseNonUpgrade`] when hyper attempts to dispatch a pipelined second
+/// request head on a single-request connection.
+enum ForceCloseError<E> {
+    Inner(E),
+    PipelinedRequest,
+}
+
+impl<E: Into<Box<dyn std::error::Error + Send + Sync>>> From<ForceCloseError<E>>
+    for Box<dyn std::error::Error + Send + Sync>
+{
+    fn from(err: ForceCloseError<E>) -> Self {
+        match err {
+            ForceCloseError::Inner(e) => e.into(),
+            ForceCloseError::PipelinedRequest => {
+                io::Error::new(io::ErrorKind::InvalidData, "pipelined request rejected").into()
+            }
+        }
+    }
+}
+
+/// Service wrapper for [`RawHeadGate::serve_one_http1_with_upgrades`] that enforces at most one
+/// dispatched request head per connection and forces `Connection: close` on every non-`101`
+/// response while leaving `101 Switching Protocols` untouched so hyper emits exact
+/// `connection: upgrade` with no `close` token.
+struct ForceCloseNonUpgrade<Sv> {
+    inner: Sv,
+    dispatched: AtomicBool,
+}
 
 impl<Sv, B> hyper::service::Service<http::Request<hyper::body::Incoming>>
     for ForceCloseNonUpgrade<Sv>
@@ -335,15 +366,18 @@ where
     Sv::Future: Send + 'static,
 {
     type Response = http::Response<B>;
-    type Error = Sv::Error;
+    type Error = ForceCloseError<Sv::Error>;
     type Future = std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
     >;
 
     fn call(&self, req: http::Request<hyper::body::Incoming>) -> Self::Future {
-        let fut = self.0.call(req);
+        if self.dispatched.swap(true, Ordering::AcqRel) {
+            return Box::pin(async { Err(ForceCloseError::PipelinedRequest) });
+        }
+        let fut = self.inner.call(req);
         Box::pin(async move {
-            let mut resp = fut.await?;
+            let mut resp = fut.await.map_err(ForceCloseError::Inner)?;
             if resp.status() != http::StatusCode::SWITCHING_PROTOCOLS {
                 resp.headers_mut().insert(
                     http::header::CONNECTION,
@@ -1029,5 +1063,62 @@ mod tests {
                 assert_eq!(actual, expected, "2-chunk mismatch at split={split}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn serve_one_http1_with_upgrades_dispatches_at_most_one_request_when_pipelined() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_svc = Arc::clone(&calls);
+        let svc = hyper::service::service_fn(move |_req: http::Request<hyper::body::Incoming>| {
+            calls_for_svc.fetch_add(1, Ordering::SeqCst);
+            async {
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(http::StatusCode::OK)
+                        .body(http_body_util::Full::new(bytes::Bytes::from_static(b"ok")))
+                        .unwrap(),
+                )
+            }
+        });
+
+        let server_task = tokio::spawn(async move {
+            RawHeadGate::serve_one_http1_with_upgrades(server, RawHeadLimits::default(), svc).await
+        });
+
+        // Two pipelined HTTP/1.1 requests sent in a single write.
+        let pipelined = b"GET /one HTTP/1.1\r\nHost: example.test\r\n\r\nGET /two HTTP/1.1\r\nHost: example.test\r\n\r\n";
+        client.write_all(pipelined).await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut resp))
+            .await
+            .expect("server must close after first request")
+            .unwrap();
+        let _ = server_task.await;
+
+        let text = String::from_utf8_lossy(&resp);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "pipelined second request must never be dispatched to the inner service"
+        );
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK"),
+            "expected first response 200 OK, got: {text}"
+        );
+        assert!(
+            text.to_ascii_lowercase().contains("connection: close"),
+            "non-101 response must include Connection: close, got: {text}"
+        );
+        assert_eq!(
+            text.matches("HTTP/1.1 ").count(),
+            1,
+            "at most one HTTP response may be written on the connection, got: {text}"
+        );
     }
 }

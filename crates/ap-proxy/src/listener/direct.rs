@@ -7,7 +7,7 @@
 //!   -> First-hand WhoIs lookup (bounded timeout, cached via `oab_tailnet_identity::WhoIs`)
 //!   -> Fail closed on lookup failure, timeout, missing `Node.StableID`, self-connect, or policy mismatch
 //!   -> TLS handshake (`tokio_rustls::TlsAcceptor` from `TlsHolder`, bounded timeout)
-//!   -> `RawHeadGate::serve_one_http1_with_upgrades` (single request, `keep_alive(false)`; upgrades only for `GET /api/v1/events/stream`)
+//!   -> `RawHeadGate::serve_one_http1_with_upgrades` (single request enforced by `ForceCloseNonUpgrade`; `keep_alive(true)` for exact `connection: upgrade` on `101`, `Connection: close` on non-`101`; upgrades only for `GET /api/v1/events/stream`)
 //!   -> Strip untrusted identity headers
 //!   -> `passthrough::handle_with_peer` (caller key remains required)
 //!
@@ -68,15 +68,52 @@ const WHOIS_ASYNC_MARGIN: Duration = Duration::from_millis(500);
 /// `Enforce` verification (bounding the revocation window without adding background polling).
 const WS_MAX_LIFETIME: Duration = Duration::from_secs(3600);
 
+/// Lifecycle state of [`PermitIo`]'s shutdown / `WS_MAX_LIFETIME` stop guard.
+///
+/// The guard stays disarmed for ordinary HTTP requests so they finish cleanly under their own
+/// deadlines and `app.hold.drain_pending()`, and is armed only when `101 Switching Protocols` is
+/// negotiated on `GET /api/v1/events/stream`.
+enum StopState {
+    /// Waiting for upgrade arm signal (and then shutdown or `WS_MAX_LIFETIME`).
+    /// Resolves to `true` to terminate the upgraded WebSocket, or `false` if the request finished
+    /// without upgrading.
+    Pending(Pin<Box<dyn Future<Output = bool> + Send>>),
+    /// Non-upgrade HTTP request: never interrupt in-flight reads or writes.
+    Disarmed,
+    /// Stop condition fired: fused so the completed future is never re-polled.
+    Stopped,
+}
+
 /// Wraps the TLS stream handed to `hyper::server::conn::http1` so:
 /// - the `OwnedSemaphorePermit` remains held across the entire lifetime of an upgraded WebSocket
 ///   connection (R2-F1), not just until `101 Switching Protocols` returns;
-/// - shutdown or `WS_MAX_LIFETIME` signals EOF on `poll_read`, waking idle ping-only WebSockets so
-///   they exit promptly and release their permit.
+/// - once armed on `101 Switching Protocols`, shutdown or `WS_MAX_LIFETIME` signals EOF on
+///   `poll_read` and `BrokenPipe` on `poll_write`/`poll_flush`, waking both read-idle and
+///   write-backpressured WebSockets so they exit promptly and release their permit.
 struct PermitIo<S> {
     inner: S,
     _permit: Option<OwnedSemaphorePermit>,
-    stop: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    stop: StopState,
+}
+
+impl<S> PermitIo<S> {
+    fn poll_stop(&mut self, cx: &mut Context<'_>) -> bool {
+        match &mut self.stop {
+            StopState::Pending(stop) => match stop.as_mut().poll(cx) {
+                Poll::Ready(true) => {
+                    self.stop = StopState::Stopped;
+                    true
+                }
+                Poll::Ready(false) => {
+                    self.stop = StopState::Disarmed;
+                    false
+                }
+                Poll::Pending => false,
+            },
+            StopState::Disarmed => false,
+            StopState::Stopped => true,
+        }
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for PermitIo<S> {
@@ -85,11 +122,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for PermitIo<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let Some(stop) = self.stop.as_mut() else {
-            return Poll::Ready(Ok(()));
-        };
-        if stop.as_mut().poll(cx).is_ready() {
-            self.stop = None;
+        if self.poll_stop(cx) {
             return Poll::Ready(Ok(()));
         }
         Pin::new(&mut self.inner).poll_read(cx, buf)
@@ -102,10 +135,22 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PermitIo<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.poll_stop(cx) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection closed",
+            )));
+        }
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.poll_stop(cx) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection closed",
+            )));
+        }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
@@ -456,7 +501,7 @@ async fn handle_accepted_stream_with_permit(
             _ => return,
         };
 
-    // 6. Pre-hyper raw-head gate + single HTTP/1 request (keep_alive = false).
+    // 6. Pre-hyper raw-head gate + single HTTP/1 request (enforced by ForceCloseNonUpgrade).
     // Requests matching the exact GateStore mobile route allowlist bypass caller-key auth ONLY
     // here after WhoIs Enforce has verified the peer; everything else goes to passthrough.
     let raw_limits = RawHeadLimits {
@@ -467,6 +512,8 @@ async fn handle_accepted_stream_with_permit(
     let peer = Arc::new(peer);
     let binding_policy = Arc::new(binding_policy);
     let self_id = cfg.self_id.clone();
+    let (arm_tx, arm_rx) = tokio::sync::oneshot::channel::<()>();
+    let arm_tx = Arc::new(std::sync::Mutex::new(Some(arm_tx)));
     let svc = service_fn(move |mut req: hyper::Request<Incoming>| {
         let app = Arc::clone(&app);
         let peer_audit = peer_audit.clone();
@@ -474,14 +521,18 @@ async fn handle_accepted_stream_with_permit(
         let peer = Arc::clone(&peer);
         let binding_policy = Arc::clone(&binding_policy);
         let self_id = self_id.clone();
+        let arm_tx = Arc::clone(&arm_tx);
         async move {
             strip_identity_headers(req.headers_mut());
             // Only GET /api/v1/events/stream may perform an HTTP/1.1 upgrade on [direct_bind].
-            // Reject Upgrade on every other route (allowlisted or passthrough) before dispatch.
+            // Route every other Upgrade attempt (allowlisted non-stream or passthrough) through
+            // passthrough's structured `websocket_unsupported` refusal so it returns 501 JSON
+            // and emits the standard deny + evidence audit records without leaking headers/tokens.
             let is_events_ws =
                 req.method() == Method::GET && req.uri().path() == "/api/v1/events/stream";
             if req.headers().contains_key(http::header::UPGRADE) && !is_events_ws {
-                return Ok(StatusCode::NOT_IMPLEMENTED.into_response());
+                drop(arm_tx.lock().ok().and_then(|mut g| g.take()));
+                return passthrough::handle_with_peer(app, req.map(Body::new), peer_audit).await;
             }
             if let Some(router) = gate_router {
                 if is_gate_route(req.method(), req.uri().path()) {
@@ -494,33 +545,48 @@ async fn handle_accepted_stream_with_permit(
                         Some(&self_id),
                     ) {
                         Ok(id) => id,
-                        Err(err) => return Ok(err.into_response()),
+                        Err(err) => {
+                            drop(arm_tx.lock().ok().and_then(|mut g| g.take()));
+                            return Ok(err.into_response());
+                        }
                     };
                     req.extensions_mut().insert(gate_peer);
                     let gate_svc = TowerToHyperService::new(router);
                     return match gate_svc.call(req.map(Body::new)).await {
-                        Ok(resp) => Ok(resp),
+                        Ok(resp) => {
+                            if let Some(tx) = arm_tx.lock().ok().and_then(|mut g| g.take()) {
+                                if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            Ok(resp)
+                        }
                         Err(never) => match never {},
                     };
                 }
             }
+            drop(arm_tx.lock().ok().and_then(|mut g| g.take()));
             passthrough::handle_with_peer(app, req.map(Body::new), peer_audit).await
         }
     });
-    // F3: once accepted, let the single HTTP/1 request finish cleanly (bounded by its own
-    // `header_read` / handler deadlines and `app.hold.drain_pending()`) instead of racing it
-    // against shutdown and dropping the response mid-flight.
+    // F3: scope shutdown and `WS_MAX_LIFETIME` to upgraded WebSocket connections only. Ordinary
+    // in-flight HTTP requests disarm the stop guard and finish cleanly under their own deadlines
+    // and `app.hold.drain_pending()`.
     let mut shutdown_rx = shutdown;
     let stop = Box::pin(async move {
+        if arm_rx.await.is_err() {
+            return false;
+        }
         tokio::select! {
             () = closed(&mut shutdown_rx) => {}
             () = tokio::time::sleep(WS_MAX_LIFETIME) => {}
         }
+        true
     });
     let guarded_stream = PermitIo {
         inner: tls_stream,
         _permit: permit,
-        stop: Some(stop),
+        stop: StopState::Pending(stop),
     };
     let _ = RawHeadGate::serve_one_http1_with_upgrades(guarded_stream, raw_limits, svc).await;
 }
@@ -2415,12 +2481,14 @@ decision = "hold"
         };
         let peer_addr: SocketAddr = "100.64.0.42:55040".parse().unwrap();
 
-        // (a) Allowlisted non-stream route with Upgrade -> 501 Not Implemented (no upgrade).
+        let leaked_marker = "secret-upgrade-token-never-log";
+        // (a) Allowlisted non-stream route with Upgrade -> structured 501 websocket_unsupported.
         let pair_upgrade = format!(
             "POST /api/v1/pairing/options HTTP/1.1\r\n\
              Host: {HOST}\r\n\
              Connection: Upgrade\r\n\
              Upgrade: websocket\r\n\
+             Authorization: Bearer {leaked_marker}\r\n\
              Sec-WebSocket-Version: 13\r\n\
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
              \r\n"
@@ -2437,26 +2505,68 @@ decision = "hold"
             r_a.starts_with("HTTP/1.1 501"),
             "non-stream gate route with Upgrade must return 501, got: {r_a}"
         );
+        assert!(
+            r_a.contains("\"code\":\"websocket_unsupported\""),
+            "non-stream gate route Upgrade must return structured websocket_unsupported body, got: {r_a}"
+        );
+        assert!(
+            !r_a.contains(leaked_marker),
+            "response must not echo sensitive Authorization header"
+        );
+        let lines_after_a = audit_lines(&buf);
+        assert!(
+            lines_after_a.iter().any(|l| {
+                l.contains("\"decision\":\"deny\"")
+                    && l.contains("\"code\":\"websocket_unsupported\"")
+                    && l.contains("\"status\":501")
+            }),
+            "expected structured deny audit record for non-stream gate Upgrade, got: {lines_after_a:?}"
+        );
 
-        // (b) Passthrough path with Upgrade (and no caller key) -> 501, no upgrade, no bypass.
-        let pt_upgrade = "GET /github/repos/o/r HTTP/1.1\r\n\
+        // (b) Passthrough path with Upgrade (and no caller key) -> structured 501 websocket_unsupported.
+        let pt_upgrade = format!(
+            "GET /github/repos/o/r HTTP/1.1\r\n\
              Host: gate.example.test\r\n\
              Connection: Upgrade\r\n\
              Upgrade: websocket\r\n\
+             Authorization: Bearer {leaked_marker}\r\n\
              Sec-WebSocket-Version: 13\r\n\
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-             \r\n";
+             \r\n"
+        );
+        let audit_count_before_b = audit_lines(&buf).len();
         let r_b = run_one_direct(
             Arc::clone(&app),
             cfg,
             peer_addr,
             Arc::clone(&client_cfg),
-            pt_upgrade,
+            &pt_upgrade,
         )
         .await;
         assert!(
             r_b.starts_with("HTTP/1.1 501"),
             "passthrough path with Upgrade must return 501 without upgrading, got: {r_b}"
+        );
+        assert!(
+            r_b.contains("\"code\":\"websocket_unsupported\""),
+            "passthrough Upgrade must return structured websocket_unsupported body, got: {r_b}"
+        );
+        assert!(
+            !r_b.contains(leaked_marker),
+            "response must not echo sensitive Authorization header"
+        );
+        let lines_b = audit_lines(&buf)[audit_count_before_b..].to_vec();
+        assert!(
+            lines_b.iter().any(|l| {
+                l.contains("\"decision\":\"deny\"")
+                    && l.contains("\"code\":\"websocket_unsupported\"")
+                    && l.contains("\"status\":501")
+            }),
+            "expected structured deny audit record for passthrough Upgrade, got: {lines_b:?}"
+        );
+        assert!(
+            lines_b.iter().all(|l| !l.contains(leaked_marker)),
+            "audit records must not leak sensitive Authorization header: {lines_b:?}"
         );
 
         // (c) Binding/WhoIs failure with Upgrade headers on /api/v1/events/stream -> closed pre-TLS.
@@ -2593,10 +2703,10 @@ decision = "hold"
             polls: Arc<AtomicUsize>,
         }
 
-        impl<F: Future<Output = ()> + Unpin> Future for CountingStop<F> {
-            type Output = ();
+        impl<F: Future<Output = bool> + Unpin> Future for CountingStop<F> {
+            type Output = bool;
 
-            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
                 self.polls.fetch_add(1, Ordering::SeqCst);
                 Pin::new(&mut self.inner).poll(cx)
             }
@@ -2607,11 +2717,12 @@ decision = "hold"
         let polls = Arc::new(AtomicUsize::new(0));
         let stop_fut = Box::pin(async move {
             let _ = stop_rx.await;
+            true
         });
         let mut io = PermitIo {
             inner,
             _permit: None,
-            stop: Some(Box::pin(CountingStop {
+            stop: StopState::Pending(Box::pin(CountingStop {
                 inner: stop_fut,
                 polls: Arc::clone(&polls),
             })),
@@ -2632,5 +2743,78 @@ decision = "hold"
         assert_eq!(n2, 0);
         assert_eq!(n3, 0);
         assert_eq!(polls.load(Ordering::SeqCst), polls_after_stop);
+    }
+
+    #[tokio::test]
+    async fn permit_io_disarmed_does_not_interrupt_read_or_write() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut peer, inner) = tokio::io::duplex(64);
+        let (arm_tx, arm_rx) = tokio::sync::oneshot::channel::<()>();
+        let stop_fut = Box::pin(async move { arm_rx.await.is_ok() });
+        let mut io = PermitIo {
+            inner,
+            _permit: None,
+            stop: StopState::Pending(stop_fut),
+        };
+
+        // Dropping arm_tx without sending simulates a non-upgrade HTTP request.
+        drop(arm_tx);
+
+        // Both writes and reads must succeed without EOF or BrokenPipe.
+        io.write_all(b"hello").await.unwrap();
+        io.flush().await.unwrap();
+        let mut recv = [0u8; 5];
+        peer.read_exact(&mut recv).await.unwrap();
+        assert_eq!(&recv, b"hello");
+
+        peer.write_all(b"world").await.unwrap();
+        let mut buf = [0u8; 5];
+        io.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"world");
+    }
+
+    #[tokio::test]
+    async fn permit_io_armed_interrupts_backpressured_write_on_stop() {
+        use tokio::io::AsyncWriteExt;
+
+        struct AlwaysPendingWrite;
+        impl AsyncWrite for AlwaysPendingWrite {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Pending
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let stop_fut = Box::pin(async move {
+            let _ = stop_rx.await;
+            true
+        });
+        let mut io = PermitIo {
+            inner: AlwaysPendingWrite,
+            _permit: None,
+            stop: StopState::Pending(stop_fut),
+        };
+
+        let writer = tokio::spawn(async move { io.write(b"frame").await });
+        tokio::task::yield_now().await;
+        let _ = stop_tx.send(());
+
+        let err = tokio::time::timeout(Duration::from_secs(2), writer)
+            .await
+            .expect("write-backpressured WebSocket must wake on stop")
+            .unwrap()
+            .expect_err("stopped write must return BrokenPipe");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 }
