@@ -78,7 +78,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private var catchUpJob: Job? = null
     private var resyncJob: Job? = null
     private var eventSocket: EventFeedSocket? = null
-    private val unpairCoordinator = UnpairCoordinator()
+    private val unpairCoordinator = UnpairCoordinator(UnpairSessionRegistry.shared)
     private var settingsDialogHandle: SettingsDialog.Handle? = null
     private var webViewReady = false
 

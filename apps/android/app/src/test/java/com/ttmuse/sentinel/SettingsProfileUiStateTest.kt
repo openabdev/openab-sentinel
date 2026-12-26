@@ -14,6 +14,7 @@ import com.ttmuse.sentinel.store.UnpairResult
 import com.ttmuse.sentinel.store.unpairSafely
 import com.ttmuse.sentinel.ui.SettingsProfileUiState
 import com.ttmuse.sentinel.ui.UnpairCoordinator
+import com.ttmuse.sentinel.ui.UnpairSessionRegistry
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -354,5 +355,114 @@ class SettingsProfileUiStateTest {
             UnpairCoordinator.DEMO_MODE_UNPAIR_MESSAGE,
             coordinator.errorsByEndpoint[profileA.endpoint]
         )
+    }
+
+    @Test
+    fun recreatedCoordinatorSharingRegistryBlocksDuplicateRevokeAndReleasesOnce() = runBlocking {
+        val store = ProfileStore(InMemoryPreferencesStore())
+        val provider = InMemoryKeyStoreProvider {
+            EphemeralSoftwareKeyStore(keySource = DeviceKeySource.STRONGBOX, simulatedInsideHardware = true)
+        }
+        val aliasA = "com.ttmuse.sentinel.device-signing-key.v2.test.pending.rotate01"
+        val keyA = provider.forAlias(aliasA).enrollNewKey()
+        val storedProfileA = EndpointProfile(
+            endpoint = profileA.endpoint,
+            rpId = profileA.rpId,
+            deviceId = profileA.deviceId,
+            keyId = keyA.keyId,
+            keyAlias = aliasA
+        )
+        store.saveProfile(storedProfileA)
+
+        val sharedRegistry = UnpairSessionRegistry()
+        val coordinatorBeforeRotation = UnpairCoordinator(sharedRegistry)
+        val gate = CompletableDeferred<Unit>()
+        val entered = CompletableDeferred<Unit>()
+        val pairing = BlockingRevokePairingClient(gate = gate, entered = entered)
+
+        val firstJob = async {
+            coordinatorBeforeRotation.unpair(
+                endpoint = storedProfileA.endpoint,
+                isDemoMode = false,
+                runUnpair = {
+                    withContext(Dispatchers.IO) {
+                        unpairSafely(storedProfileA.endpoint, store, pairing, provider)
+                    }
+                }
+            )
+        }
+        entered.await()
+        assertEquals(1, pairing.revokeCalls.get())
+
+        // Simulate Activity recreation: new coordinator instance bound to the same session registry.
+        val coordinatorAfterRotation = UnpairCoordinator(sharedRegistry)
+        assertTrue(coordinatorAfterRotation.isUnpairing(storedProfileA.endpoint))
+        val recreatedState = coordinatorAfterRotation.buildState(
+            profiles = store.listProfiles(),
+            activeEndpoint = store.activeEndpoint,
+            keyInfo = keyA
+        )
+        assertTrue(recreatedState.isUnpairing(storedProfileA.endpoint))
+
+        val duplicateStarted = coordinatorAfterRotation.unpair(
+            endpoint = storedProfileA.endpoint,
+            isDemoMode = false,
+            runUnpair = {
+                withContext(Dispatchers.IO) {
+                    unpairSafely(storedProfileA.endpoint, store, pairing, provider)
+                }
+            }
+        )
+        assertFalse("Recreated coordinator must reject duplicate in-flight unpair", duplicateStarted)
+        assertEquals(1, pairing.revokeCalls.get())
+
+        gate.complete(Unit)
+        assertTrue(firstJob.await())
+        assertEquals("revokeDevice must be called exactly once", 1, pairing.revokeCalls.get())
+        assertFalse(coordinatorAfterRotation.isUnpairing(storedProfileA.endpoint))
+        assertFalse(sharedRegistry.isUnpairing(storedProfileA.endpoint))
+        assertTrue(store.listProfiles().isEmpty())
+    }
+
+    @Test
+    fun cancelledUnpairClearsInFlightEntrySoSubsequentCallsProceed() = runBlocking {
+        val registry = UnpairSessionRegistry()
+        val coordinator = UnpairCoordinator(registry)
+        val entered = CompletableDeferred<Unit>()
+        val suspendedForever = CompletableDeferred<Unit>()
+
+        val job = launch {
+            coordinator.unpair(
+                endpoint = profileA.endpoint,
+                isDemoMode = false,
+                runUnpair = {
+                    entered.complete(Unit)
+                    suspendedForever.await()
+                    UnpairResult.Success(profileA.endpoint)
+                }
+            )
+        }
+        entered.await()
+        assertTrue(coordinator.isUnpairing(profileA.endpoint))
+
+        // Cancel coroutine while unpair is suspended -> try/finally must release the slot.
+        job.cancel()
+        job.join()
+        assertFalse("Cancelled unpair must clear in-flight entry", coordinator.isUnpairing(profileA.endpoint))
+        assertFalse(registry.isUnpairing(profileA.endpoint))
+
+        // A subsequent unpair must now be allowed to run.
+        var retryRan = false
+        val started = coordinator.unpair(
+            endpoint = profileA.endpoint,
+            isDemoMode = false,
+            runUnpair = {
+                retryRan = true
+                UnpairResult.Success(profileA.endpoint)
+            }
+        )
+        assertTrue("Subsequent unpair after cancellation must proceed", started)
+        assertTrue(retryRan)
+        assertFalse(coordinator.isUnpairing(profileA.endpoint))
     }
 }

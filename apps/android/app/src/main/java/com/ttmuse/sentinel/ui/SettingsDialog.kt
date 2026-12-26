@@ -82,13 +82,17 @@ data class SettingsProfileUiState(
  * Ensures duplicate `revokeDevice` calls cannot be launched for the same endpoint
  * even if the user dismisses and reopens Settings while revocation is in flight (#185).
  */
-class UnpairCoordinator {
+/**
+ * Process/session-scoped registry holding in-flight unpair endpoints and per-endpoint
+ * error messages so state survives both [SettingsDialog] dismiss/reopen and Activity
+ * recreation / configuration changes (#185).
+ *
+ * Injectable into [UnpairCoordinator] so unit tests remain isolated and deterministic.
+ */
+class UnpairSessionRegistry {
     companion object {
-        const val DEMO_MODE_UNPAIR_MESSAGE =
-            "Disable Demo Mode before unpairing a live endpoint."
-
-        fun formatFailureMessage(error: Throwable): String =
-            "Unpair failed — server did not revoke device (${error.message}). Local key kept; please retry."
+        /** Shared process-scoped registry used by [MainActivity]. */
+        val shared: UnpairSessionRegistry = UnpairSessionRegistry()
     }
 
     private val _inFlightEndpoints = mutableSetOf<String>()
@@ -113,6 +117,11 @@ class UnpairCoordinator {
     }
 
     @Synchronized
+    fun clearInFlight(endpoint: String) {
+        _inFlightEndpoints.remove(endpoint)
+    }
+
+    @Synchronized
     fun recordSuccess(endpoint: String) {
         _inFlightEndpoints.remove(endpoint)
         _errorsByEndpoint.remove(endpoint)
@@ -123,8 +132,33 @@ class UnpairCoordinator {
         _inFlightEndpoints.remove(endpoint)
         _errorsByEndpoint[endpoint] = message
     }
+}
 
-    @Synchronized
+class UnpairCoordinator(
+    private val registry: UnpairSessionRegistry = UnpairSessionRegistry()
+) {
+    companion object {
+        const val DEMO_MODE_UNPAIR_MESSAGE =
+            "Disable Demo Mode before unpairing a live endpoint."
+
+        fun formatFailureMessage(error: Throwable): String =
+            "Unpair failed — server did not revoke device (${error.message}). Local key kept; please retry."
+    }
+
+    val inFlightEndpoints: Set<String>
+        get() = registry.inFlightEndpoints
+
+    val errorsByEndpoint: Map<String, String>
+        get() = registry.errorsByEndpoint
+
+    fun isUnpairing(endpoint: String): Boolean = registry.isUnpairing(endpoint)
+
+    fun tryStart(endpoint: String): Boolean = registry.tryStart(endpoint)
+
+    fun recordSuccess(endpoint: String) = registry.recordSuccess(endpoint)
+
+    fun recordFailure(endpoint: String, message: String) = registry.recordFailure(endpoint, message)
+
     fun buildState(
         profiles: List<EndpointProfile>,
         activeEndpoint: String?,
@@ -133,15 +167,16 @@ class UnpairCoordinator {
         profiles = profiles,
         activeEndpoint = activeEndpoint,
         keyInfo = keyInfo,
-        unpairingEndpoints = _inFlightEndpoints.toSet(),
-        unpairErrorsByEndpoint = _errorsByEndpoint.toMap()
+        unpairingEndpoints = registry.inFlightEndpoints,
+        unpairErrorsByEndpoint = registry.errorsByEndpoint
     )
 
     /**
      * Guards and executes an async unpair request.
      *
      * Returns `false` immediately without invoking [runUnpair] if Demo Mode is enabled
-     * or if a revocation for [endpoint] is already in flight.
+     * or if a revocation for [endpoint] is already in flight. Always clears the in-flight
+     * slot via `try/finally` if the coroutine is cancelled or throws unexpectedly.
      */
     suspend fun unpair(
         endpoint: String,
@@ -159,21 +194,29 @@ class UnpairCoordinator {
         if (!tryStart(endpoint)) {
             return false
         }
-        onStarted()
-        val result = runUnpair()
-        val errorMessage = when (result) {
-            is UnpairResult.Success -> {
-                recordSuccess(endpoint)
-                null
+        var settled = false
+        return try {
+            onStarted()
+            val result = runUnpair()
+            val errorMessage = when (result) {
+                is UnpairResult.Success -> {
+                    recordSuccess(endpoint)
+                    null
+                }
+                is UnpairResult.Failed -> {
+                    val msg = formatFailureMessage(result.error)
+                    recordFailure(endpoint, msg)
+                    msg
+                }
             }
-            is UnpairResult.Failed -> {
-                val msg = formatFailureMessage(result.error)
-                recordFailure(endpoint, msg)
-                msg
+            settled = true
+            onFinished(result, errorMessage)
+            true
+        } finally {
+            if (!settled) {
+                registry.clearInFlight(endpoint)
             }
         }
-        onFinished(result, errorMessage)
-        return true
     }
 }
 
