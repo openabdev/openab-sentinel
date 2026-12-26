@@ -13,6 +13,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.ttmuse.sentinel.R
+import com.ttmuse.sentinel.model.RiskLevel
 import com.ttmuse.sentinel.ui.MainActivity
 
 data class NotificationContent(
@@ -21,7 +22,7 @@ data class NotificationContent(
 )
 
 /**
- * Wake-up notification channel and builder for Sentinel approval requests (#224).
+ * Wake-up notification channel and builder for Sentinel approval requests (#224, #245).
  *
  * Security / privacy invariant:
  * - Notifications MUST display generic text ONLY ("Sentinel" / "New approval request").
@@ -35,6 +36,12 @@ object ApprovalNotifier {
     const val CHANNEL_DESCRIPTION = "Alerts when a new approval request arrives"
     const val NOTIFICATION_ID = 22401
 
+    const val CHANNEL_ID_RED = "sentinel_critical_red"
+    const val CHANNEL_NAME_RED = "Critical Approval Requests"
+    const val CHANNEL_DESCRIPTION_RED = "High-priority alerts for critical (Red) approval requests"
+    const val GROUP_KEY_RED = "sentinel_critical_red_group"
+    const val NOTIFICATION_ID_RED_ESCALATION = 22402
+
     const val GENERIC_TITLE = "Sentinel"
     const val GENERIC_TEXT = "New approval request"
 
@@ -43,9 +50,16 @@ object ApprovalNotifier {
         text = GENERIC_TEXT
     )
 
+    fun channelIdForRisk(risk: String?): String =
+        if (risk.equals(RiskLevel.RED.wireValue, ignoreCase = true)) {
+            CHANNEL_ID_RED
+        } else {
+            CHANNEL_ID
+        }
+
     fun ensureChannel(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        val channel = NotificationChannel(
+        val standardChannel = NotificationChannel(
             CHANNEL_ID,
             CHANNEL_NAME,
             NotificationManager.IMPORTANCE_HIGH
@@ -54,7 +68,17 @@ object ApprovalNotifier {
             enableVibration(true)
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
-        manager.createNotificationChannel(channel)
+        val redChannel = NotificationChannel(
+            CHANNEL_ID_RED,
+            CHANNEL_NAME_RED,
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = CHANNEL_DESCRIPTION_RED
+            enableVibration(true)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
+        manager.createNotificationChannel(standardChannel)
+        manager.createNotificationChannel(redChannel)
     }
 
     fun hasNotificationPermission(context: Context): Boolean {
@@ -69,6 +93,29 @@ object ApprovalNotifier {
     }
 
     fun showWakeupNotification(context: Context) {
+        showNotification(
+            context = context,
+            channelId = CHANNEL_ID,
+            notificationId = NOTIFICATION_ID,
+            groupKey = null
+        )
+    }
+
+    fun showRedEscalationNotification(context: Context) {
+        showNotification(
+            context = context,
+            channelId = CHANNEL_ID_RED,
+            notificationId = NOTIFICATION_ID_RED_ESCALATION,
+            groupKey = GROUP_KEY_RED
+        )
+    }
+
+    private fun showNotification(
+        context: Context,
+        channelId: String,
+        notificationId: Int,
+        groupKey: String?
+    ) {
         ensureChannel(context)
         if (!hasNotificationPermission(context)) return
 
@@ -78,12 +125,12 @@ object ApprovalNotifier {
         }
         val pendingIntent = PendingIntent.getActivity(
             context,
-            NOTIFICATION_ID,
+            notificationId,
             intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val publicVersion = NotificationCompat.Builder(context, CHANNEL_ID)
+        val publicVersion = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_stat_sentinel)
             .setContentTitle(content.title)
             .setContentText(content.text)
@@ -92,7 +139,7 @@ object ApprovalNotifier {
             .build()
 
         val allowVibration = NewCardHaptics.shouldVibrate(context)
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_stat_sentinel)
             .setContentTitle(content.title)
             .setContentText(content.text)
@@ -101,12 +148,17 @@ object ApprovalNotifier {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPublicVersion(publicVersion)
             .setAutoCancel(true)
+            .setOnlyAlertOnce(false)
+            .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_ALL)
             .setContentIntent(pendingIntent)
             .setDefaults(if (allowVibration) NotificationCompat.DEFAULT_ALL else NotificationCompat.DEFAULT_LIGHTS)
-            .build()
+
+        if (!groupKey.isNullOrBlank()) {
+            builder.setGroup(groupKey)
+        }
 
         runCatching {
-            NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, notification)
+            NotificationManagerCompat.from(context).notify(notificationId, builder.build())
         }
     }
 }

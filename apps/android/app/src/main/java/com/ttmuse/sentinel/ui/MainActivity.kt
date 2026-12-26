@@ -63,6 +63,7 @@ import com.ttmuse.sentinel.push.ApprovalNotifier
 import com.ttmuse.sentinel.push.FcmRegistration
 import com.ttmuse.sentinel.push.NewCardHaptics
 import com.ttmuse.sentinel.push.NewCardTracker
+import com.ttmuse.sentinel.push.RedEscalationScheduler
 import com.ttmuse.sentinel.store.ExpiryPolicy
 import com.ttmuse.sentinel.store.LiveFeedState
 import com.ttmuse.sentinel.store.ProfileStore
@@ -91,6 +92,20 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private var demoSession = DemoSession()
     private val liveFeedState = LiveFeedState()
     private val newCardTracker = NewCardTracker()
+    private val redEscalationScheduler by lazy {
+        RedEscalationScheduler(
+            scope = scope,
+            isEventStillEligible = { eventId, nowMs ->
+                !store.demoModeEnabled &&
+                    liveFeedState.currentEvents.any {
+                        it.id == eventId && RedEscalationScheduler.shouldScheduleEscalation(it, nowMs)
+                    }
+            },
+            onEscalate = {
+                ApprovalNotifier.showRedEscalationNotification(this)
+            }
+        )
+    }
     @Volatile
     private var initialCatchUpFailed = false
     @Volatile
@@ -221,6 +236,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         resyncJob = null
         expiryTickerJob?.cancel()
         expiryTickerJob = null
+        redEscalationScheduler.reset()
         eventSocket?.shutdown()
         eventSocket = null
         scope.cancel()
@@ -366,6 +382,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         catchUpJob = null
         resyncJob?.cancel()
         resyncJob = null
+        redEscalationScheduler.reset()
         eventSocket?.shutdown()
         eventSocket = null
         webViewReady = false
@@ -525,6 +542,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             if (newPending.isNotEmpty() && AppVisibility.isInForeground) {
                 NewCardHaptics.pulseNewCard(this)
             }
+            redEscalationScheduler.onEventsMerged(incoming)
             pushStateToWebView()
             ensureExpiryTicker()
         }
@@ -571,6 +589,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             } else {
                 newCardTracker.seedFromSnapshot(snapshot)
             }
+            redEscalationScheduler.reconcileSnapshot(liveFeedState.currentEvents)
             pushStateToWebView()
             ensureExpiryTicker()
         }
@@ -583,6 +602,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         if (store.demoModeEnabled) return false
         val pruned = liveFeedState.pruneExpired()
         if (pruned.isNotEmpty()) {
+            pruned.forEach { redEscalationScheduler.cancel(it.id) }
             pushStateToWebView()
             return true
         }
@@ -608,6 +628,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private fun discardExpiredLocally(eventId: String, showToast: Boolean = true) {
         if (!store.demoModeEnabled) {
             liveFeedState.discardExpiredEvent(eventId)
+            redEscalationScheduler.cancel(eventId)
         }
         pushStateToWebView()
         if (showToast) {
@@ -778,6 +799,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     activeGate.submitDecision(profile.endpoint, req)
                 }
                 liveFeedState.removeEvent(event.id)
+                redEscalationScheduler.cancel(event.id)
                 pushStateToWebView()
                 Toast.makeText(
                     this@MainActivity,
@@ -792,6 +814,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             } catch (e: Exception) {
                 if (ExpiryPolicy.isExpiredHttpError(e)) {
                     liveFeedState.discardExpiredEvent(event.id)
+                    redEscalationScheduler.cancel(event.id)
                     pushStateToWebView()
                     Toast.makeText(this@MainActivity, ExpiryPolicy.MESSAGE_EXPIRED, Toast.LENGTH_LONG).show()
                 } else {
@@ -906,6 +929,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     refreshOpenSettingsDialog()
                     when (result) {
                         is UnpairResult.Success -> {
+                            redEscalationScheduler.reset()
                             Toast.makeText(this@MainActivity, "Unpaired successfully.", Toast.LENGTH_SHORT).show()
                             refreshMode()
                         }
