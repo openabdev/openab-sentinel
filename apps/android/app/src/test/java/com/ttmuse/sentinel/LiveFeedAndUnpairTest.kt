@@ -140,4 +140,79 @@ class LiveFeedAndUnpairTest {
         assertNull("Profile must be removed after confirmed revoke", store.getProfile(endpoint))
         assertNull("Key alias must be deleted after confirmed revoke", provider.forAlias(alias).peekExistingKeyInfo())
     }
+
+    @Test
+    fun reconcileSnapshotPrunesGhostsPreventsE13ResurrectionAndHandlesCursorReset() {
+        val store = ProfileStore(InMemoryPreferencesStore())
+        val endpoint = "https://gate.example.com"
+        store.saveProfile(
+            EndpointProfile(
+                endpoint = endpoint,
+                rpId = "gate.example.com",
+                deviceId = "android-test-1",
+                keyId = "key-1",
+                lastCursor = 42L
+            )
+        )
+
+        val state = LiveFeedState()
+        val epoch = state.resetFor(endpoint)
+
+        // Start with two pending cards: evt_decided (cursor 41) and evt_ghost (cursor 42).
+        state.mergeIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            incoming = listOf(
+                event("evt_decided", 41L, "Decided locally"),
+                event("evt_ghost", 42L, "Ghost card")
+            )
+        )
+        assertEquals(listOf("evt_decided", "evt_ghost"), state.currentEvents.map { it.id })
+
+        // User decides evt_decided locally before a lagging snapshot arrives.
+        state.removeEvent("evt_decided")
+        assertEquals(listOf("evt_ghost"), state.currentEvents.map { it.id })
+
+        // Daemon restarts (cursor resets to 1) and returns a full status=pending snapshot
+        // that still includes evt_decided (race, E13), omits evt_ghost, and adds evt_new (cursor 1).
+        var resetCursor: Long? = null
+        val accepted = state.reconcileSnapshotIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = listOf(
+                event("evt_decided", 41L, "Should NOT resurrect"),
+                event("evt_new", 1L, "Post-restart event")
+            ),
+            onCursorReset = { cursor ->
+                resetCursor = cursor
+                store.setCursor(endpoint, cursor)
+            }
+        )
+
+        assertTrue(accepted)
+        assertEquals(listOf("evt_new"), state.currentEvents.map { it.id })
+        assertEquals(41L, resetCursor)
+        assertEquals(41L, store.getProfile(endpoint)?.lastCursor)
+
+        // Even a subsequent merge with evt_decided must not resurrect it.
+        state.mergeIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            incoming = listOf(event("evt_decided", 41L, "Late WS frame"))
+        )
+        assertEquals(listOf("evt_new"), state.currentEvents.map { it.id })
+
+        // Full empty-to-fresh restart snapshot with only lower cursor resets store cursor down to 1.
+        state.reconcileSnapshotIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = listOf(event("evt_new", 1L, "Post-restart event")),
+            onCursorReset = { cursor -> store.setCursor(endpoint, cursor) }
+        )
+        assertEquals(1L, store.getProfile(endpoint)?.lastCursor)
+    }
 }

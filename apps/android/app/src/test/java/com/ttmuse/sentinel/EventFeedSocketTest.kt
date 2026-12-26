@@ -15,11 +15,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
-import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.AbstractExecutorService
 import java.util.concurrent.Callable
 import java.util.concurrent.Delayed
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
 private class RecordingFakeWebSocket : WebSocket {
@@ -129,6 +129,21 @@ class EventFeedSocketTest {
         .message(message)
         .build()
 
+    private fun eventJson(id: String, cursor: Long): String = """
+        {
+          "id": "$id",
+          "cursor": $cursor,
+          "caller": "tester",
+          "target": "demo-org/demo-repo",
+          "action": "approve",
+          "title": "Test event $id",
+          "reason": "test",
+          "risk": "none",
+          "expiry": "2026-12-26T00:00:00Z",
+          "status": "pending"
+        }
+    """.trimIndent()
+
     @Test
     fun defaultWebSocketClientDisablesReadTimeoutAndSetsPingShorterThanServer() {
         val restClient = OkHttpTransport.defaultClient()
@@ -143,6 +158,100 @@ class EventFeedSocketTest {
     }
 
     @Test
+    fun cursorAdvancesOnlyAfterDeliveryAcceptsEventPreventingDisconnectLoss() {
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        val resyncCursors = mutableListOf<Long>()
+        val pendingUiQueue = mutableListOf<GateEvent>()
+        lateinit var feed: EventFeedSocket
+
+        feed = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate.example.com",
+            initialCursor = 5L,
+            // Simulate async UI dispatch: event is queued, cursor NOT yet accepted.
+            onEvent = { evt -> pendingUiQueue.add(evt) },
+            onResyncRequested = { resyncCursors.add(it) },
+            reconnectDelayMillis = { 0L },
+            scheduler = scheduler
+        )
+
+        feed.connect()
+        val (ws1, listener1) = transport.openedSockets[0]
+        listener1.onOpen(ws1, ok101Response())
+
+        // Event arrives on WS, but UI has NOT yet accepted it when socket disconnects.
+        listener1.onMessage(ws1, eventJson("evt_12", 12L))
+        assertEquals(1, pendingUiQueue.size)
+        assertEquals(5L, feed.lastCursor)
+
+        listener1.onClosed(ws1, 1001, "going_away")
+        assertTrue(scheduler.runNext())
+
+        // Reconnect must still use pre-advance cursor 5 so evt_12 is replayed/resynced.
+        assertEquals("wss://gate.example.com/api/v1/events/stream?since=5", transport.openedUrls[1])
+        val (ws2, listener2) = transport.openedSockets[1]
+        listener2.onOpen(ws2, ok101Response())
+        assertEquals(listOf(5L), resyncCursors)
+
+        // Once the delivery path accepts the event, cursor advances to 12.
+        feed.updateCursor(pendingUiQueue.removeAt(0).cursor)
+        assertEquals(12L, feed.lastCursor)
+
+        feed.shutdown()
+    }
+
+    @Test
+    fun staleOnMessageFromSupersededGenerationIsCompletelyIgnored() {
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        val delivered = mutableListOf<GateEvent>()
+        val resyncCursors = mutableListOf<Long>()
+        val warnings = mutableListOf<String>()
+        lateinit var feed: EventFeedSocket
+
+        feed = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate.example.com",
+            initialCursor = 3L,
+            onEvent = { evt ->
+                delivered.add(evt)
+                feed.updateCursor(evt.cursor)
+            },
+            onResyncRequested = { resyncCursors.add(it) },
+            onProtocolWarning = { warnings.add(it) },
+            reconnectDelayMillis = { 0L },
+            scheduler = scheduler
+        )
+
+        feed.connect()
+        val (ws1, listener1) = transport.openedSockets[0]
+        listener1.onOpen(ws1, ok101Response())
+
+        // Supersede socket #1 with socket #2.
+        feed.connect()
+        val (ws2, listener2) = transport.openedSockets[1]
+        listener2.onOpen(ws2, ok101Response())
+
+        // Late valid event, resync frame, and malformed frame on superseded socket #1 must be dropped.
+        listener1.onMessage(ws1, eventJson("evt_stale", 99L))
+        listener1.onMessage(ws1, """{"type":"resync"}""")
+        listener1.onMessage(ws1, "{bad-json")
+
+        assertTrue(delivered.isEmpty())
+        assertTrue(resyncCursors.isEmpty())
+        assertTrue(warnings.isEmpty())
+        assertEquals(3L, feed.lastCursor)
+
+        // Active socket #2 continues to work normally.
+        listener2.onMessage(ws2, eventJson("evt_live", 10L))
+        assertEquals(listOf("evt_live"), delivered.map { it.id })
+        assertEquals(10L, feed.lastCursor)
+
+        feed.shutdown()
+    }
+
+    @Test
     fun reconnectTriggersResyncOnSubsequentOpenAndReportsDetails() {
         val transport = ScriptedFeedTransport()
         val scheduler = ManualScheduledExecutor()
@@ -151,12 +260,16 @@ class EventFeedSocketTest {
         val details = mutableListOf<String>()
         val errors = mutableListOf<Throwable>()
         val events = mutableListOf<GateEvent>()
+        lateinit var feed: EventFeedSocket
 
-        val feed = EventFeedSocket(
+        feed = EventFeedSocket(
             feedTransport = transport,
             baseUrl = "https://gate.example.com",
             initialCursor = 5L,
-            onEvent = { events.add(it) },
+            onEvent = { evt ->
+                events.add(evt)
+                feed.updateCursor(evt.cursor)
+            },
             onResyncRequested = { resyncCursors.add(it) },
             onStateChange = { stateChanges.add(it) },
             onTransportError = { errors.add(it) },
@@ -166,7 +279,6 @@ class EventFeedSocketTest {
         )
 
         feed.connect()
-        assertEquals(1, transport.openedSockets.size)
         val (ws1, listener1) = transport.openedSockets[0]
 
         // Initial open should connect without duplicating initial REST catch-up.
@@ -174,34 +286,16 @@ class EventFeedSocketTest {
         assertEquals(listOf(true), stateChanges)
         assertTrue(resyncCursors.isEmpty())
 
-        // Simulate receiving an event that advances cursor to 12.
-        val sampleJson = """
-            {
-              "id": "evt_12",
-              "cursor": 12,
-              "caller": "tester",
-              "target": "demo-org/demo-repo",
-              "action": "approve",
-              "title": "Test event",
-              "reason": "test",
-              "risk": "none",
-              "expiry": "2026-12-26T00:00:00Z",
-              "status": "pending"
-            }
-        """.trimIndent()
-        listener1.onMessage(ws1, sampleJson)
+        listener1.onMessage(ws1, eventJson("evt_12", 12L))
         assertEquals(12L, feed.lastCursor)
         assertEquals(1, events.size)
 
-        // Simulate close -> state flips false, detail reported, reconnect scheduled.
         listener1.onClosed(ws1, 1001, "going_away")
         assertEquals(listOf(true, false), stateChanges)
         assertEquals(listOf("closed 1001: going_away"), details)
         assertEquals(1, scheduler.pendingCount())
 
-        // Reconnect opens with updated cursor and triggers catch-up resync on open.
         assertTrue(scheduler.runNext())
-        assertEquals(2, transport.openedSockets.size)
         assertEquals("wss://gate.example.com/api/v1/events/stream?since=12", transport.openedUrls[1])
         val (ws2, listener2) = transport.openedSockets[1]
 
@@ -209,11 +303,85 @@ class EventFeedSocketTest {
         assertEquals(listOf(true, false, true), stateChanges)
         assertEquals(listOf(12L), resyncCursors)
 
-        // Simulate HTTP 403 failure -> emits error + structured detail.
         listener2.onFailure(ws2, IOException("handshake failed"), errorResponse(403, "Forbidden"))
         assertEquals(1, errors.size)
         assertEquals("HTTP 403 handshake failed", details.last())
         assertFalse(stateChanges.last())
+
+        feed.shutdown()
+    }
+
+    @Test
+    fun reconnectWithZeroCursorOmitsSinceParamAndRequestsResyncAtZero() {
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        val resyncCursors = mutableListOf<Long>()
+
+        val feed = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate.example.com",
+            initialCursor = 0L,
+            onEvent = {},
+            onResyncRequested = { resyncCursors.add(it) },
+            reconnectDelayMillis = { 0L },
+            scheduler = scheduler
+        )
+
+        feed.connect()
+        assertEquals("wss://gate.example.com/api/v1/events/stream", transport.openedUrls[0])
+        val (ws1, listener1) = transport.openedSockets[0]
+        listener1.onOpen(ws1, ok101Response())
+        assertTrue(resyncCursors.isEmpty())
+
+        listener1.onClosed(ws1, 1006, "dropped")
+        assertTrue(scheduler.runNext())
+        assertEquals("wss://gate.example.com/api/v1/events/stream", transport.openedUrls[1])
+        val (ws2, listener2) = transport.openedSockets[1]
+        listener2.onOpen(ws2, ok101Response())
+
+        assertEquals(listOf(0L), resyncCursors)
+        feed.shutdown()
+    }
+
+    @Test
+    fun needsResyncOnOpenSurvivesConsecutiveBackoffFailuresUntilOpen() {
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        val resyncCursors = mutableListOf<Long>()
+
+        val feed = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate.example.com",
+            initialCursor = 7L,
+            onEvent = {},
+            onResyncRequested = { resyncCursors.add(it) },
+            reconnectDelayMillis = { 0L },
+            scheduler = scheduler
+        )
+
+        feed.connect()
+        val (ws1, listener1) = transport.openedSockets[0]
+        listener1.onOpen(ws1, ok101Response())
+
+        // Disconnect, then fail twice before finally succeeding on socket #4.
+        listener1.onFailure(ws1, IOException("drop 1"), null)
+        assertTrue(scheduler.runNext())
+        val (ws2, listener2) = transport.openedSockets[1]
+        listener2.onFailure(ws2, IOException("drop 2"), errorResponse(503, "Unavailable"))
+
+        assertTrue(scheduler.runNext())
+        val (ws3, listener3) = transport.openedSockets[2]
+        listener3.onFailure(ws3, IOException("drop 3"), errorResponse(503, "Unavailable"))
+        assertTrue(resyncCursors.isEmpty())
+
+        assertTrue(scheduler.runNext())
+        val (ws4, listener4) = transport.openedSockets[3]
+        listener4.onOpen(ws4, ok101Response())
+        assertEquals(listOf(7L), resyncCursors)
+
+        // Reset cursor after daemon restart should also be reflected in subsequent reconnect URL.
+        feed.setCursor(1L)
+        assertEquals(1L, feed.lastCursor)
 
         feed.shutdown()
     }
@@ -240,14 +408,12 @@ class EventFeedSocketTest {
         val (ws1, listener1) = transport.openedSockets[0]
         listener1.onOpen(ws1, ok101Response())
 
-        // Calling connect() again cancels socket #1 and opens socket #2.
         feed.connect()
         assertTrue("Previous socket must be cancelled on reconnect", ws1.cancelled)
         assertEquals(2, transport.openedSockets.size)
         val (ws2, listener2) = transport.openedSockets[1]
         listener2.onOpen(ws2, ok101Response())
 
-        // Late failure/close from stale socket #1 must be completely ignored.
         listener1.onFailure(ws1, IOException("stale socket error"), null)
         listener1.onClosed(ws1, 1006, "stale")
 
@@ -255,7 +421,6 @@ class EventFeedSocketTest {
         assertTrue(details.isEmpty())
         assertEquals(0, scheduler.pendingCount())
 
-        // Disconnect cancels socket #2 and ignores subsequent callbacks.
         feed.disconnect()
         assertEquals(1000, ws2.closedCode)
         listener2.onClosed(ws2, 1000, "client_disconnect")
@@ -265,15 +430,17 @@ class EventFeedSocketTest {
     }
 
     @Test
-    fun malformedMessageRequestsResyncInsteadOfSilentlyDropping() {
+    fun malformedMessageLogsWarningAndRequestsResync() {
         val transport = ScriptedFeedTransport()
         val resyncCursors = mutableListOf<Long>()
+        val warnings = mutableListOf<String>()
         val feed = EventFeedSocket(
             feedTransport = transport,
             baseUrl = "https://gate.example.com",
             initialCursor = 9L,
             onEvent = {},
             onResyncRequested = { resyncCursors.add(it) },
+            onProtocolWarning = { warnings.add(it) },
             scheduler = ManualScheduledExecutor()
         )
 
@@ -283,6 +450,8 @@ class EventFeedSocketTest {
         listener1.onMessage(ws1, "{not-json")
 
         assertEquals(listOf(9L), resyncCursors)
+        assertEquals(1, warnings.size)
+        assertTrue(warnings[0].contains("Malformed WS frame"))
         feed.shutdown()
     }
 }

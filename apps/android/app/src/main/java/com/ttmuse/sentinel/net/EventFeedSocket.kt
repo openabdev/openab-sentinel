@@ -32,7 +32,8 @@ class OkHttpFeedTransport(
 
 /**
  * WebSocket event feed client for `/api/v1/events/stream?since=<cursor>`.
- * Tracks the highest seen event cursor for reconnect catch-up, handles
+ * Tracks the highest accepted event cursor (updated by the delivery path via
+ * [updateCursor] or reset on full snapshot reconcile via [setCursor]), handles
  * server `{"type":"resync",...}` notifications, and triggers catch-up on reconnect.
  */
 class EventFeedSocket(
@@ -44,6 +45,7 @@ class EventFeedSocket(
     private val onStateChange: (connected: Boolean) -> Unit = {},
     private val onTransportError: (Throwable) -> Unit = {},
     private val onDisconnectDetail: (detail: String) -> Unit = {},
+    private val onProtocolWarning: (warning: String) -> Unit = {},
     private val reconnectDelayMillis: (attempt: Int) -> Long = ::defaultReconnectDelayMillis,
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
 ) {
@@ -86,7 +88,7 @@ class EventFeedSocket(
     private val lock = Any()
 
     @Volatile
-    var lastCursor: Long = initialCursor
+    var lastCursor: Long = initialCursor.coerceAtLeast(0L)
         private set
 
     @Volatile
@@ -109,9 +111,25 @@ class EventFeedSocket(
         }
     }
 
+    /**
+     * Advances [lastCursor] monotonically. Call only AFTER the delivery path has
+     * accepted the event so a disconnect before UI dispatch cannot lose events.
+     */
     fun updateCursor(cursor: Long) {
-        if (cursor > lastCursor) {
-            lastCursor = cursor
+        synchronized(lock) {
+            if (cursor > lastCursor) {
+                lastCursor = cursor
+            }
+        }
+    }
+
+    /**
+     * Sets [lastCursor] directly (for full `status=pending` snapshot reconciliation
+     * after a daemon restart resets cursors).
+     */
+    fun setCursor(cursor: Long) {
+        synchronized(lock) {
+            lastCursor = cursor.coerceAtLeast(0L)
         }
     }
 
@@ -146,6 +164,7 @@ class EventFeedSocket(
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val shouldResync: Boolean
+                val resyncCursor: Long
                 synchronized(lock) {
                     if (stopped || gen != socketGeneration) return
                     reconnectAttempt = 0
@@ -153,28 +172,34 @@ class EventFeedSocket(
                     reconnectFuture = null
                     shouldResync = needsResyncOnOpen
                     needsResyncOnOpen = false
+                    resyncCursor = lastCursor
                 }
                 onStateChange(true)
                 if (shouldResync) {
-                    onResyncRequested(lastCursor)
+                    onResyncRequested(resyncCursor)
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                // Keep generation check, parse, and dispatch atomic with respect to
+                // generation changes so a superseded socket can never emit events or
+                // trigger resync (B4 F2). Do NOT advance lastCursor here: the delivery
+                // path calls updateCursor() only after accepting the event (B4 F1).
                 synchronized(lock) {
                     if (stopped || gen != socketGeneration) return
-                }
-                try {
-                    val obj = JSONObject(text)
-                    if (obj.optString("type") == "resync") {
+                    try {
+                        val obj = JSONObject(text)
+                        if (obj.optString("type") == "resync") {
+                            onResyncRequested(lastCursor)
+                            return
+                        }
+                        val event = GateEvent.fromJson(obj)
+                        onEvent(event)
+                    } catch (e: Exception) {
+                        val detail = e.message?.takeIf { it.isNotBlank() } ?: e::class.simpleName.orEmpty()
+                        onProtocolWarning("Malformed WS frame ignored; requesting resync ($detail)")
                         onResyncRequested(lastCursor)
-                        return
                     }
-                    val event = GateEvent.fromJson(obj)
-                    updateCursor(event.cursor)
-                    onEvent(event)
-                } catch (_: Exception) {
-                    onResyncRequested(lastCursor)
                 }
             }
 
