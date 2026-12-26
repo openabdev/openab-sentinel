@@ -800,7 +800,8 @@ final class AppState: ObservableObject {
                 "infra_ip_placeholder": 1
             ], escalated: false),
             risk: .orange,
-            expiry: Date().addingTimeInterval(3600)
+            expiry: Date().addingTimeInterval(3600),
+            visibility: "public"
         )
     }
 

@@ -43,20 +43,34 @@ pub fn extract_sentinel_reason(headers: &HeaderMap) -> Option<String> {
     sanitize_sentinel_reason(raw)
 }
 
-/// Returns `true` for Unicode `Cf` (format) and bidi control characters that should be stripped
-/// from untrusted human-facing card text (zero-width joiners/spaces, bidi overrides/isolates,
-/// BOM, soft hyphen, Arabic letter mark, etc.).
+/// Returns `true` for every Unicode General Category `Cf` (Format) character as of Unicode
+/// 15.0.0 (170 code points across 21 ranges, generated from Python `unicodedata.category == "Cf"`).
+/// Stripping all `Cf` code points prevents zero-width, bidi, and Unicode Tag smuggling in
+/// untrusted human-facing card text.
 fn is_unicode_format_char(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
             | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
             | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
             | '\u{FEFF}'
             | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
     )
 }
 
@@ -735,6 +749,24 @@ mod tests {
         // Only format/bidi chars -> None
         assert_eq!(
             sanitize_sentinel_reason("\u{200B}\u{202E}\u{FEFF}\u{2069}"),
+            None
+        );
+        // Unicode Tag characters (percent-encoded UTF-8)
+        assert_eq!(
+            sanitize_sentinel_reason("ok%F3%A0%81%94").as_deref(),
+            Some("ok")
+        );
+        assert_eq!(
+            sanitize_sentinel_reason("%F3%A0%81%94%F3%A0%81%A1"),
+            None
+        );
+        // Arabic number/sign format characters U+0600..=U+0605
+        assert_eq!(
+            sanitize_sentinel_reason("a\u{0600}\u{0601}\u{0602}\u{0603}\u{0604}\u{0605}b").as_deref(),
+            Some("ab")
+        );
+        assert_eq!(
+            sanitize_sentinel_reason("\u{0600}\u{0601}\u{0602}\u{0603}\u{0604}\u{0605}"),
             None
         );
     }

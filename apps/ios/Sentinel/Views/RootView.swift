@@ -500,7 +500,7 @@ private struct EventDetailStubView: View {
                                 Text("理由（agent 自述）")
                                     .font(.caption.bold())
                                     .foregroundStyle(.secondary)
-                                Text("「\(event.reason.trimmingCharacters(in: .whitespacesAndNewlines))」")
+                                Text(verbatim: "「\(event.reason.trimmingCharacters(in: .whitespacesAndNewlines))」")
                                     .font(.subheadline)
                             }
                         }

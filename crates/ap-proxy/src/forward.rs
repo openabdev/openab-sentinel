@@ -165,7 +165,7 @@ fn matches_pattern(name: &str, pattern: &str) -> bool {
 
 /// Build the outbound headers for a passthrough route (design 3.1, ordered algorithm).
 ///
-/// Removed: the caller-key header, every `x-ap-*` header, `x-sentinel-reason`, hop-by-hop headers, every header named
+/// Removed: the caller-key header, every `x-ap-*` header, every `x-sentinel-*` header, hop-by-hop headers, every header named
 /// by `Connection`, `Expect`, `Host`, the configured front headers, and every `AUTH_HEADERS`
 /// member except `authorization` and the route's `keep_auth_headers`. Everything else is kept,
 /// repeated values included. A declared `Content-Length` is put back, so the upstream request
@@ -184,7 +184,7 @@ pub fn passthrough_headers(inbound: &HeaderMap, route: &Route, pt: &Passthrough)
         let n = name.as_str();
         let drop = n == pt.caller_key_header
             || n.starts_with("x-ap-")
-            || n == crate::card_display::SENTINEL_REASON_HEADER
+            || n.starts_with("x-sentinel-")
             || n == "expect"
             || HOP_HEADERS.contains(&n)
             || nominated.iter().any(|c| c == n)
@@ -401,10 +401,12 @@ paths = ["/"]
                 ("authorization", "Bearer tok"),
                 ("x-sentinel-reason", "Fix CI timeout"),
                 ("X-Sentinel-Reason", "Duplicate reason"),
+                ("x-sentinel-foo", "arbitrary"),
                 ("content-type", "application/json"),
             ],
         );
         assert!(out.get("x-sentinel-reason").is_none());
+        assert!(out.get("x-sentinel-foo").is_none());
         assert_eq!(out.get("authorization").unwrap(), "Bearer tok");
         assert_eq!(out.get("content-type").unwrap(), "application/json");
     }
