@@ -224,7 +224,7 @@ pub fn build_card_display(
     let raw_action = format!("{method_upper} {clean_path}");
     let visibility = visibility_from_bool(repo_private);
     let enriched = enriched_title
-        .map(|t| sanitize_single_line(t, MAX_DISPLAY_TITLE_CHARS))
+        .map(sanitize_card_title)
         .filter(|t| !t.is_empty());
 
     let segs: Vec<&str> = clean_path
@@ -235,8 +235,7 @@ pub fn build_card_display(
 
     // GraphQL endpoint: POST /graphql
     if method_upper == "POST" && segs.as_slice() == ["graphql"] {
-        let json_body = body.and_then(|b| serde_json::from_slice::<Value>(b).ok());
-        if let Some((action, title)) = map_graphql_display(json_body.as_ref()) {
+        if let Some((action, title)) = map_graphql_display(body) {
             return CardDisplay {
                 action,
                 title,
@@ -266,14 +265,13 @@ pub fn build_card_display(
         let mapped = match (method_upper.as_str(), rest) {
             // --- Issues ---
             ("POST", ["issues"]) => {
-                let title = json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS)
-                    .unwrap_or_default();
+                let title = json_card_title_field(json_body.as_ref(), "title").unwrap_or_default();
                 Some(("開 issue".to_string(), title))
             }
             ("PATCH", ["issues", n]) => {
                 let title = enriched
                     .clone()
-                    .or_else(|| json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS))
+                    .or_else(|| json_card_title_field(json_body.as_ref(), "title"))
                     .unwrap_or_default();
                 Some((format!("改 issue #{n}"), title))
             }
@@ -365,27 +363,24 @@ pub fn build_card_display(
 
             // --- Milestones ---
             ("POST", ["milestones"]) => {
-                let title = json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS)
-                    .unwrap_or_default();
+                let title = json_card_title_field(json_body.as_ref(), "title").unwrap_or_default();
                 Some(("開 milestone".to_string(), title))
             }
             ("PATCH", ["milestones", n]) => {
-                let title = json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS)
-                    .unwrap_or_default();
+                let title = json_card_title_field(json_body.as_ref(), "title").unwrap_or_default();
                 Some((format!("改 milestone #{n}"), title))
             }
             ("DELETE", ["milestones", n]) => Some((format!("刪 milestone #{n}"), String::new())),
 
             // --- Pull Requests ---
             ("POST", ["pulls"]) => {
-                let title = json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS)
-                    .unwrap_or_default();
+                let title = json_card_title_field(json_body.as_ref(), "title").unwrap_or_default();
                 Some(("開 PR".to_string(), title))
             }
             ("PATCH", ["pulls", n]) => {
                 let title = enriched
                     .clone()
-                    .or_else(|| json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS))
+                    .or_else(|| json_card_title_field(json_body.as_ref(), "title"))
                     .unwrap_or_default();
                 Some((format!("改 PR #{n}"), title))
             }
@@ -410,9 +405,7 @@ pub fn build_card_display(
             }
 
             // --- PR Review Comments ---
-            ("POST", ["pulls", n, "comments"]) => {
-                Some((format!("開 PR #{n} 評論"), String::new()))
-            }
+            ("POST", ["pulls", n, "comments"]) => Some((format!("開 PR #{n} 評論"), String::new())),
             ("POST", ["pulls", n, "comments", id, "replies"]) => {
                 Some((format!("開 PR #{n} 評論 #{id} 回覆"), String::new()))
             }
@@ -467,11 +460,33 @@ pub fn build_card_display(
 
             // --- Contents ---
             ("PUT", ["contents", file_path @ ..]) if !file_path.is_empty() => {
-                let p = sanitize_single_line(&file_path.join("/"), MAX_REF_CHARS);
-                Some((format!("改 檔案 {p}"), String::new()))
+                let p =
+                    sanitize_single_line(&percent_decode_utf8(&file_path.join("/")), MAX_REF_CHARS);
+                match json_body.as_ref().and_then(|v| v.as_object()) {
+                    Some(obj) => {
+                        let has_sha = obj
+                            .get("sha")
+                            .and_then(|s| s.as_str())
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false);
+                        let verb = if has_sha { "改" } else { "開" };
+                        Some((format!("{verb} 檔案 {p}"), String::new()))
+                    }
+                    None => {
+                        return CardDisplay {
+                            action: "PUT contents".to_string(),
+                            title: String::new(),
+                            target,
+                            raw_action,
+                            visibility,
+                            mapped: false,
+                        };
+                    }
+                }
             }
             ("DELETE", ["contents", file_path @ ..]) if !file_path.is_empty() => {
-                let p = sanitize_single_line(&file_path.join("/"), MAX_REF_CHARS);
+                let p =
+                    sanitize_single_line(&percent_decode_utf8(&file_path.join("/")), MAX_REF_CHARS);
                 Some((format!("刪 檔案 {p}"), String::new()))
             }
 
@@ -490,14 +505,8 @@ pub fn build_card_display(
             // --- Repository ---
             ("PATCH", []) => Some((format!("改 repo {target}"), String::new())),
             ("DELETE", []) => Some((format!("刪 repo {target}"), String::new())),
-            // Generic DELETE any other /repos/{o}/{r}/... resource (excluding lock/dismissals/etc. ruled separately)
-            ("DELETE", ["issues", _, "lock"]) => None,
-            ("DELETE", [resource]) => Some((format!("刪 {resource}"), String::new())),
-            ("DELETE", other) => {
-                let ident = sanitize_single_line(other[other.len() - 1], MAX_REF_CHARS);
-                let resource = other[..other.len() - 1].join("/");
-                Some((format!("刪 {resource} {ident}"), String::new()))
-            }
+            // Unknown DELETE paths MUST fall through to `DELETE <resource_type>` (mapped: false)
+            // rather than fabricating a verb+noun title.
 
             // Operations that do not fit the closed 4-verb grammar (`開`/`改`/`刪`/`合併` for PR):
             // - PUT/DELETE /issues/{n}/lock
@@ -561,44 +570,54 @@ fn parse_resource_type(segs: &[&str]) -> String {
     sanitize_single_line(&percent_decode_utf8(chosen), MAX_REF_CHARS)
 }
 
-/// Map `POST /graphql` mutations that cleanly fit the closed 4-verb grammar.
-/// Other GraphQL mutations fall back to `POST graphql` pending Owner ruling.
-fn map_graphql_display(body: Option<&Value>) -> Option<(String, String)> {
-    let query = body?.get("query")?.as_str()?;
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
+/// Map `POST /graphql` mutations using `ap-core`'s AST-based GraphQL parser.
+///
+/// Only maps when the selected operation is a mutation containing **exact** single top-level
+/// field matching a known operation in the closed 4-verb grammar. Queries, subscriptions,
+/// unparseable documents, ambiguous `operationName`s, and batched multi-field mutations all
+/// return `None` and fall back to `POST graphql` (`mapped: false`).
+fn map_graphql_display(body: Option<&[u8]>) -> Option<(String, String)> {
+    let fields = ap_core::github::extract_graphql_mutation_fields(body?)?;
+    if fields.len() != 1 {
         return None;
     }
-    if trimmed.contains("mergePullRequest") {
-        Some(("合併 PR".to_string(), "GraphQL mergePullRequest".to_string()))
-    } else if trimmed.contains("createPullRequest") {
-        Some(("開 PR".to_string(), "GraphQL createPullRequest".to_string()))
-    } else if trimmed.contains("updatePullRequest") || trimmed.contains("closePullRequest") {
-        Some(("改 PR".to_string(), "GraphQL pullRequest".to_string()))
-    } else if trimmed.contains("createIssue") {
-        Some(("開 issue".to_string(), "GraphQL createIssue".to_string()))
-    } else if trimmed.contains("updateIssue") || trimmed.contains("closeIssue") {
-        Some(("改 issue".to_string(), "GraphQL issue".to_string()))
-    } else if trimmed.contains("addComment") {
-        Some(("開 評論".to_string(), "GraphQL addComment".to_string()))
-    } else if trimmed.contains("updateIssueComment") {
-        Some(("改 評論".to_string(), "GraphQL updateIssueComment".to_string()))
-    } else if trimmed.contains("deleteIssueComment") {
-        Some(("刪 評論".to_string(), "GraphQL deleteIssueComment".to_string()))
-    } else if trimmed.contains("addLabelsToLabelable") {
-        Some(("開 label".to_string(), "GraphQL addLabelsToLabelable".to_string()))
-    } else if trimmed.contains("removeLabelsFromLabelable") {
-        Some(("刪 label".to_string(), "GraphQL removeLabelsFromLabelable".to_string()))
-    } else if trimmed.contains("createRef") {
-        Some(("開 ref".to_string(), "GraphQL createRef".to_string()))
-    } else if trimmed.contains("updateRef") {
-        Some(("改 ref".to_string(), "GraphQL updateRef".to_string()))
-    } else if trimmed.contains("deleteRef") {
-        Some(("刪 ref".to_string(), "GraphQL deleteRef".to_string()))
-    } else if trimmed.contains("addPullRequestReview") {
-        Some(("開 review".to_string(), "GraphQL addPullRequestReview".to_string()))
-    } else {
-        None
+    let op = fields[0].as_str();
+    match op {
+        "mergePullRequest" => Some((
+            "合併 PR".to_string(),
+            "GraphQL mergePullRequest".to_string(),
+        )),
+        "createPullRequest" => Some(("開 PR".to_string(), "GraphQL createPullRequest".to_string())),
+        "updatePullRequest" => Some(("改 PR".to_string(), "GraphQL updatePullRequest".to_string())),
+        "closePullRequest" => Some(("改 PR".to_string(), "GraphQL closePullRequest".to_string())),
+        "createIssue" => Some(("開 issue".to_string(), "GraphQL createIssue".to_string())),
+        "updateIssue" => Some(("改 issue".to_string(), "GraphQL updateIssue".to_string())),
+        "closeIssue" => Some(("改 issue".to_string(), "GraphQL closeIssue".to_string())),
+        "addComment" => Some(("開 評論".to_string(), "GraphQL addComment".to_string())),
+        "updateIssueComment" => Some((
+            "改 評論".to_string(),
+            "GraphQL updateIssueComment".to_string(),
+        )),
+        "deleteIssueComment" => Some((
+            "刪 評論".to_string(),
+            "GraphQL deleteIssueComment".to_string(),
+        )),
+        "addLabelsToLabelable" => Some((
+            "開 label".to_string(),
+            "GraphQL addLabelsToLabelable".to_string(),
+        )),
+        "removeLabelsFromLabelable" => Some((
+            "刪 label".to_string(),
+            "GraphQL removeLabelsFromLabelable".to_string(),
+        )),
+        "createRef" => Some(("開 ref".to_string(), "GraphQL createRef".to_string())),
+        "updateRef" => Some(("改 ref".to_string(), "GraphQL updateRef".to_string())),
+        "deleteRef" => Some(("刪 ref".to_string(), "GraphQL deleteRef".to_string())),
+        "addPullRequestReview" => Some((
+            "開 review".to_string(),
+            "GraphQL addPullRequestReview".to_string(),
+        )),
+        _ => None,
     }
 }
 
@@ -639,9 +658,30 @@ fn json_str_field(body: Option<&Value>, key: &str, max_chars: usize) -> Option<S
         .filter(|s| !s.is_empty())
 }
 
+/// Sanitize an untrusted card title (body-supplied or enriched) uniformly:
+/// strips Unicode format/bidi/zero-width (`Cf`) characters, collapses control chars/whitespace,
+/// caps length at [`MAX_DISPLAY_TITLE_CHARS`], and drops banned vague strings.
+pub fn sanitize_card_title(input: &str) -> String {
+    let sanitized = sanitize_single_line(input, MAX_DISPLAY_TITLE_CHARS);
+    if BANNED_VAGUE_TITLES.iter().any(|b| sanitized.contains(b)) {
+        String::new()
+    } else {
+        sanitized
+    }
+}
+
+fn json_card_title_field(body: Option<&Value>, key: &str) -> Option<String> {
+    body?
+        .get(key)?
+        .as_str()
+        .map(sanitize_card_title)
+        .filter(|s| !s.is_empty())
+}
+
 fn sanitize_single_line(input: &str, max_chars: usize) -> String {
     let collapsed = input
         .chars()
+        .filter(|&c| !is_unicode_format_char(c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>();
     let normalized = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1005,7 +1045,29 @@ mod tests {
         assert_eq!(approve.action, "開 PR #9 review");
         assert_eq!(approve.title, "APPROVE");
 
-        let put_file = build_card_display(
+        let create_file = build_card_display(
+            "PUT",
+            "/repos/org/demo-repo/contents/docs/guide.md",
+            Some(br#"{"message":"add guide","content":"aGVsbG8="}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(create_file.mapped);
+        assert_eq!(create_file.action, "開 檔案 docs/guide.md");
+
+        let update_file = build_card_display(
+            "PUT",
+            "/repos/org/demo-repo/contents/docs/guide.md",
+            Some(br#"{"message":"update guide","content":"aGVsbG8=","sha":"abc123"}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(update_file.mapped);
+        assert_eq!(update_file.action, "改 檔案 docs/guide.md");
+
+        let bodyless_put_file = build_card_display(
             "PUT",
             "/repos/org/demo-repo/contents/docs/guide.md",
             None,
@@ -1013,8 +1075,8 @@ mod tests {
             None,
             None,
         );
-        assert!(put_file.mapped);
-        assert_eq!(put_file.action, "改 檔案 docs/guide.md");
+        assert!(!bodyless_put_file.mapped);
+        assert_eq!(bodyless_put_file.action, "PUT contents");
 
         let rel = build_card_display(
             "POST",
@@ -1039,14 +1101,8 @@ mod tests {
         assert_eq!(gql_merge.action, "合併 PR");
         assert_eq!(gql_merge.title, "GraphQL mergePullRequest");
 
-        let gql_unknown = build_card_display(
-            "POST",
-            "/graphql",
-            None,
-            "api.example.test",
-            None,
-            None,
-        );
+        let gql_unknown =
+            build_card_display("POST", "/graphql", None, "api.example.test", None, None);
         assert!(!gql_unknown.mapped);
         assert_eq!(gql_unknown.action, "POST graphql");
     }
@@ -1055,17 +1111,40 @@ mod tests {
     fn non_closed_grammar_ops_fall_back_to_method_and_resource_for_owner_ruling() {
         let cases = [
             ("PUT", "/repos/org/demo-repo/issues/1/lock", "PUT lock"),
-            ("DELETE", "/repos/org/demo-repo/issues/1/lock", "DELETE lock"),
-            ("POST", "/repos/org/demo-repo/pulls/1/reviews/2/events", "POST events"),
-            ("PUT", "/repos/org/demo-repo/pulls/1/reviews/2/dismissals", "PUT dismissals"),
-            ("POST", "/repos/org/demo-repo/branches/main/rename", "POST rename"),
+            (
+                "DELETE",
+                "/repos/org/demo-repo/issues/1/lock",
+                "DELETE lock",
+            ),
+            (
+                "POST",
+                "/repos/org/demo-repo/pulls/1/reviews/2/events",
+                "POST events",
+            ),
+            (
+                "PUT",
+                "/repos/org/demo-repo/pulls/1/reviews/2/dismissals",
+                "PUT dismissals",
+            ),
+            (
+                "POST",
+                "/repos/org/demo-repo/branches/main/rename",
+                "POST rename",
+            ),
             ("POST", "/repos/org/demo-repo/merges", "POST merges"),
             ("POST", "/repos/org/demo-repo/dispatches", "POST dispatches"),
-            ("POST", "/repos/org/demo-repo/actions/workflows/ci.yml/dispatches", "POST dispatches"),
+            (
+                "POST",
+                "/repos/org/demo-repo/actions/workflows/ci.yml/dispatches",
+                "POST dispatches",
+            ),
         ];
         for (method, path, expected) in cases {
             let d = build_card_display(method, path, None, "api.example.test", None, None);
-            assert!(!d.mapped, "{method} {path} should stay unmapped pending owner verb ruling");
+            assert!(
+                !d.mapped,
+                "{method} {path} should stay unmapped pending owner verb ruling"
+            );
             assert_eq!(d.action, expected);
             assert_eq!(d.target, "org/demo-repo");
             assert_not_vague(&d.action);
@@ -1104,14 +1183,7 @@ mod tests {
         assert_eq!(other.target, "service.example.test");
         assert_not_vague(&other.action);
 
-        let root = build_card_display(
-            "POST",
-            "/",
-            None,
-            "service.example.test",
-            None,
-            None,
-        );
+        let root = build_card_display("POST", "/", None, "service.example.test", None, None);
         assert!(!root.mapped);
         assert_eq!(root.action, "POST resource");
         assert_not_vague(&root.action);
@@ -1120,7 +1192,11 @@ mod tests {
     #[test]
     fn lint_guard_closed_grammar_and_no_banned_vague_titles() {
         let cases: &[(&str, &str, Option<&[u8]>)] = &[
-            ("POST", "/repos/org/demo-repo/issues", Some(br#"{"title":"T"}"#)),
+            (
+                "POST",
+                "/repos/org/demo-repo/issues",
+                Some(br#"{"title":"T"}"#),
+            ),
             ("PATCH", "/repos/org/demo-repo/issues/1", None),
             ("DELETE", "/repos/org/demo-repo/issues/1", None),
             ("PUT", "/repos/org/demo-repo/issues/1/lock", None),
@@ -1128,19 +1204,39 @@ mod tests {
             ("POST", "/repos/org/demo-repo/issues/1/comments", None),
             ("PATCH", "/repos/org/demo-repo/issues/comments/2", None),
             ("DELETE", "/repos/org/demo-repo/issues/comments/2", None),
-            ("POST", "/repos/org/demo-repo/issues/1/labels", Some(br#"["bug"]"#)),
-            ("PUT", "/repos/org/demo-repo/issues/1/labels", Some(br#"["docs"]"#)),
+            (
+                "POST",
+                "/repos/org/demo-repo/issues/1/labels",
+                Some(br#"["bug"]"#),
+            ),
+            (
+                "PUT",
+                "/repos/org/demo-repo/issues/1/labels",
+                Some(br#"["docs"]"#),
+            ),
             ("DELETE", "/repos/org/demo-repo/issues/1/labels/bug", None),
             ("DELETE", "/repos/org/demo-repo/issues/1/labels", None),
             ("POST", "/repos/org/demo-repo/issues/1/assignees", None),
             ("DELETE", "/repos/org/demo-repo/issues/1/assignees", None),
             ("POST", "/repos/org/demo-repo/issues/1/reactions", None),
             ("DELETE", "/repos/org/demo-repo/issues/1/reactions/9", None),
-            ("POST", "/repos/org/demo-repo/issues/comments/2/reactions", None),
-            ("DELETE", "/repos/org/demo-repo/issues/comments/2/reactions/9", None),
+            (
+                "POST",
+                "/repos/org/demo-repo/issues/comments/2/reactions",
+                None,
+            ),
+            (
+                "DELETE",
+                "/repos/org/demo-repo/issues/comments/2/reactions/9",
+                None,
+            ),
             ("POST", "/repos/org/demo-repo/issues/1/sub_issues", None),
             ("DELETE", "/repos/org/demo-repo/issues/1/sub_issue", None),
-            ("POST", "/repos/org/demo-repo/labels", Some(br#"{"name":"x"}"#)),
+            (
+                "POST",
+                "/repos/org/demo-repo/labels",
+                Some(br#"{"name":"x"}"#),
+            ),
             ("PATCH", "/repos/org/demo-repo/labels/x", None),
             ("DELETE", "/repos/org/demo-repo/labels/x", None),
             ("POST", "/repos/org/demo-repo/milestones", None),
@@ -1152,33 +1248,69 @@ mod tests {
             ("PUT", "/repos/org/demo-repo/pulls/4/update-branch", None),
             ("POST", "/repos/org/demo-repo/pulls/4/reviews", None),
             ("PUT", "/repos/org/demo-repo/pulls/4/reviews/5", None),
-            ("POST", "/repos/org/demo-repo/pulls/4/reviews/5/events", None),
-            ("PUT", "/repos/org/demo-repo/pulls/4/reviews/5/dismissals", None),
+            (
+                "POST",
+                "/repos/org/demo-repo/pulls/4/reviews/5/events",
+                None,
+            ),
+            (
+                "PUT",
+                "/repos/org/demo-repo/pulls/4/reviews/5/dismissals",
+                None,
+            ),
             ("DELETE", "/repos/org/demo-repo/pulls/4/reviews/5", None),
             ("POST", "/repos/org/demo-repo/pulls/4/comments", None),
-            ("POST", "/repos/org/demo-repo/pulls/4/comments/6/replies", None),
+            (
+                "POST",
+                "/repos/org/demo-repo/pulls/4/comments/6/replies",
+                None,
+            ),
             ("PATCH", "/repos/org/demo-repo/pulls/comments/6", None),
             ("DELETE", "/repos/org/demo-repo/pulls/comments/6", None),
-            ("POST", "/repos/org/demo-repo/pulls/4/requested_reviewers", None),
-            ("DELETE", "/repos/org/demo-repo/pulls/4/requested_reviewers", None),
+            (
+                "POST",
+                "/repos/org/demo-repo/pulls/4/requested_reviewers",
+                None,
+            ),
+            (
+                "DELETE",
+                "/repos/org/demo-repo/pulls/4/requested_reviewers",
+                None,
+            ),
             ("POST", "/repos/org/demo-repo/merges", None),
             ("POST", "/repos/org/demo-repo/git/refs", None),
             ("PATCH", "/repos/org/demo-repo/git/refs/heads/main", None),
             ("DELETE", "/repos/org/demo-repo/git/refs/heads/main", None),
             ("POST", "/repos/org/demo-repo/branches/main/rename", None),
             ("PUT", "/repos/org/demo-repo/branches/main/protection", None),
-            ("DELETE", "/repos/org/demo-repo/branches/main/protection", None),
+            (
+                "DELETE",
+                "/repos/org/demo-repo/branches/main/protection",
+                None,
+            ),
             ("PUT", "/repos/org/demo-repo/contents/README.md", None),
             ("DELETE", "/repos/org/demo-repo/contents/README.md", None),
             ("POST", "/repos/org/demo-repo/releases", None),
             ("PATCH", "/repos/org/demo-repo/releases/7", None),
             ("DELETE", "/repos/org/demo-repo/releases/7", None),
             ("POST", "/repos/org/demo-repo/dispatches", None),
-            ("POST", "/repos/org/demo-repo/actions/workflows/ci.yml/dispatches", None),
+            (
+                "POST",
+                "/repos/org/demo-repo/actions/workflows/ci.yml/dispatches",
+                None,
+            ),
             ("PATCH", "/repos/org/demo-repo", None),
             ("DELETE", "/repos/org/demo-repo", None),
-            ("POST", "/graphql", Some(br#"{"query":"mutation { mergePullRequest(input:{}) { id } }"}"#)),
-            ("POST", "/graphql", Some(br#"{"query":"mutation { createIssue(input:{}) { id } }"}"#)),
+            (
+                "POST",
+                "/graphql",
+                Some(br#"{"query":"mutation { mergePullRequest(input:{}) { id } }"}"#),
+            ),
+            (
+                "POST",
+                "/graphql",
+                Some(br#"{"query":"mutation { createIssue(input:{}) { id } }"}"#),
+            ),
             ("POST", "/graphql", None),
             ("POST", "/repos/org/demo-repo/unknown-resource/123", None),
             ("PUT", "/custom/endpoint", None),
@@ -1205,6 +1337,122 @@ mod tests {
                 assert_eq!(d.target, "org/demo-repo");
             }
         }
+    }
+
+    #[test]
+    fn graphql_ast_rejects_queries_comments_batches_and_preserves_close_and_comment_edit() {
+        // Read-only query mentioning mergePullRequest in comment/string literal must NOT map to 合併 PR.
+        let spoofed_query =
+            br#"{"query":"query { # mergePullRequest\n node(id:\"mergePullRequest\") { id } }"}"#;
+        let q = build_card_display(
+            "POST",
+            "/graphql",
+            Some(spoofed_query),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(!q.mapped);
+        assert_eq!(q.action, "POST graphql");
+
+        // Multi-mutation batched document must NOT report only the first mutation.
+        let batched = br#"{"query":"mutation { createIssue(input:{}) { clientMutationId } mergePullRequest(input:{}) { clientMutationId } }"}"#;
+        let b = build_card_display(
+            "POST",
+            "/graphql",
+            Some(batched),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(!b.mapped);
+        assert_eq!(b.action, "POST graphql");
+
+        // closePullRequest / closeIssue preserve concrete operation name in title.
+        let close_pr = br#"{"query":"mutation { closePullRequest(input:{pullRequestId:\"PR_1\"}) { clientMutationId } }"}"#;
+        let cp = build_card_display(
+            "POST",
+            "/graphql",
+            Some(close_pr),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(cp.mapped);
+        assert_eq!(cp.action, "改 PR");
+        assert_eq!(cp.title, "GraphQL closePullRequest");
+
+        let close_issue =
+            br#"{"query":"mutation { closeIssue(input:{issueId:\"I_1\"}) { clientMutationId } }"}"#;
+        let ci = build_card_display(
+            "POST",
+            "/graphql",
+            Some(close_issue),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(ci.mapped);
+        assert_eq!(ci.action, "改 issue");
+        assert_eq!(ci.title, "GraphQL closeIssue");
+
+        // updateIssueComment must NOT be shadowed by updateIssue.
+        let upd_comment = br#"{"query":"mutation { updateIssueComment(input:{id:\"IC_1\",body:\"x\"}) { clientMutationId } }"}"#;
+        let uc = build_card_display(
+            "POST",
+            "/graphql",
+            Some(upd_comment),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(uc.mapped);
+        assert_eq!(uc.action, "改 評論");
+        assert_eq!(uc.title, "GraphQL updateIssueComment");
+    }
+
+    #[test]
+    fn unknown_delete_paths_fall_back_unmapped() {
+        let d = build_card_display(
+            "DELETE",
+            "/repos/org/demo-repo/deployments/42",
+            None,
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(!d.mapped);
+        assert_eq!(d.action, "DELETE deployments");
+        assert_eq!(d.target, "org/demo-repo");
+    }
+
+    #[test]
+    fn sanitizes_cf_bidi_and_drops_banned_titles_on_card_face() {
+        // Banned title in request body is dropped.
+        let d = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/issues",
+            Some("{\"title\":\"調整設定\"}".as_bytes()),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert_eq!(d.action, "開 issue");
+        assert_eq!(d.title, "");
+
+        // Cf/bidi/zero-width + newline in enriched title and labels are stripped.
+        let enriched = build_card_display(
+            "PUT",
+            "/repos/org/demo-repo/pulls/5/merge",
+            None,
+            "api.example.test",
+            Some("Fix\u{200B}login\u{202E}\nbug"),
+            None,
+        );
+        assert_eq!(enriched.title, "Fixlogin bug");
+
+        assert_eq!(sanitize_card_title("更新資源"), "");
+        assert_eq!(sanitize_card_title("ok\u{FEFF}\u{2066}title"), "oktitle");
     }
 
     #[test]
@@ -1286,7 +1534,10 @@ mod tests {
     #[test]
     fn sentinel_reason_strips_unicode_format_and_bidi_chars() {
         let raw = "abc\u{200B}def\u{202E}ghi\u{2066}jkl\u{FEFF}\u{00AD}\u{061C}mno";
-        assert_eq!(sanitize_sentinel_reason(raw).as_deref(), Some("abcdefghijklmno"));
+        assert_eq!(
+            sanitize_sentinel_reason(raw).as_deref(),
+            Some("abcdefghijklmno")
+        );
         // Only format/bidi chars -> None
         assert_eq!(
             sanitize_sentinel_reason("\u{200B}\u{202E}\u{FEFF}\u{2069}"),
@@ -1297,13 +1548,11 @@ mod tests {
             sanitize_sentinel_reason("ok%F3%A0%81%94").as_deref(),
             Some("ok")
         );
-        assert_eq!(
-            sanitize_sentinel_reason("%F3%A0%81%94%F3%A0%81%A1"),
-            None
-        );
+        assert_eq!(sanitize_sentinel_reason("%F3%A0%81%94%F3%A0%81%A1"), None);
         // Arabic number/sign format characters U+0600..=U+0605
         assert_eq!(
-            sanitize_sentinel_reason("a\u{0600}\u{0601}\u{0602}\u{0603}\u{0604}\u{0605}b").as_deref(),
+            sanitize_sentinel_reason("a\u{0600}\u{0601}\u{0602}\u{0603}\u{0604}\u{0605}b")
+                .as_deref(),
             Some("ab")
         );
         assert_eq!(
@@ -1334,14 +1583,8 @@ mod tests {
     #[test]
     fn sentinel_reason_duplicate_headers_uses_first_value() {
         let mut headers = HeaderMap::new();
-        headers.append(
-            SENTINEL_REASON_HEADER,
-            "first reason".parse().unwrap(),
-        );
-        headers.append(
-            SENTINEL_REASON_HEADER,
-            "second reason".parse().unwrap(),
-        );
+        headers.append(SENTINEL_REASON_HEADER, "first reason".parse().unwrap());
+        headers.append(SENTINEL_REASON_HEADER, "second reason".parse().unwrap());
         assert_eq!(
             extract_sentinel_reason(&headers).as_deref(),
             Some("first reason")
@@ -1364,7 +1607,10 @@ mod tests {
             sanitize_github_login("demo-bot-login").as_deref(),
             Some("demo-bot-login")
         );
-        assert_eq!(sanitize_github_login("  OctoCat1  ").as_deref(), Some("OctoCat1"));
+        assert_eq!(
+            sanitize_github_login("  OctoCat1  ").as_deref(),
+            Some("OctoCat1")
+        );
         assert_eq!(sanitize_github_login(""), None);
         assert_eq!(sanitize_github_login("   "), None);
         assert_eq!(sanitize_github_login("-bad"), None);
@@ -1372,7 +1618,10 @@ mod tests {
         assert_eq!(sanitize_github_login("user@example.test"), None);
         assert_eq!(sanitize_github_login("bad login"), None);
         assert_eq!(sanitize_github_login("bad/login"), None);
-        assert_eq!(sanitize_github_login(&"a".repeat(39)).as_deref(), Some("a".repeat(39).as_str()));
+        assert_eq!(
+            sanitize_github_login(&"a".repeat(39)).as_deref(),
+            Some("a".repeat(39).as_str())
+        );
         assert_eq!(sanitize_github_login(&"a".repeat(40)), None);
     }
 }

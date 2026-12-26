@@ -462,6 +462,78 @@ fn classify_graphql_request(body: Option<&[u8]>) -> GitHubAction {
     }
 }
 
+/// Inspect a GraphQL HTTP JSON body using the AST parser and return the top-level
+/// field names of the selected mutation operation (using the same selection rules as
+/// `classify_graphql`).
+///
+/// Returns `None` if the body is not valid JSON, lacks a parseable `query`, has an
+/// ambiguous or mismatched `operationName`, is a query/subscription, or fails fragment
+/// expansion. Callers must treat a returned `Vec` with `len() != 1` as a multi-operation
+/// (batched) mutation and avoid summarizing it as just one field.
+pub fn extract_graphql_mutation_fields(body: &[u8]) -> Option<Vec<String>> {
+    let val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let query_str = val.get("query").and_then(|q| q.as_str())?;
+    let op_name = val.get("operationName").and_then(|v| v.as_str());
+
+    let doc = parse_query::<&str>(query_str).ok()?;
+    let mut ops = Vec::new();
+    let mut fragments = HashMap::new();
+    for def in &doc.definitions {
+        match def {
+            Definition::Operation(op) => ops.push(op),
+            Definition::Fragment(frag) => {
+                fragments.insert(frag.name, frag);
+            }
+        }
+    }
+    if ops.is_empty() {
+        return None;
+    }
+
+    let op = if ops.len() == 1 {
+        let single = ops[0];
+        if let Some(requested) = op_name {
+            if let Some(actual) = operation_name_of(single) {
+                if actual != requested {
+                    return None;
+                }
+            }
+        }
+        single
+    } else {
+        let requested = op_name?;
+        let mut matched = ops
+            .into_iter()
+            .filter(|o| operation_name_of(o) == Some(requested));
+        let first = matched.next()?;
+        if matched.next().is_some() {
+            return None;
+        }
+        first
+    };
+
+    match op {
+        OperationDefinition::Mutation(m) => {
+            let mut fields = Vec::new();
+            let mut visited = HashSet::new();
+            if expand_selection_set(&m.selection_set, &fragments, &mut visited, &mut fields)
+                .is_err()
+            {
+                return None;
+            }
+            Some(
+                fields
+                    .into_iter()
+                    .map(|(name, _)| name.to_string())
+                    .collect(),
+            )
+        }
+        OperationDefinition::Query(_)
+        | OperationDefinition::SelectionSet(_)
+        | OperationDefinition::Subscription(_) => None,
+    }
+}
+
 /// Normalized CI state across both GitHub REST and GraphQL enrichment paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]

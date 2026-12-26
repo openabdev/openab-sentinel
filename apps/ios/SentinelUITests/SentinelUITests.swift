@@ -76,9 +76,9 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(webView.staticTexts["Sentinel Gate"].firstMatch.waitForExistence(timeout: 5), "Top bar should show 'Sentinel Gate'")
         XCTAssertTrue(webView.staticTexts["ttmuse"].firstMatch.exists, "Caller username should be visible in top bar")
 
-        // 2. Oversized action headline (uppercased, appears once)
-        let headline = webView.staticTexts["開 ISSUE"].firstMatch
-        XCTAssertTrue(headline.exists, "Oversized action headline '開 ISSUE' should be visible")
+        // 2. Oversized action headline (preserves exact case, appears once)
+        let headline = webView.staticTexts["開 issue"].firstMatch
+        XCTAssertTrue(headline.exists, "Oversized action headline '開 issue' should be visible")
 
         // 3. Target repo + visibility line
         let repoPredicate = NSPredicate(format: "label CONTAINS 'openab' AND label CONTAINS '公開 repo'")

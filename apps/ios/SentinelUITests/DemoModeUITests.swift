@@ -69,7 +69,7 @@ final class DemoModeUITests: XCTestCase {
         detailReject.tap()
 
         // Card 4: non-merge action (issue creation)
-        XCTAssertTrue(webView.staticTexts["開 ISSUE"].firstMatch.waitForExistence(timeout: 6), "Non-merge issue creation card should appear")
+        XCTAssertTrue(webView.staticTexts["開 issue"].firstMatch.waitForExistence(timeout: 6), "Non-merge issue creation card should appear")
 
         // Check local Demo decision history
         openDrawerAndSelect("drawerItem_history")
@@ -114,7 +114,7 @@ final class DemoModeUITests: XCTestCase {
         detailApprove.tap()
 
         // Sheet dismisses and non-merge card appears
-        XCTAssertTrue(webView.staticTexts["開 ISSUE"].firstMatch.waitForExistence(timeout: 6), "Non-merge card should appear after approving red card in detail view")
+        XCTAssertTrue(webView.staticTexts["開 issue"].firstMatch.waitForExistence(timeout: 6), "Non-merge card should appear after approving red card in detail view")
 
         // Verify History recorded approve for evt_demo_003
         openDrawerAndSelect("drawerItem_history")
