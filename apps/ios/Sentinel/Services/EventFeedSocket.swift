@@ -4,10 +4,15 @@ import os
 /// Abstracts an active WebSocket connection so tests can drive callbacks deterministically
 /// without opening real network sockets.
 protocol EventFeedWebSocketHandle: AnyObject {
+    var httpStatusCode: Int? { get }
     func resume()
     func sendPing(pongReceiveHandler: @escaping (Error?) -> Void)
     func receive(completionHandler: @escaping (Result<URLSessionWebSocketTask.Message, Error>) -> Void)
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
+}
+
+extension EventFeedWebSocketHandle {
+    var httpStatusCode: Int? { nil }
 }
 
 /// Callbacks delivered by an `EventFeedTransport` implementation.
@@ -34,6 +39,10 @@ private final class URLSessionWebSocketHandle: EventFeedWebSocketHandle {
         self.task = task
     }
 
+    var httpStatusCode: Int? {
+        (task.response as? HTTPURLResponse)?.statusCode
+    }
+
     func resume() { task.resume() }
 
     func sendPing(pongReceiveHandler: @escaping (Error?) -> Void) {
@@ -50,7 +59,7 @@ private final class URLSessionWebSocketHandle: EventFeedWebSocketHandle {
 }
 
 private final class WebSocketDelegateRouter: NSObject, URLSessionWebSocketDelegate, URLSessionTaskDelegate {
-    private let lock = NSRecursiveLock()
+    private let lock = NSLock()
     private var listeners: [Int: EventFeedSocketListener] = [:]
 
     func register(taskIdentifier: Int, listener: EventFeedSocketListener) {
@@ -161,7 +170,7 @@ final class EventFeedSocket {
     private let decoder: JSONDecoder
     private let scheduleWork: (_ delay: TimeInterval, _ work: @escaping () -> Void) -> DispatchWorkItem
 
-    private let lock = NSLock()
+    private let lock = NSRecursiveLock()
     private var _lastCursor: Int64
     private var _bearerToken: String?
     private var stopped = false
@@ -427,7 +436,7 @@ final class EventFeedSocket {
                     self.receiveNext(handle: handle, generation: generation)
                 }
             case .failure(let error):
-                self.handleFailure(error: error, httpStatusCode: nil, generation: generation)
+                self.handleFailure(error: error, httpStatusCode: handle.httpStatusCode, generation: generation)
             }
         }
     }

@@ -877,11 +877,7 @@ final class AppState: ObservableObject {
             identityStatus.ownerPresencePasskeyEnrolled = true
             lastAuthMethod = "Passkey + Face ID"
             isAuthenticated = true
-            if let eventSocket {
-                eventSocket.updateBearerToken(session.sessionToken, reconnect: true)
-            } else {
-                connectEventFeedIfNeeded()
-            }
+            bootstrapForegroundFeedIfNeeded()
             setStatusBanner("已透過 Passkey 驗證機主在場（短效 Session 已啟用）", isError: false)
         } catch let error as PasskeyError {
             handlePasskeyError(error)
@@ -1051,7 +1047,7 @@ final class AppState: ObservableObject {
             liveFeedState.reset(endpoint: trimmedEndpoint, epoch: capturedGeneration, initialCursor: 0)
         }
 
-        var createdSocket: EventFeedSocket?
+        weak var weakSocket: EventFeedSocket?
         let socket = EventFeedSocket(
             feedTransport: wsTransportFactory(),
             baseUrl: trimmedEndpoint,
@@ -1063,6 +1059,7 @@ final class AppState: ObservableObject {
                     guard let self,
                           !self.isDemoMode,
                           self.profileGeneration == capturedGeneration,
+                          let createdSocket = weakSocket,
                           let activeSocket = self.eventSocket,
                           activeSocket === createdSocket,
                           activeSocket.isCurrentGeneration(socketGen) else {
@@ -1073,12 +1070,25 @@ final class AppState: ObservableObject {
             },
             onResyncRequested: { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    await self?.refreshPendingEvents()
+                    guard let self,
+                          !self.isDemoMode,
+                          self.profileGeneration == capturedGeneration,
+                          let createdSocket = weakSocket,
+                          self.eventSocket === createdSocket else {
+                        return
+                    }
+                    await self.refreshPendingEvents()
                 }
             },
             onStateChange: { [weak self] connected in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.isDemoMode, self.profileGeneration == capturedGeneration else { return }
+                    guard let self,
+                          !self.isDemoMode,
+                          self.profileGeneration == capturedGeneration,
+                          let createdSocket = weakSocket,
+                          self.eventSocket === createdSocket else {
+                        return
+                    }
                     self.wsConnected = connected
                     if connected {
                         self.wsDisconnectDetail = nil
@@ -1087,18 +1097,30 @@ final class AppState: ObservableObject {
             },
             onDisconnectDetail: { [weak self] detail in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.isDemoMode, self.profileGeneration == capturedGeneration else { return }
+                    guard let self,
+                          !self.isDemoMode,
+                          self.profileGeneration == capturedGeneration,
+                          let createdSocket = weakSocket,
+                          self.eventSocket === createdSocket else {
+                        return
+                    }
                     self.wsDisconnectDetail = detail
                 }
             },
             onSessionExpired: { [weak self] in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.isDemoMode, self.profileGeneration == capturedGeneration else { return }
+                    guard let self,
+                          !self.isDemoMode,
+                          self.profileGeneration == capturedGeneration,
+                          let createdSocket = weakSocket,
+                          self.eventSocket === createdSocket else {
+                        return
+                    }
                     self.handleFeedSessionExpired()
                 }
             }
         )
-        createdSocket = socket
+        weakSocket = socket
         eventSocket = socket
         eventSocketEndpoint = trimmedEndpoint
         socket.connect()

@@ -57,7 +57,13 @@ struct GateEvent: Codable, Equatable, Identifiable {
         self.bodyRef = try container.decodeIfPresent(String.self, forKey: .bodyRef)
         self.scan = try container.decodeIfPresent(ScanSummary.self, forKey: .scan) ?? ScanSummary()
         if let rawRisk = try container.decodeIfPresent(String.self, forKey: .risk) {
-            self.risk = RiskLevel(rawValue: rawRisk.lowercased()) ?? .none
+            let normalized = rawRisk.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if normalized.isEmpty {
+                self.risk = .none
+            } else {
+                // Fail-closed: unknown non-empty risk strings lock the card and require Face ID.
+                self.risk = RiskLevel(rawValue: normalized) ?? .red
+            }
         } else {
             self.risk = .none
         }

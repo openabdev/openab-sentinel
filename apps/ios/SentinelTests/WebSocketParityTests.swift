@@ -589,7 +589,7 @@ final class WebSocketParityTests: XCTestCase {
         XCTAssertEqual(event.id, "evt-future")
         XCTAssertEqual(event.cursor, 77)
         XCTAssertEqual(event.status, .pending)
-        XCTAssertEqual(event.risk, .none)
+        XCTAssertEqual(event.risk, .red)
     }
 
     @MainActor
@@ -730,5 +730,92 @@ final class WebSocketParityTests: XCTestCase {
             Set(["evt-snap", "evt-live-mid-flight"])
         )
         XCTAssertEqual(appState.liveFeedState.highestCursor, 25)
+    }
+
+    // MARK: - Round 2 Delta Fixes
+
+    func testOnEventSynchronouslyCallingUpdateCursorDoesNotDeadlock() {
+        let transport = FakeFeedTransport()
+        let completed = expectation(description: "sync callback did not deadlock")
+        var receivedIds: [String] = []
+        var socketRef: EventFeedSocket?
+
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: sampleEndpoint,
+            initialCursor: 0,
+            pingInterval: 0,
+            onEvent: { evt in
+                receivedIds.append(evt.id)
+                // Re-enters EventFeedSocket.lock synchronously; plain NSLock would deadlock here.
+                socketRef?.updateCursor(evt.cursor)
+                completed.fulfill()
+            },
+            onResyncRequested: { _ in },
+            scheduleWork: { _, _ in DispatchWorkItem {} }
+        )
+        socketRef = socket
+
+        socket.connect()
+        let frame = #"{"id":"evt-reentrant","cursor":42,"caller":"a","target":"b","action":"run","title":"T","reason":"R","scan":{"hits":{},"escalated":false},"risk":"none","expiry":"2026-12-26T12:00:00Z","status":"pending"}"#
+        DispatchQueue.global(qos: .userInitiated).async {
+            transport.opened[0].listener.onMessage(frame)
+        }
+
+        wait(for: [completed], timeout: 2.0)
+        XCTAssertEqual(receivedIds, ["evt-reentrant"])
+        XCTAssertEqual(socket.lastCursor, 42)
+    }
+
+    @MainActor
+    func testStaleSocketSessionExpiredDoesNotClearActiveSession() async {
+        let suiteName = "sentinel.ws.staleexp.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let passkeyStore = InMemoryPasskeySessionStore()
+        passkeyStore.storedCredentialId = "cred-01"
+        passkeyStore.storedSession = PasskeySession(
+            sessionToken: "sess_active_new",
+            expiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)),
+            ttlSecs: 3600,
+            deviceId: "dev-test-01",
+            rpId: "gate.example.com"
+        )
+
+        let transport = FakeFeedTransport()
+        let appState = AppState(
+            passkeySessionStore: passkeyStore,
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: StubGateClient(),
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+        appState.isAuthenticated = true
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+        let oldSocket = transport.opened[0]
+
+        // Switch endpoint -> old socket is disconnected and replaced by a new socket.
+        appState.endpoint = "https://gate-new.example.com"
+        XCTAssertEqual(transport.opened.count, 2)
+        let activeSocket = appState.eventSocket
+        XCTAssertNotNil(activeSocket)
+
+        // Delayed session_expired from the old socket must NOT wipe the active session or socket.
+        oldSocket.listener.onClosed(1008, "session_expired")
+        await Task.yield()
+        await Task.yield()
+
+        XCTAssertNotNil(appState.passkeySession)
+        XCTAssertEqual(appState.passkeySession?.sessionToken, "sess_active_new")
+        XCTAssertTrue(appState.eventSocket === activeSocket)
+        XCTAssertFalse(transport.opened[1].handle.cancelled)
     }
 }
