@@ -10,14 +10,31 @@ import com.ttmuse.sentinel.net.PairingClientProtocol
  * Epoch-guarded live event buffer preventing late catch-up, resync, or WebSocket
  * events from a previous endpoint (or while Demo Mode is active) from leaking
  * into the active profile's event deck (B6-F1).
+ *
+ * Also tracks:
+ * - Locally decided event IDs per active session so an in-flight REST snapshot
+ *   or stale WS frame cannot resurrect an already-decided card (E13).
+ * - Per-event live arrival sequence numbers so a slow REST snapshot preserves
+ *   undecided live WS events that arrived after the snapshot request began (B11 F1).
  */
 class LiveFeedState {
     private var activeEpoch: Long = 0L
     private var activeEndpoint: String? = null
     private val events = mutableListOf<GateEvent>()
+    private val decidedIds = mutableSetOf<String>()
+    private var liveSeq: Long = 0L
+    private val eventLiveSeq = mutableMapOf<String, Long>()
+    private var highestCursor: Long = 0L
 
     val currentEpoch: Long get() = activeEpoch
     val currentEvents: List<GateEvent> get() = events.toList()
+
+    /**
+     * Captures the current live sequence token right BEFORE starting a REST snapshot
+     * request. Pass this token into [reconcileSnapshotIfActive] so any live WS event
+     * that arrives while the snapshot is in-flight is preserved.
+     */
+    fun markSnapshotStart(): Long = liveSeq
 
     /**
      * Clears buffered events and advances the epoch for [endpoint] (or null when
@@ -27,12 +44,17 @@ class LiveFeedState {
         activeEpoch += 1L
         activeEndpoint = endpoint
         events.clear()
+        decidedIds.clear()
+        liveSeq = 0L
+        eventLiveSeq.clear()
+        highestCursor = 0L
         return activeEpoch
     }
 
     /**
      * Merges [incoming] only when Demo Mode is inactive, [epoch] matches the active
      * session, and [endpoint] matches [activeEndpoint].
+     * Skips cards already recorded as decided in this session.
      * Returns `true` if accepted, or `false` if dropped as stale.
      */
     fun mergeIfActive(
@@ -47,17 +69,97 @@ class LiveFeedState {
         }
         incoming.forEach { evt ->
             if (evt.cursor > 0L) {
+                if (evt.cursor > highestCursor) {
+                    highestCursor = evt.cursor
+                }
                 onCursorAdvanced(evt.cursor)
+            }
+            if (evt.id in decidedIds) {
+                events.removeAll { it.id == evt.id }
+                eventLiveSeq.remove(evt.id)
+                return@forEach
             }
             events.removeAll { it.id == evt.id }
             if (evt.status == EventStatus.PENDING) {
+                liveSeq += 1L
+                eventLiveSeq[evt.id] = liveSeq
                 events.add(evt)
+            } else {
+                eventLiveSeq.remove(evt.id)
             }
         }
         return true
     }
 
+    /**
+     * Replaces the buffered pending deck with a full `status=pending` server snapshot.
+     * - Prunes ghost cards that were already present at [snapshotStartSeq] and are absent from [snapshot].
+     * - Preserves undecided live WS events that arrived after [snapshotStartSeq] (B11 F1).
+     * - Prevents resurrecting locally decided cards (E13).
+     * - Never rolls cursor below the high-water mark of preserved post-snapshot live events.
+     * - Calls [onCursorRegressed] when the server cursor regressed below [previousCursor]
+     *   (e.g. after a daemon restart) so the caller can force-reconnect the WebSocket (B11 F2).
+     */
+    fun reconcileSnapshotIfActive(
+        endpoint: String,
+        epoch: Long,
+        isDemoMode: Boolean,
+        snapshot: List<GateEvent>,
+        snapshotStartSeq: Long = liveSeq,
+        previousCursor: Long = highestCursor,
+        onCursorReset: (Long) -> Unit = {},
+        onCursorRegressed: (Long) -> Unit = {}
+    ): Boolean {
+        if (isDemoMode || epoch != activeEpoch || activeEndpoint != endpoint) {
+            return false
+        }
+        val reconciled = LinkedHashMap<String, GateEvent>()
+        var snapshotMax = 0L
+        snapshot.forEach { evt ->
+            if (evt.cursor > snapshotMax) {
+                snapshotMax = evt.cursor
+            }
+            if (evt.id in decidedIds) {
+                return@forEach
+            }
+            if (evt.status == EventStatus.PENDING) {
+                reconciled[evt.id] = evt
+            }
+        }
+
+        // Preserve any undecided live WS events that arrived after snapshotStartSeq.
+        var postSnapshotLiveMax = 0L
+        val preservedLiveIds = mutableSetOf<String>()
+        events.forEach { existing ->
+            val seq = eventLiveSeq[existing.id] ?: -1L
+            if (existing.id !in decidedIds && seq > snapshotStartSeq) {
+                reconciled[existing.id] = existing
+                preservedLiveIds.add(existing.id)
+                if (existing.cursor > postSnapshotLiveMax) {
+                    postSnapshotLiveMax = existing.cursor
+                }
+            }
+        }
+
+        val effectiveCursor = maxOf(snapshotMax, postSnapshotLiveMax)
+        val baselineCursor = maxOf(previousCursor.coerceAtLeast(0L), highestCursor)
+        val regressed = baselineCursor > 0L && snapshotMax < baselineCursor && postSnapshotLiveMax < baselineCursor
+
+        events.clear()
+        events.addAll(reconciled.values)
+        eventLiveSeq.keys.retainAll(preservedLiveIds)
+        highestCursor = effectiveCursor
+
+        onCursorReset(effectiveCursor)
+        if (regressed) {
+            onCursorRegressed(effectiveCursor)
+        }
+        return true
+    }
+
     fun removeEvent(eventId: String) {
+        decidedIds.add(eventId)
+        eventLiveSeq.remove(eventId)
         events.removeAll { it.id == eventId }
     }
 }

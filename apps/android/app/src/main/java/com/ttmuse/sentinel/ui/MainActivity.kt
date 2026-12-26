@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.webkit.WebChromeClient
@@ -108,10 +109,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             }
         )
         val liveTransport = OkHttpTransport()
+        val liveWsClient = EventFeedSocket.defaultWebSocketClient(liveTransport.client)
         sessionRouter = SentinelSessionRouter(
             store = store,
             liveHttpTransport = liveTransport,
-            liveFeedTransport = OkHttpFeedTransport(liveTransport.client),
+            liveFeedTransport = OkHttpFeedTransport(liveWsClient),
             keyStoreProvider = keyStoreProvider,
             demoTransport = demoSession.transport,
             allowSimulatedKey = BuildConfig.DEBUG
@@ -319,19 +321,21 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         val activeGate = sessionRouter.activeGateClient()
         val activeFeed = sessionRouter.activeFeedTransport()
 
+        val initialSnapshotStartSeq = liveFeedState.markSnapshotStart()
         catchUpJob = scope.launch(Dispatchers.IO) {
             try {
                 val caughtUp = activeGate.listEvents(
                     endpointRaw = profile.endpoint,
-                    since = profile.lastCursor.takeIf { it > 0L },
+                    since = null,
                     status = EventStatus.PENDING
                 )
                 withContext(Dispatchers.Main) {
-                    mergeEvents(caughtUp, profile.endpoint, sessionEpoch)
+                    reconcileSnapshot(caughtUp, profile.endpoint, sessionEpoch, initialSnapshotStartSeq)
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
+                Log.w("SentinelWS", "Initial catch-up failed", e)
                 withContext(Dispatchers.Main) {
                     if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
                         statusLabel.text = "Catch-up error: ${e.message}"
@@ -347,30 +351,47 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             onEvent = { evt ->
                 runOnUiThread { mergeEvents(listOf(evt), profile.endpoint, sessionEpoch) }
             },
-            onResyncRequested = { cursor ->
+            onResyncRequested = { _ ->
+                val resyncSnapshotStartSeq = liveFeedState.markSnapshotStart()
                 resyncJob?.cancel()
                 resyncJob = scope.launch(Dispatchers.IO) {
                     runCatching {
                         sessionRouter.activeGateClient()
-                            .listEvents(profile.endpoint, since = cursor, status = EventStatus.PENDING)
+                            .listEvents(profile.endpoint, since = null, status = EventStatus.PENDING)
                     }.onSuccess { list ->
-                        withContext(Dispatchers.Main) { mergeEvents(list, profile.endpoint, sessionEpoch) }
+                        withContext(Dispatchers.Main) {
+                            reconcileSnapshot(list, profile.endpoint, sessionEpoch, resyncSnapshotStartSeq)
+                        }
+                    }.onFailure { err ->
+                        Log.w("SentinelWS", "REST resync failed", err)
                     }
                 }
             },
             onStateChange = { connected ->
                 runOnUiThread {
                     if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
-                        statusLabel.text = if (connected) "Connected (WS)" else "Reconnecting…"
+                        if (connected) {
+                            statusLabel.text = "Connected (WS)"
+                        } else if (!statusLabel.text.toString().startsWith("Reconnecting…")) {
+                            statusLabel.text = "Reconnecting…"
+                        }
                     }
                 }
             },
             onTransportError = { err ->
+                Log.w("SentinelWS", "Event feed transport error", err)
+            },
+            onDisconnectDetail = { detail ->
+                Log.w("SentinelWS", "Event feed disconnected: $detail")
+                val brief = detail.take(64)
                 runOnUiThread {
                     if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
-                        statusLabel.text = "Feed error: ${err.message}"
+                        statusLabel.text = if (brief.isNotBlank()) "Reconnecting… ($brief)" else "Reconnecting…"
                     }
                 }
+            },
+            onProtocolWarning = { warning ->
+                Log.w("SentinelWS", "Event feed warning: $warning")
             }
         ).also { it.connect() }
     }
@@ -389,6 +410,37 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             store.updateCursor(endpoint, cursor)
             eventSocket?.updateCursor(cursor)
         }
+        if (accepted) {
+            pushStateToWebView()
+        }
+    }
+
+    private fun reconcileSnapshot(
+        snapshot: List<GateEvent>,
+        endpoint: String,
+        sessionEpoch: Long,
+        snapshotStartSeq: Long
+    ) {
+        val activeProfile = store.getActiveProfile()
+        if (store.demoModeEnabled || activeProfile?.endpoint != endpoint) {
+            return
+        }
+        val accepted = liveFeedState.reconcileSnapshotIfActive(
+            endpoint = endpoint,
+            epoch = sessionEpoch,
+            isDemoMode = store.demoModeEnabled,
+            snapshot = snapshot,
+            snapshotStartSeq = snapshotStartSeq,
+            previousCursor = activeProfile.lastCursor,
+            onCursorReset = { cursor ->
+                store.setCursor(endpoint, cursor)
+                eventSocket?.setCursor(cursor)
+            },
+            onCursorRegressed = { resetCursor ->
+                Log.w("SentinelWS", "Cursor regression detected (new=$resetCursor); reconnecting WS")
+                eventSocket?.resetCursorAndReconnect(resetCursor)
+            }
+        )
         if (accepted) {
             pushStateToWebView()
         }

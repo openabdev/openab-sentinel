@@ -146,6 +146,14 @@ class ProfileStore(
         }
     }
 
+    fun setCursor(endpointRaw: String, cursor: Long) {
+        val existing = getProfile(endpointRaw) ?: return
+        val normalized = cursor.coerceAtLeast(0L)
+        if (normalized != existing.lastCursor) {
+            saveProfile(existing.copy(lastCursor = normalized))
+        }
+    }
+
     private fun normalizeKey(raw: String): String =
         UrlNormalizer.normalizeBaseUrl(raw, allowDebugLoopbackHttp)
 
