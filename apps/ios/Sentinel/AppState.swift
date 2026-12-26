@@ -164,11 +164,6 @@ final class AppState: ObservableObject {
     func isEventKnownExpired(id: String) -> Bool {
         expiredEventIds.contains(id) || liveFeedState.isKnownExpired(eventId: id)
     }
-
-    private func lookupCurrentEvent(id: String) -> GateEvent? {
-        events.first(where: { $0.id == id })
-            ?? (selectedEventForDetail?.id == id ? selectedEventForDetail : nil)
-    }
     private(set) var eventSocket: EventFeedSocket?
     private var eventSocketEndpoint: String?
     private let wsTransportFactory: () -> EventFeedTransport
@@ -961,17 +956,19 @@ final class AppState: ObservableObject {
         let capturedGeneration = profileGeneration
         let capturedSigner = activeSigningService
         let capturedQueue = activeDecisionQueue
-        // Expired or previously retired cards are void and inert: discard locally with zero signing/network effect (#220).
+        // Authoritative check (#220, B11 R2-F1): an event must be present in the current pending
+        // deck (`events`), not tombstoned as expired, and unexpired. Never fall back to a stale
+        // `selectedEventForDetail` copy.
         if isEventKnownExpired(id: request.eventId) {
             discardExpiredEvent(eventId: request.eventId)
             return
         }
-        let initialEvent = lookupCurrentEvent(id: request.eventId)
-        if let initialEvent, initialEvent.isExpired(at: nowProvider()) {
+        guard let initialEvent = events.first(where: { $0.id == request.eventId }),
+              !initialEvent.isExpired(at: nowProvider()) else {
             discardExpiredEvent(eventId: request.eventId)
             return
         }
-        let eventRisk = initialEvent?.risk ?? .red // Fail-closed: unknown event risk defaults to high.
+        let eventRisk = initialEvent.risk
         // Owner rule (openabdev/openab-sentinel#130): Face ID policy only governs approve; deny never runs Face ID.
         let requiresFaceID = (request.decision == .approve) && faceIDPolicy.requiresFaceID(for: eventRisk)
         do {
@@ -981,17 +978,14 @@ final class AppState: ObservableObject {
                 requireOwnerPresence: requiresFaceID
             )
             guard profileGeneration == capturedGeneration else { return }
-            // Fresh post-await lookup so a card pruned/expired during signing is never recorded (#220).
+            // Fresh post-await authoritative check so a card retired/omitted by a snapshot or
+            // expired during signing is never enqueued or recorded in history (#220, B11 R2-F1).
             if isEventKnownExpired(id: request.eventId) {
                 discardExpiredEvent(eventId: request.eventId)
                 return
             }
-            let latestEvent = lookupCurrentEvent(id: request.eventId)
-            if let latestEvent, latestEvent.isExpired(at: nowProvider()) {
-                discardExpiredEvent(eventId: request.eventId)
-                return
-            }
-            if initialEvent != nil && latestEvent == nil {
+            guard let latestEvent = events.first(where: { $0.id == request.eventId }),
+                  !latestEvent.isExpired(at: nowProvider()) else {
                 discardExpiredEvent(eventId: request.eventId)
                 return
             }
@@ -1307,6 +1301,10 @@ final class AppState: ObservableObject {
             )
             guard accepted else { return .noData }
             events = liveFeedState.currentEvents
+            if let detail = selectedEventForDetail,
+               !events.contains(where: { $0.id == detail.id }) {
+                selectedEventForDetail = nil
+            }
             ensureExpiryTicker()
             let fetchedIds = Set(events.map(\.id))
             let hasNewData = fetchedIds != previousIds

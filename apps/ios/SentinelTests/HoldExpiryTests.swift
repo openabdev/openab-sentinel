@@ -215,4 +215,84 @@ final class HoldExpiryTests: XCTestCase {
         XCTAssertEqual(appState.statusBanner, GateEvent.expiredMessage)
         XCTAssertTrue(appState.statusBannerIsError)
     }
+
+    func testSnapshotOmittedEventIsInertForApproveAndDeny() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let endpoint = "https://gate.example.com"
+        let signer = MockSigningService()
+        let appState = makeTestAppState(now: now, signer: signer)
+
+        let eventE = makeEvent(id: "evt-omitted", expiry: now.addingTimeInterval(600), cursor: 1, risk: .red)
+        appState.liveFeedState.reset(endpoint: endpoint, epoch: 0, initialCursor: 0)
+        appState.liveFeedState.mergeEventsIfActive(
+            endpoint: endpoint,
+            epoch: 0,
+            isDemoMode: false,
+            incoming: [eventE],
+            now: now
+        )
+        appState.events = appState.liveFeedState.currentEvents
+        XCTAssertEqual(appState.events.map(\.id), ["evt-omitted"])
+
+        // Authoritative empty status=pending snapshot omits E without explicit EXPIRED status.
+        appState.liveFeedState.reconcileSnapshotIfActive(
+            endpoint: endpoint,
+            epoch: 0,
+            isDemoMode: false,
+            snapshot: [],
+            now: now
+        )
+        appState.events = appState.liveFeedState.currentEvents
+        XCTAssertTrue(appState.events.isEmpty)
+
+        await appState.signDecision(request: SignDecisionRequest(eventId: "evt-omitted", decision: .approve))
+        await appState.signDecision(request: SignDecisionRequest(eventId: "evt-omitted", decision: .deny))
+
+        XCTAssertEqual(signer.authenticateCallCount, 0, "Snapshot-omitted event must never invoke biometrics")
+        XCTAssertTrue(appState.decisionHistory.isEmpty, "Snapshot-omitted event must never record history")
+        let queued = try appState.decisionQueue.load()
+        XCTAssertTrue(queued.isEmpty, "Snapshot-omitted event must never enqueue a signed decision")
+        XCTAssertEqual(appState.statusBanner, GateEvent.expiredMessage)
+        XCTAssertTrue(appState.statusBannerIsError)
+    }
+
+    func testSnapshotOmittedEventWithStaleDetailCopyIsInertForApproveAndDeny() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let endpoint = "https://gate.example.com"
+        let signer = MockSigningService()
+        let appState = makeTestAppState(now: now, signer: signer)
+
+        let eventE = makeEvent(id: "evt-omitted-detail", expiry: now.addingTimeInterval(600), cursor: 1, risk: .red)
+        appState.liveFeedState.reset(endpoint: endpoint, epoch: 0, initialCursor: 0)
+        appState.liveFeedState.mergeEventsIfActive(
+            endpoint: endpoint,
+            epoch: 0,
+            isDemoMode: false,
+            incoming: [eventE],
+            now: now
+        )
+        appState.events = appState.liveFeedState.currentEvents
+        appState.selectedEventForDetail = eventE
+
+        // Authoritative empty snapshot omits E while selectedEventForDetail still holds stale copy.
+        appState.liveFeedState.reconcileSnapshotIfActive(
+            endpoint: endpoint,
+            epoch: 0,
+            isDemoMode: false,
+            snapshot: [],
+            now: now
+        )
+        appState.events = appState.liveFeedState.currentEvents
+        XCTAssertTrue(appState.events.isEmpty)
+
+        await appState.signDecision(request: SignDecisionRequest(eventId: "evt-omitted-detail", decision: .approve))
+        await appState.signDecision(request: SignDecisionRequest(eventId: "evt-omitted-detail", decision: .deny))
+
+        XCTAssertEqual(signer.authenticateCallCount, 0, "Stale detail copy must not authorize signing")
+        XCTAssertTrue(appState.decisionHistory.isEmpty, "Stale detail copy must never record history")
+        let queued = try appState.decisionQueue.load()
+        XCTAssertTrue(queued.isEmpty, "Stale detail copy must never enqueue a signed decision")
+        XCTAssertEqual(appState.statusBanner, GateEvent.expiredMessage)
+        XCTAssertTrue(appState.statusBannerIsError)
+    }
 }
