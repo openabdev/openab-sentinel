@@ -369,6 +369,23 @@ pub struct ApnsDaemonState {
     lagged_skipped_total: Arc<AtomicU64>,
 }
 
+fn format_gate_decision_log(
+    event_id: &str,
+    hold_id: &str,
+    decision_id: &str,
+    outcome: &str,
+    owner_presence_verified: Option<bool>,
+) -> String {
+    let presence = match owner_presence_verified {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    };
+    format!(
+        "auth-proxy: gate decision event_id={event_id} hold_id={hold_id} decision_id={decision_id} outcome={outcome} owner_presence_verified={presence}"
+    )
+}
+
 impl ApnsDaemonState {
     /// Loads optional APNs config from environment variables (`SENTINEL_APNS_*`).
     ///
@@ -642,12 +659,19 @@ impl ApnsDaemonState {
                 }
                 let result =
                     crate::approval::approve_checked(table, policy, &hold_id, GATE_APPROVER).await;
+                let owner_presence_verified = self
+                    .store
+                    .get_decision(decision_id)
+                    .map(|decision| decision.owner_presence_verified);
                 eprintln!(
-                    "auth-proxy: gate decision event_id={} hold_id={} decision_id={} outcome={}",
-                    event.id,
-                    hold_id,
-                    decision_id,
-                    result.as_str()
+                    "{}",
+                    format_gate_decision_log(
+                        &event.id,
+                        &hold_id,
+                        decision_id,
+                        result.as_str(),
+                        owner_presence_verified,
+                    )
                 );
                 GateDecisionOutcome::Approved { hold_id, result }
             }
@@ -672,12 +696,19 @@ impl ApnsDaemonState {
                     return GateDecisionOutcome::MalformedEvent { hold_id };
                 }
                 let result = table.deny(&hold_id, GATE_APPROVER);
+                let owner_presence_verified = self
+                    .store
+                    .get_decision(decision_id)
+                    .map(|decision| decision.owner_presence_verified);
                 eprintln!(
-                    "auth-proxy: gate decision event_id={} hold_id={} decision_id={} outcome={}",
-                    event.id,
-                    hold_id,
-                    decision_id,
-                    result.as_str()
+                    "{}",
+                    format_gate_decision_log(
+                        &event.id,
+                        &hold_id,
+                        decision_id,
+                        result.as_str(),
+                        owner_presence_verified,
+                    )
                 );
                 GateDecisionOutcome::Denied { hold_id, result }
             }
@@ -3123,5 +3154,116 @@ paths = ["/api/"]
         let _ = tx.send(true);
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gate_decision_log_includes_owner_presence_verified() {
+        let now = OffsetDateTime::now_utc();
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let (pair, rng) = enroll_alice_returning_key(&store, now);
+        let state = ApnsDaemonState::disabled(store.clone());
+
+        // 1. owner_presence_verified = true (approve)
+        let event_true = state
+            .store
+            .publish_event(
+                libnearpush::PublishEventInput {
+                    id: "evt_presence_true".to_string(),
+                    caller: "agent".to_string(),
+                    target: "example.com".to_string(),
+                    action: "POST /items".to_string(),
+                    title: "Hold".to_string(),
+                    payload_ref: "hold_1".to_string(),
+                    reason: "policy".to_string(),
+                    risk: libnearpush::RiskLevel::Orange,
+                    scan: libnearpush::ScanSummary::default(),
+                    expiry: format_rfc3339(now + time::Duration::seconds(300)),
+                },
+                now,
+            )
+            .unwrap();
+        let mut req_true = sign_decision(
+            &pair,
+            &rng,
+            "dec_presence_true",
+            &event_true.id,
+            libnearpush::DecisionKind::Approve,
+            now,
+        );
+        req_true.owner_presence_verified = true;
+        state.store.submit_decision(&req_true, ALICE, now).unwrap();
+
+        let presence_true = state
+            .store
+            .get_decision("dec_presence_true")
+            .map(|d| d.owner_presence_verified);
+        assert_eq!(presence_true, Some(true));
+        let line_true = super::format_gate_decision_log(
+            &event_true.id,
+            "hold_1",
+            "dec_presence_true",
+            "approved",
+            presence_true,
+        );
+        assert_eq!(
+            line_true,
+            "auth-proxy: gate decision event_id=evt_presence_true hold_id=hold_1 decision_id=dec_presence_true outcome=approved owner_presence_verified=true"
+        );
+
+        // 2. owner_presence_verified = false (deny)
+        let event_false = state
+            .store
+            .publish_event(
+                libnearpush::PublishEventInput {
+                    id: "evt_presence_false".to_string(),
+                    caller: "agent".to_string(),
+                    target: "example.com".to_string(),
+                    action: "POST /items".to_string(),
+                    title: "Hold".to_string(),
+                    payload_ref: "hold_2".to_string(),
+                    reason: "policy".to_string(),
+                    risk: libnearpush::RiskLevel::Orange,
+                    scan: libnearpush::ScanSummary::default(),
+                    expiry: format_rfc3339(now + time::Duration::seconds(300)),
+                },
+                now,
+            )
+            .unwrap();
+        let mut req_false = sign_decision(
+            &pair,
+            &rng,
+            "dec_presence_false",
+            &event_false.id,
+            libnearpush::DecisionKind::Deny,
+            now,
+        );
+        req_false.owner_presence_verified = false;
+        state.store.submit_decision(&req_false, ALICE, now).unwrap();
+
+        let presence_false = state
+            .store
+            .get_decision("dec_presence_false")
+            .map(|d| d.owner_presence_verified);
+        assert_eq!(presence_false, Some(false));
+        let line_false = super::format_gate_decision_log(
+            &event_false.id,
+            "hold_2",
+            "dec_presence_false",
+            "denied",
+            presence_false,
+        );
+        assert_eq!(
+            line_false,
+            "auth-proxy: gate decision event_id=evt_presence_false hold_id=hold_2 decision_id=dec_presence_false outcome=denied owner_presence_verified=false"
+        );
+
+        // 3. Missing decision record formats as unknown
+        assert_eq!(state.store.get_decision("dec_missing"), None);
+        let line_unknown =
+            super::format_gate_decision_log("evt_missing", "hold_3", "dec_missing", "denied", None);
+        assert_eq!(
+            line_unknown,
+            "auth-proxy: gate decision event_id=evt_missing hold_id=hold_3 decision_id=dec_missing outcome=denied owner_presence_verified=unknown"
+        );
     }
 }
