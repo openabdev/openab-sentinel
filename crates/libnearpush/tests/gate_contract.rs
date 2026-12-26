@@ -837,6 +837,29 @@ async fn ws_atomic_catchup_no_duplicates_and_revoke_terminates_stream() {
     assert_eq!(evt3.id, "evt_3");
     assert!(seen.insert(evt3.id)); // strictly no duplicates
 
+    // Display-metadata enrichment on a pending event (e.g. async github_login resolution for PATCH)
+    // must be delivered over WebSocket even though its cursor was already sent.
+    assert!(store.update_event_display_metadata(
+        "evt_3",
+        Some("Updated PR title".to_string()),
+        Some("private".to_string()),
+        Some("demo-actor-login".to_string()),
+    ));
+    let msg3_updated = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("ws should deliver display metadata update")
+        .unwrap()
+        .unwrap();
+    let evt3_updated: GateEvent = serde_json::from_str(&msg3_updated.into_text().unwrap()).unwrap();
+    assert_eq!(evt3_updated.id, "evt_3");
+    assert_eq!(evt3_updated.cursor, evt3.cursor);
+    assert_eq!(evt3_updated.title, "Updated PR title");
+    assert_eq!(evt3_updated.visibility.as_deref(), Some("private"));
+    assert_eq!(
+        evt3_updated.github_login.as_deref(),
+        Some("demo-actor-login")
+    );
+
     // Revoke device while WS is open -> server immediately sends Close frame and closes socket!
     store
         .revoke_device(DEVICE_ID, ALICE, OffsetDateTime::now_utc())

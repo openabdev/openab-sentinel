@@ -258,6 +258,18 @@ fn hash_token_hex(token: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Look up a previously resolved GitHub login in the in-memory `sha256(token)` cache without
+/// performing any network I/O. Returns `None` on empty token, miss, or expired entry.
+pub(super) fn cached_github_login(outbound_auth: &[u8]) -> Option<String> {
+    if outbound_auth.is_empty() {
+        return None;
+    }
+    let cache_key = hash_token_hex(outbound_auth);
+    let now = std::time::Instant::now();
+    let mut guard = github_login_cache().lock().ok()?;
+    get_cached_login(&mut guard, &cache_key, now, GITHUB_LOGIN_CACHE_TTL)
+}
+
 /// Resolve the acting GitHub login for the actual outbound `Authorization` credential via
 /// `GET /user`. Cached in-memory strictly by `sha256(token)` with a short TTL (never stores or
 /// logs raw tokens). Sanitizes strictly via [`crate::card_display::sanitize_github_login`].
@@ -278,14 +290,10 @@ async fn resolve_github_login_url(
     if outbound_auth.is_empty() {
         return None;
     }
-    let cache_key = hash_token_hex(outbound_auth);
-    let now = std::time::Instant::now();
-    if let Ok(mut guard) = github_login_cache().lock() {
-        if let Some(cached) = get_cached_login(&mut guard, &cache_key, now, GITHUB_LOGIN_CACHE_TTL)
-        {
-            return Some(cached);
-        }
+    if let Some(cached) = cached_github_login(outbound_auth) {
+        return Some(cached);
     }
+    let cache_key = hash_token_hex(outbound_auth);
     let auth_value = http::HeaderValue::from_bytes(outbound_auth).ok()?;
     let req = enrichment_request(client, reqwest::Method::GET, url, &auth_value);
     let resp = tokio::time::timeout(ENRICH_TIMEOUT, req.send())

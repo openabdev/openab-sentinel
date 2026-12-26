@@ -5205,6 +5205,166 @@ decision = "hold"
     }
 
     #[tokio::test]
+    async fn patch_and_post_hold_cards_both_populate_github_login() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let proxy_tok = "ghp_proxy_readonly_patch_241";
+        let patch_tok = "ghp_caller_patch_cold_241";
+        let post_tok = "ghp_caller_post_cold_241";
+        let mock = Mock::start().await;
+
+        let dir = Scratch::new("gh_241_patch_identity");
+        let tok_path = dir.path().join("github-readonly-token");
+        std::fs::write(&tok_path, format!("{proxy_tok}\n")).unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let port = mock.up.addr.port();
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+enrichment_token_file = "{}"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PATCH"]
+path_patterns = ["/repos/*/*/pulls/*", "/repos/*/*/issues/*"]
+decision = "hold"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/repos/*/*/issues/*/comments"]
+decision = "hold"
+"#,
+            tok_path.display()
+        );
+
+        let opts = Opts {
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f = Ht::with("phase3_241_patch_identity", &mock.up, opts).await;
+        let store = libnearpush::GateStore::new(libnearpush::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: true,
+            require_passkey_session: false,
+        });
+        let _apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+            .expect("attach GateStore");
+
+        // 1. Cold-cache PATCH PR
+        let mut patch_pr_req = f
+            .builder(&f.key, "PATCH", "/github/repos/s4-org/s4-private/pulls/42")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"title":"Updated PR title"}"#))
+            .unwrap();
+        patch_pr_req.headers_mut().insert(
+            "authorization",
+            format!("Bearer {patch_tok}").parse().unwrap(),
+        );
+        let (p, b) = f.send(patch_pr_req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let patch_pr_id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 2. Cold-cache POST issue comment
+        let mut post_req = f
+            .builder(
+                &f.key,
+                "POST",
+                "/github/repos/s4-org/s4-private/issues/7/comments",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"body":"hello"}"#))
+            .unwrap();
+        post_req.headers_mut().insert(
+            "authorization",
+            format!("Bearer {post_tok}").parse().unwrap(),
+        );
+        let (p, b) = f.send(post_req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let post_id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let now = time::OffsetDateTime::now_utc();
+        until(
+            "PATCH PR and POST comment enriched with github_login",
+            || {
+                let patch_ok = store
+                    .get_event(&patch_pr_id, now)
+                    .is_ok_and(|ev| ev.github_login.is_some() && ev.visibility.is_some());
+                let post_ok = store
+                    .get_event(&post_id, now)
+                    .is_ok_and(|ev| ev.github_login.is_some());
+                patch_ok && post_ok
+            },
+        )
+        .await;
+
+        let patch_ev = store.get_event(&patch_pr_id, now).unwrap();
+        assert_eq!(patch_ev.action, "修改 PR #42");
+        assert_eq!(patch_ev.visibility.as_deref(), Some("private"));
+        assert_eq!(patch_ev.github_login.as_deref(), Some("demo-actor-login"));
+        assert_eq!(
+            patch_ev.raw_action.as_deref(),
+            Some("PATCH /repos/s4-org/s4-private/pulls/42")
+        );
+
+        let post_ev = store.get_event(&post_id, now).unwrap();
+        assert_eq!(post_ev.action, "在 issue/PR #7 留言");
+        assert_eq!(post_ev.github_login.as_deref(), Some("demo-actor-login"));
+        assert_eq!(
+            post_ev.raw_action.as_deref(),
+            Some("POST /repos/s4-org/s4-private/issues/7/comments")
+        );
+
+        // 3. Warm-cache PATCH issue: github_login must be present immediately upon publish
+        let mut patch_issue_req = f
+            .builder(&f.key, "PATCH", "/github/repos/s4-org/s4-private/issues/7")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"state":"closed"}"#))
+            .unwrap();
+        patch_issue_req.headers_mut().insert(
+            "authorization",
+            format!("Bearer {patch_tok}").parse().unwrap(),
+        );
+        let (p, b) = f.send(patch_issue_req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let patch_issue_id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let immediate = store.get_event(&patch_issue_id, now).unwrap();
+        assert_eq!(
+            immediate.github_login.as_deref(),
+            Some("demo-actor-login"),
+            "warm-cache PATCH must carry github_login on initial publish"
+        );
+        assert_eq!(immediate.action, "修改 Issue #7");
+    }
+
+    #[tokio::test]
     async fn merge_and_non_merge_events_set_expected_risk_level() {
         let mock = Mock::start().await;
         let port = mock.up.addr.port();
