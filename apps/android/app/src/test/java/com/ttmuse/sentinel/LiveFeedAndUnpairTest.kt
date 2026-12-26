@@ -1,0 +1,143 @@
+package com.ttmuse.sentinel
+
+import com.ttmuse.sentinel.crypto.DeviceKeySource
+import com.ttmuse.sentinel.crypto.EphemeralSoftwareKeyStore
+import com.ttmuse.sentinel.crypto.InMemoryKeyStoreProvider
+import com.ttmuse.sentinel.model.EndpointProfile
+import com.ttmuse.sentinel.model.EventStatus
+import com.ttmuse.sentinel.model.GateEvent
+import com.ttmuse.sentinel.model.RiskLevel
+import com.ttmuse.sentinel.net.GateHttpException
+import com.ttmuse.sentinel.net.PairingClientProtocol
+import com.ttmuse.sentinel.net.PairingResult
+import com.ttmuse.sentinel.store.InMemoryPreferencesStore
+import com.ttmuse.sentinel.store.LiveFeedState
+import com.ttmuse.sentinel.store.ProfileStore
+import com.ttmuse.sentinel.store.UnpairResult
+import com.ttmuse.sentinel.store.unpairSafely
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+private class FlakyRevokePairingClient(
+    var revokeError: Throwable? = null
+) : PairingClientProtocol {
+    var revokeCalls = 0
+    override fun pair(endpointRaw: String, deviceName: String?, simulated: Boolean): PairingResult =
+        throw UnsupportedOperationException()
+
+    override fun revokeDevice(endpointRaw: String, deviceId: String) {
+        revokeCalls += 1
+        revokeError?.let { throw it }
+    }
+}
+
+class LiveFeedAndUnpairTest {
+
+    private fun event(id: String, cursor: Long, title: String) = GateEvent(
+        id = id,
+        cursor = cursor,
+        caller = "tester",
+        target = "demo-org/demo-repo",
+        action = "approve",
+        title = title,
+        reason = "test",
+        risk = RiskLevel.NONE,
+        expiry = "2026-12-26T00:00:00Z",
+        status = EventStatus.PENDING
+    )
+
+    @Test
+    fun switchingProfilesDropsLateEventsFromPreviousEndpoint() {
+        val state = LiveFeedState()
+        val endpointA = "https://gate-a.example.com"
+        val endpointB = "https://gate-b.example.com"
+
+        // Start catch-up on A.
+        val epochA = state.resetFor(endpointA)
+        // Before A's catch-up returns, user switches to B.
+        val epochB = state.resetFor(endpointB)
+
+        // Late catch-up response from A arrives after switching to B -> MUST be dropped.
+        val acceptedA = state.mergeIfActive(
+            endpoint = endpointA,
+            epoch = epochA,
+            isDemoMode = false,
+            incoming = listOf(event("evt_a_1", 10L, "From A"))
+        )
+        assertFalse("Late events from A must be rejected after switch to B", acceptedA)
+        assertTrue(state.currentEvents.isEmpty())
+
+        // Even a call with epochB but endpointA MUST be dropped.
+        val wrongEndpoint = state.mergeIfActive(
+            endpoint = endpointA,
+            epoch = epochB,
+            isDemoMode = false,
+            incoming = listOf(event("evt_a_2", 11L, "Wrong endpoint"))
+        )
+        assertFalse(wrongEndpoint)
+        assertTrue(state.currentEvents.isEmpty())
+
+        // Events for B with epochB are accepted.
+        val acceptedB = state.mergeIfActive(
+            endpoint = endpointB,
+            epoch = epochB,
+            isDemoMode = false,
+            incoming = listOf(event("evt_b_1", 20L, "From B"))
+        )
+        assertTrue(acceptedB)
+        assertEquals(listOf("evt_b_1"), state.currentEvents.map { it.id })
+
+        // Demo Mode active MUST drop any live merge attempt.
+        val droppedInDemo = state.mergeIfActive(
+            endpoint = endpointB,
+            epoch = epochB,
+            isDemoMode = true,
+            incoming = listOf(event("evt_b_2", 21L, "Should drop in demo"))
+        )
+        assertFalse(droppedInDemo)
+        assertEquals(listOf("evt_b_1"), state.currentEvents.map { it.id })
+    }
+
+    @Test
+    fun unpairKeepsLocalProfileAndKeyOnRevokeFailureThenDeletesOnRetrySuccess() {
+        val store = ProfileStore(InMemoryPreferencesStore())
+        val provider = InMemoryKeyStoreProvider {
+            EphemeralSoftwareKeyStore(keySource = DeviceKeySource.STRONGBOX, simulatedInsideHardware = true)
+        }
+        val endpoint = "https://gate.example.com"
+        val alias = "com.ttmuse.sentinel.device-signing-key.v2.test.pending.unpair01"
+        val keyInfo = provider.forAlias(alias).enrollNewKey()
+
+        store.saveProfile(
+            EndpointProfile(
+                endpoint = endpoint,
+                rpId = "gate.example.com",
+                deviceId = "android-test-1",
+                keyId = keyInfo.keyId,
+                keyAlias = alias
+            )
+        )
+
+        // First attempt: server returns HTTP 500 -> profile & key MUST remain intact.
+        val pairing = FlakyRevokePairingClient(
+            revokeError = GateHttpException(500, "internal_error", "Revocation failed")
+        )
+        val first = unpairSafely(endpoint, store, pairing, provider)
+        assertTrue(first is UnpairResult.Failed)
+        assertEquals(1, pairing.revokeCalls)
+        assertNotNull("Profile must remain after failed revoke", store.getProfile(endpoint))
+        assertNotNull("Key alias must remain after failed revoke", provider.forAlias(alias).peekExistingKeyInfo())
+
+        // Retry: server returns 200 -> profile & key alias are deleted.
+        pairing.revokeError = null
+        val second = unpairSafely(endpoint, store, pairing, provider)
+        assertTrue(second is UnpairResult.Success)
+        assertEquals(2, pairing.revokeCalls)
+        assertNull("Profile must be removed after confirmed revoke", store.getProfile(endpoint))
+        assertNull("Key alias must be deleted after confirmed revoke", provider.forAlias(alias).peekExistingKeyInfo())
+    }
+}

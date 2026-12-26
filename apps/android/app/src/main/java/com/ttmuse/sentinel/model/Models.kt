@@ -1,0 +1,365 @@
+package com.ttmuse.sentinel.model
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+enum class RiskLevel(val wireValue: String, val displayLabel: String) {
+    NONE("none", "No hits"),
+    ORANGE("orange", "Infra hit"),
+    RED("red", "Locked (Red)");
+
+    companion object {
+        fun fromWire(value: String): RiskLevel =
+            entries.firstOrNull { it.wireValue == value.lowercase() }
+                ?: throw IllegalArgumentException("Unknown risk level: $value")
+    }
+}
+
+enum class DecisionKind(val wireValue: String) {
+    APPROVE("approve"),
+    DENY("deny");
+
+    companion object {
+        fun fromWire(value: String): DecisionKind =
+            entries.firstOrNull { it.wireValue == value }
+                ?: throw IllegalArgumentException("Decision must be 'approve' or 'deny'")
+    }
+}
+
+enum class EventStatus(val wireValue: String) {
+    PENDING("pending"),
+    APPROVED("approved"),
+    DENIED("denied"),
+    EXPIRED("expired");
+
+    companion object {
+        fun fromWire(value: String): EventStatus =
+            entries.firstOrNull { it.wireValue == value.lowercase() } ?: PENDING
+    }
+}
+
+data class ScanSummary(
+    val hits: Map<String, Long> = emptyMap(),
+    val escalated: Boolean = false
+) {
+    fun toJson(): JSONObject {
+        val hitsObj = JSONObject()
+        hits.toSortedMap().forEach { (k, v) -> hitsObj.put(k, v) }
+        return JSONObject()
+            .put("hits", hitsObj)
+            .put("escalated", escalated)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): ScanSummary {
+            if (obj == null) return ScanSummary()
+            val hits = mutableMapOf<String, Long>()
+            val hitsObj = obj.optJSONObject("hits")
+            if (hitsObj != null) {
+                val keys = hitsObj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    hits[key] = hitsObj.optLong(key, 0L)
+                }
+            }
+            return ScanSummary(hits = hits, escalated = obj.optBoolean("escalated", false))
+        }
+    }
+}
+
+data class GateEvent(
+    val id: String,
+    val cursor: Long = 0L,
+    val caller: String,
+    val target: String,
+    val action: String,
+    val title: String,
+    val reason: String,
+    val payloadRef: String? = null,
+    val scan: ScanSummary = ScanSummary(),
+    val risk: RiskLevel = RiskLevel.NONE,
+    val expiry: String,
+    val status: EventStatus = EventStatus.PENDING
+) {
+    val canSwipeApprove: Boolean
+        get() = risk != RiskLevel.RED
+
+    fun toSpaJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("cursor", cursor)
+        .put("caller", caller)
+        .put("target", target)
+        .put("action", action)
+        .put("title", title)
+        .put("reason", reason)
+        .put("payload_ref", payloadRef ?: JSONObject.NULL)
+        .put("scan", scan.toJson())
+        .put("risk", risk.wireValue)
+        .put("expiry", expiry)
+        .put("status", status.wireValue)
+
+    companion object {
+        fun fromJson(obj: JSONObject): GateEvent = GateEvent(
+            id = obj.getString("id"),
+            cursor = obj.optLong("cursor", 0L),
+            caller = obj.optString("caller", ""),
+            target = obj.optString("target", ""),
+            action = obj.optString("action", ""),
+            title = obj.optString("title", ""),
+            reason = obj.optString("reason", ""),
+            payloadRef = if (obj.isNull("payload_ref")) null else obj.optString("payload_ref"),
+            scan = ScanSummary.fromJson(obj.optJSONObject("scan")),
+            risk = RiskLevel.fromWire(obj.optString("risk", "none")),
+            expiry = obj.optString("expiry", ""),
+            status = EventStatus.fromWire(obj.optString("status", "pending"))
+        )
+
+        fun listToSpaJson(events: List<GateEvent>): JSONArray {
+            val arr = JSONArray()
+            events.forEach { arr.put(it.toSpaJson()) }
+            return arr
+        }
+    }
+}
+
+enum class ThemeID(val wireValue: String, val displayName: String) {
+    STYLE_A("style-a", "Style A — Title-first"),
+    STYLE_B("style-b", "Style B — Action-first (Default)"),
+    STYLE_C("style-c", "Style C — Context-first"),
+    STYLE_D("style-d", "Style D — Compact");
+
+    companion object {
+        val DEFAULT = STYLE_B
+        fun fromWire(value: String?): ThemeID =
+            entries.firstOrNull { it.wireValue == value } ?: DEFAULT
+    }
+}
+
+/**
+ * 4-tier owner-presence biometric policy matching openabdev/openab-sentinel#130.
+ * Applies strictly to `approve` decisions. `deny` NEVER requires biometrics at any tier.
+ */
+enum class BiometricPolicy(val wireValue: String, val displayName: String, val description: String) {
+    ALL(
+        "all",
+        "All approvals",
+        "Require biometrics for every approve; deny never prompts."
+    ),
+    NONE(
+        "none",
+        "No approvals",
+        "Skip biometrics on approve (red-card detail lock still applies); deny never prompts."
+    ),
+    MEDIUM_AND_HIGH(
+        "mediumAndHigh",
+        "Medium & high risk",
+        "Require biometrics for orange/red approves; low-risk approves sign directly; deny never prompts."
+    ),
+    HIGH_ONLY(
+        "highOnly",
+        "High risk only (Default)",
+        "Require biometrics for red approves only; orange/low approve directly; deny never prompts."
+    );
+
+    fun requiresBiometric(decision: DecisionKind, risk: RiskLevel): Boolean {
+        if (decision == DecisionKind.DENY) return false
+        return when (this) {
+            ALL -> true
+            NONE -> false
+            MEDIUM_AND_HIGH -> risk == RiskLevel.ORANGE || risk == RiskLevel.RED
+            HIGH_ONLY -> risk == RiskLevel.RED
+        }
+    }
+
+    companion object {
+        val DEFAULT = HIGH_ONLY
+        fun fromWire(value: String?): BiometricPolicy =
+            entries.firstOrNull { it.wireValue == value } ?: DEFAULT
+    }
+}
+
+/**
+ * Dual launcher icon choice matching iOS #141.
+ */
+enum class AppIconChoice(val wireValue: String, val displayName: String, val aliasClassName: String) {
+    PUSHOU("pushou", "鋪首獸面 K (Default)", "com.ttmuse.sentinel.LauncherPushou"),
+    SHAOBING("shaobing", "原版燒餅", "com.ttmuse.sentinel.LauncherShaobing");
+
+    companion object {
+        val DEFAULT = PUSHOU
+        fun fromWire(value: String?): AppIconChoice =
+            entries.firstOrNull { it.wireValue == value } ?: DEFAULT
+    }
+}
+
+data class WellKnownConfig(
+    val protocolVersion: String,
+    val rpId: String,
+    val rpName: String,
+    val serverPublicKeyB64: String?,
+    val supportedModes: List<String>,
+    val defaultTheme: String,
+    val authExtensions: List<String>
+) {
+    fun toJson(): JSONObject {
+        val modes = JSONArray()
+        supportedModes.forEach { modes.put(it) }
+        val exts = JSONArray()
+        authExtensions.forEach { exts.put(it) }
+        return JSONObject()
+            .put("protocol_version", protocolVersion)
+            .put("rp_id", rpId)
+            .put("rp_name", rpName)
+            .put("server_public_key_b64", serverPublicKeyB64 ?: JSONObject.NULL)
+            .put("supported_modes", modes)
+            .put("default_theme", defaultTheme)
+            .put("auth_extensions", exts)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): WellKnownConfig {
+            val modes = mutableListOf<String>()
+            obj.optJSONArray("supported_modes")?.let { arr ->
+                for (i in 0 until arr.length()) modes.add(arr.getString(i))
+            }
+            val exts = mutableListOf<String>()
+            obj.optJSONArray("auth_extensions")?.let { arr ->
+                for (i in 0 until arr.length()) exts.add(arr.getString(i))
+            }
+            return WellKnownConfig(
+                protocolVersion = obj.getString("protocol_version"),
+                rpId = obj.getString("rp_id"),
+                rpName = obj.getString("rp_name"),
+                serverPublicKeyB64 = if (obj.isNull("server_public_key_b64")) null else obj.optString("server_public_key_b64"),
+                supportedModes = modes,
+                defaultTheme = obj.optString("default_theme", ThemeID.DEFAULT.wireValue),
+                authExtensions = exts
+            )
+        }
+    }
+}
+
+data class PairingOptionsResponse(
+    val rpId: String,
+    val rpName: String,
+    val challenge: String,
+    val tailnetIdentity: String,
+    val expiresAt: String
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): PairingOptionsResponse = PairingOptionsResponse(
+            rpId = obj.getString("rp_id"),
+            rpName = obj.getString("rp_name"),
+            challenge = obj.getString("challenge"),
+            tailnetIdentity = obj.getString("tailnet_identity"),
+            expiresAt = obj.getString("expires_at")
+        )
+    }
+}
+
+data class EnrolledDeviceProfile(
+    val deviceId: String,
+    val tailnetIdentity: String,
+    val keyId: String,
+    val publicKeyX963B64: String,
+    val enrolledAt: String,
+    val revoked: Boolean
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): EnrolledDeviceProfile = EnrolledDeviceProfile(
+            deviceId = obj.getString("device_id"),
+            tailnetIdentity = obj.getString("tailnet_identity"),
+            keyId = obj.getString("key_id"),
+            publicKeyX963B64 = obj.getString("public_key_x963_b64"),
+            enrolledAt = obj.optString("enrolled_at", ""),
+            revoked = obj.optBoolean("revoked", false)
+        )
+    }
+}
+
+data class SignedDecisionRequest(
+    val rpId: String,
+    val deviceId: String,
+    val keyId: String,
+    val decisionId: String,
+    val eventId: String,
+    val decision: DecisionKind,
+    val signedAt: String,
+    val signatureDerB64: String,
+    val ownerPresenceVerified: Boolean,
+    val simulated: Boolean = false
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("rp_id", rpId)
+        .put("device_id", deviceId)
+        .put("key_id", keyId)
+        .put("decision_id", decisionId)
+        .put("event_id", eventId)
+        .put("decision", decision.wireValue)
+        .put("signed_at", signedAt)
+        .put("signature_der_b64", signatureDerB64)
+        .put("owner_presence_verified", ownerPresenceVerified)
+        .put("simulated", simulated)
+}
+
+data class DecisionOutcomeResponse(
+    val decisionId: String,
+    val eventId: String,
+    val decision: DecisionKind,
+    val status: EventStatus,
+    val idempotentReplay: Boolean,
+    val ownerPresenceVerified: Boolean,
+    val resolvedAt: String
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): DecisionOutcomeResponse = DecisionOutcomeResponse(
+            decisionId = obj.getString("decision_id"),
+            eventId = obj.getString("event_id"),
+            decision = DecisionKind.fromWire(obj.getString("decision")),
+            status = EventStatus.fromWire(obj.optString("status", "pending")),
+            idempotentReplay = obj.optBoolean("idempotent_replay", false),
+            ownerPresenceVerified = obj.optBoolean("owner_presence_verified", false),
+            resolvedAt = obj.optString("resolved_at", "")
+        )
+    }
+}
+
+data class EndpointProfile(
+    val endpoint: String,
+    val rpId: String? = null,
+    val rpName: String? = null,
+    val deviceId: String? = null,
+    val keyId: String? = null,
+    val keyAlias: String? = null,
+    val tailnetIdentity: String? = null,
+    val lastCursor: Long = 0L,
+    val wellKnown: WellKnownConfig? = null
+) {
+    val isPaired: Boolean
+        get() = !deviceId.isNullOrBlank() && !keyId.isNullOrBlank() && !rpId.isNullOrBlank()
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("endpoint", endpoint)
+        .put("rp_id", rpId ?: JSONObject.NULL)
+        .put("rp_name", rpName ?: JSONObject.NULL)
+        .put("device_id", deviceId ?: JSONObject.NULL)
+        .put("key_id", keyId ?: JSONObject.NULL)
+        .put("key_alias", keyAlias ?: JSONObject.NULL)
+        .put("tailnet_identity", tailnetIdentity ?: JSONObject.NULL)
+        .put("last_cursor", lastCursor)
+        .put("well_known", wellKnown?.toJson() ?: JSONObject.NULL)
+
+    companion object {
+        fun fromJson(obj: JSONObject): EndpointProfile = EndpointProfile(
+            endpoint = obj.getString("endpoint"),
+            rpId = if (obj.isNull("rp_id")) null else obj.optString("rp_id"),
+            rpName = if (obj.isNull("rp_name")) null else obj.optString("rp_name"),
+            deviceId = if (obj.isNull("device_id")) null else obj.optString("device_id"),
+            keyId = if (obj.isNull("key_id")) null else obj.optString("key_id"),
+            keyAlias = if (!obj.has("key_alias") || obj.isNull("key_alias")) null else obj.optString("key_alias").takeIf { it.isNotBlank() },
+            tailnetIdentity = if (obj.isNull("tailnet_identity")) null else obj.optString("tailnet_identity"),
+            lastCursor = obj.optLong("last_cursor", 0L),
+            wellKnown = obj.optJSONObject("well_known")?.let { WellKnownConfig.fromJson(it) }
+        )
+    }
+}

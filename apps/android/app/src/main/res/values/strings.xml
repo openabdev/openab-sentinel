@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">Sentinel</string>
+    <string name="demo_banner">DEMO — Offline sample events only. Zero network calls.</string>
+    <string name="key_lost_banner">Device key missing — re-pairing required. Never silently regenerated.</string>
+    <string name="settings_title">Settings</string>
+</resources>

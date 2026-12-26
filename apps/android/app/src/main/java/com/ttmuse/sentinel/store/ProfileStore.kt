@@ -1,0 +1,160 @@
+package com.ttmuse.sentinel.store
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.ttmuse.sentinel.model.AppIconChoice
+import com.ttmuse.sentinel.model.BiometricPolicy
+import com.ttmuse.sentinel.model.EndpointProfile
+import com.ttmuse.sentinel.model.ThemeID
+import com.ttmuse.sentinel.net.UrlNormalizer
+import org.json.JSONObject
+
+interface PreferencesStore {
+    fun getString(key: String): String?
+    fun getBoolean(key: String, default: Boolean): Boolean
+    fun putString(key: String, value: String?)
+    fun putBoolean(key: String, value: Boolean)
+}
+
+class SharedPreferencesStore(private val prefs: SharedPreferences) : PreferencesStore {
+    override fun getString(key: String): String? = prefs.getString(key, null)
+    override fun getBoolean(key: String, default: Boolean): Boolean = prefs.getBoolean(key, default)
+    override fun putString(key: String, value: String?) {
+        prefs.edit().apply {
+            if (value == null) remove(key) else putString(key, value)
+        }.apply()
+    }
+    override fun putBoolean(key: String, value: Boolean) {
+        prefs.edit().putBoolean(key, value).apply()
+    }
+}
+
+class InMemoryPreferencesStore : PreferencesStore {
+    private val strings = mutableMapOf<String, String>()
+    private val booleans = mutableMapOf<String, Boolean>()
+
+    override fun getString(key: String): String? = strings[key]
+    override fun getBoolean(key: String, default: Boolean): Boolean = booleans[key] ?: default
+    override fun putString(key: String, value: String?) {
+        if (value == null) strings.remove(key) else strings[key] = value
+    }
+    override fun putBoolean(key: String, value: Boolean) {
+        booleans[key] = value
+    }
+}
+
+/**
+ * Manages user settings and endpoint-keyed profiles.
+ * Real profiles are stored in [PREFS_REAL], strictly separated from Demo Mode
+ * state stored in [PREFS_DEMO].
+ */
+class ProfileStore(
+    private val prefs: PreferencesStore,
+    private val allowDebugLoopbackHttp: Boolean = false,
+    private val demoPrefs: PreferencesStore = prefs
+) {
+    companion object {
+        const val PREFS_REAL = "com.ttmuse.sentinel.prefs"
+        const val PREFS_DEMO = "com.ttmuse.sentinel.demo"
+
+        private const val KEY_PROFILES = "profiles_json"
+        private const val KEY_ACTIVE_ENDPOINT = "active_endpoint"
+        private const val KEY_THEME = "theme_id"
+        private const val KEY_SWAP_SWIPE = "swap_swipe_direction"
+        private const val KEY_BIOMETRIC_POLICY = "biometric_policy"
+        private const val KEY_APP_ICON = "app_icon_choice"
+        private const val KEY_DEMO_MODE = "demo_mode_enabled"
+
+        fun fromContext(context: Context): ProfileStore = ProfileStore(
+            prefs = SharedPreferencesStore(context.getSharedPreferences(PREFS_REAL, Context.MODE_PRIVATE)),
+            demoPrefs = SharedPreferencesStore(context.getSharedPreferences(PREFS_DEMO, Context.MODE_PRIVATE))
+        )
+    }
+
+    var demoModeEnabled: Boolean
+        get() = demoPrefs.getBoolean(KEY_DEMO_MODE, false)
+        set(value) = demoPrefs.putBoolean(KEY_DEMO_MODE, value)
+
+    var themeId: ThemeID
+        get() = ThemeID.fromWire(prefs.getString(KEY_THEME))
+        set(value) = prefs.putString(KEY_THEME, value.wireValue)
+
+    var swapSwipeDirection: Boolean
+        get() = prefs.getBoolean(KEY_SWAP_SWIPE, false)
+        set(value) = prefs.putBoolean(KEY_SWAP_SWIPE, value)
+
+    var biometricPolicy: BiometricPolicy
+        get() = BiometricPolicy.fromWire(prefs.getString(KEY_BIOMETRIC_POLICY))
+        set(value) = prefs.putString(KEY_BIOMETRIC_POLICY, value.wireValue)
+
+    var appIconChoice: AppIconChoice
+        get() = AppIconChoice.fromWire(prefs.getString(KEY_APP_ICON))
+        set(value) = prefs.putString(KEY_APP_ICON, value.wireValue)
+
+    var activeEndpoint: String?
+        get() = prefs.getString(KEY_ACTIVE_ENDPOINT)
+        set(value) = prefs.putString(KEY_ACTIVE_ENDPOINT, value)
+
+    fun listProfiles(): List<EndpointProfile> {
+        val raw = prefs.getString(KEY_PROFILES) ?: return emptyList()
+        return try {
+            val map = JSONObject(raw)
+            val result = mutableListOf<EndpointProfile>()
+            val keys = map.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                result.add(EndpointProfile.fromJson(map.getJSONObject(k)))
+            }
+            result.sortedBy { it.endpoint }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun getProfile(endpointRaw: String): EndpointProfile? {
+        val key = normalizeKey(endpointRaw)
+        return listProfiles().firstOrNull { it.endpoint == key }
+    }
+
+    fun getActiveProfile(): EndpointProfile? = activeEndpoint?.let { getProfile(it) }
+
+    fun saveProfile(profile: EndpointProfile) {
+        val key = normalizeKey(profile.endpoint)
+        val normalized = profile.copy(endpoint = key)
+        val map = loadProfilesObject()
+        map.put(key, normalized.toJson())
+        prefs.putString(KEY_PROFILES, map.toString())
+        if (activeEndpoint == null) {
+            activeEndpoint = key
+        }
+    }
+
+    fun removeProfile(endpointRaw: String) {
+        val key = normalizeKey(endpointRaw)
+        val map = loadProfilesObject()
+        map.remove(key)
+        prefs.putString(KEY_PROFILES, map.toString())
+        if (activeEndpoint == key) {
+            activeEndpoint = listProfiles().firstOrNull()?.endpoint
+        }
+    }
+
+    fun updateCursor(endpointRaw: String, cursor: Long) {
+        val existing = getProfile(endpointRaw) ?: return
+        if (cursor > existing.lastCursor) {
+            saveProfile(existing.copy(lastCursor = cursor))
+        }
+    }
+
+    private fun normalizeKey(raw: String): String =
+        UrlNormalizer.normalizeBaseUrl(raw, allowDebugLoopbackHttp)
+
+    private fun loadProfilesObject(): JSONObject {
+        val raw = prefs.getString(KEY_PROFILES) ?: return JSONObject()
+        return try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            JSONObject()
+        }
+    }
+}

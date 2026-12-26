@@ -1,0 +1,172 @@
+package com.ttmuse.sentinel.ui
+
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.ttmuse.sentinel.model.DecisionKind
+import com.ttmuse.sentinel.model.GateEvent
+import com.ttmuse.sentinel.model.RiskLevel
+
+/**
+ * Native event detail sheet.
+ * Per owner ruling (2026-12-24): detail-view decision buttons use pure universal symbols
+ * `✓` / `✗` ONLY, with zero text, across all locales.
+ */
+object EventDetailDialog {
+    fun show(
+        context: Context,
+        event: GateEvent,
+        isDemo: Boolean,
+        onDecision: (DecisionKind) -> Unit
+    ) {
+        val pad = (16 * context.resources.displayMetrics.density).toInt()
+        val smallPad = (8 * context.resources.displayMetrics.density).toInt()
+
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#171A21"))
+            setPadding(pad, pad, pad, pad)
+        }
+
+        if (isDemo) {
+            root.addView(TextView(context).apply {
+                text = "DEMO EVENT — Local only"
+                textSize = 11f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor("#FCD34D"))
+                setPadding(0, 0, 0, smallPad)
+            })
+        }
+
+        val riskColor = when (event.risk) {
+            RiskLevel.RED -> "#EF4444"
+            RiskLevel.ORANGE -> "#F59E0B"
+            RiskLevel.NONE -> "#22C55E"
+        }
+
+        root.addView(TextView(context).apply {
+            text = "${event.action}  •  ${event.risk.displayLabel}"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor(riskColor))
+        })
+
+        root.addView(TextView(context).apply {
+            text = event.title
+            textSize = 19f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#F3F4F6"))
+            setPadding(0, smallPad, 0, smallPad)
+        })
+
+        root.addView(metaLine(context, "Caller", event.caller))
+        root.addView(metaLine(context, "Target", event.target))
+        root.addView(metaLine(context, "Event ID", event.id))
+        root.addView(metaLine(context, "Expires", event.expiry))
+
+        root.addView(TextView(context).apply {
+            text = event.reason
+            textSize = 14f
+            setTextColor(Color.parseColor("#D1D5DB"))
+            setPadding(0, pad, 0, smallPad)
+        })
+
+        if (event.scan.hits.isNotEmpty()) {
+            val hitsText = event.scan.hits.toSortedMap().entries
+                .joinToString("\n") { "• ${it.key}: ${it.value}" }
+            root.addView(TextView(context).apply {
+                text = "Scan Hits" + (if (event.scan.escalated) " (Escalated)" else "") + "\n$hitsText"
+                textSize = 13f
+                setTextColor(Color.parseColor("#FCA5A5"))
+                setPadding(0, smallPad, 0, pad)
+            })
+        }
+
+        val scroll = ScrollView(context).apply { addView(root) }
+
+        val dialog = AlertDialog.Builder(context)
+            .setView(scroll)
+            .create()
+
+        // Pure universal symbols ONLY: ✗ / ✓ (no text labels, all locales)
+        val buttonRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, pad, 0, 0)
+        }
+
+        val denyBtn = Button(context).apply {
+            text = "✗"
+            textSize = 24f
+            setTextColor(Color.WHITE)
+            contentDescription = "Deny"
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#DC2626"))
+                cornerRadius = 24f
+            }
+            setOnClickListener {
+                dialog.dismiss()
+                onDecision(DecisionKind.DENY)
+            }
+        }
+
+        val approveBtn = Button(context).apply {
+            text = "✓"
+            textSize = 24f
+            setTextColor(Color.WHITE)
+            contentDescription = "Approve"
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#16A34A"))
+                cornerRadius = 24f
+            }
+            setOnClickListener {
+                dialog.dismiss()
+                onDecision(DecisionKind.APPROVE)
+            }
+        }
+
+        val btnLpLeft = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = smallPad
+        }
+        val btnLpRight = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = smallPad
+        }
+        buttonRow.addView(denyBtn, btnLpLeft)
+        buttonRow.addView(approveBtn, btnLpRight)
+        root.addView(buttonRow)
+
+        ViewCompat.setOnApplyWindowInsetsListener(scroll) { v, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            v.setPadding(insets.left, insets.top, insets.right, insets.bottom)
+            windowInsets
+        }
+        dialog.show()
+        dialog.window?.let { win ->
+            WindowInsetsControllerCompat(win, win.decorView).apply {
+                isAppearanceLightStatusBars = false
+                isAppearanceLightNavigationBars = false
+            }
+        }
+        ViewCompat.requestApplyInsets(scroll)
+    }
+
+    private fun metaLine(context: Context, label: String, value: String): TextView =
+        TextView(context).apply {
+            text = "$label: $value"
+            textSize = 12f
+            setTextColor(Color.parseColor("#9CA3AF"))
+            setPadding(0, 2, 0, 2)
+        }
+}

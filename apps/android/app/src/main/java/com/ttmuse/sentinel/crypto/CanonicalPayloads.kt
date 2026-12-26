@@ -1,0 +1,150 @@
+package com.ttmuse.sentinel.crypto
+
+import com.ttmuse.sentinel.model.DecisionKind
+import java.math.BigInteger
+import java.security.MessageDigest
+import java.security.interfaces.ECPublicKey
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+
+/**
+ * Frozen canonical preimage builders and X9.63 P-256 helpers matching
+ * `crates/libnearpush/src/crypto.rs` byte-for-byte.
+ */
+object CanonicalPayloads {
+    const val DECISION_DOMAIN = "sentinel-gate-decision-v1"
+    const val PAIRING_DOMAIN = "sentinel-gate-pairing-v1"
+
+    private val RFC3339_SECONDS: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'").withZone(ZoneOffset.UTC)
+
+    fun validatePreimageField(name: String, value: String) {
+        if (value.trim().isEmpty()) {
+            throw IllegalArgumentException("preimage field '$name' must not be empty")
+        }
+        if (value.contains('\n') || value.contains('\r')) {
+            throw IllegalArgumentException("preimage field '$name' must not contain CR or LF")
+        }
+    }
+
+    /**
+     * Frozen canonical decision preimage:
+     * ```
+     * sentinel-gate-decision-v1\n
+     * {rp_id}\n
+     * {device_id}\n
+     * {key_id}\n
+     * {decision_id}\n
+     * {event_id}\n
+     * {decision}\n
+     * {signed_at}\n
+     * ```
+     */
+    fun buildDecisionPreimage(
+        rpId: String,
+        deviceId: String,
+        keyId: String,
+        decisionId: String,
+        eventId: String,
+        decision: DecisionKind,
+        signedAt: String
+    ): ByteArray {
+        validatePreimageField("rp_id", rpId)
+        validatePreimageField("device_id", deviceId)
+        validatePreimageField("key_id", keyId)
+        validatePreimageField("decision_id", decisionId)
+        validatePreimageField("event_id", eventId)
+        validatePreimageField("signed_at", signedAt)
+
+        val text = buildString {
+            append(DECISION_DOMAIN).append('\n')
+            append(rpId).append('\n')
+            append(deviceId).append('\n')
+            append(keyId).append('\n')
+            append(decisionId).append('\n')
+            append(eventId).append('\n')
+            append(decision.wireValue).append('\n')
+            append(signedAt).append('\n')
+        }
+        return text.toByteArray(Charsets.UTF_8)
+    }
+
+    /**
+     * Frozen canonical pairing proof-of-possession preimage:
+     * ```
+     * sentinel-gate-pairing-v1\n
+     * {rp_id}\n
+     * {tailnet_identity}\n
+     * {device_id}\n
+     * {key_id}\n
+     * {challenge}\n
+     * ```
+     */
+    fun buildPairingPreimage(
+        rpId: String,
+        tailnetIdentity: String,
+        deviceId: String,
+        keyId: String,
+        challenge: String
+    ): ByteArray {
+        validatePreimageField("rp_id", rpId)
+        validatePreimageField("tailnet_identity", tailnetIdentity)
+        validatePreimageField("device_id", deviceId)
+        validatePreimageField("key_id", keyId)
+        validatePreimageField("challenge", challenge)
+
+        val text = buildString {
+            append(PAIRING_DOMAIN).append('\n')
+            append(rpId).append('\n')
+            append(tailnetIdentity).append('\n')
+            append(deviceId).append('\n')
+            append(keyId).append('\n')
+            append(challenge).append('\n')
+        }
+        return text.toByteArray(Charsets.UTF_8)
+    }
+
+    fun formatRfc3339UtcSeconds(instant: Instant = Instant.now()): String =
+        RFC3339_SECONDS.format(instant)
+
+    /**
+     * Encodes an EC P-256 public key into uncompressed ANSI X9.63 format:
+     * 65 bytes = `0x04 || X(32 bytes BE) || Y(32 bytes BE)`.
+     */
+    fun encodeX963P256PublicKey(publicKey: ECPublicKey): ByteArray {
+        val out = ByteArray(65)
+        out[0] = 0x04
+        val x = bigIntToFixed32(publicKey.w.affineX)
+        val y = bigIntToFixed32(publicKey.w.affineY)
+        System.arraycopy(x, 0, out, 1, 32)
+        System.arraycopy(y, 0, out, 33, 32)
+        return out
+    }
+
+    internal fun bigIntToFixed32(value: BigInteger): ByteArray {
+        val raw = value.toByteArray()
+        return when {
+            raw.size == 32 -> raw
+            raw.size == 33 && raw[0] == 0.toByte() -> raw.copyOfRange(1, 33)
+            raw.size < 32 -> {
+                val out = ByteArray(32)
+                System.arraycopy(raw, 0, out, 32 - raw.size, raw.size)
+                out
+            }
+            else -> throw IllegalArgumentException("P-256 coordinate exceeds 32 bytes: ${raw.size}")
+        }
+    }
+
+    /**
+     * Derives a stable, preimage-safe `key_id` matching iOS (`pk_<first 8 bytes SHA-256 hex>`).
+     */
+    fun deriveKeyId(x963Bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(x963Bytes)
+        val hex = StringBuilder(16)
+        for (i in 0 until 8) {
+            hex.append(String.format("%02x", digest[i]))
+        }
+        return "pk_$hex"
+    }
+}

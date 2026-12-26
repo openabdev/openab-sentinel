@@ -1,0 +1,653 @@
+package com.ttmuse.sentinel.ui
+
+import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.Bundle
+import android.view.Gravity
+import android.view.View
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.ttmuse.sentinel.BuildConfig
+import com.ttmuse.sentinel.R
+import com.ttmuse.sentinel.auth.AndroidBiometricAuthenticator
+import com.ttmuse.sentinel.auth.BiometricGateResult
+import com.ttmuse.sentinel.auth.BiometricPolicyGate
+import com.ttmuse.sentinel.bridge.BridgeError
+import com.ttmuse.sentinel.bridge.OpenEventBridgeRequest
+import com.ttmuse.sentinel.bridge.SentinelBridge
+import com.ttmuse.sentinel.bridge.SentinelBridgeDelegate
+import com.ttmuse.sentinel.bridge.SignDecisionBridgeRequest
+import com.ttmuse.sentinel.bridge.WebViewOriginAllowlist
+import com.ttmuse.sentinel.crypto.AndroidKeyStoreProvider
+import com.ttmuse.sentinel.crypto.CanonicalPayloads
+import com.ttmuse.sentinel.crypto.DeviceKeyStoring
+import com.ttmuse.sentinel.crypto.KeyAliasPolicy
+import com.ttmuse.sentinel.crypto.KeyStoreError
+import com.ttmuse.sentinel.crypto.KeyStoreProvider
+import com.ttmuse.sentinel.demo.DemoSession
+import com.ttmuse.sentinel.demo.SentinelSessionRouter
+import com.ttmuse.sentinel.model.AppIconChoice
+import com.ttmuse.sentinel.model.BiometricPolicy
+import com.ttmuse.sentinel.model.DecisionKind
+import com.ttmuse.sentinel.model.EndpointProfile
+import com.ttmuse.sentinel.model.EventStatus
+import com.ttmuse.sentinel.model.GateEvent
+import com.ttmuse.sentinel.model.RiskLevel
+import com.ttmuse.sentinel.model.SignedDecisionRequest
+import com.ttmuse.sentinel.model.ThemeID
+import com.ttmuse.sentinel.net.EventFeedSocket
+import com.ttmuse.sentinel.net.OkHttpFeedTransport
+import com.ttmuse.sentinel.net.OkHttpTransport
+import com.ttmuse.sentinel.store.LiveFeedState
+import com.ttmuse.sentinel.store.ProfileStore
+import com.ttmuse.sentinel.store.UnpairResult
+import com.ttmuse.sentinel.store.unpairSafely
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Base64
+import java.util.UUID
+
+class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog.Listener {
+    private lateinit var store: ProfileStore
+    private lateinit var keyStoreProvider: KeyStoreProvider
+    private lateinit var biometricGate: BiometricPolicyGate
+    private lateinit var bridge: SentinelBridge
+    private lateinit var sessionRouter: SentinelSessionRouter
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var demoSession = DemoSession()
+    private val liveFeedState = LiveFeedState()
+    private var catchUpJob: Job? = null
+    private var resyncJob: Job? = null
+    private var eventSocket: EventFeedSocket? = null
+    private var webViewReady = false
+
+    @Volatile
+    private var currentWebViewUrl: String? = null
+
+    private lateinit var demoBanner: TextView
+    private lateinit var keyLostBanner: TextView
+    private lateinit var statusLabel: TextView
+    private lateinit var webView: WebView
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+
+        store = ProfileStore.fromContext(this)
+        keyStoreProvider = AndroidKeyStoreProvider()
+        biometricGate = BiometricPolicyGate(AndroidBiometricAuthenticator(this))
+        bridge = SentinelBridge(
+            delegate = this,
+            isOriginAllowed = {
+                WebViewOriginAllowlist.isAllowedUrl(currentWebViewUrl, activePairedOrigin())
+            }
+        )
+        val liveTransport = OkHttpTransport()
+        sessionRouter = SentinelSessionRouter(
+            store = store,
+            liveHttpTransport = liveTransport,
+            liveFeedTransport = OkHttpFeedTransport(liveTransport.client),
+            keyStoreProvider = keyStoreProvider,
+            demoTransport = demoSession.transport,
+            allowSimulatedKey = BuildConfig.DEBUG
+        )
+
+        // First launch with no paired profiles opens cleanly into Demo Mode (#149/#177).
+        if (store.listProfiles().isEmpty() && !store.demoModeEnabled) {
+            store.demoModeEnabled = true
+        }
+
+        buildLayout()
+        configureWebView()
+        refreshMode()
+    }
+
+    override fun onDestroy() {
+        catchUpJob?.cancel()
+        catchUpJob = null
+        resyncJob?.cancel()
+        resyncJob = null
+        eventSocket?.shutdown()
+        eventSocket = null
+        scope.cancel()
+        webView.removeJavascriptInterface(SentinelBridge.JS_OBJECT_NAME)
+        webView.destroy()
+        super.onDestroy()
+    }
+
+    private fun activePairedOrigin(): String? =
+        if (store.demoModeEnabled) null else store.getActiveProfile()?.endpoint
+
+    private fun keyStoreForProfile(profile: EndpointProfile): DeviceKeyStoring {
+        val alias = profile.keyAlias ?: KeyAliasPolicy.aliasForEndpoint(profile.endpoint)
+        return keyStoreProvider.forAlias(alias)
+    }
+
+    private fun buildLayout() {
+        val density = resources.displayMetrics.density
+        val pad = (12 * density).toInt()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0F1115"))
+        }
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#111318"))
+            setPadding(pad, pad / 2, pad, pad / 2)
+        }
+
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(TextView(this).apply {
+            text = getString(R.string.app_name)
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+        })
+        statusLabel = TextView(this).apply {
+            text = ""
+            textSize = 11f
+            setTextColor(Color.parseColor("#9CA3AF"))
+        }
+        titleCol.addView(statusLabel)
+        topBar.addView(titleCol)
+
+        topBar.addView(Button(this).apply {
+            text = "Settings"
+            textSize = 12f
+            setOnClickListener { openSettings() }
+        })
+        root.addView(topBar)
+
+        demoBanner = TextView(this).apply {
+            text = getString(R.string.demo_banner)
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#111827"))
+            setBackgroundColor(Color.parseColor("#FBBF24"))
+            gravity = Gravity.CENTER
+            setPadding(pad, pad / 2, pad, pad / 2)
+            visibility = View.GONE
+        }
+        root.addView(demoBanner)
+
+        keyLostBanner = TextView(this).apply {
+            text = getString(R.string.key_lost_banner)
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#B91C1C"))
+            gravity = Gravity.CENTER
+            setPadding(pad, pad / 2, pad, pad / 2)
+            visibility = View.GONE
+        }
+        root.addView(keyLostBanner)
+
+        webView = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            setBackgroundColor(Color.parseColor("#0F1115"))
+        }
+        root.addView(webView)
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            v.setPadding(insets.left, insets.top, insets.right, insets.bottom)
+            windowInsets
+        }
+        setContentView(root)
+        ViewCompat.requestApplyInsets(root)
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configureWebView() {
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = false
+            allowFileAccess = false
+            allowContentAccess = false
+        }
+        webView.webChromeClient = WebChromeClient()
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val target = request?.url?.toString()
+                return !WebViewOriginAllowlist.isAllowedUrl(target, activePairedOrigin())
+            }
+
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                return !WebViewOriginAllowlist.isAllowedUrl(url, activePairedOrigin())
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                currentWebViewUrl = url
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                currentWebViewUrl = url
+                webViewReady = true
+                if (WebViewOriginAllowlist.isAllowedUrl(url, activePairedOrigin())) {
+                    webView.evaluateJavascript(SentinelBridge.webkitBridgeShimJavaScript(), null)
+                    pushStateToWebView()
+                }
+            }
+        }
+        webView.addJavascriptInterface(bridge.jsInterface, SentinelBridge.JS_OBJECT_NAME)
+    }
+
+    private fun refreshMode() {
+        catchUpJob?.cancel()
+        catchUpJob = null
+        resyncJob?.cancel()
+        resyncJob = null
+        eventSocket?.shutdown()
+        eventSocket = null
+        webViewReady = false
+        currentWebViewUrl = WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL
+
+        if (store.demoModeEnabled) {
+            liveFeedState.resetFor(null)
+            demoBanner.visibility = View.VISIBLE
+            keyLostBanner.visibility = View.GONE
+            statusLabel.text = "DEMO (Offline)"
+            webView.loadUrl(WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL)
+            return
+        }
+
+        demoBanner.visibility = View.GONE
+        val profile = store.getActiveProfile()
+        if (profile == null || !profile.isPaired) {
+            liveFeedState.resetFor(null)
+            keyLostBanner.visibility = View.GONE
+            statusLabel.text = "Not paired — open Settings"
+            webView.loadUrl(WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL)
+            return
+        }
+
+        val sessionEpoch = liveFeedState.resetFor(profile.endpoint)
+        val existingKey = keyStoreForProfile(profile).peekExistingKeyInfo()
+        val keyMissing = existingKey == null || existingKey.keyId != profile.keyId
+        keyLostBanner.visibility = if (keyMissing) View.VISIBLE else View.GONE
+        statusLabel.text = if (keyMissing) "Re-pair required" else "Connecting…"
+
+        // Load card UI shell and start WebSocket + catch-up REST sync.
+        webView.loadUrl(WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL)
+        startLiveFeed(profile, sessionEpoch)
+    }
+
+    private fun startLiveFeed(profile: EndpointProfile, sessionEpoch: Long) {
+        if (store.demoModeEnabled) return
+        val activeGate = sessionRouter.activeGateClient()
+        val activeFeed = sessionRouter.activeFeedTransport()
+
+        catchUpJob = scope.launch(Dispatchers.IO) {
+            try {
+                val caughtUp = activeGate.listEvents(
+                    endpointRaw = profile.endpoint,
+                    since = profile.lastCursor.takeIf { it > 0L },
+                    status = EventStatus.PENDING
+                )
+                withContext(Dispatchers.Main) {
+                    mergeEvents(caughtUp, profile.endpoint, sessionEpoch)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
+                        statusLabel.text = "Catch-up error: ${e.message}"
+                    }
+                }
+            }
+        }
+
+        eventSocket = EventFeedSocket(
+            feedTransport = activeFeed,
+            baseUrl = profile.endpoint,
+            initialCursor = profile.lastCursor,
+            onEvent = { evt ->
+                runOnUiThread { mergeEvents(listOf(evt), profile.endpoint, sessionEpoch) }
+            },
+            onResyncRequested = { cursor ->
+                resyncJob?.cancel()
+                resyncJob = scope.launch(Dispatchers.IO) {
+                    runCatching {
+                        sessionRouter.activeGateClient()
+                            .listEvents(profile.endpoint, since = cursor, status = EventStatus.PENDING)
+                    }.onSuccess { list ->
+                        withContext(Dispatchers.Main) { mergeEvents(list, profile.endpoint, sessionEpoch) }
+                    }
+                }
+            },
+            onStateChange = { connected ->
+                runOnUiThread {
+                    if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
+                        statusLabel.text = if (connected) "Connected (WS)" else "Reconnecting…"
+                    }
+                }
+            },
+            onTransportError = { err ->
+                runOnUiThread {
+                    if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
+                        statusLabel.text = "Feed error: ${err.message}"
+                    }
+                }
+            }
+        ).also { it.connect() }
+    }
+
+    private fun mergeEvents(incoming: List<GateEvent>, endpoint: String, sessionEpoch: Long) {
+        val activeEndpoint = store.getActiveProfile()?.endpoint
+        if (store.demoModeEnabled || activeEndpoint != endpoint) {
+            return
+        }
+        val accepted = liveFeedState.mergeIfActive(
+            endpoint = endpoint,
+            epoch = sessionEpoch,
+            isDemoMode = store.demoModeEnabled,
+            incoming = incoming
+        ) { cursor ->
+            store.updateCursor(endpoint, cursor)
+            eventSocket?.updateCursor(cursor)
+        }
+        if (accepted) {
+            pushStateToWebView()
+        }
+    }
+
+    private fun currentEvents(): List<GateEvent> =
+        if (store.demoModeEnabled) demoSession.pendingEvents else liveFeedState.currentEvents
+
+    private fun pushStateToWebView() {
+        if (!webViewReady) return
+        webView.evaluateJavascript(SentinelBridge.applyThemeJavaScript(store.themeId), null)
+        webView.evaluateJavascript(SentinelBridge.setSwipeConfigJavaScript(store.swapSwipeDirection), null)
+        webView.evaluateJavascript(SentinelBridge.setEventsJavaScript(currentEvents()), null)
+    }
+
+    private fun openSettings() {
+        val activeKey = if (store.demoModeEnabled) {
+            null
+        } else {
+            store.getActiveProfile()?.let { keyStoreForProfile(it).peekExistingKeyInfo() }
+        }
+        SettingsDialog.show(
+            context = this,
+            store = store,
+            keyInfo = activeKey,
+            listener = this
+        )
+    }
+
+    // MARK: - SentinelBridgeDelegate
+
+    override fun onSignDecision(request: SignDecisionBridgeRequest) {
+        runOnUiThread {
+            val event = currentEvents().firstOrNull { it.id == request.eventId } ?: run {
+                pushStateToWebView()
+                return@runOnUiThread
+            }
+            // Red-card rule: credential-hit cards cannot be swipe-approved from the deck.
+            if (request.decision == DecisionKind.APPROVE && event.risk == RiskLevel.RED) {
+                pushStateToWebView()
+                Toast.makeText(this, "Red card locked — open detail view to approve.", Toast.LENGTH_SHORT).show()
+                return@runOnUiThread
+            }
+            handleDecision(event, request.decision)
+        }
+    }
+
+    override fun onOpenEvent(request: OpenEventBridgeRequest) {
+        runOnUiThread {
+            val event = currentEvents().firstOrNull { it.id == request.id } ?: return@runOnUiThread
+            EventDetailDialog.show(
+                context = this,
+                event = event,
+                isDemo = store.demoModeEnabled,
+                onDecision = { decision -> handleDecision(event, decision) }
+            )
+        }
+    }
+
+    override fun onRejected(error: BridgeError, method: String) {
+        runOnUiThread {
+            Toast.makeText(this, "Bridge rejected $method: ${error.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun handleDecision(event: GateEvent, decision: DecisionKind) {
+        scope.launch {
+            val authResult = biometricGate.authorize(
+                policy = store.biometricPolicy,
+                decision = decision,
+                risk = event.risk,
+                eventId = event.id
+            )
+            val allowed = when (authResult) {
+                is BiometricGateResult.Allowed -> authResult
+                is BiometricGateResult.Denied -> {
+                    // Restore swiped card on biometric cancel / unavailable / fail-closed (B5 F1).
+                    pushStateToWebView()
+                    Toast.makeText(this@MainActivity, authResult.reason, Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+            }
+
+            if (store.demoModeEnabled) {
+                demoSession.recordDecision(
+                    eventId = event.id,
+                    decision = decision,
+                    ownerPresenceVerified = allowed.verified
+                )
+                pushStateToWebView()
+                val label = if (decision == DecisionKind.APPROVE) "Approved" else "Denied"
+                Toast.makeText(this@MainActivity, "DEMO: $label (local only)", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+
+            val profile = store.getActiveProfile()
+            if (profile == null || !profile.isPaired) {
+                pushStateToWebView()
+                Toast.makeText(this@MainActivity, "Not paired with any gate endpoint.", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+
+            val profileKeyStore = keyStoreForProfile(profile)
+            try {
+                val keyInfo = profileKeyStore.loadExistingKeyInfo()
+                if (keyInfo.keyId != profile.keyId) {
+                    throw KeyStoreError.KeyIdMismatch(profile.keyId.orEmpty(), keyInfo.keyId)
+                }
+                val decisionId = UUID.randomUUID().toString().lowercase()
+                val signedAt = CanonicalPayloads.formatRfc3339UtcSeconds()
+                val preimage = CanonicalPayloads.buildDecisionPreimage(
+                    rpId = profile.rpId!!,
+                    deviceId = profile.deviceId!!,
+                    keyId = keyInfo.keyId,
+                    decisionId = decisionId,
+                    eventId = event.id,
+                    decision = decision,
+                    signedAt = signedAt
+                )
+                val sigB64 = Base64.getEncoder().encodeToString(profileKeyStore.sign(preimage))
+                val req = SignedDecisionRequest(
+                    rpId = profile.rpId,
+                    deviceId = profile.deviceId,
+                    keyId = keyInfo.keyId,
+                    decisionId = decisionId,
+                    eventId = event.id,
+                    decision = decision,
+                    signedAt = signedAt,
+                    signatureDerB64 = sigB64,
+                    ownerPresenceVerified = allowed.verified,
+                    simulated = false
+                )
+                val activeGate = sessionRouter.activeGateClient()
+                withContext(Dispatchers.IO) {
+                    activeGate.submitDecision(profile.endpoint, req)
+                }
+                liveFeedState.removeEvent(event.id)
+                pushStateToWebView()
+                Toast.makeText(
+                    this@MainActivity,
+                    "${decision.wireValue.uppercase()} submitted",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } catch (e: KeyStoreError) {
+                keyLostBanner.visibility = View.VISIBLE
+                statusLabel.text = "Re-pair required"
+                pushStateToWebView()
+                Toast.makeText(this@MainActivity, e.message, Toast.LENGTH_LONG).show()
+            } catch (e: Exception) {
+                pushStateToWebView()
+                Toast.makeText(this@MainActivity, "Submit failed: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    // MARK: - SettingsDialog.Listener
+
+    override fun onDemoModeChanged(enabled: Boolean) {
+        refreshMode()
+    }
+
+    override fun onThemeChanged(theme: ThemeID) {
+        pushStateToWebView()
+    }
+
+    override fun onSwapSwipeChanged(swapped: Boolean) {
+        pushStateToWebView()
+    }
+
+    override fun onBiometricPolicyChanged(policy: BiometricPolicy) {
+        Toast.makeText(this, "Biometric policy: ${policy.displayName}", Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onAppIconChanged(choice: AppIconChoice) {
+        AppIconSwitcher.apply(this, choice)
+        Toast.makeText(this, "App icon updated to ${choice.displayName}", Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onPairEndpoint(endpoint: String) {
+        if (store.demoModeEnabled) {
+            Toast.makeText(this, "Disable Demo Mode before pairing a live endpoint.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val activeGate = sessionRouter.activeGateClient()
+        val activePairing = sessionRouter.activePairingClient()
+        scope.launch(Dispatchers.IO) {
+            try {
+                val wellKnown = activeGate.discoverGate(endpoint)
+                val result = activePairing.pair(endpoint, deviceName = android.os.Build.MODEL)
+                val previousAlias = store.getProfile(result.normalizedEndpoint)?.keyAlias
+                val profile = EndpointProfile(
+                    endpoint = result.normalizedEndpoint,
+                    rpId = result.rpId,
+                    rpName = result.rpName,
+                    deviceId = result.profile.deviceId,
+                    keyId = result.keyInfo.keyId,
+                    keyAlias = result.keyAlias,
+                    tailnetIdentity = result.profile.tailnetIdentity,
+                    wellKnown = wellKnown
+                )
+                withContext(Dispatchers.Main) {
+                    store.saveProfile(profile)
+                    store.activeEndpoint = profile.endpoint
+                    store.demoModeEnabled = false
+                    // Delete previous working key ONLY after the new enrollment is saved.
+                    if (!previousAlias.isNullOrBlank() && previousAlias != result.keyAlias) {
+                        runCatching { keyStoreProvider.forAlias(previousAlias).deleteKey() }
+                    }
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Paired (${result.keyInfo.securityLevelLabel})",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    refreshMode()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Pairing failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    override fun onSelectProfile(endpoint: String) {
+        store.activeEndpoint = endpoint
+        store.demoModeEnabled = false
+        refreshMode()
+    }
+
+    override fun onUnpairProfile(endpoint: String) {
+        if (store.demoModeEnabled) {
+            Toast.makeText(this, "Disable Demo Mode before unpairing a live endpoint.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val activePairing = sessionRouter.activePairingClient()
+        scope.launch(Dispatchers.IO) {
+            val result = unpairSafely(
+                endpoint = endpoint,
+                store = store,
+                pairingClient = activePairing,
+                keyStoreProvider = keyStoreProvider
+            )
+            withContext(Dispatchers.Main) {
+                when (result) {
+                    is UnpairResult.Success -> {
+                        Toast.makeText(this@MainActivity, "Unpaired successfully.", Toast.LENGTH_SHORT).show()
+                        refreshMode()
+                    }
+                    is UnpairResult.Failed -> {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Unpair failed — server did not revoke device (${result.error.message}). Local key kept; please retry.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onResetDemo() {
+        demoSession.reset()
+        pushStateToWebView()
+        Toast.makeText(this, "Demo events reset", Toast.LENGTH_SHORT).show()
+    }
+}

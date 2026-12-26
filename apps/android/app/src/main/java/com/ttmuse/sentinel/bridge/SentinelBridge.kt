@@ -1,0 +1,209 @@
+package com.ttmuse.sentinel.bridge
+
+import android.webkit.JavascriptInterface
+import com.ttmuse.sentinel.model.DecisionKind
+import com.ttmuse.sentinel.model.GateEvent
+import com.ttmuse.sentinel.model.ThemeID
+import org.json.JSONObject
+import java.net.URI
+
+data class SignDecisionBridgeRequest(val eventId: String, val decision: DecisionKind)
+data class OpenEventBridgeRequest(val id: String)
+
+sealed class BridgeAction {
+    data class SignDecision(val request: SignDecisionBridgeRequest) : BridgeAction()
+    data class OpenEvent(val request: OpenEventBridgeRequest) : BridgeAction()
+}
+
+sealed class BridgeError(message: String) : Exception(message) {
+    class UnknownMethod(method: String) : BridgeError("Unknown bridge method: $method")
+    class InvalidPayload(detail: String) : BridgeError(detail)
+    class EmptyIdentifier(field: String) : BridgeError("Empty identifier: $field")
+    class UnexpectedFields(fields: Set<String>) : BridgeError("Unexpected fields: $fields")
+    class DisallowedOrigin(reason: String) : BridgeError("Bridge call rejected: $reason")
+}
+
+/**
+ * Strict URL/origin allowlist for WebView navigation and JS bridge calls.
+ * Only the bundled placeholder asset and the actively paired daemon origin are permitted.
+ */
+object WebViewOriginAllowlist {
+    const val PLACEHOLDER_ASSET_URL = "file:///android_asset/placeholder-card.html"
+
+    fun isAllowedUrl(url: String?, allowedPairedOrigin: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val trimmed = url.trim()
+        if (trimmed == PLACEHOLDER_ASSET_URL ||
+            trimmed.startsWith("$PLACEHOLDER_ASSET_URL?") ||
+            trimmed.startsWith("$PLACEHOLDER_ASSET_URL#")
+        ) {
+            return true
+        }
+        val expectedOrigin = allowedPairedOrigin?.let { extractOrigin(it) } ?: return false
+        val actualOrigin = extractOrigin(trimmed) ?: return false
+        return actualOrigin == expectedOrigin
+    }
+
+    internal fun extractOrigin(rawUrl: String): String? {
+        return try {
+            val uri = URI(rawUrl.trim())
+            val scheme = uri.scheme?.lowercase() ?: return null
+            if (scheme != "https" && scheme != "http") return null
+            val host = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+            val port = when {
+                uri.port != -1 -> uri.port
+                scheme == "https" -> 443
+                scheme == "http" -> 80
+                else -> -1
+            }
+            val formattedHost = if (host.contains(":") && !host.startsWith("[")) "[$host]" else host
+            "$scheme://$formattedHost:$port"
+        } catch (_: Exception) {
+            null
+        }
+    }
+}
+
+interface SentinelBridgeDelegate {
+    fun onSignDecision(request: SignDecisionBridgeRequest)
+    fun onOpenEvent(request: OpenEventBridgeRequest)
+    fun onRejected(error: BridgeError, method: String)
+}
+
+/**
+ * Enforces the exact hybrid WebView bridge contract matching iOS `SentinelBridge.swift`:
+ * - Strictly exposes ONLY 2 methods: `signDecision(eventId, decision)` and `openEvent(id)`.
+ * - Passes `themeId` (plus events & swipe direction) into the SPA via JSON-encoded JS snippets.
+ * - Zero key material, tokens, or credentials are ever exposed to JS.
+ */
+class SentinelBridge(
+    private val delegate: SentinelBridgeDelegate,
+    private val isOriginAllowed: () -> Boolean = { false }
+) {
+    companion object {
+        const val JS_OBJECT_NAME = "SentinelNative"
+        val ALLOWED_METHODS: Set<String> = setOf("signDecision", "openEvent")
+        private val ALLOWED_SIGN_KEYS = setOf("eventId", "decision")
+        private val ALLOWED_OPEN_KEYS = setOf("id")
+
+        /**
+         * Parses and strictly validates a raw bridge call against the 2-method allowlist.
+         */
+        fun parse(method: String, jsonPayload: String): BridgeAction {
+            if (method !in ALLOWED_METHODS) {
+                throw BridgeError.UnknownMethod(method)
+            }
+            val obj = try {
+                JSONObject(jsonPayload)
+            } catch (e: Exception) {
+                throw BridgeError.InvalidPayload("Invalid JSON object for $method")
+            }
+            val keys = buildSet {
+                val it = obj.keys()
+                while (it.hasNext()) add(it.next())
+            }
+
+            return when (method) {
+                "signDecision" -> {
+                    val extra = keys - ALLOWED_SIGN_KEYS
+                    if (extra.isNotEmpty()) throw BridgeError.UnexpectedFields(extra)
+                    val eventId = obj.opt("eventId") as? String
+                        ?: throw BridgeError.InvalidPayload("Missing string field 'eventId'")
+                    if (eventId.trim().isEmpty()) throw BridgeError.EmptyIdentifier("eventId")
+                    val rawDecision = obj.opt("decision") as? String
+                        ?: throw BridgeError.InvalidPayload("Missing string field 'decision'")
+                    val decision = try {
+                        DecisionKind.fromWire(rawDecision)
+                    } catch (_: Exception) {
+                        throw BridgeError.InvalidPayload("Field 'decision' must be 'approve' or 'deny'")
+                    }
+                    BridgeAction.SignDecision(SignDecisionBridgeRequest(eventId, decision))
+                }
+
+                "openEvent" -> {
+                    val extra = keys - ALLOWED_OPEN_KEYS
+                    if (extra.isNotEmpty()) throw BridgeError.UnexpectedFields(extra)
+                    val id = obj.opt("id") as? String
+                        ?: throw BridgeError.InvalidPayload("Missing string field 'id'")
+                    if (id.trim().isEmpty()) throw BridgeError.EmptyIdentifier("id")
+                    BridgeAction.OpenEvent(OpenEventBridgeRequest(id))
+                }
+
+                else -> throw BridgeError.UnknownMethod(method)
+            }
+        }
+
+        fun sanitizeForScriptContext(json: String): String =
+            json.replace("</", "<\\/")
+                .replace("\u2028", "\\u2028")
+                .replace("\u2029", "\\u2029")
+
+        fun applyThemeJavaScript(themeId: ThemeID): String {
+            val literal = sanitizeForScriptContext(JSONObject.quote(themeId.wireValue))
+            return "window.SentinelApp && typeof window.SentinelApp.applyTheme === 'function' && window.SentinelApp.applyTheme($literal);"
+        }
+
+        fun setEventsJavaScript(events: List<GateEvent>): String {
+            val json = sanitizeForScriptContext(GateEvent.listToSpaJson(events).toString())
+            return "window.SentinelApp && typeof window.SentinelApp.setEvents === 'function' && window.SentinelApp.setEvents($json);"
+        }
+
+        fun setSwipeConfigJavaScript(swapSwipeDirection: Boolean): String {
+            val json = sanitizeForScriptContext(
+                JSONObject().put("swapSwipeDirection", swapSwipeDirection).toString()
+            )
+            return "window.SentinelApp && typeof window.SentinelApp.setSwipeConfig === 'function' && window.SentinelApp.setSwipeConfig($json);"
+        }
+
+        /**
+         * Compatibility shim forwarding the exact 2 iOS-style `webkit.messageHandlers` calls
+         * to Android's strictly allowlisted JS interface.
+         */
+        fun webkitBridgeShimJavaScript(): String = """
+            (function() {
+              if (!window.$JS_OBJECT_NAME) return;
+              window.webkit = window.webkit || {};
+              window.webkit.messageHandlers = window.webkit.messageHandlers || {};
+              window.webkit.messageHandlers.signDecision = {
+                postMessage: function(payload) {
+                  window.$JS_OBJECT_NAME.signDecision(JSON.stringify(payload));
+                }
+              };
+              window.webkit.messageHandlers.openEvent = {
+                postMessage: function(payload) {
+                  window.$JS_OBJECT_NAME.openEvent(JSON.stringify(payload));
+                }
+              };
+            })();
+        """.trimIndent()
+    }
+
+    val jsInterface = JsInterface()
+
+    inner class JsInterface {
+        @JavascriptInterface
+        fun signDecision(payloadJson: String) {
+            dispatch("signDecision", payloadJson)
+        }
+
+        @JavascriptInterface
+        fun openEvent(payloadJson: String) {
+            dispatch("openEvent", payloadJson)
+        }
+    }
+
+    private fun dispatch(method: String, payloadJson: String) {
+        if (!isOriginAllowed()) {
+            delegate.onRejected(BridgeError.DisallowedOrigin("disallowed WebView origin"), method)
+            return
+        }
+        try {
+            when (val action = parse(method, payloadJson)) {
+                is BridgeAction.SignDecision -> delegate.onSignDecision(action.request)
+                is BridgeAction.OpenEvent -> delegate.onOpenEvent(action.request)
+            }
+        } catch (e: BridgeError) {
+            delegate.onRejected(e, method)
+        }
+    }
+}
