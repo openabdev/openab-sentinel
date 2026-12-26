@@ -1568,10 +1568,16 @@ path_patterns = ["/hold/*"]
 
         let text = t.audit_text();
         assert!(text.contains("\"identity\":\"auth-caller\""), "{text}");
-        assert!(text.contains("\"transition\":\"held\""), "{text}");
-        assert!(text.contains("\"transition\":\"approved\""), "{text}");
-        assert!(text.contains("\"transition\":\"forward_started\""), "{text}");
-        assert!(text.contains("\"transition\":\"completed\""), "{text}");
+        let transitions: Vec<String> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|v| v["transition"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            transitions,
+            vec!["held", "approved", "forward_started", "completed"],
+            "{text}"
+        );
         assert!(!text.contains(BARE_TOKEN), "token leaked into audit: {text}");
     }
 }
