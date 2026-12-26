@@ -1179,11 +1179,57 @@ paths = ["/api/"]
             .body(Body::empty())
             .unwrap();
         let (p, b) = t.send(r).await.unwrap();
-        assert_refusal("dup auth", &p, &b, 401, "rejected", "caller_rejected");
+        assert_refusal("dup auth", &p, &b, 400, "denied", "authorization_duplicate");
+        let body_text = std::str::from_utf8(&b).unwrap_or("");
+        assert!(
+            !body_text.contains(BARE_TOKEN),
+            "token leaked in error body: {body_text}"
+        );
         assert_eq!(t.hits(), 0);
         let text = t.audit_text();
         assert!(
+            text.contains("\"code\":\"authorization_duplicate\""),
+            "expected authorization_duplicate in audit: {text}"
+        );
+        assert!(
             !text.contains(BARE_TOKEN),
+            "token leaked into audit: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_distinct_authorization_headers_are_rejected_without_echo() {
+        let (t, auth_val) = setup("auth-sha-dup-distinct", false).await;
+        let r = Request::builder()
+            .method("GET")
+            .uri("/discord/api/v10/users/@me")
+            .header("host", AUTH)
+            .header("authorization", WRONG_AUTH)
+            .header("authorization", auth_val.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let (p, b) = t.send(r).await.unwrap();
+        assert_refusal(
+            "dup distinct auth",
+            &p,
+            &b,
+            400,
+            "denied",
+            "authorization_duplicate",
+        );
+        let body_text = std::str::from_utf8(&b).unwrap_or("");
+        assert!(
+            !body_text.contains(BARE_TOKEN) && !body_text.contains("WRONG"),
+            "token leaked in error body: {body_text}"
+        );
+        assert_eq!(t.hits(), 0);
+        let text = t.audit_text();
+        assert!(
+            text.contains("\"code\":\"authorization_duplicate\""),
+            "expected authorization_duplicate in audit: {text}"
+        );
+        assert!(
+            !text.contains(BARE_TOKEN) && !text.contains("WRONG"),
             "token leaked into audit: {text}"
         );
     }
