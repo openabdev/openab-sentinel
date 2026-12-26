@@ -874,6 +874,12 @@ async fn handle_inner(
     // When a caller key IS explicitly presented, never fall back to `authorization_sha256`.
     let keyless = !path_form && !header_present;
     let (identity_name, eff_path, key_echoed, token_admitted) = if keyless {
+        // Refuse duplicate Authorization headers explicitly before admission (matching step 7 for
+        // keyed requests) so operators get `400 authorization_duplicate` instead of falling
+        // through to `401 caller_rejected`.
+        if parts.headers.get_all(header::AUTHORIZATION).iter().count() > 1 {
+            return Ok(refuse(&app, &trail, Code::AuthorizationDuplicate));
+        }
         if let Some(identity) = authorization_identity(&policy.cfg, &parts.headers) {
             let echoed =
                 authorization_echoed(&parts.headers, parts.uri.path(), parts.uri.query());
