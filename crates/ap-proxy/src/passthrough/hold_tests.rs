@@ -5253,6 +5253,18 @@ decision = "hold"
                 libnearpush::RiskLevel::Red,
             ),
             (
+                "PUT",
+                "/github/repos/org/repo/pulls/1/merge;x=1",
+                br#"{"commit_title":"Merge PR #1"}"#,
+                libnearpush::RiskLevel::Red,
+            ),
+            (
+                "PUT",
+                "/github/repos/org/repo/pulls/1/merge;x=1/",
+                br#"{"commit_title":"Merge PR #1"}"#,
+                libnearpush::RiskLevel::Red,
+            ),
+            (
                 "POST",
                 "/github/repos/org/repo/merges",
                 br#"{"base":"main","head":"feat"}"#,
@@ -5260,8 +5272,32 @@ decision = "hold"
             ),
             (
                 "POST",
+                "/github/repos/org/repo/merges;x=1/",
+                br#"{"base":"main","head":"feat"}"#,
+                libnearpush::RiskLevel::Red,
+            ),
+            (
+                "POST",
                 "/github/graphql",
                 br#"{"query":"mutation M { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#,
+                libnearpush::RiskLevel::Red,
+            ),
+            (
+                "POST",
+                "/github/graphql;v=1",
+                br#"{"query":"mutation M { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#,
+                libnearpush::RiskLevel::Red,
+            ),
+            (
+                "POST",
+                "/github/graphql",
+                br#"{"query":"query { viewer { login } }","query":"mutation M { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#,
+                libnearpush::RiskLevel::Red,
+            ),
+            (
+                "POST",
+                "/github/graphql",
+                br#"{"query":"mutation M { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }","query":"query { viewer { login } }"}"#,
                 libnearpush::RiskLevel::Red,
             ),
             (

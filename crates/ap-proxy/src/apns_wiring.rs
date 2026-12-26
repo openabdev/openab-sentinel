@@ -46,14 +46,21 @@ use crate::hold::{ApproveResult, DenyResult, Table};
 /// Approver label written to `ap-proxy` audit records for decisions bridged from `GateStore`.
 pub const GATE_APPROVER: &str = "apns-gate";
 
-/// Returns `true` when the HTTP request represents a GitHub merge action that requires
-/// high-risk (`RiskLevel::Red`) owner-presence verification on approve:
-/// - REST `PUT /repos/{owner}/{repo}/pulls/{number}/merge` (case-insensitive path, ignores query/fragment)
-/// - REST `POST /repos/{owner}/{repo}/merges` (case-insensitive path, ignores query/fragment)
-/// - GraphQL `mergePullRequest` mutation (delegated to `ap_core::github::classify_request`)
+/// Returns `true` when the HTTP request represents a GitHub merge action (or an ambiguous
+/// canonicalization / duplicate-key GraphQL payload on a held route) that requires high-risk
+/// (`RiskLevel::Red`) owner-presence verification on approve:
+/// - REST `PUT /repos/{owner}/{repo}/pulls/{number}/merge` (canonicalized, case-insensitive)
+/// - REST `POST /repos/{owner}/{repo}/merges` (canonicalized, case-insensitive)
+/// - GraphQL `mergePullRequest` mutation (canonicalized `/graphql`, strict no-dup-key JSON,
+///   delegated to `ap_core::github::classify_request`)
 pub fn is_merge_action(method: &str, path: &str, body: Option<&[u8]>) -> bool {
     let method_upper = method.trim().to_ascii_uppercase();
-    let clean_path = path.split(['?', '#']).next().unwrap_or("");
+    let raw_path = path.split(['?', '#']).next().unwrap_or("");
+    let Some(canon) = ap_core::canon::canonicalize_for_classified_match(raw_path) else {
+        // Ambiguous percent-encoding / invalid UTF-8 / over-layered encoding -> fail closed.
+        return true;
+    };
+    let clean_path = canon.canonical.as_str();
     let segs: Vec<&str> = clean_path.split('/').skip(1).collect();
 
     if method_upper == "PUT"
@@ -80,7 +87,15 @@ pub fn is_merge_action(method: &str, path: &str, body: Option<&[u8]>) -> bool {
     }
 
     if method_upper == "POST" && clean_path.eq_ignore_ascii_case("/graphql") {
-        return ap_core::github::classify_request("POST", "/graphql", body).action_class
+        let Some(bytes) = body else {
+            return false;
+        };
+        if ap_core::policy::parse_json_no_dup_keys(bytes).is_err() {
+            // Duplicate JSON keys (e.g. duplicate `"query"`), malformed JSON, non-finite numbers,
+            // or trailing bytes on a held GraphQL request -> fail closed.
+            return true;
+        }
+        return ap_core::github::classify_request("POST", "/graphql", Some(bytes)).action_class
             == "github.pull_request.merge";
     }
 
@@ -3550,6 +3565,50 @@ paths = ["/api/"]
                 super::hold_risk_level(RiskLevel::Orange, method, path, body),
                 RiskLevel::Orange,
                 "{method} {path} must stay Orange"
+            );
+        }
+
+        // F1: canonicalized matrix params, percent-encoded `;`, trailing slashes, ambiguous encoding
+        for (method, path, body) in [
+            ("PUT", "/repos/org/repo/pulls/1/merge;x=1", None),
+            ("PUT", "/repos/org/repo/pulls/1/merge;x=1/", None),
+            ("PUT", "/repos/org/repo/pulls/1/merge%3Bx=1", None),
+            ("PUT", "/repos/org/repo/pulls/1/merge%3bx=1/", None),
+            ("POST", "/repos/org/repo/merges;x=1/", None),
+            ("POST", "/repos/org/repo/merges%3Bx=1", None),
+            ("POST", "/repos/org/repo/merges%3bx=1/", None),
+            ("POST", "/graphql;v=1", Some(gql_merge.as_slice())),
+            ("POST", "/graphql%3Bv=1", Some(gql_merge.as_slice())),
+            ("POST", "/graphql%3bv=1/", Some(gql_merge.as_slice())),
+            // Ambiguous %u encoding -> fail closed
+            ("PUT", "/repos/org/repo/pulls/1/merge%u003bfoo", None),
+        ] {
+            assert!(
+                super::is_merge_action(method, path, body),
+                "{method} {path} must elevate to Red"
+            );
+            assert_eq!(
+                super::hold_risk_level(RiskLevel::Orange, method, path, body),
+                RiskLevel::Red,
+                "{method} {path} must be Red"
+            );
+        }
+
+        // F2: duplicate "query" keys in GraphQL body -> fail closed (both orders)
+        let dup_non_merge_then_merge = br#"{"query":"query { viewer { login } }","query":"mutation M { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#;
+        let dup_merge_then_non_merge = br#"{"query":"mutation M { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }","query":"query { viewer { login } }"}"#;
+        for (label, body) in [
+            ("non_merge_then_merge", dup_non_merge_then_merge.as_slice()),
+            ("merge_then_non_merge", dup_merge_then_non_merge.as_slice()),
+        ] {
+            assert!(
+                super::is_merge_action("POST", "/graphql", Some(body)),
+                "duplicate query ({label}) must elevate to Red"
+            );
+            assert_eq!(
+                super::hold_risk_level(RiskLevel::Orange, "POST", "/graphql", Some(body)),
+                RiskLevel::Red,
+                "duplicate query ({label}) must be Red"
             );
         }
     }
