@@ -1308,7 +1308,11 @@ mod tests {
         assert_eq!(patch_resp.status(), StatusCode::OK);
         let body = to_bytes(patch_resp.into_body(), 4096).await.unwrap();
         let profile: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(profile["apns_token"], new_token);
+        assert!(profile.get("apns_token").is_none());
+        assert_eq!(
+            store.get_device(DEVICE_ID).unwrap().apns_token.as_deref(),
+            Some(new_token)
+        );
         assert_eq!(profile["apns_environment"], "production");
 
         // 4. DELETE by different peer fails with 403.
@@ -2370,7 +2374,7 @@ paths = ["/"]
         assert_eq!(patch_ok.status(), reqwest::StatusCode::OK);
         let patch_body = patch_ok.bytes().await.unwrap();
         let updated: Value = serde_json::from_slice(&patch_body).unwrap();
-        assert_eq!(updated["apns_token"], new_token);
+        assert!(updated.get("apns_token").is_none());
         assert_eq!(updated["apns_environment"], "production");
         assert_eq!(
             store.get_device(DEVICE_ID).unwrap().apns_token.as_deref(),

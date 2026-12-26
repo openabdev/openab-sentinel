@@ -254,11 +254,21 @@ pub struct FcmWakeupPayload {
     pub message: FcmMessage,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FcmMessage {
     pub token: String,
     pub data: FcmWakeupData,
     pub android: FcmAndroidConfig,
+}
+
+impl fmt::Debug for FcmMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FcmMessage")
+            .field("token", &"<redacted>")
+            .field("data", &self.data)
+            .field("android", &self.android)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

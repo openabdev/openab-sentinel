@@ -155,11 +155,13 @@ fn make_event(id: &str, now: OffsetDateTime) -> PublishEventInput {
     }
 }
 
+type RecordedFcmRequest = (String, Value, Option<String>);
+
 #[derive(Clone)]
 struct MockFcmState {
     token_hits: Arc<Mutex<usize>>,
     token_seq: Arc<Mutex<usize>>,
-    fcm_requests: Arc<Mutex<Vec<(String, Value, Option<String>)>>>,
+    fcm_requests: Arc<Mutex<Vec<RecordedFcmRequest>>>,
     responses: Arc<Mutex<Vec<(StatusCode, Value)>>>,
 }
 
@@ -331,6 +333,10 @@ fn rs256_jwt_assertion_has_valid_claims_and_signature() {
 #[test]
 fn wakeup_payload_is_data_only_with_zero_sensitive_fields() {
     let payload = FcmWakeupPayload::wakeup(FCM_TOKEN_A, "evt_12345");
+    let payload_dbg = format!("{payload:?}");
+    assert!(payload_dbg.contains("<redacted>"));
+    assert!(!payload_dbg.contains(FCM_TOKEN_A));
+
     let value = serde_json::to_value(&payload).unwrap();
 
     assert_eq!(value["message"]["token"], FCM_TOKEN_A);

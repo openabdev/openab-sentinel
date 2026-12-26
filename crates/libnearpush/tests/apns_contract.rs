@@ -322,8 +322,13 @@ async fn device_token_register_overwrite_unregister_and_validation() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+    let profile_json: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(profile_json.get("apns_token").is_none());
     let profile: DeviceProfile = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(profile.apns_token.as_deref(), Some(TOKEN_A));
+    assert_eq!(
+        store.get_device(DEVICE_ID).unwrap().apns_token.as_deref(),
+        Some(TOKEN_A)
+    );
     assert_eq!(profile.apns_environment.as_deref(), Some("sandbox"));
 
     // Overwrite token

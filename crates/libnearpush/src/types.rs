@@ -98,7 +98,8 @@ pub struct PublishEventInput {
 
 /// Enrolled device profile keyed by `device_id` and bound to a `tailnet_identity`.
 ///
-/// `fcm_token` is never serialized in HTTP responses and is redacted in `Debug` output.
+/// `apns_token` and `fcm_token` are never serialized in HTTP responses and are redacted in
+/// `Debug` output.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceProfile {
     pub device_id: String,
@@ -106,6 +107,7 @@ pub struct DeviceProfile {
     pub key_id: String,
     pub public_key_x963_b64: String,
     pub passkey_credential_id: Option<String>,
+    #[serde(default, skip_serializing)]
     pub apns_token: Option<String>,
     pub apns_environment: Option<String>,
     #[serde(default, skip_serializing)]
@@ -122,7 +124,10 @@ impl std::fmt::Debug for DeviceProfile {
             .field("key_id", &self.key_id)
             .field("public_key_x963_b64", &self.public_key_x963_b64)
             .field("passkey_credential_id", &self.passkey_credential_id)
-            .field("apns_token", &self.apns_token)
+            .field(
+                "apns_token",
+                &self.apns_token.as_ref().map(|_| "<redacted>"),
+            )
             .field("apns_environment", &self.apns_environment)
             .field("fcm_token", &self.fcm_token.as_ref().map(|_| "<redacted>"))
             .field("enrolled_at", &self.enrolled_at)
@@ -195,7 +200,10 @@ impl std::fmt::Debug for PairingCompleteRequest {
                 &self.challenge_signature_der_b64,
             )
             .field("passkey_credential_id", &self.passkey_credential_id)
-            .field("apns_token", &self.apns_token)
+            .field(
+                "apns_token",
+                &self.apns_token.as_ref().map(|_| "<redacted>"),
+            )
             .field("apns_environment", &self.apns_environment)
             .field("fcm_token", &self.fcm_token.as_ref().map(|_| "<redacted>"))
             .field("simulated", &self.simulated)
@@ -204,11 +212,20 @@ impl std::fmt::Debug for PairingCompleteRequest {
 }
 
 /// Request for `PATCH /api/v1/devices/{device_id}/apns`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateApnsRequest {
     pub apns_token: String,
     #[serde(default)]
     pub apns_environment: Option<String>,
+}
+
+impl std::fmt::Debug for UpdateApnsRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateApnsRequest")
+            .field("apns_token", &"<redacted>")
+            .field("apns_environment", &self.apns_environment)
+            .finish()
+    }
 }
 
 /// Request for `PATCH /api/v1/devices/{device_id}/fcm`.
