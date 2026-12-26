@@ -5,6 +5,7 @@ import Foundation
 /// presentation (SPA via `libnearpush`) only renders it according to `ThemeID`.
 struct GateEvent: Codable, Equatable, Identifiable {
     let id: String
+    let cursor: Int64
     let caller: String
     let target: String
     let action: String
@@ -14,6 +15,65 @@ struct GateEvent: Codable, Equatable, Identifiable {
     let scan: ScanSummary
     let risk: RiskLevel
     let expiry: Date
+    let status: EventStatus
+
+    init(
+        id: String,
+        cursor: Int64 = 0,
+        caller: String,
+        target: String,
+        action: String,
+        title: String,
+        reason: String,
+        bodyRef: String?,
+        scan: ScanSummary,
+        risk: RiskLevel,
+        expiry: Date,
+        status: EventStatus = .pending
+    ) {
+        self.id = id
+        self.cursor = cursor
+        self.caller = caller
+        self.target = target
+        self.action = action
+        self.title = title
+        self.reason = reason
+        self.bodyRef = bodyRef
+        self.scan = scan
+        self.risk = risk
+        self.expiry = expiry
+        self.status = status
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.cursor = try container.decodeIfPresent(Int64.self, forKey: .cursor) ?? 0
+        self.caller = try container.decode(String.self, forKey: .caller)
+        self.target = try container.decode(String.self, forKey: .target)
+        self.action = try container.decode(String.self, forKey: .action)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.reason = try container.decode(String.self, forKey: .reason)
+        self.bodyRef = try container.decodeIfPresent(String.self, forKey: .bodyRef)
+        self.scan = try container.decodeIfPresent(ScanSummary.self, forKey: .scan) ?? ScanSummary()
+        if let rawRisk = try container.decodeIfPresent(String.self, forKey: .risk) {
+            let normalized = rawRisk.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if normalized.isEmpty {
+                self.risk = .none
+            } else {
+                // Fail-closed: unknown non-empty risk strings lock the card and require Face ID.
+                self.risk = RiskLevel(rawValue: normalized) ?? .red
+            }
+        } else {
+            self.risk = .none
+        }
+        self.expiry = try container.decode(Date.self, forKey: .expiry)
+        if let rawStatus = try container.decodeIfPresent(String.self, forKey: .status) {
+            self.status = EventStatus(rawValue: rawStatus.lowercased()) ?? .pending
+        } else {
+            self.status = .pending
+        }
+    }
 
     /// Pattern scan summary matching frozen #135 contract:
     /// `{ "hits": { "<category>": <count> }, "escalated": <bool> }`.
@@ -55,6 +115,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case id
+        case cursor
         case caller
         case target
         case action
@@ -64,6 +125,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         case scan
         case risk
         case expiry
+        case status
     }
 }
 

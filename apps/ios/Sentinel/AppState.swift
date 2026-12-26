@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import SwiftUI
 import UIKit
 
 /// Persisted metadata for a paired Sentinel device enrollment.
@@ -74,11 +75,19 @@ final class AppState: ObservableObject {
     @Published private(set) var apnsRegistrationState: APNsRegistrationState = .idle
     @Published private(set) var apnsTokenSyncState: APNsTokenSyncState = .idle
     @Published private(set) var apnsLastUnregisterError: String?
+    @Published private(set) var wsConnected: Bool = false
+    @Published private(set) var wsDisconnectDetail: String?
 
     @Published var endpoint: String {
         didSet {
             guard !isSwitchingProfile else { return }
             activePreferences.set(endpoint, forKey: DefaultsKeys.endpoint)
+            if oldValue != endpoint {
+                disconnectEventFeed()
+                if !isDemoMode, isAuthenticated, connectionMode == .websocket {
+                    connectEventFeedIfNeeded()
+                }
+            }
         }
     }
 
@@ -93,6 +102,11 @@ final class AppState: ObservableObject {
         didSet {
             guard !isSwitchingProfile else { return }
             activePreferences.set(connectionMode.rawValue, forKey: DefaultsKeys.connectionMode)
+            if connectionMode == .websocket {
+                connectEventFeedIfNeeded()
+            } else {
+                disconnectEventFeed()
+            }
         }
     }
 
@@ -142,6 +156,10 @@ final class AppState: ObservableObject {
     private var profileGeneration: UInt64 = 0
     private var simulatedCounter = 1
     private var bannerDismissTask: Task<Void, Never>?
+    let liveFeedState = LiveFeedState()
+    private(set) var eventSocket: EventFeedSocket?
+    private var eventSocketEndpoint: String?
+    private let wsTransportFactory: () -> EventFeedTransport
 
     /// Profile-scoped pairing client: Demo Mode can ONLY ever obtain `DemoPairingClient`.
     var pairingClient: PairingClientProtocol {
@@ -224,7 +242,8 @@ final class AppState: ObservableObject {
         demoSigningService: SigningServiceProtocol? = nil,
         demoDecisionQueue: OfflineDecisionQueue = OfflineDecisionQueue(fileURL: DemoFixtures.defaultQueueURL()),
         demoUserDefaults: UserDefaults? = nil,
-        demoPreferences: PreferencesStoring? = nil
+        demoPreferences: PreferencesStoring? = nil,
+        wsTransportFactory: (() -> EventFeedTransport)? = nil
     ) {
         let resolvedKeyStore: DeviceKeyStoring = keyStore
             ?? (signingService as? LocalAuthSigningService)?.keyStore
@@ -245,6 +264,7 @@ final class AppState: ObservableObject {
         self.apnsService = apnsService ?? APNsService()
         self.decisionQueue = decisionQueue
         self.userDefaults = userDefaults
+        self.wsTransportFactory = wsTransportFactory ?? { URLSessionWebSocketTransport() }
         let fallbackFlag = (resolvedSigning as? LocalAuthSigningService)?.allowUnavailableFallback ?? false
         self.demoSigningService = demoSigningService ?? DemoSigningService(allowUnavailableFallback: fallbackFlag)
         self.demoDecisionQueue = demoDecisionQueue
@@ -402,6 +422,7 @@ final class AppState: ObservableObject {
             return
         }
         profileGeneration &+= 1
+        disconnectEventFeed()
         realProfileSnapshot = RealProfileSnapshot(
             isAuthenticated: isAuthenticated,
             lastAuthMethod: lastAuthMethod,
@@ -490,6 +511,9 @@ final class AppState: ObservableObject {
             )
         }
         cardRenderRevision &+= 1
+        if isAuthenticated {
+            bootstrapForegroundFeedIfNeeded()
+        }
         if activePairedDeviceId != nil {
             let capturedGeneration = profileGeneration
             Task { @MainActor [weak self] in
@@ -556,6 +580,7 @@ final class AppState: ObservableObject {
             // Release the pairing mutation lock before awaiting the OS notification prompt.
             activePairingMutationCount -= 1
             mutationLockHeld = false
+            bootstrapForegroundFeedIfNeeded()
             await registerForPushIfNeeded()
         } catch {
             guard profileGeneration == capturedGeneration else { return }
@@ -718,6 +743,7 @@ final class AppState: ObservableObject {
     }
 
     private func clearPairingRecord() {
+        disconnectEventFeed()
         clearPasskeyState()
         userDefaults.removeObject(forKey: DefaultsKeys.pairedDeviceID)
         userDefaults.removeObject(forKey: DefaultsKeys.pairedRPID)
@@ -851,6 +877,7 @@ final class AppState: ObservableObject {
             identityStatus.ownerPresencePasskeyEnrolled = true
             lastAuthMethod = "Passkey + Face ID"
             isAuthenticated = true
+            bootstrapForegroundFeedIfNeeded()
             setStatusBanner("已透過 Passkey 驗證機主在場（短效 Session 已啟用）", isError: false)
         } catch let error as PasskeyError {
             handlePasskeyError(error)
@@ -862,6 +889,7 @@ final class AppState: ObservableObject {
     }
 
     func handleFeedSessionExpired() {
+        disconnectEventFeed()
         passkeySessionStore.clearSession()
         passkeySession = nil
         passkeyState = .expired
@@ -870,6 +898,7 @@ final class AppState: ObservableObject {
     }
 
     func handlePasskeyCredentialLost(_ reason: String) {
+        disconnectEventFeed()
         passkeySessionStore.clearSession()
         passkeySessionStore.clearCredentialId()
         passkeySession = nil
@@ -880,6 +909,7 @@ final class AppState: ObservableObject {
     }
 
     func clearPasskeyState() {
+        disconnectEventFeed()
         passkeySessionStore.clearSession()
         passkeySessionStore.clearCredentialId()
         passkeySession = nil
@@ -908,6 +938,7 @@ final class AppState: ObservableObject {
             lastAuthMethod = label
             isAuthenticated = true
             setStatusBanner("已透過 \(label) 驗證機主在場", isError: false)
+            bootstrapForegroundFeedIfNeeded()
         } catch {
             setStatusBanner("驗證失敗：\(error.localizedDescription)", isError: true)
         }
@@ -931,6 +962,7 @@ final class AppState: ObservableObject {
             guard profileGeneration == capturedGeneration else { return }
             try capturedQueue.enqueue(signed)
             decisionHistory.insert(signed, at: 0)
+            liveFeedState.removeEvent(eventId: request.eventId)
             events.removeAll { $0.id == request.eventId }
             let decisionLabel = request.decision == .approve ? "准" : "駁"
             setStatusBanner("已記錄「\(decisionLabel)」\(request.eventId)（\(signed.authMethodLabel) · \(signed.keySource.displayLabel)）", isError: false)
@@ -961,9 +993,169 @@ final class AppState: ObservableObject {
         apnsTokenSyncState = apnsService.tokenSyncState
     }
 
-    /// Single pending-events catch-up path shared by foreground refresh and silent APNs wake-up.
-    /// Zero approval decisions are ever performed here; fetched cards enter the exact same
-    /// detail-view, risk, Face ID, and Secure Enclave signing pipeline.
+    /// Handles SwiftUI `ScenePhase` transitions aligned with Android foreground/background rules.
+    /// iOS suspends background WebSockets, so WS is foreground-only and APNs handles background wake.
+    func handleScenePhaseChanged(_ phase: ScenePhase) {
+        switch phase {
+        case .active:
+            handleSceneDidBecomeActive()
+        case .background:
+            disconnectEventFeed()
+        case .inactive:
+            break
+        @unknown default:
+            break
+        }
+    }
+
+    /// Foreground entry point: reconciles pending events via full `status=pending` snapshot
+    /// and reconnects the foreground WebSocket when `connectionMode == .websocket`.
+    func handleSceneDidBecomeActive() {
+        bootstrapForegroundFeedIfNeeded()
+    }
+
+    /// Idempotent foreground bootstrap invoked on `.active`, `exitDemoMode()`, `pairDevice()`,
+    /// and `authenticateWithFaceID()` so WS + snapshot resync come up consistently.
+    func bootstrapForegroundFeedIfNeeded() {
+        guard !isDemoMode else { return }
+        connectEventFeedIfNeeded()
+        Task { @MainActor [weak self] in
+            await self?.refreshPendingEvents()
+        }
+    }
+
+    /// Connects the dedicated foreground WebSocket feed when paired, not in Demo Mode,
+    /// and configured for `ConnectionMode.websocket`.
+    func connectEventFeedIfNeeded() {
+        guard !isDemoMode,
+              connectionMode == .websocket,
+              activePairedDeviceId != nil else {
+            return
+        }
+        let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEndpoint.isEmpty else { return }
+
+        let bearerToken = passkeySession?.sessionToken
+        if let existing = eventSocket, eventSocketEndpoint == trimmedEndpoint {
+            existing.updateBearerToken(bearerToken, reconnect: true)
+            return
+        }
+
+        disconnectEventFeed()
+        let capturedGeneration = profileGeneration
+        if liveFeedState.activeEndpoint != trimmedEndpoint || liveFeedState.activeEpoch != capturedGeneration {
+            liveFeedState.reset(endpoint: trimmedEndpoint, epoch: capturedGeneration, initialCursor: 0)
+        }
+
+        weak var weakSocket: EventFeedSocket?
+        let socket = EventFeedSocket(
+            feedTransport: wsTransportFactory(),
+            baseUrl: trimmedEndpoint,
+            bearerToken: bearerToken,
+            initialCursor: liveFeedState.highestCursor,
+            onEvent: { _ in },
+            onEventWithGeneration: { [weak self] event, socketGen in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          !self.isDemoMode,
+                          self.profileGeneration == capturedGeneration,
+                          let createdSocket = weakSocket,
+                          let activeSocket = self.eventSocket,
+                          activeSocket === createdSocket,
+                          activeSocket.isCurrentGeneration(socketGen) else {
+                        return
+                    }
+                    self.mergeLiveEvents([event], endpoint: trimmedEndpoint, epoch: capturedGeneration)
+                }
+            },
+            onResyncRequested: { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          !self.isDemoMode,
+                          self.profileGeneration == capturedGeneration,
+                          let createdSocket = weakSocket,
+                          self.eventSocket === createdSocket else {
+                        return
+                    }
+                    await self.refreshPendingEvents()
+                }
+            },
+            onStateChange: { [weak self] connected in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          !self.isDemoMode,
+                          self.profileGeneration == capturedGeneration,
+                          let createdSocket = weakSocket,
+                          self.eventSocket === createdSocket else {
+                        return
+                    }
+                    self.wsConnected = connected
+                    if connected {
+                        self.wsDisconnectDetail = nil
+                    }
+                }
+            },
+            onDisconnectDetail: { [weak self] detail in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          !self.isDemoMode,
+                          self.profileGeneration == capturedGeneration,
+                          let createdSocket = weakSocket,
+                          self.eventSocket === createdSocket else {
+                        return
+                    }
+                    self.wsDisconnectDetail = detail
+                }
+            },
+            onSessionExpired: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          !self.isDemoMode,
+                          self.profileGeneration == capturedGeneration,
+                          let createdSocket = weakSocket,
+                          self.eventSocket === createdSocket else {
+                        return
+                    }
+                    self.handleFeedSessionExpired()
+                }
+            }
+        )
+        weakSocket = socket
+        eventSocket = socket
+        eventSocketEndpoint = trimmedEndpoint
+        socket.connect()
+    }
+
+    func disconnectEventFeed() {
+        eventSocket?.disconnect()
+        eventSocket = nil
+        eventSocketEndpoint = nil
+        wsConnected = false
+    }
+
+    func mergeLiveEvents(_ incoming: [GateEvent], endpoint: String, epoch: UInt64) {
+        guard !isDemoMode, epoch == profileGeneration else { return }
+        if liveFeedState.activeEndpoint != endpoint || liveFeedState.activeEpoch != epoch {
+            liveFeedState.reset(endpoint: endpoint, epoch: epoch, initialCursor: 0)
+        }
+        let accepted = liveFeedState.mergeEventsIfActive(
+            endpoint: endpoint,
+            epoch: epoch,
+            isDemoMode: isDemoMode,
+            incoming: incoming,
+            onCursorAdvanced: { [weak self] cursor in
+                self?.eventSocket?.updateCursor(cursor)
+            }
+        )
+        if accepted {
+            events = liveFeedState.currentEvents
+        }
+    }
+
+    /// Single pending-events catch-up path shared by foreground refresh, WS resync,
+    /// and silent APNs wake-up. Uses full `status=pending` snapshot reconcile matching
+    /// Android PR #190 (ghost pruning, E13 non-resurrection, post-snapshot live WS
+    /// preservation, and daemon cursor reset with WS reconnect).
     @discardableResult
     func refreshPendingEvents() async -> UIBackgroundFetchResult {
         guard !isDemoMode else { return .noData }
@@ -971,6 +1163,11 @@ final class AppState: ObservableObject {
         guard !trimmedEndpoint.isEmpty else { return .noData }
 
         let capturedGeneration = profileGeneration
+        if liveFeedState.activeEndpoint != trimmedEndpoint || liveFeedState.activeEpoch != capturedGeneration {
+            liveFeedState.reset(endpoint: trimmedEndpoint, epoch: capturedGeneration, initialCursor: 0)
+        }
+        let snapshotStartSeq = liveFeedState.markSnapshotStart()
+        let previousCursor = liveFeedState.highestCursor
         let bearerToken = passkeySession?.sessionToken
         do {
             let fetched = try await gateClient.fetchPendingEvents(
@@ -979,9 +1176,24 @@ final class AppState: ObservableObject {
             )
             guard profileGeneration == capturedGeneration else { return .noData }
             let previousIds = Set(events.map(\.id))
-            let fetchedIds = Set(fetched.map(\.id))
+            let accepted = liveFeedState.reconcileSnapshotIfActive(
+                endpoint: trimmedEndpoint,
+                epoch: capturedGeneration,
+                isDemoMode: isDemoMode,
+                snapshot: fetched,
+                snapshotStartSeq: snapshotStartSeq,
+                previousCursor: previousCursor,
+                onCursorReset: { [weak self] cursor in
+                    self?.eventSocket?.setCursor(cursor)
+                },
+                onCursorRegressed: { [weak self] resetCursor in
+                    self?.eventSocket?.resetCursorAndReconnect(resetCursor)
+                }
+            )
+            guard accepted else { return .noData }
+            events = liveFeedState.currentEvents
+            let fetchedIds = Set(events.map(\.id))
             let hasNewData = fetchedIds != previousIds
-            events = fetched
             return hasNewData ? .newData : .noData
         } catch let pairingError as PairingError {
             guard profileGeneration == capturedGeneration else { return .failed }

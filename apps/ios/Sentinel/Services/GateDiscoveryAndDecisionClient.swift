@@ -61,7 +61,7 @@ final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtoc
         self.decoder = Self.makeDecoder()
     }
 
-    private static func makeDecoder() -> JSONDecoder {
+    static func makeDecoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .custom { decoder in
             let container = try decoder.singleValueContainer()

@@ -1,0 +1,821 @@
+import XCTest
+@testable import Sentinel
+
+private final class FakeWebSocketHandle: EventFeedWebSocketHandle {
+    var resumed = false
+    var cancelled = false
+    var cancelCloseCode: URLSessionWebSocketTask.CloseCode?
+    var pingCount = 0
+    var pendingReceive: ((Result<URLSessionWebSocketTask.Message, Error>) -> Void)?
+
+    func resume() { resumed = true }
+
+    func sendPing(pongReceiveHandler: @escaping (Error?) -> Void) {
+        pingCount += 1
+        pongReceiveHandler(nil)
+    }
+
+    func receive(completionHandler: @escaping (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {
+        pendingReceive = completionHandler
+    }
+
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        cancelled = true
+        cancelCloseCode = closeCode
+    }
+}
+
+private final class FakeFeedTransport: EventFeedTransport {
+    struct OpenedSocket {
+        let request: URLRequest
+        let listener: EventFeedSocketListener
+        let handle: FakeWebSocketHandle
+    }
+
+    private(set) var opened: [OpenedSocket] = []
+
+    func openWebSocket(
+        request: URLRequest,
+        listener: EventFeedSocketListener
+    ) -> EventFeedWebSocketHandle {
+        let handle = FakeWebSocketHandle()
+        opened.append(OpenedSocket(request: request, listener: listener, handle: handle))
+        return handle
+    }
+}
+
+private final class StubGateClient: GateDiscoveryAndDecisionClientProtocol {
+    var pendingEvents: [GateEvent] = []
+    var lastBearerToken: String?
+
+    func discoverGate(endpointRaw: String) async throws -> WellKnownConfig {
+        WellKnownConfig(
+            protocolVersion: "1",
+            rpId: "gate.example.com",
+            rpName: "Sentinel Test",
+            serverPublicKeyB64: nil,
+            supportedModes: ["apns", "websocket"],
+            defaultTheme: "style-b",
+            authExtensions: []
+        )
+    }
+
+    var onFetchPending: (() async -> [GateEvent])?
+
+    func fetchPendingEvents(endpointRaw: String, bearerToken: String?) async throws -> [GateEvent] {
+        lastBearerToken = bearerToken
+        if let onFetchPending {
+            return await onFetchPending()
+        }
+        return pendingEvents
+    }
+
+    func submitDecision(_ request: SignedDecisionRequest, endpointRaw: String) async throws -> DecisionOutcomeResponse {
+        DecisionOutcomeResponse(
+            decisionId: request.decisionId,
+            eventId: request.eventId,
+            decision: request.decision,
+            status: request.decision == .approve ? .approved : .denied,
+            idempotentReplay: false,
+            ownerPresenceVerified: request.ownerPresenceVerified,
+            resolvedAt: "2026-12-26T00:00:00Z"
+        )
+    }
+}
+
+private final class InMemoryPasskeySessionStore: PasskeySessionStoring {
+    var storedSession: PasskeySession?
+    var storedCredentialId: String?
+
+    func saveSession(_ session: PasskeySession) throws { storedSession = session }
+    func loadSession() -> PasskeySession? { storedSession }
+    func clearSession() { storedSession = nil }
+    func saveCredentialId(_ credentialId: String) throws { storedCredentialId = credentialId }
+    func loadCredentialId() -> String? { storedCredentialId }
+    func clearCredentialId() { storedCredentialId = nil }
+}
+
+private final class StubKeyStore: DeviceKeyStoring {
+    let keyInfo: DeviceKeyInfo
+
+    init(keyID: String = "key-test-01") {
+        self.keyInfo = DeviceKeyInfo(
+            keyID: keyID,
+            publicKeyX963Base64: "BAECAwQ=",
+            keySource: .simulatorSoftwareKey
+        )
+    }
+
+    func peekExistingKeyInfo() -> DeviceKeyInfo? { keyInfo }
+    func loadExistingKeyInfo() throws -> DeviceKeyInfo { keyInfo }
+    func enrollNewKey() throws -> DeviceKeyInfo { keyInfo }
+    func sign(preimage: Data) throws -> Data { Data([0x30, 0x06]) }
+    func deleteKey() throws {}
+}
+
+final class WebSocketParityTests: XCTestCase {
+    private let sampleEndpoint = "https://gate.example.com"
+
+    private func makeEvent(
+        id: String,
+        cursor: Int64 = 0,
+        status: EventStatus = .pending,
+        title: String = "Test Action"
+    ) -> GateEvent {
+        GateEvent(
+            id: id,
+            cursor: cursor,
+            caller: "agent-alpha",
+            target: "service-beta",
+            action: "restart",
+            title: title,
+            reason: "Unit test event",
+            bodyRef: nil,
+            scan: .init(),
+            risk: .none,
+            expiry: Date(timeIntervalSince1970: 1_800_000_000),
+            status: status
+        )
+    }
+
+    // MARK: - 1. Dedicated WebSocket URLSession
+
+    func testWebSocketSessionDecoupledFromRestTimeouts() {
+        let restSession = SentinelTransport.makeEphemeralSession()
+        let wsConfig = SentinelTransport.makeWebSocketConfiguration()
+        let wsSession = SentinelTransport.makeWebSocketSession()
+
+        // REST stays at short 15s / 20s timeouts.
+        XCTAssertEqual(restSession.configuration.timeoutIntervalForRequest, 15)
+        XCTAssertEqual(restSession.configuration.timeoutIntervalForResource, 20)
+
+        // WS session is ephemeral, cookie-free, and exceeds server 30s ping / 90s idle timeout.
+        XCTAssertFalse(wsConfig.httpShouldSetCookies)
+        XCTAssertEqual(wsConfig.httpCookieAcceptPolicy, .never)
+        XCTAssertEqual(wsConfig.requestCachePolicy, .reloadIgnoringLocalCacheData)
+        XCTAssertGreaterThan(wsConfig.timeoutIntervalForRequest, 90)
+        XCTAssertGreaterThan(wsConfig.timeoutIntervalForResource, wsConfig.timeoutIntervalForRequest)
+        XCTAssertEqual(wsSession.configuration.timeoutIntervalForRequest, SentinelTransport.webSocketRequestTimeout)
+        XCTAssertEqual(wsSession.configuration.timeoutIntervalForResource, SentinelTransport.webSocketResourceTimeout)
+
+        // Client ping interval stays shorter than server WS_PING_INTERVAL (30s).
+        XCTAssertGreaterThan(SentinelTransport.webSocketPingInterval, 0)
+        XCTAssertLessThan(SentinelTransport.webSocketPingInterval, 30)
+    }
+
+    // MARK: - 2. GateEvent cursor & status decoding
+
+    func testGateEventDecodesCursorAndStatus() throws {
+        let decoder = GateDiscoveryAndDecisionClient.makeDecoder()
+        let json = """
+        {
+          "id": "evt-42",
+          "cursor": 99,
+          "caller": "agent-a",
+          "target": "svc-b",
+          "action": "deploy",
+          "title": "Deploy service",
+          "reason": "Routine release",
+          "payload_ref": "ref://42",
+          "scan": { "hits": {}, "escalated": false },
+          "risk": "none",
+          "expiry": "2026-12-26T12:00:00Z",
+          "status": "approved"
+        }
+        """.data(using: .utf8)!
+
+        let event = try decoder.decode(GateEvent.self, from: json)
+        XCTAssertEqual(event.id, "evt-42")
+        XCTAssertEqual(event.cursor, 99)
+        XCTAssertEqual(event.status, .approved)
+        XCTAssertEqual(event.bodyRef, "ref://42")
+
+        // Round-trip encode/decode preserves cursor and status.
+        let encoded = try JSONEncoder().encode(event)
+        let roundTrip = try JSONDecoder().decode(GateEvent.self, from: encoded)
+        XCTAssertEqual(roundTrip.cursor, 99)
+        XCTAssertEqual(roundTrip.status, .approved)
+    }
+
+    func testGateEventDefaultsCursorAndStatusForLegacyPayloads() throws {
+        let decoder = GateDiscoveryAndDecisionClient.makeDecoder()
+        let json = """
+        {
+          "id": "evt-legacy",
+          "caller": "agent-a",
+          "target": "svc-b",
+          "action": "read",
+          "title": "Legacy event",
+          "reason": "Missing cursor/status",
+          "scan": { "hits": {}, "escalated": false },
+          "risk": "orange",
+          "expiry": "2026-12-26T12:00:00.500Z"
+        }
+        """.data(using: .utf8)!
+
+        let event = try decoder.decode(GateEvent.self, from: json)
+        XCTAssertEqual(event.id, "evt-legacy")
+        XCTAssertEqual(event.cursor, 0)
+        XCTAssertEqual(event.status, .pending)
+        XCTAssertEqual(event.risk, .orange)
+    }
+
+    // MARK: - 3. EventFeedSocket behavior
+
+    func testBuildStreamRequestAttachesBearerAndCursor() throws {
+        let withToken = try EventFeedSocket.buildStreamRequest(
+            baseUrl: "https://gate.example.com/",
+            since: 12,
+            bearerToken: "tok_abc123"
+        )
+        XCTAssertEqual(withToken.url?.scheme, "wss")
+        XCTAssertEqual(withToken.url?.path, "/api/v1/events/stream")
+        XCTAssertEqual(withToken.url?.query, "since=12")
+        XCTAssertEqual(withToken.value(forHTTPHeaderField: "Authorization"), "Bearer tok_abc123")
+
+        let withoutToken = try EventFeedSocket.buildStreamRequest(
+            baseUrl: "https://gate.example.com",
+            since: -5,
+            bearerToken: "   "
+        )
+        XCTAssertEqual(withoutToken.url?.query, "since=0")
+        XCTAssertNil(withoutToken.value(forHTTPHeaderField: "Authorization"))
+    }
+
+    func testSocketCursorAdvancesOnlyAfterUpdateCursorAndResyncsOnReconnect() {
+        let transport = FakeFeedTransport()
+        var received: [GateEvent] = []
+        var resyncCursors: [Int64] = []
+        var disconnectDetails: [String] = []
+        var scheduled: [() -> Void] = []
+
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: sampleEndpoint,
+            initialCursor: 5,
+            pingInterval: 0,
+            onEvent: { received.append($0) },
+            onResyncRequested: { resyncCursors.append($0) },
+            onDisconnectDetail: { disconnectDetails.append($0) },
+            reconnectDelay: { _ in 0 },
+            scheduleWork: { _, work in
+                scheduled.append(work)
+                return DispatchWorkItem {}
+            }
+        )
+
+        socket.connect()
+        XCTAssertEqual(transport.opened.count, 1)
+        let first = transport.opened[0]
+
+        // Initial open does not trigger duplicate resync.
+        first.listener.onOpen(nil)
+        XCTAssertTrue(resyncCursors.isEmpty)
+
+        // Incoming event does NOT advance cursor automatically before updateCursor().
+        let frame = """
+        {"id":"evt-10","cursor":10,"caller":"a","target":"b","action":"run","title":"T","reason":"R","scan":{"hits":{},"escalated":false},"risk":"none","expiry":"2026-12-26T12:00:00Z","status":"pending"}
+        """
+        first.listener.onMessage(frame)
+        XCTAssertEqual(received.count, 1)
+        XCTAssertEqual(received[0].cursor, 10)
+        XCTAssertEqual(socket.lastCursor, 5)
+
+        // Delivery path accepts event -> cursor advances.
+        socket.updateCursor(10)
+        XCTAssertEqual(socket.lastCursor, 10)
+
+        // Server resync frame triggers resync request.
+        first.listener.onMessage(#"{"type":"resync","reason":"lagged"}"#)
+        XCTAssertEqual(resyncCursors, [10])
+
+        // Close surfaces structured detail and schedules reconnect.
+        first.listener.onClosed(1006, "abnormal")
+        XCTAssertEqual(disconnectDetails, ["closed 1006: abnormal"])
+        XCTAssertEqual(scheduled.count, 1)
+
+        // Execute scheduled reconnect.
+        scheduled.removeFirst()()
+        XCTAssertEqual(transport.opened.count, 2)
+        let second = transport.opened[1]
+        XCTAssertEqual(second.request.url?.query, "since=10")
+
+        // Stale callbacks from first socket are ignored.
+        first.listener.onMessage(frame)
+        first.listener.onClosed(1001, "stale")
+        XCTAssertEqual(received.count, 1)
+        XCTAssertEqual(disconnectDetails.count, 1)
+
+        // Reconnect open triggers resync.
+        second.listener.onOpen(nil)
+        XCTAssertEqual(resyncCursors, [10, 10])
+
+        // Reset cursor and reconnect opens immediately with new since=.
+        socket.resetCursorAndReconnect(2)
+        XCTAssertEqual(socket.lastCursor, 2)
+        XCTAssertEqual(transport.opened.count, 3)
+        XCTAssertEqual(transport.opened[2].request.url?.query, "since=2")
+
+        // Malformed frame triggers warning + resync.
+        transport.opened[2].listener.onMessage("{not-json")
+        XCTAssertEqual(resyncCursors, [10, 10, 2])
+    }
+
+    func testSocketFailureIncludesHTTPStatusDetail() {
+        let transport = FakeFeedTransport()
+        var details: [String] = []
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: sampleEndpoint,
+            pingInterval: 0,
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            onDisconnectDetail: { details.append($0) },
+            scheduleWork: { _, _ in DispatchWorkItem {} }
+        )
+
+        socket.connect()
+        transport.opened[0].listener.onFailure(URLError(.userAuthenticationRequired), 401)
+        XCTAssertEqual(details.count, 1)
+        XCTAssertTrue(details[0].hasPrefix("HTTP 401"), "Expected HTTP 401 prefix, got: \(details[0])")
+    }
+
+    // MARK: - 4. LiveFeedState snapshot reconcile
+
+    func testReconcilePrunesGhostsPreservesDecidedAndPostSnapshotLiveEvents() {
+        let state = LiveFeedState()
+        state.reset(endpoint: sampleEndpoint, epoch: 1, initialCursor: 0)
+
+        // Seed existing pending cards via live WS.
+        let ghost = makeEvent(id: "evt-ghost", cursor: 10)
+        let kept = makeEvent(id: "evt-kept", cursor: 11)
+        let decided = makeEvent(id: "evt-decided", cursor: 12)
+        XCTAssertTrue(state.mergeEventsIfActive(
+            endpoint: sampleEndpoint,
+            epoch: 1,
+            isDemoMode: false,
+            incoming: [ghost, kept, decided]
+        ))
+
+        // Locally decide evt-decided before snapshot finishes.
+        state.removeEvent(eventId: "evt-decided")
+
+        // Start in-flight snapshot.
+        let startSeq = state.markSnapshotStart()
+
+        // While snapshot is in flight, a new undecided live event arrives.
+        let liveAfter = makeEvent(id: "evt-live-new", cursor: 20)
+        XCTAssertTrue(state.mergeEventsIfActive(
+            endpoint: sampleEndpoint,
+            epoch: 1,
+            isDemoMode: false,
+            incoming: [liveAfter]
+        ))
+
+        // Snapshot returns kept + decided (stale) + an already-approved event; ghost is absent.
+        var cursorResetTo: Int64?
+        var regressedTo: Int64?
+        let snapshot = [
+            kept,
+            decided,
+            makeEvent(id: "evt-approved", cursor: 15, status: .approved)
+        ]
+        XCTAssertTrue(state.reconcileSnapshotIfActive(
+            endpoint: sampleEndpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: snapshot,
+            snapshotStartSeq: startSeq,
+            previousCursor: 12,
+            onCursorReset: { cursorResetTo = $0 },
+            onCursorRegressed: { regressedTo = $0 }
+        ))
+
+        // Ghost pruned, decided NOT resurrected, approved excluded, post-snapshot live preserved.
+        XCTAssertEqual(state.currentEvents.map(\.id), ["evt-kept", "evt-live-new"])
+        // Cursor does NOT roll below preserved live event (20).
+        XCTAssertEqual(cursorResetTo, 20)
+        XCTAssertEqual(state.highestCursor, 20)
+        XCTAssertNil(regressedTo)
+    }
+
+    func testReconcileDetectsDaemonCursorReset() {
+        let state = LiveFeedState()
+        state.reset(endpoint: sampleEndpoint, epoch: 1, initialCursor: 50)
+
+        var cursorResetTo: Int64?
+        var regressedTo: Int64?
+        let postRestartSnapshot = [makeEvent(id: "evt-new-1", cursor: 1)]
+
+        XCTAssertTrue(state.reconcileSnapshotIfActive(
+            endpoint: sampleEndpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: postRestartSnapshot,
+            snapshotStartSeq: state.markSnapshotStart(),
+            previousCursor: 50,
+            onCursorReset: { cursorResetTo = $0 },
+            onCursorRegressed: { regressedTo = $0 }
+        ))
+
+        XCTAssertEqual(state.currentEvents.map(\.id), ["evt-new-1"])
+        XCTAssertEqual(cursorResetTo, 1)
+        XCTAssertEqual(regressedTo, 1)
+        XCTAssertEqual(state.highestCursor, 1)
+    }
+
+    // MARK: - 5. AppState bearer & foreground lifecycle
+
+    @MainActor
+    func testAppStateForegroundLifecycleAndBearerPropagation() {
+        let suiteName = "sentinel.ws.parity.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let passkeyStore = InMemoryPasskeySessionStore()
+        passkeyStore.storedCredentialId = "cred-01"
+        passkeyStore.storedSession = PasskeySession(
+            sessionToken: "sess_bearer_xyz",
+            expiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)),
+            ttlSecs: 3600,
+            deviceId: "dev-test-01",
+            rpId: "gate.example.com"
+        )
+
+        let transport = FakeFeedTransport()
+        let stubGate = StubGateClient()
+        let appState = AppState(
+            passkeySessionStore: passkeyStore,
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: stubGate,
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+
+        appState.handleScenePhaseChanged(.active)
+        XCTAssertEqual(transport.opened.count, 1)
+        XCTAssertEqual(
+            transport.opened[0].request.value(forHTTPHeaderField: "Authorization"),
+            "Bearer sess_bearer_xyz"
+        )
+        XCTAssertNotNil(appState.eventSocket)
+
+        appState.handleScenePhaseChanged(.background)
+        XCTAssertTrue(transport.opened[0].handle.cancelled)
+        XCTAssertNil(appState.eventSocket)
+        XCTAssertFalse(appState.wsConnected)
+
+        // Foreground again reconnects.
+        appState.handleScenePhaseChanged(.active)
+        XCTAssertEqual(transport.opened.count, 2)
+
+        // Session expiry disconnects WS cleanly.
+        appState.handleFeedSessionExpired()
+        XCTAssertTrue(transport.opened[1].handle.cancelled)
+        XCTAssertNil(appState.eventSocket)
+    }
+
+    // MARK: - Round 2 Review Fixes
+
+    func testSessionExpiredCloseAndHTTP401StopReconnectAndInvokeCallback() {
+        // Case A: server close with reason "session_expired"
+        let transportA = FakeFeedTransport()
+        var expiredCountA = 0
+        var scheduledA = 0
+        let socketA = EventFeedSocket(
+            feedTransport: transportA,
+            baseUrl: sampleEndpoint,
+            bearerToken: "expired_tok",
+            pingInterval: 0,
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            onSessionExpired: { expiredCountA += 1 },
+            scheduleWork: { _, _ in
+                scheduledA += 1
+                return DispatchWorkItem {}
+            }
+        )
+        socketA.connect()
+        transportA.opened[0].listener.onClosed(1008, "session_expired")
+        XCTAssertEqual(expiredCountA, 1)
+        XCTAssertEqual(scheduledA, 0, "session_expired close must NOT schedule reconnect")
+
+        // Case B: HTTP 401 failure on upgrade
+        let transportB = FakeFeedTransport()
+        var expiredCountB = 0
+        var scheduledB = 0
+        let socketB = EventFeedSocket(
+            feedTransport: transportB,
+            baseUrl: sampleEndpoint,
+            bearerToken: "expired_tok",
+            pingInterval: 0,
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            onSessionExpired: { expiredCountB += 1 },
+            scheduleWork: { _, _ in
+                scheduledB += 1
+                return DispatchWorkItem {}
+            }
+        )
+        socketB.connect()
+        transportB.opened[0].listener.onFailure(URLError(.userAuthenticationRequired), 401)
+        XCTAssertEqual(expiredCountB, 1)
+        XCTAssertEqual(scheduledB, 0, "HTTP 401 must NOT schedule reconnect")
+    }
+
+    func testInterleavedResetCursorAndReconnectPreventsStaleGenerationEvent() {
+        let transport = FakeFeedTransport()
+        let state = LiveFeedState()
+        state.reset(endpoint: sampleEndpoint, epoch: 1, initialCursor: 50)
+
+        let allowOldMessage = DispatchSemaphore(value: 0)
+        let staleDone = DispatchSemaphore(value: 0)
+        var deliveredCursors: [Int64] = []
+
+        var socketRef: EventFeedSocket?
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: sampleEndpoint,
+            initialCursor: 50,
+            pingInterval: 0,
+            onEvent: { evt in
+                deliveredCursors.append(evt.cursor)
+                state.mergeEventsIfActive(
+                    endpoint: self.sampleEndpoint,
+                    epoch: 1,
+                    isDemoMode: false,
+                    incoming: [evt],
+                    onCursorAdvanced: { socketRef?.updateCursor($0) }
+                )
+            },
+            onResyncRequested: { _ in },
+            scheduleWork: { _, _ in DispatchWorkItem {} }
+        )
+        socketRef = socket
+
+        socket.connect()
+        let oldSocket = transport.opened[0]
+        let staleFrame = #"{"id":"evt-stale","cursor":99,"caller":"a","target":"b","action":"run","title":"T","reason":"R","scan":{"hits":{},"escalated":false},"risk":"none","expiry":"2026-12-26T12:00:00Z","status":"pending"}"#
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            allowOldMessage.wait()
+            oldSocket.listener.onMessage(staleFrame)
+            staleDone.signal()
+        }
+
+        // Reset cursor on main thread before old socket delivers its frame.
+        socket.resetCursorAndReconnect(1)
+        allowOldMessage.signal()
+        XCTAssertEqual(staleDone.wait(timeout: .now() + 2), .success)
+
+        // Old socket event must NOT have been delivered or pulled cursor back to 99.
+        XCTAssertTrue(deliveredCursors.isEmpty)
+        XCTAssertEqual(socket.lastCursor, 1)
+        XCTAssertTrue(state.currentEvents.isEmpty)
+    }
+
+    func testGateEventUnknownStatusAndRiskFallbackSafely() throws {
+        let decoder = GateDiscoveryAndDecisionClient.makeDecoder()
+        let jsonStr = #"{"id":"evt-future","cursor":77,"caller":"agent-a","target":"svc-b","action":"deploy","title":"Future enum values","reason":"Forward compatibility check","scan":{"hits":{},"escalated":false},"risk":"ultra_critical_future","expiry":"2026-12-26T12:00:00Z","status":"quarantined_future"}"#
+        let json = jsonStr.data(using: .utf8)!
+
+        let event = try decoder.decode(GateEvent.self, from: json)
+        XCTAssertEqual(event.id, "evt-future")
+        XCTAssertEqual(event.cursor, 77)
+        XCTAssertEqual(event.status, .pending)
+        XCTAssertEqual(event.risk, .red)
+    }
+
+    @MainActor
+    func testAppStateEndpointSwitchDisconnectsOldSocket() {
+        let suiteName = "sentinel.ws.ep.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let transport = FakeFeedTransport()
+        let appState = AppState(
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: StubGateClient(),
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+        appState.isAuthenticated = true
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+
+        // Switching endpoint must cancel the old socket and open a new one for the new endpoint.
+        appState.endpoint = "https://gate-two.example.com"
+        XCTAssertTrue(transport.opened[0].handle.cancelled)
+        XCTAssertEqual(transport.opened.count, 2)
+        XCTAssertEqual(transport.opened[1].request.url?.host, "gate-two.example.com")
+    }
+
+    func testEpochInvalidationRejectsStaleSnapshot() {
+        let state = LiveFeedState()
+        state.reset(endpoint: sampleEndpoint, epoch: 2, initialCursor: 10)
+        let current = makeEvent(id: "evt-curr", cursor: 10)
+        XCTAssertTrue(state.mergeEventsIfActive(
+            endpoint: sampleEndpoint,
+            epoch: 2,
+            isDemoMode: false,
+            incoming: [current]
+        ))
+
+        var resetCalled = false
+        let accepted = state.reconcileSnapshotIfActive(
+            endpoint: sampleEndpoint,
+            epoch: 1, // stale epoch
+            isDemoMode: false,
+            snapshot: [makeEvent(id: "evt-stale", cursor: 99)],
+            onCursorReset: { _ in resetCalled = true }
+        )
+        XCTAssertFalse(accepted)
+        XCTAssertFalse(resetCalled)
+        XCTAssertEqual(state.currentEvents.map(\.id), ["evt-curr"])
+        XCTAssertEqual(state.highestCursor, 10)
+    }
+
+    func testLiveFeedDecidedEventRedeliveryDoesNotResurrect() {
+        let state = LiveFeedState()
+        state.reset(endpoint: sampleEndpoint, epoch: 1, initialCursor: 0)
+
+        let evt = makeEvent(id: "evt-decided", cursor: 15)
+        XCTAssertTrue(state.mergeEventsIfActive(
+            endpoint: sampleEndpoint,
+            epoch: 1,
+            isDemoMode: false,
+            incoming: [evt]
+        ))
+        state.removeEvent(eventId: "evt-decided")
+        XCTAssertTrue(state.currentEvents.isEmpty)
+
+        // Redeliver same decided event with a higher cursor over live WS.
+        var advancedTo: [Int64] = []
+        let redelivered = makeEvent(id: "evt-decided", cursor: 18)
+        XCTAssertTrue(state.mergeEventsIfActive(
+            endpoint: sampleEndpoint,
+            epoch: 1,
+            isDemoMode: false,
+            incoming: [redelivered],
+            onCursorAdvanced: { advancedTo.append($0) }
+        ))
+
+        // Must NOT resurrect, while cursor still advances so the feed does not replay forever.
+        XCTAssertTrue(state.currentEvents.isEmpty)
+        XCTAssertEqual(advancedTo, [18])
+        XCTAssertEqual(state.highestCursor, 18)
+    }
+
+    @MainActor
+    func testAppStateDelayedSnapshotRacePreservesPostSnapshotLiveEvent() async {
+        let suiteName = "sentinel.ws.race.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let stubGate = StubGateClient()
+        let snapshotStarted = expectation(description: "snapshotStarted")
+        var resumeSnapshot: CheckedContinuation<[GateEvent], Never>?
+
+        stubGate.onFetchPending = {
+            snapshotStarted.fulfill()
+            return await withCheckedContinuation { cont in
+                resumeSnapshot = cont
+            }
+        }
+
+        let transport = FakeFeedTransport()
+        let appState = AppState(
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: stubGate,
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+
+        // Start refreshPendingEvents() and wait until fetchPendingEvents is in flight.
+        let refreshTask = Task { await appState.refreshPendingEvents() }
+        await fulfillment(of: [snapshotStarted], timeout: 2.0)
+
+        // While snapshot is in flight, a new live WS event arrives.
+        let epoch = appState.liveFeedState.activeEpoch
+        appState.mergeLiveEvents(
+            [makeEvent(id: "evt-live-mid-flight", cursor: 25)],
+            endpoint: sampleEndpoint,
+            epoch: epoch
+        )
+
+        // Complete the stale snapshot containing only an older card.
+        resumeSnapshot?.resume(returning: [makeEvent(id: "evt-snap", cursor: 10)])
+        _ = await refreshTask.value
+
+        XCTAssertEqual(
+            Set(appState.events.map(\.id)),
+            Set(["evt-snap", "evt-live-mid-flight"])
+        )
+        XCTAssertEqual(appState.liveFeedState.highestCursor, 25)
+    }
+
+    // MARK: - Round 2 Delta Fixes
+
+    func testOnEventSynchronouslyCallingUpdateCursorDoesNotDeadlock() {
+        let transport = FakeFeedTransport()
+        let completed = expectation(description: "sync callback did not deadlock")
+        var receivedIds: [String] = []
+        var socketRef: EventFeedSocket?
+
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: sampleEndpoint,
+            initialCursor: 0,
+            pingInterval: 0,
+            onEvent: { evt in
+                receivedIds.append(evt.id)
+                // Re-enters EventFeedSocket.lock synchronously; plain NSLock would deadlock here.
+                socketRef?.updateCursor(evt.cursor)
+                completed.fulfill()
+            },
+            onResyncRequested: { _ in },
+            scheduleWork: { _, _ in DispatchWorkItem {} }
+        )
+        socketRef = socket
+
+        socket.connect()
+        let frame = #"{"id":"evt-reentrant","cursor":42,"caller":"a","target":"b","action":"run","title":"T","reason":"R","scan":{"hits":{},"escalated":false},"risk":"none","expiry":"2026-12-26T12:00:00Z","status":"pending"}"#
+        DispatchQueue.global(qos: .userInitiated).async {
+            transport.opened[0].listener.onMessage(frame)
+        }
+
+        wait(for: [completed], timeout: 2.0)
+        XCTAssertEqual(receivedIds, ["evt-reentrant"])
+        XCTAssertEqual(socket.lastCursor, 42)
+    }
+
+    @MainActor
+    func testStaleSocketSessionExpiredDoesNotClearActiveSession() async {
+        let suiteName = "sentinel.ws.staleexp.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let passkeyStore = InMemoryPasskeySessionStore()
+        passkeyStore.storedCredentialId = "cred-01"
+        passkeyStore.storedSession = PasskeySession(
+            sessionToken: "sess_active_new",
+            expiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)),
+            ttlSecs: 3600,
+            deviceId: "dev-test-01",
+            rpId: "gate.example.com"
+        )
+
+        let transport = FakeFeedTransport()
+        let appState = AppState(
+            passkeySessionStore: passkeyStore,
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: StubGateClient(),
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+        appState.isAuthenticated = true
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+        let oldSocket = transport.opened[0]
+
+        // Switch endpoint -> old socket is disconnected and replaced by a new socket.
+        appState.endpoint = "https://gate-new.example.com"
+        XCTAssertEqual(transport.opened.count, 2)
+        let activeSocket = appState.eventSocket
+        XCTAssertNotNil(activeSocket)
+
+        // Delayed session_expired from the old socket must NOT wipe the active session or socket.
+        oldSocket.listener.onClosed(1008, "session_expired")
+        await Task.yield()
+        await Task.yield()
+
+        XCTAssertNotNil(appState.passkeySession)
+        XCTAssertEqual(appState.passkeySession?.sessionToken, "sess_active_new")
+        XCTAssertTrue(appState.eventSocket === activeSocket)
+        XCTAssertFalse(transport.opened[1].handle.cancelled)
+    }
+}
