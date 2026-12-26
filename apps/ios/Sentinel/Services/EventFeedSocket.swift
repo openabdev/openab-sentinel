@@ -50,7 +50,7 @@ private final class URLSessionWebSocketHandle: EventFeedWebSocketHandle {
 }
 
 private final class WebSocketDelegateRouter: NSObject, URLSessionWebSocketDelegate, URLSessionTaskDelegate {
-    private let lock = NSLock()
+    private let lock = NSRecursiveLock()
     private var listeners: [Int: EventFeedSocketListener] = [:]
 
     func register(taskIdentifier: Int, listener: EventFeedSocketListener) {
@@ -149,10 +149,12 @@ final class EventFeedSocket {
     private let feedTransport: EventFeedTransport
     private let baseUrl: String
     private let onEvent: (GateEvent) -> Void
+    private let onEventWithGeneration: ((_ event: GateEvent, _ generation: UInt64) -> Void)?
     private let onResyncRequested: (_ lastCursor: Int64) -> Void
     private let onStateChange: (_ connected: Bool) -> Void
     private let onTransportError: (_ error: Error) -> Void
     private let onDisconnectDetail: (_ detail: String) -> Void
+    private let onSessionExpired: () -> Void
     private let onProtocolWarning: (_ warning: String) -> Void
     private let pingInterval: TimeInterval
     private let reconnectDelay: (_ attempt: Int) -> TimeInterval
@@ -189,10 +191,12 @@ final class EventFeedSocket {
         initialCursor: Int64 = 0,
         pingInterval: TimeInterval = SentinelTransport.webSocketPingInterval,
         onEvent: @escaping (GateEvent) -> Void,
+        onEventWithGeneration: ((_ event: GateEvent, _ generation: UInt64) -> Void)? = nil,
         onResyncRequested: @escaping (_ lastCursor: Int64) -> Void,
         onStateChange: @escaping (_ connected: Bool) -> Void = { _ in },
         onTransportError: @escaping (_ error: Error) -> Void = { _ in },
         onDisconnectDetail: @escaping (_ detail: String) -> Void = { _ in },
+        onSessionExpired: @escaping () -> Void = {},
         onProtocolWarning: @escaping (_ warning: String) -> Void = { _ in },
         reconnectDelay: @escaping (_ attempt: Int) -> TimeInterval = EventFeedSocket.defaultReconnectDelay,
         decoder: JSONDecoder = GateDiscoveryAndDecisionClient.makeDecoder(),
@@ -205,10 +209,12 @@ final class EventFeedSocket {
         self._lastCursor = max(0, initialCursor)
         self.pingInterval = pingInterval
         self.onEvent = onEvent
+        self.onEventWithGeneration = onEventWithGeneration
         self.onResyncRequested = onResyncRequested
         self.onStateChange = onStateChange
         self.onTransportError = onTransportError
         self.onDisconnectDetail = onDisconnectDetail
+        self.onSessionExpired = onSessionExpired
         self.onProtocolWarning = onProtocolWarning
         self.reconnectDelay = reconnectDelay
         self.decoder = decoder
@@ -224,6 +230,17 @@ final class EventFeedSocket {
         let item = DispatchWorkItem(block: work)
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0, delay), execute: item)
         return item
+    }
+
+    static func isSessionExpiredClose(code: Int, reason: String) -> Bool {
+        let normalized = reason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized == "session_expired"
+    }
+
+    func isCurrentGeneration(_ generation: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !stopped && socketGeneration == generation
     }
 
     static func formatCloseDetail(code: Int, reason: String) -> String {
@@ -267,8 +284,9 @@ final class EventFeedSocket {
         stopped = false
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
-        openSocketLocked()
+        let previous = openSocketLocked()
         lock.unlock()
+        previous?.cancel(with: .normalClosure, reason: nil)
     }
 
     func disconnect() {
@@ -294,12 +312,14 @@ final class EventFeedSocket {
         let changed = _bearerToken != normalized
         _bearerToken = normalized
         let shouldReconnect = reconnect && changed && !stopped
+        var previous: EventFeedWebSocketHandle?
         if shouldReconnect {
             reconnectWorkItem?.cancel()
             reconnectWorkItem = nil
-            openSocketLocked()
+            previous = openSocketLocked()
         }
         lock.unlock()
+        previous?.cancel(with: .normalClosure, reason: nil)
     }
 
     /// Advances `lastCursor` monotonically. Call only AFTER the delivery path accepts an event.
@@ -331,18 +351,18 @@ final class EventFeedSocket {
         reconnectWorkItem = nil
         reconnectAttempt = 0
         needsResyncOnOpen = false
-        openSocketLocked()
+        let previous = openSocketLocked()
         lock.unlock()
+        previous?.cancel(with: .normalClosure, reason: nil)
     }
 
-    private func openSocketLocked() {
+    private func openSocketLocked() -> EventFeedWebSocketHandle? {
         socketGeneration &+= 1
         let generation = socketGeneration
         pingWorkItem?.cancel()
         pingWorkItem = nil
         let previous = activeHandle
         activeHandle = nil
-        previous?.cancel(with: .normalClosure, reason: nil)
 
         let request: URLRequest
         do {
@@ -361,7 +381,7 @@ final class EventFeedSocket {
             onStateChange(false)
             lock.lock()
             scheduleReconnectLocked(generation: generation)
-            return
+            return previous
         }
 
         let listener = EventFeedSocketListener(
@@ -382,6 +402,7 @@ final class EventFeedSocket {
         let handle = feedTransport.openWebSocket(request: request, listener: listener)
         activeHandle = handle
         receiveNext(handle: handle, generation: generation)
+        return previous
     }
 
     private func receiveNext(handle: EventFeedWebSocketHandle, generation: UInt64) {
@@ -463,14 +484,6 @@ final class EventFeedSocket {
     }
 
     private func handleMessage(text: String, generation: UInt64) {
-        lock.lock()
-        guard !stopped, socketGeneration == generation else {
-            lock.unlock()
-            return
-        }
-        let cursor = _lastCursor
-        lock.unlock()
-
         guard let data = text.data(using: .utf8) else {
             handleMalformedMessage("non-UTF8 message", generation: generation)
             return
@@ -478,20 +491,40 @@ final class EventFeedSocket {
 
         if let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let type = envelope["type"] as? String {
-            if type == "resync" {
-                onResyncRequested(cursor)
+            guard type == "resync" else {
+                // Ignore unknown non-event control frames without crashing.
                 return
             }
-            // Ignore unknown non-event control frames without crashing.
+            lock.lock()
+            guard !stopped, socketGeneration == generation else {
+                lock.unlock()
+                return
+            }
+            let cursor = _lastCursor
+            onResyncRequested(cursor)
+            lock.unlock()
             return
         }
 
+        let event: GateEvent
         do {
-            let event = try decoder.decode(GateEvent.self, from: data)
-            onEvent(event)
+            event = try decoder.decode(GateEvent.self, from: data)
         } catch {
             handleMalformedMessage(error.localizedDescription, generation: generation)
+            return
         }
+
+        lock.lock()
+        guard !stopped, socketGeneration == generation else {
+            lock.unlock()
+            return
+        }
+        if let onEventWithGeneration {
+            onEventWithGeneration(event, generation)
+        } else {
+            onEvent(event)
+        }
+        lock.unlock()
     }
 
     private func handleMalformedMessage(_ description: String, generation: UInt64) {
@@ -518,14 +551,25 @@ final class EventFeedSocket {
         pingWorkItem?.cancel()
         pingWorkItem = nil
         activeHandle = nil
-        needsResyncOnOpen = true
         let detail = Self.formatCloseDetail(code: code, reason: reason)
-        scheduleReconnectLocked(generation: generation)
+        let expired = Self.isSessionExpiredClose(code: code, reason: reason)
+        if expired {
+            stopped = true
+            socketGeneration &+= 1
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+        } else {
+            needsResyncOnOpen = true
+            scheduleReconnectLocked(generation: generation)
+        }
         lock.unlock()
 
         Self.logger.warning("Event feed disconnected: \(detail, privacy: .public)")
         onDisconnectDetail(detail)
         onStateChange(false)
+        if expired {
+            onSessionExpired()
+        }
     }
 
     private func handleFailure(error: Error, httpStatusCode: Int?, generation: UInt64) {
@@ -537,15 +581,26 @@ final class EventFeedSocket {
         pingWorkItem?.cancel()
         pingWorkItem = nil
         activeHandle = nil
-        needsResyncOnOpen = true
         let detail = Self.formatFailureDetail(error: error, httpStatusCode: httpStatusCode)
-        scheduleReconnectLocked(generation: generation)
+        let expired = (httpStatusCode == 401)
+        if expired {
+            stopped = true
+            socketGeneration &+= 1
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+        } else {
+            needsResyncOnOpen = true
+            scheduleReconnectLocked(generation: generation)
+        }
         lock.unlock()
 
         Self.logger.warning("Event feed failure: \(detail, privacy: .public)")
         onTransportError(error)
         onDisconnectDetail(detail)
         onStateChange(false)
+        if expired {
+            onSessionExpired()
+        }
     }
 
     private func scheduleReconnectLocked(generation: UInt64) {
@@ -560,8 +615,9 @@ final class EventFeedSocket {
                 self.lock.unlock()
                 return
             }
-            self.openSocketLocked()
+            let previous = self.openSocketLocked()
             self.lock.unlock()
+            previous?.cancel(with: .normalClosure, reason: nil)
         }
     }
 }

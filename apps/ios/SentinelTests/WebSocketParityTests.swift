@@ -60,8 +60,13 @@ private final class StubGateClient: GateDiscoveryAndDecisionClientProtocol {
         )
     }
 
+    var onFetchPending: (() async -> [GateEvent])?
+
     func fetchPendingEvents(endpointRaw: String, bearerToken: String?) async throws -> [GateEvent] {
         lastBearerToken = bearerToken
+        if let onFetchPending {
+            return await onFetchPending()
+        }
         return pendingEvents
     }
 
@@ -474,5 +479,256 @@ final class WebSocketParityTests: XCTestCase {
         appState.handleFeedSessionExpired()
         XCTAssertTrue(transport.opened[1].handle.cancelled)
         XCTAssertNil(appState.eventSocket)
+    }
+
+    // MARK: - Round 2 Review Fixes
+
+    func testSessionExpiredCloseAndHTTP401StopReconnectAndInvokeCallback() {
+        // Case A: server close with reason "session_expired"
+        let transportA = FakeFeedTransport()
+        var expiredCountA = 0
+        var scheduledA = 0
+        let socketA = EventFeedSocket(
+            feedTransport: transportA,
+            baseUrl: sampleEndpoint,
+            bearerToken: "expired_tok",
+            pingInterval: 0,
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            onSessionExpired: { expiredCountA += 1 },
+            scheduleWork: { _, _ in
+                scheduledA += 1
+                return DispatchWorkItem {}
+            }
+        )
+        socketA.connect()
+        transportA.opened[0].listener.onClosed(1008, "session_expired")
+        XCTAssertEqual(expiredCountA, 1)
+        XCTAssertEqual(scheduledA, 0, "session_expired close must NOT schedule reconnect")
+
+        // Case B: HTTP 401 failure on upgrade
+        let transportB = FakeFeedTransport()
+        var expiredCountB = 0
+        var scheduledB = 0
+        let socketB = EventFeedSocket(
+            feedTransport: transportB,
+            baseUrl: sampleEndpoint,
+            bearerToken: "expired_tok",
+            pingInterval: 0,
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            onSessionExpired: { expiredCountB += 1 },
+            scheduleWork: { _, _ in
+                scheduledB += 1
+                return DispatchWorkItem {}
+            }
+        )
+        socketB.connect()
+        transportB.opened[0].listener.onFailure(URLError(.userAuthenticationRequired), 401)
+        XCTAssertEqual(expiredCountB, 1)
+        XCTAssertEqual(scheduledB, 0, "HTTP 401 must NOT schedule reconnect")
+    }
+
+    func testInterleavedResetCursorAndReconnectPreventsStaleGenerationEvent() {
+        let transport = FakeFeedTransport()
+        let state = LiveFeedState()
+        state.reset(endpoint: sampleEndpoint, epoch: 1, initialCursor: 50)
+
+        let allowOldMessage = DispatchSemaphore(value: 0)
+        let staleDone = DispatchSemaphore(value: 0)
+        var deliveredCursors: [Int64] = []
+
+        var socketRef: EventFeedSocket?
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: sampleEndpoint,
+            initialCursor: 50,
+            pingInterval: 0,
+            onEvent: { evt in
+                deliveredCursors.append(evt.cursor)
+                state.mergeEventsIfActive(
+                    endpoint: self.sampleEndpoint,
+                    epoch: 1,
+                    isDemoMode: false,
+                    incoming: [evt],
+                    onCursorAdvanced: { socketRef?.updateCursor($0) }
+                )
+            },
+            onResyncRequested: { _ in },
+            scheduleWork: { _, _ in DispatchWorkItem {} }
+        )
+        socketRef = socket
+
+        socket.connect()
+        let oldSocket = transport.opened[0]
+        let staleFrame = #"{"id":"evt-stale","cursor":99,"caller":"a","target":"b","action":"run","title":"T","reason":"R","scan":{"hits":{},"escalated":false},"risk":"none","expiry":"2026-12-26T12:00:00Z","status":"pending"}"#
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            allowOldMessage.wait()
+            oldSocket.listener.onMessage(staleFrame)
+            staleDone.signal()
+        }
+
+        // Reset cursor on main thread before old socket delivers its frame.
+        socket.resetCursorAndReconnect(1)
+        allowOldMessage.signal()
+        XCTAssertEqual(staleDone.wait(timeout: .now() + 2), .success)
+
+        // Old socket event must NOT have been delivered or pulled cursor back to 99.
+        XCTAssertTrue(deliveredCursors.isEmpty)
+        XCTAssertEqual(socket.lastCursor, 1)
+        XCTAssertTrue(state.currentEvents.isEmpty)
+    }
+
+    func testGateEventUnknownStatusAndRiskFallbackSafely() throws {
+        let decoder = GateDiscoveryAndDecisionClient.makeDecoder()
+        let jsonStr = #"{"id":"evt-future","cursor":77,"caller":"agent-a","target":"svc-b","action":"deploy","title":"Future enum values","reason":"Forward compatibility check","scan":{"hits":{},"escalated":false},"risk":"ultra_critical_future","expiry":"2026-12-26T12:00:00Z","status":"quarantined_future"}"#
+        let json = jsonStr.data(using: .utf8)!
+
+        let event = try decoder.decode(GateEvent.self, from: json)
+        XCTAssertEqual(event.id, "evt-future")
+        XCTAssertEqual(event.cursor, 77)
+        XCTAssertEqual(event.status, .pending)
+        XCTAssertEqual(event.risk, .none)
+    }
+
+    @MainActor
+    func testAppStateEndpointSwitchDisconnectsOldSocket() {
+        let suiteName = "sentinel.ws.ep.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let transport = FakeFeedTransport()
+        let appState = AppState(
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: StubGateClient(),
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+        appState.isAuthenticated = true
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+
+        // Switching endpoint must cancel the old socket and open a new one for the new endpoint.
+        appState.endpoint = "https://gate-two.example.com"
+        XCTAssertTrue(transport.opened[0].handle.cancelled)
+        XCTAssertEqual(transport.opened.count, 2)
+        XCTAssertEqual(transport.opened[1].request.url?.host, "gate-two.example.com")
+    }
+
+    func testEpochInvalidationRejectsStaleSnapshot() {
+        let state = LiveFeedState()
+        state.reset(endpoint: sampleEndpoint, epoch: 2, initialCursor: 10)
+        let current = makeEvent(id: "evt-curr", cursor: 10)
+        XCTAssertTrue(state.mergeEventsIfActive(
+            endpoint: sampleEndpoint,
+            epoch: 2,
+            isDemoMode: false,
+            incoming: [current]
+        ))
+
+        var resetCalled = false
+        let accepted = state.reconcileSnapshotIfActive(
+            endpoint: sampleEndpoint,
+            epoch: 1, // stale epoch
+            isDemoMode: false,
+            snapshot: [makeEvent(id: "evt-stale", cursor: 99)],
+            onCursorReset: { _ in resetCalled = true }
+        )
+        XCTAssertFalse(accepted)
+        XCTAssertFalse(resetCalled)
+        XCTAssertEqual(state.currentEvents.map(\.id), ["evt-curr"])
+        XCTAssertEqual(state.highestCursor, 10)
+    }
+
+    func testLiveFeedDecidedEventRedeliveryDoesNotResurrect() {
+        let state = LiveFeedState()
+        state.reset(endpoint: sampleEndpoint, epoch: 1, initialCursor: 0)
+
+        let evt = makeEvent(id: "evt-decided", cursor: 15)
+        XCTAssertTrue(state.mergeEventsIfActive(
+            endpoint: sampleEndpoint,
+            epoch: 1,
+            isDemoMode: false,
+            incoming: [evt]
+        ))
+        state.removeEvent(eventId: "evt-decided")
+        XCTAssertTrue(state.currentEvents.isEmpty)
+
+        // Redeliver same decided event with a higher cursor over live WS.
+        var advancedTo: [Int64] = []
+        let redelivered = makeEvent(id: "evt-decided", cursor: 18)
+        XCTAssertTrue(state.mergeEventsIfActive(
+            endpoint: sampleEndpoint,
+            epoch: 1,
+            isDemoMode: false,
+            incoming: [redelivered],
+            onCursorAdvanced: { advancedTo.append($0) }
+        ))
+
+        // Must NOT resurrect, while cursor still advances so the feed does not replay forever.
+        XCTAssertTrue(state.currentEvents.isEmpty)
+        XCTAssertEqual(advancedTo, [18])
+        XCTAssertEqual(state.highestCursor, 18)
+    }
+
+    @MainActor
+    func testAppStateDelayedSnapshotRacePreservesPostSnapshotLiveEvent() async {
+        let suiteName = "sentinel.ws.race.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let stubGate = StubGateClient()
+        let snapshotStarted = expectation(description: "snapshotStarted")
+        var resumeSnapshot: CheckedContinuation<[GateEvent], Never>?
+
+        stubGate.onFetchPending = {
+            snapshotStarted.fulfill()
+            return await withCheckedContinuation { cont in
+                resumeSnapshot = cont
+            }
+        }
+
+        let transport = FakeFeedTransport()
+        let appState = AppState(
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: stubGate,
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+
+        // Start refreshPendingEvents() and wait until fetchPendingEvents is in flight.
+        let refreshTask = Task { await appState.refreshPendingEvents() }
+        await fulfillment(of: [snapshotStarted], timeout: 2.0)
+
+        // While snapshot is in flight, a new live WS event arrives.
+        let epoch = appState.liveFeedState.activeEpoch
+        appState.mergeLiveEvents(
+            [makeEvent(id: "evt-live-mid-flight", cursor: 25)],
+            endpoint: sampleEndpoint,
+            epoch: epoch
+        )
+
+        // Complete the stale snapshot containing only an older card.
+        resumeSnapshot?.resume(returning: [makeEvent(id: "evt-snap", cursor: 10)])
+        _ = await refreshTask.value
+
+        XCTAssertEqual(
+            Set(appState.events.map(\.id)),
+            Set(["evt-snap", "evt-live-mid-flight"])
+        )
+        XCTAssertEqual(appState.liveFeedState.highestCursor, 25)
     }
 }

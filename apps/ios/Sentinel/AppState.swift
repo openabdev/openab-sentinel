@@ -82,6 +82,12 @@ final class AppState: ObservableObject {
         didSet {
             guard !isSwitchingProfile else { return }
             activePreferences.set(endpoint, forKey: DefaultsKeys.endpoint)
+            if oldValue != endpoint {
+                disconnectEventFeed()
+                if !isDemoMode, isAuthenticated, connectionMode == .websocket {
+                    connectEventFeedIfNeeded()
+                }
+            }
         }
     }
 
@@ -505,6 +511,9 @@ final class AppState: ObservableObject {
             )
         }
         cardRenderRevision &+= 1
+        if isAuthenticated {
+            bootstrapForegroundFeedIfNeeded()
+        }
         if activePairedDeviceId != nil {
             let capturedGeneration = profileGeneration
             Task { @MainActor [weak self] in
@@ -571,6 +580,7 @@ final class AppState: ObservableObject {
             // Release the pairing mutation lock before awaiting the OS notification prompt.
             activePairingMutationCount -= 1
             mutationLockHeld = false
+            bootstrapForegroundFeedIfNeeded()
             await registerForPushIfNeeded()
         } catch {
             guard profileGeneration == capturedGeneration else { return }
@@ -932,6 +942,7 @@ final class AppState: ObservableObject {
             lastAuthMethod = label
             isAuthenticated = true
             setStatusBanner("已透過 \(label) 驗證機主在場", isError: false)
+            bootstrapForegroundFeedIfNeeded()
         } catch {
             setStatusBanner("驗證失敗：\(error.localizedDescription)", isError: true)
         }
@@ -1004,6 +1015,12 @@ final class AppState: ObservableObject {
     /// Foreground entry point: reconciles pending events via full `status=pending` snapshot
     /// and reconnects the foreground WebSocket when `connectionMode == .websocket`.
     func handleSceneDidBecomeActive() {
+        bootstrapForegroundFeedIfNeeded()
+    }
+
+    /// Idempotent foreground bootstrap invoked on `.active`, `exitDemoMode()`, `pairDevice()`,
+    /// and `authenticateWithFaceID()` so WS + snapshot resync come up consistently.
+    func bootstrapForegroundFeedIfNeeded() {
         guard !isDemoMode else { return }
         connectEventFeedIfNeeded()
         Task { @MainActor [weak self] in
@@ -1034,14 +1051,24 @@ final class AppState: ObservableObject {
             liveFeedState.reset(endpoint: trimmedEndpoint, epoch: capturedGeneration, initialCursor: 0)
         }
 
+        var createdSocket: EventFeedSocket?
         let socket = EventFeedSocket(
             feedTransport: wsTransportFactory(),
             baseUrl: trimmedEndpoint,
             bearerToken: bearerToken,
             initialCursor: liveFeedState.highestCursor,
-            onEvent: { [weak self] event in
+            onEvent: { _ in },
+            onEventWithGeneration: { [weak self] event, socketGen in
                 Task { @MainActor [weak self] in
-                    self?.mergeLiveEvents([event], endpoint: trimmedEndpoint, epoch: capturedGeneration)
+                    guard let self,
+                          !self.isDemoMode,
+                          self.profileGeneration == capturedGeneration,
+                          let activeSocket = self.eventSocket,
+                          activeSocket === createdSocket,
+                          activeSocket.isCurrentGeneration(socketGen) else {
+                        return
+                    }
+                    self.mergeLiveEvents([event], endpoint: trimmedEndpoint, epoch: capturedGeneration)
                 }
             },
             onResyncRequested: { [weak self] _ in
@@ -1063,8 +1090,15 @@ final class AppState: ObservableObject {
                     guard let self, !self.isDemoMode, self.profileGeneration == capturedGeneration else { return }
                     self.wsDisconnectDetail = detail
                 }
+            },
+            onSessionExpired: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isDemoMode, self.profileGeneration == capturedGeneration else { return }
+                    self.handleFeedSessionExpired()
+                }
             }
         )
+        createdSocket = socket
         eventSocket = socket
         eventSocketEndpoint = trimmedEndpoint
         socket.connect()

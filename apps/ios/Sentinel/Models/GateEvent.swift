@@ -56,9 +56,17 @@ struct GateEvent: Codable, Equatable, Identifiable {
         self.reason = try container.decode(String.self, forKey: .reason)
         self.bodyRef = try container.decodeIfPresent(String.self, forKey: .bodyRef)
         self.scan = try container.decodeIfPresent(ScanSummary.self, forKey: .scan) ?? ScanSummary()
-        self.risk = try container.decodeIfPresent(RiskLevel.self, forKey: .risk) ?? .none
+        if let rawRisk = try container.decodeIfPresent(String.self, forKey: .risk) {
+            self.risk = RiskLevel(rawValue: rawRisk.lowercased()) ?? .none
+        } else {
+            self.risk = .none
+        }
         self.expiry = try container.decode(Date.self, forKey: .expiry)
-        self.status = try container.decodeIfPresent(EventStatus.self, forKey: .status) ?? .pending
+        if let rawStatus = try container.decodeIfPresent(String.self, forKey: .status) {
+            self.status = EventStatus(rawValue: rawStatus.lowercased()) ?? .pending
+        } else {
+            self.status = .pending
+        }
     }
 
     /// Pattern scan summary matching frozen #135 contract:
