@@ -432,6 +432,62 @@
     events: [],
     swapSwipeDirection: false // false (default): Left=approve (Go), Right=reject (No Go)
   };
+  let expiryTimerId = null;
+
+  function isEventExpired(event, nowMs = Date.now()) {
+    if (!event) return true;
+    if (String(event.status ?? '').toLowerCase() === 'expired') return true;
+    if (typeof event.expiry !== 'string' || !event.expiry.trim()) return true;
+    const normalized = event.expiry
+      .trim()
+      .replace('t', 'T')
+      .replace('z', 'Z')
+      .replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
+    const parsed = Date.parse(normalized);
+    if (!Number.isFinite(parsed)) return true;
+    return parsed <= nowMs;
+  }
+
+  function showExpiredFeedback() {
+    const feedback = document.getElementById('swipeFeedback');
+    if (feedback) feedback.textContent = '此請求已過期';
+  }
+
+  function pruneExpiredCards(showFeedback = false) {
+    const before = state.events.length;
+    if (!before) {
+      if (expiryTimerId !== null) {
+        clearInterval(expiryTimerId);
+        expiryTimerId = null;
+      }
+      return false;
+    }
+    const nowMs = Date.now();
+    state.events = state.events.filter((ev) => !isEventExpired(ev, nowMs));
+    const pruned = state.events.length !== before;
+    if (!state.events.length && expiryTimerId !== null) {
+      clearInterval(expiryTimerId);
+      expiryTimerId = null;
+    }
+    if (pruned) {
+      render();
+      if (showFeedback) showExpiredFeedback();
+    }
+    return pruned;
+  }
+
+  function ensureExpiryTimer() {
+    if (!state.events.length) {
+      if (expiryTimerId !== null) {
+        clearInterval(expiryTimerId);
+        expiryTimerId = null;
+      }
+      return;
+    }
+    if (expiryTimerId === null) {
+      expiryTimerId = setInterval(() => pruneExpiredCards(false), 1000);
+    }
+  }
 
   function escapeHtml(value) {
     return String(value ?? '')
@@ -714,18 +770,44 @@
       const threshold = Math.max(85, cardEl.offsetWidth * 0.26);
 
       if (dx >= threshold) {
+        const currentEv = state.events.find((ev) => ev.id === eventId);
+        if (!currentEv || isEventExpired(currentEv)) {
+          resetVisuals();
+          pruneExpiredCards(true);
+          return;
+        }
         cardEl.classList.remove('dragging');
         cardEl.style.transform = 'translate3d(125%, 0, 0) rotate(14deg)';
         cardEl.style.opacity = '0';
-        setTimeout(() => sendSignDecision(eventId, dirMap.right), 180);
+        setTimeout(() => {
+          const evAtSend = state.events.find((ev) => ev.id === eventId);
+          if (!evAtSend || isEventExpired(evAtSend)) {
+            pruneExpiredCards(true);
+            return;
+          }
+          sendSignDecision(eventId, dirMap.right);
+        }, 180);
         return;
       }
 
       if (dx <= -threshold) {
+        const currentEv = state.events.find((ev) => ev.id === eventId);
+        if (!currentEv || isEventExpired(currentEv)) {
+          resetVisuals();
+          pruneExpiredCards(true);
+          return;
+        }
         cardEl.classList.remove('dragging');
         cardEl.style.transform = 'translate3d(-125%, 0, 0) rotate(-14deg)';
         cardEl.style.opacity = '0';
-        setTimeout(() => sendSignDecision(eventId, dirMap.left), 180);
+        setTimeout(() => {
+          const evAtSend = state.events.find((ev) => ev.id === eventId);
+          if (!evAtSend || isEventExpired(evAtSend)) {
+            pruneExpiredCards(true);
+            return;
+          }
+          sendSignDecision(eventId, dirMap.left);
+        }, 180);
         return;
       }
 
@@ -785,6 +867,11 @@
         if (!eventId) return;
         const action = btn.getAttribute('data-action');
         if (action === 'approve' || action === 'deny') {
+          const currentEv = state.events.find((ev) => ev.id === eventId);
+          if (!currentEv || isEventExpired(currentEv)) {
+            pruneExpiredCards(true);
+            return;
+          }
           sendSignDecision(eventId, action);
         } else if (action === 'view') {
           sendOpenEvent(eventId);
@@ -799,8 +886,10 @@
       render();
     },
     setEvents(events) {
-      state.events = Array.isArray(events) ? events : [];
+      const nowMs = Date.now();
+      state.events = (Array.isArray(events) ? events : []).filter((ev) => !isEventExpired(ev, nowMs));
       render();
+      ensureExpiryTimer();
     },
     setSwipeConfig(config) {
       state.swapSwipeDirection = Boolean(config && config.swapSwipeDirection);

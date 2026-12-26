@@ -49,7 +49,7 @@ class LiveFeedAndUnpairTest {
         title = title,
         reason = "test",
         risk = RiskLevel.NONE,
-        expiry = "2026-12-26T00:00:00Z",
+        expiry = "2099-01-01T00:00:00Z",
         status = EventStatus.PENDING
     )
 

@@ -52,6 +52,7 @@ import com.ttmuse.sentinel.model.ThemeID
 import com.ttmuse.sentinel.net.EventFeedSocket
 import com.ttmuse.sentinel.net.OkHttpFeedTransport
 import com.ttmuse.sentinel.net.OkHttpTransport
+import com.ttmuse.sentinel.store.ExpiryPolicy
 import com.ttmuse.sentinel.store.LiveFeedState
 import com.ttmuse.sentinel.store.ProfileStore
 import com.ttmuse.sentinel.store.UnpairResult
@@ -61,6 +62,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Base64
@@ -78,6 +81,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private val liveFeedState = LiveFeedState()
     private var catchUpJob: Job? = null
     private var resyncJob: Job? = null
+    private var expiryTickerJob: Job? = null
     private var eventSocket: EventFeedSocket? = null
     private val unpairCoordinator = UnpairCoordinator(UnpairSessionRegistry.shared)
     private var settingsDialogHandle: SettingsDialog.Handle? = null
@@ -129,6 +133,18 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         refreshMode()
     }
 
+    override fun onStart() {
+        super.onStart()
+        pruneExpiredEventsIfNeeded()
+        ensureExpiryTicker()
+    }
+
+    override fun onStop() {
+        expiryTickerJob?.cancel()
+        expiryTickerJob = null
+        super.onStop()
+    }
+
     override fun onDestroy() {
         settingsDialogHandle?.dismiss()
         settingsDialogHandle = null
@@ -136,6 +152,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         catchUpJob = null
         resyncJob?.cancel()
         resyncJob = null
+        expiryTickerJob?.cancel()
+        expiryTickerJob = null
         eventSocket?.shutdown()
         eventSocket = null
         scope.cancel()
@@ -426,6 +444,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         }
         if (accepted) {
             pushStateToWebView()
+            ensureExpiryTicker()
         }
     }
 
@@ -461,11 +480,48 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         )
         if (accepted) {
             pushStateToWebView()
+            ensureExpiryTicker()
         }
     }
 
     private fun currentEvents(): List<GateEvent> =
         if (store.demoModeEnabled) demoSession.pendingEvents else liveFeedState.currentEvents
+
+    private fun pruneExpiredEventsIfNeeded(): Boolean {
+        if (store.demoModeEnabled) return false
+        val pruned = liveFeedState.pruneExpired()
+        if (pruned.isNotEmpty()) {
+            pushStateToWebView()
+            return true
+        }
+        return false
+    }
+
+    private fun ensureExpiryTicker() {
+        if (store.demoModeEnabled || liveFeedState.currentEvents.isEmpty()) {
+            expiryTickerJob?.cancel()
+            expiryTickerJob = null
+            return
+        }
+        if (expiryTickerJob?.isActive == true) return
+        expiryTickerJob = scope.launch {
+            while (isActive && !store.demoModeEnabled && liveFeedState.currentEvents.isNotEmpty()) {
+                delay(1000L)
+                pruneExpiredEventsIfNeeded()
+            }
+            expiryTickerJob = null
+        }
+    }
+
+    private fun discardExpiredLocally(eventId: String, showToast: Boolean = true) {
+        if (!store.demoModeEnabled) {
+            liveFeedState.discardExpiredEvent(eventId)
+        }
+        pushStateToWebView()
+        if (showToast) {
+            Toast.makeText(this, ExpiryPolicy.MESSAGE_EXPIRED, Toast.LENGTH_SHORT).show()
+        }
+    }
 
     private fun pushStateToWebView() {
         if (!webViewReady) return
@@ -515,6 +571,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 pushStateToWebView()
                 return@runOnUiThread
             }
+            // Expired cards are void and inert: discard locally with zero network effect (#220).
+            if (ExpiryPolicy.checkBeforeDecision(event) == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED) {
+                discardExpiredLocally(event.id)
+                return@runOnUiThread
+            }
             // Red-card rule: credential-hit cards cannot be swipe-approved from the deck.
             if (request.decision == DecisionKind.APPROVE && event.risk == RiskLevel.RED) {
                 pushStateToWebView()
@@ -532,7 +593,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 context = this,
                 event = event,
                 isDemo = store.demoModeEnabled,
-                onDecision = { decision -> handleDecision(event, decision) }
+                onDecision = { decision -> handleDecision(event, decision) },
+                onExpired = { discardExpiredLocally(event.id, showToast = false) }
             )
         }
     }
@@ -544,6 +606,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     private fun handleDecision(event: GateEvent, decision: DecisionKind) {
+        if (ExpiryPolicy.checkBeforeDecision(event) == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED) {
+            discardExpiredLocally(event.id)
+            return
+        }
         scope.launch {
             val authResult = biometricGate.authorize(
                 policy = store.biometricPolicy,
@@ -559,6 +625,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     Toast.makeText(this@MainActivity, authResult.reason, Toast.LENGTH_LONG).show()
                     return@launch
                 }
+            }
+            // Re-check expiry after biometric prompt completes so an expired hold is never submitted (#220).
+            if (ExpiryPolicy.checkBeforeDecision(event) == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED) {
+                discardExpiredLocally(event.id)
+                return@launch
             }
 
             if (store.demoModeEnabled) {
@@ -627,8 +698,14 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 pushStateToWebView()
                 Toast.makeText(this@MainActivity, e.message, Toast.LENGTH_LONG).show()
             } catch (e: Exception) {
-                pushStateToWebView()
-                Toast.makeText(this@MainActivity, "Submit failed: ${e.message}", Toast.LENGTH_LONG).show()
+                if (ExpiryPolicy.isExpiredHttpError(e)) {
+                    liveFeedState.discardExpiredEvent(event.id)
+                    pushStateToWebView()
+                    Toast.makeText(this@MainActivity, ExpiryPolicy.MESSAGE_EXPIRED, Toast.LENGTH_LONG).show()
+                } else {
+                    pushStateToWebView()
+                    Toast.makeText(this@MainActivity, "Submit failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
             }
         }
     }

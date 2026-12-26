@@ -64,6 +64,13 @@ struct GateEvent: Codable, Equatable, Identifiable {
         }
     }
 
+    static let expiredMessage = "此請求已過期"
+
+    /// Returns `true` when this hold card has expired by explicit status or elapsed `expiry` TTL.
+    func isExpired(at now: Date = Date()) -> Bool {
+        status == .expired || expiry <= now
+    }
+
     /// `true` when the agent did not provide a reason (empty, blank, or sentinel placeholder).
     var isReasonMissing: Bool {
         let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)

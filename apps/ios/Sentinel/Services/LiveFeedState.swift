@@ -11,8 +11,13 @@ final class LiveFeedState {
     private(set) var currentEvents: [GateEvent] = []
 
     private var decidedIds: Set<String> = []
+    private(set) var expiredEventIds: Set<String> = []
     private var liveSeq: Int64 = 0
     private var eventLiveSeq: [String: Int64] = [:]
+
+    func isKnownExpired(eventId: String) -> Bool {
+        expiredEventIds.contains(eventId)
+    }
 
     func reset(endpoint: String, epoch: UInt64, initialCursor: Int64 = 0) {
         activeEndpoint = endpoint
@@ -20,6 +25,7 @@ final class LiveFeedState {
         highestCursor = max(0, initialCursor)
         currentEvents.removeAll()
         decidedIds.removeAll()
+        expiredEventIds.removeAll()
         liveSeq = 0
         eventLiveSeq.removeAll()
     }
@@ -41,6 +47,7 @@ final class LiveFeedState {
         epoch: UInt64,
         isDemoMode: Bool,
         incoming: [GateEvent],
+        now: Date = Date(),
         onCursorAdvanced: (Int64) -> Void = { _ in }
     ) -> Bool {
         guard !isDemoMode, epoch == activeEpoch, activeEndpoint == endpoint else {
@@ -59,12 +66,16 @@ final class LiveFeedState {
                 continue
             }
             currentEvents.removeAll { $0.id == evt.id }
-            if evt.status == .pending {
+            if evt.status == .pending && !evt.isExpired(at: now) {
                 liveSeq += 1
                 eventLiveSeq[evt.id] = liveSeq
                 currentEvents.append(evt)
             } else {
                 eventLiveSeq.removeValue(forKey: evt.id)
+                if evt.status == .expired || evt.isExpired(at: now) {
+                    decidedIds.insert(evt.id)
+                    expiredEventIds.insert(evt.id)
+                }
             }
         }
         return true
@@ -85,6 +96,7 @@ final class LiveFeedState {
         snapshot: [GateEvent],
         snapshotStartSeq: Int64? = nil,
         previousCursor: Int64? = nil,
+        now: Date = Date(),
         onCursorReset: (Int64) -> Void = { _ in },
         onCursorRegressed: (Int64) -> Void = { _ in }
     ) -> Bool {
@@ -105,7 +117,11 @@ final class LiveFeedState {
             if decidedIds.contains(evt.id) {
                 continue
             }
-            guard evt.status == .pending else {
+            guard evt.status == .pending && !evt.isExpired(at: now) else {
+                if evt.status == .expired || evt.isExpired(at: now) {
+                    decidedIds.insert(evt.id)
+                    expiredEventIds.insert(evt.id)
+                }
                 continue
             }
             if reconciledById[evt.id] == nil {
@@ -114,12 +130,12 @@ final class LiveFeedState {
             reconciledById[evt.id] = evt
         }
 
-        // Preserve any undecided live WS events that arrived after snapshotStartSeq.
+        // Preserve any undecided, unexpired live WS events that arrived after snapshotStartSeq.
         var postSnapshotLiveMax: Int64 = 0
         var preservedLiveIds: Set<String> = []
         for existing in currentEvents {
             let seq = eventLiveSeq[existing.id] ?? -1
-            if !decidedIds.contains(existing.id), seq > startSeq {
+            if !decidedIds.contains(existing.id), seq > startSeq, !existing.isExpired(at: now) {
                 if reconciledById[existing.id] == nil {
                     orderedIds.append(existing.id)
                 }
@@ -154,5 +170,30 @@ final class LiveFeedState {
         decidedIds.insert(eventId)
         eventLiveSeq.removeValue(forKey: eventId)
         currentEvents.removeAll { $0.id == eventId }
+    }
+
+    /// Locally discards an expired card so stale snapshots or WS frames cannot resurrect it.
+    /// Distinct from an active deny: never sends a decision to the server.
+    func discardExpiredEvent(eventId: String) {
+        decidedIds.insert(eventId)
+        expiredEventIds.insert(eventId)
+        eventLiveSeq.removeValue(forKey: eventId)
+        currentEvents.removeAll { $0.id == eventId }
+    }
+
+    /// Proactively prunes buffered events whose `isExpired(at:)` is true at `now`.
+    /// Returns the removed expired events.
+    @discardableResult
+    func pruneExpired(now: Date = Date()) -> [GateEvent] {
+        let expired = currentEvents.filter { $0.isExpired(at: now) }
+        guard !expired.isEmpty else { return [] }
+        let expiredIds = Set(expired.map(\.id))
+        for id in expiredIds {
+            decidedIds.insert(id)
+            expiredEventIds.insert(id)
+            eventLiveSeq.removeValue(forKey: id)
+        }
+        currentEvents.removeAll { expiredIds.contains($0.id) }
+        return expired
     }
 }

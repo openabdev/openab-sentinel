@@ -463,7 +463,10 @@ final class SentinelBridgeTests: XCTestCase {
         state.faceIDPolicy = .highOnly
 
         await state.signDecision(request: SignDecisionRequest(eventId: "evt_missing", decision: .approve))
-        XCTAssertEqual(mockSigning.authenticateCallCount, 1, "Unknown event ID must default to high risk and invoke Face ID")
+        XCTAssertEqual(mockSigning.authenticateCallCount, 0, "Absent event ID must be discarded inertly without invoking Face ID (#220)")
+        XCTAssertTrue(state.decisionHistory.isEmpty)
+        XCTAssertEqual(state.statusBanner, GateEvent.expiredMessage)
+        XCTAssertTrue(state.statusBannerIsError)
     }
 
     @MainActor
@@ -487,11 +490,13 @@ final class SentinelBridgeTests: XCTestCase {
         state.faceIDPolicy = .highOnly
 
         state.openEvent(id: "evt_unknown_xyz")
-        XCTAssertEqual(state.selectedEventForDetail?.id, "evt_unknown_xyz")
-        XCTAssertEqual(state.selectedEventForDetail?.risk, .red, "Synthesized unknown event placeholder must default to .red (fail-closed)")
+        XCTAssertNil(state.selectedEventForDetail, "openEvent must not synthesize an actionable placeholder for missing/retired event IDs")
+        XCTAssertEqual(state.statusBanner, GateEvent.expiredMessage)
+        XCTAssertTrue(state.statusBannerIsError)
 
         await state.signDecision(request: SignDecisionRequest(eventId: "evt_unknown_xyz", decision: .approve))
-        XCTAssertEqual(mockSigning.authenticateCallCount, 1, "Unknown opened event must require Face ID under .highOnly")
+        XCTAssertEqual(mockSigning.authenticateCallCount, 0, "Absent event must be discarded inertly without invoking Face ID (#220)")
+        XCTAssertTrue(state.decisionHistory.isEmpty)
 
         // Next verify with LocalAuthSigningService (no fallback) that it fails closed when biometrics are unavailable.
         let failClosedService = LocalAuthSigningService(
@@ -507,11 +512,11 @@ final class SentinelBridgeTests: XCTestCase {
         failClosedState.events = []
         failClosedState.faceIDPolicy = .highOnly
         failClosedState.openEvent(id: "evt_unknown_xyz")
-        XCTAssertEqual(failClosedState.selectedEventForDetail?.risk, .red)
+        XCTAssertNil(failClosedState.selectedEventForDetail)
 
         let historyBefore = failClosedState.decisionHistory.count
         await failClosedState.signDecision(request: SignDecisionRequest(eventId: "evt_unknown_xyz", decision: .approve))
-        XCTAssertEqual(failClosedState.decisionHistory.count, historyBefore, "Fail-closed unknown event must NOT record a decision when biometrics are unavailable")
+        XCTAssertEqual(failClosedState.decisionHistory.count, historyBefore, "Absent/retired event must NOT record a decision")
         XCTAssertTrue(failClosedState.statusBannerIsError, "Fail-closed error must set statusBannerIsError = true")
     }
 
@@ -578,13 +583,13 @@ final class SentinelBridgeTests: XCTestCase {
         state.events = []
         state.faceIDPolicy = .all
         state.openEvent(id: "evt_unknown_reject_xyz")
-        XCTAssertEqual(state.selectedEventForDetail?.risk, .red)
+        XCTAssertNil(state.selectedEventForDetail, "openEvent must not synthesize an actionable placeholder for missing/retired event IDs")
 
         await state.signDecision(request: SignDecisionRequest(eventId: "evt_unknown_reject_xyz", decision: .deny))
-        XCTAssertEqual(mockSigning.authenticateCallCount, 0, "Deny of unknown .red event under .all must NOT invoke Face ID")
-        XCTAssertEqual(state.decisionHistory.count, 1)
-        XCTAssertFalse(state.decisionHistory[0].ownerPresenceVerified)
-        XCTAssertEqual(state.decisionHistory[0].authMethodLabel, LocalAuthSigningService.rejectBypassAuthMethodLabel)
+        XCTAssertEqual(mockSigning.authenticateCallCount, 0, "Deny of absent/retired event must NOT invoke Face ID")
+        XCTAssertTrue(state.decisionHistory.isEmpty, "Deny of absent/retired event must be inert local discard only (#220)")
+        XCTAssertEqual(state.statusBanner, GateEvent.expiredMessage)
+        XCTAssertTrue(state.statusBannerIsError)
     }
 
     @MainActor

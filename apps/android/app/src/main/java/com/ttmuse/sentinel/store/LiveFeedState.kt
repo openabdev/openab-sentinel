@@ -4,7 +4,35 @@ import com.ttmuse.sentinel.crypto.KeyAliasPolicy
 import com.ttmuse.sentinel.crypto.KeyStoreProvider
 import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
+import com.ttmuse.sentinel.net.GateHttpException
 import com.ttmuse.sentinel.net.PairingClientProtocol
+
+/**
+ * Shared client-side expiry policy for hold cards (#220).
+ * Once expired, a card is void and inert: gestures discard locally with zero network effect,
+ * and `410` / `event_expired` race responses show an explicit expired message.
+ */
+object ExpiryPolicy {
+    const val MESSAGE_EXPIRED = "此請求已過期"
+
+    enum class DecisionDispatchResult {
+        PROCEED,
+        LOCAL_DISCARD_EXPIRED
+    }
+
+    fun checkBeforeDecision(
+        event: GateEvent,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ): DecisionDispatchResult =
+        if (event.isExpired(nowEpochMs)) {
+            DecisionDispatchResult.LOCAL_DISCARD_EXPIRED
+        } else {
+            DecisionDispatchResult.PROCEED
+        }
+
+    fun isExpiredHttpError(error: Throwable): Boolean =
+        error is GateHttpException && error.isEventExpiredError
+}
 
 /**
  * Epoch-guarded live event buffer preventing late catch-up, resync, or WebSocket
@@ -64,6 +92,7 @@ class LiveFeedState {
         epoch: Long,
         isDemoMode: Boolean,
         incoming: List<GateEvent>,
+        nowEpochMs: Long = System.currentTimeMillis(),
         onCursorAdvanced: (Long) -> Unit = {}
     ): Boolean {
         if (isDemoMode || epoch != activeEpoch || activeEndpoint != endpoint) {
@@ -82,12 +111,15 @@ class LiveFeedState {
                 return@forEach
             }
             events.removeAll { it.id == evt.id }
-            if (evt.status == EventStatus.PENDING) {
+            if (evt.status == EventStatus.PENDING && !evt.isExpired(nowEpochMs)) {
                 liveSeq += 1L
                 eventLiveSeq[evt.id] = liveSeq
                 events.add(evt)
             } else {
                 eventLiveSeq.remove(evt.id)
+                if (evt.status == EventStatus.EXPIRED || evt.isExpired(nowEpochMs)) {
+                    decidedIds.add(evt.id)
+                }
             }
         }
         return true
@@ -111,6 +143,7 @@ class LiveFeedState {
         previousCursor: Long = highestCursor,
         latestCursor: Long? = null,
         instanceId: String? = null,
+        nowEpochMs: Long = System.currentTimeMillis(),
         onCursorReset: (Long) -> Unit = {},
         onCursorRegressed: (Long) -> Unit = {}
     ): Boolean {
@@ -151,16 +184,18 @@ class LiveFeedState {
             if (evt.id in decidedIds) {
                 return@forEach
             }
-            if (evt.status == EventStatus.PENDING) {
+            if (evt.status == EventStatus.PENDING && !evt.isExpired(nowEpochMs)) {
                 reconciled[evt.id] = evt
+            } else if (evt.status == EventStatus.EXPIRED || evt.isExpired(nowEpochMs)) {
+                decidedIds.add(evt.id)
             }
         }
 
-        // Preserve any undecided live WS events that arrived after snapshotStartSeq.
+        // Preserve any undecided, unexpired live WS events that arrived after snapshotStartSeq.
         val preservedLiveIds = mutableSetOf<String>()
         events.forEach { existing ->
             val seq = eventLiveSeq[existing.id] ?: -1L
-            if (existing.id !in decidedIds && seq > snapshotStartSeq) {
+            if (existing.id !in decidedIds && seq > snapshotStartSeq && !existing.isExpired(nowEpochMs)) {
                 reconciled[existing.id] = existing
                 preservedLiveIds.add(existing.id)
                 if (existing.cursor > postSnapshotLiveMax) {
@@ -228,6 +263,32 @@ class LiveFeedState {
         decidedIds.add(eventId)
         eventLiveSeq.remove(eventId)
         events.removeAll { it.id == eventId }
+    }
+
+    /**
+     * Locally discards an expired card so it cannot be resurrected by stale snapshots or WS frames.
+     * Distinct from active deny: never sends a decision to the server.
+     */
+    fun discardExpiredEvent(eventId: String) {
+        decidedIds.add(eventId)
+        eventLiveSeq.remove(eventId)
+        events.removeAll { it.id == eventId }
+    }
+
+    /**
+     * Proactively prunes any buffered events whose [GateEvent.isExpired] is true at [nowEpochMs].
+     * Returns the list of expired events removed.
+     */
+    fun pruneExpired(nowEpochMs: Long = System.currentTimeMillis()): List<GateEvent> {
+        val expired = events.filter { it.isExpired(nowEpochMs) }
+        if (expired.isEmpty()) return emptyList()
+        expired.forEach { evt ->
+            decidedIds.add(evt.id)
+            eventLiveSeq.remove(evt.id)
+        }
+        val expiredIds = expired.mapTo(mutableSetOf()) { it.id }
+        events.removeAll { it.id in expiredIds }
+        return expired
     }
 }
 
