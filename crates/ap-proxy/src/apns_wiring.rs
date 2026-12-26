@@ -46,6 +46,62 @@ use crate::hold::{ApproveResult, DenyResult, Table};
 /// Approver label written to `ap-proxy` audit records for decisions bridged from `GateStore`.
 pub const GATE_APPROVER: &str = "apns-gate";
 
+/// Returns `true` when the HTTP request represents a GitHub merge action that requires
+/// high-risk (`RiskLevel::Red`) owner-presence verification on approve:
+/// - REST `PUT /repos/{owner}/{repo}/pulls/{number}/merge` (case-insensitive path, ignores query/fragment)
+/// - REST `POST /repos/{owner}/{repo}/merges` (case-insensitive path, ignores query/fragment)
+/// - GraphQL `mergePullRequest` mutation (delegated to `ap_core::github::classify_request`)
+pub fn is_merge_action(method: &str, path: &str, body: Option<&[u8]>) -> bool {
+    let method_upper = method.trim().to_ascii_uppercase();
+    let clean_path = path.split(['?', '#']).next().unwrap_or("");
+    let segs: Vec<&str> = clean_path.split('/').skip(1).collect();
+
+    if method_upper == "PUT"
+        && segs.len() == 6
+        && segs[0].eq_ignore_ascii_case("repos")
+        && !segs[1].is_empty()
+        && !segs[2].is_empty()
+        && segs[3].eq_ignore_ascii_case("pulls")
+        && !segs[4].is_empty()
+        && segs[4].bytes().all(|b| b.is_ascii_digit())
+        && segs[5].eq_ignore_ascii_case("merge")
+    {
+        return true;
+    }
+
+    if method_upper == "POST"
+        && segs.len() == 4
+        && segs[0].eq_ignore_ascii_case("repos")
+        && !segs[1].is_empty()
+        && !segs[2].is_empty()
+        && segs[3].eq_ignore_ascii_case("merges")
+    {
+        return true;
+    }
+
+    if method_upper == "POST" && clean_path.eq_ignore_ascii_case("/graphql") {
+        return ap_core::github::classify_request("POST", "/graphql", body).action_class
+            == "github.pull_request.merge";
+    }
+
+    false
+}
+
+/// Computes the daemon-side risk level for a held request, elevating merge actions to
+/// [`RiskLevel::Red`] without ever lowering an already-`Red` risk level.
+pub fn hold_risk_level(
+    base: RiskLevel,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> RiskLevel {
+    if is_merge_action(method, path, body) {
+        RiskLevel::Red
+    } else {
+        base
+    }
+}
+
 /// Maximum concurrent `event_id -> hold_id` mappings kept in memory (matches `hold::DONE_MAX`).
 const MAX_HOLD_MAPPINGS: usize = 1024;
 
@@ -529,7 +585,7 @@ impl ApnsDaemonState {
     }
 
     /// Publishes a hold event with deterministic card display metadata and optional
-    /// caller-self-reported reason (`X-Sentinel-Reason`). Risk tier is always fixed at
+    /// caller-self-reported reason (`X-Sentinel-Reason`). Risk tier defaults to
     /// `RiskLevel::Orange` and is NEVER influenced by display metadata or caller reason.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_hold_event_with_display(
@@ -548,6 +604,45 @@ impl ApnsDaemonState {
         hold_ttl: Duration,
         now: OffsetDateTime,
     ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
+        self.publish_hold_event_with_risk(
+            event_id,
+            hold_id,
+            caller,
+            target,
+            action,
+            title,
+            payload_ref,
+            reason,
+            RiskLevel::Orange,
+            visibility,
+            raw_action,
+            github_login,
+            hold_ttl,
+            now,
+        )
+    }
+
+    /// Publishes a hold event with deterministic card display metadata, optional
+    /// caller-self-reported reason (`X-Sentinel-Reason`), and an explicit daemon-computed
+    /// `risk` level (never influenced by display metadata or caller reason).
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_hold_event_with_risk(
+        &self,
+        event_id: String,
+        hold_id: String,
+        caller: String,
+        target: String,
+        action: String,
+        title: String,
+        payload_ref: String,
+        reason: String,
+        risk: RiskLevel,
+        visibility: Option<String>,
+        raw_action: Option<String>,
+        github_login: Option<String>,
+        hold_ttl: Duration,
+        now: OffsetDateTime,
+    ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
         let ttl = time::Duration::try_from(hold_ttl).unwrap_or(time::Duration::MAX);
         let input = PublishEventInput {
             id: event_id.clone(),
@@ -557,7 +652,7 @@ impl ApnsDaemonState {
             title,
             payload_ref,
             reason,
-            risk: RiskLevel::Orange,
+            risk,
             scan: ScanSummary {
                 hits: Default::default(),
                 escalated: false,
@@ -3387,5 +3482,75 @@ paths = ["/api/"]
                 held_missing.id
             )]
         );
+    }
+
+    #[test]
+    fn merge_actions_elevate_risk_to_red_and_preserve_non_merges() {
+        // REST PR merge (exact, case-insensitive, query string ignored)
+        assert!(super::is_merge_action(
+            "PUT",
+            "/repos/org/repo/pulls/42/merge",
+            None
+        ));
+        assert!(super::is_merge_action(
+            "put",
+            "/Repos/Org/Repo/Pulls/42/Merge?method=squash#frag",
+            None
+        ));
+        assert_eq!(
+            super::hold_risk_level(RiskLevel::Orange, "PUT", "/repos/org/repo/pulls/42/merge", None),
+            RiskLevel::Red
+        );
+        // Never lowers an already-red base risk
+        assert_eq!(
+            super::hold_risk_level(RiskLevel::Red, "DELETE", "/repos/org/repo/issues/7", None),
+            RiskLevel::Red
+        );
+
+        // REST branch merge
+        assert!(super::is_merge_action(
+            "POST",
+            "/repos/org/repo/merges",
+            Some(br#"{"base":"main","head":"feat"}"#)
+        ));
+        assert!(super::is_merge_action(
+            "POST",
+            "/REPOS/org/repo/MERGES?dry=1",
+            None
+        ));
+        assert_eq!(
+            super::hold_risk_level(RiskLevel::Orange, "POST", "/repos/org/repo/merges", None),
+            RiskLevel::Red
+        );
+
+        // GraphQL mergePullRequest mutation (direct & aliased, case-insensitive /graphql)
+        let gql_merge = br#"{"query":"mutation M { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#;
+        let gql_aliased = br#"{"operationName":"GetViewer","query":"mutation GetViewer { harmless: mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#;
+        assert!(super::is_merge_action("POST", "/graphql", Some(gql_merge)));
+        assert!(super::is_merge_action("POST", "/GraphQL?x=1", Some(gql_aliased)));
+        assert_eq!(
+            super::hold_risk_level(RiskLevel::Orange, "POST", "/graphql", Some(gql_merge)),
+            RiskLevel::Red
+        );
+
+        // Non-merge actions stay unchanged (Orange)
+        let gql_query = br#"{"query":"query { search(query: \"mergePullRequest\", type: ISSUE, first: 1) { issueCount } }"}"#;
+        let gql_other_mut = br#"{"query":"mutation { addComment(input: {subjectId: \"I_1\", body: \"hi\"}) { clientMutationId } }"}"#;
+        for (method, path, body) in [
+            ("DELETE", "/repos/org/repo/issues/7", None),
+            ("POST", "/repos/org/repo/issues", Some(br#"{"title":"hi"}"#.as_slice())),
+            ("PATCH", "/repos/org/repo/pulls/1", Some(br#"{"title":"t"}"#.as_slice())),
+            ("POST", "/repos/org/repo/pulls/42/merge", None),
+            ("PUT", "/repos/org/repo/pulls/abc/merge", None),
+            ("POST", "/graphql", Some(gql_query.as_slice())),
+            ("POST", "/graphql", Some(gql_other_mut.as_slice())),
+        ] {
+            assert!(!super::is_merge_action(method, path, body), "{method} {path} must not be merge");
+            assert_eq!(
+                super::hold_risk_level(RiskLevel::Orange, method, path, body),
+                RiskLevel::Orange,
+                "{method} {path} must stay Orange"
+            );
+        }
     }
 }

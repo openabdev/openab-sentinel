@@ -161,7 +161,13 @@ fn announce(
         } else {
             ctx.identity.clone()
         };
-        if let Err(err) = apns.publish_hold_event_with_display(
+        let risk = crate::apns_wiring::hold_risk_level(
+            libnearpush::RiskLevel::Orange,
+            &req.method,
+            &req.path,
+            Some(&req.body),
+        );
+        if let Err(err) = apns.publish_hold_event_with_risk(
             held.id.clone(),
             held.id.clone(),
             caller,
@@ -170,6 +176,7 @@ fn announce(
             display.title,
             held.digest.clone(),
             reason_text,
+            risk,
             display.visibility,
             Some(display.raw_action),
             None,
