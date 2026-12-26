@@ -333,6 +333,7 @@ data class EndpointProfile(
     val keyAlias: String? = null,
     val tailnetIdentity: String? = null,
     val lastCursor: Long = 0L,
+    val lastInstanceId: String? = null,
     val wellKnown: WellKnownConfig? = null
 ) {
     val isPaired: Boolean
@@ -347,6 +348,7 @@ data class EndpointProfile(
         .put("key_alias", keyAlias ?: JSONObject.NULL)
         .put("tailnet_identity", tailnetIdentity ?: JSONObject.NULL)
         .put("last_cursor", lastCursor)
+        .put("last_instance_id", lastInstanceId ?: JSONObject.NULL)
         .put("well_known", wellKnown?.toJson() ?: JSONObject.NULL)
 
     companion object {
@@ -359,6 +361,7 @@ data class EndpointProfile(
             keyAlias = if (!obj.has("key_alias") || obj.isNull("key_alias")) null else obj.optString("key_alias").takeIf { it.isNotBlank() },
             tailnetIdentity = if (obj.isNull("tailnet_identity")) null else obj.optString("tailnet_identity"),
             lastCursor = obj.optLong("last_cursor", 0L),
+            lastInstanceId = if (!obj.has("last_instance_id") || obj.isNull("last_instance_id")) null else obj.optString("last_instance_id").takeIf { it.isNotBlank() },
             wellKnown = obj.optJSONObject("well_known")?.let { WellKnownConfig.fromJson(it) }
         )
     }

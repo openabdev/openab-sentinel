@@ -8,10 +8,20 @@ import com.ttmuse.sentinel.model.WellKnownConfig
 import org.json.JSONArray
 import org.json.JSONObject
 
+data class EventsSnapshot(
+    val events: List<GateEvent>,
+    val latestCursor: Long? = null,
+    val instanceId: String? = null
+)
+
 class GateClient(
     private val transport: HttpTransport,
     private val allowDebugLoopbackHttp: Boolean = false
 ) {
+    companion object {
+        const val HEADER_LATEST_CURSOR = "x-sentinel-latest-cursor"
+        const val HEADER_INSTANCE_ID = "x-sentinel-instance-id"
+    }
     fun discoverGate(endpointRaw: String): WellKnownConfig {
         val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
         val url = UrlNormalizer.buildUrl(baseUrl, "/.well-known/sentinel-gate")
@@ -22,11 +32,11 @@ class GateClient(
         return WellKnownConfig.fromJson(JSONObject(resp.body))
     }
 
-    fun listEvents(
+    fun listEventsSnapshot(
         endpointRaw: String,
         since: Long? = null,
         status: EventStatus? = EventStatus.PENDING
-    ): List<GateEvent> {
+    ): EventsSnapshot {
         val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
         val params = buildList {
             if (since != null && since > 0L) add("since=$since")
@@ -38,12 +48,31 @@ class GateClient(
             throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
         }
         val arr = JSONArray(resp.body)
-        return buildList(arr.length()) {
+        val events = buildList(arr.length()) {
             for (i in 0 until arr.length()) {
                 add(GateEvent.fromJson(arr.getJSONObject(i)))
             }
         }
+        val lowerHeaders = resp.headers.entries.associate { (k, v) -> k.lowercase() to v }
+        val latestCursor = lowerHeaders[HEADER_LATEST_CURSOR]
+            ?.trim()
+            ?.toLongOrNull()
+            ?.takeIf { it >= 0L }
+        val instanceId = lowerHeaders[HEADER_INSTANCE_ID]
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        return EventsSnapshot(
+            events = events,
+            latestCursor = latestCursor,
+            instanceId = instanceId
+        )
     }
+
+    fun listEvents(
+        endpointRaw: String,
+        since: Long? = null,
+        status: EventStatus? = EventStatus.PENDING
+    ): List<GateEvent> = listEventsSnapshot(endpointRaw, since, status).events
 
     fun getEvent(endpointRaw: String, eventId: String): GateEvent {
         val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)

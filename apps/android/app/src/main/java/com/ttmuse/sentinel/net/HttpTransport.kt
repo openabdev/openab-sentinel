@@ -9,7 +9,8 @@ import java.util.concurrent.TimeUnit
 
 data class HttpResponse(
     val code: Int,
-    val body: String
+    val body: String,
+    val headers: Map<String, String> = emptyMap()
 )
 
 /**
@@ -87,7 +88,16 @@ class OkHttpTransport(
             if (resp.code in 300..399) {
                 throw GateHttpException(resp.code, "redirect_rejected", "HTTP redirects are rejected (${resp.code})")
             }
-            return HttpResponse(code = resp.code, body = resp.body?.string().orEmpty())
+            val headerMap = buildMap<String, String> {
+                for (i in 0 until resp.headers.size) {
+                    put(resp.headers.name(i).lowercase(), resp.headers.value(i))
+                }
+            }
+            return HttpResponse(
+                code = resp.code,
+                body = resp.body?.string().orEmpty(),
+                headers = headerMap
+            )
         }
     }
 }

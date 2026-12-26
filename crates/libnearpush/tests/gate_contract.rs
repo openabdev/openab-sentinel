@@ -881,3 +881,185 @@ async fn http_well_known_and_spa() {
     let html = String::from_utf8(body.to_vec()).unwrap();
     assert!(html.contains("data-theme=\"style-b\""));
 }
+
+#[tokio::test]
+async fn snapshot_headers_report_latest_cursor_and_stable_instance_id_when_pending_empty() {
+    let store = make_store();
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+    enroll_alice(&store, &key);
+    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+
+    // Initially empty store: latest_cursor is 0.
+    let resp0 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/events?status=pending")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp0.status(), StatusCode::OK);
+    let cursor0 = resp0
+        .headers()
+        .get(libnearpush::HEADER_LATEST_CURSOR)
+        .expect("latest_cursor header missing")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let inst0 = resp0
+        .headers()
+        .get(libnearpush::HEADER_INSTANCE_ID)
+        .expect("instance_id header missing")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(cursor0, "0");
+    assert_eq!(inst0, store.instance_id());
+    let body0 = resp0.into_body().collect().await.unwrap().to_bytes();
+    let arr0: Value = serde_json::from_slice(&body0).unwrap();
+    assert_eq!(arr0, json!([]));
+
+    // Publish an event and resolve it so status=pending is empty again.
+    let e1 = store
+        .publish_event(
+            sample_event_input(
+                "evt_resolved_1",
+                now + Duration::minutes(10),
+                RiskLevel::None,
+            ),
+            now,
+        )
+        .unwrap();
+    let dec = sign_decision(
+        &key,
+        DEVICE_ID,
+        KEY_ID,
+        "dec_resolved_1",
+        &e1.id,
+        DecisionKind::Approve,
+        &format_rfc3339(now),
+        false,
+    );
+    store.submit_decision(&dec, ALICE, now).unwrap();
+
+    let resp1 = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/events?status=pending")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let cursor1 = resp1
+        .headers()
+        .get(libnearpush::HEADER_LATEST_CURSOR)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let inst1 = resp1
+        .headers()
+        .get(libnearpush::HEADER_INSTANCE_ID)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(cursor1, e1.cursor.to_string());
+    assert_eq!(inst1, inst0);
+    let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
+    let arr1: Value = serde_json::from_slice(&body1).unwrap();
+    assert_eq!(arr1, json!([]));
+}
+
+#[tokio::test]
+async fn snapshot_headers_report_higher_latest_cursor_when_only_older_events_pending() {
+    let store = make_store();
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+    enroll_alice(&store, &key);
+    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+
+    // Older pending event (cursor 1).
+    let older = store
+        .publish_event(
+            sample_event_input(
+                "evt_older_pending",
+                now + Duration::minutes(10),
+                RiskLevel::None,
+            ),
+            now,
+        )
+        .unwrap();
+    // Newer event (cursor 2) resolved so it drops out of status=pending.
+    let newer = store
+        .publish_event(
+            sample_event_input(
+                "evt_newer_resolved",
+                now + Duration::minutes(10),
+                RiskLevel::Orange,
+            ),
+            now,
+        )
+        .unwrap();
+    assert!(newer.cursor > older.cursor);
+
+    let dec = sign_decision(
+        &key,
+        DEVICE_ID,
+        KEY_ID,
+        "dec_newer_2",
+        &newer.id,
+        DecisionKind::Deny,
+        &format_rfc3339(now),
+        false,
+    );
+    store.submit_decision(&dec, ALICE, now).unwrap();
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/events?status=pending")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let latest = resp
+        .headers()
+        .get(libnearpush::HEADER_LATEST_CURSOR)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert_eq!(latest, newer.cursor);
+
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let arr: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(arr.as_array().unwrap().len(), 1);
+    assert_eq!(arr[0]["id"], json!("evt_older_pending"));
+    assert_eq!(arr[0]["cursor"], json!(older.cursor));
+}
+
+#[tokio::test]
+async fn new_gate_store_instance_rotates_instance_id_and_resets_latest_cursor() {
+    let store1 = make_store();
+    let now = OffsetDateTime::now_utc();
+    let e1 = store1
+        .publish_event(
+            sample_event_input("evt_boot1", now + Duration::minutes(10), RiskLevel::None),
+            now,
+        )
+        .unwrap();
+    assert_eq!(store1.latest_cursor(), e1.cursor);
+
+    let store2 = make_store();
+    assert_ne!(store1.instance_id(), store2.instance_id());
+    assert_eq!(store2.latest_cursor(), 0);
+}

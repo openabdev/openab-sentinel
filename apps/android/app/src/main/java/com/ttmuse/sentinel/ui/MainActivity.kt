@@ -305,7 +305,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             return
         }
 
-        val sessionEpoch = liveFeedState.resetFor(profile.endpoint)
+        val sessionEpoch = liveFeedState.resetFor(profile.endpoint, profile.lastInstanceId)
         val existingKey = keyStoreForProfile(profile).peekExistingKeyInfo()
         val keyMissing = existingKey == null || existingKey.keyId != profile.keyId
         keyLostBanner.visibility = if (keyMissing) View.VISIBLE else View.GONE
@@ -324,13 +324,20 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         val initialSnapshotStartSeq = liveFeedState.markSnapshotStart()
         catchUpJob = scope.launch(Dispatchers.IO) {
             try {
-                val caughtUp = activeGate.listEvents(
+                val caughtUp = activeGate.listEventsSnapshot(
                     endpointRaw = profile.endpoint,
                     since = null,
                     status = EventStatus.PENDING
                 )
                 withContext(Dispatchers.Main) {
-                    reconcileSnapshot(caughtUp, profile.endpoint, sessionEpoch, initialSnapshotStartSeq)
+                    reconcileSnapshot(
+                        snapshot = caughtUp.events,
+                        endpoint = profile.endpoint,
+                        sessionEpoch = sessionEpoch,
+                        snapshotStartSeq = initialSnapshotStartSeq,
+                        latestCursor = caughtUp.latestCursor,
+                        instanceId = caughtUp.instanceId
+                    )
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -357,10 +364,17 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 resyncJob = scope.launch(Dispatchers.IO) {
                     runCatching {
                         sessionRouter.activeGateClient()
-                            .listEvents(profile.endpoint, since = null, status = EventStatus.PENDING)
-                    }.onSuccess { list ->
+                            .listEventsSnapshot(profile.endpoint, since = null, status = EventStatus.PENDING)
+                    }.onSuccess { snap ->
                         withContext(Dispatchers.Main) {
-                            reconcileSnapshot(list, profile.endpoint, sessionEpoch, resyncSnapshotStartSeq)
+                            reconcileSnapshot(
+                                snapshot = snap.events,
+                                endpoint = profile.endpoint,
+                                sessionEpoch = sessionEpoch,
+                                snapshotStartSeq = resyncSnapshotStartSeq,
+                                latestCursor = snap.latestCursor,
+                                instanceId = snap.instanceId
+                            )
                         }
                     }.onFailure { err ->
                         Log.w("SentinelWS", "REST resync failed", err)
@@ -419,7 +433,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         snapshot: List<GateEvent>,
         endpoint: String,
         sessionEpoch: Long,
-        snapshotStartSeq: Long
+        snapshotStartSeq: Long,
+        latestCursor: Long? = null,
+        instanceId: String? = null
     ) {
         val activeProfile = store.getActiveProfile()
         if (store.demoModeEnabled || activeProfile?.endpoint != endpoint) {
@@ -432,8 +448,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             snapshot = snapshot,
             snapshotStartSeq = snapshotStartSeq,
             previousCursor = activeProfile.lastCursor,
+            latestCursor = latestCursor,
+            instanceId = instanceId,
             onCursorReset = { cursor ->
-                store.setCursor(endpoint, cursor)
+                store.setCursorAndInstanceId(endpoint, cursor, instanceId)
                 eventSocket?.setCursor(cursor)
             },
             onCursorRegressed = { resetCursor ->

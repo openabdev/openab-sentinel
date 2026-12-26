@@ -29,8 +29,8 @@ pub use crypto::{
 };
 pub use error::GateError;
 pub use http::{
-    build_router, PAIRING_COMPLETE_MAX_BYTES, PASSKEY_COMPLETE_MAX_BYTES, WS_IDLE_TIMEOUT,
-    WS_PING_INTERVAL,
+    build_router, HEADER_INSTANCE_ID, HEADER_LATEST_CURSOR, PAIRING_COMPLETE_MAX_BYTES,
+    PASSKEY_COMPLETE_MAX_BYTES, WS_IDLE_TIMEOUT, WS_PING_INTERVAL,
 };
 pub use store::{
     GateConfig, GateStore, PublishedEvent, WsPresenceGuard, BROADCAST_CAPACITY, MAX_AUDIT_RECORDS,
