@@ -446,9 +446,15 @@
   function isEventExpired(event, nowMs = Date.now()) {
     if (!event) return true;
     if (String(event.status ?? '').toLowerCase() === 'expired') return true;
-    if (typeof event.expiry !== 'string' || !event.expiry.trim()) return false;
-    const parsed = Date.parse(event.expiry);
-    return Number.isFinite(parsed) && parsed <= nowMs;
+    if (typeof event.expiry !== 'string' || !event.expiry.trim()) return true;
+    const normalized = event.expiry
+      .trim()
+      .replace('t', 'T')
+      .replace('z', 'Z')
+      .replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
+    const parsed = Date.parse(normalized);
+    if (!Number.isFinite(parsed)) return true;
+    return parsed <= nowMs;
   }
 
   function showExpiredFeedback() {

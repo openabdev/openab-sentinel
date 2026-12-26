@@ -11,8 +11,13 @@ final class LiveFeedState {
     private(set) var currentEvents: [GateEvent] = []
 
     private var decidedIds: Set<String> = []
+    private(set) var expiredEventIds: Set<String> = []
     private var liveSeq: Int64 = 0
     private var eventLiveSeq: [String: Int64] = [:]
+
+    func isKnownExpired(eventId: String) -> Bool {
+        expiredEventIds.contains(eventId)
+    }
 
     func reset(endpoint: String, epoch: UInt64, initialCursor: Int64 = 0) {
         activeEndpoint = endpoint
@@ -20,6 +25,7 @@ final class LiveFeedState {
         highestCursor = max(0, initialCursor)
         currentEvents.removeAll()
         decidedIds.removeAll()
+        expiredEventIds.removeAll()
         liveSeq = 0
         eventLiveSeq.removeAll()
     }
@@ -68,6 +74,7 @@ final class LiveFeedState {
                 eventLiveSeq.removeValue(forKey: evt.id)
                 if evt.status == .expired || evt.isExpired(at: now) {
                     decidedIds.insert(evt.id)
+                    expiredEventIds.insert(evt.id)
                 }
             }
         }
@@ -113,6 +120,7 @@ final class LiveFeedState {
             guard evt.status == .pending && !evt.isExpired(at: now) else {
                 if evt.status == .expired || evt.isExpired(at: now) {
                     decidedIds.insert(evt.id)
+                    expiredEventIds.insert(evt.id)
                 }
                 continue
             }
@@ -168,6 +176,7 @@ final class LiveFeedState {
     /// Distinct from an active deny: never sends a decision to the server.
     func discardExpiredEvent(eventId: String) {
         decidedIds.insert(eventId)
+        expiredEventIds.insert(eventId)
         eventLiveSeq.removeValue(forKey: eventId)
         currentEvents.removeAll { $0.id == eventId }
     }
@@ -181,6 +190,7 @@ final class LiveFeedState {
         let expiredIds = Set(expired.map(\.id))
         for id in expiredIds {
             decidedIds.insert(id)
+            expiredEventIds.insert(id)
             eventLiveSeq.removeValue(forKey: id)
         }
         currentEvents.removeAll { expiredIds.contains($0.id) }

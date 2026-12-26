@@ -49,8 +49,27 @@ class ExpiryPolicyTest {
         assertTrue(exact.isExpired(nowMs))
         assertFalse(future.isExpired(nowMs))
         assertTrue(statusExpired.isExpired(nowMs))
-        assertFalse("Unparseable expiry fails safe", unparseable.isExpired(nowMs))
-        assertFalse("Blank expiry fails safe", blank.isExpired(nowMs))
+        assertTrue("Unparseable expiry must fail toward expired (void)", unparseable.isExpired(nowMs))
+        assertTrue("Blank expiry must fail toward expired (void)", blank.isExpired(nowMs))
+    }
+
+    @Test
+    fun isExpiredSupportsLowercaseTzAndColonlessOffsets() {
+        val nowMs = Instant.parse("2026-12-26T12:00:00Z").toEpochMilli()
+
+        val lowerPast = makeEvent("evt-lower-past", "2026-12-26t11:59:59z")
+        val lowerFuture = makeEvent("evt-lower-future", "2026-12-26t12:00:01z")
+        val offsetUtcPast = makeEvent("evt-utc-past", "2026-12-26T11:59:59+0000")
+        val offsetUtcFuture = makeEvent("evt-utc-future", "2026-12-26T12:00:01+0000")
+        val offsetNegPast = makeEvent("evt-neg-past", "2026-12-26T06:59:59-0500")
+        val offsetNegFuture = makeEvent("evt-neg-future", "2026-12-26T07:00:01-0500")
+
+        assertTrue(lowerPast.isExpired(nowMs))
+        assertFalse(lowerFuture.isExpired(nowMs))
+        assertTrue(offsetUtcPast.isExpired(nowMs))
+        assertFalse(offsetUtcFuture.isExpired(nowMs))
+        assertTrue(offsetNegPast.isExpired(nowMs))
+        assertFalse(offsetNegFuture.isExpired(nowMs))
     }
 
     @Test

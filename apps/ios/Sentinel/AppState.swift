@@ -157,8 +157,18 @@ final class AppState: ObservableObject {
     private var simulatedCounter = 1
     private var bannerDismissTask: Task<Void, Never>?
     private var expiryTickerTask: Task<Void, Never>?
+    private var expiredEventIds: Set<String> = []
     var nowProvider: () -> Date = { Date() }
     let liveFeedState = LiveFeedState()
+
+    func isEventKnownExpired(id: String) -> Bool {
+        expiredEventIds.contains(id) || liveFeedState.isKnownExpired(eventId: id)
+    }
+
+    private func lookupCurrentEvent(id: String) -> GateEvent? {
+        events.first(where: { $0.id == id })
+            ?? (selectedEventForDetail?.id == id ? selectedEventForDetail : nil)
+    }
     private(set) var eventSocket: EventFeedSocket?
     private var eventSocketEndpoint: String?
     private let wsTransportFactory: () -> EventFeedTransport
@@ -951,14 +961,17 @@ final class AppState: ObservableObject {
         let capturedGeneration = profileGeneration
         let capturedSigner = activeSigningService
         let capturedQueue = activeDecisionQueue
-        let matchingEvent = events.first(where: { $0.id == request.eventId })
-            ?? (selectedEventForDetail?.id == request.eventId ? selectedEventForDetail : nil)
-        // Expired cards are void and inert: discard locally with zero signing/network effect (#220).
-        if let matchingEvent, matchingEvent.isExpired(at: nowProvider()) {
+        // Expired or previously retired cards are void and inert: discard locally with zero signing/network effect (#220).
+        if isEventKnownExpired(id: request.eventId) {
             discardExpiredEvent(eventId: request.eventId)
             return
         }
-        let eventRisk = matchingEvent?.risk ?? .red // Fail-closed: unknown event risk defaults to high.
+        let initialEvent = lookupCurrentEvent(id: request.eventId)
+        if let initialEvent, initialEvent.isExpired(at: nowProvider()) {
+            discardExpiredEvent(eventId: request.eventId)
+            return
+        }
+        let eventRisk = initialEvent?.risk ?? .red // Fail-closed: unknown event risk defaults to high.
         // Owner rule (openabdev/openab-sentinel#130): Face ID policy only governs approve; deny never runs Face ID.
         let requiresFaceID = (request.decision == .approve) && faceIDPolicy.requiresFaceID(for: eventRisk)
         do {
@@ -968,7 +981,17 @@ final class AppState: ObservableObject {
                 requireOwnerPresence: requiresFaceID
             )
             guard profileGeneration == capturedGeneration else { return }
-            if let matchingEvent, matchingEvent.isExpired(at: nowProvider()) {
+            // Fresh post-await lookup so a card pruned/expired during signing is never recorded (#220).
+            if isEventKnownExpired(id: request.eventId) {
+                discardExpiredEvent(eventId: request.eventId)
+                return
+            }
+            let latestEvent = lookupCurrentEvent(id: request.eventId)
+            if let latestEvent, latestEvent.isExpired(at: nowProvider()) {
+                discardExpiredEvent(eventId: request.eventId)
+                return
+            }
+            if initialEvent != nil && latestEvent == nil {
                 discardExpiredEvent(eventId: request.eventId)
                 return
             }
@@ -987,6 +1010,7 @@ final class AppState: ObservableObject {
 
     /// Locally discards an expired card without recording a deny decision or hitting the network.
     func discardExpiredEvent(eventId: String, showBanner: Bool = true) {
+        expiredEventIds.insert(eventId)
         if !isDemoMode {
             liveFeedState.discardExpiredEvent(eventId: eventId)
         }
@@ -1022,6 +1046,7 @@ final class AppState: ObservableObject {
         let expiredInDeck = events.filter { $0.isExpired(at: effectiveNow) }
         if !expiredInDeck.isEmpty {
             let expiredIds = Set(expiredInDeck.map(\.id))
+            expiredEventIds.formUnion(expiredIds)
             if !isDemoMode {
                 for id in expiredIds {
                     liveFeedState.discardExpiredEvent(eventId: id)
@@ -1032,6 +1057,7 @@ final class AppState: ObservableObject {
             pruned.append(contentsOf: expiredInDeck.filter { !existingIds.contains($0.id) })
             cardRenderRevision &+= 1
         }
+        expiredEventIds.formUnion(pruned.map(\.id))
         ensureExpiryTicker()
         return pruned
     }
@@ -1297,22 +1323,22 @@ final class AppState: ObservableObject {
     }
 
     func openEvent(id: String) {
-        if let found = events.first(where: { $0.id == id }) {
-            selectedEventForDetail = found
-        } else {
-            selectedEventForDetail = GateEvent(
-                id: id,
-                caller: "unknown",
-                target: "unknown",
-                action: "查看詳情",
-                title: "Event \(id) [STUB]",
-                reason: "此事件已處理或為 APNs deep-link 模擬占位項目。",
-                bodyRef: "stub://events/\(id)/body",
-                scan: .init(),
-                risk: .red, // Fail-closed: unknown event IDs default to high risk.
-                expiry: nowProvider().addingTimeInterval(3600)
-            )
+        if isEventKnownExpired(id: id) {
+            discardExpiredEvent(eventId: id, showBanner: true)
+            return
         }
+        if let found = events.first(where: { $0.id == id }) {
+            if found.isExpired(at: nowProvider()) {
+                discardExpiredEvent(eventId: id, showBanner: true)
+                return
+            }
+            selectedEventForDetail = found
+            return
+        }
+        // Never synthesize an actionable placeholder card for missing or retired event IDs (#220).
+        // Matches Android MainActivity.onOpenEvent: do not present an actionable sheet.
+        selectedEventForDetail = nil
+        setStatusBanner(GateEvent.expiredMessage, isError: true)
     }
 
     func clearHistory() {

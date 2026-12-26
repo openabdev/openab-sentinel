@@ -178,4 +178,41 @@ final class HoldExpiryTests: XCTestCase {
         XCTAssertEqual(appState.events.map(\.id), ["evt-other"])
         XCTAssertNotEqual(appState.statusBanner, GateEvent.expiredMessage)
     }
+
+    func testKnownExpiredEventIsInertAcrossOpenAndSignEvenAfterPruning() async {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let signer = MockSigningService()
+        let appState = makeTestAppState(now: now, signer: signer)
+
+        let expired = makeEvent(id: "evt-pruned", expiry: now.addingTimeInterval(-5), risk: .red)
+        appState.events = [expired]
+        let pruned = appState.pruneExpiredEvents(now: now)
+        XCTAssertEqual(pruned.map(\.id), ["evt-pruned"])
+        XCTAssertTrue(appState.events.isEmpty)
+        XCTAssertTrue(appState.isEventKnownExpired(id: "evt-pruned"))
+
+        // openEvent must NOT synthesize a fresh actionable placeholder card.
+        appState.openEvent(id: "evt-pruned")
+        XCTAssertNil(appState.selectedEventForDetail)
+        XCTAssertEqual(appState.statusBanner, GateEvent.expiredMessage)
+        XCTAssertTrue(appState.statusBannerIsError)
+
+        // signDecision on the pruned expired ID must be strictly inert (no Face ID, no signing, no history).
+        await appState.signDecision(request: SignDecisionRequest(eventId: "evt-pruned", decision: .approve))
+        await appState.signDecision(request: SignDecisionRequest(eventId: "evt-pruned", decision: .deny))
+        XCTAssertEqual(signer.authenticateCallCount, 0)
+        XCTAssertTrue(appState.decisionHistory.isEmpty)
+        XCTAssertEqual(appState.statusBanner, GateEvent.expiredMessage)
+    }
+
+    func testOpenNeverSeenEventDoesNotSynthesizeActionablePlaceholder() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let appState = makeTestAppState(now: now)
+        appState.events = []
+
+        appState.openEvent(id: "evt-never-seen")
+        XCTAssertNil(appState.selectedEventForDetail)
+        XCTAssertEqual(appState.statusBanner, GateEvent.expiredMessage)
+        XCTAssertTrue(appState.statusBannerIsError)
+    }
 }

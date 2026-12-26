@@ -487,11 +487,12 @@ final class SentinelBridgeTests: XCTestCase {
         state.faceIDPolicy = .highOnly
 
         state.openEvent(id: "evt_unknown_xyz")
-        XCTAssertEqual(state.selectedEventForDetail?.id, "evt_unknown_xyz")
-        XCTAssertEqual(state.selectedEventForDetail?.risk, .red, "Synthesized unknown event placeholder must default to .red (fail-closed)")
+        XCTAssertNil(state.selectedEventForDetail, "openEvent must not synthesize an actionable placeholder for missing/retired event IDs")
+        XCTAssertEqual(state.statusBanner, GateEvent.expiredMessage)
+        XCTAssertTrue(state.statusBannerIsError)
 
         await state.signDecision(request: SignDecisionRequest(eventId: "evt_unknown_xyz", decision: .approve))
-        XCTAssertEqual(mockSigning.authenticateCallCount, 1, "Unknown opened event must require Face ID under .highOnly")
+        XCTAssertEqual(mockSigning.authenticateCallCount, 1, "Unknown event must still fail-closed and require Face ID under .highOnly")
 
         // Next verify with LocalAuthSigningService (no fallback) that it fails closed when biometrics are unavailable.
         let failClosedService = LocalAuthSigningService(
@@ -507,7 +508,7 @@ final class SentinelBridgeTests: XCTestCase {
         failClosedState.events = []
         failClosedState.faceIDPolicy = .highOnly
         failClosedState.openEvent(id: "evt_unknown_xyz")
-        XCTAssertEqual(failClosedState.selectedEventForDetail?.risk, .red)
+        XCTAssertNil(failClosedState.selectedEventForDetail)
 
         let historyBefore = failClosedState.decisionHistory.count
         await failClosedState.signDecision(request: SignDecisionRequest(eventId: "evt_unknown_xyz", decision: .approve))
@@ -578,7 +579,7 @@ final class SentinelBridgeTests: XCTestCase {
         state.events = []
         state.faceIDPolicy = .all
         state.openEvent(id: "evt_unknown_reject_xyz")
-        XCTAssertEqual(state.selectedEventForDetail?.risk, .red)
+        XCTAssertNil(state.selectedEventForDetail, "openEvent must not synthesize an actionable placeholder for missing/retired event IDs")
 
         await state.signDecision(request: SignDecisionRequest(eventId: "evt_unknown_reject_xyz", decision: .deny))
         XCTAssertEqual(mockSigning.authenticateCallCount, 0, "Deny of unknown .red event under .all must NOT invoke Face ID")

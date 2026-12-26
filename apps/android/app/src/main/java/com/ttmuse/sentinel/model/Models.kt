@@ -91,21 +91,27 @@ data class GateEvent(
 
     /**
      * Parses RFC 3339 / ISO-8601 [expiry] string into epoch milliseconds, or null if absent/invalid.
+     * Supports lowercase `t`/`z` and colonless timezone offsets (e.g. `+0000`, `-0500`).
      */
     fun parseExpiryEpochMs(): Long? {
         val raw = expiry.trim()
         if (raw.isEmpty()) return null
-        return runCatching { Instant.parse(raw).toEpochMilli() }.getOrNull()
-            ?: runCatching { OffsetDateTime.parse(raw).toInstant().toEpochMilli() }.getOrNull()
+        val normalized = raw
+            .replace('t', 'T')
+            .replace('z', 'Z')
+            .replace(COLONLESS_OFFSET_REGEX, "$1:$2")
+        return runCatching { Instant.parse(normalized).toEpochMilli() }.getOrNull()
+            ?: runCatching { OffsetDateTime.parse(normalized).toInstant().toEpochMilli() }.getOrNull()
     }
 
     /**
-     * Returns true when this hold card is expired by explicit status or elapsed [expiry] TTL.
-     * Blank/unparseable expiry strings fail safe (not treated as expired) unless [status] is [EventStatus.EXPIRED].
+     * Returns true when this hold card is expired by explicit status, missing/unparseable [expiry],
+     * or elapsed [expiry] TTL.
+     * Fail-closed: blank or unparseable expiry strings fail toward expired (void / default deny).
      */
     fun isExpired(nowEpochMs: Long = System.currentTimeMillis()): Boolean {
         if (status == EventStatus.EXPIRED) return true
-        val expiryMs = parseExpiryEpochMs() ?: return false
+        val expiryMs = parseExpiryEpochMs() ?: return true
         return expiryMs <= nowEpochMs
     }
 
@@ -129,6 +135,8 @@ data class GateEvent(
         }
 
     companion object {
+        private val COLONLESS_OFFSET_REGEX = Regex("([+-]\\d{2})(\\d{2})$")
+
         fun fromJson(obj: JSONObject): GateEvent = GateEvent(
             id = obj.getString("id"),
             cursor = obj.optLong("cursor", 0L),
