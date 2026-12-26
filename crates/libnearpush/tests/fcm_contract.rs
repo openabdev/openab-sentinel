@@ -1,0 +1,682 @@
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::{to_bytes, Body};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use libnearpush::{
+    build_router, canonical_pairing_preimage, format_rfc3339, validate_fcm_token, DeviceProfile,
+    FcmClient, FcmConfig, FcmDispatcher, FcmJwtSigner, FcmSendOutcome, FcmWakeupPayload,
+    GateConfig, GateStore, PairingCompleteRequest, PeerIdentity, PublishEventInput, RiskLevel,
+    ScanSummary, WellKnownConfig, FCM_JWT_LIFETIME_SECS, FCM_OAUTH_SCOPE, FCM_TOKEN_MAX_LEN,
+    FCM_TOKEN_MIN_LEN, FCM_TOKEN_REFRESH_MARGIN_SECS,
+};
+use ring::rand::SystemRandom;
+use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+use serde_json::{json, Value};
+use time::OffsetDateTime;
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+
+const RP_ID: &str = "sentinel.example.invalid";
+const ALICE: &str = "alice@example.invalid";
+const BOB: &str = "bob@example.invalid";
+const DEVICE_ID: &str = "dev_alice_fcm";
+const KEY_ID: &str = "key_alice_fcm";
+const TEST_SA_EMAIL: &str = "fcm-test@example.invalid";
+const TEST_PROJECT_ID: &str = "example-project-id";
+const FCM_TOKEN_A: &str = "fcm_token_placeholder_alpha_0123456789abcdefghijklmnopqrstuvwxyz";
+const FCM_TOKEN_B: &str = "fcm_token_placeholder_beta_9876543210zyxwvutsrqponmlkjihgfedcba";
+
+struct TestDeviceKey {
+    pair: EcdsaKeyPair,
+    pub_x963_b64: String,
+    rng: SystemRandom,
+}
+
+impl TestDeviceKey {
+    fn generate() -> Self {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let pub_x963_b64 = STANDARD.encode(pair.public_key().as_ref());
+        Self {
+            pair,
+            pub_x963_b64,
+            rng,
+        }
+    }
+
+    fn sign_der_b64(&self, msg: &[u8]) -> String {
+        let sig = self.pair.sign(&self.rng, msg).unwrap();
+        STANDARD.encode(sig.as_ref())
+    }
+}
+
+/// Generates a fresh synthetic RSA-2048 PKCS#8 private key PEM and matching public key PEM
+/// at test runtime via `openssl`. No static private key material is ever committed.
+fn generate_test_rsa_keypair() -> (String, String) {
+    let priv_out = Command::new("openssl")
+        .args([
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+        ])
+        .output()
+        .expect("openssl genpkey must succeed");
+    assert!(
+        priv_out.status.success(),
+        "openssl genpkey failed: {}",
+        String::from_utf8_lossy(&priv_out.stderr)
+    );
+    let priv_pem = String::from_utf8(priv_out.stdout).unwrap();
+
+    let mut pub_child = Command::new("openssl")
+        .args(["pkey", "-pubout"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("openssl pkey -pubout must spawn");
+    pub_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(priv_pem.as_bytes())
+        .unwrap();
+    let pub_out = pub_child.wait_with_output().unwrap();
+    assert!(
+        pub_out.status.success(),
+        "openssl pkey -pubout failed: {}",
+        String::from_utf8_lossy(&pub_out.stderr)
+    );
+    let pub_pem = String::from_utf8(pub_out.stdout).unwrap();
+    (priv_pem, pub_pem)
+}
+
+fn enroll_device(
+    store: &GateStore,
+    identity: &str,
+    device_id: &str,
+    key: &TestDeviceKey,
+    initial_fcm_token: Option<&str>,
+    now: OffsetDateTime,
+) {
+    let opts = store.issue_pairing_challenge(identity, now).unwrap();
+    let preimage = canonical_pairing_preimage(
+        RP_ID,
+        &identity.to_ascii_lowercase(),
+        device_id,
+        KEY_ID,
+        &opts.challenge,
+    )
+    .unwrap();
+    let sig = key.sign_der_b64(preimage.as_bytes());
+    let req = PairingCompleteRequest {
+        device_id: device_id.to_string(),
+        key_id: KEY_ID.to_string(),
+        public_key_x963_b64: key.pub_x963_b64.clone(),
+        challenge: opts.challenge,
+        challenge_signature_der_b64: sig,
+        passkey_credential_id: None,
+        apns_token: None,
+        apns_environment: None,
+        fcm_token: initial_fcm_token.map(str::to_string),
+        simulated: false,
+    };
+    store.enroll_device(&req, identity, now).unwrap();
+}
+
+fn make_event(id: &str, now: OffsetDateTime) -> PublishEventInput {
+    PublishEventInput {
+        id: id.to_string(),
+        caller: "agent-alpha".to_string(),
+        target: "github-api".to_string(),
+        action: "github.pull_request.merge".to_string(),
+        title: "Merge sensitive PR #42".to_string(),
+        payload_ref: "sha256:deadbeef".to_string(),
+        reason: "requires owner approval".to_string(),
+        risk: RiskLevel::Red,
+        scan: ScanSummary::default(),
+        expiry: format_rfc3339(now + time::Duration::minutes(10)),
+        visibility: Some("private".to_string()),
+        raw_action: Some("PUT /repos/org/repo/pulls/42/merge".to_string()),
+        github_login: Some("octocat".to_string()),
+    }
+}
+
+#[derive(Clone)]
+struct MockFcmState {
+    token_hits: Arc<Mutex<usize>>,
+    token_seq: Arc<Mutex<usize>>,
+    fcm_requests: Arc<Mutex<Vec<(String, Value, Option<String>)>>>,
+    responses: Arc<Mutex<Vec<(StatusCode, Value)>>>,
+}
+
+async fn mock_oauth_token(State(state): State<MockFcmState>) -> impl IntoResponse {
+    *state.token_hits.lock().unwrap() += 1;
+    let mut seq = state.token_seq.lock().unwrap();
+    *seq += 1;
+    let token = format!("synthetic-oauth-access-token-{seq}");
+    (
+        StatusCode::OK,
+        Json(json!({
+            "access_token": token,
+            "expires_in": 3600,
+            "token_type": "Bearer"
+        })),
+    )
+}
+
+async fn mock_fcm_send(
+    State(state): State<MockFcmState>,
+    Path(project_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    state
+        .fcm_requests
+        .lock()
+        .unwrap()
+        .push((project_id, body, auth));
+
+    let (status, payload) = {
+        let mut queue = state.responses.lock().unwrap();
+        if queue.is_empty() {
+            (
+                StatusCode::OK,
+                json!({ "name": "projects/example/messages/mock-1" }),
+            )
+        } else {
+            queue.remove(0)
+        }
+    };
+    (status, Json(payload)).into_response()
+}
+
+async fn start_mock_fcm(responses: Vec<(StatusCode, Value)>) -> (String, MockFcmState) {
+    let state = MockFcmState {
+        token_hits: Arc::new(Mutex::new(0)),
+        token_seq: Arc::new(Mutex::new(0)),
+        fcm_requests: Arc::new(Mutex::new(Vec::new())),
+        responses: Arc::new(Mutex::new(responses)),
+    };
+    let app = Router::new()
+        .route("/token", post(mock_oauth_token))
+        .route(
+            "/v1/projects/{project_id}/messages:send",
+            post(mock_fcm_send),
+        )
+        .with_state(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), state)
+}
+
+#[test]
+fn validate_fcm_token_bounds_and_redaction() {
+    assert_eq!(validate_fcm_token(FCM_TOKEN_A).unwrap(), FCM_TOKEN_A);
+    assert_eq!(
+        validate_fcm_token(&format!("  {FCM_TOKEN_A}  ")).unwrap(),
+        FCM_TOKEN_A
+    );
+
+    let err_empty = validate_fcm_token("   ").unwrap_err();
+    assert_eq!(err_empty.status, 400);
+
+    let short = "a".repeat(FCM_TOKEN_MIN_LEN - 1);
+    assert!(validate_fcm_token(&short).is_err());
+
+    let too_long = "a".repeat(FCM_TOKEN_MAX_LEN + 1);
+    assert!(validate_fcm_token(&too_long).is_err());
+
+    let with_space = "valid_prefix_1234567890 invalid_suffix";
+    let err = validate_fcm_token(with_space).unwrap_err();
+    assert!(!err.message.contains(with_space));
+
+    let with_ctrl = "valid_prefix_1234567890\nnewline";
+    assert!(validate_fcm_token(with_ctrl).is_err());
+}
+
+#[test]
+fn fcm_config_parsing_and_debug_redaction() {
+    let (priv_pem, _) = generate_test_rsa_keypair();
+    let sa_json = json!({
+        "type": "service_account",
+        "project_id": TEST_PROJECT_ID,
+        "client_email": TEST_SA_EMAIL,
+        "private_key": priv_pem,
+    })
+    .to_string();
+
+    let cfg = FcmConfig::from_service_account_json(&sa_json, None).unwrap();
+    assert_eq!(cfg.project_id, TEST_PROJECT_ID);
+    assert_eq!(cfg.client_email, TEST_SA_EMAIL);
+    let dbg = format!("{cfg:?}");
+    assert!(dbg.contains("<redacted>"));
+    assert!(!dbg.contains("BEGIN PRIVATE KEY"));
+
+    let overridden =
+        FcmConfig::from_service_account_json(&sa_json, Some("override-project")).unwrap();
+    assert_eq!(overridden.project_id, "override-project");
+}
+
+#[test]
+fn rs256_jwt_assertion_has_valid_claims_and_signature() {
+    let (priv_pem, pub_pem) = generate_test_rsa_keypair();
+    let token_uri = "https://oauth2.googleapis.com/token";
+    let signer = FcmJwtSigner::from_pem(TEST_SA_EMAIL, token_uri, &priv_pem).unwrap();
+    let now_unix = 1_750_000_000;
+    let jwt = signer.assertion_at(now_unix).unwrap();
+    let parts: Vec<&str> = jwt.split('.').collect();
+    assert_eq!(parts.len(), 3);
+
+    let header: Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+    assert_eq!(header["alg"], "RS256");
+    assert_eq!(header["typ"], "JWT");
+
+    let claims: Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+    assert_eq!(claims["iss"], TEST_SA_EMAIL);
+    assert_eq!(claims["scope"], FCM_OAUTH_SCOPE);
+    assert_eq!(claims["aud"], token_uri);
+    assert_eq!(claims["iat"], now_unix);
+    assert_eq!(claims["exp"], now_unix + FCM_JWT_LIFETIME_SECS);
+
+    // Verify RS256 signature with openssl using the generated public key.
+    let tmp = std::env::temp_dir().join(format!("sentinel_fcm_verify_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let pub_path = tmp.join("pub.pem");
+    let sig_path = tmp.join("sig.bin");
+    let msg_path = tmp.join("msg.txt");
+    std::fs::write(&pub_path, &pub_pem).unwrap();
+    std::fs::write(&sig_path, URL_SAFE_NO_PAD.decode(parts[2]).unwrap()).unwrap();
+    std::fs::write(&msg_path, format!("{}.{}", parts[0], parts[1])).unwrap();
+    let verify = Command::new("openssl")
+        .args([
+            "dgst",
+            "-sha256",
+            "-verify",
+            pub_path.to_str().unwrap(),
+            "-signature",
+            sig_path.to_str().unwrap(),
+            msg_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(
+        verify.status.success(),
+        "RS256 signature failed verification: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+}
+
+#[test]
+fn wakeup_payload_is_data_only_with_zero_sensitive_fields() {
+    let payload = FcmWakeupPayload::wakeup(FCM_TOKEN_A, "evt_12345");
+    let value = serde_json::to_value(&payload).unwrap();
+
+    assert_eq!(value["message"]["token"], FCM_TOKEN_A);
+    assert_eq!(value["message"]["data"]["type"], "approval_wakeup");
+    assert_eq!(value["message"]["data"]["event_id"], "evt_12345");
+    assert_eq!(value["message"]["android"]["priority"], "HIGH");
+    assert_eq!(value["message"]["android"]["ttl"], "600s");
+
+    let msg_obj = value["message"].as_object().unwrap();
+    assert!(msg_obj.get("notification").is_none());
+    let data_obj = value["message"]["data"].as_object().unwrap();
+    assert_eq!(data_obj.len(), 2);
+    for forbidden in [
+        "action",
+        "target",
+        "repo",
+        "reason",
+        "payload",
+        "payload_ref",
+        "title",
+        "caller",
+        "raw_action",
+        "github_login",
+    ] {
+        assert!(
+            !data_obj.contains_key(forbidden),
+            "forbidden field {forbidden} leaked into FCM payload"
+        );
+    }
+}
+
+#[tokio::test]
+async fn oauth_token_is_cached_and_refreshed_within_margin() {
+    let (priv_pem, _) = generate_test_rsa_keypair();
+    let (base_url, state) = start_mock_fcm(vec![]).await;
+
+    let cfg = FcmConfig::new(TEST_PROJECT_ID, TEST_SA_EMAIL, priv_pem)
+        .with_token_uri(format!("{base_url}/token"))
+        .with_endpoint_override(&base_url);
+    let client = FcmClient::new(cfg).unwrap();
+
+    let t0 = 1_750_000_000;
+    let tok1 = client.get_access_token_at(t0).await.unwrap();
+    let tok2 = client
+        .get_access_token_at(t0 + FCM_JWT_LIFETIME_SECS - FCM_TOKEN_REFRESH_MARGIN_SECS - 1)
+        .await
+        .unwrap();
+    assert_eq!(tok1, tok2);
+    assert_eq!(*state.token_hits.lock().unwrap(), 1);
+
+    let tok3 = client
+        .get_access_token_at(t0 + FCM_JWT_LIFETIME_SECS - FCM_TOKEN_REFRESH_MARGIN_SECS)
+        .await
+        .unwrap();
+    assert_ne!(tok1, tok3);
+    assert_eq!(*state.token_hits.lock().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn mock_fcm_send_success_caches_token_and_sends_wakeup_payload() {
+    let (priv_pem, _) = generate_test_rsa_keypair();
+    let (base_url, state) = start_mock_fcm(vec![]).await;
+
+    let cfg = FcmConfig::new(TEST_PROJECT_ID, TEST_SA_EMAIL, priv_pem)
+        .with_token_uri(format!("{base_url}/token"))
+        .with_endpoint_override(&base_url)
+        .with_retry_policy(2, Duration::from_millis(1));
+    let client = FcmClient::new(cfg).unwrap();
+
+    let o1 = client.send_wakeup(FCM_TOKEN_A, "evt_001").await;
+    let o2 = client.send_wakeup(FCM_TOKEN_A, "evt_002").await;
+    assert!(matches!(
+        o1,
+        FcmSendOutcome::Sent {
+            status: 200,
+            attempts: 1,
+            ..
+        }
+    ));
+    assert!(matches!(
+        o2,
+        FcmSendOutcome::Sent {
+            status: 200,
+            attempts: 1,
+            ..
+        }
+    ));
+    assert_eq!(*state.token_hits.lock().unwrap(), 1);
+
+    let reqs = state.fcm_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].0, TEST_PROJECT_ID);
+    assert_eq!(reqs[0].1["message"]["data"]["type"], "approval_wakeup");
+    assert_eq!(reqs[0].1["message"]["data"]["event_id"], "evt_001");
+    assert_eq!(reqs[0].1["message"]["android"]["priority"], "HIGH");
+    assert_eq!(reqs[0].1["message"]["android"]["ttl"], "600s");
+    assert_eq!(
+        reqs[0].2.as_deref(),
+        Some("Bearer synthetic-oauth-access-token-1")
+    );
+}
+
+#[tokio::test]
+async fn mock_fcm_404_unregistered_and_invalid_argument_invalidate_token_in_store() {
+    let (priv_pem, _) = generate_test_rsa_keypair();
+    let (base_url, _state) = start_mock_fcm(vec![
+        (
+            StatusCode::NOT_FOUND,
+            json!({
+                "error": {
+                    "code": 404,
+                    "message": "Requested entity was not found.",
+                    "status": "NOT_FOUND",
+                    "details": [{ "errorCode": "UNREGISTERED" }]
+                }
+            }),
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": {
+                    "code": 400,
+                    "message": "The registration token is not a valid FCM registration token",
+                    "status": "INVALID_ARGUMENT"
+                }
+            }),
+        ),
+    ])
+    .await;
+
+    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let key = TestDeviceKey::generate();
+    let now = OffsetDateTime::now_utc();
+    enroll_device(&store, ALICE, DEVICE_ID, &key, Some(FCM_TOKEN_A), now);
+
+    let cfg = FcmConfig::new(TEST_PROJECT_ID, TEST_SA_EMAIL, priv_pem)
+        .with_token_uri(format!("{base_url}/token"))
+        .with_endpoint_override(&base_url)
+        .with_retry_policy(2, Duration::from_millis(1));
+    let dispatcher = FcmDispatcher::new(store.clone(), Some(cfg)).unwrap();
+
+    // First send hits 404/UNREGISTERED -> clears FCM_TOKEN_A from store.
+    let (_pub1, outcomes1) = dispatcher
+        .publish_and_notify(make_event("evt_unreg_1", now), now)
+        .await
+        .unwrap();
+    assert_eq!(outcomes1.len(), 1);
+    assert!(matches!(
+        outcomes1[0].1,
+        FcmSendOutcome::InvalidToken {
+            status: 404,
+            attempts: 1,
+            ..
+        }
+    ));
+    assert_eq!(store.get_device(DEVICE_ID).unwrap().fcm_token, None);
+
+    // Re-register token B, then hit 400 INVALID_ARGUMENT mentioning registration token.
+    store
+        .update_fcm(DEVICE_ID, ALICE, FCM_TOKEN_B.to_string(), now)
+        .unwrap();
+    let (_pub2, outcomes2) = dispatcher
+        .publish_and_notify(make_event("evt_invalid_2", now), now)
+        .await
+        .unwrap();
+    assert_eq!(outcomes2.len(), 1);
+    assert!(matches!(
+        outcomes2[0].1,
+        FcmSendOutcome::InvalidToken {
+            status: 400,
+            attempts: 1,
+            ..
+        }
+    ));
+    assert_eq!(store.get_device(DEVICE_ID).unwrap().fcm_token, None);
+
+    let audit = store.audit_log();
+    assert!(audit
+        .iter()
+        .any(|r| r.kind == "fcm_invalidated" && r.outcome == "removed"));
+    assert!(audit
+        .iter()
+        .any(|r| r.kind == "fcm_push" && r.outcome == "invalid_token"));
+}
+
+#[tokio::test]
+async fn mock_fcm_500_retries_and_succeeds() {
+    let (priv_pem, _) = generate_test_rsa_keypair();
+    let (base_url, state) = start_mock_fcm(vec![
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": { "code": 500, "status": "INTERNAL" } }),
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "error": { "code": 503, "status": "UNAVAILABLE" } }),
+        ),
+        (
+            StatusCode::OK,
+            json!({ "name": "projects/example/messages/retried-ok" }),
+        ),
+    ])
+    .await;
+
+    let cfg = FcmConfig::new(TEST_PROJECT_ID, TEST_SA_EMAIL, priv_pem)
+        .with_token_uri(format!("{base_url}/token"))
+        .with_endpoint_override(&base_url)
+        .with_retry_policy(3, Duration::from_millis(1));
+    let client = FcmClient::new(cfg).unwrap();
+
+    let outcome = client.send_wakeup(FCM_TOKEN_A, "evt_retry").await;
+    assert!(matches!(
+        outcome,
+        FcmSendOutcome::Sent {
+            status: 200,
+            attempts: 3,
+            ..
+        }
+    ));
+    assert_eq!(state.fcm_requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn http_patch_and_delete_fcm_routes_and_presence_suppression() {
+    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let key = TestDeviceKey::generate();
+    let now = OffsetDateTime::now_utc();
+    enroll_device(&store, ALICE, DEVICE_ID, &key, None, now);
+
+    let app = build_router(store.clone());
+
+    // Well-known advertises "fcm" in supported_modes.
+    let wk_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/.well-known/sentinel-gate")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wk_resp.status(), StatusCode::OK);
+    let wk_bytes = to_bytes(wk_resp.into_body(), usize::MAX).await.unwrap();
+    let wk: WellKnownConfig = serde_json::from_slice(&wk_bytes).unwrap();
+    assert!(wk.supported_modes.iter().any(|m| m == "fcm"));
+
+    // Unauthenticated PATCH fails closed.
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/devices/{DEVICE_ID}/fcm"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "fcm_token": FCM_TOKEN_A }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::FORBIDDEN);
+
+    // Wrong tailnet identity rejected.
+    let wrong_peer = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/devices/{DEVICE_ID}/fcm"))
+                .header("content-type", "application/json")
+                .extension(PeerIdentity::new(BOB, None))
+                .body(Body::from(json!({ "fcm_token": FCM_TOKEN_A }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_peer.status(), StatusCode::FORBIDDEN);
+
+    // Invalid token rejected.
+    let bad_tok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/devices/{DEVICE_ID}/fcm"))
+                .header("content-type", "application/json")
+                .extension(PeerIdentity::new(ALICE, None))
+                .body(Body::from(json!({ "fcm_token": "too-short" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_tok.status(), StatusCode::BAD_REQUEST);
+
+    // Valid PATCH updates device profile.
+    let ok_patch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/devices/{DEVICE_ID}/fcm"))
+                .header("content-type", "application/json")
+                .extension(PeerIdentity::new(ALICE, None))
+                .body(Body::from(json!({ "fcm_token": FCM_TOKEN_A }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_patch.status(), StatusCode::OK);
+    let patched_bytes = to_bytes(ok_patch.into_body(), usize::MAX).await.unwrap();
+    let patched: DeviceProfile = serde_json::from_slice(&patched_bytes).unwrap();
+    assert_eq!(patched.fcm_token.as_deref(), Some(FCM_TOKEN_A));
+
+    // Presence suppression: offline -> true, online WS -> false.
+    assert!(store.should_send_fcm(ALICE));
+    {
+        let _guard = store.ws_connected_device(DEVICE_ID).unwrap();
+        assert!(!store.should_send_fcm(ALICE));
+    }
+    assert!(store.should_send_fcm(ALICE));
+
+    // DELETE clears token.
+    let ok_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/devices/{DEVICE_ID}/fcm"))
+                .extension(PeerIdentity::new(ALICE, None))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_del.status(), StatusCode::OK);
+    let del_bytes = to_bytes(ok_del.into_body(), usize::MAX).await.unwrap();
+    let deleted: DeviceProfile = serde_json::from_slice(&del_bytes).unwrap();
+    assert_eq!(deleted.fcm_token, None);
+
+    // Re-set then revoke device -> clears fcm_token.
+    store
+        .update_fcm(DEVICE_ID, ALICE, FCM_TOKEN_B.to_string(), now)
+        .unwrap();
+    let revoked = store.revoke_device(DEVICE_ID, ALICE, now).unwrap();
+    assert!(revoked.revoked);
+    assert_eq!(revoked.fcm_token, None);
+}

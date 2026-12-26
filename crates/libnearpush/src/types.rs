@@ -106,6 +106,8 @@ pub struct DeviceProfile {
     pub passkey_credential_id: Option<String>,
     pub apns_token: Option<String>,
     pub apns_environment: Option<String>,
+    #[serde(default)]
+    pub fcm_token: Option<String>,
     pub enrolled_at: String,
     pub revoked: bool,
 }
@@ -157,6 +159,8 @@ pub struct PairingCompleteRequest {
     #[serde(default)]
     pub apns_environment: Option<String>,
     #[serde(default)]
+    pub fcm_token: Option<String>,
+    #[serde(default)]
     pub simulated: bool,
 }
 
@@ -166,6 +170,12 @@ pub struct UpdateApnsRequest {
     pub apns_token: String,
     #[serde(default)]
     pub apns_environment: Option<String>,
+}
+
+/// Request for `PATCH /api/v1/devices/{device_id}/fcm`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateFcmRequest {
+    pub fcm_token: String,
 }
 
 /// Response for `DELETE /api/v1/devices/{device_id}`.

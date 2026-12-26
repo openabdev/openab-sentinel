@@ -11,6 +11,7 @@ compile_error!("the audit-failpoints feature is test-only and cannot be built wi
 
 pub mod admin_http;
 pub mod apns_wiring;
+pub mod fcm_wiring;
 pub mod approval;
 pub mod async_poll;
 pub mod audit_sink;

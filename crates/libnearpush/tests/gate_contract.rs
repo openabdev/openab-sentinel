@@ -162,6 +162,7 @@ fn build_pairing_req(
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
         ),
         apns_environment: Some("production".to_string()),
+        fcm_token: None,
         simulated: false,
     }
 }

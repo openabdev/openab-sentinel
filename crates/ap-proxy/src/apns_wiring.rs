@@ -435,6 +435,7 @@ pub enum GateDecisionOutcome {
 pub struct ApnsDaemonState {
     store: GateStore,
     dispatcher: Arc<ApnsDispatcher>,
+    fcm_dispatcher: Arc<libnearpush::FcmDispatcher>,
     dispatch_timeout: Duration,
     hold_map: Arc<Mutex<HoldMap>>,
     lagged_skipped_total: Arc<AtomicU64>,
@@ -469,7 +470,10 @@ impl ApnsDaemonState {
     /// continue working unaffected.
     pub fn from_env(store: GateStore) -> Result<Self, GateError> {
         let cfg = ApnsConfig::from_env()?;
-        Self::with_config(store, cfg, DEFAULT_APNS_DISPATCH_TIMEOUT)
+        let fcm_dispatcher = Arc::new(crate::fcm_wiring::dispatcher_from_env(store.clone())?);
+        let mut state = Self::with_config(store, cfg, DEFAULT_APNS_DISPATCH_TIMEOUT)?;
+        state.fcm_dispatcher = fcm_dispatcher;
+        Ok(state)
     }
 
     /// Constructs state from an explicit optional `ApnsConfig` and overall dispatch timeout.
@@ -479,9 +483,11 @@ impl ApnsDaemonState {
         dispatch_timeout: Duration,
     ) -> Result<Self, GateError> {
         let dispatcher = Arc::new(ApnsDispatcher::new(store.clone(), config)?);
+        let fcm_dispatcher = Arc::new(libnearpush::FcmDispatcher::disabled(store.clone()));
         Ok(Self {
             store,
             dispatcher,
+            fcm_dispatcher,
             dispatch_timeout,
             hold_map: Arc::new(Mutex::new(HoldMap::default())),
             lagged_skipped_total: Arc::new(AtomicU64::new(0)),
@@ -492,6 +498,7 @@ impl ApnsDaemonState {
     pub fn disabled(store: GateStore) -> Self {
         Self {
             dispatcher: Arc::new(ApnsDispatcher::disabled(store.clone())),
+            fcm_dispatcher: Arc::new(libnearpush::FcmDispatcher::disabled(store.clone())),
             store,
             dispatch_timeout: DEFAULT_APNS_DISPATCH_TIMEOUT,
             hold_map: Arc::new(Mutex::new(HoldMap::default())),
@@ -960,6 +967,13 @@ impl ApnsDaemonState {
     ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
         let published = self.store.publish_event_atomic(input, now)?;
 
+        let _ = crate::fcm_wiring::spawn_fcm_dispatch(
+            &self.fcm_dispatcher,
+            &published,
+            now,
+            self.dispatch_timeout,
+        );
+
         if !self.dispatcher.is_enabled()
             || published.event.status != EventStatus::Pending
             || !published.should_send_apns.iter().any(|(_, send)| *send)
@@ -1082,6 +1096,7 @@ mod tests {
             passkey_credential_id: None,
             apns_token: Some(TOKEN_A.to_string()),
             apns_environment: Some(env.to_string()),
+            fcm_token: None,
             simulated: false,
         };
         store.enroll_device(&req, ALICE, now).unwrap();
@@ -1567,6 +1582,7 @@ paths = ["/"]
             passkey_credential_id: None,
             apns_token: None,
             apns_environment: None,
+            fcm_token: None,
             simulated: false,
         };
         store.enroll_device(&req, ALICE, now).unwrap();

@@ -104,6 +104,7 @@ fn enroll_alice(store: &GateStore, key: &TestDeviceKey, initial_token: Option<&s
         passkey_credential_id: None,
         apns_token: initial_token.map(str::to_string),
         apns_environment: initial_token.map(|_| "production".to_string()),
+        fcm_token: None,
         simulated: false,
     };
     store.enroll_device(&req, ALICE, now).unwrap();
@@ -789,6 +790,7 @@ fn enroll_device_validates_and_normalizes_apns_fields() {
             passkey_credential_id: None,
             apns_token: apns_token.map(str::to_string),
             apns_environment: apns_environment.map(str::to_string),
+            fcm_token: None,
             simulated: false,
         }
     };
@@ -840,6 +842,7 @@ async fn env_mismatch_and_unset_env_skip_without_invalidating_token() {
                 passkey_credential_id: None,
                 apns_token: Some(TOKEN_A.to_string()),
                 apns_environment: Some("sandbox".to_string()),
+                fcm_token: None,
                 simulated: false,
             },
             ALICE,
@@ -908,6 +911,7 @@ async fn env_mismatch_and_unset_env_skip_without_invalidating_token() {
                 passkey_credential_id: None,
                 apns_token: Some(TOKEN_B.to_string()),
                 apns_environment: None,
+                fcm_token: None,
                 simulated: false,
             },
             ALICE,
