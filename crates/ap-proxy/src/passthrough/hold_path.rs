@@ -212,14 +212,14 @@ fn announce(
                 Some(&req_body),
             )
             .await;
-            if card.repo_private.is_none() {
-                if let Some(org_repo) = card.org_repo.as_deref() {
-                    card.repo_private =
-                        super::github_enrich::fetch_repo_private(&app, &route_clone, org_repo)
-                            .await;
-                }
-            }
             if let Some(ref apns) = app.apns {
+                if card.repo_private.is_none() {
+                    if let Some(org_repo) = card.org_repo.as_deref() {
+                        card.repo_private =
+                            super::github_enrich::fetch_repo_private(&app, &route_clone, org_repo)
+                                .await;
+                    }
+                }
                 let github_login = match outbound_auth.as_deref() {
                     Some(auth) => {
                         super::github_enrich::resolve_github_login(&app.client, &route_clone, auth)
