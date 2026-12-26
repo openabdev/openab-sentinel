@@ -63,7 +63,7 @@ class SentinelMessagingService : FirebaseMessagingService() {
             // Wake-up resync reconciles any new pending card and pulses once if genuinely new.
             AppVisibility.onForegroundWakeup?.invoke()
         } else {
-            ApprovalNotifier.showWakeupNotification(applicationContext)
+            ApprovalNotifier.showWakeupNotification(applicationContext, message.data["event_id"])
         }
     }
 
