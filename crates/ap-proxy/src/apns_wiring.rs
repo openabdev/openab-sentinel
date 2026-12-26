@@ -126,6 +126,24 @@ const MAX_HOLD_MAPPINGS: usize = 1024;
 /// or leaves background tasks hanging indefinitely (`#163`).
 pub const DEFAULT_APNS_DISPATCH_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Environment variable configuring the durable JSON file path for enrolled devices/pairings.
+pub const DEVICE_STORE_PATH_ENV: &str = "SENTINEL_DEVICE_STORE_PATH";
+
+/// Reads [`DEVICE_STORE_PATH_ENV`] from the process environment.
+///
+/// Returns `None` when unset or whitespace-only (in-memory fallback).
+pub fn device_store_path_from_env() -> Option<std::path::PathBuf> {
+    let raw = std::env::var(DEVICE_STORE_PATH_ENV).ok();
+    parse_device_store_path(raw.as_deref())
+}
+
+/// Parses an optional device store path value, trimming whitespace.
+pub fn parse_device_store_path(raw: Option<&str>) -> Option<std::path::PathBuf> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 /// Safety margin added on top of `WHOIS_TIMEOUT` for async wrappers around blocking WhoIs.
 pub const WHOIS_ASYNC_MARGIN: Duration = Duration::from_millis(500);
 
@@ -3660,5 +3678,16 @@ paths = ["/api/"]
                 "duplicate query ({label}) must be Red"
             );
         }
+    }
+
+    #[test]
+    fn parse_device_store_path_trims_and_ignores_empty() {
+        assert_eq!(super::parse_device_store_path(None), None);
+        assert_eq!(super::parse_device_store_path(Some("")), None);
+        assert_eq!(super::parse_device_store_path(Some("   \t  ")), None);
+        assert_eq!(
+            super::parse_device_store_path(Some("  /var/lib/sentinel/devices.json  ")),
+            Some(std::path::PathBuf::from("/var/lib/sentinel/devices.json"))
+        );
     }
 }

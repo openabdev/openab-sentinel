@@ -576,10 +576,32 @@ a passthrough-only config has no per-UID rules"
             }
         }
     }
-    let apns_store = libnearpush::GateStore::new(libnearpush::GateConfig::new(
-        "sentinel.local",
-        "Sentinel Gate",
-    ));
+    let gate_config = libnearpush::GateConfig::new("sentinel.local", "Sentinel Gate");
+    let apns_store = match apns_wiring::device_store_path_from_env() {
+        Some(path) => match libnearpush::GateStore::open(gate_config, &path) {
+            Ok(store) => {
+                eprintln!(
+                    "auth-proxy: loaded persistent device store from {}",
+                    path.display()
+                );
+                store
+            }
+            Err(e) => {
+                eprintln!(
+                    "auth-proxy: failed to open device store at {}: {e}",
+                    path.display()
+                );
+                return 2;
+            }
+        },
+        None => {
+            eprintln!(
+                "auth-proxy: {} unset; device/pairing registrations are in-memory only and will be lost on restart",
+                apns_wiring::DEVICE_STORE_PATH_ENV
+            );
+            libnearpush::GateStore::new(gate_config)
+        }
+    };
     let apns_state = match apns_wiring::ApnsDaemonState::wire_from_env(&mut app, apns_store) {
         Ok(state) => state,
         Err(e) => {
