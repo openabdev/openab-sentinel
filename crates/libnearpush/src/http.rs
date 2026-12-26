@@ -38,6 +38,12 @@ pub const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 /// Server WebSocket idle timeout before closing a zombie connection.
 pub const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// HTTP response header carrying the store's monotonic high-water cursor on `GET /api/v1/events`.
+pub const HEADER_LATEST_CURSOR: &str = "x-sentinel-latest-cursor";
+
+/// HTTP response header carrying the ephemeral `GateStore` boot identifier on `GET /api/v1/events`.
+pub const HEADER_INSTANCE_ID: &str = "x-sentinel-instance-id";
+
 const PLACEHOLDER_SPA_HTML: &str = r#"<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Sentinel Gate</title></head>
@@ -291,8 +297,16 @@ async fn list_events(
         bearer.as_deref(),
         now,
     )?;
-    let events = store.list_events(query.since, query.status, now);
-    Ok((StatusCode::OK, Json(events)))
+    let (events, latest_cursor) =
+        store.list_events_with_latest_cursor(query.since, query.status, now);
+    let mut resp = (StatusCode::OK, Json(events)).into_response();
+    if let Ok(val) = latest_cursor.to_string().parse() {
+        resp.headers_mut().insert(HEADER_LATEST_CURSOR, val);
+    }
+    if let Ok(val) = store.instance_id().parse() {
+        resp.headers_mut().insert(HEADER_INSTANCE_ID, val);
+    }
+    Ok(resp)
 }
 
 async fn get_event(

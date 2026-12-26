@@ -25,6 +25,7 @@ class LiveFeedState {
     private var liveSeq: Long = 0L
     private val eventLiveSeq = mutableMapOf<String, Long>()
     private var highestCursor: Long = 0L
+    private var lastKnownInstanceId: String? = null
 
     val currentEpoch: Long get() = activeEpoch
     val currentEvents: List<GateEvent> get() = events.toList()
@@ -48,6 +49,7 @@ class LiveFeedState {
         liveSeq = 0L
         eventLiveSeq.clear()
         highestCursor = 0L
+        lastKnownInstanceId = null
         return activeEpoch
     }
 
@@ -107,12 +109,21 @@ class LiveFeedState {
         snapshot: List<GateEvent>,
         snapshotStartSeq: Long = liveSeq,
         previousCursor: Long = highestCursor,
+        latestCursor: Long? = null,
+        instanceId: String? = null,
         onCursorReset: (Long) -> Unit = {},
         onCursorRegressed: (Long) -> Unit = {}
     ): Boolean {
         if (isDemoMode || epoch != activeEpoch || activeEndpoint != endpoint) {
             return false
         }
+        val instanceChanged = instanceId != null &&
+            lastKnownInstanceId != null &&
+            instanceId != lastKnownInstanceId
+        if (instanceChanged) {
+            decidedIds.clear()
+        }
+
         val reconciled = LinkedHashMap<String, GateEvent>()
         var snapshotMax = 0L
         snapshot.forEach { evt ->
@@ -141,9 +152,27 @@ class LiveFeedState {
             }
         }
 
-        val effectiveCursor = maxOf(snapshotMax, postSnapshotLiveMax)
+        val serverCursor = latestCursor?.coerceAtLeast(0L) ?: snapshotMax
         val baselineCursor = maxOf(previousCursor.coerceAtLeast(0L), highestCursor)
-        val regressed = baselineCursor > 0L && snapshotMax < baselineCursor && postSnapshotLiveMax < baselineCursor
+        val effectiveCursor: Long
+        val regressed: Boolean
+        if (instanceId != null) {
+            lastKnownInstanceId = instanceId
+            if (instanceChanged) {
+                // Unambiguous daemon restart: reset cursor to the new boot's high-water mark.
+                effectiveCursor = maxOf(serverCursor, postSnapshotLiveMax)
+                regressed = true
+            } else {
+                // Same daemon boot: never falsely trigger cursor-reset reconnect just because
+                // status=pending is empty or only holds older pending rows (#198).
+                effectiveCursor = maxOf(baselineCursor, serverCursor, postSnapshotLiveMax)
+                regressed = false
+            }
+        } else {
+            // Backward-compatible fallback for older servers without x-sentinel-instance-id.
+            effectiveCursor = maxOf(serverCursor, postSnapshotLiveMax)
+            regressed = baselineCursor > 0L && serverCursor < baselineCursor && postSnapshotLiveMax < baselineCursor
+        }
 
         events.clear()
         events.addAll(reconciled.values)

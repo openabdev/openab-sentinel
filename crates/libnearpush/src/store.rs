@@ -200,6 +200,7 @@ pub struct GateStore {
     inner: Arc<RwLock<StoreInner>>,
     tx: broadcast::Sender<GateEvent>,
     config: GateConfig,
+    instance_id: String,
 }
 
 /// RAII guard that tracks active WebSocket connections per `device_id` for APNs suppression
@@ -232,9 +233,17 @@ impl Drop for WsPresenceGuard {
 
 impl GateStore {
     pub fn new(config: GateConfig) -> Self {
+        let rng = SystemRandom::new();
+        let mut id_bytes = [0u8; 16];
+        rng.fill(&mut id_bytes)
+            .expect("CSPRNG failure generating GateStore instance_id");
+        let instance_id = id_bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
         let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
         let inner = StoreInner {
-            rng: SystemRandom::new(),
+            rng,
             next_cursor: 1,
             devices: HashMap::new(),
             challenges: HashMap::new(),
@@ -258,11 +267,24 @@ impl GateStore {
             inner: Arc::new(RwLock::new(inner)),
             tx,
             config,
+            instance_id,
         }
     }
 
     pub fn config(&self) -> &GateConfig {
         &self.config
+    }
+
+    /// Ephemeral random hex identifier generated once per `GateStore` instance.
+    /// Changes on every daemon restart so clients can detect cursor resets unambiguously.
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    /// Monotonic high-water cursor of the store (`0` before any event is published).
+    pub fn latest_cursor(&self) -> u64 {
+        let guard = self.inner.read().expect("store lock poisoned");
+        guard.next_cursor.saturating_sub(1)
     }
 
     /// Generates a fresh 32-byte single-use CSPRNG pairing challenge bound to `tailnet_identity`.
@@ -876,6 +898,34 @@ impl GateStore {
         (rx, out, max_cursor)
     }
 
+    /// Lists events with `cursor > since` (if provided) and optional `status` filter,
+    /// returning both the matching events and the store's monotonic `latest_cursor`
+    /// captured under the same lock.
+    pub fn list_events_with_latest_cursor(
+        &self,
+        since: Option<u64>,
+        status: Option<EventStatus>,
+        now: OffsetDateTime,
+    ) -> (Vec<GateEvent>, u64) {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        let after = since.unwrap_or(0);
+        let latest_cursor = guard.next_cursor.saturating_sub(1);
+        let mut out = Vec::new();
+        for event in guard.events.values_mut() {
+            Self::refresh_expiry(event, now);
+            if event.cursor <= after {
+                continue;
+            }
+            if let Some(filter) = status {
+                if event.status != filter {
+                    continue;
+                }
+            }
+            out.push(event.clone());
+        }
+        (out, latest_cursor)
+    }
+
     /// Lists events with `cursor > since` (if provided) and optional `status` filter.
     pub fn list_events(
         &self,
@@ -883,8 +933,7 @@ impl GateStore {
         status: Option<EventStatus>,
         now: OffsetDateTime,
     ) -> Vec<GateEvent> {
-        let (_rx, events, _max) = self.subscribe_and_snapshot(since, status, now);
-        events
+        self.list_events_with_latest_cursor(since, status, now).0
     }
 
     pub fn get_event(&self, event_id: &str, now: OffsetDateTime) -> Result<GateEvent, GateError> {

@@ -7,7 +7,10 @@ import com.ttmuse.sentinel.model.EndpointProfile
 import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
+import com.ttmuse.sentinel.net.GateClient
 import com.ttmuse.sentinel.net.GateHttpException
+import com.ttmuse.sentinel.net.HttpResponse
+import com.ttmuse.sentinel.net.HttpTransport
 import com.ttmuse.sentinel.net.PairingClientProtocol
 import com.ttmuse.sentinel.net.PairingResult
 import com.ttmuse.sentinel.store.InMemoryPreferencesStore
@@ -304,5 +307,169 @@ class LiveFeedAndUnpairTest {
         assertEquals(1L, regressedTo)
         assertEquals(1L, store.getProfile(endpoint)?.lastCursor)
         assertEquals(listOf("evt_after_restart"), state.currentEvents.map { it.id })
+    }
+
+    @Test
+    fun sameInstanceEmptyPendingSnapshotDoesNotTriggerCursorResetReconnect() {
+        val store = ProfileStore(InMemoryPreferencesStore())
+        val endpoint = "https://gate.example.com"
+        store.saveProfile(
+            EndpointProfile(
+                endpoint = endpoint,
+                rpId = "gate.example.com",
+                deviceId = "android-test-1",
+                keyId = "key-1",
+                lastCursor = 40L
+            )
+        )
+
+        val state = LiveFeedState()
+        val epoch = state.resetFor(endpoint)
+
+        // Initial snapshot establishes instanceId and cursor 40.
+        var regressedCalls = 0
+        state.reconcileSnapshotIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = listOf(event("evt_40", 40L, "Latest pending")),
+            previousCursor = 40L,
+            latestCursor = 40L,
+            instanceId = "boot-aaa",
+            onCursorReset = { cursor -> store.setCursor(endpoint, cursor) },
+            onCursorRegressed = { regressedCalls += 1 }
+        )
+        assertEquals(0, regressedCalls)
+
+        // Event resolved -> empty pending snapshot with same instanceId & latestCursor=40.
+        state.reconcileSnapshotIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = emptyList(),
+            previousCursor = 40L,
+            latestCursor = 40L,
+            instanceId = "boot-aaa",
+            onCursorReset = { cursor -> store.setCursor(endpoint, cursor) },
+            onCursorRegressed = { regressedCalls += 1 }
+        )
+
+        assertEquals(0, regressedCalls)
+        assertEquals(40L, store.getProfile(endpoint)?.lastCursor)
+        assertTrue(state.currentEvents.isEmpty())
+    }
+
+    @Test
+    fun sameInstanceOlderPendingEventDoesNotRegressCursorOrReconnect() {
+        val store = ProfileStore(InMemoryPreferencesStore())
+        val endpoint = "https://gate.example.com"
+        store.saveProfile(
+            EndpointProfile(
+                endpoint = endpoint,
+                rpId = "gate.example.com",
+                deviceId = "android-test-1",
+                keyId = "key-1",
+                lastCursor = 55L
+            )
+        )
+
+        val state = LiveFeedState()
+        val epoch = state.resetFor(endpoint)
+
+        var regressedCalls = 0
+        state.reconcileSnapshotIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = listOf(event("evt_older", 12L, "Older pending")),
+            previousCursor = 55L,
+            latestCursor = 55L,
+            instanceId = "boot-bbb",
+            onCursorReset = { cursor -> store.setCursor(endpoint, cursor) },
+            onCursorRegressed = { regressedCalls += 1 }
+        )
+
+        assertEquals(0, regressedCalls)
+        assertEquals(55L, store.getProfile(endpoint)?.lastCursor)
+        assertEquals(listOf("evt_older"), state.currentEvents.map { it.id })
+    }
+
+    @Test
+    fun differentInstanceIdTriggersCursorResetReconnectAndClearsDecidedIds() {
+        val store = ProfileStore(InMemoryPreferencesStore())
+        val endpoint = "https://gate.example.com"
+        store.saveProfile(
+            EndpointProfile(
+                endpoint = endpoint,
+                rpId = "gate.example.com",
+                deviceId = "android-test-1",
+                keyId = "key-1",
+                lastCursor = 42L
+            )
+        )
+
+        val state = LiveFeedState()
+        val epoch = state.resetFor(endpoint)
+
+        // First boot sees evt_1 decided locally.
+        state.reconcileSnapshotIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = listOf(event("evt_1", 42L, "Old boot")),
+            previousCursor = 42L,
+            latestCursor = 42L,
+            instanceId = "boot-1",
+            onCursorReset = { cursor -> store.setCursor(endpoint, cursor) }
+        )
+        state.removeEvent("evt_1")
+
+        // Daemon restarted with new instanceId and reset latestCursor=1.
+        var regressedTo: Long? = null
+        state.reconcileSnapshotIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = listOf(event("evt_1", 1L, "New boot event")),
+            previousCursor = 42L,
+            latestCursor = 1L,
+            instanceId = "boot-2",
+            onCursorReset = { cursor -> store.setCursor(endpoint, cursor) },
+            onCursorRegressed = { cursor -> regressedTo = cursor }
+        )
+
+        assertEquals(1L, regressedTo)
+        assertEquals(1L, store.getProfile(endpoint)?.lastCursor)
+        assertEquals(listOf("evt_1"), state.currentEvents.map { it.id })
+    }
+
+    @Test
+    fun gateClientParsesOptionalSnapshotHeadersAndFallsBackForOlderServer() {
+        val fakeWithHeaders = object : HttpTransport {
+            override fun get(url: String, headers: Map<String, String>) = HttpResponse(
+                code = 200,
+                body = "[]",
+                headers = mapOf(
+                    "X-Sentinel-Latest-Cursor" to "99",
+                    "X-Sentinel-Instance-Id" to "deadbeef01234567"
+                )
+            )
+            override fun postJson(url: String, jsonBody: String, headers: Map<String, String>) = HttpResponse(404, "{}")
+            override fun delete(url: String, headers: Map<String, String>) = HttpResponse(404, "{}")
+        }
+        val snap = GateClient(fakeWithHeaders).listEventsSnapshot("https://gate.example.com")
+        assertTrue(snap.events.isEmpty())
+        assertEquals(99L, snap.latestCursor)
+        assertEquals("deadbeef01234567", snap.instanceId)
+
+        val fakeOlderServer = object : HttpTransport {
+            override fun get(url: String, headers: Map<String, String>) = HttpResponse(code = 200, body = "[]")
+            override fun postJson(url: String, jsonBody: String, headers: Map<String, String>) = HttpResponse(404, "{}")
+            override fun delete(url: String, headers: Map<String, String>) = HttpResponse(404, "{}")
+        }
+        val legacySnap = GateClient(fakeOlderServer).listEventsSnapshot("https://gate.example.com")
+        assertTrue(legacySnap.events.isEmpty())
+        assertNull(legacySnap.latestCursor)
+        assertNull(legacySnap.instanceId)
     }
 }
