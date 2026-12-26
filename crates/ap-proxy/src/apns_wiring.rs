@@ -471,9 +471,18 @@ impl ApnsDaemonState {
     pub fn from_env(store: GateStore) -> Result<Self, GateError> {
         let cfg = ApnsConfig::from_env()?;
         let fcm_dispatcher = Arc::new(crate::fcm_wiring::dispatcher_from_env(store.clone())?);
-        let mut state = Self::with_config(store, cfg, DEFAULT_APNS_DISPATCH_TIMEOUT)?;
-        state.fcm_dispatcher = fcm_dispatcher;
-        Ok(state)
+        if fcm_dispatcher.is_enabled() {
+            eprintln!("libnearpush: FCM push enabled");
+        }
+        let dispatcher = Arc::new(ApnsDispatcher::new(store.clone(), cfg)?);
+        Ok(Self {
+            store,
+            dispatcher,
+            fcm_dispatcher,
+            dispatch_timeout: DEFAULT_APNS_DISPATCH_TIMEOUT,
+            hold_map: Arc::new(Mutex::new(HoldMap::default())),
+            lagged_skipped_total: Arc::new(AtomicU64::new(0)),
+        })
     }
 
     /// Constructs state from an explicit optional `ApnsConfig` and overall dispatch timeout.
