@@ -72,6 +72,8 @@ struct Ctx {
     auth_present: bool,
     started: Instant,
     peer: Option<ap_core::audit::PeerAudit>,
+    /// Sanitized `X-Sentinel-Reason` extracted from inbound headers before outbound stripping.
+    caller_reason: Option<String>,
 }
 
 impl Ctx {
@@ -135,11 +137,42 @@ fn announce(
     }
     if let Some(ref apns) = app.apns {
         let now = time::OffsetDateTime::now_utc();
-        if let Err(err) = apns.publish_hold_event(
+        let display = crate::card_display::map_card_display(
+            &req.method,
+            &req.path,
+            Some(&req.body),
+            &req.upstream.host,
+            None,
+            None,
+        );
+        let (reason_present, reason_text) = match ctx.caller_reason.clone() {
+            Some(r) => (true, r),
+            None => (
+                false,
+                crate::card_display::MISSING_REASON_LABEL.to_string(),
+            ),
+        };
+        eprintln!(
+            "auth-proxy: hold_card event_id={} mapped={} reason_present={} reason={:?}",
+            held.id, display.mapped, reason_present, reason_text
+        );
+        let caller = if ctx.identity.trim().is_empty() {
+            "ap-proxy".to_string()
+        } else {
+            ctx.identity.clone()
+        };
+        if let Err(err) = apns.publish_hold_event_with_display(
             held.id.clone(),
-            req.upstream.host.clone(),
-            format!("{} {}", ctx.method, ctx.path),
+            held.id.clone(),
+            caller,
+            display.target,
+            display.action,
+            display.title,
             held.digest.clone(),
+            reason_text,
+            display.visibility,
+            Some(display.raw_action),
+            None,
             hold_ttl,
             now,
         ) {
@@ -163,10 +196,15 @@ fn announce(
         held.digest.clone(),
     );
     let (req_method, req_path, req_body) = (req.method.clone(), req.path.clone(), req.body.clone());
+    let outbound_auth: Option<Vec<u8>> = req
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .map(|(_, val)| val.clone());
     let (nonce, token) = (held.nonce.clone(), held.view_token.clone());
     tokio::spawn(async move {
         let text = if github_route {
-            let card = super::github_enrich::enrich_card(
+            let mut card = super::github_enrich::enrich_card(
                 &app,
                 &route_clone,
                 &req_method,
@@ -174,6 +212,29 @@ fn announce(
                 Some(&req_body),
             )
             .await;
+            if let Some(ref apns) = app.apns {
+                if card.repo_private.is_none() {
+                    if let Some(org_repo) = card.org_repo.as_deref() {
+                        card.repo_private =
+                            super::github_enrich::fetch_repo_private(&app, &route_clone, org_repo)
+                                .await;
+                    }
+                }
+                let github_login = match outbound_auth.as_deref() {
+                    Some(auth) => {
+                        super::github_enrich::resolve_github_login(&app.client, &route_clone, auth)
+                            .await
+                    }
+                    None => None,
+                };
+                let visibility = crate::card_display::visibility_from_bool(card.repo_private);
+                let _ = apns.update_hold_display_metadata(
+                    &id,
+                    card.pr_title.clone(),
+                    visibility,
+                    github_login,
+                );
+            }
             let formatted = card.format_notification_text();
             app.hold.set_github_card(&id, card);
             formatted
@@ -577,6 +638,8 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
     };
 
     // 5. The complete outbound request, as it will be sent. The entry names exactly these bytes.
+    // Extract X-Sentinel-Reason from inbound headers BEFORE passthrough_headers strips it.
+    let caller_reason = crate::card_display::extract_sentinel_reason(&parts.headers);
     let mut headers = forward::passthrough_headers(&parts.headers, route, pt);
     // The body is buffered, so its length is known. An empty body gets no `Content-Length`: hyper
     // never polls the body of a zero-length request, so milestone 1 would not happen, and the
@@ -609,6 +672,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
         auth_present: req.auth_present(),
         started: trail.started,
         peer: trail.peer.clone(),
+        caller_reason,
     };
 
     if route.hold_mode == HoldMode::Async {

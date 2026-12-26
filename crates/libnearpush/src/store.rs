@@ -843,6 +843,9 @@ impl GateStore {
             resolved_decision: None,
             resolved_decision_id: None,
             resolved_at: None,
+            visibility: input.visibility,
+            raw_action: input.raw_action,
+            github_login: input.github_login,
         };
         guard.event_cursors.insert(event.id.clone(), cursor);
         guard.events.insert(cursor, event.clone());
@@ -861,6 +864,52 @@ impl GateStore {
             event,
             should_send_apns,
         })
+    }
+
+    /// Updates display-only metadata (`title`, `visibility`, `github_login`) on a still-pending
+    /// event and broadcasts the updated event to subscribers. Never modifies `risk`, `scan`,
+    /// `status`, `decision`, `cursor`, `expiry`, or `raw_action`.
+    pub fn update_event_display_metadata(
+        &self,
+        event_id: &str,
+        title: Option<String>,
+        visibility: Option<String>,
+        github_login: Option<String>,
+    ) -> bool {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        let Some(&cursor) = guard.event_cursors.get(event_id) else {
+            return false;
+        };
+        let Some(event) = guard.events.get_mut(&cursor) else {
+            return false;
+        };
+        if event.status != EventStatus::Pending {
+            return false;
+        }
+        let mut changed = false;
+        if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+            if event.title != t {
+                event.title = t;
+                changed = true;
+            }
+        }
+        if let Some(v) = visibility.filter(|s| !s.trim().is_empty()) {
+            if event.visibility.as_deref() != Some(v.as_str()) {
+                event.visibility = Some(v);
+                changed = true;
+            }
+        }
+        if let Some(login) = github_login.filter(|s| !s.trim().is_empty()) {
+            if event.github_login.as_deref() != Some(login.as_str()) {
+                event.github_login = Some(login);
+                changed = true;
+            }
+        }
+        if changed {
+            let updated = event.clone();
+            let _ = guard.tx.send(updated);
+        }
+        changed
     }
 
     /// Convenience wrapper returning only the published `GateEvent`.

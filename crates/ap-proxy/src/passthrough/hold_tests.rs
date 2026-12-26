@@ -381,6 +381,24 @@ async fn serve(
             ))
             .unwrap());
     }
+    if parts.method == hyper::Method::GET && parts.uri.path() == "/user" {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(r#"{"login":"demo-actor-login"}"#))
+            .unwrap());
+    }
+    if parts.method == hyper::Method::GET
+        && parts.uri.path() == "/repos/s4-org/s4-private/pulls/42"
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(
+                r#"{"title":"S4 Private PR","user":{"login":"pr-author-not-actor"},"head":{"sha":"s4sha"},"base":{"repo":{"private":true}},"additions":1,"deletions":0,"changed_files":1}"#,
+            ))
+            .unwrap());
+    }
     if parts.method == hyper::Method::GET
         && parts.uri.path() == "/repos/enrich-org/enrich-repo/pulls/7"
     {
@@ -5033,6 +5051,153 @@ decision = "hold"
             merge_body.get("sha").and_then(|v| v.as_str()),
             Some("abc123"),
             "forwarded REST merge must pin head sha even without notifier: {merge_body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hold_path_populates_github_login_visibility_and_strips_reason_header() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let proxy_tok = "ghp_proxy_readonly_s4";
+        let caller_tok = "ghp_caller_outbound_s4";
+        let mock = Mock::start().await;
+
+        let dir = Scratch::new("gh_s4_hold_path");
+        let tok_path = dir.path().join("github-readonly-token");
+        std::fs::write(&tok_path, format!("{proxy_tok}\n")).unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let port = mock.up.addr.port();
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+enrichment_token_file = "{}"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT"]
+path_patterns = ["/repos/*/*/pulls/*/merge"]
+decision = "hold"
+"#,
+            tok_path.display()
+        );
+
+        let opts = Opts {
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f = Ht::with("phase3_s4_hold_path", &mock.up, opts).await;
+        let store = libnearpush::GateStore::new(libnearpush::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: true,
+            require_passkey_session: false,
+        });
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+            .expect("attach GateStore");
+        let _ = apns;
+
+        let mut req = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/s4-org/s4-private/pulls/42/merge",
+            )
+            .header("content-type", "application/json")
+            .header("x-sentinel-reason", "Fix retry backoff")
+            .body(Body::from(r#"{"commit_title":"Merge PR #42"}"#))
+            .unwrap();
+        req.headers_mut().insert(
+            "authorization",
+            format!("Bearer {caller_tok}").parse().unwrap(),
+        );
+
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let accepted: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let id = accepted["request_id"].as_str().unwrap().to_string();
+
+        let now = time::OffsetDateTime::now_utc();
+        until("GateEvent enriched with github_login and visibility", || {
+            store.get_event(&id, now).is_ok_and(|ev| {
+                ev.github_login.is_some() && ev.visibility.is_some()
+            })
+        })
+        .await;
+
+        let ev = store.get_event(&id, now).unwrap();
+        assert_eq!(ev.action, "合併 PR #42");
+        assert_eq!(ev.target, "s4-org/s4-private");
+        assert_eq!(ev.title, "S4 Private PR");
+        assert_eq!(ev.reason, "Fix retry backoff");
+        assert_eq!(ev.visibility.as_deref(), Some("private"));
+        assert_eq!(ev.github_login.as_deref(), Some("demo-actor-login"));
+        assert_eq!(
+            ev.raw_action.as_deref(),
+            Some("PUT /repos/s4-org/s4-private/pulls/42/merge")
+        );
+
+        // S3 check on live requests recorded by mock upstream
+        let recorded_pre = mock.recorded();
+        let user_req = recorded_pre
+            .iter()
+            .find(|r| r.method == "GET" && r.uri == "/user")
+            .expect("GET /user lookup");
+        let user_auth = user_req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| String::from_utf8_lossy(v).into_owned());
+        assert_eq!(user_auth.as_deref(), Some("Bearer ghp_caller_outbound_s4"));
+
+        let pr_req = recorded_pre
+            .iter()
+            .find(|r| r.method == "GET" && r.uri == "/repos/s4-org/s4-private/pulls/42")
+            .expect("PR enrichment GET");
+        let pr_auth = pr_req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| String::from_utf8_lossy(v).into_owned());
+        assert_eq!(pr_auth.as_deref(), Some("Bearer ghp_proxy_readonly_s4"));
+
+        // S1 upstream-echo check: approve and confirm x-sentinel-reason is NOT forwarded upstream
+        assert_eq!(
+            f.app.hold.approve(&id, "alice").await,
+            ApproveResult::Success
+        );
+        until("completed audit record", || {
+            audit_records(&f)
+                .iter()
+                .any(|r| r["request_id"] == id && r["transition"] == "completed")
+        })
+        .await;
+
+        let recorded_after = mock.recorded();
+        let merge_put = recorded_after
+            .iter()
+            .find(|r| r.method == "PUT" && r.uri == "/repos/s4-org/s4-private/pulls/42/merge")
+            .expect("forwarded merge PUT");
+        assert!(
+            merge_put
+                .headers
+                .iter()
+                .all(|(k, _)| !k.eq_ignore_ascii_case("x-sentinel-reason")),
+            "x-sentinel-reason must be stripped before forwarding upstream"
         );
     }
 }

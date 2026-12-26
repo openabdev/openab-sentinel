@@ -64,6 +64,15 @@ pub struct GateEvent {
     pub resolved_decision: Option<DecisionKind>,
     pub resolved_decision_id: Option<String>,
     pub resolved_at: Option<String>,
+    /// Optional repo visibility metadata (`"private"` or `"public"`). Omitted when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<String>,
+    /// Optional raw request line (`"METHOD /path"`) shown only in detail views.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_action: Option<String>,
+    /// Optional acting GitHub login when known (never fabricated; omits tokens/emails).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_login: Option<String>,
 }
 
 /// Input used by Sentinel internals to publish a new gate event.
@@ -79,6 +88,12 @@ pub struct PublishEventInput {
     pub risk: RiskLevel,
     pub scan: ScanSummary,
     pub expiry: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_login: Option<String>,
 }
 
 /// Enrolled device profile keyed by `device_id` and bound to a `tailnet_identity`.

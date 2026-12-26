@@ -4,10 +4,18 @@
 //! Security invariant (F4 Option A): enrichment requests use ONLY the proxy-owned read-only
 //! credential configured on the route (`enrichment_token_file`). Caller `Authorization` headers
 //! are NEVER used or forwarded for enrichment.
+//!
+//! Narrow exception (acting identity lookup, `#204`): `resolve_github_login` performs ONLY a
+//! read-only `GET /user` using the actual outbound `Authorization` credential so the gate card
+//! accurately identifies who will execute the held write. It is NEVER used for other enrichment
+//! endpoints (PR/issue/repo lookups), is bounded by `ENRICH_TIMEOUT` and `MAX_ENRICHMENT_BODY_BYTES`,
+//! caches results strictly by `sha256(token)`, and fails closed to unknown (`None`).
 
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+use sha2::{Digest, Sha256};
 
 use ap_core::config::Route;
 use ap_core::github::{
@@ -174,6 +182,99 @@ pub(super) async fn enrich_card(
     card
 }
 
+/// Fetch repository visibility (`private` boolean) via `GET /repos/{org_repo}` using only
+/// the route's proxy-owned `enrichment_token_file`. Returns `None` on missing credential or error.
+pub(super) async fn fetch_repo_private(
+    app: &PtApp,
+    route: &Route,
+    org_repo: &str,
+) -> Option<bool> {
+    let enrichment_auth = app.enrichment_tokens.get(&route.name)?;
+    let url = forward::upstream_url(route, &format!("/repos/{org_repo}"));
+    let req = enrichment_request(&app.client, reqwest::Method::GET, &url, enrichment_auth);
+    let resp = tokio::time::timeout(ENRICH_TIMEOUT, req.send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = tokio::time::timeout(
+        ENRICH_TIMEOUT,
+        read_bounded_body(resp, MAX_ENRICHMENT_BODY_BYTES),
+    )
+    .await
+    .ok()??;
+    let json = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    json.get("private").and_then(|v| v.as_bool())
+}
+
+fn github_login_cache() -> &'static Mutex<HashMap<String, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn hash_token_hex(token: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token);
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Resolve the acting GitHub login for the actual outbound `Authorization` credential via
+/// `GET /user`. Cached in-memory strictly by `sha256(token)` (never stores or logs raw tokens).
+/// Sanitizes strictly via [`crate::card_display::sanitize_github_login`].
+pub(super) async fn resolve_github_login(
+    client: &reqwest::Client,
+    route: &Route,
+    outbound_auth: &[u8],
+) -> Option<String> {
+    let url = forward::upstream_url(route, "/user");
+    resolve_github_login_url(client, &url, outbound_auth).await
+}
+
+async fn resolve_github_login_url(
+    client: &reqwest::Client,
+    url: &str,
+    outbound_auth: &[u8],
+) -> Option<String> {
+    if outbound_auth.is_empty() {
+        return None;
+    }
+    let cache_key = hash_token_hex(outbound_auth);
+    if let Ok(guard) = github_login_cache().lock() {
+        if let Some(cached) = guard.get(&cache_key) {
+            return Some(cached.clone());
+        }
+    }
+    let auth_value = http::HeaderValue::from_bytes(outbound_auth).ok()?;
+    let req = enrichment_request(client, reqwest::Method::GET, url, &auth_value);
+    let resp = tokio::time::timeout(ENRICH_TIMEOUT, req.send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = tokio::time::timeout(
+        ENRICH_TIMEOUT,
+        read_bounded_body(resp, MAX_ENRICHMENT_BODY_BYTES),
+    )
+    .await
+    .ok()??;
+    let json = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    let raw_login = json.get("login").and_then(|v| v.as_str())?;
+    let sanitized = crate::card_display::sanitize_github_login(raw_login)?;
+    if let Ok(mut guard) = github_login_cache().lock() {
+        // Bound cache growth defensively.
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(cache_key, sanitized.clone());
+    }
+    Some(sanitized)
+}
+
 /// Revalidate the live PR head SHA for a held merge card using only the route's proxy-owned
 /// read-only credential. Returns `None` if the credential is absent, the request fails, or the
 /// response does not contain a head SHA (callers must fail closed).
@@ -262,7 +363,7 @@ async fn enrich_graphql_node(
     let gql_url = forward::upstream_url(route, "/graphql");
     let _ = tokio::time::timeout(ENRICH_TIMEOUT, async {
         let query = serde_json::json!({
-            "query": "query($id: ID!) { node(id: $id) { ... on PullRequest { number title body headRefOid additions deletions changedFiles author { login } repository { nameWithOwner } commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } } } } }",
+            "query": "query($id: ID!) { node(id: $id) { ... on PullRequest { number title body headRefOid additions deletions changedFiles author { login } repository { nameWithOwner isPrivate } commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } } } } }",
             "variables": { "id": pr_id }
         });
         let req = enrichment_request(client, reqwest::Method::POST, &gql_url, enrichment_auth)
@@ -291,6 +392,10 @@ async fn enrich_graphql_node(
             .and_then(|r| r.get("nameWithOwner"))
             .and_then(|v| v.as_str())
             .map(str::to_string);
+        card.repo_private = node
+            .get("repository")
+            .and_then(|r| r.get("isPrivate"))
+            .and_then(|v| v.as_bool());
         card.pr_number = node.get("number").and_then(|v| v.as_u64());
         card.pr_title = node.get("title").and_then(|v| v.as_str()).map(str::to_string);
         card.pr_author = node
@@ -371,6 +476,10 @@ async fn enrich_rest_issue(
             .and_then(|v| v.as_str())
             .map(str::to_string);
         card.body_excerpt = format_body_excerpt(json.get("body").and_then(|v| v.as_str()));
+        card.repo_private = json
+            .get("repository")
+            .and_then(|r| r.get("private"))
+            .and_then(|v| v.as_bool());
         if card.pr_title.is_some() || card.pr_author.is_some() {
             card.enrichment_status = "resolved".to_string();
         }
@@ -423,6 +532,7 @@ async fn enrich_rest_pr(
             pr_json.get("deletions").and_then(|v| v.as_u64()),
         );
         card.body_excerpt = format_body_excerpt(pr_json.get("body").and_then(|v| v.as_str()));
+        card.repo_private = extract_pr_repo_private(&pr_json);
 
         if include_ci {
             if let Some(sha) = card.head_sha.as_deref() {
@@ -527,4 +637,244 @@ async fn enrich_rest_pr(
         }
     })
     .await;
+}
+
+fn extract_pr_repo_private(pr_json: &serde_json::Value) -> Option<bool> {
+    pr_json
+        .get("base")
+        .and_then(|b| b.get("repo"))
+        .and_then(|r| r.get("private"))
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            pr_json
+                .get("head")
+                .and_then(|h| h.get("repo"))
+                .and_then(|r| r.get("private"))
+                .and_then(|v| v.as_bool())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{routing::get, Json, Router};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn resolve_github_login_populates_valid_and_rejects_invalid() {
+        let app = Router::new().route(
+            "/user",
+            get(|headers: http::HeaderMap| async move {
+                match headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    Some("Bearer tok-valid-r2") => {
+                        Json(serde_json::json!({ "login": "demo-bot-login" }))
+                    }
+                    Some("Bearer tok-invalid-r2") => {
+                        Json(serde_json::json!({ "login": "bad@example.test" }))
+                    }
+                    Some("Bearer tok-overlong-r2") => {
+                        Json(serde_json::json!({ "login": "a".repeat(45) }))
+                    }
+                    _ => Json(serde_json::json!({})),
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://127.0.0.1:{port}/user");
+
+        let valid = resolve_github_login_url(&client, &url, b"Bearer tok-valid-r2").await;
+        assert_eq!(valid.as_deref(), Some("demo-bot-login"));
+
+        let cached = resolve_github_login_url(&client, &url, b"Bearer tok-valid-r2").await;
+        assert_eq!(cached.as_deref(), Some("demo-bot-login"));
+
+        assert_eq!(
+            resolve_github_login_url(&client, &url, b"Bearer tok-invalid-r2").await,
+            None
+        );
+        assert_eq!(
+            resolve_github_login_url(&client, &url, b"Bearer tok-overlong-r2").await,
+            None
+        );
+        assert_eq!(
+            resolve_github_login_url(&client, &url, b"Bearer tok-missing-r2").await,
+            None
+        );
+    }
+
+    #[test]
+    fn extract_pr_repo_private_maps_true_false_and_missing() {
+        let priv_json = serde_json::json!({
+            "title": "Private PR",
+            "base": { "repo": { "private": true } }
+        });
+        assert_eq!(extract_pr_repo_private(&priv_json), Some(true));
+        assert_eq!(
+            crate::card_display::visibility_from_bool(extract_pr_repo_private(&priv_json))
+                .as_deref(),
+            Some("private")
+        );
+
+        let pub_json = serde_json::json!({
+            "title": "Public PR",
+            "base": { "repo": { "private": false } }
+        });
+        assert_eq!(extract_pr_repo_private(&pub_json), Some(false));
+        assert_eq!(
+            crate::card_display::visibility_from_bool(extract_pr_repo_private(&pub_json))
+                .as_deref(),
+            Some("public")
+        );
+
+        let missing_json = serde_json::json!({ "title": "Unknown visibility PR" });
+        assert_eq!(extract_pr_repo_private(&missing_json), None);
+        assert_eq!(
+            crate::card_display::visibility_from_bool(extract_pr_repo_private(&missing_json)),
+            None
+        );
+    }
+
+    #[test]
+    fn update_event_display_metadata_updates_pending_event_only() {
+        let store = libnearpush::GateStore::new(libnearpush::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: true,
+            require_passkey_session: false,
+        });
+        let now = time::OffsetDateTime::now_utc();
+        let published = store
+            .publish_event(
+                libnearpush::PublishEventInput {
+                    id: "evt_enrich_meta".to_string(),
+                    caller: "demo-agent".to_string(),
+                    target: "org/demo-private".to_string(),
+                    action: "合併 PR #42".to_string(),
+                    title: String::new(),
+                    payload_ref: "sha256:abc".to_string(),
+                    reason: "未提供理由".to_string(),
+                    risk: libnearpush::RiskLevel::Orange,
+                    scan: libnearpush::ScanSummary::default(),
+                    expiry: libnearpush::format_rfc3339(now + time::Duration::minutes(5)),
+                    visibility: None,
+                    raw_action: Some("PUT /repos/org/demo-private/pulls/42/merge".to_string()),
+                    github_login: None,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(published.visibility, None);
+        assert_eq!(published.github_login, None);
+
+        assert!(store.update_event_display_metadata(
+            "evt_enrich_meta",
+            Some("Tighten retry backoff".to_string()),
+            Some("private".to_string()),
+            Some("demo-bot-login".to_string()),
+        ));
+
+        let updated = store.get_event("evt_enrich_meta", now).unwrap();
+        assert_eq!(updated.title, "Tighten retry backoff");
+        assert_eq!(updated.visibility.as_deref(), Some("private"));
+        assert_eq!(updated.github_login.as_deref(), Some("demo-bot-login"));
+        assert_eq!(updated.risk, libnearpush::RiskLevel::Orange);
+        assert_eq!(
+            updated.raw_action.as_deref(),
+            Some("PUT /repos/org/demo-private/pulls/42/merge")
+        );
+    }
+
+    #[tokio::test]
+    async fn credential_separation_bidirectional_user_vs_enrichment_endpoints() {
+        // S3 bidirectional regression test:
+        // - `enrichment_token_file` credential is NEVER sent to `GET /user`
+        // - caller outbound credential is NEVER sent to PR/repo enrichment endpoints
+        let seen_user_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_enrich_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+        let user_log = Arc::clone(&seen_user_auth);
+        let enrich_log = Arc::clone(&seen_enrich_auth);
+
+        let app = Router::new()
+            .route(
+                "/user",
+                get(move |headers: http::HeaderMap| {
+                    let user_log = Arc::clone(&user_log);
+                    async move {
+                        if let Some(v) = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            user_log.lock().unwrap().push(v.to_string());
+                        }
+                        Json(serde_json::json!({ "login": "caller-actor" }))
+                    }
+                }),
+            )
+            .route(
+                "/repos/org/priv/pulls/42",
+                get(move |headers: http::HeaderMap| {
+                    let enrich_log = Arc::clone(&enrich_log);
+                    async move {
+                        if let Some(v) = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            enrich_log.lock().unwrap().push(v.to_string());
+                        }
+                        Json(serde_json::json!({
+                            "title": "PR title",
+                            "base": { "repo": { "private": true } }
+                        }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let caller_auth = b"Bearer caller-outbound-tok-s3";
+        let proxy_enrich_auth = http::HeaderValue::from_static("Bearer proxy-enrichment-tok-s3");
+
+        let login = resolve_github_login_url(
+            &client,
+            &format!("http://127.0.0.1:{port}/user"),
+            caller_auth,
+        )
+        .await;
+        assert_eq!(login.as_deref(), Some("caller-actor"));
+
+        let pr_resp = enrichment_request(
+            &client,
+            reqwest::Method::GET,
+            &format!("http://127.0.0.1:{port}/repos/org/priv/pulls/42"),
+            &proxy_enrich_auth,
+        )
+        .send()
+        .await
+        .unwrap();
+        assert!(pr_resp.status().is_success());
+
+        let user_auths = seen_user_auth.lock().unwrap().clone();
+        let enrich_auths = seen_enrich_auth.lock().unwrap().clone();
+        assert_eq!(user_auths, vec!["Bearer caller-outbound-tok-s3"]);
+        assert!(user_auths.iter().all(|a| !a.contains("proxy-enrichment-tok")));
+        assert_eq!(enrich_auths, vec!["Bearer proxy-enrichment-tok-s3"]);
+        assert!(enrich_auths.iter().all(|a| !a.contains("caller-outbound-tok")));
+    }
 }

@@ -645,6 +645,8 @@ pub struct GitHubCard {
     pub graphql_mutation: Option<String>,
     pub graphql_operation: Option<String>,
     pub target_summary: Option<String>,
+    /// Resolved repository visibility (`Some(true)` = private, `Some(false)` = public), if known.
+    pub repo_private: Option<bool>,
     pub enrichment_status: String,
 }
 
@@ -981,6 +983,7 @@ pub fn classify_card_base(method: &str, path: &str, body: Option<&[u8]>) -> GitH
         graphql_mutation,
         graphql_operation,
         target_summary,
+        repo_private: None,
         enrichment_status: enrichment_status.to_string(),
     }
 }

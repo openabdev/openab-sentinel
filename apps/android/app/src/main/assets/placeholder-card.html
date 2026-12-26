@@ -107,34 +107,72 @@
   }
 
   body[data-theme="style-b"] .hero-action {
-    font-size: 30px;
+    font-size: 28px;
     font-weight: 800;
-    letter-spacing: -0.025em;
-    line-height: 1.15;
+    letter-spacing: -0.02em;
+    line-height: 1.2;
     margin: 0 0 4px 0;
     color: #fff;
-    text-transform: uppercase;
+    overflow-wrap: anywhere;
   }
   body[data-theme="style-b"] .hero-repo {
     font-size: 13px;
     font-weight: 500;
     color: var(--muted);
+    margin: 0 0 3px 0;
+  }
+  body[data-theme="style-b"] .sg-github-identity {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: #93c5fd;
     margin: 0 0 10px 0;
   }
+  body[data-theme="style-b"] .sg-github-identity.unknown {
+    color: #fcd34d;
+  }
   body[data-theme="style-b"] .card-title {
-    font-size: 19px;
-    font-weight: 700;
+    font-size: 17px;
+    font-weight: 600;
     line-height: 1.3;
-    color: #fff;
-    margin: 0 0 6px 0;
+    color: #e5e7eb;
+    margin: 0 0 8px 0;
   }
   body[data-theme="style-b"] .sg-reason {
     font-size: 13px;
-    color: var(--muted);
+    line-height: 1.4;
+    color: #d1d5db;
     margin: 0 0 10px 0;
-    white-space: nowrap;
+    padding: 6px 10px;
+    border-left: 3px solid rgba(148, 163, 184, 0.55);
+    background: rgba(148, 163, 184, 0.08);
+    border-radius: 0 6px 6px 0;
+  }
+  body[data-theme="style-b"] .sg-reason-label {
+    display: block;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    color: var(--muted);
+    margin-bottom: 2px;
+  }
+  body[data-theme="style-b"] .sg-reason-text {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
     overflow: hidden;
     text-overflow: ellipsis;
+    overflow-wrap: anywhere;
+    font-style: italic;
+  }
+  body[data-theme="style-b"] .sg-reason-missing {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #fcd34d;
+    margin: 0 0 10px 0;
+    padding: 5px 10px;
+    border-left: 3px solid var(--orange);
+    background: rgba(245, 158, 11, 0.12);
+    border-radius: 0 6px 6px 0;
   }
   body[data-theme="style-b"] .sg-scan {
     border-top: 1px solid var(--border);
@@ -476,9 +514,36 @@
     `).join('');
   }
 
-  function riskStatusSentence(risk) {
-    if (risk === 'red') return '命中密集，已升級——核准前須開啟';
-    if (risk === 'orange') return '偵測到敏感項目——建議檢視詳情後決定';
+  function totalScanHits(event) {
+    const raw = event?.scan?.hits || {};
+    return Object.values(raw).reduce((sum, count) => sum + (Number(count) || 0), 0);
+  }
+
+  function riskStatusSentence(event) {
+    const risk = event?.risk;
+    const hits = totalScanHits(event);
+    const actionStr = String(event?.action ?? '');
+    const rawStr = String(event?.raw_action ?? '').toUpperCase();
+    const isDelete = actionStr.startsWith('刪除') || rawStr.startsWith('DELETE ');
+    const isMerge = actionStr.startsWith('合併') || rawStr.includes('/MERGE');
+    if (risk === 'red') {
+      if (hits > 0) return '命中密集，已升級——核准前須開啟';
+      if (isDelete) return '刪除操作屬高風險類別——核准前須開啟';
+      if (isMerge) return '合併操作屬高風險類別——核准前須開啟';
+      return '此操作屬高風險類別——核准前須開啟';
+    }
+    if (risk === 'orange') {
+      if (hits > 0) {
+        return '偵測到敏感項目——建議檢視詳情後決定';
+      }
+      if (isDelete) {
+        return '刪除操作屬敏感類別——建議檢視詳情後決定';
+      }
+      if (isMerge) {
+        return '合併操作屬敏感類別——建議檢視詳情後決定';
+      }
+      return '此操作屬敏感類別——建議檢視詳情後決定';
+    }
     return '未偵測到敏感項目';
   }
 
@@ -512,6 +577,11 @@
       </div>
     `;
 
+    const reasonText = typeof event.reason === 'string' ? event.reason.trim() : '';
+    const reasonHtml = (!reasonText || reasonText === '未提供理由')
+      ? '<div class="sg-reason-missing">未提供理由</div>'
+      : `<div class="sg-reason"><span class="sg-reason-label">理由（agent 自述）</span><span class="sg-reason-text">「${escapeHtml(reasonText)}」</span></div>`;
+
     if (state.theme === 'style-a') {
       // Style A: Title-first layout
       return `
@@ -527,7 +597,7 @@
             <span class="meta-chip">目標：<strong>${escapeHtml(event.target)}</strong></span>
             <span class="meta-chip">呼叫者：<strong>${escapeHtml(event.caller)}</strong></span>
           </div>
-          <div class="reason">${escapeHtml(event.reason)}</div>
+          ${reasonHtml}
           <div class="scan-row">${renderScanBadges(event)}</div>
           <div class="expiry">逾時自動拒絕：${escapeHtml(event.expiryLabel || event.expiry)}</div>
           ${actionsHtml}
@@ -537,8 +607,19 @@
 
     // Default Style B: Official Sentinel Gate (Near Push-style) layout
     const callerSvg = '<svg class="caller-icon" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"></circle><path d="M5 20a7 7 0 0 1 14 0"></path></svg>';
-    const repoVisibility = event.visibility || '公開 repo';
-    const actionHeadline = String(event.action ?? '').toUpperCase();
+    const rawVis = typeof event.visibility === 'string' ? event.visibility.trim().toLowerCase() : '';
+    const repoVisibility =
+      rawVis === 'private' || rawVis === '私人 repo'
+        ? '私人 repo'
+        : (rawVis === 'public' || rawVis === '公開 repo' ? '公開 repo' : '');
+    const repoLine = repoVisibility ? `${event.target} · ${repoVisibility}` : `${event.target}`;
+    const actionHeadline = String(event.action ?? '');
+    const cardTitle = typeof event.title === 'string' ? event.title.trim() : '';
+    const titleHtml = cardTitle ? `<div class="card-title">${escapeHtml(cardTitle)}</div>` : '';
+    const ghLogin = typeof event.github_login === 'string' ? event.github_login.trim() : '';
+    const ghIdentityHtml = ghLogin
+      ? `<div class="sg-github-identity">以 GitHub 身分 ${escapeHtml(ghLogin)} 執行</div>`
+      : '<div class="sg-github-identity unknown">GitHub 身分未知</div>';
     return `
       <article class="card deck-card ${deckClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}">
         ${stampHtml}
@@ -547,16 +628,17 @@
           <span class="caller-row">${callerSvg}<span>${escapeHtml(event.caller)}</span></span>
         </div>
         <div class="hero-action">${escapeHtml(actionHeadline)}</div>
-        <div class="hero-repo">${escapeHtml(event.target)} · ${escapeHtml(repoVisibility)}</div>
-        <div class="card-title">${escapeHtml(event.title)}</div>
-        <div class="sg-reason">理由　${escapeHtml(event.reason)}</div>
+        ${reasonHtml}
+        <div class="hero-repo">${escapeHtml(repoLine)}</div>
+        ${ghIdentityHtml}
+        ${titleHtml}
         <div class="sg-scan">
           <div class="sg-scan-heading">Pattern 掃描</div>
           <ul class="sg-scan-list">${renderScanRows(event)}</ul>
         </div>
         <div class="sg-status ${escapeHtml(event.risk)}">
           <span class="sg-status-dot" aria-hidden="true"></span>
-          <span>${escapeHtml(riskStatusSentence(event.risk))}</span>
+          <span>${escapeHtml(riskStatusSentence(event))}</span>
         </div>
         ${actionsHtml}
       </article>
