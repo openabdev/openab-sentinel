@@ -43,21 +43,45 @@ pub fn extract_sentinel_reason(headers: &HeaderMap) -> Option<String> {
     sanitize_sentinel_reason(raw)
 }
 
-/// Extract and sanitize `X-Sentinel-Reason` from lowercase `(name, bytes)` header pairs.
-pub fn extract_sentinel_reason_from_pairs(headers: &[(String, Vec<u8>)]) -> Option<String> {
-    let (_, value) = headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(SENTINEL_REASON_HEADER))?;
-    let raw = std::str::from_utf8(value).ok()?;
-    sanitize_sentinel_reason(raw)
+/// Returns `true` for every Unicode General Category `Cf` (Format) character as of Unicode
+/// 15.0.0 (170 code points across 21 ranges, generated from Python `unicodedata.category == "Cf"`).
+/// Stripping all `Cf` code points prevents zero-width, bidi, and Unicode Tag smuggling in
+/// untrusted human-facing card text.
+fn is_unicode_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
-/// Sanitize a raw `X-Sentinel-Reason` string: percent-decode UTF-8 if present, strip control
-/// characters/newlines, collapse whitespace, and truncate to [`MAX_REASON_CHARS`] with `…`.
+/// Sanitize a raw `X-Sentinel-Reason` string: percent-decode UTF-8 if present, strip Unicode
+/// format/bidi characters, replace control characters/newlines with spaces, collapse whitespace,
+/// and truncate to [`MAX_REASON_CHARS`] with `…`.
 pub fn sanitize_sentinel_reason(raw: &str) -> Option<String> {
     let decoded = percent_decode_utf8(raw);
     let collapsed: String = decoded
         .chars()
+        .filter(|&c| !is_unicode_format_char(c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let normalized = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -716,6 +740,71 @@ mod tests {
         assert_eq!(extract_sentinel_reason(&headers), None);
         assert_eq!(sanitize_sentinel_reason("   \t\r\n  "), None);
         assert_eq!(MISSING_REASON_LABEL, "未提供理由");
+    }
+
+    #[test]
+    fn sentinel_reason_strips_unicode_format_and_bidi_chars() {
+        let raw = "abc\u{200B}def\u{202E}ghi\u{2066}jkl\u{FEFF}\u{00AD}\u{061C}mno";
+        assert_eq!(sanitize_sentinel_reason(raw).as_deref(), Some("abcdefghijklmno"));
+        // Only format/bidi chars -> None
+        assert_eq!(
+            sanitize_sentinel_reason("\u{200B}\u{202E}\u{FEFF}\u{2069}"),
+            None
+        );
+        // Unicode Tag characters (percent-encoded UTF-8)
+        assert_eq!(
+            sanitize_sentinel_reason("ok%F3%A0%81%94").as_deref(),
+            Some("ok")
+        );
+        assert_eq!(
+            sanitize_sentinel_reason("%F3%A0%81%94%F3%A0%81%A1"),
+            None
+        );
+        // Arabic number/sign format characters U+0600..=U+0605
+        assert_eq!(
+            sanitize_sentinel_reason("a\u{0600}\u{0601}\u{0602}\u{0603}\u{0604}\u{0605}b").as_deref(),
+            Some("ab")
+        );
+        assert_eq!(
+            sanitize_sentinel_reason("\u{0600}\u{0601}\u{0602}\u{0603}\u{0604}\u{0605}"),
+            None
+        );
+    }
+
+    #[test]
+    fn sentinel_reason_malformed_percent_encoding_falls_back_safely() {
+        assert_eq!(sanitize_sentinel_reason("%ZZ").as_deref(), Some("%ZZ"));
+        assert_eq!(sanitize_sentinel_reason("%E").as_deref(), Some("%E"));
+        assert_eq!(sanitize_sentinel_reason("%FF").as_deref(), Some("%FF"));
+        assert_eq!(
+            sanitize_sentinel_reason("ok %ZZ tail").as_deref(),
+            Some("ok %ZZ tail")
+        );
+    }
+
+    #[test]
+    fn sentinel_reason_non_utf8_raw_bytes_returns_none() {
+        let mut headers = HeaderMap::new();
+        let bad = http::HeaderValue::from_bytes(&[0xFF, 0xFE, b'a']).unwrap();
+        headers.insert(SENTINEL_REASON_HEADER, bad);
+        assert_eq!(extract_sentinel_reason(&headers), None);
+    }
+
+    #[test]
+    fn sentinel_reason_duplicate_headers_uses_first_value() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            SENTINEL_REASON_HEADER,
+            "first reason".parse().unwrap(),
+        );
+        headers.append(
+            SENTINEL_REASON_HEADER,
+            "second reason".parse().unwrap(),
+        );
+        assert_eq!(
+            extract_sentinel_reason(&headers).as_deref(),
+            Some("first reason")
+        );
     }
 
     #[test]

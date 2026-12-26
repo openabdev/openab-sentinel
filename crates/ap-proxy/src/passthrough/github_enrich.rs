@@ -209,9 +209,50 @@ pub(super) async fn fetch_repo_private(
     json.get("private").and_then(|v| v.as_bool())
 }
 
-fn github_login_cache() -> &'static Mutex<HashMap<String, String>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+const GITHUB_LOGIN_CACHE_TTL: Duration = Duration::from_secs(300);
+
+struct CachedGithubLogin {
+    login: String,
+    cached_at: std::time::Instant,
+}
+
+fn github_login_cache() -> &'static Mutex<HashMap<String, CachedGithubLogin>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedGithubLogin>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_cached_login(
+    cache: &mut HashMap<String, CachedGithubLogin>,
+    key: &str,
+    now: std::time::Instant,
+    ttl: Duration,
+) -> Option<String> {
+    if let Some(entry) = cache.get(key) {
+        if now.saturating_duration_since(entry.cached_at) < ttl {
+            return Some(entry.login.clone());
+        }
+        cache.remove(key);
+    }
+    None
+}
+
+fn insert_cached_login(
+    cache: &mut HashMap<String, CachedGithubLogin>,
+    key: String,
+    login: String,
+    now: std::time::Instant,
+) {
+    // Bound cache growth defensively.
+    if cache.len() >= 256 {
+        cache.clear();
+    }
+    cache.insert(
+        key,
+        CachedGithubLogin {
+            login,
+            cached_at: now,
+        },
+    );
 }
 
 fn hash_token_hex(token: &[u8]) -> String {
@@ -222,8 +263,8 @@ fn hash_token_hex(token: &[u8]) -> String {
 }
 
 /// Resolve the acting GitHub login for the actual outbound `Authorization` credential via
-/// `GET /user`. Cached in-memory strictly by `sha256(token)` (never stores or logs raw tokens).
-/// Sanitizes strictly via [`crate::card_display::sanitize_github_login`].
+/// `GET /user`. Cached in-memory strictly by `sha256(token)` with a short TTL (never stores or
+/// logs raw tokens). Sanitizes strictly via [`crate::card_display::sanitize_github_login`].
 pub(super) async fn resolve_github_login(
     client: &reqwest::Client,
     route: &Route,
@@ -242,9 +283,10 @@ async fn resolve_github_login_url(
         return None;
     }
     let cache_key = hash_token_hex(outbound_auth);
-    if let Ok(guard) = github_login_cache().lock() {
-        if let Some(cached) = guard.get(&cache_key) {
-            return Some(cached.clone());
+    let now = std::time::Instant::now();
+    if let Ok(mut guard) = github_login_cache().lock() {
+        if let Some(cached) = get_cached_login(&mut guard, &cache_key, now, GITHUB_LOGIN_CACHE_TTL) {
+            return Some(cached);
         }
     }
     let auth_value = http::HeaderValue::from_bytes(outbound_auth).ok()?;
@@ -266,11 +308,7 @@ async fn resolve_github_login_url(
     let raw_login = json.get("login").and_then(|v| v.as_str())?;
     let sanitized = crate::card_display::sanitize_github_login(raw_login)?;
     if let Ok(mut guard) = github_login_cache().lock() {
-        // Bound cache growth defensively.
-        if guard.len() >= 256 {
-            guard.clear();
-        }
-        guard.insert(cache_key, sanitized.clone());
+        insert_cached_login(&mut guard, cache_key, sanitized.clone(), std::time::Instant::now());
     }
     Some(sanitized)
 }
@@ -709,6 +747,29 @@ mod tests {
             resolve_github_login_url(&client, &url, b"Bearer tok-missing-r2").await,
             None
         );
+    }
+
+    #[test]
+    fn github_login_cache_expires_after_ttl() {
+        let mut cache = HashMap::new();
+        let t0 = std::time::Instant::now();
+        let ttl = Duration::from_secs(300);
+        insert_cached_login(
+            &mut cache,
+            "k1".to_string(),
+            "old-login".to_string(),
+            t0,
+        );
+        assert_eq!(
+            get_cached_login(&mut cache, "k1", t0 + Duration::from_secs(299), ttl).as_deref(),
+            Some("old-login")
+        );
+        // At or past TTL the entry expires and is evicted.
+        assert_eq!(
+            get_cached_login(&mut cache, "k1", t0 + Duration::from_secs(300), ttl),
+            None
+        );
+        assert!(!cache.contains_key("k1"));
     }
 
     #[test]

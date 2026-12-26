@@ -128,13 +128,42 @@
     color: #fff;
     margin: 0 0 6px 0;
   }
-  body[data-theme="style-b"] .sg-reason {
+  .sg-reason {
     font-size: 13px;
-    color: var(--muted);
+    line-height: 1.4;
+    color: #d1d5db;
     margin: 0 0 10px 0;
-    white-space: nowrap;
+    padding: 6px 10px;
+    border-left: 3px solid rgba(148, 163, 184, 0.55);
+    background: rgba(148, 163, 184, 0.08);
+    border-radius: 0 6px 6px 0;
+  }
+  .sg-reason-label {
+    display: block;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    color: var(--muted);
+    margin-bottom: 2px;
+  }
+  .sg-reason-text {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
     overflow: hidden;
     text-overflow: ellipsis;
+    overflow-wrap: anywhere;
+    font-style: italic;
+  }
+  .sg-reason-missing {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #fcd34d;
+    margin: 0 0 10px 0;
+    padding: 5px 10px;
+    border-left: 3px solid var(--orange);
+    background: rgba(245, 158, 11, 0.12);
+    border-radius: 0 6px 6px 0;
   }
   body[data-theme="style-b"] .sg-scan {
     border-top: 1px solid var(--border);
@@ -512,6 +541,11 @@
       </div>
     `;
 
+    const reasonText = typeof event.reason === 'string' ? event.reason.trim() : '';
+    const reasonHtml = (!reasonText || reasonText === '未提供理由')
+      ? '<div class="sg-reason-missing">未提供理由</div>'
+      : `<div class="sg-reason"><span class="sg-reason-label">理由（agent 自述）</span><span class="sg-reason-text">「${escapeHtml(reasonText)}」</span></div>`;
+
     if (state.theme === 'style-a') {
       // Style A: Title-first layout
       return `
@@ -527,7 +561,7 @@
             <span class="meta-chip">目標：<strong>${escapeHtml(event.target)}</strong></span>
             <span class="meta-chip">呼叫者：<strong>${escapeHtml(event.caller)}</strong></span>
           </div>
-          <div class="reason">${escapeHtml(event.reason)}</div>
+          ${reasonHtml}
           <div class="scan-row">${renderScanBadges(event)}</div>
           <div class="expiry">逾時自動拒絕：${escapeHtml(event.expiryLabel || event.expiry)}</div>
           ${actionsHtml}
@@ -537,7 +571,12 @@
 
     // Default Style B: Official Sentinel Gate (Near Push-style) layout
     const callerSvg = '<svg class="caller-icon" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"></circle><path d="M5 20a7 7 0 0 1 14 0"></path></svg>';
-    const repoVisibility = event.visibility || '公開 repo';
+    const rawVis = typeof event.visibility === 'string' ? event.visibility.trim().toLowerCase() : '';
+    const repoVisibility =
+      rawVis === 'private' || rawVis === '私人 repo'
+        ? '私人 repo'
+        : (rawVis === 'public' || rawVis === '公開 repo' ? '公開 repo' : '');
+    const repoLine = repoVisibility ? `${event.target} · ${repoVisibility}` : `${event.target}`;
     const actionHeadline = String(event.action ?? '').toUpperCase();
     return `
       <article class="card deck-card ${deckClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}">
@@ -547,9 +586,9 @@
           <span class="caller-row">${callerSvg}<span>${escapeHtml(event.caller)}</span></span>
         </div>
         <div class="hero-action">${escapeHtml(actionHeadline)}</div>
-        <div class="hero-repo">${escapeHtml(event.target)} · ${escapeHtml(repoVisibility)}</div>
+        <div class="hero-repo">${escapeHtml(repoLine)}</div>
         <div class="card-title">${escapeHtml(event.title)}</div>
-        <div class="sg-reason">理由　${escapeHtml(event.reason)}</div>
+        ${reasonHtml}
         <div class="sg-scan">
           <div class="sg-scan-heading">Pattern 掃描</div>
           <ul class="sg-scan-list">${renderScanRows(event)}</ul>

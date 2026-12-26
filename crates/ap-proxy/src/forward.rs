@@ -86,6 +86,14 @@ pub fn outbound_headers(
 ) -> Result<HeaderMap, HeaderBuildError> {
     let mut h = inbound.clone();
     strip_request_headers(&mut h, &route.pass_headers);
+    let sentinel_headers: Vec<HeaderName> = h
+        .keys()
+        .filter(|name| name.as_str().starts_with("x-sentinel-"))
+        .cloned()
+        .collect();
+    for name in sentinel_headers {
+        h.remove(name);
+    }
     h.remove(HOST);
     if let Some(len) = inbound.get(CONTENT_LENGTH) {
         h.insert(CONTENT_LENGTH, len.clone());
@@ -157,7 +165,7 @@ fn matches_pattern(name: &str, pattern: &str) -> bool {
 
 /// Build the outbound headers for a passthrough route (design 3.1, ordered algorithm).
 ///
-/// Removed: the caller-key header, every `x-ap-*` header, `x-sentinel-reason`, hop-by-hop headers, every header named
+/// Removed: the caller-key header, every `x-ap-*` header, every `x-sentinel-*` header, hop-by-hop headers, every header named
 /// by `Connection`, `Expect`, `Host`, the configured front headers, and every `AUTH_HEADERS`
 /// member except `authorization` and the route's `keep_auth_headers`. Everything else is kept,
 /// repeated values included. A declared `Content-Length` is put back, so the upstream request
@@ -176,7 +184,7 @@ pub fn passthrough_headers(inbound: &HeaderMap, route: &Route, pt: &Passthrough)
         let n = name.as_str();
         let drop = n == pt.caller_key_header
             || n.starts_with("x-ap-")
-            || n == crate::card_display::SENTINEL_REASON_HEADER
+            || n.starts_with("x-sentinel-")
             || n == "expect"
             || HOP_HEADERS.contains(&n)
             || nominated.iter().any(|c| c == n)
@@ -393,10 +401,12 @@ paths = ["/"]
                 ("authorization", "Bearer tok"),
                 ("x-sentinel-reason", "Fix CI timeout"),
                 ("X-Sentinel-Reason", "Duplicate reason"),
+                ("x-sentinel-foo", "arbitrary"),
                 ("content-type", "application/json"),
             ],
         );
         assert!(out.get("x-sentinel-reason").is_none());
+        assert!(out.get("x-sentinel-foo").is_none());
         assert_eq!(out.get("authorization").unwrap(), "Bearer tok");
         assert_eq!(out.get("content-type").unwrap(), "application/json");
     }
@@ -561,6 +571,53 @@ paths = ["/"]
         mut rx: tokio::sync::mpsc::Receiver<Result<Bytes, io::Error>>,
     ) -> impl futures_util::Stream<Item = Result<Bytes, io::Error>> {
         futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
+    }
+
+    #[test]
+    fn outbound_headers_strips_x_sentinel_namespace() {
+        let c = load(
+            r#"version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[[identity]]
+name = "m"
+caller_key_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+[[credential]]
+id = "demo-cred"
+source = "file:/dev/null"
+routes = ["demo"]
+[[route]]
+name = "demo"
+host = "api.example.test"
+pass_headers = ["x-custom"]
+[[grant]]
+identity = "m"
+route = "demo"
+credential = "demo-cred"
+methods = ["GET"]
+paths = ["/"]
+"#,
+        )
+        .expect("valid swap config");
+        let mut inbound = HeaderMap::new();
+        inbound.insert(
+            HeaderName::from_static("x-sentinel-reason"),
+            HeaderValue::from_static("demo-reason"),
+        );
+        inbound.insert(
+            HeaderName::from_static("x-sentinel-foo"),
+            HeaderValue::from_static("bar"),
+        );
+        inbound.insert(
+            HeaderName::from_static("x-custom"),
+            HeaderValue::from_static("kept"),
+        );
+        let secret = SecretBytes::new(b"tok-demo".to_vec());
+        let out = outbound_headers(&inbound, &c.routes[0], &secret).expect("headers built");
+        assert!(out.get("x-sentinel-reason").is_none());
+        assert!(out.get("x-sentinel-foo").is_none());
+        assert_eq!(out.get("x-custom").unwrap(), "kept");
+        assert!(out.get("authorization").is_some());
     }
 
     #[test]
