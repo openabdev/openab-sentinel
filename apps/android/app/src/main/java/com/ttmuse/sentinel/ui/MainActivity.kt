@@ -1,7 +1,10 @@
 package com.ttmuse.sentinel.ui
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.os.Build
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
@@ -17,6 +20,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -52,6 +57,11 @@ import com.ttmuse.sentinel.model.ThemeID
 import com.ttmuse.sentinel.net.EventFeedSocket
 import com.ttmuse.sentinel.net.OkHttpFeedTransport
 import com.ttmuse.sentinel.net.OkHttpTransport
+import com.ttmuse.sentinel.push.AppVisibility
+import com.ttmuse.sentinel.push.ApprovalNotifier
+import com.ttmuse.sentinel.push.FcmRegistration
+import com.ttmuse.sentinel.push.NewCardHaptics
+import com.ttmuse.sentinel.push.NewCardTracker
 import com.ttmuse.sentinel.store.ExpiryPolicy
 import com.ttmuse.sentinel.store.LiveFeedState
 import com.ttmuse.sentinel.store.ProfileStore
@@ -79,6 +89,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var demoSession = DemoSession()
     private val liveFeedState = LiveFeedState()
+    private val newCardTracker = NewCardTracker()
     private var catchUpJob: Job? = null
     private var resyncJob: Job? = null
     private var expiryTickerJob: Job? = null
@@ -128,6 +139,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             store.demoModeEnabled = true
         }
 
+        ApprovalNotifier.ensureChannel(this)
+        requestNotificationPermissionIfNeeded()
         buildLayout()
         configureWebView()
         refreshMode()
@@ -135,14 +148,63 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     override fun onStart() {
         super.onStart()
+        AppVisibility.isInForeground = true
+        AppVisibility.onForegroundWakeup = { runOnUiThread { requestGentleRefresh() } }
+        FcmRegistration.syncTokenIfAvailable(this, store, sessionRouter.activePairingClient(), scope)
         pruneExpiredEventsIfNeeded()
         ensureExpiryTicker()
     }
 
     override fun onStop() {
+        AppVisibility.isInForeground = false
+        AppVisibility.onForegroundWakeup = null
         expiryTickerJob?.cancel()
         expiryTickerJob = null
         super.onStop()
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    REQ_POST_NOTIFICATIONS
+                )
+            }
+        }
+    }
+
+    private fun requestGentleRefresh() {
+        if (store.demoModeEnabled) return
+        val profile = store.getActiveProfile() ?: return
+        if (!profile.isPaired) return
+        val sessionEpoch = liveFeedState.currentEpoch
+        val snapshotStartSeq = liveFeedState.markSnapshotStart()
+        resyncJob?.cancel()
+        resyncJob = scope.launch(Dispatchers.IO) {
+            runCatching {
+                sessionRouter.activeGateClient()
+                    .listEventsSnapshot(profile.endpoint, since = null, status = EventStatus.PENDING)
+            }.onSuccess { snap ->
+                withContext(Dispatchers.Main) {
+                    reconcileSnapshot(
+                        snapshot = snap.events,
+                        endpoint = profile.endpoint,
+                        sessionEpoch = sessionEpoch,
+                        snapshotStartSeq = snapshotStartSeq,
+                        latestCursor = snap.latestCursor,
+                        instanceId = snap.instanceId
+                    )
+                }
+            }.onFailure { err ->
+                Log.w("SentinelFCM", "Foreground wake-up refresh failed", err)
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -323,6 +385,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             return
         }
 
+        newCardTracker.reset()
         val sessionEpoch = liveFeedState.resetFor(profile.endpoint, profile.lastInstanceId)
         val existingKey = keyStoreForProfile(profile).peekExistingKeyInfo()
         val keyMissing = existingKey == null || existingKey.keyId != profile.keyId
@@ -443,6 +506,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             eventSocket?.updateCursor(cursor)
         }
         if (accepted) {
+            val newPending = newCardTracker.onLiveEvents(incoming)
+            if (newPending.isNotEmpty() && AppVisibility.isInForeground) {
+                NewCardHaptics.pulseNewCard(this)
+            }
             pushStateToWebView()
             ensureExpiryTicker()
         }
@@ -479,6 +546,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             }
         )
         if (accepted) {
+            newCardTracker.seedFromSnapshot(snapshot)
             pushStateToWebView()
             ensureExpiryTicker()
         }
@@ -769,6 +837,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                         Toast.LENGTH_LONG
                     ).show()
                     refreshMode()
+                    FcmRegistration.syncTokenIfAvailable(this@MainActivity, store, activePairing, scope)
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -833,5 +902,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         demoSession.reset()
         pushStateToWebView()
         Toast.makeText(this, "Demo events reset", Toast.LENGTH_SHORT).show()
+    }
+
+    companion object {
+        private const val REQ_POST_NOTIFICATIONS = 2240
     }
 }

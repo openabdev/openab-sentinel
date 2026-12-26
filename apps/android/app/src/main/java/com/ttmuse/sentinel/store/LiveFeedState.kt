@@ -311,6 +311,7 @@ fun unpairSafely(
     val profile = store.getProfile(endpoint)
         ?: return UnpairResult.Success(endpoint)
     if (!profile.deviceId.isNullOrBlank()) {
+        runCatching { pairingClient.clearFcmToken(profile.endpoint, profile.deviceId) }
         try {
             pairingClient.revokeDevice(profile.endpoint, profile.deviceId)
         } catch (e: Throwable) {

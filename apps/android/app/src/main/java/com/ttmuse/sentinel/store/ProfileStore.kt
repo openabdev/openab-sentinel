@@ -64,6 +64,7 @@ class ProfileStore(
         private const val KEY_BIOMETRIC_POLICY = "biometric_policy"
         private const val KEY_APP_ICON = "app_icon_choice"
         private const val KEY_DEMO_MODE = "demo_mode_enabled"
+        private const val KEY_FCM_TOKEN = "fcm_token"
 
         fun fromContext(context: Context): ProfileStore = ProfileStore(
             prefs = SharedPreferencesStore(context.getSharedPreferences(PREFS_REAL, Context.MODE_PRIVATE)),
@@ -94,6 +95,10 @@ class ProfileStore(
     var activeEndpoint: String?
         get() = prefs.getString(KEY_ACTIVE_ENDPOINT)
         set(value) = prefs.putString(KEY_ACTIVE_ENDPOINT, value)
+
+    var fcmToken: String?
+        get() = prefs.getString(KEY_FCM_TOKEN)
+        set(value) = prefs.putString(KEY_FCM_TOKEN, value)
 
     fun listProfiles(): List<EndpointProfile> {
         val raw = prefs.getString(KEY_PROFILES) ?: return emptyList()

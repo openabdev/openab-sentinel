@@ -1,3 +1,6 @@
 target/
 __pycache__/
 *.pyc
+
+# Firebase credentials (never commit)
+google-services.json
