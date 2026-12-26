@@ -845,6 +845,7 @@ impl GateStore {
             resolved_at: None,
             visibility: input.visibility,
             raw_action: input.raw_action,
+            github_login: input.github_login,
         };
         guard.event_cursors.insert(event.id.clone(), cursor);
         guard.events.insert(cursor, event.clone());

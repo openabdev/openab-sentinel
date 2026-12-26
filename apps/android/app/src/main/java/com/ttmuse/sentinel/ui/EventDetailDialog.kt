@@ -78,6 +78,8 @@ object EventDetailDialog {
         }
 
         root.addView(metaLine(context, "Caller", event.caller))
+        val ghIdentity = event.githubLogin?.trim()?.takeIf { it.isNotEmpty() } ?: "GitHub 身分未知"
+        root.addView(metaLine(context, "GitHub", ghIdentity))
         root.addView(metaLine(context, "Target", event.target))
         if (visibilityLabel != null) {
             root.addView(metaLine(context, "Visibility", visibilityLabel))

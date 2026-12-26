@@ -119,7 +119,16 @@
     font-size: 13px;
     font-weight: 500;
     color: var(--muted);
+    margin: 0 0 3px 0;
+  }
+  body[data-theme="style-b"] .sg-github-identity {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: #93c5fd;
     margin: 0 0 10px 0;
+  }
+  body[data-theme="style-b"] .sg-github-identity.unknown {
+    color: #fcd34d;
   }
   body[data-theme="style-b"] .card-title {
     font-size: 17px;
@@ -505,9 +514,28 @@
     `).join('');
   }
 
-  function riskStatusSentence(risk) {
+  function totalScanHits(event) {
+    const raw = event?.scan?.hits || {};
+    return Object.values(raw).reduce((sum, count) => sum + (Number(count) || 0), 0);
+  }
+
+  function riskStatusSentence(event) {
+    const risk = event?.risk;
     if (risk === 'red') return '命中密集，已升級——核准前須開啟';
-    if (risk === 'orange') return '偵測到敏感項目——建議檢視詳情後決定';
+    if (risk === 'orange') {
+      if (totalScanHits(event) > 0) {
+        return '偵測到敏感項目——建議檢視詳情後決定';
+      }
+      const actionStr = String(event?.action ?? '');
+      const rawStr = String(event?.raw_action ?? '').toUpperCase();
+      if (actionStr.startsWith('刪除') || rawStr.startsWith('DELETE ')) {
+        return '刪除操作屬敏感類別——建議檢視詳情後決定';
+      }
+      if (actionStr.startsWith('合併') || rawStr.includes('/MERGE')) {
+        return '合併操作屬敏感類別——建議檢視詳情後決定';
+      }
+      return '此操作屬敏感類別——建議檢視詳情後決定';
+    }
     return '未偵測到敏感項目';
   }
 
@@ -579,6 +607,10 @@
     const reasonHtml = (!reasonText || reasonText === '未提供理由')
       ? '<div class="sg-reason-missing">未提供理由</div>'
       : `<div class="sg-reason"><span class="sg-reason-label">理由（agent 自述）</span><span class="sg-reason-text">「${escapeHtml(reasonText)}」</span></div>`;
+    const ghLogin = typeof event.github_login === 'string' ? event.github_login.trim() : '';
+    const ghIdentityHtml = ghLogin
+      ? `<div class="sg-github-identity">以 GitHub 身分 ${escapeHtml(ghLogin)} 執行</div>`
+      : '<div class="sg-github-identity unknown">GitHub 身分未知</div>';
     return `
       <article class="card deck-card ${deckClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}">
         ${stampHtml}
@@ -589,6 +621,7 @@
         <div class="hero-action">${escapeHtml(actionHeadline)}</div>
         ${reasonHtml}
         <div class="hero-repo">${escapeHtml(repoLine)}</div>
+        ${ghIdentityHtml}
         ${titleHtml}
         <div class="sg-scan">
           <div class="sg-scan-heading">Pattern 掃描</div>
@@ -596,7 +629,7 @@
         </div>
         <div class="sg-status ${escapeHtml(event.risk)}">
           <span class="sg-status-dot" aria-hidden="true"></span>
-          <span>${escapeHtml(riskStatusSentence(event.risk))}</span>
+          <span>${escapeHtml(riskStatusSentence(event))}</span>
         </div>
         ${actionsHtml}
       </article>

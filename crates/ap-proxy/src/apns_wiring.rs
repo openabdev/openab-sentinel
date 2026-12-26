@@ -522,6 +522,7 @@ impl ApnsDaemonState {
             "policy_hold".to_string(),
             None,
             None,
+            None,
             hold_ttl,
             now,
         )
@@ -543,6 +544,7 @@ impl ApnsDaemonState {
         reason: String,
         visibility: Option<String>,
         raw_action: Option<String>,
+        github_login: Option<String>,
         hold_ttl: Duration,
         now: OffsetDateTime,
     ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
@@ -563,6 +565,7 @@ impl ApnsDaemonState {
             expiry: format_rfc3339(now + ttl),
             visibility,
             raw_action,
+            github_login,
         };
         // Register before publishing so a decision arriving immediately after
         // `publish_event_atomic` commits cannot hit `UnknownEvent` (issue #171).
@@ -978,6 +981,7 @@ mod tests {
             expiry: format_rfc3339(now + time::Duration::minutes(5)),
             visibility: None,
             raw_action: None,
+            github_login: None,
         }
     }
 
@@ -1950,6 +1954,7 @@ decision = "hold"
             resolved_at: Some(format_rfc3339(now)),
             visibility: None,
             raw_action: None,
+            github_login: None,
         };
         let res = state
             .apply_gate_event(&unknown_event, &table, &policy, now)
@@ -2023,6 +2028,7 @@ decision = "hold"
             resolved_at: Some(format_rfc3339(now)),
             visibility: None,
             raw_action: None,
+            github_login: None,
         };
         let mal_res = state
             .apply_gate_event(&malformed_event, &table, &policy, now)

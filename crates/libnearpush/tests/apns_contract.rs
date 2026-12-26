@@ -126,6 +126,7 @@ fn sample_event(id: &str, now: OffsetDateTime) -> PublishEventInput {
         expiry: format_rfc3339(now + time::Duration::minutes(10)),
         visibility: None,
         raw_action: None,
+        github_login: None,
     }
 }
 

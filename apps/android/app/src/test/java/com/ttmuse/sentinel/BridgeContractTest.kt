@@ -105,16 +105,19 @@ class BridgeContractTest {
                   "expiry": "2026-12-26T12:00:00Z",
                   "status": "pending",
                   "visibility": "private",
-                  "raw_action": "PUT /repos/org/demo-private/pulls/42/merge"
+                  "raw_action": "PUT /repos/org/demo-private/pulls/42/merge",
+                  "github_login": "demo-bot-login"
                 }
                 """.trimIndent()
             )
         )
         assertEquals("private", withMeta.visibility)
         assertEquals("PUT /repos/org/demo-private/pulls/42/merge", withMeta.rawAction)
+        assertEquals("demo-bot-login", withMeta.githubLogin)
         val spaWith = withMeta.toSpaJson()
         assertEquals("private", spaWith.getString("visibility"))
         assertEquals("PUT /repos/org/demo-private/pulls/42/merge", spaWith.getString("raw_action"))
+        assertEquals("demo-bot-login", spaWith.getString("github_login"))
 
         val withoutMeta = com.ttmuse.sentinel.model.GateEvent.fromJson(
             org.json.JSONObject(
@@ -135,8 +138,10 @@ class BridgeContractTest {
         )
         assertEquals(null, withoutMeta.visibility)
         assertEquals(null, withoutMeta.rawAction)
+        assertEquals(null, withoutMeta.githubLogin)
         val spaWithout = withoutMeta.toSpaJson()
         assertFalse(spaWithout.has("visibility"))
         assertFalse(spaWithout.has("raw_action"))
+        assertFalse(spaWithout.has("github_login"))
     }
 }

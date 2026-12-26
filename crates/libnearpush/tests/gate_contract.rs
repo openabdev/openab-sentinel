@@ -129,6 +129,7 @@ fn sample_event_input(id: &str, expiry: OffsetDateTime, risk: RiskLevel) -> Publ
         expiry: format_rfc3339(expiry),
         visibility: None,
         raw_action: None,
+        github_login: None,
     }
 }
 

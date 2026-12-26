@@ -172,6 +172,7 @@ fn announce(
             reason_text,
             display.visibility,
             Some(display.raw_action),
+            None,
             hold_ttl,
             now,
         ) {
