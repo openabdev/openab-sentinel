@@ -1298,8 +1298,8 @@ impl Config {
         }
         let mut identity_names = HashSet::new();
         let mut caller_keys = HashSet::new();
-        let mut auth_hashes = HashSet::new();
-        for i in &self.identities {
+        let mut auth_hashes: HashMap<&str, usize> = HashMap::new();
+        for (ii, i) in self.identities.iter().enumerate() {
             if !valid_identity_name(&i.name) {
                 return Err(invalid(format!("identity name {:?} is invalid", i.name)));
             }
@@ -1333,7 +1333,7 @@ impl Config {
                         i.name
                     )));
                 }
-                if !auth_hashes.insert(auth_hash.as_str()) {
+                if auth_hashes.insert(auth_hash.as_str(), ii).is_some() {
                     return Err(invalid(format!(
                         "duplicate authorization_sha256 for identity {:?}",
                         i.name
@@ -1599,7 +1599,7 @@ impl Config {
                     .to_string(),
             ));
         }
-        for t in &self.token_identities {
+        for (ti, t) in self.token_identities.iter().enumerate() {
             if !valid_identity_name(&t.name) || !identity_names.insert(t.name.as_str()) {
                 return Err(invalid(format!(
                     "token identity name {:?} is invalid or already used",
@@ -1610,6 +1610,11 @@ impl Config {
                 return Err(invalid(format!(
                     "token identity {:?}: token_sha256 must be 64 lowercase hex characters, unique",
                     t.name
+                )));
+            }
+            if let Some(ii) = auth_hashes.get(t.token_sha256.as_str()) {
+                return Err(invalid(format!(
+                    "token_identity[{ti}].token_sha256 collides with identity[{ii}].authorization_sha256"
                 )));
             }
             if day_after_secs(&t.expires).is_none() {
@@ -2824,6 +2829,52 @@ paths = ["/api/v10/channels/", "/api/v10/users/@me"]
     fn token_sha256_must_be_64_lowercase_hex() {
         let text = pilot_text().replace(&"ab".repeat(32), "AB");
         expect_invalid(&text, "token_sha256 must be 64 lowercase hex");
+    }
+
+    #[test]
+    fn token_sha256_cannot_collide_with_identity_authorization_sha256() {
+        let shared = "ab".repeat(32);
+        let distinct = "cd".repeat(32);
+
+        // Collision between [[identity]].authorization_sha256 and [[token_identity]].token_sha256.
+        let colliding = format!(
+            "{}\n[[identity]]\nname = \"auth-caller\"\nauthorization_sha256 = \"{shared}\"\n",
+            pilot_text()
+        );
+        let err = load(&colliding).unwrap_err().to_string();
+        assert!(
+            err.contains("token_identity[0].token_sha256")
+                && err.contains("identity[1].authorization_sha256"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !err.contains(&shared),
+            "error must not echo hash value: {err}"
+        );
+
+        // Regression: even when token_identity.name equals the hash itself, the error must not
+        // echo the hash value (uses numeric indices only).
+        let name_is_hash = format!(
+            "{}\n[[identity]]\nname = \"auth-caller\"\nauthorization_sha256 = \"{shared}\"\n",
+            pilot_text().replace("pilot-b", &shared)
+        );
+        let err = load(&name_is_hash).unwrap_err().to_string();
+        assert!(
+            err.contains("token_identity[0].token_sha256")
+                && err.contains("identity[1].authorization_sha256"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !err.contains(&shared),
+            "error must not echo hash value when name equals hash: {err}"
+        );
+
+        // Distinct hashes across both tables pass validation.
+        let ok = format!(
+            "{}\n[[identity]]\nname = \"auth-caller\"\nauthorization_sha256 = \"{distinct}\"\n",
+            pilot_text()
+        );
+        assert!(load(&ok).is_ok());
     }
 
     #[test]
