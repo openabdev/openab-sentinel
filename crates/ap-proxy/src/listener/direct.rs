@@ -76,7 +76,7 @@ const WS_MAX_LIFETIME: Duration = Duration::from_secs(3600);
 struct PermitIo<S> {
     inner: S,
     _permit: Option<OwnedSemaphorePermit>,
-    stop: Pin<Box<dyn Future<Output = ()> + Send>>,
+    stop: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for PermitIo<S> {
@@ -85,7 +85,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for PermitIo<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.stop.as_mut().poll(cx).is_ready() {
+        let Some(stop) = self.stop.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        if stop.as_mut().poll(cx).is_ready() {
+            self.stop = None;
             return Poll::Ready(Ok(()));
         }
         Pin::new(&mut self.inner).poll_read(cx, buf)
@@ -516,7 +520,7 @@ async fn handle_accepted_stream_with_permit(
     let guarded_stream = PermitIo {
         inner: tls_stream,
         _permit: permit,
-        stop,
+        stop: Some(stop),
     };
     let _ = RawHeadGate::serve_one_http1_with_upgrades(guarded_stream, raw_limits, svc).await;
 }
@@ -2577,5 +2581,56 @@ decision = "hold"
             "connection must serve at most one non-101 response"
         );
         let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+    }
+
+    #[tokio::test]
+    async fn permit_io_poll_read_does_not_repoll_completed_stop_future() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+
+        struct CountingStop<F> {
+            inner: F,
+            polls: Arc<AtomicUsize>,
+        }
+
+        impl<F: Future<Output = ()> + Unpin> Future for CountingStop<F> {
+            type Output = ();
+
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                Pin::new(&mut self.inner).poll(cx)
+            }
+        }
+
+        let (_peer, inner) = tokio::io::duplex(64);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let stop_fut = Box::pin(async move {
+            let _ = stop_rx.await;
+        });
+        let mut io = PermitIo {
+            inner,
+            _permit: None,
+            stop: Some(Box::pin(CountingStop {
+                inner: stop_fut,
+                polls: Arc::clone(&polls),
+            })),
+        };
+
+        let _ = stop_tx.send(());
+        let mut buf = [0u8; 16];
+
+        // First read after stop resolves returns synthetic EOF and drops the stop future.
+        let n1 = io.read(&mut buf).await.unwrap();
+        assert_eq!(n1, 0);
+        let polls_after_stop = polls.load(Ordering::SeqCst);
+        assert_eq!(polls_after_stop, 1);
+
+        // Subsequent reads must keep returning Ok(0) without panicking or re-polling.
+        let n2 = io.read(&mut buf).await.unwrap();
+        let n3 = io.read(&mut buf).await.unwrap();
+        assert_eq!(n2, 0);
+        assert_eq!(n3, 0);
+        assert_eq!(polls.load(Ordering::SeqCst), polls_after_stop);
     }
 }
