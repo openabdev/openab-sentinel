@@ -452,6 +452,13 @@ private struct EventDetailStubView: View {
     @ObservedObject var appState: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var isSigning = false
+    @State private var isExpired: Bool
+
+    init(event: GateEvent, appState: AppState) {
+        self.event = event
+        self.appState = appState
+        self._isExpired = State(initialValue: event.isExpired(at: appState.nowProvider()))
+    }
 
     var body: some View {
         ZStack {
@@ -474,6 +481,22 @@ private struct EventDetailStubView: View {
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                         .accessibilityIdentifier("detailCloseButton")
+                }
+
+                if isExpired {
+                    HStack(spacing: 8) {
+                        Image(systemName: "clock.badge.exclamationmark")
+                            .foregroundStyle(.red)
+                        Text(GateEvent.expiredMessage)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.red)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity)
+                    .background(Color.red.opacity(0.14))
+                    .accessibilityIdentifier("detailExpiredBanner")
                 }
 
                 List {
@@ -538,13 +561,20 @@ private struct EventDetailStubView: View {
             .safeAreaInset(edge: .bottom) {
                 HStack(spacing: 12) {
                     Button {
+                        if isExpired || event.isExpired(at: appState.nowProvider()) {
+                            isExpired = true
+                            appState.discardExpiredEvent(eventId: event.id, showBanner: false)
+                            return
+                        }
                         Task {
                             isSigning = true
                             await appState.signDecision(
                                 request: SignDecisionRequest(eventId: event.id, decision: .approve)
                             )
                             isSigning = false
-                            if !appState.events.contains(where: { $0.id == event.id }) {
+                            if event.isExpired(at: appState.nowProvider()) {
+                                isExpired = true
+                            } else if !appState.events.contains(where: { $0.id == event.id }) {
                                 dismiss()
                             }
                         }
@@ -557,16 +587,23 @@ private struct EventDetailStubView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.green)
                     .accessibilityIdentifier("detailApproveButton")
-                    .disabled(isSigning)
+                    .disabled(isSigning || isExpired)
 
                     Button {
+                        if isExpired || event.isExpired(at: appState.nowProvider()) {
+                            isExpired = true
+                            appState.discardExpiredEvent(eventId: event.id, showBanner: false)
+                            return
+                        }
                         Task {
                             isSigning = true
                             await appState.signDecision(
                                 request: SignDecisionRequest(eventId: event.id, decision: .deny)
                             )
                             isSigning = false
-                            if !appState.events.contains(where: { $0.id == event.id }) {
+                            if event.isExpired(at: appState.nowProvider()) {
+                                isExpired = true
+                            } else if !appState.events.contains(where: { $0.id == event.id }) {
                                 dismiss()
                             }
                         }
@@ -579,7 +616,7 @@ private struct EventDetailStubView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
                     .accessibilityIdentifier("detailRejectButton")
-                    .disabled(isSigning)
+                    .disabled(isSigning || isExpired)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
@@ -592,6 +629,22 @@ private struct EventDetailStubView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .task(id: event.id) {
+            if event.isExpired(at: appState.nowProvider()) {
+                isExpired = true
+                appState.discardExpiredEvent(eventId: event.id, showBanner: false)
+                return
+            }
+            while !Task.isCancelled && !isExpired {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled else { break }
+                if event.isExpired(at: appState.nowProvider()) {
+                    isExpired = true
+                    appState.discardExpiredEvent(eventId: event.id, showBanner: false)
+                    break
+                }
+            }
+        }
     }
 }
 

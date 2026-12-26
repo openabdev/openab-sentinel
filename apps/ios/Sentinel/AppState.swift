@@ -156,6 +156,8 @@ final class AppState: ObservableObject {
     private var profileGeneration: UInt64 = 0
     private var simulatedCounter = 1
     private var bannerDismissTask: Task<Void, Never>?
+    private var expiryTickerTask: Task<Void, Never>?
+    var nowProvider: () -> Date = { Date() }
     let liveFeedState = LiveFeedState()
     private(set) var eventSocket: EventFeedSocket?
     private var eventSocketEndpoint: String?
@@ -949,9 +951,14 @@ final class AppState: ObservableObject {
         let capturedGeneration = profileGeneration
         let capturedSigner = activeSigningService
         let capturedQueue = activeDecisionQueue
-        let eventRisk = events.first(where: { $0.id == request.eventId })?.risk
-            ?? (selectedEventForDetail?.id == request.eventId ? selectedEventForDetail?.risk : nil)
-            ?? .red // Fail-closed: unknown event risk defaults to high.
+        let matchingEvent = events.first(where: { $0.id == request.eventId })
+            ?? (selectedEventForDetail?.id == request.eventId ? selectedEventForDetail : nil)
+        // Expired cards are void and inert: discard locally with zero signing/network effect (#220).
+        if let matchingEvent, matchingEvent.isExpired(at: nowProvider()) {
+            discardExpiredEvent(eventId: request.eventId)
+            return
+        }
+        let eventRisk = matchingEvent?.risk ?? .red // Fail-closed: unknown event risk defaults to high.
         // Owner rule (openabdev/openab-sentinel#130): Face ID policy only governs approve; deny never runs Face ID.
         let requiresFaceID = (request.decision == .approve) && faceIDPolicy.requiresFaceID(for: eventRisk)
         do {
@@ -961,17 +968,94 @@ final class AppState: ObservableObject {
                 requireOwnerPresence: requiresFaceID
             )
             guard profileGeneration == capturedGeneration else { return }
+            if let matchingEvent, matchingEvent.isExpired(at: nowProvider()) {
+                discardExpiredEvent(eventId: request.eventId)
+                return
+            }
             try capturedQueue.enqueue(signed)
             decisionHistory.insert(signed, at: 0)
             liveFeedState.removeEvent(eventId: request.eventId)
             events.removeAll { $0.id == request.eventId }
+            ensureExpiryTicker()
             let decisionLabel = request.decision == .approve ? "准" : "駁"
             setStatusBanner("已記錄「\(decisionLabel)」\(request.eventId)（\(signed.authMethodLabel) · \(signed.keySource.displayLabel)）", isError: false)
         } catch {
             guard profileGeneration == capturedGeneration else { return }
-            cardRenderRevision &+= 1
-            setStatusBanner("簽署取消或失敗：\(error.localizedDescription)", isError: true)
+            handleDecisionSubmissionError(error, eventId: request.eventId)
         }
+    }
+
+    /// Locally discards an expired card without recording a deny decision or hitting the network.
+    func discardExpiredEvent(eventId: String, showBanner: Bool = true) {
+        if !isDemoMode {
+            liveFeedState.discardExpiredEvent(eventId: eventId)
+        }
+        events.removeAll { $0.id == eventId }
+        cardRenderRevision &+= 1
+        ensureExpiryTicker()
+        if showBanner {
+            setStatusBanner(GateEvent.expiredMessage, isError: true)
+        }
+    }
+
+    /// Handles errors thrown during decision signing or submission.
+    /// When the server responds `410` / `event_expired`, retires the card locally and displays
+    /// the explicit expired message instead of a generic failure banner (#220).
+    func handleDecisionSubmissionError(_ error: Error, eventId: String) {
+        if let pairingError = error as? PairingError, pairingError.isEventExpiredError {
+            discardExpiredEvent(eventId: eventId, showBanner: true)
+            return
+        }
+        cardRenderRevision &+= 1
+        setStatusBanner("簽署取消或失敗：\(error.localizedDescription)", isError: true)
+    }
+
+    /// Proactively prunes any expired hold cards from `liveFeedState` and `events`.
+    /// Never writes a deny record to `decisionHistory`.
+    @discardableResult
+    func pruneExpiredEvents(now: Date? = nil) -> [GateEvent] {
+        let effectiveNow = now ?? nowProvider()
+        var pruned: [GateEvent] = []
+        if !isDemoMode {
+            pruned.append(contentsOf: liveFeedState.pruneExpired(now: effectiveNow))
+        }
+        let expiredInDeck = events.filter { $0.isExpired(at: effectiveNow) }
+        if !expiredInDeck.isEmpty {
+            let expiredIds = Set(expiredInDeck.map(\.id))
+            if !isDemoMode {
+                for id in expiredIds {
+                    liveFeedState.discardExpiredEvent(eventId: id)
+                }
+            }
+            events.removeAll { expiredIds.contains($0.id) }
+            let existingIds = Set(pruned.map(\.id))
+            pruned.append(contentsOf: expiredInDeck.filter { !existingIds.contains($0.id) })
+            cardRenderRevision &+= 1
+        }
+        ensureExpiryTicker()
+        return pruned
+    }
+
+    func ensureExpiryTicker() {
+        guard !events.isEmpty else {
+            expiryTickerTask?.cancel()
+            expiryTickerTask = nil
+            return
+        }
+        guard expiryTickerTask == nil else { return }
+        expiryTickerTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled, !self.events.isEmpty {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled else { break }
+                _ = self.pruneExpiredEvents()
+            }
+            self?.expiryTickerTask = nil
+        }
+    }
+
+    private func stopExpiryTicker() {
+        expiryTickerTask?.cancel()
+        expiryTickerTask = nil
     }
 
     /// Requests APNs permission and registration without blocking or failing foreground usage.
@@ -999,8 +1083,11 @@ final class AppState: ObservableObject {
     func handleScenePhaseChanged(_ phase: ScenePhase) {
         switch phase {
         case .active:
+            _ = pruneExpiredEvents()
+            ensureExpiryTicker()
             handleSceneDidBecomeActive()
         case .background:
+            stopExpiryTicker()
             disconnectEventFeed()
         case .inactive:
             break
@@ -1150,6 +1237,7 @@ final class AppState: ObservableObject {
         )
         if accepted {
             events = liveFeedState.currentEvents
+            ensureExpiryTicker()
         }
     }
 
@@ -1193,6 +1281,7 @@ final class AppState: ObservableObject {
             )
             guard accepted else { return .noData }
             events = liveFeedState.currentEvents
+            ensureExpiryTicker()
             let fetchedIds = Set(events.map(\.id))
             let hasNewData = fetchedIds != previousIds
             return hasNewData ? .newData : .noData
@@ -1221,7 +1310,7 @@ final class AppState: ObservableObject {
                 bodyRef: "stub://events/\(id)/body",
                 scan: .init(),
                 risk: .red, // Fail-closed: unknown event IDs default to high risk.
-                expiry: Date()
+                expiry: nowProvider().addingTimeInterval(3600)
             )
         }
     }

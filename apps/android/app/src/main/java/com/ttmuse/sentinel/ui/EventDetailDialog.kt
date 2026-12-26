@@ -4,7 +4,10 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
+import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -16,6 +19,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.ttmuse.sentinel.model.DecisionKind
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
+import com.ttmuse.sentinel.store.ExpiryPolicy
 
 /**
  * Native event detail sheet.
@@ -27,7 +31,8 @@ object EventDetailDialog {
         context: Context,
         event: GateEvent,
         isDemo: Boolean,
-        onDecision: (DecisionKind) -> Unit
+        onDecision: (DecisionKind) -> Unit,
+        onExpired: (() -> Unit)? = null
     ) {
         val pad = (16 * context.resources.displayMetrics.density).toInt()
         val smallPad = (8 * context.resources.displayMetrics.density).toInt()
@@ -125,6 +130,18 @@ object EventDetailDialog {
             .setView(scroll)
             .create()
 
+        val expiredBanner = TextView(context).apply {
+            text = ExpiryPolicy.MESSAGE_EXPIRED
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#FCA5A5"))
+            setBackgroundColor(Color.parseColor("#3F1D1D"))
+            gravity = Gravity.CENTER
+            setPadding(pad, smallPad, pad, smallPad)
+            visibility = View.GONE
+        }
+        root.addView(expiredBanner)
+
         // Pure universal symbols ONLY: ✗ / ✓ (no text labels, all locales)
         val buttonRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -132,7 +149,24 @@ object EventDetailDialog {
             setPadding(0, pad, 0, 0)
         }
 
-        val denyBtn = Button(context).apply {
+        var markedExpired = false
+        lateinit var denyBtn: Button
+        lateinit var approveBtn: Button
+
+        fun markExpiredInert(notifyCallback: Boolean) {
+            if (markedExpired) return
+            markedExpired = true
+            expiredBanner.visibility = View.VISIBLE
+            denyBtn.isEnabled = false
+            denyBtn.alpha = 0.4f
+            approveBtn.isEnabled = false
+            approveBtn.alpha = 0.4f
+            if (notifyCallback) {
+                onExpired?.invoke()
+            }
+        }
+
+        denyBtn = Button(context).apply {
             text = "✗"
             textSize = 24f
             setTextColor(Color.WHITE)
@@ -142,12 +176,17 @@ object EventDetailDialog {
                 cornerRadius = 24f
             }
             setOnClickListener {
+                if (markedExpired || event.isExpired()) {
+                    markExpiredInert(notifyCallback = true)
+                    dialog.dismiss()
+                    return@setOnClickListener
+                }
                 dialog.dismiss()
                 onDecision(DecisionKind.DENY)
             }
         }
 
-        val approveBtn = Button(context).apply {
+        approveBtn = Button(context).apply {
             text = "✓"
             textSize = 24f
             setTextColor(Color.WHITE)
@@ -157,9 +196,28 @@ object EventDetailDialog {
                 cornerRadius = 24f
             }
             setOnClickListener {
+                if (markedExpired || event.isExpired()) {
+                    markExpiredInert(notifyCallback = true)
+                    dialog.dismiss()
+                    return@setOnClickListener
+                }
                 dialog.dismiss()
                 onDecision(DecisionKind.APPROVE)
             }
+        }
+
+        val handler = Handler(Looper.getMainLooper())
+        val expiryTicker = object : Runnable {
+            override fun run() {
+                if (event.isExpired()) {
+                    markExpiredInert(notifyCallback = true)
+                } else {
+                    handler.postDelayed(this, 1000L)
+                }
+            }
+        }
+        dialog.setOnDismissListener {
+            handler.removeCallbacks(expiryTicker)
         }
 
         val btnLpLeft = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -171,6 +229,12 @@ object EventDetailDialog {
         buttonRow.addView(denyBtn, btnLpLeft)
         buttonRow.addView(approveBtn, btnLpRight)
         root.addView(buttonRow)
+
+        if (event.isExpired()) {
+            markExpiredInert(notifyCallback = true)
+        } else if (event.parseExpiryEpochMs() != null) {
+            handler.postDelayed(expiryTicker, 1000L)
+        }
 
         ViewCompat.setOnApplyWindowInsetsListener(scroll) { v, windowInsets ->
             val insets = windowInsets.getInsets(

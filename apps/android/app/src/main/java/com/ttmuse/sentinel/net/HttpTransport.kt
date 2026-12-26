@@ -23,7 +23,14 @@ interface HttpTransport {
     fun delete(url: String, headers: Map<String, String> = emptyMap()): HttpResponse
 }
 
-class GateHttpException(val statusCode: Int, val errorCode: String?, message: String) : Exception(message)
+class GateHttpException(val statusCode: Int, val errorCode: String?, message: String) : Exception(message) {
+    /**
+     * Returns true when the server rejected a decision because the hold event has already expired
+     * (`HTTP 410 Gone` or error envelope code `event_expired`).
+     */
+    val isEventExpiredError: Boolean
+        get() = statusCode == 410 || errorCode?.equals("event_expired", ignoreCase = true) == true
+}
 
 /**
  * Production OkHttp transport:

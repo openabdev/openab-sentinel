@@ -2,6 +2,8 @@ package com.ttmuse.sentinel.model
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.Instant
+import java.time.OffsetDateTime
 
 enum class RiskLevel(val wireValue: String, val displayLabel: String) {
     NONE("none", "No hits"),
@@ -86,6 +88,26 @@ data class GateEvent(
 ) {
     val canSwipeApprove: Boolean
         get() = risk != RiskLevel.RED
+
+    /**
+     * Parses RFC 3339 / ISO-8601 [expiry] string into epoch milliseconds, or null if absent/invalid.
+     */
+    fun parseExpiryEpochMs(): Long? {
+        val raw = expiry.trim()
+        if (raw.isEmpty()) return null
+        return runCatching { Instant.parse(raw).toEpochMilli() }.getOrNull()
+            ?: runCatching { OffsetDateTime.parse(raw).toInstant().toEpochMilli() }.getOrNull()
+    }
+
+    /**
+     * Returns true when this hold card is expired by explicit status or elapsed [expiry] TTL.
+     * Blank/unparseable expiry strings fail safe (not treated as expired) unless [status] is [EventStatus.EXPIRED].
+     */
+    fun isExpired(nowEpochMs: Long = System.currentTimeMillis()): Boolean {
+        if (status == EventStatus.EXPIRED) return true
+        val expiryMs = parseExpiryEpochMs() ?: return false
+        return expiryMs <= nowEpochMs
+    }
 
     fun toSpaJson(): JSONObject = JSONObject()
         .put("id", id)

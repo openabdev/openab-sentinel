@@ -162,6 +162,15 @@ enum PairingError: LocalizedError, Equatable {
     case enrollmentMismatch(String)
     case transportError(String)
 
+    /// Returns `true` when the server rejected a decision because the hold event has already expired
+    /// (`HTTP 410 Gone` or error envelope code `event_expired`).
+    var isEventExpiredError: Bool {
+        guard case .httpError(let statusCode, let code, _) = self else {
+            return false
+        }
+        return statusCode == 410 || code?.lowercased() == "event_expired"
+    }
+
     var errorDescription: String? {
         switch self {
         case .invalidEndpoint(let raw):
