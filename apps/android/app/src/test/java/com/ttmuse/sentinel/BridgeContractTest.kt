@@ -87,4 +87,56 @@ class BridgeContractTest {
         assertFalse(signed)
         assertTrue(rejectedError is BridgeError.DisallowedOrigin)
     }
+
+    @Test
+    fun gateEventRoundTripsVisibilityAndRawActionOptionally() {
+        val withMeta = com.ttmuse.sentinel.model.GateEvent.fromJson(
+            org.json.JSONObject(
+                """
+                {
+                  "id": "evt_vis_1",
+                  "cursor": 5,
+                  "caller": "agent-bot",
+                  "target": "org/demo-private",
+                  "action": "合併 PR #42",
+                  "title": "Tighten retry backoff",
+                  "reason": "Fix CI timeout",
+                  "risk": "orange",
+                  "expiry": "2026-12-26T12:00:00Z",
+                  "status": "pending",
+                  "visibility": "private",
+                  "raw_action": "PUT /repos/org/demo-private/pulls/42/merge"
+                }
+                """.trimIndent()
+            )
+        )
+        assertEquals("private", withMeta.visibility)
+        assertEquals("PUT /repos/org/demo-private/pulls/42/merge", withMeta.rawAction)
+        val spaWith = withMeta.toSpaJson()
+        assertEquals("private", spaWith.getString("visibility"))
+        assertEquals("PUT /repos/org/demo-private/pulls/42/merge", spaWith.getString("raw_action"))
+
+        val withoutMeta = com.ttmuse.sentinel.model.GateEvent.fromJson(
+            org.json.JSONObject(
+                """
+                {
+                  "id": "evt_vis_2",
+                  "caller": "agent-bot",
+                  "target": "org/demo-repo",
+                  "action": "刪除 Issue #7",
+                  "title": "",
+                  "reason": "未提供理由",
+                  "risk": "orange",
+                  "expiry": "2026-12-26T12:00:00Z",
+                  "status": "pending"
+                }
+                """.trimIndent()
+            )
+        )
+        assertEquals(null, withoutMeta.visibility)
+        assertEquals(null, withoutMeta.rawAction)
+        val spaWithout = withoutMeta.toSpaJson()
+        assertFalse(spaWithout.has("visibility"))
+        assertFalse(spaWithout.has("raw_action"))
+    }
 }

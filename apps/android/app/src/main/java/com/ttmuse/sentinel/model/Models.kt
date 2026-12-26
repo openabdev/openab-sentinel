@@ -79,7 +79,9 @@ data class GateEvent(
     val scan: ScanSummary = ScanSummary(),
     val risk: RiskLevel = RiskLevel.NONE,
     val expiry: String,
-    val status: EventStatus = EventStatus.PENDING
+    val status: EventStatus = EventStatus.PENDING,
+    val visibility: String? = null,
+    val rawAction: String? = null
 ) {
     val canSwipeApprove: Boolean
         get() = risk != RiskLevel.RED
@@ -97,6 +99,10 @@ data class GateEvent(
         .put("risk", risk.wireValue)
         .put("expiry", expiry)
         .put("status", status.wireValue)
+        .apply {
+            if (!visibility.isNullOrBlank()) put("visibility", visibility)
+            if (!rawAction.isNullOrBlank()) put("raw_action", rawAction)
+        }
 
     companion object {
         fun fromJson(obj: JSONObject): GateEvent = GateEvent(
@@ -111,7 +117,9 @@ data class GateEvent(
             scan = ScanSummary.fromJson(obj.optJSONObject("scan")),
             risk = RiskLevel.fromWire(obj.optString("risk", "none")),
             expiry = obj.optString("expiry", ""),
-            status = EventStatus.fromWire(obj.optString("status", "pending"))
+            status = EventStatus.fromWire(obj.optString("status", "pending")),
+            visibility = if (obj.isNull("visibility")) null else obj.optString("visibility").takeIf { it.isNotBlank() },
+            rawAction = if (obj.isNull("raw_action")) null else obj.optString("raw_action").takeIf { it.isNotBlank() }
         )
 
         fun listToSpaJson(events: List<GateEvent>): JSONArray {

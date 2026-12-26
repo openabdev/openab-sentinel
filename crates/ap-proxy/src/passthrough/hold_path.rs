@@ -135,11 +135,43 @@ fn announce(
     }
     if let Some(ref apns) = app.apns {
         let now = time::OffsetDateTime::now_utc();
-        if let Err(err) = apns.publish_hold_event(
+        let display = crate::card_display::map_card_display(
+            &req.method,
+            &req.path,
+            Some(&req.body),
+            &req.upstream.host,
+            None,
+            None,
+        );
+        let caller_reason =
+            crate::card_display::extract_sentinel_reason_from_pairs(&req.headers);
+        let (reason_present, reason_text) = match caller_reason {
+            Some(r) => (true, r),
+            None => (
+                false,
+                crate::card_display::MISSING_REASON_LABEL.to_string(),
+            ),
+        };
+        eprintln!(
+            "auth-proxy: hold_card event_id={} mapped={} reason_present={} reason={:?}",
+            held.id, display.mapped, reason_present, reason_text
+        );
+        let caller = if ctx.identity.trim().is_empty() {
+            "ap-proxy".to_string()
+        } else {
+            ctx.identity.clone()
+        };
+        if let Err(err) = apns.publish_hold_event_with_display(
             held.id.clone(),
-            req.upstream.host.clone(),
-            format!("{} {}", ctx.method, ctx.path),
+            held.id.clone(),
+            caller,
+            display.target,
+            display.action,
+            display.title,
             held.digest.clone(),
+            reason_text,
+            display.visibility,
+            Some(display.raw_action),
             hold_ttl,
             now,
         ) {

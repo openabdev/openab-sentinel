@@ -61,25 +61,50 @@ object EventDetailDialog {
             setTextColor(Color.parseColor(riskColor))
         })
 
-        root.addView(TextView(context).apply {
-            text = event.title
-            textSize = 19f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#F3F4F6"))
-            setPadding(0, smallPad, 0, smallPad)
-        })
+        if (event.title.isNotBlank()) {
+            root.addView(TextView(context).apply {
+                text = event.title
+                textSize = 19f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor("#F3F4F6"))
+                setPadding(0, smallPad, 0, smallPad)
+            })
+        }
+
+        val visibilityLabel = when (event.visibility?.trim()?.lowercase()) {
+            "private", "私人 repo" -> "私人 repo"
+            "public", "公開 repo" -> "公開 repo"
+            else -> null
+        }
 
         root.addView(metaLine(context, "Caller", event.caller))
         root.addView(metaLine(context, "Target", event.target))
+        if (visibilityLabel != null) {
+            root.addView(metaLine(context, "Visibility", visibilityLabel))
+        }
+        if (!event.rawAction.isNullOrBlank()) {
+            root.addView(metaLine(context, "Request", event.rawAction))
+        }
         root.addView(metaLine(context, "Event ID", event.id))
         root.addView(metaLine(context, "Expires", event.expiry))
 
-        root.addView(TextView(context).apply {
-            text = event.reason
-            textSize = 14f
-            setTextColor(Color.parseColor("#D1D5DB"))
-            setPadding(0, pad, 0, smallPad)
-        })
+        val trimmedReason = event.reason.trim()
+        if (trimmedReason.isEmpty() || trimmedReason == "未提供理由") {
+            root.addView(TextView(context).apply {
+                text = "未提供理由"
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor("#FCD34D"))
+                setPadding(0, pad, 0, smallPad)
+            })
+        } else {
+            root.addView(TextView(context).apply {
+                text = "理由（agent 自述）\n「$trimmedReason」"
+                textSize = 14f
+                setTextColor(Color.parseColor("#D1D5DB"))
+                setPadding(0, pad, 0, smallPad)
+            })
+        }
 
         if (event.scan.hits.isNotEmpty()) {
             val hitsText = event.scan.hits.toSortedMap().entries

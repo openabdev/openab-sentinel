@@ -843,6 +843,8 @@ impl GateStore {
             resolved_decision: None,
             resolved_decision_id: None,
             resolved_at: None,
+            visibility: input.visibility,
+            raw_action: input.raw_action,
         };
         guard.event_cursors.insert(event.id.clone(), cursor);
         guard.events.insert(cursor, event.clone());

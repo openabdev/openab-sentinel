@@ -511,21 +511,58 @@ impl ApnsDaemonState {
         hold_ttl: Duration,
         now: OffsetDateTime,
     ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
+        self.publish_hold_event_with_display(
+            event_id,
+            hold_id,
+            "ap-proxy".to_string(),
+            target,
+            action,
+            "Approval requested".to_string(),
+            payload_ref,
+            "policy_hold".to_string(),
+            None,
+            None,
+            hold_ttl,
+            now,
+        )
+    }
+
+    /// Publishes a hold event with deterministic card display metadata and optional
+    /// caller-self-reported reason (`X-Sentinel-Reason`). Risk tier is always fixed at
+    /// `RiskLevel::Orange` and is NEVER influenced by display metadata or caller reason.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_hold_event_with_display(
+        &self,
+        event_id: String,
+        hold_id: String,
+        caller: String,
+        target: String,
+        action: String,
+        title: String,
+        payload_ref: String,
+        reason: String,
+        visibility: Option<String>,
+        raw_action: Option<String>,
+        hold_ttl: Duration,
+        now: OffsetDateTime,
+    ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
         let ttl = time::Duration::try_from(hold_ttl).unwrap_or(time::Duration::MAX);
         let input = PublishEventInput {
             id: event_id.clone(),
-            caller: "ap-proxy".to_string(),
+            caller,
             target,
             action,
-            title: "Approval requested".to_string(),
+            title,
             payload_ref,
-            reason: "policy_hold".to_string(),
+            reason,
             risk: RiskLevel::Orange,
             scan: ScanSummary {
                 hits: Default::default(),
                 escalated: false,
             },
             expiry: format_rfc3339(now + ttl),
+            visibility,
+            raw_action,
         };
         // Register before publishing so a decision arriving immediately after
         // `publish_event_atomic` commits cannot hit `UnknownEvent` (issue #171).
@@ -939,6 +976,8 @@ mod tests {
                 escalated: false,
             },
             expiry: format_rfc3339(now + time::Duration::minutes(5)),
+            visibility: None,
+            raw_action: None,
         }
     }
 
@@ -1909,6 +1948,8 @@ decision = "hold"
             resolved_decision: Some(libnearpush::DecisionKind::Approve),
             resolved_decision_id: Some("dec_unknown".to_string()),
             resolved_at: Some(format_rfc3339(now)),
+            visibility: None,
+            raw_action: None,
         };
         let res = state
             .apply_gate_event(&unknown_event, &table, &policy, now)
@@ -1980,6 +2021,8 @@ decision = "hold"
             resolved_decision: Some(libnearpush::DecisionKind::Approve),
             resolved_decision_id: None,
             resolved_at: Some(format_rfc3339(now)),
+            visibility: None,
+            raw_action: None,
         };
         let mal_res = state
             .apply_gate_event(&malformed_event, &table, &policy, now)

@@ -346,6 +346,8 @@ async fn passkey_register_auth_and_feed_session_lifecycle() {
                 risk: RiskLevel::None,
                 scan: ScanSummary::default(),
                 expiry: format_rfc3339(OffsetDateTime::now_utc() + Duration::seconds(600)),
+                visibility: None,
+                raw_action: None,
             },
             OffsetDateTime::now_utc(),
         )
@@ -649,6 +651,8 @@ async fn passkey_session_cannot_cross_device_or_sign_decision() {
                 risk: RiskLevel::None,
                 scan: ScanSummary::default(),
                 expiry: format_rfc3339(now + Duration::seconds(600)),
+                visibility: None,
+                raw_action: None,
             },
             now,
         )
