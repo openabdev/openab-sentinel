@@ -45,6 +45,11 @@ class DemoTransport : HttpTransport, EventFeedTransport {
         throw DemoNetworkDisabledException()
     }
 
+    override fun patchJson(url: String, jsonBody: String, headers: Map<String, String>): HttpResponse {
+        attemptCount += 1
+        throw DemoNetworkDisabledException()
+    }
+
     override fun delete(url: String, headers: Map<String, String>): HttpResponse {
         attemptCount += 1
         throw DemoNetworkDisabledException()

@@ -316,6 +316,7 @@ fun unpairSafely(
         } catch (e: Throwable) {
             return UnpairResult.Failed(profile.endpoint, e)
         }
+        runCatching { pairingClient.clearFcmToken(profile.endpoint, profile.deviceId) }
     }
     val alias = profile.keyAlias ?: KeyAliasPolicy.aliasForEndpoint(profile.endpoint)
     runCatching { keyStoreProvider.forAlias(alias).deleteKey() }

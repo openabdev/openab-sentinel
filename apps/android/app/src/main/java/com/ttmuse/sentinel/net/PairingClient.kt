@@ -23,6 +23,8 @@ data class PairingResult(
 interface PairingClientProtocol {
     fun pair(endpointRaw: String, deviceName: String? = null, simulated: Boolean = false): PairingResult
     fun revokeDevice(endpointRaw: String, deviceId: String)
+    fun updateFcmToken(endpointRaw: String, deviceId: String, fcmToken: String) {}
+    fun clearFcmToken(endpointRaw: String, deviceId: String) {}
 }
 
 /**
@@ -157,6 +159,28 @@ class PairingClient(
         val obj = JSONObject(resp.body)
         if (obj.optString("device_id") != deviceId || !obj.optBoolean("revoked", false)) {
             throw IllegalStateException("Server did not confirm device revocation")
+        }
+    }
+
+    override fun updateFcmToken(endpointRaw: String, deviceId: String, fcmToken: String) {
+        val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
+        requireNonEmpty("device_id", deviceId)
+        requireNonEmpty("fcm_token", fcmToken)
+        val url = UrlNormalizer.buildUrl(baseUrl, "/api/v1/devices/$deviceId/fcm")
+        val body = JSONObject().put("fcm_token", fcmToken).toString()
+        val resp = transport.patchJson(url, body)
+        if (resp.code != 200 && resp.code != 204) {
+            throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
+        }
+    }
+
+    override fun clearFcmToken(endpointRaw: String, deviceId: String) {
+        val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
+        requireNonEmpty("device_id", deviceId)
+        val url = UrlNormalizer.buildUrl(baseUrl, "/api/v1/devices/$deviceId/fcm")
+        val resp = transport.delete(url)
+        if (resp.code != 200 && resp.code != 204 && resp.code != 404) {
+            throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
         }
     }
 

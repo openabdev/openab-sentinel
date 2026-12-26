@@ -95,6 +95,7 @@ class ProfileStore(
         get() = prefs.getString(KEY_ACTIVE_ENDPOINT)
         set(value) = prefs.putString(KEY_ACTIVE_ENDPOINT, value)
 
+
     fun listProfiles(): List<EndpointProfile> {
         val raw = prefs.getString(KEY_PROFILES) ?: return emptyList()
         return try {

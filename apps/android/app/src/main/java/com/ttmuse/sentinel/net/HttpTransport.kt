@@ -20,6 +20,8 @@ data class HttpResponse(
 interface HttpTransport {
     fun get(url: String, headers: Map<String, String> = emptyMap()): HttpResponse
     fun postJson(url: String, jsonBody: String, headers: Map<String, String> = emptyMap()): HttpResponse
+    fun patchJson(url: String, jsonBody: String, headers: Map<String, String> = emptyMap()): HttpResponse =
+        throw UnsupportedOperationException("PATCH not implemented")
     fun delete(url: String, headers: Map<String, String> = emptyMap()): HttpResponse
 }
 
@@ -78,6 +80,16 @@ class OkHttpTransport(
         val builder = Request.Builder()
             .url(url)
             .post(jsonBody.toRequestBody(JSON_MEDIA))
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+        headers.forEach { (k, v) -> builder.header(k, v) }
+        return execute(builder.build())
+    }
+
+    override fun patchJson(url: String, jsonBody: String, headers: Map<String, String>): HttpResponse {
+        val builder = Request.Builder()
+            .url(url)
+            .patch(jsonBody.toRequestBody(JSON_MEDIA))
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
         headers.forEach { (k, v) -> builder.header(k, v) }
