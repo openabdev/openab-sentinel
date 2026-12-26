@@ -92,7 +92,42 @@ final class AppState: ObservableObject {
     @Published private(set) var apnsTokenSyncState: APNsTokenSyncState = .idle
     @Published private(set) var apnsLastUnregisterError: String?
     @Published private(set) var wsConnected: Bool = false
+    @Published private(set) var wsConnecting: Bool = false
+    @Published private(set) var wsHasConnectedInSession: Bool = false
+    @Published private(set) var wsLastConnectedAt: Date?
     @Published private(set) var wsDisconnectDetail: String?
+
+    var connectionStatusPresentation: ConnectionStatusPresentation {
+        let isPaired = activePairedDeviceId != nil
+        let resolved = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode: isDemoMode,
+            isPaired: isPaired,
+            connectionMode: connectionMode,
+            wsConnected: wsConnected,
+            wsConnecting: wsConnecting,
+            wsHasConnectedInSession: wsHasConnectedInSession,
+            wsDisconnectDetail: wsDisconnectDetail,
+            apnsRegistrationState: apnsRegistrationState,
+            apnsTokenSyncState: apnsTokenSyncState
+        )
+        let transport: ConnectionTransportMode
+        if isDemoMode {
+            transport = .demo
+        } else {
+            transport = (connectionMode == .apns) ? .apns : .websocket
+        }
+        let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ConnectionStatusFormatter.present(
+            ConnectionStatusSnapshot(
+                phase: resolved.phase,
+                transportMode: transport,
+                endpointURL: isDemoMode || trimmedEndpoint.isEmpty ? nil : trimmedEndpoint,
+                profileLabel: nil,
+                lastConnectedAt: wsLastConnectedAt,
+                lastError: resolved.lastError
+            )
+        )
+    }
 
     @Published var endpoint: String {
         didSet {
@@ -1244,7 +1279,12 @@ final class AppState: ObservableObject {
                     }
                     self.wsConnected = connected
                     if connected {
+                        self.wsConnecting = false
+                        self.wsHasConnectedInSession = true
+                        self.wsLastConnectedAt = Date()
                         self.wsDisconnectDetail = nil
+                    } else {
+                        self.wsConnecting = true
                     }
                 }
             },
@@ -1276,6 +1316,7 @@ final class AppState: ObservableObject {
         weakSocket = socket
         eventSocket = socket
         eventSocketEndpoint = trimmedEndpoint
+        wsConnecting = true
         socket.connect()
     }
 
@@ -1284,6 +1325,9 @@ final class AppState: ObservableObject {
         eventSocket = nil
         eventSocketEndpoint = nil
         wsConnected = false
+        wsConnecting = false
+        wsHasConnectedInSession = false
+        wsLastConnectedAt = nil
     }
 
     func mergeLiveEvents(_ incoming: [GateEvent], endpoint: String, epoch: UInt64) {

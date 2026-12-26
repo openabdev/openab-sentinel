@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.os.Build
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.util.Log
 import android.view.Gravity
@@ -49,6 +50,10 @@ import com.ttmuse.sentinel.demo.DemoSession
 import com.ttmuse.sentinel.demo.SentinelSessionRouter
 import com.ttmuse.sentinel.model.AppIconChoice
 import com.ttmuse.sentinel.model.BiometricPolicy
+import com.ttmuse.sentinel.model.ConnectionPhase
+import com.ttmuse.sentinel.model.ConnectionStatusFormatter
+import com.ttmuse.sentinel.model.ConnectionStatusSnapshot
+import com.ttmuse.sentinel.model.ConnectionTransportMode
 import com.ttmuse.sentinel.model.DecisionKind
 import com.ttmuse.sentinel.model.EndpointProfile
 import com.ttmuse.sentinel.model.EventStatus
@@ -113,8 +118,14 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     private lateinit var demoBanner: TextView
     private lateinit var keyLostBanner: TextView
+    private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
+    private lateinit var statusChip: LinearLayout
     private lateinit var webView: WebView
+
+    private var connectionPhase: ConnectionPhase = ConnectionPhase.NO_PROFILE
+    private var wsLastConnectedAtMillis: Long? = null
+    private var wsLastError: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -238,6 +249,24 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         super.onDestroy()
     }
 
+    private fun currentConnectionPresentation() = ConnectionStatusFormatter.present(
+        ConnectionStatusSnapshot(
+            phase = connectionPhase,
+            transportMode = if (store.demoModeEnabled) ConnectionTransportMode.DEMO else ConnectionTransportMode.WEBSOCKET,
+            endpointUrl = if (store.demoModeEnabled) null else store.getActiveProfile()?.endpoint,
+            profileLabel = if (store.demoModeEnabled) null else store.getActiveProfile()?.rpName,
+            lastConnectedAtMillis = wsLastConnectedAtMillis,
+            lastError = wsLastError
+        )
+    )
+
+    private fun updateConnectionIndicator() {
+        val presentation = currentConnectionPresentation()
+        (statusDot.background as? GradientDrawable)?.setColor(Color.parseColor(presentation.colorHex))
+        statusLabel.text = presentation.chipText
+        statusChip.contentDescription = "Connection status: ${presentation.chipText}"
+    }
+
     private fun activePairedOrigin(): String? =
         if (store.demoModeEnabled) null else store.getActiveProfile()?.endpoint
 
@@ -272,12 +301,48 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
         })
+        val dotSize = (8 * density).toInt()
+        statusChip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((8 * density).toInt(), (3 * density).toInt(), (8 * density).toInt(), (3 * density).toInt())
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * density
+                setColor(Color.parseColor("#1D222D"))
+                setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#2A3140"))
+            }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                ConnectionStatusDialog.show(this@MainActivity, currentConnectionPresentation())
+            }
+        }
+        statusDot = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dotSize, dotSize).apply {
+                marginEnd = (6 * density).toInt()
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#9CA3AF"))
+            }
+        }
         statusLabel = TextView(this).apply {
             text = ""
             textSize = 11f
-            setTextColor(Color.parseColor("#9CA3AF"))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setTextColor(Color.parseColor("#E5E7EB"))
         }
-        titleCol.addView(statusLabel)
+        statusChip.addView(statusDot)
+        statusChip.addView(statusLabel)
+        val chipParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = (2 * density).toInt()
+        }
+        titleCol.addView(statusChip, chipParams)
         topBar.addView(titleCol)
 
         topBar.addView(Button(this).apply {
@@ -380,6 +445,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         webViewReady = false
         currentWebViewUrl = WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL
 
+        wsLastConnectedAtMillis = null
+        wsLastError = null
+
         if (store.demoModeEnabled) {
             liveFeedState.resetFor(null)
             if (demoSession.pendingEvents.isEmpty()) {
@@ -387,7 +455,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             }
             demoBanner.visibility = View.VISIBLE
             keyLostBanner.visibility = View.GONE
-            statusLabel.text = "DEMO (Offline · ${store.demoRatePerHour}/hr)"
+            connectionPhase = ConnectionPhase.DEMO
+            updateConnectionIndicator()
             webView.loadUrl(WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL)
             startDemoGenerator()
             return
@@ -399,7 +468,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         if (profile == null || !profile.isPaired) {
             liveFeedState.resetFor(null)
             keyLostBanner.visibility = View.GONE
-            statusLabel.text = "Not paired — open Settings"
+            connectionPhase = ConnectionPhase.NO_PROFILE
+            updateConnectionIndicator()
             webView.loadUrl(WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL)
             return
         }
@@ -411,7 +481,13 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         val existingKey = keyStoreForProfile(profile).peekExistingKeyInfo()
         val keyMissing = existingKey == null || existingKey.keyId != profile.keyId
         keyLostBanner.visibility = if (keyMissing) View.VISIBLE else View.GONE
-        statusLabel.text = if (keyMissing) "Re-pair required" else "Connecting…"
+        if (keyMissing) {
+            connectionPhase = ConnectionPhase.DISCONNECTED
+            wsLastError = "Device key missing — re-pair required"
+        } else {
+            connectionPhase = ConnectionPhase.CONNECTING
+        }
+        updateConnectionIndicator()
 
         // Load card UI shell and start WebSocket + catch-up REST sync.
         webView.loadUrl(WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL)
@@ -451,7 +527,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                         if (wsConnected) {
                             newCardTracker.markSeededIfUnseeded()
                         }
-                        statusLabel.text = "Catch-up error: ${e.message}"
+                        wsLastError = "Catch-up error: ${e.message}"
+                        updateConnectionIndicator()
                     }
                 }
             }
@@ -495,10 +572,13 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                             if (initialCatchUpFailed) {
                                 newCardTracker.markSeededIfUnseeded()
                             }
-                            statusLabel.text = "Connected (WS)"
-                        } else if (!statusLabel.text.toString().startsWith("Reconnecting…")) {
-                            statusLabel.text = "Reconnecting…"
+                            connectionPhase = ConnectionPhase.CONNECTED
+                            wsLastConnectedAtMillis = System.currentTimeMillis()
+                            wsLastError = null
+                        } else {
+                            connectionPhase = ConnectionPhase.RECONNECTING
                         }
+                        updateConnectionIndicator()
                     }
                 }
             },
@@ -510,7 +590,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 val brief = detail.take(64)
                 runOnUiThread {
                     if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
-                        statusLabel.text = if (brief.isNotBlank()) "Reconnecting… ($brief)" else "Reconnecting…"
+                        connectionPhase = ConnectionPhase.RECONNECTING
+                        wsLastError = brief.ifBlank { null }
+                        updateConnectionIndicator()
                     }
                 }
             },
@@ -816,7 +898,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 ).show()
             } catch (e: KeyStoreError) {
                 keyLostBanner.visibility = View.VISIBLE
-                statusLabel.text = "Re-pair required"
+                connectionPhase = ConnectionPhase.DISCONNECTED
+                wsLastError = "Device key missing — re-pair required"
+                updateConnectionIndicator()
                 pushStateToWebView()
                 Toast.makeText(this@MainActivity, e.message, Toast.LENGTH_LONG).show()
             } catch (e: Exception) {
