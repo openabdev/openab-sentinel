@@ -97,7 +97,9 @@ pub struct PublishEventInput {
 }
 
 /// Enrolled device profile keyed by `device_id` and bound to a `tailnet_identity`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `fcm_token` is never serialized in HTTP responses and is redacted in `Debug` output.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceProfile {
     pub device_id: String,
     pub tailnet_identity: String,
@@ -106,10 +108,27 @@ pub struct DeviceProfile {
     pub passkey_credential_id: Option<String>,
     pub apns_token: Option<String>,
     pub apns_environment: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub fcm_token: Option<String>,
     pub enrolled_at: String,
     pub revoked: bool,
+}
+
+impl std::fmt::Debug for DeviceProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceProfile")
+            .field("device_id", &self.device_id)
+            .field("tailnet_identity", &self.tailnet_identity)
+            .field("key_id", &self.key_id)
+            .field("public_key_x963_b64", &self.public_key_x963_b64)
+            .field("passkey_credential_id", &self.passkey_credential_id)
+            .field("apns_token", &self.apns_token)
+            .field("apns_environment", &self.apns_environment)
+            .field("fcm_token", &self.fcm_token.as_ref().map(|_| "<redacted>"))
+            .field("enrolled_at", &self.enrolled_at)
+            .field("revoked", &self.revoked)
+            .finish()
+    }
 }
 
 /// Response for `GET /.well-known/sentinel-gate`.
@@ -143,7 +162,7 @@ pub struct PairingOptionsResponse {
 }
 
 /// Request for `POST /api/v1/pairing/complete`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingCompleteRequest {
     pub device_id: String,
     pub key_id: String,
@@ -164,6 +183,26 @@ pub struct PairingCompleteRequest {
     pub simulated: bool,
 }
 
+impl std::fmt::Debug for PairingCompleteRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingCompleteRequest")
+            .field("device_id", &self.device_id)
+            .field("key_id", &self.key_id)
+            .field("public_key_x963_b64", &self.public_key_x963_b64)
+            .field("challenge", &self.challenge)
+            .field(
+                "challenge_signature_der_b64",
+                &self.challenge_signature_der_b64,
+            )
+            .field("passkey_credential_id", &self.passkey_credential_id)
+            .field("apns_token", &self.apns_token)
+            .field("apns_environment", &self.apns_environment)
+            .field("fcm_token", &self.fcm_token.as_ref().map(|_| "<redacted>"))
+            .field("simulated", &self.simulated)
+            .finish()
+    }
+}
+
 /// Request for `PATCH /api/v1/devices/{device_id}/apns`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateApnsRequest {
@@ -173,9 +212,17 @@ pub struct UpdateApnsRequest {
 }
 
 /// Request for `PATCH /api/v1/devices/{device_id}/fcm`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateFcmRequest {
     pub fcm_token: String,
+}
+
+impl std::fmt::Debug for UpdateFcmRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateFcmRequest")
+            .field("fcm_token", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Response for `DELETE /api/v1/devices/{device_id}`.

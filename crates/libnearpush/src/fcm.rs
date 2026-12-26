@@ -77,10 +77,7 @@ pub fn validate_fcm_token(token: &str) -> Result<String, GateError> {
             "fcm_token length must be between {FCM_TOKEN_MIN_LEN} and {FCM_TOKEN_MAX_LEN} characters"
         )));
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control())
-    {
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(GateError::invalid_request(
             "fcm_token must not contain whitespace or control characters",
         ));
@@ -360,57 +357,57 @@ struct FcmErrorDetail {
     error_code: Option<String>,
 }
 
-fn classify_fcm_error(status: u16, body: &[u8]) -> (bool, Option<String>) {
+/// Classifies an FCM HTTP error response into a closed allowlist of reason tokens.
+///
+/// Only returns `"unregistered"`, `"invalid_argument"`, or `"http_<status>"`. Upstream
+/// `error.message` and unknown `errorCode`/`status` strings are never returned or logged.
+fn classify_fcm_error(status: u16, body: &[u8]) -> (bool, String) {
     let parsed = serde_json::from_slice::<FcmErrorEnvelope>(body)
         .ok()
         .and_then(|e| e.error);
 
-    let mut is_invalid = status == 404;
-    let mut reason: Option<String> = None;
+    let mut is_unregistered = status == 404;
+    let mut is_invalid_argument = status == 400;
+    let mut is_invalid_token_msg = false;
 
     if let Some(err) = parsed {
-        if let Some(detail_code) = err
-            .details
-            .iter()
-            .filter_map(|d| d.error_code.as_deref())
-            .next()
-        {
-            if detail_code.eq_ignore_ascii_case("UNREGISTERED") {
-                is_invalid = true;
-            }
-            reason = Some(detail_code.to_string());
+        if err.details.iter().any(|d| {
+            d.error_code
+                .as_deref()
+                .map(|c| c.eq_ignore_ascii_case("UNREGISTERED"))
+                .unwrap_or(false)
+        }) {
+            is_unregistered = true;
         }
 
         if let Some(ref err_status) = err.status {
             if err_status.eq_ignore_ascii_case("UNREGISTERED") {
-                is_invalid = true;
-            }
-            if reason.is_none() {
-                reason = Some(err_status.clone());
+                is_unregistered = true;
+            } else if err_status.eq_ignore_ascii_case("INVALID_ARGUMENT") {
+                is_invalid_argument = true;
             }
         }
 
-        if (status == 400
-            || err
-                .status
-                .as_deref()
-                .map(|s| s.eq_ignore_ascii_case("INVALID_ARGUMENT"))
-                .unwrap_or(false))
+        if is_invalid_argument
             && err
                 .message
                 .as_deref()
                 .map(|m| m.to_ascii_lowercase().contains("registration token"))
                 .unwrap_or(false)
         {
-            is_invalid = true;
-        }
-
-        if reason.is_none() {
-            reason = err.message;
+            is_invalid_token_msg = true;
         }
     }
 
-    (is_invalid, reason)
+    if is_unregistered {
+        (true, "unregistered".to_string())
+    } else if is_invalid_token_msg {
+        (true, "invalid_argument".to_string())
+    } else if is_invalid_argument {
+        (false, "invalid_argument".to_string())
+    } else {
+        (false, format!("http_{status}"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -461,9 +458,7 @@ impl FcmJwtSigner {
         }
         let der = decode_pkcs8_pem(pkcs8_pem)?;
         let key_pair = RsaKeyPair::from_pkcs8(&der).map_err(|_| {
-            GateError::invalid_request(
-                "FCM private_key must be a valid PKCS#8 RSA private key",
-            )
+            GateError::invalid_request("FCM private_key must be a valid PKCS#8 RSA private key")
         })?;
         Ok(Self {
             client_email,
@@ -597,9 +592,9 @@ impl FcmClient {
         self.acquire_access_token_at(now_unix)
             .await
             .map_err(|err| match err {
-                TokenFetchError::Transient { last_error, .. } => {
-                    GateError::internal_error(format!("FCM oauth2 token fetch failed: {last_error}"))
-                }
+                TokenFetchError::Transient { last_error, .. } => GateError::internal_error(
+                    format!("FCM oauth2 token fetch failed: {last_error}"),
+                ),
                 TokenFetchError::Permanent { reason, .. } => {
                     GateError::internal_error(format!("FCM oauth2 token rejected: {reason}"))
                 }
@@ -609,18 +604,22 @@ impl FcmClient {
     async fn acquire_access_token_at(&self, now_unix: i64) -> Result<String, TokenFetchError> {
         let mut cache = self.token_cache.lock().await;
         if let Some(ref entry) = *cache {
-            if now_unix < entry.expires_at_unix.saturating_sub(FCM_TOKEN_REFRESH_MARGIN_SECS) {
+            if now_unix
+                < entry
+                    .expires_at_unix
+                    .saturating_sub(FCM_TOKEN_REFRESH_MARGIN_SECS)
+            {
                 return Ok(entry.access_token.clone());
             }
         }
 
-        let assertion = self
-            .signer
-            .assertion_at(now_unix)
-            .map_err(|err| TokenFetchError::Permanent {
-                status: 500,
-                reason: err.code.to_string(),
-            })?;
+        let assertion =
+            self.signer
+                .assertion_at(now_unix)
+                .map_err(|err| TokenFetchError::Permanent {
+                    status: 500,
+                    reason: err.code.to_string(),
+                })?;
         let form_body = format!(
             "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={assertion}"
         );
@@ -635,28 +634,28 @@ impl FcmClient {
             .map_err(|err| TokenFetchError::Transient {
                 last_status: None,
                 last_error: if err.is_timeout() {
-                    "oauth2_timeout".to_string()
+                    "timeout".to_string()
                 } else {
-                    "oauth2_transport_error".to_string()
+                    "transport".to_string()
                 },
             })?;
 
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(|_| TokenFetchError::Transient {
             last_status: Some(status),
-            last_error: "oauth2_read_error".to_string(),
+            last_error: "transport".to_string(),
         })?;
 
         if !(200..300).contains(&status) {
             if status == 429 || (500..600).contains(&status) {
                 return Err(TokenFetchError::Transient {
                     last_status: Some(status),
-                    last_error: format!("oauth2_http_{status}"),
+                    last_error: format!("http_{status}"),
                 });
             }
             return Err(TokenFetchError::Permanent {
                 status,
-                reason: format!("oauth2_http_{status}"),
+                reason: format!("http_{status}"),
             });
         }
 
@@ -768,18 +767,18 @@ impl FcmClient {
                     if is_invalid {
                         return FcmSendOutcome::InvalidToken {
                             status,
-                            reason,
+                            reason: Some(reason),
                             attempts: attempt,
                         };
                     }
 
                     if status == 429 || (500..600).contains(&status) {
                         last_status = Some(status);
-                        last_error = reason.unwrap_or_else(|| format!("http_{status}"));
+                        last_error = reason;
                     } else {
                         return FcmSendOutcome::FailedPermanent {
                             status,
-                            reason,
+                            reason: Some(reason),
                             attempts: attempt,
                         };
                     }
@@ -789,7 +788,7 @@ impl FcmClient {
                     last_error = if err.is_timeout() {
                         "timeout".to_string()
                     } else {
-                        "transport_error".to_string()
+                        "transport".to_string()
                     };
                 }
             }

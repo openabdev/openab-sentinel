@@ -12,11 +12,11 @@ use axum::{Json, Router};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use libnearpush::{
-    build_router, canonical_pairing_preimage, format_rfc3339, validate_fcm_token, DeviceProfile,
-    FcmClient, FcmConfig, FcmDispatcher, FcmJwtSigner, FcmSendOutcome, FcmWakeupPayload,
-    GateConfig, GateStore, PairingCompleteRequest, PeerIdentity, PublishEventInput, RiskLevel,
-    ScanSummary, WellKnownConfig, FCM_JWT_LIFETIME_SECS, FCM_OAUTH_SCOPE, FCM_TOKEN_MAX_LEN,
-    FCM_TOKEN_MIN_LEN, FCM_TOKEN_REFRESH_MARGIN_SECS,
+    build_router, canonical_pairing_preimage, format_rfc3339, validate_fcm_token, FcmClient,
+    FcmConfig, FcmDispatcher, FcmJwtSigner, FcmSendOutcome, FcmWakeupPayload, GateConfig,
+    GateStore, PairingCompleteRequest, PeerIdentity, PublishEventInput, RiskLevel, ScanSummary,
+    WellKnownConfig, FCM_JWT_LIFETIME_SECS, FCM_OAUTH_SCOPE, FCM_TOKEN_MAX_LEN, FCM_TOKEN_MIN_LEN,
+    FCM_TOKEN_REFRESH_MARGIN_SECS,
 };
 use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
@@ -288,13 +288,11 @@ fn rs256_jwt_assertion_has_valid_claims_and_signature() {
     let parts: Vec<&str> = jwt.split('.').collect();
     assert_eq!(parts.len(), 3);
 
-    let header: Value =
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+    let header: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
     assert_eq!(header["alg"], "RS256");
     assert_eq!(header["typ"], "JWT");
 
-    let claims: Value =
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+    let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
     assert_eq!(claims["iss"], TEST_SA_EMAIL);
     assert_eq!(claims["scope"], FCM_OAUTH_SCOPE);
     assert_eq!(claims["aud"], token_uri);
@@ -480,14 +478,14 @@ async fn mock_fcm_404_unregistered_and_invalid_argument_invalidate_token_in_stor
         .await
         .unwrap();
     assert_eq!(outcomes1.len(), 1);
-    assert!(matches!(
+    assert_eq!(
         outcomes1[0].1,
         FcmSendOutcome::InvalidToken {
             status: 404,
+            reason: Some("unregistered".to_string()),
             attempts: 1,
-            ..
         }
-    ));
+    );
     assert_eq!(store.get_device(DEVICE_ID).unwrap().fcm_token, None);
 
     // Re-register token B, then hit 400 INVALID_ARGUMENT mentioning registration token.
@@ -499,14 +497,14 @@ async fn mock_fcm_404_unregistered_and_invalid_argument_invalidate_token_in_stor
         .await
         .unwrap();
     assert_eq!(outcomes2.len(), 1);
-    assert!(matches!(
+    assert_eq!(
         outcomes2[0].1,
         FcmSendOutcome::InvalidToken {
             status: 400,
+            reason: Some("invalid_argument".to_string()),
             attempts: 1,
-            ..
         }
-    ));
+    );
     assert_eq!(store.get_device(DEVICE_ID).unwrap().fcm_token, None);
 
     let audit = store.audit_log();
@@ -643,8 +641,18 @@ async fn http_patch_and_delete_fcm_routes_and_presence_suppression() {
         .unwrap();
     assert_eq!(ok_patch.status(), StatusCode::OK);
     let patched_bytes = to_bytes(ok_patch.into_body(), usize::MAX).await.unwrap();
-    let patched: DeviceProfile = serde_json::from_slice(&patched_bytes).unwrap();
-    assert_eq!(patched.fcm_token.as_deref(), Some(FCM_TOKEN_A));
+    let patched_json: Value = serde_json::from_slice(&patched_bytes).unwrap();
+    assert!(
+        patched_json.get("fcm_token").is_none(),
+        "HTTP response must never echo fcm_token"
+    );
+    let patched_raw = String::from_utf8_lossy(&patched_bytes);
+    assert!(!patched_raw.contains(FCM_TOKEN_A));
+    let stored_profile = store.get_device(DEVICE_ID).unwrap();
+    assert_eq!(stored_profile.fcm_token.as_deref(), Some(FCM_TOKEN_A));
+    let profile_dbg = format!("{stored_profile:?}");
+    assert!(profile_dbg.contains("<redacted>"));
+    assert!(!profile_dbg.contains(FCM_TOKEN_A));
 
     // Presence suppression: offline -> true, online WS -> false.
     assert!(store.should_send_fcm(ALICE));
@@ -669,8 +677,12 @@ async fn http_patch_and_delete_fcm_routes_and_presence_suppression() {
         .unwrap();
     assert_eq!(ok_del.status(), StatusCode::OK);
     let del_bytes = to_bytes(ok_del.into_body(), usize::MAX).await.unwrap();
-    let deleted: DeviceProfile = serde_json::from_slice(&del_bytes).unwrap();
-    assert_eq!(deleted.fcm_token, None);
+    let del_json: Value = serde_json::from_slice(&del_bytes).unwrap();
+    assert!(
+        del_json.get("fcm_token").is_none(),
+        "HTTP DELETE response must never include fcm_token"
+    );
+    assert_eq!(store.get_device(DEVICE_ID).unwrap().fcm_token, None);
 
     // Re-set then revoke device -> clears fcm_token.
     store
@@ -679,4 +691,79 @@ async fn http_patch_and_delete_fcm_routes_and_presence_suppression() {
     let revoked = store.revoke_device(DEVICE_ID, ALICE, now).unwrap();
     assert!(revoked.revoked);
     assert_eq!(revoked.fcm_token, None);
+}
+
+#[tokio::test]
+async fn upstream_error_messages_and_unknown_codes_never_leak() {
+    let (priv_pem, _) = generate_test_rsa_keypair();
+    let sentinel_secret = "SYNTHETIC_UPSTREAM_LEAK_MARKER_987654";
+    let (base_url, _state) = start_mock_fcm(vec![(
+        StatusCode::FORBIDDEN,
+        json!({
+            "error": {
+                "code": 403,
+                "message": format!("upstream detail {sentinel_secret}"),
+                "status": format!("CUSTOM_STATUS_{sentinel_secret}"),
+                "details": [{ "errorCode": format!("CUSTOM_CODE_{sentinel_secret}") }]
+            }
+        }),
+    )])
+    .await;
+
+    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let key = TestDeviceKey::generate();
+    let now = OffsetDateTime::now_utc();
+    enroll_device(&store, ALICE, DEVICE_ID, &key, Some(FCM_TOKEN_A), now);
+
+    let cfg = FcmConfig::new(TEST_PROJECT_ID, TEST_SA_EMAIL, priv_pem)
+        .with_token_uri(format!("{base_url}/token"))
+        .with_endpoint_override(&base_url)
+        .with_retry_policy(0, Duration::from_millis(1));
+    let dispatcher = FcmDispatcher::new(store.clone(), Some(cfg)).unwrap();
+
+    let (_pub1, outcomes) = dispatcher
+        .publish_and_notify(make_event("evt_closed_err", now), now)
+        .await
+        .unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(
+        outcomes[0].1,
+        FcmSendOutcome::FailedPermanent {
+            status: 403,
+            reason: Some("http_403".to_string()),
+            attempts: 1,
+        }
+    );
+    let outcome_dbg = format!("{:?}", outcomes[0].1);
+    assert!(!outcome_dbg.contains(sentinel_secret));
+
+    for rec in store.audit_log() {
+        let rec_dbg = format!("{rec:?}");
+        assert!(
+            !rec_dbg.contains(sentinel_secret),
+            "upstream error string leaked into audit log"
+        );
+    }
+}
+
+#[test]
+fn invalidate_fcm_token_does_not_clobber_rotated_token() {
+    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let key = TestDeviceKey::generate();
+    let now = OffsetDateTime::now_utc();
+    enroll_device(&store, ALICE, DEVICE_ID, &key, Some(FCM_TOKEN_A), now);
+
+    // Simulate concurrent token rotation before stale failure invalidation arrives.
+    store
+        .update_fcm(DEVICE_ID, ALICE, FCM_TOKEN_B.to_string(), now)
+        .unwrap();
+
+    assert!(!store.invalidate_fcm_token(DEVICE_ID, FCM_TOKEN_A, now));
+    assert_eq!(
+        store.get_device(DEVICE_ID).unwrap().fcm_token.as_deref(),
+        Some(FCM_TOKEN_B)
+    );
+
+    assert!(store.invalidate_fcm_token(DEVICE_ID, FCM_TOKEN_B, now));
+    assert_eq!(store.get_device(DEVICE_ID).unwrap().fcm_token, None);
 }

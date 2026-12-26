@@ -649,10 +649,16 @@ pub(crate) fn is_gate_route(method: &Method, path: &str) -> bool {
         }),
         (&Method::PATCH, p) => p
             .strip_prefix("/api/v1/devices/")
-            .and_then(|rest| rest.strip_suffix("/apns"))
+            .and_then(|rest| {
+                rest.strip_suffix("/apns")
+                    .or_else(|| rest.strip_suffix("/fcm"))
+            })
             .is_some_and(|device_id| !device_id.contains('/') && is_safe_gate_segment(device_id)),
         (&Method::DELETE, p) => p.strip_prefix("/api/v1/devices/").is_some_and(|rest| {
-            let device_id = rest.strip_suffix("/apns").unwrap_or(rest);
+            let device_id = rest
+                .strip_suffix("/apns")
+                .or_else(|| rest.strip_suffix("/fcm"))
+                .unwrap_or(rest);
             !device_id.contains('/') && is_safe_gate_segment(device_id)
         }),
         _ => false,
@@ -1838,6 +1844,8 @@ decision = "hold"
             (Method::POST, "/api/v1/passkey/auth/complete"),
             (Method::PATCH, "/api/v1/devices/dev-1_a.b/apns"),
             (Method::DELETE, "/api/v1/devices/dev-1/apns"),
+            (Method::PATCH, "/api/v1/devices/dev-1_a.b/fcm"),
+            (Method::DELETE, "/api/v1/devices/dev-1/fcm"),
             (Method::DELETE, "/api/v1/devices/dev-1"),
             (Method::GET, "/api/v1/events/stream"),
             (Method::GET, "/api/v1/events"),

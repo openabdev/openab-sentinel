@@ -52,6 +52,6 @@ pub use types::{
     PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest, PasskeyAuthOptionsResponse,
     PasskeyCredentialRecord, PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsRequest,
     PasskeyRegisterOptionsResponse, PasskeySessionResponse, PublishEventInput,
-    RevokeDeviceResponse, RiskLevel, ScanSummary, SignedDecisionRequest, UpdateApnsRequest, UpdateFcmRequest,
-    WellKnownConfig,
+    RevokeDeviceResponse, RiskLevel, ScanSummary, SignedDecisionRequest, UpdateApnsRequest,
+    UpdateFcmRequest, WellKnownConfig,
 };

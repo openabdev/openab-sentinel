@@ -8,13 +8,13 @@ use time::{Duration, OffsetDateTime};
 use tokio::sync::{broadcast, watch};
 
 use crate::apns::{validate_apns_environment, validate_apns_token};
-use crate::fcm::validate_fcm_token;
 use crate::crypto::{
     canonical_decision_preimage, canonical_pairing_preimage, canonical_passkey_register_preimage,
     decode_x963_p256_public_key, format_rfc3339, parse_rfc3339, validate_signed_at,
     verify_decision_signature,
 };
 use crate::error::GateError;
+use crate::fcm::validate_fcm_token;
 use crate::types::{
     AuditRecord, DecisionKind, DecisionOutcome, DeviceProfile, EventStatus, GateEvent,
     PairingCompleteRequest, PairingOptionsResponse, PasskeyAuthCompleteRequest,
@@ -115,7 +115,11 @@ impl GateConfig {
             rp_id: self.rp_id.clone(),
             rp_name: self.rp_name.clone(),
             server_public_key_b64: self.server_public_key_b64.clone(),
-            supported_modes: vec!["apns".to_string(), "fcm".to_string(), "websocket".to_string()],
+            supported_modes: vec![
+                "apns".to_string(),
+                "fcm".to_string(),
+                "websocket".to_string(),
+            ],
             default_theme: "style-b".to_string(),
             auth_extensions: vec!["session-bearer-v2".to_string()],
         }

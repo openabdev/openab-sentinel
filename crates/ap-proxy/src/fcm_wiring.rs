@@ -62,7 +62,12 @@ pub fn spawn_fcm_dispatch(
             Ok(outcomes) => {
                 for (_device_id, outcome) in outcomes {
                     match outcome {
-                        FcmSendOutcome::Sent { .. } => {}
+                        FcmSendOutcome::Sent { status, .. } => {
+                            eprintln!(
+                                "auth-proxy: fcm wakeup sent event_id={} status={status}",
+                                published_for_task.event.id
+                            );
+                        }
                         FcmSendOutcome::InvalidToken { status, .. } => {
                             eprintln!(
                                 "auth-proxy: fcm wakeup invalid_token event_id={} status={status}",

@@ -20,7 +20,8 @@ use crate::store::GateStore;
 use crate::types::{
     EventStatus, PairingCompleteRequest, PairingOptionsRequest, PairingOptionsResponse,
     PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest, PasskeyRegisterCompleteRequest,
-    PasskeyRegisterOptionsRequest, RevokeDeviceResponse, SignedDecisionRequest, UpdateApnsRequest, UpdateFcmRequest,
+    PasskeyRegisterOptionsRequest, RevokeDeviceResponse, SignedDecisionRequest, UpdateApnsRequest,
+    UpdateFcmRequest,
 };
 
 /// Maximum body size allowed on `POST /api/v1/pairing/complete` (16 KiB).

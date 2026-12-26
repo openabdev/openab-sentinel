@@ -388,8 +388,7 @@ async fn serve(
             .body(full(r#"{"login":"demo-actor-login"}"#))
             .unwrap());
     }
-    if parts.method == hyper::Method::GET
-        && parts.uri.path() == "/repos/s4-org/s4-private/pulls/42"
+    if parts.method == hyper::Method::GET && parts.uri.path() == "/repos/s4-org/s4-private/pulls/42"
     {
         return Ok(hyper::Response::builder()
             .status(200)
@@ -5132,11 +5131,14 @@ decision = "hold"
         let id = accepted["request_id"].as_str().unwrap().to_string();
 
         let now = time::OffsetDateTime::now_utc();
-        until("GateEvent enriched with github_login and visibility", || {
-            store.get_event(&id, now).is_ok_and(|ev| {
-                ev.github_login.is_some() && ev.visibility.is_some()
-            })
-        })
+        until(
+            "GateEvent enriched with github_login and visibility",
+            || {
+                store
+                    .get_event(&id, now)
+                    .is_ok_and(|ev| ev.github_login.is_some() && ev.visibility.is_some())
+            },
+        )
         .await;
 
         let ev = store.get_event(&id, now).unwrap();

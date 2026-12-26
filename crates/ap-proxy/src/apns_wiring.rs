@@ -3538,7 +3538,12 @@ paths = ["/api/"]
             None
         ));
         assert_eq!(
-            super::hold_risk_level(RiskLevel::Orange, "PUT", "/repos/org/repo/pulls/42/merge", None),
+            super::hold_risk_level(
+                RiskLevel::Orange,
+                "PUT",
+                "/repos/org/repo/pulls/42/merge",
+                None
+            ),
             RiskLevel::Red
         );
         // Never lowers an already-red base risk
@@ -3567,7 +3572,11 @@ paths = ["/api/"]
         let gql_merge = br#"{"query":"mutation M { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#;
         let gql_aliased = br#"{"operationName":"GetViewer","query":"mutation GetViewer { harmless: mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#;
         assert!(super::is_merge_action("POST", "/graphql", Some(gql_merge)));
-        assert!(super::is_merge_action("POST", "/GraphQL?x=1", Some(gql_aliased)));
+        assert!(super::is_merge_action(
+            "POST",
+            "/GraphQL?x=1",
+            Some(gql_aliased)
+        ));
         assert_eq!(
             super::hold_risk_level(RiskLevel::Orange, "POST", "/graphql", Some(gql_merge)),
             RiskLevel::Red
@@ -3578,14 +3587,25 @@ paths = ["/api/"]
         let gql_other_mut = br#"{"query":"mutation { addComment(input: {subjectId: \"I_1\", body: \"hi\"}) { clientMutationId } }"}"#;
         for (method, path, body) in [
             ("DELETE", "/repos/org/repo/issues/7", None),
-            ("POST", "/repos/org/repo/issues", Some(br#"{"title":"hi"}"#.as_slice())),
-            ("PATCH", "/repos/org/repo/pulls/1", Some(br#"{"title":"t"}"#.as_slice())),
+            (
+                "POST",
+                "/repos/org/repo/issues",
+                Some(br#"{"title":"hi"}"#.as_slice()),
+            ),
+            (
+                "PATCH",
+                "/repos/org/repo/pulls/1",
+                Some(br#"{"title":"t"}"#.as_slice()),
+            ),
             ("POST", "/repos/org/repo/pulls/42/merge", None),
             ("PUT", "/repos/org/repo/pulls/abc/merge", None),
             ("POST", "/graphql", Some(gql_query.as_slice())),
             ("POST", "/graphql", Some(gql_other_mut.as_slice())),
         ] {
-            assert!(!super::is_merge_action(method, path, body), "{method} {path} must not be merge");
+            assert!(
+                !super::is_merge_action(method, path, body),
+                "{method} {path} must not be merge"
+            );
             assert_eq!(
                 super::hold_risk_level(RiskLevel::Orange, method, path, body),
                 RiskLevel::Orange,

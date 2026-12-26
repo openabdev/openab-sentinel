@@ -220,7 +220,8 @@ pub fn build_card_display(
         let mapped = match (method_upper.as_str(), rest) {
             // POST /repos/{o}/{r}/issues
             ("POST", ["issues"]) => {
-                let body_title = json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS);
+                let body_title =
+                    json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS);
                 let action = match body_title {
                     Some(t) => format!("發 Issue：{t}"),
                     None => "發 Issue".to_string(),
@@ -239,7 +240,8 @@ pub fn build_card_display(
 
             // POST /repos/{o}/{r}/pulls
             ("POST", ["pulls"]) => {
-                let body_title = json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS);
+                let body_title =
+                    json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS);
                 let action = match body_title {
                     Some(t) => format!("開 PR：{t}"),
                     None => "開 PR".to_string(),
@@ -256,7 +258,9 @@ pub fn build_card_display(
             ("PATCH", ["pulls", n]) => {
                 let title = enriched
                     .clone()
-                    .or_else(|| json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS))
+                    .or_else(|| {
+                        json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS)
+                    })
                     .unwrap_or_default();
                 Some((format!("修改 PR #{n}"), title))
             }
@@ -265,7 +269,9 @@ pub fn build_card_display(
             ("PATCH", ["issues", n]) => {
                 let title = enriched
                     .clone()
-                    .or_else(|| json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS))
+                    .or_else(|| {
+                        json_str_field(json_body.as_ref(), "title", MAX_DISPLAY_TITLE_CHARS)
+                    })
                     .unwrap_or_default();
                 Some((format!("修改 Issue #{n}"), title))
             }
@@ -745,7 +751,10 @@ mod tests {
     #[test]
     fn sentinel_reason_strips_unicode_format_and_bidi_chars() {
         let raw = "abc\u{200B}def\u{202E}ghi\u{2066}jkl\u{FEFF}\u{00AD}\u{061C}mno";
-        assert_eq!(sanitize_sentinel_reason(raw).as_deref(), Some("abcdefghijklmno"));
+        assert_eq!(
+            sanitize_sentinel_reason(raw).as_deref(),
+            Some("abcdefghijklmno")
+        );
         // Only format/bidi chars -> None
         assert_eq!(
             sanitize_sentinel_reason("\u{200B}\u{202E}\u{FEFF}\u{2069}"),
@@ -756,13 +765,11 @@ mod tests {
             sanitize_sentinel_reason("ok%F3%A0%81%94").as_deref(),
             Some("ok")
         );
-        assert_eq!(
-            sanitize_sentinel_reason("%F3%A0%81%94%F3%A0%81%A1"),
-            None
-        );
+        assert_eq!(sanitize_sentinel_reason("%F3%A0%81%94%F3%A0%81%A1"), None);
         // Arabic number/sign format characters U+0600..=U+0605
         assert_eq!(
-            sanitize_sentinel_reason("a\u{0600}\u{0601}\u{0602}\u{0603}\u{0604}\u{0605}b").as_deref(),
+            sanitize_sentinel_reason("a\u{0600}\u{0601}\u{0602}\u{0603}\u{0604}\u{0605}b")
+                .as_deref(),
             Some("ab")
         );
         assert_eq!(
@@ -793,14 +800,8 @@ mod tests {
     #[test]
     fn sentinel_reason_duplicate_headers_uses_first_value() {
         let mut headers = HeaderMap::new();
-        headers.append(
-            SENTINEL_REASON_HEADER,
-            "first reason".parse().unwrap(),
-        );
-        headers.append(
-            SENTINEL_REASON_HEADER,
-            "second reason".parse().unwrap(),
-        );
+        headers.append(SENTINEL_REASON_HEADER, "first reason".parse().unwrap());
+        headers.append(SENTINEL_REASON_HEADER, "second reason".parse().unwrap());
         assert_eq!(
             extract_sentinel_reason(&headers).as_deref(),
             Some("first reason")
@@ -823,7 +824,10 @@ mod tests {
             sanitize_github_login("demo-bot-login").as_deref(),
             Some("demo-bot-login")
         );
-        assert_eq!(sanitize_github_login("  OctoCat1  ").as_deref(), Some("OctoCat1"));
+        assert_eq!(
+            sanitize_github_login("  OctoCat1  ").as_deref(),
+            Some("OctoCat1")
+        );
         assert_eq!(sanitize_github_login(""), None);
         assert_eq!(sanitize_github_login("   "), None);
         assert_eq!(sanitize_github_login("-bad"), None);
@@ -831,7 +835,10 @@ mod tests {
         assert_eq!(sanitize_github_login("user@example.test"), None);
         assert_eq!(sanitize_github_login("bad login"), None);
         assert_eq!(sanitize_github_login("bad/login"), None);
-        assert_eq!(sanitize_github_login(&"a".repeat(39)).as_deref(), Some("a".repeat(39).as_str()));
+        assert_eq!(
+            sanitize_github_login(&"a".repeat(39)).as_deref(),
+            Some("a".repeat(39).as_str())
+        );
         assert_eq!(sanitize_github_login(&"a".repeat(40)), None);
     }
 }
