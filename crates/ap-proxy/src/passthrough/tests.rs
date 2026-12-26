@@ -1044,3 +1044,169 @@ mod probe_path_tests {
         assert_eq!(t.hits(), 0);
     }
 }
+
+mod authorization_sha256_tests {
+    use super::*;
+
+    const AUTH_VALUE: &str = "Bearer example-placeholder-token-0001";
+    const WRONG_AUTH: &str = "Bearer example-placeholder-token-WRONG";
+    const BARE_TOKEN: &str = "example-placeholder-token-0001";
+
+    async fn setup(tag: &str, with_caller_key: bool) -> (Pt, String) {
+        let up = start_upstream().await;
+        let s = Scratch::new(tag);
+        let key = caller_key();
+        let caller_line = if with_caller_key {
+            format!("caller_key_sha256 = \"{}\"\n", sha256_hex(&key))
+        } else {
+            String::new()
+        };
+        let text = format!(
+            r#"version = 1
+
+[listen]
+proxy = "127.0.0.1:8443"
+
+[limits]
+max_body_bytes = 1024
+
+[passthrough]
+public_authority = "{AUTH}"
+body_read_secs = 1
+
+[[identity]]
+name = "auth-caller"
+{caller_line}authorization_sha256 = "{auth_sha}"
+
+[[route]]
+name = "discord"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+
+[[grant]]
+identity = "auth-caller"
+route = "discord"
+methods = ["GET"]
+paths = ["/api/"]
+"#,
+            auth_sha = sha256_hex(AUTH_VALUE),
+            port = up.addr.port()
+        );
+        let path = s.path().join("policy.toml");
+        std::fs::write(&path, &text).unwrap();
+        let cfg = ap_core::config::load(&text).expect("valid");
+        let (sink, audit) = buffer_sink();
+        let app = PtApp::new(path, cfg, &text, sink, client_for(&up));
+        (
+            Pt {
+                app,
+                key,
+                audit,
+                up,
+                _s: s,
+            },
+            AUTH_VALUE.to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn valid_authorization_without_caller_key_is_admitted_and_forwarded() {
+        let (t, auth_val) = setup("auth-sha-ok", false).await;
+        let r = Request::builder()
+            .method("GET")
+            .uri("/discord/api/echo2")
+            .header("host", AUTH)
+            .header("authorization", auth_val.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let (p, b) = t.send(r).await.unwrap();
+        assert_eq!(p.status.as_u16(), 200);
+        assert_eq!(t.hits(), 1);
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let auth = v["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h[0] == "authorization")
+            .expect("authorization header forwarded upstream");
+        assert_eq!(auth[1], auth_val.as_str());
+        let text = t.audit_text();
+        assert!(text.contains("\"identity\":\"auth-caller\""), "{text}");
+        assert!(text.contains("\"decision\":\"allow\""), "{text}");
+        assert!(
+            !text.contains(BARE_TOKEN),
+            "token leaked into audit: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_authorization_or_missing_bearer_prefix_is_rejected() {
+        let (t, _) = setup("auth-sha-bad", false).await;
+        for bad in [WRONG_AUTH, BARE_TOKEN] {
+            let r = Request::builder()
+                .method("GET")
+                .uri("/discord/api/v10/users/@me")
+                .header("host", AUTH)
+                .header("authorization", bad)
+                .body(Body::empty())
+                .unwrap();
+            let (p, b) = t.send(r).await.unwrap();
+            assert_refusal("bad auth", &p, &b, 401, "rejected", "caller_rejected");
+            let body_text = std::str::from_utf8(&b).unwrap_or("");
+            assert!(
+                !body_text.contains(BARE_TOKEN),
+                "token leaked in error body"
+            );
+        }
+        assert_eq!(t.hits(), 0);
+        let text = t.audit_text();
+        assert!(
+            !text.contains(BARE_TOKEN),
+            "token leaked into audit: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_authorization_headers_are_rejected() {
+        let (t, auth_val) = setup("auth-sha-dup", false).await;
+        let r = Request::builder()
+            .method("GET")
+            .uri("/discord/api/v10/users/@me")
+            .header("host", AUTH)
+            .header("authorization", auth_val.as_str())
+            .header("authorization", auth_val.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let (p, b) = t.send(r).await.unwrap();
+        assert_refusal("dup auth", &p, &b, 401, "rejected", "caller_rejected");
+        assert_eq!(t.hits(), 0);
+        let text = t.audit_text();
+        assert!(
+            !text.contains(BARE_TOKEN),
+            "token leaked into audit: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_caller_key_does_not_fall_back_to_valid_authorization() {
+        let (t, auth_val) = setup("auth-sha-nofallback", true).await;
+        let bad_key = caller_key();
+        let r = Request::builder()
+            .method("GET")
+            .uri("/discord/api/v10/users/@me")
+            .header("host", AUTH)
+            .header("x-ap-caller-key", bad_key.as_str())
+            .header("authorization", auth_val.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let (p, b) = t.send(r).await.unwrap();
+        assert_refusal("no fallback", &p, &b, 401, "rejected", "caller_rejected");
+        assert_eq!(t.hits(), 0);
+        let text = t.audit_text();
+        assert!(
+            !text.contains(BARE_TOKEN),
+            "token leaked into audit: {text}"
+        );
+    }
+}

@@ -197,10 +197,10 @@ fn caller_identity<'a>(cfg: &'a Config, caller_key: &str) -> Option<&'a Identity
     let presented = sha256_hex(caller_key);
     let mut found = None;
     for id in &cfg.identities {
-        let same: bool = presented
-            .as_bytes()
-            .ct_eq(id.caller_key_sha256.as_bytes())
-            .into();
+        let Some(expected) = &id.caller_key_sha256 else {
+            continue;
+        };
+        let same: bool = presented.as_bytes().ct_eq(expected.as_bytes()).into();
         if same && found.is_none() {
             found = Some(id);
         }

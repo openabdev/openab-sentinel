@@ -602,7 +602,14 @@ pub struct Identity {
     /// Audit name of the caller.
     pub name: String,
     /// Lowercase hex sha256 of the caller key. The raw key never enters the config.
-    pub caller_key_sha256: String,
+    #[serde(default)]
+    pub caller_key_sha256: Option<String>,
+    /// Lowercase hex sha256 of the exact UTF-8 bytes of the full `Authorization` header value
+    /// (case-sensitive, including the scheme prefix such as `"Bearer "`, with no trailing newline,
+    /// e.g. `printf '%s' "Bearer ghp_example" | sha256sum`).
+    /// Used in passthrough mode when `X-Ap-Caller-Key` is absent.
+    #[serde(default)]
+    pub authorization_sha256: Option<String>,
     /// Standard base64 of the runtime's Ed25519 public key (32 bytes). Not a secret. Without it,
     /// hello for this identity is refused with 403 `runtime_key_missing`.
     #[serde(default)]
@@ -1291,6 +1298,7 @@ impl Config {
         }
         let mut identity_names = HashSet::new();
         let mut caller_keys = HashSet::new();
+        let mut auth_hashes = HashSet::new();
         for i in &self.identities {
             if !valid_identity_name(&i.name) {
                 return Err(invalid(format!("identity name {:?} is invalid", i.name)));
@@ -1298,17 +1306,39 @@ impl Config {
             if !identity_names.insert(i.name.as_str()) {
                 return Err(invalid(format!("duplicate identity name {:?}", i.name)));
             }
-            if !is_hex64_lower(&i.caller_key_sha256) {
+            if i.caller_key_sha256.is_none() && i.authorization_sha256.is_none() {
                 return Err(invalid(format!(
-                    "identity {:?}: caller_key_sha256 must be 64 lowercase hex characters",
+                    "identity {:?}: at least one of caller_key_sha256 or authorization_sha256 is required",
                     i.name
                 )));
             }
-            if !caller_keys.insert(i.caller_key_sha256.as_str()) {
-                return Err(invalid(format!(
-                    "duplicate caller_key_sha256 for identity {:?}",
-                    i.name
-                )));
+            if let Some(key) = &i.caller_key_sha256 {
+                if !is_hex64_lower(key) {
+                    return Err(invalid(format!(
+                        "identity {:?}: caller_key_sha256 must be 64 lowercase hex characters",
+                        i.name
+                    )));
+                }
+                if !caller_keys.insert(key.as_str()) {
+                    return Err(invalid(format!(
+                        "duplicate caller_key_sha256 for identity {:?}",
+                        i.name
+                    )));
+                }
+            }
+            if let Some(auth_hash) = &i.authorization_sha256 {
+                if !is_hex64_lower(auth_hash) {
+                    return Err(invalid(format!(
+                        "identity {:?}: authorization_sha256 must be 64 lowercase hex characters",
+                        i.name
+                    )));
+                }
+                if !auth_hashes.insert(auth_hash.as_str()) {
+                    return Err(invalid(format!(
+                        "duplicate authorization_sha256 for identity {:?}",
+                        i.name
+                    )));
+                }
             }
         }
 
@@ -2193,6 +2223,61 @@ allow = ["github.com:443"]
             &base().replace(H64, &H64.to_uppercase()),
             "caller_key_sha256 must be 64 lowercase hex",
         );
+    }
+
+    #[test]
+    fn identity_with_only_authorization_sha256_loads() {
+        let text = base().replace(
+            &format!("caller_key_sha256 = \"{H64}\""),
+            &format!("authorization_sha256 = \"{H64}\""),
+        );
+        let cfg = load(&text).expect("authorization_sha256-only identity loads");
+        assert_eq!(cfg.identities[0].caller_key_sha256, None);
+        assert_eq!(cfg.identities[0].authorization_sha256.as_deref(), Some(H64));
+    }
+
+    #[test]
+    fn identity_with_both_caller_key_and_authorization_sha256_loads() {
+        let h2 = "b".repeat(64);
+        let text = base().replace(
+            &format!("caller_key_sha256 = \"{H64}\""),
+            &format!("caller_key_sha256 = \"{H64}\"\nauthorization_sha256 = \"{h2}\""),
+        );
+        let cfg = load(&text).expect("identity with both hashes loads");
+        assert_eq!(cfg.identities[0].caller_key_sha256.as_deref(), Some(H64));
+        assert_eq!(
+            cfg.identities[0].authorization_sha256.as_deref(),
+            Some(h2.as_str())
+        );
+    }
+
+    #[test]
+    fn rejects_identity_with_neither_caller_key_nor_authorization_sha256() {
+        let text = base().replace(&format!("caller_key_sha256 = \"{H64}\"\n"), "");
+        expect_invalid(
+            &text,
+            "at least one of caller_key_sha256 or authorization_sha256 is required",
+        );
+    }
+
+    #[test]
+    fn rejects_identity_authorization_sha256_not_64_lower_hex() {
+        let text = base().replace(
+            &format!("caller_key_sha256 = \"{H64}\""),
+            &format!("authorization_sha256 = \"{}\"", H64.to_uppercase()),
+        );
+        expect_invalid(&text, "authorization_sha256 must be 64 lowercase hex");
+    }
+
+    #[test]
+    fn rejects_duplicate_authorization_sha256_across_identities() {
+        let dup =
+            format!("\n[[identity]]\nname = \"pty-team-b\"\nauthorization_sha256 = \"{H64}\"\n");
+        let text = base().replace(
+            &format!("caller_key_sha256 = \"{H64}\""),
+            &format!("authorization_sha256 = \"{H64}\""),
+        );
+        expect_invalid(&(text + &dup), "duplicate authorization_sha256");
     }
 
     #[test]
