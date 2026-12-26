@@ -394,7 +394,15 @@ pub fn build_card_display(
 
             // --- PR Reviews ---
             ("POST", ["pulls", n, "reviews"]) => {
-                let event = json_str_field(json_body.as_ref(), "event", 32).unwrap_or_default();
+                let event = json_str_field(json_body.as_ref(), "event", 32)
+                    .map(|e| e.to_ascii_uppercase())
+                    .filter(|e| {
+                        matches!(
+                            e.as_str(),
+                            "APPROVE" | "REQUEST_CHANGES" | "COMMENT" | "PENDING"
+                        )
+                    })
+                    .unwrap_or_default();
                 Some((format!("開 PR #{n} review"), event))
             }
             ("PUT", ["pulls", n, "reviews", id]) => {
@@ -1453,6 +1461,49 @@ mod tests {
 
         assert_eq!(sanitize_card_title("更新資源"), "");
         assert_eq!(sanitize_card_title("ok\u{FEFF}\u{2066}title"), "oktitle");
+    }
+
+    #[test]
+    fn pr_review_event_is_allowlisted_and_rejects_banned_or_unknown_values() {
+        let banned = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/pulls/9/reviews",
+            Some("{\"event\":\"調整設定\"}".as_bytes()),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(banned.mapped);
+        assert_eq!(banned.action, "開 PR #9 review");
+        assert_eq!(banned.title, "");
+
+        let unknown = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/pulls/9/reviews",
+            Some(br#"{"event":"SPOOFED"}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert_eq!(unknown.title, "");
+
+        for (raw, expected) in [
+            ("approve", "APPROVE"),
+            ("REQUEST_CHANGES", "REQUEST_CHANGES"),
+            ("comment", "COMMENT"),
+            ("Pending", "PENDING"),
+        ] {
+            let body = format!(r#"{{"event":"{raw}"}}"#);
+            let d = build_card_display(
+                "POST",
+                "/repos/org/demo-repo/pulls/9/reviews",
+                Some(body.as_bytes()),
+                "api.example.test",
+                None,
+                None,
+            );
+            assert_eq!(d.title, expected);
+        }
     }
 
     #[test]
