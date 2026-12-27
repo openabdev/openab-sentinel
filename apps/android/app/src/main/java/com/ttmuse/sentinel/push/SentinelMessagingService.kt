@@ -63,7 +63,18 @@ class SentinelMessagingService : FirebaseMessagingService() {
             // Wake-up resync reconciles any new pending card and pulses once if genuinely new.
             AppVisibility.onForegroundWakeup?.invoke()
         } else {
-            ApprovalNotifier.showWakeupNotification(applicationContext, message.data["event_id"])
+            when (val expiryDecision = ApprovalNotifier.resolveWakeupExpiry(message.data["expires_at"])) {
+                is WakeupExpiryDecision.Drop -> {
+                    Log.d(TAG, "Ignoring expired or invalid wake-up message")
+                }
+                is WakeupExpiryDecision.Post -> {
+                    ApprovalNotifier.showWakeupNotification(
+                        applicationContext,
+                        message.data["event_id"],
+                        timeoutAfterMs = expiryDecision.timeoutAfterMs
+                    )
+                }
+            }
         }
     }
 

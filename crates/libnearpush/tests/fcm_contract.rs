@@ -773,3 +773,91 @@ fn invalidate_fcm_token_does_not_clobber_rotated_token() {
     assert!(store.invalidate_fcm_token(DEVICE_ID, FCM_TOKEN_B, now));
     assert_eq!(store.get_device(DEVICE_ID).unwrap().fcm_token, None);
 }
+
+#[test]
+fn wakeup_payload_with_expiry_includes_rfc3339_expires_at_and_bounds_ttl() {
+    let now = OffsetDateTime::from_unix_timestamp(1_750_000_000).unwrap();
+
+    // Live expiry within cap: exact remaining TTL and normalized RFC 3339 UTC string.
+    let exp_120 = libnearpush::format_rfc3339(now + time::Duration::seconds(120));
+    let payload =
+        FcmWakeupPayload::wakeup_with_expiry(FCM_TOKEN_A, "evt_exp_1", Some(&exp_120), now);
+    let value = serde_json::to_value(&payload).unwrap();
+    assert_eq!(value["message"]["data"]["type"], "approval_wakeup");
+    assert_eq!(value["message"]["data"]["event_id"], "evt_exp_1");
+    assert_eq!(value["message"]["data"]["expires_at"], exp_120);
+    assert_eq!(value["message"]["android"]["priority"], "HIGH");
+    assert_eq!(value["message"]["android"]["ttl"], "120s");
+    assert!(value["message"].get("notification").is_none());
+
+    let parsed =
+        libnearpush::parse_rfc3339(value["message"]["data"]["expires_at"].as_str().unwrap());
+    assert!(parsed.is_ok());
+
+    let data_obj = value["message"]["data"].as_object().unwrap();
+    assert_eq!(data_obj.len(), 3);
+    for forbidden in [
+        "action",
+        "target",
+        "repo",
+        "reason",
+        "payload",
+        "payload_ref",
+        "title",
+        "caller",
+        "raw_action",
+        "github_login",
+    ] {
+        assert!(!data_obj.contains_key(forbidden));
+    }
+
+    // Far-future expiry is capped at 600s.
+    let exp_far = libnearpush::format_rfc3339(now + time::Duration::seconds(3600));
+    let far_payload =
+        FcmWakeupPayload::wakeup_with_expiry(FCM_TOKEN_A, "evt_far", Some(&exp_far), now);
+    assert_eq!(far_payload.message.android.ttl, "600s");
+
+    // Past expiry clamps TTL to 1s floor while keeping valid expires_at metadata.
+    let exp_past = libnearpush::format_rfc3339(now - time::Duration::seconds(30));
+    let past_payload =
+        FcmWakeupPayload::wakeup_with_expiry(FCM_TOKEN_A, "evt_past", Some(&exp_past), now);
+    assert_eq!(past_payload.message.android.ttl, "1s");
+    assert_eq!(
+        past_payload.message.data.expires_at.as_deref(),
+        Some(exp_past.as_str())
+    );
+
+    // Unparseable expiry falls back to omitting expires_at and default 600s TTL.
+    let bad_payload =
+        FcmWakeupPayload::wakeup_with_expiry(FCM_TOKEN_A, "evt_bad", Some("not-a-timestamp"), now);
+    assert_eq!(bad_payload.message.android.ttl, "600s");
+    assert!(bad_payload.message.data.expires_at.is_none());
+}
+
+#[tokio::test]
+async fn mock_fcm_send_with_expiry_sends_expires_at_and_bounded_ttl() {
+    let (priv_pem, _) = generate_test_rsa_keypair();
+    let (base_url, state) = start_mock_fcm(vec![]).await;
+
+    let cfg = FcmConfig::new(TEST_PROJECT_ID, TEST_SA_EMAIL, priv_pem)
+        .with_token_uri(format!("{base_url}/token"))
+        .with_endpoint_override(&base_url)
+        .with_retry_policy(1, Duration::from_millis(1));
+    let client = FcmClient::new(cfg).unwrap();
+
+    let now = OffsetDateTime::from_unix_timestamp(1_750_000_000).unwrap();
+    let exp = libnearpush::format_rfc3339(now + time::Duration::seconds(90));
+    let outcome = client
+        .send_wakeup_with_expiry(FCM_TOKEN_A, "evt_exp_http", Some(&exp), now)
+        .await;
+    assert!(matches!(outcome, FcmSendOutcome::Sent { status: 200, .. }));
+
+    let reqs = state.fcm_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    let body = &reqs[0].1;
+    assert!(body["message"].get("notification").is_none());
+    assert_eq!(body["message"]["data"]["type"], "approval_wakeup");
+    assert_eq!(body["message"]["data"]["event_id"], "evt_exp_http");
+    assert_eq!(body["message"]["data"]["expires_at"], exp);
+    assert_eq!(body["message"]["android"]["ttl"], "90s");
+}

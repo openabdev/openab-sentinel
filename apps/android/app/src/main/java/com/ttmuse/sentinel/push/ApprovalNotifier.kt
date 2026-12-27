@@ -15,11 +15,24 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.ttmuse.sentinel.R
 import com.ttmuse.sentinel.ui.MainActivity
+import java.time.Instant
+import java.time.OffsetDateTime
 
 data class NotificationContent(
     val title: String,
     val text: String
 )
+
+/**
+ * Outcome of evaluating optional `expires_at` metadata on an incoming FCM wake-up (#248).
+ */
+sealed class WakeupExpiryDecision {
+    /** Post the generic notification, optionally auto-cancelling after [timeoutAfterMs]. */
+    data class Post(val timeoutAfterMs: Long?) : WakeupExpiryDecision()
+
+    /** Drop the wake-up without posting (already expired or malformed `expires_at`). */
+    object Drop : WakeupExpiryDecision()
+}
 
 /**
  * Wake-up notification channel and builder for Sentinel approval requests (#224, #237).
@@ -47,6 +60,7 @@ object ApprovalNotifier {
     const val FALLBACK_NOTIFICATION_TAG = "sentinel_event_generic"
     private const val EVENT_TAG_PREFIX = "sentinel_event_"
     private const val MAX_SANITIZED_TAG_LENGTH = 48
+    private val COLONLESS_OFFSET_REGEX = Regex("([+-]\\d{2})(\\d{2})$")
 
     const val GENERIC_TITLE = "Sentinel"
     const val GENERIC_TEXT = "New approval request"
@@ -55,6 +69,42 @@ object ApprovalNotifier {
         title = GENERIC_TITLE,
         text = GENERIC_TEXT
     )
+
+    /**
+     * Parses an RFC 3339 / ISO-8601 timestamp string into epoch milliseconds, or null if
+     * blank/invalid. Supports lowercase `t`/`z` and colonless offsets (e.g. `+0000`, `-0500`).
+     */
+    fun parseExpiryEpochMs(raw: String): Long? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val normalized = trimmed
+            .replace('t', 'T')
+            .replace('z', 'Z')
+            .replace(COLONLESS_OFFSET_REGEX, "$1:$2")
+        return runCatching { Instant.parse(normalized).toEpochMilli() }.getOrNull()
+            ?: runCatching { OffsetDateTime.parse(normalized).toInstant().toEpochMilli() }.getOrNull()
+    }
+
+    /**
+     * Evaluates optional FCM `expires_at` metadata against [nowEpochMs] (#248):
+     * - Absent (`null`, legacy server): [WakeupExpiryDecision.Post] with `timeoutAfterMs = null`.
+     * - Present and live (`remainingMs > 0`): [WakeupExpiryDecision.Post] with `timeoutAfterMs = remainingMs`.
+     * - Present and already expired (`remainingMs <= 0`): [WakeupExpiryDecision.Drop].
+     * - Present and blank/unparseable: [WakeupExpiryDecision.Drop] (fail safe).
+     */
+    fun resolveWakeupExpiry(
+        expiresAt: String?,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ): WakeupExpiryDecision {
+        if (expiresAt == null) return WakeupExpiryDecision.Post(timeoutAfterMs = null)
+        val expiryMs = parseExpiryEpochMs(expiresAt) ?: return WakeupExpiryDecision.Drop
+        val remainingMs = expiryMs - nowEpochMs
+        return if (remainingMs > 0L) {
+            WakeupExpiryDecision.Post(timeoutAfterMs = remainingMs)
+        } else {
+            WakeupExpiryDecision.Drop
+        }
+    }
 
     /**
      * Returns a deterministic notification tag for [eventId].

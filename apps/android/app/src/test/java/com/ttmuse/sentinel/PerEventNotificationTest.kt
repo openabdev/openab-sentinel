@@ -1,6 +1,8 @@
 package com.ttmuse.sentinel
 
 import com.ttmuse.sentinel.push.ApprovalNotifier
+import com.ttmuse.sentinel.push.WakeupExpiryDecision
+import java.time.Instant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -130,5 +132,58 @@ class PerEventNotificationTest {
             activePendingIds = emptyList()
         )
         assertEquals(setOf(tagA, tagB), stale)
+    }
+
+    @Test
+    fun resolveWakeupExpiryDropsAlreadyExpired() {
+        val nowMs = 1_750_000_000_000L
+        val past = Instant.ofEpochMilli(nowMs - 5_000L).toString()
+        val exact = Instant.ofEpochMilli(nowMs).toString()
+
+        assertEquals(WakeupExpiryDecision.Drop, ApprovalNotifier.resolveWakeupExpiry(past, nowMs))
+        assertEquals(WakeupExpiryDecision.Drop, ApprovalNotifier.resolveWakeupExpiry(exact, nowMs))
+    }
+
+    @Test
+    fun resolveWakeupExpiryPostsLiveWithRemainingTimeout() {
+        val nowMs = 1_750_000_000_000L
+        val future = Instant.ofEpochMilli(nowMs + 123_456L).toString()
+
+        val decision = ApprovalNotifier.resolveWakeupExpiry(future, nowMs)
+        assertEquals(WakeupExpiryDecision.Post(timeoutAfterMs = 123_456L), decision)
+    }
+
+    @Test
+    fun resolveWakeupExpiryFallsBackForLegacyAbsentField() {
+        val nowMs = 1_750_000_000_000L
+        assertEquals(
+            WakeupExpiryDecision.Post(timeoutAfterMs = null),
+            ApprovalNotifier.resolveWakeupExpiry(null, nowMs)
+        )
+    }
+
+    @Test
+    fun resolveWakeupExpiryFailsSafeOnMalformedOrBlankValues() {
+        val nowMs = 1_750_000_000_000L
+        for (bad in listOf("", "   ", "not-a-timestamp", "2026-99-99T00:00:00Z")) {
+            assertEquals(WakeupExpiryDecision.Drop, ApprovalNotifier.resolveWakeupExpiry(bad, nowMs))
+        }
+    }
+
+    @Test
+    fun resolveWakeupExpirySupportsLowercaseAndColonlessOffsets() {
+        val nowMs = Instant.parse("2026-12-27T00:00:00Z").toEpochMilli()
+        assertEquals(
+            WakeupExpiryDecision.Post(timeoutAfterMs = 60_000L),
+            ApprovalNotifier.resolveWakeupExpiry("2026-12-27t00:01:00z", nowMs)
+        )
+        assertEquals(
+            WakeupExpiryDecision.Post(timeoutAfterMs = 90_000L),
+            ApprovalNotifier.resolveWakeupExpiry("2026-12-27T00:01:30+0000", nowMs)
+        )
+        assertEquals(
+            WakeupExpiryDecision.Post(timeoutAfterMs = 120_000L),
+            ApprovalNotifier.resolveWakeupExpiry("2026-12-26T19:02:00-0500", nowMs)
+        )
     }
 }
