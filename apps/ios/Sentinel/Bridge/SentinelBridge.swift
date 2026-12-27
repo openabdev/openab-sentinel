@@ -215,6 +215,12 @@ final class SentinelBridge: NSObject, WKScriptMessageHandler {
         return "window.SentinelApp && typeof window.SentinelApp.setSwipeConfig === 'function' && window.SentinelApp.setSwipeConfig(\(sanitizeForScriptContext(json)));"
     }
 
+    /// Generates the JS snippet used to update the card deck UI locale (`zh-Hant` / `en`).
+    static func setLocaleJavaScript(language: AppLanguage) -> String {
+        let literal = jsonStringLiteral(language.rawValue)
+        return "window.SentinelApp && typeof window.SentinelApp.setLocale === 'function' && window.SentinelApp.setLocale(\(literal));"
+    }
+
     // MARK: - WKScriptMessageHandler
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {

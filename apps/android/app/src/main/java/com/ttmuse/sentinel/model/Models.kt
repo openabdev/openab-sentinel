@@ -325,6 +325,25 @@ enum class BiometricPolicy(val wireValue: String, val displayName: String, val d
 }
 
 /**
+ * Bilingual UI language preference (`#297`).
+ * Fresh installs default to Traditional Chinese ([ZH_HANT]).
+ */
+enum class AppLanguage(val wireValue: String, val displayName: String) {
+    ZH_HANT("zh-Hant", "繁體中文"),
+    EN("en", "English");
+
+    companion object {
+        val DEFAULT = ZH_HANT
+
+        fun fromWire(value: String?): AppLanguage = when (value?.trim()?.lowercase()) {
+            "en", "en-us", "en-gb" -> EN
+            "zh-hant", "zh-tw", "zh-hk", "zh-mo" -> ZH_HANT
+            else -> DEFAULT
+        }
+    }
+}
+
+/**
  * Dual launcher icon choice matching iOS #141.
  */
 enum class AppIconChoice(val wireValue: String, val displayName: String, val aliasClassName: String) {

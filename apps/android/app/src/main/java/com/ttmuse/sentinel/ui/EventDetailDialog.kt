@@ -16,6 +16,8 @@ import androidx.appcompat.app.AlertDialog
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.ttmuse.sentinel.R
+import com.ttmuse.sentinel.model.AppLanguage
 import com.ttmuse.sentinel.model.DecisionKind
 import com.ttmuse.sentinel.model.DecodedPayload
 import com.ttmuse.sentinel.model.GateEvent
@@ -32,9 +34,11 @@ object EventDetailDialog {
         context: Context,
         event: GateEvent,
         isDemo: Boolean,
+        language: AppLanguage = AppLanguage.DEFAULT,
         onDecision: (DecisionKind) -> Unit,
         onExpired: (() -> Unit)? = null
     ) {
+        val lctx = AppLocalizer.contextFor(context, language)
         val pad = (16 * context.resources.displayMetrics.density).toInt()
         val smallPad = (8 * context.resources.displayMetrics.density).toInt()
 
@@ -46,7 +50,7 @@ object EventDetailDialog {
 
         if (isDemo) {
             root.addView(TextView(context).apply {
-                text = "DEMO EVENT — Local only"
+                text = lctx.getString(R.string.detail_demo_badge)
                 textSize = 11f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.parseColor("#FCD34D"))
@@ -61,7 +65,7 @@ object EventDetailDialog {
         }
 
         root.addView(TextView(context).apply {
-            text = "${event.action}  •  ${event.risk.displayLabel}"
+            text = "${event.action}  •  ${AppLocalizer.riskLabel(lctx, event.risk)}"
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor(riskColor))
@@ -78,28 +82,29 @@ object EventDetailDialog {
         }
 
         val visibilityLabel = when (event.visibility?.trim()?.lowercase()) {
-            "private", "私人 repo" -> "私人 repo"
-            "public", "公開 repo" -> "公開 repo"
+            "private", "私人 repo" -> lctx.getString(R.string.detail_visibility_private)
+            "public", "公開 repo" -> lctx.getString(R.string.detail_visibility_public)
             else -> null
         }
 
-        root.addView(metaLine(context, "Caller", event.caller))
-        val ghIdentity = event.githubLogin?.trim()?.takeIf { it.isNotEmpty() } ?: "GitHub 身分未知"
-        root.addView(metaLine(context, "GitHub", ghIdentity))
-        root.addView(metaLine(context, "Target", event.target))
+        root.addView(metaLine(context, lctx.getString(R.string.detail_label_caller), event.caller))
+        val ghIdentity = event.githubLogin?.trim()?.takeIf { it.isNotEmpty() }
+            ?: lctx.getString(R.string.detail_github_unknown)
+        root.addView(metaLine(context, lctx.getString(R.string.detail_label_github), ghIdentity))
+        root.addView(metaLine(context, lctx.getString(R.string.detail_label_target), event.target))
         if (visibilityLabel != null) {
-            root.addView(metaLine(context, "Visibility", visibilityLabel))
+            root.addView(metaLine(context, lctx.getString(R.string.detail_label_visibility), visibilityLabel))
         }
         if (!event.rawAction.isNullOrBlank()) {
-            root.addView(metaLine(context, "Request", event.rawAction))
+            root.addView(metaLine(context, lctx.getString(R.string.detail_label_request), event.rawAction))
         }
-        root.addView(metaLine(context, "Event ID", event.id))
-        root.addView(metaLine(context, "Expires", event.expiry))
+        root.addView(metaLine(context, lctx.getString(R.string.detail_label_event_id), event.id))
+        root.addView(metaLine(context, lctx.getString(R.string.detail_label_expires), event.expiry))
 
         val trimmedReason = event.reason.trim()
         if (trimmedReason.isEmpty() || trimmedReason == "未提供理由") {
             root.addView(TextView(context).apply {
-                text = "未提供理由"
+                text = lctx.getString(R.string.detail_reason_missing)
                 textSize = 14f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.parseColor("#FCD34D"))
@@ -107,7 +112,7 @@ object EventDetailDialog {
             })
         } else {
             root.addView(TextView(context).apply {
-                text = "理由（agent 自述）\n「$trimmedReason」"
+                text = lctx.getString(R.string.detail_reason_label, trimmedReason)
                 textSize = 14f
                 setTextColor(Color.parseColor("#D1D5DB"))
                 setPadding(0, pad, 0, smallPad)
@@ -117,8 +122,9 @@ object EventDetailDialog {
         if (event.scan.hits.isNotEmpty()) {
             val hitsText = event.scan.hits.toSortedMap().entries
                 .joinToString("\n") { "• ${it.key}: ${it.value}" }
+            val escalatedSuffix = if (event.scan.escalated) lctx.getString(R.string.detail_scan_escalated) else ""
             root.addView(TextView(context).apply {
-                text = "Scan Hits" + (if (event.scan.escalated) " (Escalated)" else "") + "\n$hitsText"
+                text = lctx.getString(R.string.detail_scan_hits) + escalatedSuffix + "\n$hitsText"
                 textSize = 13f
                 setTextColor(Color.parseColor("#FCA5A5"))
                 setPadding(0, smallPad, 0, pad)
@@ -129,7 +135,7 @@ object EventDetailDialog {
         val payload = event.payload
         if (payload != null && payload.fields.isNotEmpty()) {
             root.addView(TextView(context).apply {
-                text = DecodedPayload.UNTRUSTED_SECTION_HEADING
+                text = lctx.getString(R.string.detail_payload_heading)
                 textSize = 13f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.parseColor("#93C5FD"))
@@ -172,7 +178,7 @@ object EventDetailDialog {
 
             if (payload.truncated) {
                 root.addView(TextView(context).apply {
-                    text = "（伺服器已截斷超長內容）"
+                    text = lctx.getString(R.string.detail_payload_truncated)
                     textSize = 11f
                     setTextColor(Color.parseColor("#FCD34D"))
                     setPadding(0, 0, 0, smallPad)
@@ -187,7 +193,7 @@ object EventDetailDialog {
             .create()
 
         val expiredBanner = TextView(context).apply {
-            text = ExpiryPolicy.MESSAGE_EXPIRED
+            text = lctx.getString(R.string.detail_expired_banner)
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#FCA5A5"))
@@ -226,7 +232,7 @@ object EventDetailDialog {
             text = "✗"
             textSize = 24f
             setTextColor(Color.WHITE)
-            contentDescription = "Deny"
+            contentDescription = lctx.getString(R.string.detail_cd_deny)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#DC2626"))
                 cornerRadius = 24f
@@ -246,7 +252,7 @@ object EventDetailDialog {
             text = "✓"
             textSize = 24f
             setTextColor(Color.WHITE)
-            contentDescription = "Approve"
+            contentDescription = lctx.getString(R.string.detail_cd_approve)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#16A34A"))
                 cornerRadius = 24f

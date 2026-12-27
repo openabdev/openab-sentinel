@@ -14,48 +14,66 @@ struct SettingsView: View {
 
             VStack(spacing: 0) {
                 if appState.isDemoMode {
-                    DemoModeBanner {
+                    DemoModeBanner(language: appState.appLanguage) {
                         appState.exitDemoMode()
                     }
                 }
 
                 if isTopBarActive {
-                    ShellTopBar(title: appState.isDemoMode ? "Demo · 設定" : "設定", onOpenDrawer: onOpenDrawer)
+                    ShellTopBar(
+                        title: L10n.t(appState.isDemoMode ? "nav_title_settings_demo" : "nav_title_settings", appState.appLanguage),
+                        onOpenDrawer: onOpenDrawer,
+                        menuAccessibilityLabel: L10n.t("action_menu", appState.appLanguage)
+                    )
                 } else {
                     Color.clear
                         .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
                 }
 
                 Form {
-            Section("0. Demo Mode（離線預覽）") {
+            Section(L10n.t("settings_section_language", appState.appLanguage)) {
+                Picker(L10n.t("settings_section_language", appState.appLanguage), selection: $appState.appLanguage) {
+                    ForEach(AppLanguage.allCases) { lang in
+                        Text(lang.displayName).tag(lang)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("settingsLanguagePicker")
+                Text(L10n.t("settings_language_hint", appState.appLanguage))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .listRowBackground(SentinelShellPalette.surface)
+
+            Section(L10n.t("settings_section_demo", appState.appLanguage)) {
                 if appState.isDemoMode {
-                    LabeledContent("目前設定檔", value: DemoFixtures.profileName)
+                    LabeledContent(L10n.t("settings_demo_current_profile", appState.appLanguage), value: DemoFixtures.profileName)
                     Stepper(
                         value: $appState.demoRequestsPerHour,
                         in: DemoEventGenerator.minRatePerHour...DemoEventGenerator.maxRatePerHour
                     ) {
                         let avgMin = max(1, Int((60.0 / Double(appState.demoRequestsPerHour)).rounded()))
-                        Text("假請求頻率：\(appState.demoRequestsPerHour) 次／小時（約 \(avgMin) 分鐘）")
+                        Text(L10n.f("settings_demo_rate", appState.appLanguage, appState.demoRequestsPerHour, avgMin))
                             .font(.subheadline)
                     }
                     .accessibilityIdentifier("settingsDemoRateStepper")
-                    Text("您目前位於離線 Demo 模式。所有決定僅儲存在本機 DEMO 空間，絕不會連線或影響真實配對金鑰與資料。")
+                    Text(L10n.t("settings_demo_active_note", appState.appLanguage))
                         .font(.caption)
                         .foregroundStyle(.orange)
                     Button(role: .destructive) {
                         appState.exitDemoMode()
                     } label: {
-                        Label("Exit Demo Mode", systemImage: "rectangle.portrait.and.arrow.right")
+                        Label(L10n.t("settings_demo_exit", appState.appLanguage), systemImage: "rectangle.portrait.and.arrow.right")
                     }
                     .accessibilityIdentifier("settingsExitDemoButton")
                 } else {
-                    Text("無需 Endpoint 或配對，即可使用虛構範例事件離線體驗完整卡片、滑動與 Face ID 政策流程。")
+                    Text(L10n.t("settings_demo_intro", appState.appLanguage))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button {
                         appState.enterDemoMode()
                     } label: {
-                        Label("Try the demo", systemImage: "play.rectangle.fill")
+                        Label(L10n.t("settings_demo_try", appState.appLanguage), systemImage: "play.rectangle.fill")
                     }
                     .disabled(appState.isPairingMutationInFlight)
                     .accessibilityIdentifier("settingsTryDemoButton")
@@ -63,27 +81,27 @@ struct SettingsView: View {
             }
             .listRowBackground(SentinelShellPalette.surface)
 
-            Section("1. Sentinel Endpoint（使用者自填，無寫死）") {
+            Section(L10n.t("settings_section_endpoint", appState.appLanguage)) {
                 TextField("https://sentinel.example.ts.net", text: $appState.endpoint)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
                     .accessibilityIdentifier("endpointTextField")
 
-                LabeledContent("配對狀態") {
+                LabeledContent(L10n.t("settings_pairing_status", appState.appLanguage)) {
                     Text(pairingStatusLabel)
                         .foregroundStyle(pairingStatusColor)
                         .accessibilityIdentifier("pairingStatusText")
                 }
 
                 if let record = appState.activeEnrollmentRecord {
-                    LabeledContent("Device ID") {
+                    LabeledContent(L10n.t("settings_device_id", appState.appLanguage)) {
                         Text(record.deviceId)
                             .font(.caption.monospaced())
                             .foregroundStyle(SentinelShellPalette.primaryText)
                             .accessibilityIdentifier("pairedDeviceIdText")
                     }
-                    LabeledContent("RP ID") {
+                    LabeledContent(L10n.t("settings_rp_id", appState.appLanguage)) {
                         Text(record.rpId)
                             .font(.caption.monospaced())
                             .foregroundStyle(SentinelShellPalette.secondaryText)
@@ -94,23 +112,23 @@ struct SettingsView: View {
                     Button {
                         let trimmed = appState.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
                         if trimmed.isEmpty {
-                            pairingMessage = "請先輸入 self-hosted Sentinel endpoint URL。"
+                            pairingMessage = L10n.t("settings_pair_empty_error", appState.appLanguage)
                             return
                         }
-                        pairingMessage = "正在連線至 \(trimmed) 執行配對…"
+                        pairingMessage = L10n.f("settings_pair_connecting", appState.appLanguage, trimmed)
                         Task {
                             await appState.pairDevice()
                             switch appState.pairingState {
                             case .paired(let record):
-                                pairingMessage = "已成功配對裝置 \(record.deviceId)（RP: \(record.rpId)）。"
+                                pairingMessage = L10n.f("settings_pair_success", appState.appLanguage, record.deviceId, record.rpId)
                             case .failed(let message):
-                                pairingMessage = "配對失敗：\(message)"
+                                pairingMessage = L10n.f("settings_pair_failed", appState.appLanguage, message)
                             case .pendingRevoke(_, let reason):
                                 pairingMessage = reason
                             case .pendingLocalCleanup(_, let reason):
                                 pairingMessage = reason
                             case .pairing:
-                                pairingMessage = "配對中…"
+                                pairingMessage = L10n.t("settings_pairing_in_progress", appState.appLanguage)
                             case .unpaired:
                                 pairingMessage = nil
                             }
@@ -123,13 +141,13 @@ struct SettingsView: View {
                             } else {
                                 Image(systemName: "link.badge.plus")
                             }
-                            Text("配對裝置（Pair Device）")
+                            Text(L10n.t("settings_pair_button", appState.appLanguage))
                         }
                     }
                     .disabled(appState.pairingState == .pairing || appState.isDemoMode)
                     .accessibilityIdentifier("pairDeviceButton")
                 } else if appState.canUnpair {
-                    Text("若要重新配對，請先解除目前裝置配對（避免覆寫使用中的裝置金鑰）。")
+                    Text(L10n.t("settings_repair_note", appState.appLanguage))
                         .font(.caption)
                         .foregroundStyle(SentinelShellPalette.secondaryText)
                 }
@@ -156,7 +174,7 @@ struct SettingsView: View {
                         }
                     } label: {
                         Label(
-                            appState.pendingRevokeRecord == nil ? "解除配對（Unpair Device）" : "重試解除配對（Retry Unpair）",
+                            L10n.t(appState.pendingRevokeRecord == nil ? "settings_unpair_button" : "settings_retry_unpair_button", appState.appLanguage),
                             systemImage: "link.badge.minus"
                         )
                     }
@@ -170,7 +188,7 @@ struct SettingsView: View {
                             pairingMessage = appState.statusBanner
                         }
                     } label: {
-                        Label("清除本機金鑰（Clear Local Key）", systemImage: "trash")
+                        Label(L10n.t("settings_clear_key_button", appState.appLanguage), systemImage: "trash")
                     }
                     .accessibilityIdentifier("clearOrphanKeyButton")
                 }
@@ -183,36 +201,37 @@ struct SettingsView: View {
             }
             .listRowBackground(SentinelShellPalette.surface)
 
-            Section("2. 卡片 Theme（libnearpush 擁有定義）") {
-                Picker("Theme", selection: $appState.themeID) {
+            Section(L10n.t("settings_section_theme", appState.appLanguage)) {
+                Picker(L10n.t("settings_theme_picker", appState.appLanguage), selection: $appState.themeID) {
                     ForEach([ThemeID.styleB, ThemeID.styleA]) { theme in
-                        Text(theme.displayName).tag(theme)
+                        Text(L10n.themeName(theme, appState.appLanguage)).tag(theme)
                     }
                 }
                 .pickerStyle(.inline)
 
-                Text("切換後立即透過 bridge 通知 WKWebView 重新渲染。預設為 Style B「動作領銜」。")
+                Text(L10n.t("settings_theme_hint", appState.appLanguage))
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                Toggle("交換左右滑動方向", isOn: $appState.swapSwipeDirection)
+                Toggle(L10n.t("settings_swipe_swap", appState.appLanguage), isOn: $appState.swapSwipeDirection)
                 Text(
-                    appState.swapSwipeDirection
-                        ? "目前：右滑 = 准 (Go) · 左滑 = 駁 (No Go)"
-                        : "目前（預設）：左滑 = 准 (Go) · 右滑 = 駁 (No Go)"
+                    L10n.t(
+                        appState.swapSwipeDirection ? "settings_swipe_swapped_hint" : "settings_swipe_default_hint",
+                        appState.appLanguage
+                    )
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }
             .listRowBackground(SentinelShellPalette.surface)
 
-            Section("3. Face ID 驗證") {
+            Section(L10n.t("settings_section_faceid", appState.appLanguage)) {
                 ForEach(FaceIDPolicy.allCases) { policy in
                     Button {
                         appState.faceIDPolicy = policy
                     } label: {
                         HStack {
-                            Text(policy.displayName)
+                            Text(L10n.faceIDPolicyName(policy, appState.appLanguage))
                                 .foregroundStyle(.primary)
                             Spacer()
                             if appState.faceIDPolicy == policy {
@@ -223,73 +242,73 @@ struct SettingsView: View {
                         }
                     }
                     .accessibilityIdentifier("faceIDPolicy_\(policy.rawValue)")
-                    .accessibilityLabel(policy.displayName)
+                    .accessibilityLabel(L10n.faceIDPolicyName(policy, appState.appLanguage))
                     .accessibilityAddTraits(appState.faceIDPolicy == policy ? .isSelected : [])
                 }
 
-                Text(appState.faceIDPolicy.detailDescription)
+                Text(L10n.faceIDPolicyDescription(appState.faceIDPolicy, appState.appLanguage))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("faceIDPolicyDescription")
 
-                Text("此政策僅適用於核准（放行）；駁回永遠不需要 Face ID，即使生物辨識不可用亦可立即駁回。")
+                Text(L10n.t("settings_faceid_reject_note", appState.appLanguage))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("faceIDRejectBypassNote")
             }
             .listRowBackground(SentinelShellPalette.surface)
 
-            Section("4. 連線模式（背景推播喚醒待 APNs 啟用）") {
-                Picker("Connection Mode", selection: $appState.connectionMode) {
+            Section(L10n.t("settings_section_connection", appState.appLanguage)) {
+                Picker(L10n.t("settings_connection_picker", appState.appLanguage), selection: $appState.connectionMode) {
                     ForEach(ConnectionMode.allCases) { mode in
-                        Text(mode.displayName).tag(mode)
+                        Text(L10n.connectionModeName(mode, appState.appLanguage)).tag(mode)
                     }
                 }
                 .pickerStyle(.inline)
 
-                Text(appState.connectionMode.detailDescription)
+                Text(L10n.connectionModeDescription(appState.connectionMode, appState.appLanguage))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             .listRowBackground(SentinelShellPalette.surface)
 
-            Section("5. 兩層身分狀態（Two-Layer Identity）") {
-                LabeledContent("裝置層（Tailnet direct-bind）") {
-                    Text(appState.identityStatus.deviceLayerTailnetConnected ? "已配對" : "未配對")
+            Section(L10n.t("settings_section_identity", appState.appLanguage)) {
+                LabeledContent(L10n.t("settings_identity_device", appState.appLanguage)) {
+                    Text(L10n.t(appState.identityStatus.deviceLayerTailnetConnected ? "settings_identity_paired" : "settings_identity_unpaired", appState.appLanguage))
                         .foregroundStyle(appState.identityStatus.deviceLayerTailnetConnected ? .green : .secondary)
                 }
-                LabeledContent("Secure Enclave 裝置金鑰") {
-                    Text(appState.identityStatus.deviceLayerEnrolledKey ? "已註冊" : "未註冊（需配對）")
+                LabeledContent(L10n.t("settings_identity_key", appState.appLanguage)) {
+                    Text(L10n.t(appState.identityStatus.deviceLayerEnrolledKey ? "settings_identity_enrolled" : "settings_identity_not_enrolled", appState.appLanguage))
                         .foregroundStyle(appState.identityStatus.deviceLayerEnrolledKey ? .green : .orange)
                 }
-                LabeledContent("機主在場層（Passkey）") {
-                    Text(appState.identityStatus.ownerPresencePasskeyEnrolled ? "已註冊" : "未註冊 [FOLLOW-UP]")
+                LabeledContent(L10n.t("settings_identity_passkey", appState.appLanguage)) {
+                    Text(L10n.t(appState.identityStatus.ownerPresencePasskeyEnrolled ? "settings_identity_enrolled" : "settings_identity_followup", appState.appLanguage))
                         .foregroundStyle(.secondary)
                 }
-                LabeledContent("機主在場層（Face ID）") {
-                    Text("REAL LocalAuthentication")
+                LabeledContent(L10n.t("settings_identity_faceid", appState.appLanguage)) {
+                    Text(L10n.t("settings_identity_faceid_real", appState.appLanguage))
                         .foregroundStyle(.green)
                 }
-                LabeledContent("APNs Push Token") {
-                    Text(appState.apnsService.currentTokenHex ?? "未註冊 [FOLLOW-UP]")
+                LabeledContent(L10n.t("settings_identity_apns", appState.appLanguage)) {
+                    Text(appState.apnsService.currentTokenHex ?? L10n.t("settings_identity_followup", appState.appLanguage))
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                 }
             }
             .listRowBackground(SentinelShellPalette.surface)
 
-            Section("6. App 圖示") {
+            Section(L10n.t("settings_section_icon", appState.appLanguage)) {
                 HStack(spacing: 12) {
                     appIconOptionCard(
-                        title: "鋪首（Style K）",
-                        subtitle: "預設",
+                        title: L10n.t("settings_icon_pushou_title", appState.appLanguage),
+                        subtitle: L10n.t("settings_icon_pushou_subtitle", appState.appLanguage),
                         previewImageName: "IconPreviewPushou",
                         iconName: nil,
                         accessibilityID: "appIconOption_pushou"
                     )
                     appIconOptionCard(
-                        title: "燒餅",
-                        subtitle: "試行選項",
+                        title: L10n.t("settings_icon_shaobing_title", appState.appLanguage),
+                        subtitle: L10n.t("settings_icon_shaobing_subtitle", appState.appLanguage),
                         previewImageName: "IconPreviewShaobing",
                         iconName: "AppIconShaobing",
                         accessibilityID: "appIconOption_shaobing"
@@ -297,7 +316,7 @@ struct SettingsView: View {
                 }
                 .padding(.vertical, 4)
 
-                Text("預設為鋪首獸面（Style K）圖示，可隨時切換為燒餅試行圖示。iOS 切換圖示時會顯示系統確認提示。")
+                Text(L10n.t("settings_icon_hint", appState.appLanguage))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -377,11 +396,11 @@ struct SettingsView: View {
             }
             .listRowBackground(SentinelShellPalette.surface)
 
-            Section("原況標示（Real vs Follow-up）") {
-                Text("REAL：Bundle 設定、UserDefaults 持久化、WKWebView 2-method bridge、Style A/B 即時切換、Face ID LocalAuthentication、Secure Enclave P-256 金鑰與 ECDSA-DER 簽章、live /api/v1/pairing/* PoP 配對客戶端、本機決定紀錄。")
+            Section(L10n.t("settings_section_status_notes", appState.appLanguage)) {
+                Text(L10n.t("settings_notes_real", appState.appLanguage))
                     .font(.caption)
                     .foregroundStyle(.green)
-                Text("FOLLOW-UP：Passkey WebAuthn attestation、APNs .p8 推播註冊/接收、live Sentinel / WebSocket 事件串流與全文/diff API。")
+                Text(L10n.t("settings_notes_followup", appState.appLanguage))
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
@@ -468,16 +487,16 @@ struct SettingsView: View {
     private func switchAppIcon(to iconName: String?, displayName: String) {
         guard activeAlternateIconName != iconName else { return }
         guard UIApplication.shared.supportsAlternateIcons else {
-            appState.setStatusBanner("目前裝置不支援切換 App 圖示", isError: true)
+            appState.setStatusBanner(L10n.t("settings_icon_unsupported", appState.appLanguage), isError: true)
             return
         }
         UIApplication.shared.setAlternateIconName(iconName) { error in
             DispatchQueue.main.async {
                 if let error {
-                    appState.setStatusBanner("切換 App 圖示失敗：\(error.localizedDescription)", isError: true)
+                    appState.setStatusBanner(L10n.f("settings_icon_failed", appState.appLanguage, error.localizedDescription), isError: true)
                 } else {
                     activeAlternateIconName = UIApplication.shared.alternateIconName
-                    appState.setStatusBanner("已切換 App 圖示為「\(displayName)」", isError: false)
+                    appState.setStatusBanner(L10n.f("settings_icon_switched", appState.appLanguage, displayName), isError: false)
                 }
             }
         }
@@ -486,17 +505,17 @@ struct SettingsView: View {
     private var pairingStatusLabel: String {
         switch appState.pairingState {
         case .unpaired:
-            return "未配對"
+            return L10n.t("pairing_unpaired", appState.appLanguage)
         case .pairing:
-            return "配對中…"
+            return L10n.t("pairing_pairing", appState.appLanguage)
         case .paired:
-            return "已配對"
+            return L10n.t("pairing_paired", appState.appLanguage)
         case .pendingRevoke:
-            return "待撤銷"
+            return L10n.t("pairing_pending_revoke", appState.appLanguage)
         case .pendingLocalCleanup:
-            return "待清除金鑰"
+            return L10n.t("pairing_pending_cleanup", appState.appLanguage)
         case .failed:
-            return "配對失敗"
+            return L10n.t("pairing_failed", appState.appLanguage)
         }
     }
 

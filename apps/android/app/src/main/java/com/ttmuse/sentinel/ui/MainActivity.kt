@@ -49,6 +49,7 @@ import com.ttmuse.sentinel.demo.DemoNotifier
 import com.ttmuse.sentinel.demo.DemoSession
 import com.ttmuse.sentinel.demo.SentinelSessionRouter
 import com.ttmuse.sentinel.model.AppIconChoice
+import com.ttmuse.sentinel.model.AppLanguage
 import com.ttmuse.sentinel.model.AutopilotMode
 import com.ttmuse.sentinel.model.BiometricPolicy
 import com.ttmuse.sentinel.model.ConnectionPhase
@@ -123,6 +124,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
     private lateinit var statusChip: LinearLayout
+    private lateinit var settingsButton: Button
     private lateinit var webView: WebView
 
     private var activeProfileKeyPresent: Boolean = false
@@ -135,15 +137,18 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private var wsLastConnectedAtMillis: Long? = null
     private var wsLastError: String? = null
 
+    private fun lctx() = AppLocalizer.contextFor(this, store.appLanguage)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        store = ProfileStore.fromContext(this)
+        AppLocalizer.applyAppLocale(store.appLanguage)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
         }
 
-        store = ProfileStore.fromContext(this)
         keyStoreProvider = AndroidKeyStoreProvider()
         biometricGate = BiometricPolicyGate(AndroidBiometricAuthenticator(this))
         bridge = SentinelBridge(
@@ -393,15 +398,16 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         titleCol.addView(statusChip, chipParams)
         topBar.addView(titleCol)
 
-        topBar.addView(Button(this).apply {
-            text = "Settings"
+        settingsButton = Button(this).apply {
+            text = lctx().getString(R.string.settings_title)
             textSize = 12f
             setOnClickListener { openSettings() }
-        })
+        }
+        topBar.addView(settingsButton)
         root.addView(topBar)
 
         demoBanner = TextView(this).apply {
-            text = getString(R.string.demo_banner)
+            text = lctx().getString(R.string.demo_banner)
             textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#111827"))
@@ -413,7 +419,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         root.addView(demoBanner)
 
         keyLostBanner = TextView(this).apply {
-            text = getString(R.string.key_lost_banner)
+            text = lctx().getString(R.string.key_lost_banner)
             textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
@@ -570,7 +576,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                         if (wsConnected) {
                             newCardTracker.markSeededIfUnseeded()
                         }
-                        wsLastError = "Catch-up error: ${e.message}"
+                        wsLastError = lctx().getString(R.string.status_catchup_error, e.message ?: "")
                         updateConnectionIndicator()
                     }
                 }
@@ -796,12 +802,13 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         pushStateToWebView()
         ensureExpiryTicker()
         if (showToast) {
-            Toast.makeText(this, ExpiryPolicy.MESSAGE_EXPIRED, Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, lctx().getString(R.string.detail_expired_banner), Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun pushStateToWebView() {
         if (!webViewReady) return
+        webView.evaluateJavascript(SentinelBridge.setLocaleJavaScript(store.appLanguage), null)
         webView.evaluateJavascript(SentinelBridge.applyThemeJavaScript(store.themeId), null)
         webView.evaluateJavascript(SentinelBridge.setSwipeConfigJavaScript(store.swapSwipeDirection), null)
         webView.evaluateJavascript(SentinelBridge.setEventsJavaScript(currentDisplayEvents()), null)
@@ -975,7 +982,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             // Red-card rule: credential-hit cards cannot be swipe-approved from the deck.
             if (request.decision == DecisionKind.APPROVE && event.risk == RiskLevel.RED) {
                 pushStateToWebView()
-                Toast.makeText(this, "Red card locked — open detail view to approve.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, lctx().getString(R.string.toast_red_card_locked), Toast.LENGTH_SHORT).show()
                 return@runOnUiThread
             }
             handleDecision(event, request.decision)
@@ -991,6 +998,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 context = this,
                 event = event,
                 isDemo = store.demoModeEnabled,
+                language = store.appLanguage,
                 onDecision = { decision -> handleDecision(event, decision) },
                 onExpired = { discardExpiredLocally(event.id, fallbackEvent = event, showToast = false) }
             )
@@ -999,7 +1007,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     override fun onRejected(error: BridgeError, method: String) {
         runOnUiThread {
-            Toast.makeText(this, "Bridge rejected $method: ${error.message}", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, lctx().getString(R.string.toast_bridge_rejected, method, error.message ?: ""), Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -1049,15 +1057,15 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     ownerPresenceVerified = allowed.verified
                 )
                 pushStateToWebView()
-                val label = if (decision == DecisionKind.APPROVE) "Approved" else "Denied"
-                Toast.makeText(this@MainActivity, "DEMO: $label (local only)", Toast.LENGTH_SHORT).show()
+                val msgRes = if (decision == DecisionKind.APPROVE) R.string.toast_demo_approved else R.string.toast_demo_denied
+                Toast.makeText(this@MainActivity, lctx().getString(msgRes), Toast.LENGTH_SHORT).show()
                 return@launch
             }
 
             val profile = store.getActiveProfile()
             if (profile == null || !profile.isPaired) {
                 pushStateToWebView()
-                Toast.makeText(this@MainActivity, "Not paired with any gate endpoint.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_not_paired), Toast.LENGTH_SHORT).show()
                 return@launch
             }
 
@@ -1100,7 +1108,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 pushStateToWebView()
                 Toast.makeText(
                     this@MainActivity,
-                    "${decision.wireValue.uppercase()} submitted",
+                    lctx().getString(R.string.toast_decision_submitted, decision.wireValue.uppercase()),
                     Toast.LENGTH_SHORT
                 ).show()
             } catch (e: KeyStoreError) {
@@ -1116,10 +1124,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     ApprovalNotifier.cancelNotification(this@MainActivity, event.id)
                     pushStateToWebView()
                     ensureExpiryTicker()
-                    Toast.makeText(this@MainActivity, ExpiryPolicy.MESSAGE_EXPIRED, Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, lctx().getString(R.string.detail_expired_banner), Toast.LENGTH_LONG).show()
                 } else {
                     pushStateToWebView()
-                    Toast.makeText(this@MainActivity, "Submit failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_submit_failed, e.message ?: ""), Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -1172,17 +1180,49 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     override fun onBiometricPolicyChanged(policy: BiometricPolicy) {
-        Toast.makeText(this, "Biometric policy: ${policy.displayName}", Toast.LENGTH_SHORT).show()
+        Toast.makeText(
+            this,
+            lctx().getString(R.string.toast_biometric_updated, AppLocalizer.biometricName(lctx(), policy)),
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     override fun onAppIconChanged(choice: AppIconChoice) {
         AppIconSwitcher.apply(this, choice)
-        Toast.makeText(this, "App icon updated to ${choice.displayName}", Toast.LENGTH_SHORT).show()
+        Toast.makeText(
+            this,
+            lctx().getString(R.string.toast_icon_updated, AppLocalizer.appIconName(lctx(), choice)),
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    override fun onLanguageChanged(language: AppLanguage) {
+        val ctx = AppLocalizer.contextFor(this, language)
+        settingsButton.text = ctx.getString(R.string.settings_title)
+        demoBanner.text = ctx.getString(R.string.demo_banner)
+        keyLostBanner.text = ctx.getString(R.string.key_lost_banner)
+        if (store.demoModeEnabled) {
+            statusLabel.text = ctx.getString(R.string.status_demo, store.demoRatePerHour)
+        } else {
+            val profile = store.getActiveProfile()
+            statusLabel.text = when {
+                profile == null || !profile.isPaired -> ctx.getString(R.string.status_not_paired)
+                wsConnected -> ctx.getString(R.string.status_connected_ws)
+                else -> ctx.getString(R.string.status_connecting)
+            }
+        }
+        AppLocalizer.applyAppLocale(language)
+        pushStateToWebView()
+        Toast.makeText(this, ctx.getString(R.string.toast_language_updated), Toast.LENGTH_SHORT).show()
+        // Re-render the open Settings dialog immediately in the new language.
+        settingsDialogHandle?.dismiss()
+        settingsDialogHandle = null
+        openSettings()
     }
 
     override fun onPairEndpoint(endpoint: String) {
         if (store.demoModeEnabled) {
-            Toast.makeText(this, "Disable Demo Mode before pairing a live endpoint.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, lctx().getString(R.string.toast_demo_pair_blocked), Toast.LENGTH_SHORT).show()
             return
         }
         val activeGate = sessionRouter.activeGateClient()
@@ -1212,7 +1252,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     }
                     Toast.makeText(
                         this@MainActivity,
-                        "Paired (${result.keyInfo.securityLevelLabel})",
+                        lctx().getString(R.string.toast_paired, result.keyInfo.securityLevelLabel),
                         Toast.LENGTH_LONG
                     ).show()
                     refreshMode()
@@ -1220,7 +1260,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "Pairing failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_pairing_failed, e.message ?: ""), Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -1238,9 +1278,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             unpairCoordinator.unpair(
                 endpoint = endpoint,
                 isDemoMode = store.demoModeEnabled,
-                onDemoBlocked = { msg ->
+                onDemoBlocked = { _ ->
                     refreshOpenSettingsDialog()
-                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_demo_unpair_blocked), Toast.LENGTH_SHORT).show()
                 },
                 onStarted = {
                     refreshOpenSettingsDialog()
@@ -1262,13 +1302,13 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     when (result) {
                         is UnpairResult.Success -> {
                             ApprovalNotifier.cancelAllNotifications(this@MainActivity)
-                            Toast.makeText(this@MainActivity, "Unpaired successfully.", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_unpaired), Toast.LENGTH_SHORT).show()
                             refreshMode()
                         }
                         is UnpairResult.Failed -> {
                             Toast.makeText(
                                 this@MainActivity,
-                                errorMessage ?: UnpairCoordinator.formatFailureMessage(result.error),
+                                lctx().getString(R.string.toast_unpair_failed, result.error.message ?: ""),
                                 Toast.LENGTH_LONG
                             ).show()
                         }
@@ -1281,7 +1321,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     override fun onResetDemo() {
         demoSession.reset()
         pushStateToWebView()
-        Toast.makeText(this, "Demo events reset", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, lctx().getString(R.string.toast_demo_reset), Toast.LENGTH_SHORT).show()
     }
 
     companion object {

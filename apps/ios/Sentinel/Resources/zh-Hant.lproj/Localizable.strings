@@ -1,0 +1,200 @@
+/* Sentinel iOS - Traditional Chinese (zh-Hant, default) */
+
+/* General */
+"app_name" = "Sentinel";
+"action_close" = "關閉";
+"action_exit" = "離開";
+"action_clear" = "清除";
+"action_menu" = "選單";
+"action_close_menu" = "關閉選單";
+"action_dismiss_banner" = "關閉提示";
+
+/* Navigation & Drawer */
+"nav_cards" = "卡片";
+"nav_history" = "紀錄";
+"nav_settings" = "設定";
+"nav_title_cards" = "Gate 卡片";
+"nav_title_cards_demo" = "Demo · Gate 卡片";
+"nav_title_history" = "決定紀錄";
+"nav_title_history_demo" = "Demo · 決定紀錄";
+"nav_title_settings" = "設定";
+"nav_title_settings_demo" = "Demo · 設定";
+"nav_title_detail" = "事件詳情 [STUB]";
+"nav_title_detail_demo" = "Demo · 事件詳情";
+"drawer_subtitle_live" = "Gate 客戶端";
+"drawer_subtitle_demo" = "離線 Demo 模式";
+"drawer_simulate_event" = "模擬事件";
+"drawer_theme" = "主題";
+"drawer_exit_demo" = "離開 Demo";
+
+/* Demo Banner */
+"demo_badge" = "DEMO";
+"demo_banner_text" = "離線範例資料 · 絕不傳送";
+
+/* Settings */
+"settings_section_language" = "語言";
+"settings_language_hint" = "切換後立即生效，重啟後仍會保留。";
+"settings_language_switched" = "已切換為繁體中文";
+"settings_section_demo" = "0. Demo 模式（離線預覽）";
+"settings_demo_current_profile" = "目前設定檔";
+"settings_demo_rate" = "假請求頻率：%d 次／小時（約 %d 分鐘）";
+"settings_demo_active_note" = "您目前位於離線 Demo 模式。所有決定僅儲存在本機 DEMO 空間，絕不會連線或影響真實配對金鑰與資料。";
+"settings_demo_exit" = "離開 Demo 模式";
+"settings_demo_intro" = "無需 Endpoint 或配對，即可使用虛構範例事件離線體驗完整卡片、滑動與 Face ID 政策流程。";
+"settings_demo_try" = "試用 Demo";
+"settings_section_endpoint" = "1. Sentinel Endpoint（使用者自填，無寫死）";
+"settings_pairing_status" = "配對狀態";
+"settings_device_id" = "Device ID";
+"settings_rp_id" = "RP ID";
+"settings_pair_empty_error" = "請先輸入 self-hosted Sentinel endpoint URL。";
+"settings_pair_connecting" = "正在連線至 %@ 執行配對…";
+"settings_pair_success" = "已成功配對裝置 %@（RP: %@）。";
+"settings_pair_failed" = "配對失敗：%@";
+"settings_pairing_in_progress" = "配對中…";
+"settings_pair_button" = "配對裝置（Pair Device）";
+"settings_repair_note" = "若要重新配對，請先解除目前裝置配對（避免覆寫使用中的裝置金鑰）。";
+"settings_unpair_button" = "解除配對（Unpair Device）";
+"settings_retry_unpair_button" = "重試解除配對（Retry Unpair）";
+"settings_clear_key_button" = "清除本機金鑰（Clear Local Key）";
+"settings_section_theme" = "2. 卡片 Theme（libnearpush 擁有定義）";
+"settings_theme_picker" = "主題";
+"settings_theme_hint" = "切換後立即透過 bridge 通知 WKWebView 重新渲染。預設為 Style B「動作領銜」。";
+"settings_swipe_swap" = "交換左右滑動方向";
+"settings_swipe_swapped_hint" = "目前：右滑 = 准 (Go) · 左滑 = 駁 (No Go)";
+"settings_swipe_default_hint" = "目前（預設）：左滑 = 准 (Go) · 右滑 = 駁 (No Go)";
+"settings_section_faceid" = "3. Face ID 驗證";
+"settings_faceid_reject_note" = "此政策僅適用於核准（放行）；駁回永遠不需要 Face ID，即使生物辨識不可用亦可立即駁回。";
+"settings_section_connection" = "4. 連線模式（背景推播喚醒待 APNs 啟用）";
+"settings_connection_picker" = "連線模式";
+"settings_section_identity" = "5. 兩層身分狀態（Two-Layer Identity）";
+"settings_identity_device" = "裝置層（Tailnet direct-bind）";
+"settings_identity_paired" = "已配對";
+"settings_identity_unpaired" = "未配對";
+"settings_identity_key" = "Secure Enclave 裝置金鑰";
+"settings_identity_enrolled" = "已註冊";
+"settings_identity_not_enrolled" = "未註冊（需配對）";
+"settings_identity_passkey" = "機主在場層（Passkey）";
+"settings_identity_followup" = "未註冊 [FOLLOW-UP]";
+"settings_identity_faceid" = "機主在場層（Face ID）";
+"settings_identity_faceid_real" = "REAL LocalAuthentication";
+"settings_identity_apns" = "APNs Push Token";
+"settings_section_icon" = "6. App 圖示";
+"settings_icon_pushou_title" = "鋪首（Style K）";
+"settings_icon_pushou_subtitle" = "預設";
+"settings_icon_shaobing_title" = "燒餅";
+"settings_icon_shaobing_subtitle" = "試行選項";
+"settings_icon_hint" = "預設為鋪首獸面（Style K）圖示，可隨時切換為燒餅試行圖示。iOS 切換圖示時會顯示系統確認提示。";
+"settings_icon_unsupported" = "目前裝置不支援切換 App 圖示";
+"settings_icon_failed" = "切換 App 圖示失敗：%@";
+"settings_icon_switched" = "已切換 App 圖示為「%@」";
+"settings_section_status_notes" = "原況標示（Real vs Follow-up）";
+"settings_notes_real" = "REAL：Bundle 設定、UserDefaults 持久化、WKWebView 2-method bridge、Style A/B 即時切換、Face ID LocalAuthentication、Secure Enclave P-256 金鑰與 ECDSA-DER 簽章、live /api/v1/pairing/* PoP 配對客戶端、本機決定紀錄。";
+"settings_notes_followup" = "FOLLOW-UP：Passkey WebAuthn attestation、APNs .p8 推播註冊/接收、live Sentinel / WebSocket 事件串流與全文/diff API。";
+
+/* Pairing Status */
+"pairing_unpaired" = "未配對";
+"pairing_pairing" = "配對中…";
+"pairing_paired" = "已配對";
+"pairing_pending_revoke" = "待撤銷";
+"pairing_pending_cleanup" = "待清除金鑰";
+"pairing_failed" = "配對失敗";
+
+/* Themes */
+"theme_style_a" = "Style A — 標題領銜 (Title-first)";
+"theme_style_b" = "Style B — 動作領銜 (Action-first, Default)";
+"theme_style_c" = "Style C — 脈絡領銜 (Context-first)";
+"theme_style_d" = "Style D — 精簡 (Compact)";
+
+/* Face ID Policies */
+"faceid_all_name" = "全部決策都需要";
+"faceid_all_desc" = "每一次核准（放行）都需要通過 Face ID 驗證後才簽署；駁回永遠免驗證。";
+"faceid_none_name" = "全部都不需要";
+"faceid_none_desc" = "核准（放行）時不要求 Face ID（仍保留登入解鎖與紅色卡片詳情頁鎖定規則）；駁回永遠免驗證。";
+"faceid_medium_high_name" = "只有中高風險才需要";
+"faceid_medium_high_desc" = "核准中風險（橘燈 infra）與高風險（紅燈 credential）需要 Face ID；低風險直接簽署；駁回永遠免驗證。";
+"faceid_high_only_name" = "只有高風險才需要";
+"faceid_high_only_desc" = "預設：僅核准高風險（紅燈）需要 Face ID；中／低風險直接簽署；駁回永遠免驗證。";
+
+/* Connection Modes */
+"conn_apns_name" = "APNs 推播（預設）";
+"conn_apns_desc" = "不維持長連線。啟用 APNs 後，推播會以精簡的動作與目標中繼資料喚醒 App，再抓取完整詳情。";
+"conn_ws_name" = "WebSocket（僅前景）";
+"conn_ws_desc" = "前景即時更新卡片並抑制重複推播；進入背景時 iOS 會暫停 WebSocket，改由 APNs 喚醒。";
+
+/* Risk Levels */
+"risk_none" = "無命中";
+"risk_orange" = "基礎設施警示";
+"risk_red" = "紅色鎖定";
+
+/* Visibility */
+"visibility_private" = "私人 repo";
+"visibility_public" = "公開 repo";
+
+/* Event Detail */
+"detail_section_summary" = "事件摘要";
+"detail_label_mode" = "模式";
+"detail_demo_badge" = "DEMO · 僅本機";
+"detail_label_id" = "ID";
+"detail_label_action" = "動作";
+"detail_label_target" = "目標";
+"detail_label_visibility" = "可見度";
+"detail_label_caller" = "呼叫者";
+"detail_label_risk" = "風險";
+"detail_section_title_reason" = "標題與理由";
+"detail_reason_missing" = "未提供理由";
+"detail_reason_label" = "理由（agent 自述）";
+"detail_section_scan" = "掃描結果（類別 × 次數）";
+"detail_scan_none" = "無命中";
+"detail_scan_escalated_label" = "升級風險";
+"detail_scan_escalated_value" = "已升級";
+"detail_payload_heading" = "請求內容（未信任輸入）";
+"detail_payload_truncated" = "（伺服器已截斷超長內容）";
+"detail_payload_ref" = "引用：%@";
+"detail_payload_empty" = "此事件未附帶解碼後的請求內容。";
+"detail_expired_banner" = "此請求已過期";
+"detail_verifying" = "驗證中…";
+
+/* Decision History */
+"history_empty_title" = "尚無決定紀錄";
+"history_empty_desc" = "在卡片頁按下「准」或「駁」並完成 Face ID 驗證後，會記錄於此。";
+"history_section_demo" = "DEMO — 本機決定紀錄（絕不傳送）";
+"history_section_live" = "本機已簽署決定";
+"history_approve" = "准 (approve)";
+"history_deny" = "駁 (deny)";
+"history_auth_method" = "驗證方式：%@";
+"history_time" = "時間：%@";
+"history_signature" = "簽章：%@";
+"history_cleared_demo" = "已清除 DEMO 本機決定紀錄";
+"history_cleared_live" = "已清除本機決定紀錄";
+
+/* Login View */
+"login_subtitle" = "iPhone 混合客戶端原型";
+"login_offline_note" = "無線上連線 · 僅供本機卡片與驗證流程原型測試";
+"login_faceid_authenticating" = "驗證中…";
+"login_faceid_unlock" = "使用 Face ID 解鎖（REAL）";
+"login_passkey_register" = "註冊 Passkey（Face ID）";
+"login_passkey_reauth" = "重新以 Passkey 驗證";
+"login_passkey_lost" = "Passkey 遺失 · 請重新配對";
+"login_passkey_login" = "Passkey 登入（Face ID）";
+"login_passkey_expired_note" = "Feed Session 已過期，請重新以 Passkey + Face ID 驗證（不自動續期）。";
+"login_passkey_lost_note" = "Passkey 憑證遺失或失效，請重新配對裝置（不會自動重建金鑰）。";
+"login_passkey_ready_note" = "Passkey 已就緒，點擊以取得短效 Feed Session。";
+"login_footer_1" = "兩層身分：Tailnet 節點（裝置層）＋ Passkey/Face ID（機主在場層）";
+"login_footer_2" = "APNs 推播目前為 [STUB] · 裝置金鑰簽章（ECDSA-P256-SHA256 DER）";
+
+/* Banners & Errors */
+"banner_bridge_rejected" = "Bridge 拒絕未知或無效呼叫 %@: %@";
+"banner_demo_entered" = "已進入 DEMO 離線模式（僅使用本機範例資料，不會連線或修改真實配對）";
+"banner_demo_pairing_busy" = "配對或解除配對進行中，請完成後再進入 Demo 模式。";
+"banner_already_paired" = "裝置已配對，請先解除配對（Unpair）後再重新配對。";
+"banner_orphan_key_cleanup" = "尚有未清除的本機金鑰，請先清除本機金鑰後再重新配對。";
+"banner_paired_device" = "已完成配對：%@";
+"banner_unpaired" = "已解除配對（遠端已撤銷，本機金鑰已清除）";
+"banner_orphan_cleared" = "已清除本機孤兒金鑰，現在可以重新配對。";
+"banner_simulated_event" = "已模擬收到事件 %@（未連線至真實 Sentinel）";
+"banner_auth_success" = "已透過 %@ 驗證機主在場";
+"banner_auth_failed" = "驗證失敗：%@";
+"banner_sign_failed" = "簽署取消或失敗：%@";
+"banner_decision_recorded" = "已記錄「%@」%@（%@ · %@）";
+"decision_approve_short" = "准";
+"decision_deny_short" = "駁";

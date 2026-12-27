@@ -20,9 +20,11 @@ import androidx.appcompat.app.AlertDialog
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.ttmuse.sentinel.R
 import com.ttmuse.sentinel.crypto.DeviceKeyInfo
 import com.ttmuse.sentinel.demo.DemoEventGenerator
 import com.ttmuse.sentinel.model.AppIconChoice
+import com.ttmuse.sentinel.model.AppLanguage
 import com.ttmuse.sentinel.model.AutopilotMode
 import com.ttmuse.sentinel.model.AutopilotStatusResponse
 import com.ttmuse.sentinel.model.BiometricPolicy
@@ -74,13 +76,27 @@ data class SettingsProfileUiState(
             unpairErrorsByEndpoint = unpairErrorsByEndpoint + (endpoint to message)
         )
 
-    fun formatKeyDiagnostics(): String =
-        if (keyInfo != null) {
-            "Key ID: ${keyInfo.keyId}\nSource: ${keyInfo.keySource.displayLabel}\n" +
-                "Hardware backed: ${keyInfo.insideSecureHardware}\nSecurity level: ${keyInfo.securityLevelLabel}"
-        } else {
-            "No hardware device key enrolled yet."
+    fun formatKeyDiagnostics(context: Context? = null): String {
+        if (context == null) {
+            return if (keyInfo != null) {
+                "Key ID: ${keyInfo.keyId}\nSource: ${keyInfo.keySource.displayLabel}\n" +
+                    "Hardware backed: ${keyInfo.insideSecureHardware}\nSecurity level: ${keyInfo.securityLevelLabel}"
+            } else {
+                "No hardware device key enrolled yet."
+            }
         }
+        return if (keyInfo != null) {
+            context.getString(
+                R.string.settings_keystore_info,
+                keyInfo.keyId,
+                keyInfo.keySource.displayLabel,
+                keyInfo.insideSecureHardware.toString(),
+                keyInfo.securityLevelLabel
+            )
+        } else {
+            context.getString(R.string.settings_keystore_empty)
+        }
+    }
 }
 
 /**
@@ -355,6 +371,7 @@ object SettingsDialog {
         fun onSwapSwipeChanged(swapped: Boolean)
         fun onBiometricPolicyChanged(policy: BiometricPolicy)
         fun onAppIconChanged(choice: AppIconChoice)
+        fun onLanguageChanged(language: AppLanguage) {}
         fun onPairEndpoint(endpoint: String)
         fun onSelectProfile(endpoint: String)
         fun onUnpairProfile(endpoint: String)
@@ -412,6 +429,7 @@ object SettingsDialog {
         initialAutopilotState: AutopilotUiState = AutopilotUiState(),
         onDismiss: (Handle) -> Unit = {}
     ): Handle {
+        val lctx = AppLocalizer.contextFor(context, store.appLanguage)
         val density = context.resources.displayMetrics.density
         val pad = (16 * density).toInt()
         val gap = (12 * density).toInt()
@@ -422,10 +440,39 @@ object SettingsDialog {
             setPadding(pad, pad, pad, pad)
         }
 
-        root.addView(sectionTitle(context, "Demo Mode (#149)"))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_language)))
+        val languageGroup = RadioGroup(context)
+        AppLanguage.entries.forEach { lang ->
+            val rb = RadioButton(context).apply {
+                text = lang.displayName
+                setTextColor(Color.parseColor("#E5E7EB"))
+                isChecked = store.appLanguage == lang
+                setOnClickListener {
+                    if (store.appLanguage != lang) {
+                        store.appLanguage = lang
+                        listener.onLanguageChanged(lang)
+                    }
+                }
+            }
+            languageGroup.addView(rb)
+        }
+        root.addView(languageGroup)
+        root.addView(TextView(context).apply {
+            text = lctx.getString(R.string.settings_language_hint)
+            textSize = 11f
+            setTextColor(Color.parseColor("#9CA3AF"))
+            setPadding(0, 2, 0, 4)
+        })
+
+        root.addView(spacer(context, gap))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_demo)))
         val rateLabel = TextView(context).apply {
             val r = store.demoRatePerHour
-            text = "Fake request rate: $r / hour (~${DemoEventGenerator.avgMinutesPerRequest(r)} min avg)"
+            text = lctx.getString(
+                R.string.settings_demo_rate,
+                r,
+                DemoEventGenerator.avgMinutesPerRequest(r)
+            )
             textSize = 12f
             setTextColor(Color.parseColor("#E5E7EB"))
             setPadding(0, 6, 0, 2)
@@ -443,7 +490,11 @@ object SettingsDialog {
                 listener.onDemoModeChanged(checked)
             },
             onRatePreview = { rate ->
-                rateLabel.text = "Fake request rate: $rate / hour (~${DemoEventGenerator.avgMinutesPerRequest(rate)} min avg)"
+                rateLabel.text = lctx.getString(
+                    R.string.settings_demo_rate,
+                    rate,
+                    DemoEventGenerator.avgMinutesPerRequest(rate)
+                )
             },
             onRateCommitted = { rate ->
                 store.demoRatePerHour = rate
@@ -451,7 +502,7 @@ object SettingsDialog {
             }
         )
         val demoSwitch = Switch(context).apply {
-            text = "Offline Demo Mode (zero network calls)"
+            text = lctx.getString(R.string.settings_demo_switch)
             setTextColor(Color.parseColor("#F3F4F6"))
             isChecked = store.demoModeEnabled
             setOnCheckedChangeListener { _, checked ->
@@ -479,17 +530,17 @@ object SettingsDialog {
             })
         })
         demoControlsContainer.addView(Button(context).apply {
-            text = "Reset 4 Demo Events"
+            text = lctx.getString(R.string.action_reset_demo)
             setOnClickListener { listener.onResetDemo() }
         })
         root.addView(demoControlsContainer)
 
         root.addView(spacer(context, gap))
-        root.addView(sectionTitle(context, "Biometric Policy (#130)"))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_biometric)))
         val bioGroup = RadioGroup(context)
         BiometricPolicy.entries.forEach { policy ->
             val rb = RadioButton(context).apply {
-                text = "${policy.displayName}\n${policy.description}"
+                text = "${AppLocalizer.biometricName(lctx, policy)}\n${AppLocalizer.biometricDescription(lctx, policy)}"
                 textSize = 12f
                 setTextColor(Color.parseColor("#E5E7EB"))
                 isChecked = store.biometricPolicy == policy
@@ -503,11 +554,11 @@ object SettingsDialog {
         root.addView(bioGroup)
 
         root.addView(spacer(context, gap))
-        root.addView(sectionTitle(context, "Card Theme (Style B Default)"))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_theme)))
         val themeGroup = RadioGroup(context)
         ThemeID.entries.forEach { theme ->
             val rb = RadioButton(context).apply {
-                text = theme.displayName
+                text = AppLocalizer.themeLabel(lctx, theme)
                 setTextColor(Color.parseColor("#E5E7EB"))
                 isChecked = store.themeId == theme
                 setOnClickListener {
@@ -520,9 +571,9 @@ object SettingsDialog {
         root.addView(themeGroup)
 
         root.addView(spacer(context, gap))
-        root.addView(sectionTitle(context, "Swipe Direction"))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_swipe)))
         val swipeSwitch = Switch(context).apply {
-            text = "Swap swipe direction (left = approve, right = deny)"
+            text = lctx.getString(R.string.settings_swipe_swap)
             setTextColor(Color.parseColor("#F3F4F6"))
             isChecked = store.swapSwipeDirection
             setOnCheckedChangeListener { _, checked ->
@@ -533,11 +584,11 @@ object SettingsDialog {
         root.addView(swipeSwitch)
 
         root.addView(spacer(context, gap))
-        root.addView(sectionTitle(context, "App Icon (#141)"))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_app_icon)))
         val iconGroup = RadioGroup(context)
         AppIconChoice.entries.forEach { choice ->
             val rb = RadioButton(context).apply {
-                text = choice.displayName
+                text = AppLocalizer.appIconName(lctx, choice)
                 setTextColor(Color.parseColor("#E5E7EB"))
                 isChecked = store.appIconChoice == choice
                 setOnClickListener {
@@ -550,14 +601,14 @@ object SettingsDialog {
         root.addView(iconGroup)
 
         root.addView(spacer(context, gap))
-        root.addView(sectionTitle(context, "Endpoint Profiles"))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_endpoints)))
         val profilesContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
         root.addView(profilesContainer)
 
         val endpointInput = EditText(context).apply {
-            hint = "https://gate.example.com"
+            hint = lctx.getString(R.string.settings_endpoint_hint)
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#6B7280"))
         }
@@ -565,13 +616,13 @@ object SettingsDialog {
 
         val scroll = ScrollView(context).apply { addView(root) }
         val dialog = AlertDialog.Builder(context)
-            .setTitle("Settings")
+            .setTitle(lctx.getString(R.string.settings_title))
             .setView(scroll)
-            .setPositiveButton("Close", null)
+            .setPositiveButton(lctx.getString(R.string.action_close), null)
             .create()
 
         val pairButton = Button(context).apply {
-            text = "Pair Endpoint"
+            text = lctx.getString(R.string.action_pair_endpoint)
             setOnClickListener {
                 val url = endpointInput.text.toString().trim()
                 if (url.isNotEmpty()) {
@@ -703,7 +754,7 @@ object SettingsDialog {
         }
 
         root.addView(spacer(context, gap))
-        root.addView(sectionTitle(context, "Keystore Diagnostics"))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_keystore)))
         val diagView = TextView(context).apply {
             textSize = 12f
             setTextColor(Color.parseColor("#9CA3AF"))
@@ -723,29 +774,42 @@ object SettingsDialog {
             profilesContainer.removeAllViews()
             if (state.isEmpty) {
                 profilesContainer.addView(TextView(context).apply {
-                    text = "No paired endpoints yet."
+                    text = lctx.getString(R.string.settings_no_endpoints)
                     textSize = 12f
                     setTextColor(Color.parseColor("#9CA3AF"))
                 })
             } else {
                 state.profiles.forEach { p ->
-                    val activeMark = if (p.endpoint == state.activeEndpoint) " [Active]" else ""
+                    val activeMark = if (p.endpoint == state.activeEndpoint) {
+                        lctx.getString(R.string.settings_active_badge)
+                    } else {
+                        ""
+                    }
                     val unpairing = state.isUnpairing(p.endpoint)
                     val rowError = state.errorFor(p.endpoint)
+                    val noneLabel = lctx.getString(R.string.settings_meta_none)
                     profilesContainer.addView(TextView(context).apply {
-                        text = "${p.endpoint}$activeMark\nkey: ${p.keyId ?: "none"}  device: ${p.deviceId ?: "none"}"
+                        text = "${p.endpoint}$activeMark\n" + lctx.getString(
+                            R.string.settings_profile_meta,
+                            p.keyId ?: noneLabel,
+                            p.deviceId ?: noneLabel
+                        )
                         textSize = 12f
                         setTextColor(Color.parseColor("#E5E7EB"))
                         setPadding(0, 6, 0, 2)
                     })
                     val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
                     row.addView(Button(context).apply {
-                        text = "Use"
+                        text = lctx.getString(R.string.action_use)
                         isEnabled = !unpairing
                         setOnClickListener { listener.onSelectProfile(p.endpoint) }
                     })
                     row.addView(Button(context).apply {
-                        text = if (unpairing) "Unpairing…" else "Unpair"
+                        text = if (unpairing) {
+                            lctx.getString(R.string.action_unpairing)
+                        } else {
+                            lctx.getString(R.string.action_unpair)
+                        }
                         isEnabled = !unpairing
                         setOnClickListener { listener.onUnpairProfile(p.endpoint) }
                     })
@@ -760,7 +824,7 @@ object SettingsDialog {
                     }
                 }
             }
-            diagView.text = state.formatKeyDiagnostics()
+            diagView.text = state.formatKeyDiagnostics(lctx)
         }
 
         handle = Handle(

@@ -32,6 +32,7 @@ final class AppState: ObservableObject {
         static let connectionMode = "sentinel.connection_mode"
         static let swapSwipeDirection = "sentinel.swap_swipe_direction"
         static let faceIDPolicy = "sentinel.faceid_policy"
+        static let appLanguage = "sentinel.app_language"
         static let demoRatePerHour = "sentinel.demo_rate_per_hour"
         static let pairedDeviceID = "sentinel.paired_device_id"
         static let pairedRPID = "sentinel.paired_rp_id"
@@ -242,6 +243,14 @@ final class AppState: ObservableObject {
         didSet {
             guard !isSwitchingProfile else { return }
             activePreferences.set(faceIDPolicy.rawValue, forKey: DefaultsKeys.faceIDPolicy)
+        }
+    }
+
+    /// Global UI language preference shared across Real and Demo modes (`#297`).
+    /// Defaults to Traditional Chinese (`.zhHant`).
+    @Published var appLanguage: AppLanguage {
+        didSet {
+            userDefaults.set(appLanguage.rawValue, forKey: DefaultsKeys.appLanguage)
         }
     }
 
@@ -574,6 +583,7 @@ final class AppState: ObservableObject {
         } else {
             self.faceIDPolicy = .default
         }
+        self.appLanguage = AppLanguage.fromWire(userDefaults.string(forKey: DefaultsKeys.appLanguage))
 
         if let savedDeviceId = userDefaults.string(forKey: DefaultsKeys.pairedDeviceID),
            !savedDeviceId.isEmpty,
@@ -695,7 +705,7 @@ final class AppState: ObservableObject {
     func enterDemoMode() {
         guard !isDemoMode else { return }
         guard !isPairingMutationInFlight else {
-            setStatusBanner("配對或解除配對進行中，請完成後再進入 Demo 模式。", isError: true)
+            setStatusBanner(L10n.t("banner_demo_pairing_busy", appLanguage), isError: true)
             return
         }
         profileGeneration &+= 1
@@ -740,7 +750,7 @@ final class AppState: ObservableObject {
         simulatedCounter = 1
         cardRenderRevision &+= 1
         startDemoGenerator()
-        setStatusBanner("已進入 DEMO 離線模式（僅使用本機範例資料，不會連線或修改真實配對）", isError: false)
+        setStatusBanner(L10n.t("banner_demo_entered", appLanguage), isError: false)
     }
 
     private func startDemoGenerator() {
@@ -835,19 +845,19 @@ final class AppState: ObservableObject {
         }
         // F1: Never silently overwrite or delete an active paired key. Require explicit unpair first.
         if activePairedDeviceId != nil {
-            let message = "裝置已配對，請先解除配對（Unpair）後再重新配對。"
+            let message = L10n.t("banner_already_paired", appLanguage)
             setStatusBanner(message, isError: true)
             return
         }
         if needsLocalCleanup {
-            let message = "尚有未清除的本機金鑰，請先清除本機金鑰後再重新配對。"
+            let message = L10n.t("banner_orphan_key_cleanup", appLanguage)
             setStatusBanner(message, isError: true)
             return
         }
 
         let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            pairingState = .failed("請先輸入 self-hosted Sentinel endpoint URL。")
+            pairingState = .failed(L10n.t("settings_pair_empty_error", appLanguage))
             return
         }
 
@@ -881,7 +891,7 @@ final class AppState: ObservableObject {
             pairingState = .paired(record)
             identityStatus.deviceLayerEnrolledKey = true
             identityStatus.deviceLayerTailnetConnected = true
-            setStatusBanner("已完成配對：\(record.deviceId)", isError: false)
+            setStatusBanner(L10n.f("banner_paired_device", appLanguage, record.deviceId), isError: false)
             // Release the pairing mutation lock before awaiting the OS notification prompt.
             activePairingMutationCount -= 1
             mutationLockHeld = false
@@ -892,7 +902,7 @@ final class AppState: ObservableObject {
             // Fail-closed: do not persist a half-paired state on error.
             let message = error.localizedDescription
             pairingState = .failed(message)
-            setStatusBanner("配對失敗：\(message)", isError: true)
+            setStatusBanner(L10n.f("settings_pair_failed", appLanguage, message), isError: true)
         }
     }
 
@@ -924,7 +934,7 @@ final class AppState: ObservableObject {
         pairingState = .unpaired
         identityStatus.deviceLayerEnrolledKey = false
         identityStatus.deviceLayerTailnetConnected = false
-        setStatusBanner("已清除本機孤兒金鑰，現在可以重新配對。", isError: false)
+        setStatusBanner(L10n.t("banner_orphan_cleared", appLanguage), isError: false)
     }
 
     func unpairDevice() async {
@@ -1025,7 +1035,7 @@ final class AppState: ObservableObject {
             setStatusBanner(message, isError: true)
         } else {
             pairingState = .unpaired
-            setStatusBanner("已解除配對（遠端已撤銷，本機金鑰已清除）", isError: false)
+            setStatusBanner(L10n.t("banner_unpaired", appLanguage), isError: false)
         }
     }
 
@@ -1131,7 +1141,7 @@ final class AppState: ObservableObject {
             expiry: Date().addingTimeInterval(1800)
         )
         events.insert(newEvent, at: 0)
-        setStatusBanner("已模擬收到事件 \(newEvent.id)（未連線至真實 Sentinel）", isError: false)
+        setStatusBanner(L10n.f("banner_simulated_event", appLanguage, newEvent.id), isError: false)
     }
 
     func registerPasskey() async {
@@ -1243,10 +1253,10 @@ final class AppState: ObservableObject {
             )
             lastAuthMethod = label
             isAuthenticated = true
-            setStatusBanner("已透過 \(label) 驗證機主在場", isError: false)
+            setStatusBanner(L10n.f("banner_auth_success", appLanguage, label), isError: false)
             bootstrapForegroundFeedIfNeeded()
         } catch {
-            setStatusBanner("驗證失敗：\(error.localizedDescription)", isError: true)
+            setStatusBanner(L10n.f("banner_auth_failed", appLanguage, error.localizedDescription), isError: true)
         }
     }
 
@@ -1292,8 +1302,13 @@ final class AppState: ObservableObject {
             liveFeedState.removeEvent(eventId: request.eventId)
             events.removeAll { $0.id == request.eventId }
             ensureExpiryTicker()
-            let decisionLabel = request.decision == .approve ? "准" : "駁"
-            setStatusBanner("已記錄「\(decisionLabel)」\(request.eventId)（\(signed.authMethodLabel) · \(signed.keySource.displayLabel)）", isError: false)
+            let decisionLabel = request.decision == .approve
+                ? L10n.t("decision_approve_short", appLanguage)
+                : L10n.t("decision_deny_short", appLanguage)
+            setStatusBanner(
+                L10n.f("banner_decision_recorded", appLanguage, decisionLabel, request.eventId, signed.authMethodLabel, signed.keySource.displayLabel),
+                isError: false
+            )
         } catch {
             guard profileGeneration == capturedGeneration else { return }
             handleDecisionSubmissionError(error, eventId: request.eventId)
@@ -1331,7 +1346,7 @@ final class AppState: ObservableObject {
             return
         }
         cardRenderRevision &+= 1
-        setStatusBanner("簽署取消或失敗：\(error.localizedDescription)", isError: true)
+        setStatusBanner(L10n.f("banner_sign_failed", appLanguage, error.localizedDescription), isError: true)
     }
 
     /// Proactively transitions any expired hold cards from `liveFeedState` and `events` into the
@@ -1715,7 +1730,10 @@ final class AppState: ObservableObject {
     func clearHistory() {
         try? activeDecisionQueue.clear()
         decisionHistory.removeAll()
-        setStatusBanner(isDemoMode ? "已清除 DEMO 本機決定紀錄" : "已清除本機決定紀錄", isError: false)
+        setStatusBanner(
+            L10n.t(isDemoMode ? "history_cleared_demo" : "history_cleared_live", appLanguage),
+            isError: false
+        )
     }
 
     func setStatusBanner(_ message: String, isError: Bool = false) {

@@ -19,15 +19,19 @@ struct DecisionHistoryView: View {
 
             VStack(spacing: 0) {
                 if appState.isDemoMode {
-                    DemoModeBanner {
+                    DemoModeBanner(language: appState.appLanguage) {
                         appState.exitDemoMode()
                     }
                 }
 
                 if isTopBarActive {
-                    ShellTopBar(title: appState.isDemoMode ? "Demo · 決定紀錄" : "決定紀錄", onOpenDrawer: onOpenDrawer) {
+                    ShellTopBar(
+                        title: L10n.t(appState.isDemoMode ? "nav_title_history_demo" : "nav_title_history", appState.appLanguage),
+                        onOpenDrawer: onOpenDrawer,
+                        menuAccessibilityLabel: L10n.t("action_menu", appState.appLanguage)
+                    ) {
                         if !appState.decisionHistory.isEmpty {
-                            Button("清除", role: .destructive) {
+                            Button(L10n.t("action_clear", appState.appLanguage), role: .destructive) {
                                 appState.clearHistory()
                             }
                             .buttonStyle(.plain)
@@ -46,18 +50,18 @@ struct DecisionHistoryView: View {
             if appState.decisionHistory.isEmpty {
                 Section {
                     ContentUnavailableView(
-                        "尚無決定紀錄",
+                        L10n.t("history_empty_title", appState.appLanguage),
                         systemImage: "checklist",
-                        description: Text("在卡片頁按下「准」或「駁」並完成 Face ID 驗證後，會記錄於此。")
+                        description: Text(L10n.t("history_empty_desc", appState.appLanguage))
                     )
                 }
                 .listRowBackground(SentinelShellPalette.surface)
             } else {
-                Section(appState.isDemoMode ? "DEMO — 本機決定紀錄（絕不傳送）" : "本機已簽署決定") {
+                Section(L10n.t(appState.isDemoMode ? "history_section_demo" : "history_section_live", appState.appLanguage)) {
                     ForEach(appState.decisionHistory) { item in
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
-                                Text(item.decision == .approve ? "准 (approve)" : "駁 (deny)")
+                                Text(L10n.t(item.decision == .approve ? "history_approve" : "history_deny", appState.appLanguage))
                                     .font(.headline)
                                     .foregroundStyle(item.decision == .approve ? .green : .red)
                                 Spacer()
@@ -65,13 +69,13 @@ struct DecisionHistoryView: View {
                                     .font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
                             }
-                            Text("驗證方式：\(item.authMethodLabel)")
+                            Text(L10n.f("history_auth_method", appState.appLanguage, item.authMethodLabel))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            Text("時間：\(Self.dateFormatter.string(from: item.signedAt))")
+                            Text(L10n.f("history_time", appState.appLanguage, Self.dateFormatter.string(from: item.signedAt)))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            Text("簽章：\(item.signatureBase64)")
+                            Text(L10n.f("history_signature", appState.appLanguage, item.signatureBase64))
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(.orange)
                                 .lineLimit(2)

@@ -3,6 +3,7 @@ package com.ttmuse.sentinel.store
 import android.content.Context
 import android.content.SharedPreferences
 import com.ttmuse.sentinel.model.AppIconChoice
+import com.ttmuse.sentinel.model.AppLanguage
 import com.ttmuse.sentinel.model.BiometricPolicy
 import com.ttmuse.sentinel.model.EndpointProfile
 import com.ttmuse.sentinel.model.ThemeID
@@ -74,6 +75,7 @@ class ProfileStore(
         private const val KEY_SWAP_SWIPE = "swap_swipe_direction"
         private const val KEY_BIOMETRIC_POLICY = "biometric_policy"
         private const val KEY_APP_ICON = "app_icon_choice"
+        private const val KEY_APP_LANGUAGE = "app_language"
         private const val KEY_DEMO_MODE = "demo_mode_enabled"
         private const val KEY_DEMO_RATE_PER_HOUR = "demo_rate_per_hour"
         const val DEMO_RATE_MIN_PER_HOUR = 1
@@ -113,6 +115,10 @@ class ProfileStore(
     var appIconChoice: AppIconChoice
         get() = AppIconChoice.fromWire(prefs.getString(KEY_APP_ICON))
         set(value) = prefs.putString(KEY_APP_ICON, value.wireValue)
+
+    var appLanguage: AppLanguage
+        get() = AppLanguage.fromWire(prefs.getString(KEY_APP_LANGUAGE))
+        set(value) = prefs.putString(KEY_APP_LANGUAGE, value.wireValue)
 
     var activeEndpoint: String?
         get() = prefs.getString(KEY_ACTIVE_ENDPOINT)
