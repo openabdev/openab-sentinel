@@ -145,4 +145,130 @@ final class DecodedPayloadTests: XCTestCase {
         XCTAssertEqual(payload.fields[0].value.count, 20_000)
         XCTAssertFalse(payload.truncated)
     }
+
+    func testNullPayloadDecodesEventWithNilPayload() throws {
+        let json = """
+        {
+          "id": "evt_null_payload",
+          "caller": "demo-agent",
+          "target": "org/demo-repo",
+          "action": "開 issue",
+          "title": "Null payload event",
+          "reason": "Synthetic",
+          "risk": "none",
+          "expiry": "2030-01-01T00:00:00Z",
+          "status": "pending",
+          "payload": null
+        }
+        """.data(using: .utf8)!
+
+        let event = try makeDecoder().decode(GateEvent.self, from: json)
+        XCTAssertEqual(event.id, "evt_null_payload")
+        XCTAssertNil(event.payload)
+    }
+
+    func testUnknownExtraKeysInPayloadAndFieldsAreIgnored() throws {
+        let json = """
+        {
+          "id": "evt_extra_keys",
+          "caller": "demo-agent",
+          "target": "org/demo-repo",
+          "action": "開 issue #1 評論",
+          "title": "",
+          "reason": "Synthetic",
+          "risk": "none",
+          "expiry": "2030-01-01T00:00:00Z",
+          "status": "pending",
+          "payload": {
+            "kind": "comment",
+            "preview": "Hello",
+            "unknown_top_level": { "nested": true },
+            "fields": [
+              { "label": "Comment", "value": "Hello world", "extra_field_meta": 42 }
+            ]
+          }
+        }
+        """.data(using: .utf8)!
+
+        let event = try makeDecoder().decode(GateEvent.self, from: json)
+        let payload = try XCTUnwrap(event.payload)
+        XCTAssertEqual(payload.kind, "comment")
+        XCTAssertEqual(payload.preview, "Hello")
+        XCTAssertEqual(payload.fields, [PayloadField(label: "Comment", value: "Hello world")])
+    }
+
+    func testMalformedPayloadShapesDegradeToNilWithoutFailingEventDecode() throws {
+        let malformedPayloads: [String] = [
+            "\"not-an-object\"",
+            "12345",
+            "[\"array-instead-of-object\"]",
+            "{}",
+            "{ \"kind\": \"   \" }",
+            "{ \"kind\": 999 }"
+        ]
+
+        for (index, badPayload) in malformedPayloads.enumerated() {
+            let json = """
+            {
+              "id": "evt_bad_\(index)",
+              "caller": "demo-agent",
+              "target": "org/demo-repo",
+              "action": "開 issue",
+              "title": "Still decodes",
+              "reason": "Synthetic",
+              "risk": "orange",
+              "expiry": "2030-01-01T00:00:00Z",
+              "status": "pending",
+              "payload": \(badPayload)
+            }
+            """.data(using: .utf8)!
+
+            let event = try makeDecoder().decode(GateEvent.self, from: json)
+            XCTAssertEqual(event.id, "evt_bad_\(index)")
+            XCTAssertEqual(event.title, "Still decodes")
+            XCTAssertNil(event.payload, "Expected nil payload for malformed JSON: \(badPayload)")
+        }
+    }
+
+    func testMixedValidAndMalformedFieldsPreservesValidEntries() throws {
+        let json = """
+        {
+          "id": "evt_mixed_fields",
+          "caller": "demo-agent",
+          "target": "org/demo-repo",
+          "action": "改 issue #7",
+          "title": "Mixed fields",
+          "reason": "Synthetic",
+          "risk": "none",
+          "expiry": "2030-01-01T00:00:00Z",
+          "status": "pending",
+          "payload": {
+            "kind": "patch_edit",
+            "preview": "Mixed fields",
+            "fields": [
+              { "label": "Title", "value": "Mixed fields" },
+              { "label": "", "value": "Empty label skipped" },
+              { "label": "Body", "value": "" },
+              { "label": "Broken", "value": 123 },
+              "not-an-object",
+              null,
+              { "label": "State", "value": "open" }
+            ],
+            "truncated": "not-a-bool"
+          }
+        }
+        """.data(using: .utf8)!
+
+        let event = try makeDecoder().decode(GateEvent.self, from: json)
+        let payload = try XCTUnwrap(event.payload)
+        XCTAssertEqual(payload.kind, "patch_edit")
+        XCTAssertFalse(payload.truncated)
+        XCTAssertEqual(
+            payload.fields,
+            [
+                PayloadField(label: "Title", value: "Mixed fields"),
+                PayloadField(label: "State", value: "open")
+            ]
+        )
+    }
 }
