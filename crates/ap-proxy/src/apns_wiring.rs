@@ -4860,4 +4860,42 @@ paths = ["/api/"]
         assert!(!super::should_warn_audit_failure(101));
         assert!(super::should_warn_audit_failure(200));
     }
+
+    #[test]
+    fn apns_audit_warning_shares_sink_failure_counter() {
+        struct FailingWriter;
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "audit pipe closed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sink = crate::audit_sink::AuditSink::new(Box::new(FailingWriter));
+
+        // A non-APNs audit write failure consumes the `total_failures == 1` first-warning slot.
+        sink.write_line("{}");
+        assert_eq!(sink.failures(), 1);
+        let first_apns = super::write_apns_audit_line(&sink, "{}").unwrap();
+        assert_eq!(first_apns, 2);
+        assert!(!super::should_warn_audit_failure(first_apns));
+
+        // With 1 prior non-APNs failure, the % 100 == 0 warning fires on the 99th APNs failure
+        // (total_failures == 100), not the 100th (total_failures == 101).
+        for _ in 0..97 {
+            let _ = super::write_apns_audit_line(&sink, "{}");
+        }
+        let apns_99 = super::write_apns_audit_line(&sink, "{}").unwrap();
+        assert_eq!(apns_99, 100);
+        assert!(super::should_warn_audit_failure(apns_99));
+
+        let apns_100 = super::write_apns_audit_line(&sink, "{}").unwrap();
+        assert_eq!(apns_100, 101);
+        assert!(!super::should_warn_audit_failure(apns_100));
+    }
 }
