@@ -3,6 +3,7 @@ package com.ttmuse.sentinel.ui
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -221,6 +222,62 @@ class UnpairCoordinator(
     }
 }
 
+/**
+ * Pure Kotlin controller for [SettingsDialog]'s Demo Mode controls so JVM unit tests
+ * can verify reactive visibility toggling and debounced SeekBar commits (#264).
+ */
+internal class DemoControlsController(
+    initialEnabled: Boolean,
+    initialRatePerHour: Int,
+    private val minRate: Int = ProfileStore.DEMO_RATE_MIN_PER_HOUR,
+    private val maxRate: Int = ProfileStore.DEMO_RATE_MAX_PER_HOUR,
+    private val onModeChanged: (Boolean) -> Unit,
+    private val onRatePreview: (Int) -> Unit,
+    private val onRateCommitted: (Int) -> Unit
+) {
+    var controlsVisible: Boolean = initialEnabled
+        private set
+
+    var previewRatePerHour: Int = initialRatePerHour.coerceIn(minRate, maxRate)
+        private set
+
+    var committedRatePerHour: Int = initialRatePerHour.coerceIn(minRate, maxRate)
+        private set
+
+    private var isTrackingTouch: Boolean = false
+
+    fun onToggleChanged(checked: Boolean) {
+        controlsVisible = checked
+        onModeChanged(checked)
+    }
+
+    fun onStartTrackingTouch() {
+        isTrackingTouch = true
+    }
+
+    fun onProgressChanged(progress: Int, fromUser: Boolean) {
+        val rate = (progress + minRate).coerceIn(minRate, maxRate)
+        previewRatePerHour = rate
+        onRatePreview(rate)
+        if (fromUser && !isTrackingTouch && rate != committedRatePerHour) {
+            committedRatePerHour = rate
+            onRateCommitted(rate)
+        }
+    }
+
+    fun onStopTrackingTouch(progress: Int) {
+        val rate = (progress + minRate).coerceIn(minRate, maxRate)
+        previewRatePerHour = rate
+        if (isTrackingTouch) {
+            isTrackingTouch = false
+            if (rate != committedRatePerHour) {
+                committedRatePerHour = rate
+                onRateCommitted(rate)
+            }
+        }
+    }
+}
+
 object SettingsDialog {
     interface Listener {
         fun onDemoModeChanged(enabled: Boolean)
@@ -282,48 +339,66 @@ object SettingsDialog {
         }
 
         root.addView(sectionTitle(context, "Demo Mode (#149)"))
+        val rateLabel = TextView(context).apply {
+            val r = store.demoRatePerHour
+            text = "Fake request rate: $r / hour (~${(60.0 / r).toInt().coerceAtLeast(1)} min avg)"
+            textSize = 12f
+            setTextColor(Color.parseColor("#E5E7EB"))
+            setPadding(0, 6, 0, 2)
+        }
+        val demoControlsContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (store.demoModeEnabled) View.VISIBLE else View.GONE
+        }
+        val demoController = DemoControlsController(
+            initialEnabled = store.demoModeEnabled,
+            initialRatePerHour = store.demoRatePerHour,
+            onModeChanged = { checked ->
+                store.demoModeEnabled = checked
+                demoControlsContainer.visibility = if (checked) View.VISIBLE else View.GONE
+                listener.onDemoModeChanged(checked)
+            },
+            onRatePreview = { rate ->
+                rateLabel.text = "Fake request rate: $rate / hour (~${(60.0 / rate).toInt().coerceAtLeast(1)} min avg)"
+            },
+            onRateCommitted = { rate ->
+                store.demoRatePerHour = rate
+                listener.onDemoRateChanged(rate)
+            }
+        )
         val demoSwitch = Switch(context).apply {
             text = "Offline Demo Mode (zero network calls)"
             setTextColor(Color.parseColor("#F3F4F6"))
             isChecked = store.demoModeEnabled
             setOnCheckedChangeListener { _, checked ->
-                store.demoModeEnabled = checked
-                listener.onDemoModeChanged(checked)
+                demoController.onToggleChanged(checked)
             }
         }
         root.addView(demoSwitch)
 
-        if (store.demoModeEnabled) {
-            val rateLabel = TextView(context).apply {
-                val r = store.demoRatePerHour
-                text = "Fake request rate: $r / hour (~${(60.0 / r).toInt().coerceAtLeast(1)} min avg)"
-                textSize = 12f
-                setTextColor(Color.parseColor("#E5E7EB"))
-                setPadding(0, 6, 0, 2)
-            }
-            root.addView(rateLabel)
-            root.addView(SeekBar(context).apply {
-                max = ProfileStore.DEMO_RATE_MAX_PER_HOUR - ProfileStore.DEMO_RATE_MIN_PER_HOUR
-                progress = (store.demoRatePerHour - ProfileStore.DEMO_RATE_MIN_PER_HOUR)
-                    .coerceIn(0, max)
-                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                    override fun onProgressChanged(seekBar: SeekBar?, value: Int, fromUser: Boolean) {
-                        val rate = value + ProfileStore.DEMO_RATE_MIN_PER_HOUR
-                        rateLabel.text = "Fake request rate: $rate / hour (~${(60.0 / rate).toInt().coerceAtLeast(1)} min avg)"
-                        if (fromUser) {
-                            store.demoRatePerHour = rate
-                            listener.onDemoRateChanged(rate)
-                        }
-                    }
-                    override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                    override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-                })
+        demoControlsContainer.addView(rateLabel)
+        demoControlsContainer.addView(SeekBar(context).apply {
+            max = ProfileStore.DEMO_RATE_MAX_PER_HOUR - ProfileStore.DEMO_RATE_MIN_PER_HOUR
+            progress = (store.demoRatePerHour - ProfileStore.DEMO_RATE_MIN_PER_HOUR)
+                .coerceIn(0, max)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, value: Int, fromUser: Boolean) {
+                    demoController.onProgressChanged(value, fromUser)
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                    demoController.onStartTrackingTouch()
+                }
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    val value = seekBar?.progress ?: return
+                    demoController.onStopTrackingTouch(value)
+                }
             })
-            root.addView(Button(context).apply {
-                text = "Reset 4 Demo Events"
-                setOnClickListener { listener.onResetDemo() }
-            })
-        }
+        })
+        demoControlsContainer.addView(Button(context).apply {
+            text = "Reset 4 Demo Events"
+            setOnClickListener { listener.onResetDemo() }
+        })
+        root.addView(demoControlsContainer)
 
         root.addView(spacer(context, gap))
         root.addView(sectionTitle(context, "Biometric Policy (#130)"))
