@@ -2638,7 +2638,7 @@ mod tests {
     #[test]
     fn normalizes_unicode_line_and_paragraph_separators_to_newline() {
         let spoof = "Hello\u{2028}Pattern 掃描\u{2029}APPROVED";
-        let (clean, was_truncated) = sanitize_multiline_plain_text(spoof, MAX_PAYLOAD_FIELD_CHARS);
+        let (clean, was_truncated) = sanitize_multiline_plain_text(spoof, MAX_PAYLOAD_FIELD_BYTES);
         assert!(!was_truncated);
         assert!(!clean.contains('\u{2028}'));
         assert!(!clean.contains('\u{2029}'));
