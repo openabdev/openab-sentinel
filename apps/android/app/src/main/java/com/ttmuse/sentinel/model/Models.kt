@@ -5,6 +5,23 @@ import org.json.JSONObject
 import java.time.Instant
 import java.time.OffsetDateTime
 
+private val COLONLESS_OFFSET_REGEX = Regex("([+-]\\d{2})(\\d{2})$")
+
+/**
+ * Parses an RFC 3339 / ISO-8601 timestamp string into epoch milliseconds, or null if
+ * blank/invalid. Supports lowercase `t`/`z` and colonless offsets (e.g. `+0000`, `-0500`).
+ */
+fun parseRfc3339EpochMs(raw: String): Long? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    val normalized = trimmed
+        .replace('t', 'T')
+        .replace('z', 'Z')
+        .replace(COLONLESS_OFFSET_REGEX, "$1:$2")
+    return runCatching { Instant.parse(normalized).toEpochMilli() }.getOrNull()
+        ?: runCatching { OffsetDateTime.parse(normalized).toInstant().toEpochMilli() }.getOrNull()
+}
+
 enum class RiskLevel(val wireValue: String, val displayLabel: String) {
     NONE("none", "No hits"),
     ORANGE("orange", "Infra hit"),
@@ -93,16 +110,7 @@ data class GateEvent(
      * Parses RFC 3339 / ISO-8601 [expiry] string into epoch milliseconds, or null if absent/invalid.
      * Supports lowercase `t`/`z` and colonless timezone offsets (e.g. `+0000`, `-0500`).
      */
-    fun parseExpiryEpochMs(): Long? {
-        val raw = expiry.trim()
-        if (raw.isEmpty()) return null
-        val normalized = raw
-            .replace('t', 'T')
-            .replace('z', 'Z')
-            .replace(COLONLESS_OFFSET_REGEX, "$1:$2")
-        return runCatching { Instant.parse(normalized).toEpochMilli() }.getOrNull()
-            ?: runCatching { OffsetDateTime.parse(normalized).toInstant().toEpochMilli() }.getOrNull()
-    }
+    fun parseExpiryEpochMs(): Long? = parseRfc3339EpochMs(expiry)
 
     /**
      * Returns true when this hold card is expired by explicit status, missing/unparseable [expiry],
@@ -135,8 +143,6 @@ data class GateEvent(
         }
 
     companion object {
-        private val COLONLESS_OFFSET_REGEX = Regex("([+-]\\d{2})(\\d{2})$")
-
         fun fromJson(obj: JSONObject): GateEvent = GateEvent(
             id = obj.getString("id"),
             cursor = obj.optLong("cursor", 0L),
