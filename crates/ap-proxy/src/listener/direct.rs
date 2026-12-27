@@ -826,6 +826,7 @@ pub(crate) fn is_gate_route(method: &Method, path: &str) -> bool {
     )
 }
 
+/// Evaluates `method`/`path` against route policies; any matching `Deny` is an immediate fail-closed veto regardless of ordering.
 fn is_gate_route_with<'a>(
     routes: impl IntoIterator<Item = (Method, &'a str, GateRoutePolicy)>,
     method: &Method,
@@ -853,22 +854,6 @@ fn is_gate_route_with<'a>(
         }
     }
     allowed
-}
-
-/// Strict exact method+path allowlist for `libnearpush` GateStore mobile routes mounted on the
-/// WhoIs-Enforce-verified `[direct_bind]` TLS listener.
-///
-/// Driven by [`GateRoute::ALL`] and [`gate_route_policy`] so router and allowlist cannot drift.
-/// Rejects percent-encoding (`%`), backslashes (`\`), double slashes (`//`), control bytes,
-/// whitespace, and dot-segment traversal so non-allowlisted paths can never bypass caller-key auth.
-pub(crate) fn is_gate_route(method: &Method, path: &str) -> bool {
-    is_gate_route_with(
-        GateRoute::ALL
-            .iter()
-            .map(|&route| (route.method(), route.path(), gate_route_policy(route))),
-        method,
-        path,
-    )
 }
 
 /// Minimal health/smoke-only loopback listener used in `direct_only` mode.

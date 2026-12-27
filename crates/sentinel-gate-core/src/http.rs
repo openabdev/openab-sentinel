@@ -93,11 +93,12 @@ impl GateRoute {
     ///
     /// Hardening note: `ALL` is hand-maintained because `std::mem::variant_count` is unstable
     /// and keeping the plain enum avoids macro indirection for rustdoc/navigation.
-    /// `gate_route_catalog_has_unique_method_path_pairs` guards against duplicates, and exhaustive
-    /// matches in `method()`, `path()`, `build_router()`, and `ap-proxy`'s `gate_route_policy()`
-    /// fail to compile when a variant is added; however, omitting a new variant from `ALL` is
-    /// currently caught only by contract tests. If route churn increases, generating both the
-    /// enum and `ALL` from a `macro_rules!` table would enforce completeness at compile time.
+    /// `gate_route_catalog_has_unique_method_path_pairs` guards against duplicate entries in
+    /// `ALL`, and exhaustive matches in `method()`, `path()`, `build_router()`, and `ap-proxy`'s
+    /// `gate_route_policy()` fail to compile when a variant is added. Neither the compiler nor
+    /// the catalog test checks that every variant is present in `ALL`, so adding a variant
+    /// requires updating `ALL` manually. If route churn increases, generating both the enum and
+    /// `ALL` from a `macro_rules!` table would enforce completeness at compile time.
     pub const ALL: &'static [GateRoute] = &[
         Self::SpaIndex,
         Self::WellKnown,
