@@ -301,6 +301,83 @@ pub async fn serve_direct_until(
     }
 }
 
+/// Matched `(tag, node_id)` from `direct_bind.require_tag_nodes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MatchedTagNode {
+    tag: String,
+    node_id: String,
+}
+
+/// Evaluate `direct_bind.require_tag_nodes` dual-condition bindings for a tagged node.
+///
+/// Matches only when `peer.user.is_none()`, `peer.tags` is non-empty and contains `rule.tag`,
+/// `peer.node_id` equals `rule.node_id`, and (when set) `peer_ip` equals `rule.ip`.
+fn match_tag_node_binding(
+    peer_ip: IpAddr,
+    peer: &oab_tailnet_identity::PeerIdentity,
+    bindings: &[ap_core::config::TagNodeBinding],
+) -> Option<MatchedTagNode> {
+    if peer.user.is_some() || peer.tags.is_empty() {
+        return None;
+    }
+    let peer_node_id = peer.node_id.as_deref()?.trim();
+    if peer_node_id.is_empty() {
+        return None;
+    }
+    for rule in bindings {
+        let rule_tag = rule.tag.trim().to_lowercase();
+        let rule_node_id = rule.node_id.trim();
+        if rule_tag.is_empty() || rule_node_id.is_empty() {
+            continue;
+        }
+        if peer_node_id != rule_node_id {
+            continue;
+        }
+        if let Some(expected_ip) = rule.ip {
+            if peer_ip != IpAddr::V4(expected_ip) {
+                continue;
+            }
+        }
+        if peer
+            .tags
+            .iter()
+            .any(|t| t.trim().to_lowercase() == rule_tag)
+        {
+            return Some(MatchedTagNode {
+                tag: rule_tag,
+                node_id: rule_node_id.to_string(),
+            });
+        }
+    }
+    None
+}
+
+/// Emit an audit record when a tagged peer is allowed via `direct_bind.require_tag_nodes`.
+fn audit_tag_node_matched(app: &PtApp, peer: &PeerAudit, matched: &MatchedTagNode) {
+    let rec = AuditRec {
+        identity: String::new(),
+        session: None,
+        generation: None,
+        route: None,
+        method: String::new(),
+        path: String::new(),
+        aws_target: None,
+        decision: "allow",
+        code: Some("tag_node_matched".to_string()),
+        status: 0,
+        duration_ms: 0,
+        bytes_sent: None,
+        peer: Some(PeerAudit {
+            ip: peer.ip.clone(),
+            port: peer.port,
+            node_id: Some(matched.node_id.clone()),
+            tags: vec![matched.tag.clone()],
+            user: None,
+        }),
+    };
+    app.audit.write_rec(&rec);
+}
+
 /// Emit a pre-auth / transport-layer denial audit record, rate-limited per peer IP.
 fn audit_transport_deny(
     app: &PtApp,
@@ -418,7 +495,7 @@ async fn handle_accepted_stream_with_permit(
     // 4. Read binding policy from the current policy snapshot so allowlist changes (and
     // disabling `[direct_bind]`) hot-reload without restarting. Listener address and TLS cert
     // stay startup-owned.
-    let binding_policy = match app.policy.current() {
+    let (binding_policy, require_tag_nodes) = match app.policy.current() {
         Some(snap) => match snap.cfg.direct_bind.as_ref() {
             Some(d) if d.enabled => {
                 let policy = BindingPolicy::new(
@@ -427,9 +504,12 @@ async fn handle_accepted_stream_with_permit(
                     d.require_users.iter(),
                     d.require_tags.iter(),
                 );
-                // R1 F1 (matches #176 direct_bind_policy_source): fail closed when both normalized
-                // allowlists are empty so `binding_decision` cannot treat it as `no-binding`.
-                if policy.require_users.is_empty() && policy.require_tags.is_empty() {
+                // R1 F1 (matches #176 direct_bind_policy_source): fail closed when all allowlists
+                // are empty so `binding_decision` cannot treat it as `no-binding`.
+                if policy.require_users.is_empty()
+                    && policy.require_tags.is_empty()
+                    && d.require_tag_nodes.is_empty()
+                {
                     audit_transport_deny(
                         &app,
                         &cfg.preauth_audit,
@@ -439,7 +519,7 @@ async fn handle_accepted_stream_with_permit(
                     );
                     return;
                 }
-                policy
+                (policy, d.require_tag_nodes.clone())
             }
             _ => {
                 audit_transport_deny(
@@ -465,9 +545,36 @@ async fn handle_accepted_stream_with_permit(
     };
     let (allowed, reason) =
         binding_decision(peer_ip, Some(&peer), &binding_policy, Some(&cfg.self_id));
+    let mut matched_tag_node: Option<MatchedTagNode> = None;
     if !allowed {
-        audit_transport_deny(&app, &cfg.preauth_audit, peer_ip, peer_audit, reason);
-        return;
+        let denied_by_guard = matches!(
+            reason,
+            "self-peer" | "self-identity-unavailable" | "invalid-binding"
+        );
+        if !denied_by_guard {
+            matched_tag_node = match_tag_node_binding(peer_ip, &peer, &require_tag_nodes);
+        }
+        if let Some(ref matched) = matched_tag_node {
+            audit_tag_node_matched(&app, &peer_audit, matched);
+        } else {
+            audit_transport_deny(&app, &cfg.preauth_audit, peer_ip, peer_audit, reason);
+            return;
+        }
+    } else if reason == "no-binding" {
+        // require_users and require_tags are empty; require_tag_nodes is the active allowlist.
+        matched_tag_node = match_tag_node_binding(peer_ip, &peer, &require_tag_nodes);
+        if let Some(ref matched) = matched_tag_node {
+            audit_tag_node_matched(&app, &peer_audit, matched);
+        } else {
+            audit_transport_deny(
+                &app,
+                &cfg.preauth_audit,
+                peer_ip,
+                peer_audit,
+                "binding-not-matched",
+            );
+            return;
+        }
     }
 
     // 5. Terminate TLS using the current published certificate.
@@ -511,6 +618,7 @@ async fn handle_accepted_stream_with_permit(
     let gate_router = app.apns.as_ref().map(|a| a.router());
     let peer = Arc::new(peer);
     let binding_policy = Arc::new(binding_policy);
+    let matched_tag_node = Arc::new(matched_tag_node);
     let self_id = cfg.self_id.clone();
     let (arm_tx, arm_rx) = tokio::sync::oneshot::channel::<()>();
     let arm_tx = Arc::new(std::sync::Mutex::new(Some(arm_tx)));
@@ -520,6 +628,7 @@ async fn handle_accepted_stream_with_permit(
         let gate_router = gate_router.clone();
         let peer = Arc::clone(&peer);
         let binding_policy = Arc::clone(&binding_policy);
+        let matched_tag_node = Arc::clone(&matched_tag_node);
         let self_id = self_id.clone();
         let arm_tx = Arc::clone(&arm_tx);
         async move {
@@ -538,16 +647,28 @@ async fn handle_accepted_stream_with_permit(
                 if is_gate_route(req.method(), req.uri().path()) {
                     // Never trust a pre-existing PeerIdentity extension from any outer layer.
                     req.extensions_mut().remove::<libnearpush::PeerIdentity>();
-                    let gate_peer = match libnearpush::verify_whois_enforce(
-                        peer_ip,
-                        Some(peer.as_ref()),
-                        binding_policy.as_ref(),
-                        Some(&self_id),
-                    ) {
-                        Ok(id) => id,
-                        Err(err) => {
+                    let gate_peer = if matched_tag_node.is_some() {
+                        let identity = peer.node_name.trim().to_ascii_lowercase();
+                        if identity.is_empty() {
                             drop(arm_tx.lock().ok().and_then(|mut g| g.take()));
-                            return Ok(err.into_response());
+                            return Ok(libnearpush::GateError::untrusted_peer(
+                                "tailnet peer identity has no login or node name",
+                            )
+                            .into_response());
+                        }
+                        libnearpush::PeerIdentity::new(identity, peer.node_id.clone())
+                    } else {
+                        match libnearpush::verify_whois_enforce(
+                            peer_ip,
+                            Some(peer.as_ref()),
+                            binding_policy.as_ref(),
+                            Some(&self_id),
+                        ) {
+                            Ok(id) => id,
+                            Err(err) => {
+                                drop(arm_tx.lock().ok().and_then(|mut g| g.take()));
+                                return Ok(err.into_response());
+                            }
                         }
                     };
                     req.extensions_mut().insert(gate_peer);
@@ -2826,5 +2947,250 @@ decision = "hold"
             .unwrap()
             .expect_err("stopped write must return BrokenPipe");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    async fn setup_app_with_tag_nodes(
+        require_users: &[&str],
+        require_tags: &[&str],
+        tag_nodes_toml: &str,
+    ) -> (
+        Arc<PtApp>,
+        Arc<std::sync::Mutex<Vec<u8>>>,
+        String,
+        Scratch,
+        crate::test_support::Upstream,
+    ) {
+        let up = start_upstream().await;
+        let s = Scratch::new("direct-tag-nodes");
+        let key = caller_key();
+        let users_toml = serde_json::to_string(require_users).unwrap();
+        let tags_toml = serde_json::to_string(require_tags).unwrap();
+        let text = format!(
+            r#"version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[passthrough]
+public_authority = "gate.example.test"
+body_read_secs = 1
+[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.1:8444"
+cert_dir = "/tmp/direct-bind-test-certs"
+whois_mode = "enforce"
+require_users = {users_toml}
+require_tags = {tags_toml}
+{tag_nodes_toml}[[identity]]
+name = "example-caller"
+caller_key_sha256 = "{}"
+[[route]]
+name = "api"
+host = "{HOST}"
+port = {}
+mode = "passthrough"
+[[grant]]
+identity = "example-caller"
+route = "api"
+methods = ["GET"]
+paths = ["/api/"]
+"#,
+            sha256_hex(&key),
+            up.addr.port()
+        );
+        let path = s.path().join("policy.toml");
+        std::fs::write(&path, &text).unwrap();
+        let cfg = ap_core::config::load(&text).unwrap();
+        let (sink, audit) = buffer_sink();
+        let app = PtApp::new(path, cfg, &text, sink, client_for(&up));
+        (app, audit, key, s, up)
+    }
+
+    async fn send_direct_get(
+        app: Arc<PtApp>,
+        whois: Arc<WhoIs>,
+        peer_addr: SocketAddr,
+        key: &str,
+    ) -> String {
+        let (server_tls, client_tls) = make_self_signed_tls();
+        let cfg = DirectListenerConfig {
+            whois,
+            tls: Arc::new(RwLock::new(Some(server_tls))),
+            self_id: SelfIdentity {
+                ips: vec!["100.64.0.1".parse().unwrap()],
+                node_id: Some("nSelfNode000".into()),
+            },
+            tls_handshake_timeout: Duration::from_secs(2),
+            limits: PublicLimits {
+                max_connections: 8,
+                header_read: Duration::from_secs(5),
+            },
+            preauth_audit: Arc::new(PreAuthAuditLimiter::default()),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_accepted_stream(stream, peer_addr, app, cfg, rx).await;
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let connector = tokio_rustls::TlsConnector::from(client_tls);
+        let server_name = ServerName::try_from("gate.example.test").unwrap();
+        let tls_res = connector.connect(server_name, tcp).await;
+        let Ok(mut tls) = tls_res else {
+            server.await.unwrap();
+            return String::new();
+        };
+        let req = format!(
+            "GET /api/api/ping HTTP/1.1\r\nHost: gate.example.test\r\nx-ap-caller-key: {key}\r\nauthorization: Bot t\r\nConnection: close\r\n\r\n"
+        );
+        let _ = tls.write_all(req.as_bytes()).await;
+        let mut resp = Vec::new();
+        let _ = tls.read_to_end(&mut resp).await;
+        server.await.unwrap();
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    #[tokio::test]
+    async fn require_tag_nodes_allows_matching_tag_and_node_and_emits_audit() {
+        let tag_nodes = r#"[[direct_bind.require_tag_nodes]]
+tag = "tag:example-bot"
+node_id = "nExampleNode123"
+ip = "100.64.0.42"
+"#;
+        let (app, audit, key, _s, _up) = setup_app_with_tag_nodes(&[], &[], tag_nodes).await;
+        let whois = mock_whois(
+            Ok(whois_json(
+                "example-bot",
+                "nExampleNode123",
+                None,
+                &["tag:example-bot"],
+            )),
+            Duration::ZERO,
+        );
+        let resp = send_direct_get(app, whois, "100.64.0.42:55123".parse().unwrap(), &key).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "matching tag+node+ip must be allowed: {resp}"
+        );
+        let lines = String::from_utf8(audit.lock().unwrap().clone()).unwrap();
+        assert!(
+            lines.lines().any(|l| {
+                l.contains("\"code\":\"tag_node_matched\"")
+                    && l.contains("\"decision\":\"allow\"")
+                    && l.contains("\"node_id\":\"nExampleNode123\"")
+                    && l.contains("\"tag:example-bot\"")
+            }),
+            "expected tag_node_matched allow audit with node_id and tag, got:\n{lines}"
+        );
+    }
+
+    #[tokio::test]
+    async fn require_tag_nodes_denies_right_tag_wrong_node() {
+        let tag_nodes = r#"[[direct_bind.require_tag_nodes]]
+tag = "tag:example-bot"
+node_id = "nExampleNode123"
+"#;
+        let (app, audit, key, _s, _up) = setup_app_with_tag_nodes(&[], &[], tag_nodes).await;
+        let whois = mock_whois(
+            Ok(whois_json(
+                "impostor-bot",
+                "nOtherNode999",
+                None,
+                &["tag:example-bot"],
+            )),
+            Duration::ZERO,
+        );
+        let resp = send_direct_get(app, whois, "100.64.0.42:55124".parse().unwrap(), &key).await;
+        assert_eq!(resp, "", "right tag + wrong node must be denied pre-TLS");
+        let lines = String::from_utf8(audit.lock().unwrap().clone()).unwrap();
+        assert!(
+            lines.lines().any(|l| l.contains("\"decision\":\"deny\"")),
+            "expected deny audit, got:\n{lines}"
+        );
+    }
+
+    #[tokio::test]
+    async fn require_tag_nodes_denies_wrong_tag_right_node() {
+        let tag_nodes = r#"[[direct_bind.require_tag_nodes]]
+tag = "tag:example-bot"
+node_id = "nExampleNode123"
+"#;
+        let (app, audit, key, _s, _up) = setup_app_with_tag_nodes(&[], &[], tag_nodes).await;
+        let whois = mock_whois(
+            Ok(whois_json(
+                "example-bot",
+                "nExampleNode123",
+                None,
+                &["tag:other-role"],
+            )),
+            Duration::ZERO,
+        );
+        let resp = send_direct_get(app, whois, "100.64.0.42:55125".parse().unwrap(), &key).await;
+        assert_eq!(resp, "", "wrong tag + right node must be denied pre-TLS");
+        let lines = String::from_utf8(audit.lock().unwrap().clone()).unwrap();
+        assert!(
+            lines.lines().any(|l| l.contains("\"decision\":\"deny\"")),
+            "expected deny audit, got:\n{lines}"
+        );
+    }
+
+    #[tokio::test]
+    async fn require_tag_nodes_denies_right_tag_right_node_wrong_ip() {
+        let tag_nodes = r#"[[direct_bind.require_tag_nodes]]
+tag = "tag:example-bot"
+node_id = "nExampleNode123"
+ip = "100.64.0.42"
+"#;
+        let (app, audit, key, _s, _up) = setup_app_with_tag_nodes(&[], &[], tag_nodes).await;
+        let whois = mock_whois(
+            Ok(whois_json(
+                "example-bot",
+                "nExampleNode123",
+                None,
+                &["tag:example-bot"],
+            )),
+            Duration::ZERO,
+        );
+        let resp = send_direct_get(app, whois, "100.64.0.99:55126".parse().unwrap(), &key).await;
+        assert_eq!(
+            resp, "",
+            "right tag + right node + wrong ip must be denied pre-TLS"
+        );
+        let lines = String::from_utf8(audit.lock().unwrap().clone()).unwrap();
+        assert!(
+            lines.lines().any(|l| l.contains("\"decision\":\"deny\"")),
+            "expected deny audit, got:\n{lines}"
+        );
+    }
+
+    #[tokio::test]
+    async fn require_users_path_is_unaffected_by_require_tag_nodes() {
+        let tag_nodes = r#"[[direct_bind.require_tag_nodes]]
+tag = "tag:example-bot"
+node_id = "nExampleNode123"
+"#;
+        let (app, audit, key, _s, _up) =
+            setup_app_with_tag_nodes(&["alice@example.com"], &[], tag_nodes).await;
+        let whois = mock_whois(
+            Ok(whois_json(
+                "alice-laptop",
+                "nAliceNode456",
+                Some("alice@example.com"),
+                &[],
+            )),
+            Duration::ZERO,
+        );
+        let resp = send_direct_get(app, whois, "100.64.0.77:55127".parse().unwrap(), &key).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "require_users peer must remain allowed: {resp}"
+        );
+        let lines = String::from_utf8(audit.lock().unwrap().clone()).unwrap();
+        assert!(
+            !lines.contains("tag_node_matched"),
+            "user-matched peer must not emit tag_node_matched: {lines}"
+        );
     }
 }
