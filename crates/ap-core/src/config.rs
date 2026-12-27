@@ -499,6 +499,19 @@ fn is_tailnet_ipv4(ip: std::net::Ipv4Addr) -> bool {
     o[0] == 100 && (64..=127).contains(&o[1])
 }
 
+/// Returns `true` when a normalized Tailscale ACL tag strictly matches
+/// `tag:[A-Za-z][A-Za-z0-9-]*` (ASCII-only to prevent Unicode confusables).
+fn is_valid_ascii_tailscale_tag(normalized: &str) -> bool {
+    let Some(rest) = normalized.strip_prefix("tag:") else {
+        return false;
+    };
+    let mut bytes = rest.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic() && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 fn validate_direct_bind(
     d: &DirectBind,
     is_passthrough_only: bool,
@@ -577,6 +590,12 @@ fn validate_direct_bind(
                 "direct_bind.require_tags entries must not be blank",
             ));
         }
+        let tag = oab_tailnet_identity::normalize_tag(t);
+        if !is_valid_ascii_tailscale_tag(&tag) {
+            return Err(invalid(format!(
+                "direct_bind.require_tags entry {t:?} must match tag:[A-Za-z][A-Za-z0-9-]*"
+            )));
+        }
     }
     let legacy_tags: std::collections::HashSet<String> = d
         .require_tags
@@ -585,10 +604,11 @@ fn validate_direct_bind(
         .collect();
     for b in &d.require_tag_nodes {
         let tag = oab_tailnet_identity::normalize_tag(&b.tag);
-        if tag.is_empty() || !tag.starts_with("tag:") || tag == "tag:" {
-            return Err(invalid(
-                "direct_bind.require_tag_nodes.tag must be a non-empty tag starting with \"tag:\"",
-            ));
+        if !is_valid_ascii_tailscale_tag(&tag) {
+            return Err(invalid(format!(
+                "direct_bind.require_tag_nodes.tag {:?} must match tag:[A-Za-z][A-Za-z0-9-]*",
+                b.tag
+            )));
         }
         if legacy_tags.contains(&tag) {
             return Err(invalid(
@@ -4249,8 +4269,6 @@ ip = "{bad_ip}"
             ("tag:example-bot", "tag:example-bot"),
             ("  TAG:Example-Bot  ", "tag:example-bot"),
             ("tag:example-bot", "  tag:EXAMPLE-BOT "),
-            ("  TAG:CAFÉ  ", "tag:café"),
-            ("tag:café", "  TAG:CAFÉ "),
         ] {
             let err = load(&pt_with_direct_bind(&format!(
                 r#"[direct_bind]
@@ -4297,6 +4315,76 @@ node_id = "nExampleNode123"
                 .require_tag_nodes
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn direct_bind_rejects_non_ascii_and_invalid_tags() {
+        for bad_tag in [
+            "tag:café",
+            "  TAG:CAFÉ  ",
+            "tag:\u{212a}",
+            "tag:1bot",
+            "tag:a_b",
+            "tag:",
+            "agent",
+        ] {
+            let err_legacy = load(&pt_with_direct_bind(&format!(
+                r#"[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+require_tags = ["{bad_tag}"]
+"#
+            )))
+            .expect_err("invalid or non-ASCII require_tags entry must fail");
+            let msg = err_legacy.to_string();
+            assert!(
+                msg.contains("direct_bind.require_tags entry") && msg.contains(bad_tag),
+                "expected error naming {bad_tag:?}, got: {msg}"
+            );
+
+            let err_bound = load(&pt_with_direct_bind(&format!(
+                r#"[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+
+[[direct_bind.require_tag_nodes]]
+tag = "{bad_tag}"
+node_id = "nExampleNode123"
+"#
+            )))
+            .expect_err("invalid or non-ASCII require_tag_nodes.tag must fail");
+            let msg = err_bound.to_string();
+            assert!(
+                msg.contains("direct_bind.require_tag_nodes.tag") && msg.contains(bad_tag),
+                "expected error naming {bad_tag:?}, got: {msg}"
+            );
+        }
+
+        let ok = load(&pt_with_direct_bind(
+            r#"[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+require_tags = ["tag:Legacy-1"]
+
+[[direct_bind.require_tag_nodes]]
+tag = "tag:Example-Bot1"
+node_id = "nExampleNode123"
+"#,
+        ))
+        .expect("strict ASCII tags must pass");
+        assert_eq!(
+            ok.direct_bind.as_ref().unwrap().require_tags,
+            vec!["tag:Legacy-1"]
         );
     }
 }

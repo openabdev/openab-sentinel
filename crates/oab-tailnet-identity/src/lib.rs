@@ -127,8 +127,11 @@ pub struct BindingPolicy {
 
 /// Normalize a Tailscale ACL tag for case-insensitive comparison across config validation,
 /// identity policy evaluation, and runtime matching.
+///
+/// Tailscale tags are strictly ASCII (`tag:[A-Za-z][A-Za-z0-9-]*`); ASCII-only lowercasing
+/// prevents Unicode case-folding confusables such as Kelvin sign `K` (U+212A) folding to `k`.
 pub fn normalize_tag(tag: &str) -> String {
-    tag.trim().to_lowercase()
+    tag.trim().to_ascii_lowercase()
 }
 
 fn normalize_entries<I, S>(entries: I) -> Vec<String>
@@ -1294,17 +1297,20 @@ mod tests {
     }
 
     #[test]
-    fn normalize_tag_folds_ascii_and_unicode_consistently() {
+    fn normalize_tag_folds_ascii_only_and_rejects_unicode_confusables() {
         assert_eq!(normalize_tag("  TAG:Example-Bot  "), "tag:example-bot");
-        assert_eq!(normalize_tag("  TAG:CAFÉ  "), "tag:café");
+        assert_eq!(normalize_tag("  TAG:CAFÉ  "), "tag:cafÉ");
+        assert_ne!(normalize_tag("  TAG:CAFÉ  "), "tag:café");
+        assert_eq!(normalize_tag("tag:\u{212a}"), "tag:\u{212a}");
+        assert_ne!(normalize_tag("tag:\u{212a}"), "tag:k");
 
         let parsed = parse_whois(
             r#"{"Node":{"Name":"node-a.tail.ts.net.","StableID":"n1","Tags":["  TAG:CAFÉ  "]}}"#,
         )
         .expect("whois with unicode tag should parse");
-        assert_eq!(parsed.tags, vec!["tag:café"]);
+        assert_eq!(parsed.tags, vec!["tag:cafÉ"]);
 
-        let policy = BindingPolicy::new(
+        let policy_cafe = BindingPolicy::new(
             WhoIsMode::Enforce,
             false,
             Vec::<String>::new(),
@@ -1318,8 +1324,23 @@ mod tests {
             tags: vec!["tag:café".to_string()],
         };
         assert_eq!(
-            binding_decision(PEER_IP, Some(&peer), &policy, None),
-            (true, "tag-matched")
+            binding_decision(PEER_IP, Some(&peer), &policy_cafe, None),
+            (false, "binding-not-matched")
+        );
+
+        let policy_kelvin = BindingPolicy::new(
+            WhoIsMode::Enforce,
+            false,
+            Vec::<String>::new(),
+            vec!["tag:\u{212a}"],
+        );
+        let peer_k = PeerIdentity {
+            tags: vec!["tag:k".to_string()],
+            ..peer.clone()
+        };
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&peer_k), &policy_kelvin, None),
+            (false, "binding-not-matched")
         );
 
         let peer_mixed = PeerIdentity {
