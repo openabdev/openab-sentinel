@@ -272,6 +272,21 @@ fn build_autopilot_status(
     }
 }
 
+fn write_autopilot_revert_failed(
+    audit: &crate::audit_sink::AuditSink,
+    rec: &ap_core::audit::AutopilotModeChangeRec,
+    fallback: &mut dyn std::io::Write,
+) {
+    let line = rec.to_json_line();
+    if let Err(revert_err) = audit.try_write_line(&line) {
+        let _ = writeln!(
+            fallback,
+            "autopilot: revert_failed audit sink write failed ({revert_err}); fallback record: {line}"
+        );
+        let _ = fallback.flush();
+    }
+}
+
 impl libnearpush::AutopilotControl for PtAppAutopilotControl {
     fn status(&self) -> Result<libnearpush::AutopilotStatusResponse, GateError> {
         let Some(app) = self.app.upgrade() else {
@@ -333,7 +348,8 @@ impl libnearpush::AutopilotControl for PtAppAutopilotControl {
                     policy_generation: new_gen,
                     owner_presence_verified,
                 };
-                app.audit.write_line(&revert_failed.to_json_line());
+                let mut stderr = std::io::stderr();
+                write_autopilot_revert_failed(&app.audit, &revert_failed, &mut stderr);
                 eprintln!(
                     "autopilot: revert failed after audit write error (change_id={change_id}, gen={new_gen})"
                 );
@@ -4653,5 +4669,38 @@ paths = ["/api/"]
             ),
             "self-identity-unavailable"
         );
+    }
+
+    #[test]
+    fn autopilot_revert_failed_writes_fallback_record_when_sink_fails() {
+        struct FailingWriter;
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("sink down"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("sink down"))
+            }
+        }
+
+        let sink = crate::audit_sink::AuditSink::new(Box::new(FailingWriter));
+        let rec = ap_core::audit::AutopilotModeChangeRec {
+            event: "autopilot_revert_failed",
+            tailnet_identity: "alice@example.ts.net".into(),
+            device_id: "dev-1".into(),
+            change_id: "chg-1".into(),
+            signed_at: "2026-12-27T00:00:00Z".into(),
+            from_mode: "green",
+            to_mode: "off",
+            policy_generation: 2,
+            owner_presence_verified: true,
+        };
+        let mut fallback = Vec::new();
+        super::write_autopilot_revert_failed(&sink, &rec, &mut fallback);
+        let out = String::from_utf8(fallback).expect("utf8 fallback");
+        assert!(out.contains("autopilot_revert_failed"));
+        assert!(out.contains("sink down"));
+        assert!(out.contains(&rec.to_json_line()));
+        assert_eq!(sink.failures(), 1);
     }
 }
