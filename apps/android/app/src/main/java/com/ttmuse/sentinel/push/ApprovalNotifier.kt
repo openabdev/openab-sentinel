@@ -14,9 +14,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.ttmuse.sentinel.R
+import com.ttmuse.sentinel.model.parseRfc3339EpochMs
 import com.ttmuse.sentinel.ui.MainActivity
-import java.time.Instant
-import java.time.OffsetDateTime
 
 data class NotificationContent(
     val title: String,
@@ -60,7 +59,6 @@ object ApprovalNotifier {
     const val FALLBACK_NOTIFICATION_TAG = "sentinel_event_generic"
     private const val EVENT_TAG_PREFIX = "sentinel_event_"
     private const val MAX_SANITIZED_TAG_LENGTH = 48
-    private val COLONLESS_OFFSET_REGEX = Regex("([+-]\\d{2})(\\d{2})$")
 
     const val GENERIC_TITLE = "Sentinel"
     const val GENERIC_TEXT = "New approval request"
@@ -74,16 +72,7 @@ object ApprovalNotifier {
      * Parses an RFC 3339 / ISO-8601 timestamp string into epoch milliseconds, or null if
      * blank/invalid. Supports lowercase `t`/`z` and colonless offsets (e.g. `+0000`, `-0500`).
      */
-    fun parseExpiryEpochMs(raw: String): Long? {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return null
-        val normalized = trimmed
-            .replace('t', 'T')
-            .replace('z', 'Z')
-            .replace(COLONLESS_OFFSET_REGEX, "$1:$2")
-        return runCatching { Instant.parse(normalized).toEpochMilli() }.getOrNull()
-            ?: runCatching { OffsetDateTime.parse(normalized).toInstant().toEpochMilli() }.getOrNull()
-    }
+    fun parseExpiryEpochMs(raw: String): Long? = parseRfc3339EpochMs(raw)
 
     /**
      * Evaluates optional FCM `expires_at` metadata against [nowEpochMs] (#248):
