@@ -82,6 +82,62 @@ pub struct Config {
     /// Optional direct-bind tailnet TLS listener (passthrough profile only).
     #[serde(default)]
     pub direct_bind: Option<DirectBind>,
+    /// Opt-in Autopilot policy (`openabdev/openab-sentinel#273`; default `off`).
+    #[serde(default)]
+    pub autopilot: Autopilot,
+}
+
+/// Global Autopilot maximum tier (`openabdev/openab-sentinel#273`).
+///
+/// Defaults to `Off` when omitted so unconfigured policies stay fail-closed.
+/// Note: Owner's intended live default is `green`; `orange` is opt-in only.
+/// No variant or field may enable `Red`.
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AutopilotMaxTier {
+    #[default]
+    Off,
+    Green,
+    Orange,
+}
+
+/// Per-grant Autopilot tier allowlist entry.
+///
+/// Only `green` and `orange` are accepted; `red` fails deserialization immediately (fail-closed).
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AutopilotGrantTier {
+    Green,
+    Orange,
+}
+
+/// Default cancellable `auto_approved_pending` window (seconds).
+pub const DEFAULT_AUTOPILOT_PENDING_WINDOW_SECS: u64 = 15;
+/// Minimum allowed non-zero `pending_window_secs`.
+pub const MIN_AUTOPILOT_PENDING_WINDOW_SECS: u64 = 10;
+/// Maximum allowed `pending_window_secs`.
+pub const MAX_AUTOPILOT_PENDING_WINDOW_SECS: u64 = 30;
+
+fn default_autopilot_pending_window_secs() -> u64 {
+    DEFAULT_AUTOPILOT_PENDING_WINDOW_SECS
+}
+
+/// Global `[autopilot]` policy table. Unknown fields are rejected (fail-closed).
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Autopilot {
+    pub max_tier: AutopilotMaxTier,
+    #[serde(default = "default_autopilot_pending_window_secs")]
+    pub pending_window_secs: u64,
+}
+
+impl Default for Autopilot {
+    fn default() -> Self {
+        Self {
+            max_tier: AutopilotMaxTier::Off,
+            pending_window_secs: DEFAULT_AUTOPILOT_PENDING_WINDOW_SECS,
+        }
+    }
 }
 
 /// How a route treats the request credential.
@@ -867,6 +923,8 @@ struct RawGrant {
     body_predicates: Vec<BodyPredicate>,
     #[serde(default)]
     graphql_mutations: Vec<String>,
+    #[serde(default)]
+    autopilot_tiers: Vec<AutopilotGrantTier>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -892,6 +950,8 @@ pub struct Grant {
     pub body_predicates: Vec<BodyPredicate>,
     /// Optional GraphQL mutation root selection field names (passthrough `POST` only).
     pub graphql_mutations: Vec<String>,
+    /// Per-grant Autopilot tiers (only valid on `decision = "hold"` grants; default empty).
+    pub autopilot_tiers: Vec<AutopilotGrantTier>,
 }
 
 impl From<RawGrant> for Grant {
@@ -908,6 +968,7 @@ impl From<RawGrant> for Grant {
             decision: raw.decision.unwrap_or(Decision::Allow),
             body_predicates: raw.body_predicates,
             graphql_mutations: raw.graphql_mutations,
+            autopilot_tiers: raw.autopilot_tiers,
         }
     }
 }
@@ -1369,6 +1430,22 @@ impl Config {
             return Err(invalid("limits.max_body_bytes must be at least 1"));
         }
         validate_audit(&self.audit)?;
+        if self.autopilot.max_tier == AutopilotMaxTier::Orange {
+            return Err(invalid(
+                "autopilot.max_tier = \"orange\" is disabled in policy layer (MVP lock); keep max_tier \"off\" or \"green\"",
+            ));
+        }
+        if self.autopilot.pending_window_secs != 0
+            && !(MIN_AUTOPILOT_PENDING_WINDOW_SECS..=MAX_AUTOPILOT_PENDING_WINDOW_SECS)
+                .contains(&self.autopilot.pending_window_secs)
+        {
+            return Err(invalid(format!(
+                "autopilot.pending_window_secs ({}) must be in {}..={} (or 0 for default)",
+                self.autopilot.pending_window_secs,
+                MIN_AUTOPILOT_PENDING_WINDOW_SECS,
+                MAX_AUTOPILOT_PENDING_WINDOW_SECS
+            )));
+        }
 
         if self.identities.is_empty() {
             return Err(invalid("at least one [[identity]] is required"));
@@ -1916,6 +1993,29 @@ impl Config {
                         "grant aws_target {t:?} must be a non-empty token"
                     )));
                 }
+            }
+            if !g.autopilot_tiers.is_empty() && g.decision != Decision::Hold {
+                return Err(invalid(format!(
+                    "grant for identity {:?} on route {:?}: autopilot_tiers is only valid on decision = \"hold\" grants",
+                    g.identity, g.route
+                )));
+            }
+            {
+                let mut seen_tiers = HashSet::new();
+                for &tier in &g.autopilot_tiers {
+                    if !seen_tiers.insert(tier) {
+                        return Err(invalid(format!(
+                            "grant for identity {:?} on route {:?}: duplicate entry {:?} in autopilot_tiers",
+                            g.identity, g.route, tier
+                        )));
+                    }
+                }
+            }
+            if g.autopilot_tiers.contains(&AutopilotGrantTier::Orange) {
+                return Err(invalid(format!(
+                    "grant for identity {:?} on route {:?}: autopilot_tiers entry \"orange\" is disabled in policy layer (MVP lock)",
+                    g.identity, g.route
+                )));
             }
             if (!g.body_predicates.is_empty() || !g.graphql_mutations.is_empty())
                 && !g.decision_explicit
@@ -4391,6 +4491,172 @@ node_id = "nExampleNode123"
         assert_eq!(
             ok.direct_bind.as_ref().unwrap().require_tags,
             vec!["tag:Legacy-1"]
+        );
+    }
+
+    #[test]
+    fn autopilot_schema_defaults_and_validation() {
+        let base_pt = |extra: &str, grant_extra: &str| {
+            format!(
+                r#"version = 1
+[listen]
+proxy = "127.0.0.1:8080"
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "agent-a"
+caller_key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+[[route]]
+name = "github"
+host = "api.github.com"
+mode = "passthrough"
+[[grant]]
+identity = "agent-a"
+route = "github"
+methods = ["POST"]
+decision = "hold"
+path_patterns = ["/repos/*/*/issues/*/comments"]
+{grant_extra}
+{extra}
+"#
+            )
+        };
+
+        // Default is Off with empty autopilot_tiers and 15s pending window.
+        let cfg = load(&base_pt("", "")).expect("default config must load");
+        assert_eq!(cfg.autopilot.max_tier, AutopilotMaxTier::Off);
+        assert_eq!(
+            cfg.autopilot.pending_window_secs,
+            DEFAULT_AUTOPILOT_PENDING_WINDOW_SECS
+        );
+        assert!(cfg.grants[0].autopilot_tiers.is_empty());
+
+        // Green and Orange max_tier and grant tiers on hold grant are valid.
+        let cfg = load(&base_pt(
+            "[autopilot]\nmax_tier = \"green\"\npending_window_secs = 10",
+            "autopilot_tiers = [\"green\"]",
+        ))
+        .expect("green max_tier must load");
+        assert_eq!(cfg.autopilot.max_tier, AutopilotMaxTier::Green);
+        assert_eq!(cfg.autopilot.pending_window_secs, 10);
+        assert_eq!(
+            cfg.grants[0].autopilot_tiers,
+            vec![AutopilotGrantTier::Green]
+        );
+
+        // Orange is locked off at the policy layer (MVP lock).
+        let err = load(&base_pt(
+            "[autopilot]\nmax_tier = \"orange\"\npending_window_secs = 30",
+            "autopilot_tiers = [\"green\"]",
+        ))
+        .expect_err("orange max_tier must be rejected in policy layer");
+        assert!(
+            matches!(err, ConfigError::Invalid(ref m) if m.contains("MVP lock")),
+            "unexpected error: {err:?}"
+        );
+        let err = load(&base_pt(
+            "[autopilot]\nmax_tier = \"green\"",
+            "autopilot_tiers = [\"green\", \"orange\"]",
+        ))
+        .expect_err("orange grant tier must be rejected in policy layer");
+        assert!(
+            matches!(err, ConfigError::Invalid(ref m) if m.contains("MVP lock")),
+            "unexpected error: {err:?}"
+        );
+
+        // pending_window_secs = 0 is accepted (means default).
+        let cfg = load(&base_pt(
+            "[autopilot]\nmax_tier = \"green\"\npending_window_secs = 0",
+            "autopilot_tiers = [\"green\"]",
+        ))
+        .expect("pending_window_secs = 0 must load");
+        assert_eq!(cfg.autopilot.pending_window_secs, 0);
+
+        // Out-of-bounds pending_window_secs fails closed.
+        for bad in [1u64, 5, 9, 31, 120] {
+            let err = load(&base_pt(
+                &format!("[autopilot]\nmax_tier = \"green\"\npending_window_secs = {bad}"),
+                "autopilot_tiers = [\"green\"]",
+            ))
+            .expect_err("out-of-bounds pending_window_secs must fail");
+            assert!(
+                matches!(err, ConfigError::Invalid(ref m) if m.contains("pending_window_secs")),
+                "unexpected error for {bad}: {err:?}"
+            );
+        }
+
+        // max_tier = "red" is rejected at parse time (fail-closed).
+        let err = load(&base_pt("[autopilot]\nmax_tier = \"red\"", ""))
+            .expect_err("max_tier = red must be rejected");
+        assert!(matches!(err, ConfigError::Parse(_)));
+
+        // Unknown field in [autopilot] fails closed.
+        let err = load(&base_pt(
+            "[autopilot]\nmax_tier = \"green\"\nallow_red = true",
+            "",
+        ))
+        .expect_err("unknown field in [autopilot] must be rejected");
+        assert!(matches!(err, ConfigError::Parse(_)));
+
+        // Duplicate entries in autopilot_tiers fail closed.
+        for dup in [r#"["green", "green"]"#, r#"["green", "orange", "orange"]"#] {
+            let err = load(&base_pt(
+                "[autopilot]\nmax_tier = \"green\"",
+                &format!("autopilot_tiers = {dup}"),
+            ))
+            .expect_err("duplicate autopilot_tiers must be rejected");
+            assert!(
+                matches!(err, ConfigError::Invalid(ref m) if m.contains("duplicate")),
+                "unexpected error for {dup}: {err:?}"
+            );
+        }
+
+        // autopilot_tiers = ["orange"] without "green" fails closed (escalation monotonicity).
+        let err = load(&base_pt(
+            "[autopilot]\nmax_tier = \"orange\"",
+            "autopilot_tiers = [\"orange\"]",
+        ))
+        .expect_err("orange without green must be rejected");
+        assert!(
+            matches!(err, ConfigError::Invalid(ref m) if m.contains("MVP lock")),
+            "unexpected error: {err:?}"
+        );
+
+        // autopilot_tiers = ["red"] fails deserialization immediately (fail-closed).
+        let err = load(&base_pt(
+            "[autopilot]\nmax_tier = \"orange\"",
+            "autopilot_tiers = [\"red\"]",
+        ))
+        .expect_err("red autopilot tier must be rejected");
+        assert!(matches!(err, ConfigError::Parse(_)));
+
+        // autopilot_tiers on an allow grant is rejected (fail-closed).
+        let allow_cfg = r#"version = 1
+[listen]
+proxy = "127.0.0.1:8080"
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "agent-a"
+caller_key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+[[route]]
+name = "github"
+host = "api.github.com"
+mode = "passthrough"
+[[grant]]
+identity = "agent-a"
+route = "github"
+methods = ["GET"]
+decision = "allow"
+paths = ["/repos/"]
+autopilot_tiers = ["green"]
+[autopilot]
+max_tier = "green"
+"#;
+        let err = load(allow_cfg).expect_err("autopilot_tiers on allow grant must be rejected");
+        assert!(
+            matches!(err, ConfigError::Invalid(ref m) if m.contains("autopilot_tiers")),
+            "unexpected error: {err:?}"
         );
     }
 }

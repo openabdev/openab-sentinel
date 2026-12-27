@@ -945,7 +945,7 @@ pub async fn handle_with_peer(
     handle_inner(app, req, Some(peer)).await
 }
 
-async fn handle_inner(
+pub(crate) async fn handle_inner(
     app: Arc<PtApp>,
     req: Request<Body>,
     peer: Option<PeerAudit>,
@@ -1170,52 +1170,53 @@ async fn handle_inner(
     // predicates or GraphQL mutation rules; all other requests preserve zero-copy streaming.
     let mut prebuffered_body: Option<bytes::Bytes> = None;
     let mut body = body;
-    let verdict = if policy.snap.needs_body_inspection(
-        &identity_name,
-        &route.name,
-        parts.method.as_str(),
-        &rel,
-    ) {
-        if declared.is_some_and(|n| n > max_body) {
-            return Ok(refuse_unread(&app, &trail, Code::BodyTooLarge, body, &drain).await);
-        }
-        let bytes = match forward::buffer_body(
-            body,
-            max_body,
-            Duration::from_secs(pt.body_read_secs),
-        )
-        .await
-        {
-            Ok(b) => b,
-            Err(forward::BufferError::Overflow) => {
-                return Ok(refuse(&app, &trail, Code::BodyTooLarge));
-            }
-            Err(forward::BufferError::Stalled | forward::BufferError::Read) => {
-                return Ok(refuse(&app, &trail, Code::BodyReadTimeout));
-            }
-        };
-        body = Body::empty();
-        let v = match policy.snap.evaluate_verdict_with_body(
+    let (verdict, matched_hold_grant) =
+        if policy.snap.needs_body_inspection(
             &identity_name,
             &route.name,
             parts.method.as_str(),
             &rel,
-            Some(&bytes),
         ) {
-            Ok(v) => v,
-            Err(_) => return Ok(refuse(&app, &trail, Code::NoGrant)),
+            if declared.is_some_and(|n| n > max_body) {
+                return Ok(refuse_unread(&app, &trail, Code::BodyTooLarge, body, &drain).await);
+            }
+            let bytes =
+                match forward::buffer_body(body, max_body, Duration::from_secs(pt.body_read_secs))
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(forward::BufferError::Overflow) => {
+                        return Ok(refuse(&app, &trail, Code::BodyTooLarge));
+                    }
+                    Err(forward::BufferError::Stalled | forward::BufferError::Read) => {
+                        return Ok(refuse(&app, &trail, Code::BodyReadTimeout));
+                    }
+                };
+            body = Body::empty();
+            let res = match policy.snap.evaluate_verdict_with_hold_grant(
+                &identity_name,
+                &route.name,
+                parts.method.as_str(),
+                &rel,
+                Some(&bytes),
+            ) {
+                Ok(res) => res,
+                Err(_) => return Ok(refuse(&app, &trail, Code::NoGrant)),
+            };
+            prebuffered_body = Some(bytes);
+            res
+        } else {
+            match policy.snap.evaluate_verdict_with_hold_grant(
+                &identity_name,
+                &route.name,
+                parts.method.as_str(),
+                &rel,
+                None,
+            ) {
+                Ok(res) => res,
+                Err(_) => return Ok(refuse_unread(&app, &trail, Code::NoGrant, body, &drain).await),
+            }
         };
-        prebuffered_body = Some(bytes);
-        v
-    } else {
-        match policy
-            .snap
-            .evaluate_verdict(&identity_name, &route.name, parts.method.as_str(), &rel)
-        {
-            Ok(v) => v,
-            Err(_) => return Ok(refuse_unread(&app, &trail, Code::NoGrant, body, &drain).await),
-        }
-    };
     if verdict == Verdict::Hold {
         if route.dry_run {
             emit_dry_run_would_hold(
@@ -1240,6 +1241,8 @@ async fn handle_inner(
                 identity: &identity_name,
                 drain,
                 token_admitted,
+                autopilot: policy.snap.autopilot().clone(),
+                matched_hold_grant,
             })
             .await;
         }

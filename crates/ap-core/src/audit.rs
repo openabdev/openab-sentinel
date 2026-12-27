@@ -161,6 +161,43 @@ impl WouldHoldRec {
     }
 }
 
+/// Audit record emitted when Autopilot auto-approves a held request (`#273`).
+///
+/// Only scan category names are recorded; raw matched values, credentials, headers,
+/// and query strings are never included. If writing this record fails, the request
+/// MUST NOT be forwarded (fail-closed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AutopilotDecisionRec {
+    /// Hold entry id (`held_id`) for 1-to-1 correlation with `HoldRec`.
+    pub request_id: String,
+    /// Always `"autopilot"`.
+    pub approver: &'static str,
+    /// Always `false` for Autopilot decisions (no owner-presence biometric verification).
+    pub owner_presence_verified: bool,
+    /// Always `"autopilot"`.
+    pub decision_source: &'static str,
+    /// Final post-escalation risk tier: `"none"`, `"orange"`, or `"red"`.
+    pub final_tier: &'static str,
+    /// Deterministic scan category names only (never matched values).
+    pub scan_categories: Vec<String>,
+    pub classifier_version: &'static str,
+    pub policy_generation: u64,
+    /// Stable policy grant identifier.
+    pub grant_id: String,
+    /// Present only on cancelled Autopilot outcomes (`decision_source = "autopilot_cancelled"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<&'static str>,
+}
+
+impl AutopilotDecisionRec {
+    /// Serialize as one JSON line with a trailing newline.
+    pub fn to_json_line(&self) -> String {
+        let mut line = serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string());
+        line.push('\n');
+        line
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,5 +375,40 @@ mod tests {
             let v: serde_json::Value = serde_json::from_str(r.to_json_line().trim_end()).unwrap();
             assert_eq!(v["transition"], *t);
         }
+    }
+
+    #[test]
+    fn autopilot_decision_rec_json_keys_are_exact() {
+        let rec = AutopilotDecisionRec {
+            request_id: "0123456789abcdef0123456789abcdef".into(),
+            approver: "autopilot",
+            owner_presence_verified: false,
+            decision_source: "autopilot",
+            final_tier: "none",
+            scan_categories: vec![],
+            classifier_version: "card_display_v1",
+            policy_generation: 2,
+            grant_id: "grant:0000000000000000".into(),
+            cancel_reason: None,
+        };
+        let line = rec.to_json_line();
+        assert!(line.ends_with('\n'));
+        let v: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "approver",
+                "classifier_version",
+                "decision_source",
+                "final_tier",
+                "grant_id",
+                "owner_presence_verified",
+                "policy_generation",
+                "request_id",
+                "scan_categories",
+            ]
+        );
     }
 }

@@ -773,6 +773,13 @@ impl ApnsDaemonState {
         }
     }
 
+    /// Marks a still-pending hold event as approved by autopilot and broadcasts the
+    /// status update (`"已由 autopilot 放行"`) while preserving the original title.
+    pub fn mark_autopilot_approved(&self, event_id: &str) -> bool {
+        self.store
+            .resolve_autopilot_event(event_id, "已由 autopilot 放行")
+    }
+
     /// Updates display-only metadata on a still-pending hold event after async enrichment.
     /// Never alters risk, scan, decision, policy, or expiry.
     pub fn update_hold_display_metadata(

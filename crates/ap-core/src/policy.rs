@@ -3,7 +3,10 @@
 //! The snapshot answers one question: may this identity make this request on this route?
 //! Reloading is the caller's job (ap-proxy stats the file and swaps in a new snapshot).
 
-use crate::config::{BodyOp, BodyPredicate, BodyValue, Config, Decision, Grant, Route};
+use crate::config::{
+    Autopilot, AutopilotGrantTier, AutopilotMaxTier, BodyOp, BodyPredicate, BodyValue, Config,
+    Decision, Grant, Route,
+};
 use crate::error::Code;
 use graphql_parser::query::{parse_query, Definition, OperationDefinition, Selection};
 use std::collections::{BTreeMap, HashMap};
@@ -13,6 +16,125 @@ use std::collections::{BTreeMap, HashMap};
 pub enum Verdict {
     Allow,
     Hold,
+}
+
+/// Metadata about the specific hold grant matched for a held request.
+///
+/// Used by Autopilot shadow observation (and Phase 2) to tie decisions to the
+/// matched grant. When a request is held due to fail-closed ambiguity or parse
+/// failure without matching a specific grant, callers receive `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchedHoldGrant {
+    pub grant_id: String,
+    pub allows_green: bool,
+    pub allows_orange: bool,
+}
+
+/// Compute a deterministic, position-independent `grant:<16-hex-sha256>` identifier
+/// from a grant's identity, route, decision, normalized sorted methods, normalized sorted
+/// path patterns, normalized sorted `body_predicates`, and normalized sorted
+/// `graphql_mutations`. Reordering, adding, or removing other grants never changes it.
+///
+/// **`autopilot_tiers` is deliberately excluded**: toggling which tiers Autopilot may
+/// auto-approve changes approval automation mode, not the underlying grant's identity or
+/// resource matcher. Excluding it preserves audit correlation across Autopilot toggles.
+///
+/// **Truncation choice**: 16 lowercase hex chars (64 bits of SHA-256). With `MAX_GRANTS = 256`
+/// per policy, the birthday collision bound is ~`256^2 / 2^65 ≈ 1.8e-15`, while keeping
+/// audit lines compact and readable.
+pub fn stable_grant_id(g: &Grant) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    let feed = |h: &mut Sha256, s: &str| {
+        h.update((s.len() as u64).to_be_bytes());
+        h.update(s.as_bytes());
+    };
+    let decision_str = match g.decision {
+        Decision::Allow => "allow",
+        Decision::Hold => "hold",
+    };
+    feed(&mut hasher, &g.identity);
+    feed(&mut hasher, &g.route);
+    feed(&mut hasher, decision_str);
+
+    let mut methods: Vec<String> = g
+        .methods
+        .iter()
+        .map(|m| m.trim().to_ascii_uppercase())
+        .collect();
+    methods.sort();
+    methods.dedup();
+    hasher.update((methods.len() as u64).to_be_bytes());
+    for m in &methods {
+        feed(&mut hasher, m);
+    }
+
+    let mut patterns: Vec<String> = g
+        .path_patterns
+        .iter()
+        .map(|p| p.trim().to_string())
+        .collect();
+    patterns.sort();
+    patterns.dedup();
+    hasher.update((patterns.len() as u64).to_be_bytes());
+    for p in &patterns {
+        feed(&mut hasher, p);
+    }
+
+    // Normalized sorted body predicates (type-tagged so "1" != 1 != true).
+    let mut preds: Vec<(String, &'static str, String)> = g
+        .body_predicates
+        .iter()
+        .map(|bp| {
+            let op = match bp.op {
+                BodyOp::Eq => "eq",
+                BodyOp::Exists => "exists",
+            };
+            let val = match &bp.value {
+                None => "none".to_string(),
+                Some(BodyValue::String(s)) => format!("s:{s}"),
+                Some(BodyValue::Bool(b)) => format!("b:{b}"),
+                Some(BodyValue::Int(i)) => format!("i:{i}"),
+                Some(BodyValue::Float(f)) => {
+                    let norm = if *f == 0.0 { 0.0f64 } else { *f };
+                    format!("f:{:016x}", norm.to_bits())
+                }
+            };
+            (bp.pointer.clone(), op, val)
+        })
+        .collect();
+    preds.sort();
+    preds.dedup();
+    hasher.update((preds.len() as u64).to_be_bytes());
+    for (ptr, op, val) in &preds {
+        feed(&mut hasher, ptr);
+        feed(&mut hasher, op);
+        feed(&mut hasher, val);
+    }
+
+    // Normalized sorted GraphQL mutation names.
+    let mut mutations: Vec<String> = g
+        .graphql_mutations
+        .iter()
+        .map(|m| m.trim().to_string())
+        .collect();
+    mutations.sort();
+    mutations.dedup();
+    hasher.update((mutations.len() as u64).to_be_bytes());
+    for m in &mutations {
+        feed(&mut hasher, m);
+    }
+
+    // Note: `autopilot_tiers` is intentionally excluded (see doc comment above).
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("grant:{hex}")
 }
 
 /// Whole-path segment match, or trailing `/**` prefix subtree match.
@@ -112,8 +234,10 @@ pub(crate) fn patterns_overlap(a: &str, b: &str) -> bool {
 pub struct Snapshot {
     routes: HashMap<String, Route>,
     grants: HashMap<String, Vec<Grant>>,
+    grant_ids: HashMap<String, Vec<String>>,
     /// Display-only channel labels. They take no part in routing, grants or approval.
     channel_labels: BTreeMap<String, String>,
+    autopilot: Autopilot,
 }
 
 impl Snapshot {
@@ -125,11 +249,14 @@ impl Snapshot {
             .map(|r| (r.name.clone(), r.clone()))
             .collect();
         let mut grants: HashMap<String, Vec<Grant>> = HashMap::new();
+        let mut grant_ids: HashMap<String, Vec<String>> = HashMap::new();
         for g in &cfg.grants {
+            let id = stable_grant_id(g);
             grants
                 .entry(g.identity.clone())
                 .or_default()
                 .push(g.clone());
+            grant_ids.entry(g.identity.clone()).or_default().push(id);
         }
         let channel_labels = cfg
             .passthrough
@@ -139,7 +266,9 @@ impl Snapshot {
         Snapshot {
             routes,
             grants,
+            grant_ids,
             channel_labels,
+            autopilot: cfg.autopilot.clone(),
         }
     }
 
@@ -151,6 +280,16 @@ impl Snapshot {
     /// The route with this name, if the snapshot has one.
     pub fn route(&self, name: &str) -> Option<&Route> {
         self.routes.get(name)
+    }
+
+    /// The global `[autopilot]` config in this policy snapshot (default `max_tier = Off`).
+    pub fn autopilot(&self) -> &Autopilot {
+        &self.autopilot
+    }
+
+    /// Convenience accessor for the global Autopilot maximum tier.
+    pub fn autopilot_max_tier(&self) -> AutopilotMaxTier {
+        self.autopilot.max_tier
     }
 
     /// True when any grant for `(identity, route, method, path)` requires body inspection
@@ -196,6 +335,20 @@ impl Snapshot {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<Verdict, Code> {
+        self.evaluate_verdict_with_hold_grant(identity, route, method, path, body)
+            .map(|(v, _)| v)
+    }
+
+    /// Like [`Self::evaluate_verdict_with_body`], also returning metadata for the matched hold
+    /// grant (if the hold was produced by a specific grant rather than fail-closed ambiguity).
+    pub fn evaluate_verdict_with_hold_grant(
+        &self,
+        identity: &str,
+        route: &str,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<(Verdict, Option<MatchedHoldGrant>), Code> {
         let grants = match self.grants.get(identity) {
             Some(g) if !g.is_empty() => g,
             _ => return Err(Code::PolicyEmpty),
@@ -215,7 +368,7 @@ impl Snapshot {
         match crate::canon::canonicalize_for_classified_match(path) {
             None => {
                 if grants.iter().any(is_classified_or_hold) {
-                    return Ok(Verdict::Hold);
+                    return Ok((Verdict::Hold, None));
                 }
             }
             Some(c) if c.had_param_or_encoding => {
@@ -229,17 +382,18 @@ impl Snapshot {
                             || g.path_patterns.iter().any(|p| pattern_matches(p, path)))
                 });
                 if hits_classified_or_hold {
-                    return Ok(Verdict::Hold);
+                    return Ok((Verdict::Hold, None));
                 }
             }
             Some(_) => {}
         }
+        let ids = self.grant_ids.get(identity);
         let mut verdict = None;
         // The trailing-slash spelling of a held resource is the same resource. A hold pattern
         // matches whole paths only, so it never claims `/x/` and an allow prefix could carry it
         // unheld: it is denied instead, whatever allow grants say.
         let mut hold_shadow = false;
-        for g in grants {
+        for (pos, g) in grants.iter().enumerate() {
             if g.route != route || !g.methods.iter().any(|m| m == method) {
                 continue;
             }
@@ -255,33 +409,48 @@ impl Snapshot {
             }
             if !g.body_predicates.is_empty() {
                 let Some(bytes) = body else {
-                    return Ok(Verdict::Hold);
+                    return Ok((Verdict::Hold, None));
                 };
                 match eval_body_predicates(&g.body_predicates, bytes) {
                     Ok(true) => {}
                     Ok(false) => continue,
-                    Err(()) => return Ok(Verdict::Hold),
+                    Err(()) => return Ok((Verdict::Hold, None)),
                 }
             }
             if !g.graphql_mutations.is_empty() {
                 let Some(bytes) = body else {
-                    return Ok(Verdict::Hold);
+                    return Ok((Verdict::Hold, None));
                 };
                 match eval_graphql_grant(g.decision, &g.graphql_mutations, bytes) {
                     GraphQlOutcome::Match => {}
                     GraphQlOutcome::NoMatch => continue,
-                    GraphQlOutcome::FailClosedHold => return Ok(Verdict::Hold),
+                    GraphQlOutcome::FailClosedHold => return Ok((Verdict::Hold, None)),
                 }
             }
             match g.decision {
-                Decision::Hold => return Ok(Verdict::Hold),
+                Decision::Hold => {
+                    let grant_id = ids
+                        .and_then(|v| v.get(pos))
+                        .cloned()
+                        .unwrap_or_else(|| stable_grant_id(g));
+                    let allows_green = g.autopilot_tiers.contains(&AutopilotGrantTier::Green);
+                    let allows_orange = g.autopilot_tiers.contains(&AutopilotGrantTier::Orange);
+                    return Ok((
+                        Verdict::Hold,
+                        Some(MatchedHoldGrant {
+                            grant_id,
+                            allows_green,
+                            allows_orange,
+                        }),
+                    ));
+                }
                 Decision::Allow => verdict = Some(Verdict::Allow),
             }
         }
         if hold_shadow {
             return Err(Code::PolicyDenied);
         }
-        verdict.ok_or(Code::PolicyDenied)
+        verdict.map(|v| (v, None)).ok_or(Code::PolicyDenied)
     }
 
     /// Decide whether `identity` may send `method` `path` to `route`.
@@ -831,6 +1000,149 @@ mod tests {
                 &[]
             ),
             Err(Code::PolicyDenied)
+        );
+    }
+
+    #[test]
+    fn stable_grant_id_is_invariant_under_grant_insertion_and_reordering() {
+        let base_cfg = r#"version = 1
+[listen]
+proxy = "127.0.0.1:8080"
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "agent-a"
+caller_key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+[[route]]
+name = "github"
+host = "api.github.com"
+mode = "passthrough"
+[[grant]]
+identity = "agent-a"
+route = "github"
+methods = ["POST"]
+decision = "hold"
+path_patterns = ["/repos/*/*/issues/*/comments"]
+autopilot_tiers = ["green"]
+"#;
+        let reordered_cfg = r#"version = 1
+[listen]
+proxy = "127.0.0.1:8080"
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "agent-a"
+caller_key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+[[route]]
+name = "github"
+host = "api.github.com"
+mode = "passthrough"
+[[grant]]
+identity = "agent-a"
+route = "github"
+methods = ["GET"]
+decision = "allow"
+paths = ["/repos/"]
+[[grant]]
+identity = "agent-a"
+route = "github"
+methods = ["POST"]
+decision = "hold"
+path_patterns = ["/repos/*/*/issues/*/comments"]
+autopilot_tiers = ["green"]
+"#;
+        let snap1 = Snapshot::from_config(&crate::config::load(base_cfg).unwrap());
+        let snap2 = Snapshot::from_config(&crate::config::load(reordered_cfg).unwrap());
+        let (_, g1) = snap1
+            .evaluate_verdict_with_hold_grant(
+                "agent-a",
+                "github",
+                "POST",
+                "/repos/org/repo/issues/1/comments",
+                None,
+            )
+            .unwrap();
+        let (_, g2) = snap2
+            .evaluate_verdict_with_hold_grant(
+                "agent-a",
+                "github",
+                "POST",
+                "/repos/org/repo/issues/1/comments",
+                None,
+            )
+            .unwrap();
+        let id1 = g1.unwrap().grant_id;
+        let id2 = g2.unwrap().grant_id;
+        assert!(
+            id1.starts_with("grant:") && id1.len() == 22,
+            "unexpected id: {id1}"
+        );
+        assert_eq!(
+            id1, id2,
+            "inserting a grant before an existing grant must not change grant_id"
+        );
+    }
+
+    #[test]
+    fn stable_grant_id_includes_body_predicates_and_graphql_mutations_and_excludes_autopilot_tiers()
+    {
+        let load_grant = |grant_extra: &str| {
+            let text = format!(
+                r#"version = 1
+[listen]
+proxy = "127.0.0.1:8080"
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "agent-a"
+caller_key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+[[route]]
+name = "github"
+host = "api.github.com"
+mode = "passthrough"
+[[grant]]
+identity = "agent-a"
+route = "github"
+methods = ["POST"]
+decision = "hold"
+path_patterns = ["/graphql"]
+{grant_extra}
+"#
+            );
+            crate::config::load(&text).unwrap().grants.remove(0)
+        };
+
+        let base = stable_grant_id(&load_grant("autopilot_tiers = [\"green\"]"));
+
+        // (a) Differs only in body_predicates -> different grant_id.
+        let diff_bp = stable_grant_id(&load_grant(
+            "autopilot_tiers = [\"green\"]\n[[grant.body_predicates]]\npointer = \"/action\"\nop = \"eq\"\nvalue = \"close\"",
+        ));
+        assert_ne!(base, diff_bp, "body_predicates must affect stable_grant_id");
+
+        // (b) Differs only in graphql_mutations -> different grant_id.
+        let diff_gql = stable_grant_id(&load_grant(
+            "autopilot_tiers = [\"green\"]\ngraphql_mutations = [\"mergePullRequest\"]",
+        ));
+        assert_ne!(
+            base, diff_gql,
+            "graphql_mutations must affect stable_grant_id"
+        );
+
+        // (c) Differs only in autopilot_tiers -> same grant_id.
+        let mut with_orange = load_grant("autopilot_tiers = [\"green\"]");
+        with_orange
+            .autopilot_tiers
+            .push(crate::config::AutopilotGrantTier::Orange);
+        let diff_tiers = stable_grant_id(&with_orange);
+        let empty_tiers = stable_grant_id(&load_grant(""));
+        assert_eq!(
+            base, diff_tiers,
+            "autopilot_tiers must not affect stable_grant_id"
+        );
+        assert_eq!(
+            base, empty_tiers,
+            "autopilot_tiers must not affect stable_grant_id"
         );
     }
 

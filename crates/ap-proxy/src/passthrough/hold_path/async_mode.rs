@@ -24,6 +24,8 @@ pub(super) struct Request<'a> {
     pub deadline: Duration,
     pub idle: Duration,
     pub identity: &'a str,
+    pub autopilot: ap_core::config::Autopilot,
+    pub matched_hold_grant: Option<ap_core::policy::MatchedHoldGrant>,
 }
 
 struct Drive {
@@ -58,6 +60,8 @@ pub(super) async fn run(r: Request<'_>) -> Response<Body> {
         deadline,
         idle,
         identity,
+        autopilot,
+        matched_hold_grant,
     } = r;
 
     // The `held` record is written first, under the table lock. A failed write refuses before any
@@ -92,6 +96,14 @@ pub(super) async fn run(r: Request<'_>) -> Response<Body> {
         Admission::Refused(code) => return refuse(&app, &trail, code),
         Admission::Held(h) => h,
     };
+    maybe_spawn_autopilot(
+        &app,
+        &held.id,
+        identity,
+        &autopilot,
+        matched_hold_grant,
+        &req,
+    );
     let token = app.polls.insert(&held.id, app.clock.now());
     announce(&app, &ctx, route, &held, &req, hold);
     let started = Arc::new(Started::new());
@@ -331,6 +343,7 @@ async fn forward(
         audit_failed: Arc::clone(&audit_failed),
         shutdown: Arc::clone(&shutdown),
         policy_changed: Arc::clone(&policy_changed),
+        autopilot_approved: approver == crate::autopilot::APPROVER_AUTOPILOT,
         failed: false,
         claimed,
     };
