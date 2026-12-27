@@ -156,6 +156,7 @@ class AutopilotSettingsTest {
         )
 
         val enTable = mapOf(
+            R.string.autopilot_mode_prefix to "Mode: %1\$s",
             R.string.autopilot_status_loading to "Loading…",
             R.string.autopilot_status_unavailable to "Unavailable",
             R.string.autopilot_status_unauthorized to "Unauthorized (HTTP 401/403)",
@@ -163,6 +164,7 @@ class AutopilotSettingsTest {
             R.string.autopilot_status_network_error to "Network or server error"
         )
         val zhTable = mapOf(
+            R.string.autopilot_mode_prefix to "模式：%1\$s",
             R.string.autopilot_status_loading to "載入中…",
             R.string.autopilot_status_unavailable to "無法使用",
             R.string.autopilot_status_unauthorized to "未授權（HTTP 401/403）",
@@ -194,5 +196,67 @@ class AutopilotSettingsTest {
         assertEquals("Unauthorized (HTTP 401/403)", states[1].formatModeSummary())
         assertEquals("Control not configured (HTTP 503)", states[2].formatModeSummary())
         assertEquals("Network or server error", states[3].formatModeSummary())
+
+        // Mode prefix is localized in both locales (no hardcoded English "Mode:" in zh-Hant).
+        assertEquals("Mode: Unauthorized (HTTP 401/403)", states[1].formatModeLine { id -> enTable.getValue(id) })
+        assertEquals("模式：未授權（HTTP 401/403）", states[1].formatModeLine { id -> zhTable.getValue(id) })
+        assertEquals("Mode: Control not configured (HTTP 503)", states[2].formatModeLine { id -> enTable.getValue(id) })
+        assertEquals("模式：控制端未設定（HTTP 503）", states[2].formatModeLine { id -> zhTable.getValue(id) })
+        assertEquals("Mode: Network or server error", states[3].formatModeLine { id -> enTable.getValue(id) })
+        assertEquals("模式：網路或伺服器錯誤", states[3].formatModeLine { id -> zhTable.getValue(id) })
+        assertEquals("Mode: Unauthorized (HTTP 401/403)", states[1].formatModeLine())
+    }
+
+    @Test
+    fun refreshFailureAfterSuccessSurfacesErrorClassInBothLocales() {
+        val loaded = AutopilotStatusResponse(
+            mode = AutopilotMode.GREEN,
+            diskMode = AutopilotMode.GREEN,
+            overridden = false,
+            pendingWindowSecs = 60,
+            policyGeneration = 3,
+            orangeLocked = true,
+            activeScope = emptyList()
+        )
+        val enTable = mapOf(
+            R.string.autopilot_mode_prefix to "Mode: %1\$s",
+            R.string.autopilot_status_loading to "Loading…",
+            R.string.autopilot_status_unavailable to "Unavailable",
+            R.string.autopilot_status_unauthorized to "Unauthorized (HTTP 401/403)",
+            R.string.autopilot_status_not_configured to "Control not configured (HTTP 503)",
+            R.string.autopilot_status_network_error to "Network or server error"
+        )
+        val zhTable = mapOf(
+            R.string.autopilot_mode_prefix to "模式：%1\$s",
+            R.string.autopilot_status_loading to "載入中…",
+            R.string.autopilot_status_unavailable to "無法使用",
+            R.string.autopilot_status_unauthorized to "未授權（HTTP 401/403）",
+            R.string.autopilot_status_not_configured to "控制端未設定（HTTP 503）",
+            R.string.autopilot_status_network_error to "網路或伺服器錯誤"
+        )
+
+        val okState = AutopilotUiState(status = loaded)
+        assertEquals("Mode: Green (gen 3)", okState.formatModeLine { id -> enTable.getValue(id) })
+        assertEquals("模式：Green (gen 3)", okState.formatModeLine { id -> zhTable.getValue(id) })
+
+        val failed401 = okState.copy(errorClass = AutopilotErrorClass.UNAUTHORIZED, errorMessage = "401")
+        assertEquals("Unauthorized (HTTP 401/403)", failed401.formatModeSummary { id -> enTable.getValue(id) })
+        assertEquals("未授權（HTTP 401/403）", failed401.formatModeSummary { id -> zhTable.getValue(id) })
+        assertEquals("Mode: Unauthorized (HTTP 401/403)", failed401.formatModeLine { id -> enTable.getValue(id) })
+        assertEquals("模式：未授權（HTTP 401/403）", failed401.formatModeLine { id -> zhTable.getValue(id) })
+
+        val failed503 = okState.copy(errorClass = AutopilotErrorClass.NOT_CONFIGURED, errorMessage = "503")
+        assertEquals("Mode: Control not configured (HTTP 503)", failed503.formatModeLine { id -> enTable.getValue(id) })
+        assertEquals("模式：控制端未設定（HTTP 503）", failed503.formatModeLine { id -> zhTable.getValue(id) })
+
+        val failedNet = okState.copy(errorClass = AutopilotErrorClass.NETWORK_OR_OTHER, errorMessage = "timeout")
+        assertEquals("Mode: Network or server error", failedNet.formatModeLine { id -> enTable.getValue(id) })
+        assertEquals("模式：網路或伺服器錯誤", failedNet.formatModeLine { id -> zhTable.getValue(id) })
+        assertEquals("Network or server error", failedNet.formatModeSummary())
+
+        // Clearing errorClass on a subsequent refresh/success restores the live status summary.
+        val recovered = failed401.copy(errorClass = null, errorMessage = null)
+        assertEquals("Mode: Green (gen 3)", recovered.formatModeLine { id -> enTable.getValue(id) })
+        assertEquals("模式：Green (gen 3)", recovered.formatModeLine { id -> zhTable.getValue(id) })
     }
 }
