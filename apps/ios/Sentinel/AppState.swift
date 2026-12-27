@@ -444,6 +444,8 @@ final class AppState: ObservableObject {
     private(set) var eventSocket: EventFeedSocket?
     private var eventSocketEndpoint: String?
     private let wsTransportFactory: () -> EventFeedTransport
+    nonisolated private let networkPathMonitor: NetworkPathMonitoring
+    private var isNetworkPathMonitorActive = false
 
     /// Profile-scoped pairing client: Demo Mode can ONLY ever obtain `DemoPairingClient`.
     var pairingClient: PairingClientProtocol {
@@ -527,7 +529,8 @@ final class AppState: ObservableObject {
         demoDecisionQueue: OfflineDecisionQueue = OfflineDecisionQueue(fileURL: DemoFixtures.defaultQueueURL()),
         demoUserDefaults: UserDefaults? = nil,
         demoPreferences: PreferencesStoring? = nil,
-        wsTransportFactory: (() -> EventFeedTransport)? = nil
+        wsTransportFactory: (() -> EventFeedTransport)? = nil,
+        networkPathMonitor: NetworkPathMonitoring? = nil
     ) {
         let resolvedKeyStore: DeviceKeyStoring = keyStore
             ?? (signingService as? LocalAuthSigningService)?.keyStore
@@ -549,6 +552,7 @@ final class AppState: ObservableObject {
         self.decisionQueue = decisionQueue
         self.userDefaults = userDefaults
         self.wsTransportFactory = wsTransportFactory ?? { URLSessionWebSocketTransport() }
+        self.networkPathMonitor = networkPathMonitor ?? LiveNetworkPathMonitor()
         let fallbackFlag = (resolvedSigning as? LocalAuthSigningService)?.allowUnavailableFallback ?? false
         self.demoSigningService = demoSigningService ?? DemoSigningService(allowUnavailableFallback: fallbackFlag)
         self.demoDecisionQueue = demoDecisionQueue
@@ -1493,6 +1497,7 @@ final class AppState: ObservableObject {
         guard !trimmedEndpoint.isEmpty else { return }
 
         let bearerToken = passkeySession?.sessionToken
+        startNetworkPathMonitorIfNeeded()
         if let existing = eventSocket, eventSocketEndpoint == trimmedEndpoint, !wsReconnectExhausted {
             if !wsConnected {
                 wsConnecting = true
@@ -1501,7 +1506,7 @@ final class AppState: ObservableObject {
             return
         }
 
-        disconnectEventFeed()
+        disconnectEventFeed(stopMonitor: false)
         let capturedGeneration = profileGeneration
         if liveFeedState.activeEndpoint != trimmedEndpoint || liveFeedState.activeEpoch != capturedGeneration {
             liveFeedState.reset(endpoint: trimmedEndpoint, epoch: capturedGeneration, initialCursor: 0)
@@ -1610,7 +1615,10 @@ final class AppState: ObservableObject {
         socket.connect()
     }
 
-    func disconnectEventFeed() {
+    func disconnectEventFeed(stopMonitor: Bool = true) {
+        if stopMonitor {
+            stopNetworkPathMonitor()
+        }
         eventSocket?.disconnect()
         eventSocket = nil
         eventSocketEndpoint = nil
@@ -1620,6 +1628,52 @@ final class AppState: ObservableObject {
         wsReconnectExhausted = false
         wsLastConnectedAt = nil
         wsDisconnectDetail = nil
+    }
+
+    private func startNetworkPathMonitorIfNeeded() {
+        guard !isNetworkPathMonitorActive,
+              !isDemoMode,
+              connectionMode == .websocket,
+              activePairedDeviceId != nil else {
+            return
+        }
+        isNetworkPathMonitorActive = true
+        networkPathMonitor.start { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleNetworkPathSatisfied()
+            }
+        }
+    }
+
+    private func stopNetworkPathMonitor() {
+        guard isNetworkPathMonitorActive else { return }
+        isNetworkPathMonitorActive = false
+        networkPathMonitor.cancel()
+    }
+
+    /// Invoked when `NWPathMonitor` transitions into `.satisfied`.
+    /// Resets the reconnect budget and triggers an immediate reconnect when the
+    /// foreground WebSocket is disconnected or exhausted.
+    func handleNetworkPathSatisfied() {
+        guard !isDemoMode,
+              connectionMode == .websocket,
+              activePairedDeviceId != nil,
+              !wsConnected else {
+            return
+        }
+        let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEndpoint.isEmpty else { return }
+
+        if wsReconnectExhausted || eventSocket == nil || eventSocketEndpoint != trimmedEndpoint {
+            connectEventFeedIfNeeded()
+            return
+        }
+        wsConnecting = true
+        eventSocket?.resetReconnectBudgetAndReconnect()
+    }
+
+    deinit {
+        networkPathMonitor.cancel()
     }
 
     func mergeLiveEvents(_ incoming: [GateEvent], endpoint: String, epoch: UInt64) {
