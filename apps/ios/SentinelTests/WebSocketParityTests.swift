@@ -1230,22 +1230,32 @@ final class WebSocketParityTests: XCTestCase {
         private(set) var startCount = 0
         private(set) var cancelCount = 0
         private(set) var isStarted = false
-        private var handler: (() -> Void)?
+        private var satisfiedHandler: (() -> Void)?
+        private var unsatisfiedHandler: (() -> Void)?
 
-        func start(onPathSatisfied: @escaping () -> Void) {
+        func start(
+            onPathSatisfied: @escaping () -> Void,
+            onPathUnsatisfied: @escaping () -> Void
+        ) {
             startCount += 1
             isStarted = true
-            handler = onPathSatisfied
+            satisfiedHandler = onPathSatisfied
+            unsatisfiedHandler = onPathUnsatisfied
         }
 
         func cancel() {
             cancelCount += 1
             isStarted = false
-            handler = nil
+            satisfiedHandler = nil
+            unsatisfiedHandler = nil
         }
 
         func emitSatisfied() {
-            handler?()
+            satisfiedHandler?()
+        }
+
+        func emitUnsatisfied() {
+            unsatisfiedHandler?()
         }
     }
 
@@ -1635,6 +1645,228 @@ final class WebSocketParityTests: XCTestCase {
         XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathSatisfied(previous: .satisfied, current: .unsatisfied))
         XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathSatisfied(previous: .satisfied, current: .requiresConnection))
         XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathSatisfied(previous: .unsatisfied, current: .unsatisfied))
+
+        XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathUnsatisfied(previous: nil, current: .satisfied))
+        XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathUnsatisfied(previous: nil, current: .unsatisfied))
+        XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathUnsatisfied(previous: nil, current: .requiresConnection))
+        XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathUnsatisfied(previous: .satisfied, current: .satisfied))
+        XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathUnsatisfied(previous: .unsatisfied, current: .satisfied))
+        XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathUnsatisfied(previous: .requiresConnection, current: .satisfied))
+        XCTAssertTrue(LiveNetworkPathMonitor.shouldNotifyPathUnsatisfied(previous: .satisfied, current: .unsatisfied))
+        XCTAssertTrue(LiveNetworkPathMonitor.shouldNotifyPathUnsatisfied(previous: .satisfied, current: .requiresConnection))
+        XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathUnsatisfied(previous: .unsatisfied, current: .unsatisfied))
+        XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathUnsatisfied(previous: .unsatisfied, current: .requiresConnection))
+        XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathUnsatisfied(previous: .requiresConnection, current: .unsatisfied))
+        XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathUnsatisfied(previous: .requiresConnection, current: .requiresConnection))
+    }
+
+    @MainActor
+    func testNetworkPathUnsatisfiedMarksDisconnectedAndRetiresSocket() async {
+        let suiteName = "sentinel.ws.pathloss.disconnect.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let passkeyStore = InMemoryPasskeySessionStore()
+        passkeyStore.storedCredentialId = "cred-01"
+        passkeyStore.storedSession = PasskeySession(
+            sessionToken: "sess_path_loss",
+            expiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)),
+            ttlSecs: 3600,
+            deviceId: "dev-test-01",
+            rpId: "gate.example.com"
+        )
+
+        let transport = FakeFeedTransport()
+        let pathMonitor = FakeNetworkPathMonitor()
+        let appState = AppState(
+            passkeySessionStore: passkeyStore,
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: StubGateClient(),
+            userDefaults: defaults,
+            wsTransportFactory: { transport },
+            networkPathMonitor: pathMonitor
+        )
+        appState.isAuthenticated = true
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+
+        // Establish a live connected WebSocket (green dot).
+        transport.opened[0].listener.onOpen(nil)
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        XCTAssertTrue(appState.wsConnected)
+        XCTAssertEqual(appState.connectionStatusPresentation.tone, .green)
+        let connectedAt = appState.wsLastConnectedAt
+        XCTAssertNotNil(connectedAt)
+
+        // Path loss (e.g., airplane mode) without any socket error flips status to red immediately.
+        pathMonitor.emitUnsatisfied()
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        XCTAssertFalse(appState.wsConnected)
+        XCTAssertFalse(appState.wsConnecting)
+        XCTAssertNil(appState.eventSocket)
+        XCTAssertTrue(transport.opened[0].handle.cancelled, "Old socket must be retired on path loss")
+        XCTAssertTrue(pathMonitor.isStarted, "Path monitor must remain active to detect recovery")
+        XCTAssertEqual(appState.connectionStatusPresentation.tone, .red)
+        XCTAssertEqual(appState.connectionStatusPresentation.statusLabel, "Disconnected")
+        XCTAssertEqual(appState.wsDisconnectDetail, "Network unavailable")
+        XCTAssertEqual(appState.wsLastConnectedAt, connectedAt)
+        XCTAssertTrue(appState.wsHasConnectedInSession)
+
+        // Late callbacks from the retired socket must not restore green state.
+        transport.opened[0].listener.onOpen(nil)
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        XCTAssertFalse(appState.wsConnected)
+        XCTAssertEqual(appState.connectionStatusPresentation.tone, .red)
+
+        appState.disconnectEventFeed()
+    }
+
+    @MainActor
+    func testStaleNetworkPathUnsatisfiedCallbackAfterCancelIsIgnored() async {
+        let suiteName = "sentinel.ws.pathloss.stale.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let passkeyStore = InMemoryPasskeySessionStore()
+        passkeyStore.storedCredentialId = "cred-01"
+        passkeyStore.storedSession = PasskeySession(
+            sessionToken: "sess_stale_loss",
+            expiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)),
+            ttlSecs: 3600,
+            deviceId: "dev-test-01",
+            rpId: "gate.example.com"
+        )
+
+        let transport = FakeFeedTransport()
+        let pathMonitor = FakeNetworkPathMonitor()
+        let appState = AppState(
+            passkeySessionStore: passkeyStore,
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: StubGateClient(),
+            userDefaults: defaults,
+            wsTransportFactory: { transport },
+            networkPathMonitor: pathMonitor
+        )
+        appState.isAuthenticated = true
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+
+        // Emit unsatisfied callback (queues Task on MainActor), then cycle background -> active BEFORE yielding.
+        pathMonitor.emitUnsatisfied()
+        appState.handleScenePhaseChanged(.background)
+        appState.handleScenePhaseChanged(.active)
+        XCTAssertEqual(transport.opened.count, 2)
+        transport.opened[1].listener.onOpen(nil)
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+
+        // Stale unsatisfied callback from generation 1 must not disconnect generation 2's live socket.
+        XCTAssertTrue(appState.wsConnected)
+        XCTAssertNotNil(appState.eventSocket)
+        XCTAssertFalse(transport.opened[1].handle.cancelled)
+        XCTAssertEqual(appState.connectionStatusPresentation.tone, .green)
+
+        appState.disconnectEventFeed()
+    }
+
+    @MainActor
+    func testNetworkPathLossFollowedByRecoveryReconnectsAndResyncsWithoutDuplicates() async {
+        let suiteName = "sentinel.ws.pathloss.recover.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let passkeyStore = InMemoryPasskeySessionStore()
+        passkeyStore.storedCredentialId = "cred-01"
+        passkeyStore.storedSession = PasskeySession(
+            sessionToken: "sess_loss_recover",
+            expiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)),
+            ttlSecs: 3600,
+            deviceId: "dev-test-01",
+            rpId: "gate.example.com"
+        )
+
+        let transport = FakeFeedTransport()
+        let pathMonitor = FakeNetworkPathMonitor()
+        let gateClient = StubGateClient()
+        var resyncCalls = 0
+        gateClient.onFetchPending = {
+            resyncCalls += 1
+            return []
+        }
+        let appState = AppState(
+            passkeySessionStore: passkeyStore,
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: gateClient,
+            userDefaults: defaults,
+            wsTransportFactory: { transport },
+            networkPathMonitor: pathMonitor
+        )
+        appState.isAuthenticated = true
+        appState.connectEventFeedIfNeeded()
+        transport.opened[0].listener.onOpen(nil)
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        XCTAssertTrue(appState.wsConnected)
+        XCTAssertEqual(appState.connectionStatusPresentation.tone, .green)
+
+        // Airplane mode ON -> immediate red disconnected & old socket retired.
+        pathMonitor.emitUnsatisfied()
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        XCTAssertFalse(appState.wsConnected)
+        XCTAssertNil(appState.eventSocket)
+        XCTAssertTrue(transport.opened[0].handle.cancelled)
+        XCTAssertEqual(appState.connectionStatusPresentation.tone, .red)
+
+        // Airplane mode OFF -> opens exactly one replacement socket without duplicating the monitor.
+        pathMonitor.emitSatisfied()
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        XCTAssertEqual(transport.opened.count, 2)
+        XCTAssertEqual(pathMonitor.startCount, 1)
+        XCTAssertNotNil(appState.eventSocket)
+        XCTAssertTrue(appState.wsConnecting)
+        XCTAssertEqual(appState.connectionStatusPresentation.statusLabel, "Reconnecting…")
+
+        // Replacement socket opens -> green connected & triggers snapshot resync.
+        transport.opened[1].listener.onOpen(nil)
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+        XCTAssertTrue(appState.wsConnected)
+        XCTAssertEqual(appState.connectionStatusPresentation.tone, .green)
+        XCTAssertNil(appState.wsDisconnectDetail)
+        XCTAssertGreaterThanOrEqual(resyncCalls, 1, "Recovery after path loss must resync pending events")
+
+        appState.disconnectEventFeed()
     }
 
     func testLowFrequencyRetryStopsOn401AfterExhaustion() {

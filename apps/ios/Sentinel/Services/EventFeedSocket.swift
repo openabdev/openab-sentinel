@@ -315,10 +315,13 @@ final class EventFeedSocket {
         return request
     }
 
-    func connect() {
+    func connect(resyncOnOpen: Bool = false) {
         lock.lock()
         stopped = false
         reconnectAttempt = 0
+        if resyncOnOpen {
+            needsResyncOnOpen = true
+        }
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
         let previous = openSocketLocked()

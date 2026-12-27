@@ -1799,7 +1799,7 @@ final class AppState: ObservableObject {
         return min(clampedLast, minPendingCursor - 1)
     }
 
-    func connectEventFeedIfNeeded() {
+    func connectEventFeedIfNeeded(resyncOnOpen: Bool = false) {
         guard !isDemoMode,
               connectionMode == .websocket,
               activePairedDeviceId != nil,
@@ -1819,7 +1819,9 @@ final class AppState: ObservableObject {
             return
         }
 
-        disconnectEventFeed(stopMonitor: false)
+        if eventSocket != nil {
+            disconnectEventFeed(stopMonitor: false)
+        }
         let capturedGeneration = profileGeneration
         if liveFeedState.activeEndpoint != trimmedEndpoint || liveFeedState.activeEpoch != capturedGeneration {
             let persisted = persistedCursorState(for: trimmedEndpoint)
@@ -1935,7 +1937,7 @@ final class AppState: ObservableObject {
         eventSocketEndpoint = trimmedEndpoint
         wsConnecting = true
         wsReconnectExhausted = false
-        socket.connect()
+        socket.connect(resyncOnOpen: resyncOnOpen)
     }
 
     func disconnectEventFeed(stopMonitor: Bool = true) {
@@ -1964,11 +1966,18 @@ final class AppState: ObservableObject {
         isNetworkPathMonitorActive = true
         networkPathMonitorGeneration &+= 1
         let capturedGeneration = networkPathMonitorGeneration
-        networkPathMonitor.start { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.handleNetworkPathSatisfied(monitorGeneration: capturedGeneration)
+        networkPathMonitor.start(
+            onPathSatisfied: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.handleNetworkPathSatisfied(monitorGeneration: capturedGeneration)
+                }
+            },
+            onPathUnsatisfied: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.handleNetworkPathUnsatisfied(monitorGeneration: capturedGeneration)
+                }
             }
-        }
+        )
     }
 
     private func stopNetworkPathMonitor() {
@@ -1976,6 +1985,30 @@ final class AppState: ObservableObject {
         guard isNetworkPathMonitorActive else { return }
         isNetworkPathMonitorActive = false
         networkPathMonitor.cancel()
+    }
+
+    /// Invoked when `NWPathMonitor` transitions out of `.satisfied` (e.g., airplane mode).
+    /// Immediately marks the feed disconnected and retires the old socket without waiting
+    /// for TCP timeouts, while keeping the monitor active so a subsequent `.satisfied`
+    /// transition cleanly reconnects and resyncs.
+    func handleNetworkPathUnsatisfied(monitorGeneration: UInt64? = nil) {
+        guard isNetworkPathMonitorActive else { return }
+        if let monitorGeneration, monitorGeneration != networkPathMonitorGeneration {
+            return
+        }
+        guard !isDemoMode,
+              connectionMode == .websocket,
+              activePairedDeviceId != nil,
+              !isPasskeyBlockedForFeed else {
+            return
+        }
+
+        let previousHasConnectedInSession = wsHasConnectedInSession
+        let previousLastConnectedAt = wsLastConnectedAt
+        disconnectEventFeed(stopMonitor: false)
+        wsHasConnectedInSession = previousHasConnectedInSession
+        wsLastConnectedAt = previousLastConnectedAt
+        wsDisconnectDetail = "Network unavailable"
     }
 
     /// Invoked when `NWPathMonitor` transitions into `.satisfied`.
@@ -1997,7 +2030,7 @@ final class AppState: ObservableObject {
         guard !trimmedEndpoint.isEmpty else { return }
 
         guard let existing = eventSocket, eventSocketEndpoint == trimmedEndpoint else {
-            connectEventFeedIfNeeded()
+            connectEventFeedIfNeeded(resyncOnOpen: true)
             return
         }
         wsReconnectExhausted = false
