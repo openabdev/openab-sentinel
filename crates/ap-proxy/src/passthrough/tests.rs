@@ -1673,3 +1673,126 @@ path_patterns = ["/hold/*"]
         );
     }
 }
+
+mod direct_bind_policy_source_tests {
+    use super::*;
+
+    fn build_direct_bind_app(
+        tag: &str,
+        require_users: &str,
+        require_tags: &str,
+        bound_tag_nodes: Vec<ap_core::config::TagNodeBinding>,
+    ) -> (Arc<PtApp>, Scratch) {
+        let s = Scratch::new(tag);
+        let key = caller_key();
+        let text = format!(
+            r#"version = 1
+
+[listen]
+proxy = "127.0.0.1:8443"
+
+[limits]
+max_body_bytes = 1024
+
+[passthrough]
+public_authority = "{AUTH}"
+body_read_secs = 1
+
+[direct_bind]
+enabled = true
+mode = "direct_only"
+listen = "100.64.0.10:8444"
+cert_dir = "{cert_dir}"
+whois_mode = "enforce"
+require_users = {require_users}
+require_tags = {require_tags}
+
+[[identity]]
+name = "muse-pilot"
+caller_key_sha256 = "{sha}"
+
+[[route]]
+name = "discord"
+host = "{HOST}"
+port = 443
+mode = "passthrough"
+
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["GET"]
+paths = ["/api/"]
+"#,
+            cert_dir = s.path().display(),
+            sha = sha256_hex(&key),
+        );
+        let path = s.path().join("policy.toml");
+        std::fs::write(&path, &text).unwrap();
+        let mut cfg = ap_core::config::load(&text).unwrap();
+        cfg.direct_bind
+            .as_mut()
+            .unwrap()
+            .require_tag_nodes
+            .extend(bound_tag_nodes);
+        let (sink, _audit) = buffer_sink();
+        let app = PtApp::new(path, cfg, &text, sink, reqwest::Client::new());
+        (app, s)
+    }
+
+    #[test]
+    fn direct_bind_policy_source_filters_bound_tags_and_keeps_disjoint_tags() {
+        let (app, _s) = build_direct_bind_app(
+            "db-policy-filter-overlap",
+            "[]",
+            r#"["tag:example-bot", "tag:allowed-other"]"#,
+            vec![ap_core::config::TagNodeBinding {
+                tag: " TAG:Example-Bot ".to_string(),
+                node_id: "nExampleNode123".to_string(),
+                ip: None,
+            }],
+        );
+        let policy = app.direct_bind_policy_source()().expect("disjoint tag remains");
+        assert_eq!(
+            policy.require_tags,
+            vec!["tag:allowed-other".to_string()],
+            "overlapping bound tag must be stripped while disjoint tag remains allowed"
+        );
+    }
+
+    #[test]
+    fn direct_bind_policy_source_returns_none_when_all_tags_are_bound() {
+        let (app, _s) = build_direct_bind_app(
+            "db-policy-filter-all-bound",
+            "[]",
+            r#"["tag:example-bot"]"#,
+            vec![ap_core::config::TagNodeBinding {
+                tag: "TAG:Example-Bot".to_string(),
+                node_id: "nExampleNode123".to_string(),
+                ip: None,
+            }],
+        );
+        assert!(
+            app.direct_bind_policy_source()().is_none(),
+            "must fail closed (return None) when all require_tags are bound and require_users is empty"
+        );
+    }
+
+    #[test]
+    fn direct_bind_policy_source_keeps_all_tags_when_tag_nodes_disjoint() {
+        let (app, _s) = build_direct_bind_app(
+            "db-policy-filter-disjoint",
+            "[]",
+            r#"["tag:allowed-a", "tag:allowed-b"]"#,
+            vec![ap_core::config::TagNodeBinding {
+                tag: "tag:other-bound".to_string(),
+                node_id: "nExampleNode456".to_string(),
+                ip: None,
+            }],
+        );
+        let policy = app.direct_bind_policy_source()().expect("policy must remain active");
+        assert_eq!(
+            policy.require_tags,
+            vec!["tag:allowed-a".to_string(), "tag:allowed-b".to_string()]
+        );
+    }
+}

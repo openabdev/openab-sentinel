@@ -267,11 +267,23 @@ impl PtApp {
             if !d.enabled {
                 return None;
             }
+            // Defense in depth: even if a config bypassed validation, never let a tag bound
+            // by `require_tag_nodes` be admitted via legacy tag-only `require_tags`.
+            let bound_tags: std::collections::HashSet<String> = d
+                .require_tag_nodes
+                .iter()
+                .map(|b| b.tag.trim().to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect();
+            let effective_tags = d
+                .require_tags
+                .iter()
+                .filter(|t| !bound_tags.contains(&t.trim().to_ascii_lowercase()));
             let policy = oab_tailnet_identity::BindingPolicy::new(
                 oab_tailnet_identity::WhoIsMode::Enforce,
                 true,
                 d.require_users.iter(),
-                d.require_tags.iter(),
+                effective_tags,
             );
             if policy.require_users.is_empty() && policy.require_tags.is_empty() {
                 return None;
