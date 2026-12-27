@@ -1,5 +1,11 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+
+use serde::{Deserialize, Serialize};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -59,6 +65,548 @@ pub const MAX_PASSKEY_CHALLENGES_PER_DEVICE: usize = 5;
 
 /// Rate-limiting window for per-device Passkey challenge issuance (seconds).
 pub const PASSKEY_CHALLENGE_RATE_WINDOW_SECS: i64 = 60;
+
+/// Schema version written into the persistent device registration JSON envelope.
+pub const DEVICE_STORE_SCHEMA_VERSION: u32 = 1;
+
+static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Stage-1 header used to validate `schema_version` before deserializing the full payload.
+#[derive(Deserialize)]
+struct PersistedStoreHeader {
+    schema_version: u32,
+}
+
+fn deserialize_required_option<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
+}
+
+/// Dedicated on-disk representation of an enrolled device.
+///
+/// Kept intentionally separate from the HTTP DTO [`DeviceProfile`] so API serde attributes
+/// (such as `skip_serializing` on `apns_token` and `fcm_token`) can never silently drop
+/// persisted fields.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedDeviceRecord {
+    device_id: String,
+    tailnet_identity: String,
+    key_id: String,
+    public_key_x963_b64: String,
+    #[serde(deserialize_with = "deserialize_required_option")]
+    passkey_credential_id: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_option")]
+    apns_token: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_option")]
+    apns_environment: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_option")]
+    fcm_token: Option<String>,
+    enrolled_at: String,
+    revoked: bool,
+}
+
+impl std::fmt::Debug for PersistedDeviceRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistedDeviceRecord")
+            .field("device_id", &self.device_id)
+            .field("tailnet_identity", &self.tailnet_identity)
+            .field("key_id", &self.key_id)
+            .field("public_key_x963_b64", &self.public_key_x963_b64)
+            .field("passkey_credential_id", &self.passkey_credential_id)
+            .field(
+                "apns_token",
+                &self.apns_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("apns_environment", &self.apns_environment)
+            .field("fcm_token", &self.fcm_token.as_ref().map(|_| "<redacted>"))
+            .field("enrolled_at", &self.enrolled_at)
+            .field("revoked", &self.revoked)
+            .finish()
+    }
+}
+
+impl From<&DeviceProfile> for PersistedDeviceRecord {
+    fn from(d: &DeviceProfile) -> Self {
+        Self {
+            device_id: d.device_id.clone(),
+            tailnet_identity: d.tailnet_identity.clone(),
+            key_id: d.key_id.clone(),
+            public_key_x963_b64: d.public_key_x963_b64.clone(),
+            passkey_credential_id: d.passkey_credential_id.clone(),
+            apns_token: d.apns_token.clone(),
+            apns_environment: d.apns_environment.clone(),
+            fcm_token: d.fcm_token.clone(),
+            enrolled_at: d.enrolled_at.clone(),
+            revoked: d.revoked,
+        }
+    }
+}
+
+impl PersistedDeviceRecord {
+    fn into_device_profile(self) -> DeviceProfile {
+        DeviceProfile {
+            device_id: self.device_id,
+            tailnet_identity: self.tailnet_identity,
+            key_id: self.key_id,
+            public_key_x963_b64: self.public_key_x963_b64,
+            passkey_credential_id: self.passkey_credential_id,
+            apns_token: self.apns_token,
+            apns_environment: self.apns_environment,
+            fcm_token: self.fcm_token,
+            enrolled_at: self.enrolled_at,
+            revoked: self.revoked,
+        }
+    }
+}
+
+/// Dedicated on-disk representation of a Passkey credential record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedPasskeyCredentialRecord {
+    credential_id: String,
+    device_id: String,
+    tailnet_identity: String,
+    public_key_x963_b64: String,
+    sign_count: u32,
+    registered_at: String,
+}
+
+impl From<&PasskeyCredentialRecord> for PersistedPasskeyCredentialRecord {
+    fn from(c: &PasskeyCredentialRecord) -> Self {
+        Self {
+            credential_id: c.credential_id.clone(),
+            device_id: c.device_id.clone(),
+            tailnet_identity: c.tailnet_identity.clone(),
+            public_key_x963_b64: c.public_key_x963_b64.clone(),
+            sign_count: c.sign_count,
+            registered_at: c.registered_at.clone(),
+        }
+    }
+}
+
+impl PersistedPasskeyCredentialRecord {
+    fn into_credential_record(self) -> PasskeyCredentialRecord {
+        PasskeyCredentialRecord {
+            credential_id: self.credential_id,
+            device_id: self.device_id,
+            tailnet_identity: self.tailnet_identity,
+            public_key_x963_b64: self.public_key_x963_b64,
+            sign_count: self.sign_count,
+            registered_at: self.registered_at,
+        }
+    }
+}
+
+/// Versioned on-disk envelope (v1) for persisted device and Passkey registrations.
+///
+/// `passkey_credentials` is intentionally required (no `#[serde(default)]`) so a corrupt or
+/// truncated v1 file can never silently downgrade registered Passkey devices to tailnet-only.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedDeviceStore {
+    schema_version: u32,
+    devices: BTreeMap<String, PersistedDeviceRecord>,
+    passkey_credentials: BTreeMap<String, PersistedPasskeyCredentialRecord>,
+}
+
+/// Scrubbed dangling `passkey_credential_id` reference found while loading a persisted store.
+struct ScrubbedPasskeyRef {
+    tailnet_identity: String,
+    device_id: String,
+}
+
+impl PersistedDeviceStore {
+    fn from_maps(
+        devices: &HashMap<String, DeviceProfile>,
+        passkey_credentials: &HashMap<String, PasskeyCredentialRecord>,
+    ) -> Self {
+        Self {
+            schema_version: DEVICE_STORE_SCHEMA_VERSION,
+            devices: devices
+                .iter()
+                .map(|(k, v)| (k.clone(), PersistedDeviceRecord::from(v)))
+                .collect(),
+            passkey_credentials: passkey_credentials
+                .iter()
+                .map(|(k, v)| (k.clone(), PersistedPasskeyCredentialRecord::from(v)))
+                .collect(),
+        }
+    }
+
+    fn validate_and_scrub(&mut self) -> io::Result<Vec<ScrubbedPasskeyRef>> {
+        let mut scrubbed = Vec::new();
+        for (key, dev) in &mut self.devices {
+            if key != &dev.device_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "device store invariant violated: device map key mismatch",
+                ));
+            }
+            if dev.revoked
+                && (dev.apns_token.is_some()
+                    || dev.apns_environment.is_some()
+                    || dev.fcm_token.is_some()
+                    || dev.passkey_credential_id.is_some())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "device store invariant violated: revoked device retains active tokens or passkey reference",
+                ));
+            }
+            // Initial pairing may supply a client `passkey_credential_id` before WebAuthn
+            // registration completes. Tolerate and scrub dangling references on load so
+            // legitimate pairings are never bricked on restart.
+            if let Some(cid) = dev.passkey_credential_id.as_deref() {
+                let valid = self
+                    .passkey_credentials
+                    .get(cid)
+                    .is_some_and(|cred| cred.device_id == dev.device_id);
+                if !valid {
+                    dev.passkey_credential_id = None;
+                    scrubbed.push(ScrubbedPasskeyRef {
+                        tailnet_identity: dev.tailnet_identity.clone(),
+                        device_id: dev.device_id.clone(),
+                    });
+                }
+            }
+        }
+        for (key, cred) in &self.passkey_credentials {
+            if key != &cred.credential_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "device store invariant violated: passkey credential map key mismatch",
+                ));
+            }
+            let Some(dev) = self.devices.get(&cred.device_id) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "device store invariant violated: passkey credential references unknown device",
+                ));
+            };
+            if dev.revoked {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "device store invariant violated: revoked device still has passkey credential",
+                ));
+            }
+            if dev.tailnet_identity != cred.tailnet_identity {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "device store invariant violated: passkey credential identity mismatch",
+                ));
+            }
+        }
+        Ok(scrubbed)
+    }
+}
+
+fn validate_store_path(path: &Path) -> io::Result<()> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "device store path must not be empty",
+        ));
+    }
+    if raw.ends_with('/') || (cfg!(windows) && raw.ends_with('\\')) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "device store path must not end with a directory separator",
+        ));
+    }
+    if path.file_name().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "device store path must reference a file name",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_existing_parent_permissions(parent: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if !parent.exists() {
+        return Ok(());
+    }
+    let meta = fs::metadata(parent)?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "device store parent path is not a directory",
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o022) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "device store parent directory must not be group- or world-writable",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_existing_parent_permissions(_parent: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+fn load_persisted_store(
+    path: &Path,
+) -> io::Result<Option<(PersistedDeviceStore, Vec<ScrubbedPasskeyRef>)>> {
+    validate_store_path(path)?;
+
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "device store path is a directory",
+            ));
+        }
+        Ok(meta) => {
+            check_existing_parent_permissions(parent_dir(path))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode() & 0o777;
+                if (mode & 0o177) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "device store file permissions must be 0600 or stricter",
+                    ));
+                }
+            }
+            let _ = meta;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            check_existing_parent_permissions(parent_dir(path))?;
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    }
+    let bytes = fs::read(path)?;
+
+    // Stage 1: parse only `schema_version` first without echoing raw JSON values on failure.
+    let header: PersistedStoreHeader = serde_json::from_slice(&bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "corrupt device store JSON or missing schema_version",
+        )
+    })?;
+    if header.schema_version != DEVICE_STORE_SCHEMA_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unsupported device store schema_version {} (expected {DEVICE_STORE_SCHEMA_VERSION})",
+                header.schema_version
+            ),
+        ));
+    }
+
+    // Stage 2: parse the full v1 envelope strictly (no silent defaults on required fields).
+    let mut persisted: PersistedDeviceStore = serde_json::from_slice(&bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "corrupt or incomplete device store v1 payload",
+        )
+    })?;
+    let scrubbed = persisted.validate_and_scrub()?;
+    Ok(Some((persisted, scrubbed)))
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(unix)]
+fn sync_dir_best_effort(dir: &Path, context: &str) {
+    match File::open(dir) {
+        Ok(handle) => {
+            if let Err(e) = handle.sync_all() {
+                eprintln!(
+                    "libnearpush: warning: failed to sync device store {context} ({:?})",
+                    e.kind()
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "libnearpush: warning: failed to open device store {context} for sync ({:?})",
+                e.kind()
+            );
+        }
+    }
+}
+
+fn remove_tmp_best_effort(tmp_path: &Path) {
+    if let Err(e) = fs::remove_file(tmp_path) {
+        if e.kind() != io::ErrorKind::NotFound {
+            eprintln!(
+                "libnearpush: warning: failed to remove temporary device store file ({:?})",
+                e.kind()
+            );
+        }
+    }
+}
+
+fn ensure_parent_dir(parent: &Path) -> io::Result<()> {
+    if parent.exists() {
+        return Ok(());
+    }
+    // Collect missing ancestor directories so every newly created directory receives mode 0700.
+    let mut missing = Vec::new();
+    let mut cur = Some(parent);
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() || dir.exists() {
+            break;
+        }
+        missing.push(dir.to_path_buf());
+        cur = dir.parent();
+    }
+    for dir in missing.into_iter().rev() {
+        match fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+            sync_dir_best_effort(&dir, "created directory");
+        }
+    }
+    Ok(())
+}
+
+fn open_unique_temp_file(path: &Path) -> io::Result<(PathBuf, File)> {
+    let parent = parent_dir(path);
+    ensure_parent_dir(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("devices.json");
+    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&tmp_path)?;
+    Ok((tmp_path, file))
+}
+
+fn is_stale_store_tmp_name(store_file_name: &str, candidate: &str) -> bool {
+    let prefix = format!(".{store_file_name}.");
+    let Some(rest) = candidate
+        .strip_prefix(&prefix)
+        .and_then(|s| s.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((pid, seq)) = rest.split_once('.') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !seq.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn cleanup_stale_tmp_files(path: &Path) {
+    let parent = parent_dir(path);
+    let store_file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("devices.json");
+    let entries = match fs::read_dir(parent) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => {
+            eprintln!(
+                "libnearpush: warning: failed to scan device store directory for stale tmp files ({:?})",
+                e.kind()
+            );
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!(
+                    "libnearpush: warning: failed to read device store directory entry ({:?})",
+                    e.kind()
+                );
+                continue;
+            }
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !is_stale_store_tmp_name(store_file_name, &name) {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        remove_tmp_best_effort(&entry.path());
+    }
+}
+
+fn probe_store_path_writable(path: &Path) -> io::Result<()> {
+    let (tmp_path, file) = open_unique_temp_file(path)?;
+    drop(file);
+    remove_tmp_best_effort(&tmp_path);
+    Ok(())
+}
+
+fn write_persisted_store(path: &Path, snapshot: &PersistedDeviceStore) -> io::Result<()> {
+    let parent = parent_dir(path);
+    let (tmp_path, mut file) = open_unique_temp_file(path)?;
+
+    let mut payload = match serde_json::to_vec_pretty(snapshot) {
+        Ok(p) => p,
+        Err(_) => {
+            drop(file);
+            remove_tmp_best_effort(&tmp_path);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "failed to serialize device store",
+            ));
+        }
+    };
+    payload.push(0x0a);
+
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(&payload)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        remove_tmp_best_effort(&tmp_path);
+        return write_res;
+    }
+
+    // Rename has already committed on disk. Parent directory sync is best-effort so a
+    // post-rename sync error never splits in-memory state from the committed file.
+    #[cfg(unix)]
+    sync_dir_best_effort(parent, "parent directory");
+    Ok(())
+}
 
 /// Configuration for `GateStore`.
 #[derive(Clone, Debug)]
@@ -202,13 +750,14 @@ struct StoreInner {
     tx: broadcast::Sender<GateEvent>,
 }
 
-/// Thread-safe bounded in-memory state store for `libnearpush` (Phase 2-1).
+/// Thread-safe bounded state store for `libnearpush` with optional durable device persistence.
 #[derive(Clone)]
 pub struct GateStore {
     inner: Arc<RwLock<StoreInner>>,
     tx: broadcast::Sender<GateEvent>,
     config: GateConfig,
     instance_id: String,
+    persistence_path: Option<PathBuf>,
 }
 
 /// RAII guard that tracks active WebSocket connections per `device_id` for APNs suppression
@@ -240,7 +789,66 @@ impl Drop for WsPresenceGuard {
 }
 
 impl GateStore {
+    /// Creates an in-memory-only `GateStore` (used by unit tests and unconfigured deployments).
     pub fn new(config: GateConfig) -> Self {
+        Self::build(config, None, HashMap::new(), HashMap::new())
+    }
+
+    /// Opens a `GateStore` backed by a versioned JSON file at `path`.
+    ///
+    /// - If `path` does not exist yet, verifies the parent directory is usable/writable and
+    ///   starts empty, creating the file on the first mutation.
+    /// - If `path` is a directory, unreadable, corrupt, has an unsupported `schema_version`, or
+    ///   violates internal invariants, returns an explicit error without modifying or wiping it.
+    pub fn open(config: GateConfig, path: impl Into<PathBuf>) -> io::Result<Self> {
+        let path = path.into();
+        let (devices, passkey_credentials, scrubbed) = match load_persisted_store(&path)? {
+            Some((persisted, scrubbed)) => (
+                persisted
+                    .devices
+                    .into_iter()
+                    .map(|(k, v)| (k, v.into_device_profile()))
+                    .collect(),
+                persisted
+                    .passkey_credentials
+                    .into_iter()
+                    .map(|(k, v)| (k, v.into_credential_record()))
+                    .collect(),
+                scrubbed,
+            ),
+            None => {
+                probe_store_path_writable(&path)?;
+                (HashMap::new(), HashMap::new(), Vec::new())
+            }
+        };
+        cleanup_stale_tmp_files(&path);
+        let store = Self::build(config, Some(path), devices, passkey_credentials);
+        if !scrubbed.is_empty() {
+            let now = OffsetDateTime::now_utc();
+            let mut guard = store.inner.write().expect("store lock poisoned");
+            for item in scrubbed {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "store_load_scrub",
+                    Some(&item.tailnet_identity),
+                    Some(&item.device_id),
+                    None,
+                    None,
+                    "scrubbed",
+                    Some("dangling_passkey_credential_id"),
+                );
+            }
+        }
+        Ok(store)
+    }
+
+    fn build(
+        config: GateConfig,
+        persistence_path: Option<PathBuf>,
+        devices: HashMap<String, DeviceProfile>,
+        passkey_credentials: HashMap<String, PasskeyCredentialRecord>,
+    ) -> Self {
         let rng = SystemRandom::new();
         let mut id_bytes = [0u8; 16];
         rng.fill(&mut id_bytes)
@@ -250,10 +858,14 @@ impl GateStore {
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
         let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
+        let revoke_tx = devices
+            .iter()
+            .map(|(id, profile)| (id.clone(), watch::channel(profile.revoked).0))
+            .collect();
         let inner = StoreInner {
             rng,
             next_cursor: 1,
-            devices: HashMap::new(),
+            devices,
             challenges: HashMap::new(),
             challenge_order: VecDeque::new(),
             events: BTreeMap::new(),
@@ -261,8 +873,8 @@ impl GateStore {
             decisions: HashMap::new(),
             decision_order: VecDeque::new(),
             active_ws: HashMap::new(),
-            revoke_tx: HashMap::new(),
-            passkey_credentials: HashMap::new(),
+            revoke_tx,
+            passkey_credentials,
             passkey_challenges: HashMap::new(),
             passkey_challenge_order: VecDeque::new(),
             passkey_challenge_rates: HashMap::new(),
@@ -276,7 +888,26 @@ impl GateStore {
             tx,
             config,
             instance_id,
+            persistence_path,
         }
+    }
+
+    /// Returns the configured persistent device store path, if any.
+    pub fn persistence_path(&self) -> Option<&Path> {
+        self.persistence_path.as_deref()
+    }
+
+    fn persist_snapshot(&self, snapshot: &PersistedDeviceStore) -> Result<(), GateError> {
+        let Some(path) = self.persistence_path.as_deref() else {
+            return Ok(());
+        };
+        write_persisted_store(path, snapshot).map_err(|e| {
+            eprintln!(
+                "libnearpush: failed to persist device store ({:?})",
+                e.kind()
+            );
+            GateError::internal_error("failed to persist device store")
+        })
     }
 
     pub fn config(&self) -> &GateConfig {
@@ -524,6 +1155,15 @@ impl GateStore {
             enrolled_at: format_rfc3339(now),
             revoked: false,
         };
+        if self.persistence_path.is_some() {
+            let mut snapshot =
+                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            snapshot.devices.insert(
+                profile.device_id.clone(),
+                PersistedDeviceRecord::from(&profile),
+            );
+            self.persist_snapshot(&snapshot)?;
+        }
         let (revoke_tx, _rx) = watch::channel(false);
         guard.revoke_tx.insert(profile.device_id.clone(), revoke_tx);
         guard
@@ -571,11 +1211,24 @@ impl GateStore {
             Some(env) => Some(validate_apns_environment(&env)?),
             None => None,
         };
-        device.apns_token = Some(validated_token);
+        let mut updated = device.clone();
+        updated.apns_token = Some(validated_token);
         if validated_env.is_some() {
-            device.apns_environment = validated_env;
+            updated.apns_environment = validated_env;
         }
-        let updated = device.clone();
+        let _ = device;
+        if self.persistence_path.is_some() {
+            let mut snapshot =
+                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            snapshot.devices.insert(
+                updated.device_id.clone(),
+                PersistedDeviceRecord::from(&updated),
+            );
+            self.persist_snapshot(&snapshot)?;
+        }
+        guard
+            .devices
+            .insert(updated.device_id.clone(), updated.clone());
         Self::push_audit(
             &mut guard,
             now,
@@ -612,9 +1265,22 @@ impl GateStore {
         if device.revoked {
             return Err(GateError::device_revoked("device has been revoked"));
         }
-        device.apns_token = None;
-        device.apns_environment = None;
-        let updated = device.clone();
+        let mut updated = device.clone();
+        updated.apns_token = None;
+        updated.apns_environment = None;
+        let _ = device;
+        if self.persistence_path.is_some() {
+            let mut snapshot =
+                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            snapshot.devices.insert(
+                updated.device_id.clone(),
+                PersistedDeviceRecord::from(&updated),
+            );
+            self.persist_snapshot(&snapshot)?;
+        }
+        guard
+            .devices
+            .insert(updated.device_id.clone(), updated.clone());
         Self::push_audit(
             &mut guard,
             now,
@@ -651,8 +1317,26 @@ impl GateStore {
         if !matches {
             return false;
         }
-        device.apns_token = None;
-        let tailnet_identity = device.tailnet_identity.clone();
+        let mut updated = device.clone();
+        updated.apns_token = None;
+        let tailnet_identity = updated.tailnet_identity.clone();
+        let _ = device;
+        if let Some(path) = self.persistence_path.as_deref() {
+            let mut snapshot =
+                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            snapshot.devices.insert(
+                updated.device_id.clone(),
+                PersistedDeviceRecord::from(&updated),
+            );
+            if let Err(e) = write_persisted_store(path, &snapshot) {
+                eprintln!(
+                    "libnearpush: failed to persist apns invalidation ({:?})",
+                    e.kind()
+                );
+                return false;
+            }
+        }
+        guard.devices.insert(updated.device_id.clone(), updated);
         Self::push_audit(
             &mut guard,
             now,
@@ -715,8 +1399,21 @@ impl GateStore {
             return Err(GateError::device_revoked("device has been revoked"));
         }
         let validated_token = validate_fcm_token(&fcm_token)?;
-        device.fcm_token = Some(validated_token);
-        let updated = device.clone();
+        let mut updated = device.clone();
+        updated.fcm_token = Some(validated_token);
+        let _ = device;
+        if self.persistence_path.is_some() {
+            let mut snapshot =
+                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            snapshot.devices.insert(
+                updated.device_id.clone(),
+                PersistedDeviceRecord::from(&updated),
+            );
+            self.persist_snapshot(&snapshot)?;
+        }
+        guard
+            .devices
+            .insert(updated.device_id.clone(), updated.clone());
         Self::push_audit(
             &mut guard,
             now,
@@ -753,8 +1450,21 @@ impl GateStore {
         if device.revoked {
             return Err(GateError::device_revoked("device has been revoked"));
         }
-        device.fcm_token = None;
-        let updated = device.clone();
+        let mut updated = device.clone();
+        updated.fcm_token = None;
+        let _ = device;
+        if self.persistence_path.is_some() {
+            let mut snapshot =
+                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            snapshot.devices.insert(
+                updated.device_id.clone(),
+                PersistedDeviceRecord::from(&updated),
+            );
+            self.persist_snapshot(&snapshot)?;
+        }
+        guard
+            .devices
+            .insert(updated.device_id.clone(), updated.clone());
         Self::push_audit(
             &mut guard,
             now,
@@ -791,8 +1501,26 @@ impl GateStore {
         if !matches {
             return false;
         }
-        device.fcm_token = None;
-        let tailnet_identity = device.tailnet_identity.clone();
+        let mut updated = device.clone();
+        updated.fcm_token = None;
+        let tailnet_identity = updated.tailnet_identity.clone();
+        let _ = device;
+        if let Some(path) = self.persistence_path.as_deref() {
+            let mut snapshot =
+                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            snapshot.devices.insert(
+                updated.device_id.clone(),
+                PersistedDeviceRecord::from(&updated),
+            );
+            if let Err(e) = write_persisted_store(path, &snapshot) {
+                eprintln!(
+                    "libnearpush: failed to persist fcm invalidation ({:?})",
+                    e.kind()
+                );
+                return false;
+            }
+        }
+        guard.devices.insert(updated.device_id.clone(), updated);
         Self::push_audit(
             &mut guard,
             now,
@@ -849,10 +1577,28 @@ impl GateStore {
                 "authenticated peer does not own this device",
             ));
         }
-        device.revoked = true;
-        device.apns_token = None;
-        device.fcm_token = None;
-        let updated = device.clone();
+        let mut updated = device.clone();
+        updated.revoked = true;
+        updated.apns_token = None;
+        updated.apns_environment = None;
+        updated.fcm_token = None;
+        updated.passkey_credential_id = None;
+        let _ = device;
+        if self.persistence_path.is_some() {
+            let mut snapshot =
+                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            snapshot.devices.insert(
+                updated.device_id.clone(),
+                PersistedDeviceRecord::from(&updated),
+            );
+            snapshot
+                .passkey_credentials
+                .retain(|_, c| c.device_id != device_id);
+            self.persist_snapshot(&snapshot)?;
+        }
+        guard
+            .devices
+            .insert(updated.device_id.clone(), updated.clone());
 
         // Invalidate all Passkey credentials and sessions for this revoked device.
         guard
@@ -1814,6 +2560,18 @@ impl GateStore {
             sign_count: parsed.auth_data.sign_count,
             registered_at: format_rfc3339(now),
         };
+        if self.persistence_path.is_some() {
+            let mut snapshot =
+                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            snapshot.passkey_credentials.insert(
+                record.credential_id.clone(),
+                PersistedPasskeyCredentialRecord::from(&record),
+            );
+            if let Some(device) = snapshot.devices.get_mut(&req.device_id) {
+                device.passkey_credential_id = Some(record.credential_id.clone());
+            }
+            self.persist_snapshot(&snapshot)?;
+        }
         guard
             .passkey_credentials
             .insert(record.credential_id.clone(), record.clone());
@@ -2154,6 +2912,18 @@ impl GateStore {
             ));
         }
 
+        let sign_count_changed = guard
+            .passkey_credentials
+            .get(&req.credential_id)
+            .is_some_and(|c| c.sign_count != auth_data.sign_count);
+        if sign_count_changed && self.persistence_path.is_some() {
+            let mut snapshot =
+                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            if let Some(cred) = snapshot.passkey_credentials.get_mut(&req.credential_id) {
+                cred.sign_count = auth_data.sign_count;
+            }
+            self.persist_snapshot(&snapshot)?;
+        }
         if let Some(cred) = guard.passkey_credentials.get_mut(&req.credential_id) {
             cred.sign_count = auth_data.sign_count;
         }

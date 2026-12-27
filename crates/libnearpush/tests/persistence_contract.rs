@@ -1,0 +1,1091 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::Extension;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use http_body_util::BodyExt;
+use libnearpush::webauthn::{rp_id_sha256, sha256_hex};
+use libnearpush::{
+    build_router, canonical_decision_preimage, canonical_pairing_preimage,
+    canonical_passkey_register_preimage, format_rfc3339, DecisionKind, GateConfig, GateStore,
+    PairingCompleteRequest, PasskeyAuthCompleteRequest, PasskeyRegisterCompleteRequest,
+    PeerIdentity, PublishEventInput, RiskLevel, ScanSummary, SignedDecisionRequest,
+    DEVICE_STORE_SCHEMA_VERSION,
+};
+use ring::digest::{digest, SHA256};
+use ring::rand::SystemRandom;
+use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+use serde_json::json;
+use time::{Duration, OffsetDateTime};
+use tower::ServiceExt;
+
+const RP_ID: &str = "sentinel.example.local";
+const ALICE: &str = "alice@example.com";
+const DEVICE_ID: &str = "dev_test_persist_1";
+const KEY_ID: &str = "key_test_persist_1";
+const APNS_TOKEN_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const APNS_TOKEN_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const FCM_TOKEN_A: &str = "fcm_tok_example_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const FCM_TOKEN_B: &str = "fcm_tok_example_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "libnearpush-persist-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp test dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                .expect("set temp test dir mode 0700");
+        }
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct TestKey {
+    pair: EcdsaKeyPair,
+    pub_x963_b64: String,
+    rng: SystemRandom,
+}
+
+impl TestKey {
+    fn generate() -> Self {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+            .expect("generate pkcs8");
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .expect("load keypair");
+        let pub_x963_b64 = STANDARD.encode(pair.public_key().as_ref());
+        Self {
+            pair,
+            pub_x963_b64,
+            rng,
+        }
+    }
+
+    fn sign_der_b64(&self, msg: &[u8]) -> String {
+        let sig = self.pair.sign(&self.rng, msg).expect("sign");
+        STANDARD.encode(sig.as_ref())
+    }
+}
+
+struct EnrollParams<'a> {
+    tailnet_id: &'a str,
+    device_id: &'a str,
+    key_id: &'a str,
+    apns_token: Option<&'a str>,
+    apns_env: Option<&'a str>,
+    fcm_token: Option<&'a str>,
+}
+
+fn gate_config() -> GateConfig {
+    GateConfig::new(RP_ID, "Sentinel Gate")
+}
+
+fn enroll(store: &GateStore, key: &TestKey, params: EnrollParams<'_>, now: OffsetDateTime) {
+    let opts = store
+        .issue_pairing_challenge(params.tailnet_id, now)
+        .expect("issue pairing challenge");
+    let preimage = canonical_pairing_preimage(
+        RP_ID,
+        params.tailnet_id,
+        params.device_id,
+        params.key_id,
+        &opts.challenge,
+    )
+    .expect("pairing preimage");
+    let req = PairingCompleteRequest {
+        device_id: params.device_id.to_string(),
+        key_id: params.key_id.to_string(),
+        public_key_x963_b64: key.pub_x963_b64.clone(),
+        challenge: opts.challenge,
+        challenge_signature_der_b64: key.sign_der_b64(preimage.as_bytes()),
+        apns_token: params.apns_token.map(str::to_string),
+        apns_environment: params.apns_env.map(str::to_string),
+        fcm_token: params.fcm_token.map(str::to_string),
+        passkey_credential_id: None,
+        simulated: false,
+    };
+    store
+        .enroll_device(&req, params.tailnet_id, now)
+        .expect("enroll device");
+}
+
+fn sample_event(id: &str, now: OffsetDateTime) -> PublishEventInput {
+    PublishEventInput {
+        id: id.to_string(),
+        caller: "agent-test".to_string(),
+        target: "openabdev/example-repo".to_string(),
+        action: "open_pr".to_string(),
+        title: "Test event".to_string(),
+        payload_ref: "sha256:0000".to_string(),
+        reason: "needs review".to_string(),
+        risk: RiskLevel::Orange,
+        scan: ScanSummary {
+            hits: BTreeMap::new(),
+            escalated: false,
+        },
+        expiry: format_rfc3339(now + Duration::minutes(5)),
+        visibility: None,
+        raw_action: None,
+        github_login: None,
+    }
+}
+
+#[test]
+fn paired_device_survives_restart_with_both_push_tokens_and_authenticates_decision() {
+    let tmp = TempDir::new("pair-restart");
+    let store_path = tmp.path.join("nested").join("state").join("devices.json");
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+
+    // First daemon instance: enroll device with BOTH APNs and FCM tokens and drop store.
+    {
+        let store = GateStore::open(gate_config(), &store_path).expect("open new store");
+        assert_eq!(store.persistence_path(), Some(store_path.as_path()));
+        enroll(
+            &store,
+            &key,
+            EnrollParams {
+                tailnet_id: ALICE,
+                device_id: DEVICE_ID,
+                key_id: KEY_ID,
+                apns_token: Some(APNS_TOKEN_A),
+                apns_env: Some("production"),
+                fcm_token: Some(FCM_TOKEN_A),
+            },
+            now,
+        );
+    }
+
+    // Second daemon instance: reopen from disk.
+    let reopened = GateStore::open(gate_config(), &store_path).expect("reopen store");
+    assert!(reopened.is_device_active(DEVICE_ID));
+    assert_eq!(reopened.check_peer_feed_access(ALICE).unwrap(), DEVICE_ID);
+    let profile = reopened.get_device(DEVICE_ID).expect("device loaded");
+    assert_eq!(profile.tailnet_identity, ALICE);
+    assert_eq!(profile.key_id, KEY_ID);
+    assert_eq!(profile.public_key_x963_b64, key.pub_x963_b64);
+    assert_eq!(profile.apns_token.as_deref(), Some(APNS_TOKEN_A));
+    assert_eq!(profile.apns_environment.as_deref(), Some("production"));
+    assert_eq!(profile.fcm_token.as_deref(), Some(FCM_TOKEN_A));
+    assert!(!profile.revoked);
+
+    // WebSocket presence guard succeeds after restart.
+    let _ws = reopened
+        .ws_connected_device(DEVICE_ID)
+        .expect("ws guard after restart");
+    assert!(reopened.is_device_online(DEVICE_ID));
+
+    // Signed decision verified against reloaded public key succeeds.
+    reopened
+        .publish_event(sample_event("evt_after_restart", now), now)
+        .expect("publish event");
+    let signed_at = format_rfc3339(now);
+    let preimage = canonical_decision_preimage(
+        RP_ID,
+        DEVICE_ID,
+        KEY_ID,
+        "dec_after_restart",
+        "evt_after_restart",
+        DecisionKind::Approve,
+        &signed_at,
+    )
+    .expect("decision preimage");
+    let decision = SignedDecisionRequest {
+        rp_id: RP_ID.to_string(),
+        event_id: "evt_after_restart".to_string(),
+        decision: DecisionKind::Approve,
+        decision_id: "dec_after_restart".to_string(),
+        device_id: DEVICE_ID.to_string(),
+        key_id: KEY_ID.to_string(),
+        signed_at,
+        signature_der_b64: key.sign_der_b64(preimage.as_bytes()),
+        owner_presence_verified: false,
+        simulated: false,
+    };
+    let outcome = reopened
+        .submit_decision(&decision, ALICE, now)
+        .expect("submit decision after restart");
+    assert_eq!(outcome.decision, DecisionKind::Approve);
+
+    // Verify versioned schema envelope explicitly persists both tokens and passkey_credentials.
+    let raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(&store_path).expect("read persisted file"))
+            .expect("parse persisted json");
+    assert_eq!(
+        raw.get("schema_version").and_then(|v| v.as_u64()),
+        Some(u64::from(DEVICE_STORE_SCHEMA_VERSION))
+    );
+    assert!(raw
+        .get("passkey_credentials")
+        .and_then(|v| v.as_object())
+        .is_some());
+    assert_eq!(
+        raw["devices"][DEVICE_ID]["apns_token"].as_str(),
+        Some(APNS_TOKEN_A)
+    );
+    assert_eq!(
+        raw["devices"][DEVICE_ID]["fcm_token"].as_str(),
+        Some(FCM_TOKEN_A)
+    );
+}
+
+#[test]
+fn apns_and_fcm_update_clear_and_invalidation_persist_across_restarts() {
+    let tmp = TempDir::new("push-persist");
+    let store_path = tmp.path.join("devices.json");
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+
+    // Enroll and update both APNs and FCM tokens.
+    {
+        let store = GateStore::open(gate_config(), &store_path).expect("open store");
+        enroll(
+            &store,
+            &key,
+            EnrollParams {
+                tailnet_id: ALICE,
+                device_id: DEVICE_ID,
+                key_id: KEY_ID,
+                apns_token: None,
+                apns_env: None,
+                fcm_token: None,
+            },
+            now,
+        );
+        store
+            .update_apns(
+                DEVICE_ID,
+                ALICE,
+                APNS_TOKEN_A.to_string(),
+                Some("sandbox".to_string()),
+                now,
+            )
+            .expect("update apns");
+        store
+            .update_fcm(DEVICE_ID, ALICE, FCM_TOKEN_A.to_string(), now)
+            .expect("update fcm");
+    }
+
+    // Verify updates persisted, then rotate and invalidate both.
+    {
+        let store = GateStore::open(gate_config(), &store_path).expect("reopen after update");
+        let profile = store.get_device(DEVICE_ID).expect("device present");
+        assert_eq!(profile.apns_token.as_deref(), Some(APNS_TOKEN_A));
+        assert_eq!(profile.apns_environment.as_deref(), Some("sandbox"));
+        assert_eq!(profile.fcm_token.as_deref(), Some(FCM_TOKEN_A));
+
+        store
+            .update_apns(
+                DEVICE_ID,
+                ALICE,
+                APNS_TOKEN_B.to_string(),
+                Some("production".to_string()),
+                now,
+            )
+            .expect("rotate apns");
+        store
+            .update_fcm(DEVICE_ID, ALICE, FCM_TOKEN_B.to_string(), now)
+            .expect("rotate fcm");
+
+        assert!(!store.invalidate_apns_token(DEVICE_ID, APNS_TOKEN_A, now));
+        assert!(store.invalidate_apns_token(DEVICE_ID, APNS_TOKEN_B, now));
+        assert!(!store.invalidate_fcm_token(DEVICE_ID, FCM_TOKEN_A, now));
+        assert!(store.invalidate_fcm_token(DEVICE_ID, FCM_TOKEN_B, now));
+    }
+
+    // Verify invalidations persisted, then re-register and clear both.
+    {
+        let store = GateStore::open(gate_config(), &store_path).expect("reopen after invalidate");
+        let profile = store.get_device(DEVICE_ID).expect("device present");
+        assert_eq!(profile.apns_token, None);
+        assert_eq!(profile.fcm_token, None);
+
+        store
+            .update_apns(
+                DEVICE_ID,
+                ALICE,
+                APNS_TOKEN_A.to_string(),
+                Some("production".to_string()),
+                now,
+            )
+            .expect("re-register apns");
+        store
+            .update_fcm(DEVICE_ID, ALICE, FCM_TOKEN_A.to_string(), now)
+            .expect("re-register fcm");
+        store.clear_apns(DEVICE_ID, ALICE, now).expect("clear apns");
+        store.clear_fcm(DEVICE_ID, ALICE, now).expect("clear fcm");
+    }
+
+    // Verify clears persisted.
+    let final_store = GateStore::open(gate_config(), &store_path).expect("reopen after clear");
+    let profile = final_store.get_device(DEVICE_ID).expect("device present");
+    assert_eq!(profile.apns_token, None);
+    assert_eq!(profile.apns_environment, None);
+    assert_eq!(profile.fcm_token, None);
+}
+
+#[test]
+fn revoked_device_clears_tokens_and_stays_revoked_across_restart() {
+    let tmp = TempDir::new("revoke-persist");
+    let store_path = tmp.path.join("devices.json");
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+
+    {
+        let store = GateStore::open(gate_config(), &store_path).expect("open store");
+        enroll(
+            &store,
+            &key,
+            EnrollParams {
+                tailnet_id: ALICE,
+                device_id: DEVICE_ID,
+                key_id: KEY_ID,
+                apns_token: Some(APNS_TOKEN_A),
+                apns_env: Some("production"),
+                fcm_token: Some(FCM_TOKEN_A),
+            },
+            now,
+        );
+        let revoked = store
+            .revoke_device(DEVICE_ID, ALICE, now)
+            .expect("revoke device");
+        assert!(revoked.revoked);
+        assert_eq!(revoked.apns_token, None);
+        assert_eq!(revoked.apns_environment, None);
+        assert_eq!(revoked.fcm_token, None);
+        assert_eq!(revoked.passkey_credential_id, None);
+    }
+
+    let reopened = GateStore::open(gate_config(), &store_path).expect("reopen store");
+    assert!(!reopened.is_device_active(DEVICE_ID));
+    let profile = reopened
+        .get_device(DEVICE_ID)
+        .expect("revoked record retained");
+    assert!(profile.revoked);
+    assert_eq!(profile.apns_token, None);
+    assert_eq!(profile.apns_environment, None);
+    assert_eq!(profile.fcm_token, None);
+    assert_eq!(profile.passkey_credential_id, None);
+
+    let feed_err = reopened
+        .check_peer_feed_access(ALICE)
+        .expect_err("revoked peer must be rejected");
+    assert_eq!(feed_err.code, "device_revoked");
+
+    let ws_err = reopened
+        .ws_connected_device(DEVICE_ID)
+        .err()
+        .expect("revoked ws must be rejected");
+    assert_eq!(ws_err.code, "device_revoked");
+
+    // Re-enrolling same device_id must still fail with device_already_enrolled (never resurrected).
+    let opts = reopened
+        .issue_pairing_challenge(ALICE, now)
+        .expect("challenge");
+    let preimage =
+        canonical_pairing_preimage(RP_ID, ALICE, DEVICE_ID, KEY_ID, &opts.challenge).unwrap();
+    let req = PairingCompleteRequest {
+        device_id: DEVICE_ID.to_string(),
+        key_id: KEY_ID.to_string(),
+        public_key_x963_b64: key.pub_x963_b64.clone(),
+        challenge: opts.challenge,
+        challenge_signature_der_b64: key.sign_der_b64(preimage.as_bytes()),
+        apns_token: None,
+        apns_environment: None,
+        fcm_token: None,
+        passkey_credential_id: None,
+        simulated: false,
+    };
+    let enroll_err = reopened
+        .enroll_device(&req, ALICE, now)
+        .expect_err("revoked device_id cannot be silently overwritten");
+    assert_eq!(enroll_err.code, "device_already_enrolled");
+}
+
+#[cfg(unix)]
+#[test]
+fn persisted_file_and_created_ancestor_dirs_are_restrictive_with_no_tmp_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("perms");
+    let outer_dir = tmp.path.join("outer-state");
+    let inner_dir = outer_dir.join("inner-state");
+    let store_path = inner_dir.join("devices.json");
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+
+    let store = GateStore::open(gate_config(), &store_path).expect("open store");
+    enroll(
+        &store,
+        &key,
+        EnrollParams {
+            tailnet_id: ALICE,
+            device_id: DEVICE_ID,
+            key_id: KEY_ID,
+            apns_token: None,
+            apns_env: None,
+            fcm_token: None,
+        },
+        now,
+    );
+
+    for (label, dir) in [("outer", &outer_dir), ("inner", &inner_dir)] {
+        let dir_mode = fs::metadata(dir)
+            .expect("dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "{label} created parent dir must be 0700");
+    }
+
+    let file_mode = fs::metadata(&store_path)
+        .expect("file metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(file_mode, 0o600, "persisted device store file must be 0600");
+
+    let entries: Vec<_> = fs::read_dir(&inner_dir)
+        .expect("read dir")
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(entries, vec!["devices.json".to_string()]);
+}
+
+#[test]
+fn corrupt_missing_passkey_field_unknown_schema_and_invariant_violations_fail_safe() {
+    let tmp = TempDir::new("corrupt");
+
+    let cases: &[(&str, &[u8])] = &[
+        ("corrupt.json", b"{ not valid json at all"),
+        (
+            "bad-schema.json",
+            br#"{"schema_version":999,"devices":{},"passkey_credentials":{}}"#,
+        ),
+        (
+            "missing-passkey-table.json",
+            br#"{"schema_version":1,"devices":{}}"#,
+        ),
+        (
+            "revoked-with-cred.json",
+            br#"{
+                "schema_version": 1,
+                "devices": {
+                    "dev_r": {
+                        "device_id": "dev_r",
+                        "tailnet_identity": "alice@example.com",
+                        "key_id": "k1",
+                        "public_key_x963_b64": "AAAA",
+                        "passkey_credential_id": null,
+                        "apns_token": null,
+                        "apns_environment": null,
+                        "fcm_token": null,
+                        "enrolled_at": "2026-01-01T00:00:00Z",
+                        "revoked": true
+                    }
+                },
+                "passkey_credentials": {
+                    "cred_1": {
+                        "credential_id": "cred_1",
+                        "device_id": "dev_r",
+                        "tailnet_identity": "alice@example.com",
+                        "public_key_x963_b64": "BBBB",
+                        "sign_count": 1,
+                        "registered_at": "2026-01-01T00:00:00Z"
+                    }
+                }
+            }"#,
+        ),
+        (
+            "revoked-with-token.json",
+            br#"{
+                "schema_version": 1,
+                "devices": {
+                    "dev_t": {
+                        "device_id": "dev_t",
+                        "tailnet_identity": "alice@example.com",
+                        "key_id": "k1",
+                        "public_key_x963_b64": "AAAA",
+                        "passkey_credential_id": null,
+                        "apns_token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "apns_environment": null,
+                        "fcm_token": null,
+                        "enrolled_at": "2026-01-01T00:00:00Z",
+                        "revoked": true
+                    }
+                },
+                "passkey_credentials": {}
+            }"#,
+        ),
+    ];
+
+    for (name, contents) in cases {
+        let path = tmp.path.join(name);
+        fs::write(&path, contents).expect("write case file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+        }
+        let err = GateStore::open(gate_config(), &path)
+            .err()
+            .unwrap_or_else(|| panic!("{name} must return Err"));
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidData,
+            "{name} expected InvalidData"
+        );
+        assert_eq!(
+            fs::read(&path).expect("read back case file"),
+            *contents,
+            "{name} must not be overwritten or wiped"
+        );
+    }
+}
+
+#[test]
+fn open_fails_closed_when_store_path_is_a_directory() {
+    let tmp = TempDir::new("dir-as-path");
+    let err = GateStore::open(gate_config(), &tmp.path)
+        .err()
+        .expect("directory path must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[tokio::test]
+async fn write_failure_rolls_back_state_and_http_500_does_not_leak_io_error() {
+    let tmp = TempDir::new("write-fail");
+    let store_path = tmp.path.join("devices.json");
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+
+    let store = GateStore::open(gate_config(), &store_path).expect("open store");
+    enroll(
+        &store,
+        &key,
+        EnrollParams {
+            tailnet_id: ALICE,
+            device_id: DEVICE_ID,
+            key_id: KEY_ID,
+            apns_token: Some(APNS_TOKEN_A),
+            apns_env: Some("production"),
+            fcm_token: Some(FCM_TOKEN_A),
+        },
+        now,
+    );
+
+    // Replace the store file with a directory so subsequent atomic rename fails deterministically
+    // even if tests run as root.
+    fs::remove_file(&store_path).expect("remove store file");
+    fs::create_dir(&store_path).expect("replace store file with directory");
+
+    // In-memory state must remain unmutated on failed APNs/FCM invalidation and update.
+    assert!(!store.invalidate_apns_token(DEVICE_ID, APNS_TOKEN_A, now));
+    assert!(!store.invalidate_fcm_token(DEVICE_ID, FCM_TOKEN_A, now));
+    let err = store
+        .update_fcm(DEVICE_ID, ALICE, FCM_TOKEN_B.to_string(), now)
+        .expect_err("update_fcm must fail when rename fails");
+    assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(err.message, "failed to persist device store");
+
+    let profile = store.get_device(DEVICE_ID).expect("device still present");
+    assert_eq!(profile.apns_token.as_deref(), Some(APNS_TOKEN_A));
+    assert_eq!(profile.fcm_token.as_deref(), Some(FCM_TOKEN_A));
+    assert!(!profile.revoked);
+
+    // HTTP PATCH /api/v1/devices/{id}/apns must return 500 without leaking raw io::Error or path.
+    let app = build_router(store.clone()).layer(Extension(PeerIdentity::new(ALICE, None)));
+    let body = serde_json::to_vec(&json!({
+        "apns_token": APNS_TOKEN_B,
+        "apns_environment": "sandbox"
+    }))
+    .unwrap();
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(format!("/api/v1/devices/{DEVICE_ID}/apns"))
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let resp_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let resp_text = String::from_utf8_lossy(&resp_bytes);
+    assert!(
+        resp_text.contains("failed to persist device store"),
+        "expected generic error message, got: {resp_text}"
+    );
+    assert!(
+        !resp_text.contains("devices.json") && !resp_text.contains("directory"),
+        "HTTP 500 must not leak filesystem path or raw io::Error: {resp_text}"
+    );
+}
+
+#[test]
+fn pairing_with_dangling_passkey_credential_id_reopens_and_scrubs_with_audit() {
+    let tmp = TempDir::new("dangling-passkey");
+    let store_path = tmp.path.join("devices.json");
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+
+    {
+        let store = GateStore::open(gate_config(), &store_path).expect("open store");
+        let opts = store
+            .issue_pairing_challenge(ALICE, now)
+            .expect("issue challenge");
+        let preimage = canonical_pairing_preimage(RP_ID, ALICE, DEVICE_ID, KEY_ID, &opts.challenge)
+            .expect("pairing preimage");
+        let req = PairingCompleteRequest {
+            device_id: DEVICE_ID.to_string(),
+            key_id: KEY_ID.to_string(),
+            public_key_x963_b64: key.pub_x963_b64.clone(),
+            challenge: opts.challenge,
+            challenge_signature_der_b64: key.sign_der_b64(preimage.as_bytes()),
+            apns_token: Some(APNS_TOKEN_A.to_string()),
+            apns_environment: Some("production".to_string()),
+            fcm_token: Some(FCM_TOKEN_A.to_string()),
+            passkey_credential_id: Some("cred_not_registered_yet".to_string()),
+            simulated: false,
+        };
+        store
+            .enroll_device(&req, ALICE, now)
+            .expect("enroll with dangling passkey_credential_id");
+    }
+
+    // Reopen must NOT brick the store; dangling reference is scrubbed and audited.
+    let reopened = GateStore::open(gate_config(), &store_path).expect("reopen store");
+    assert!(reopened.is_device_active(DEVICE_ID));
+    assert_eq!(reopened.check_peer_feed_access(ALICE).unwrap(), DEVICE_ID);
+    let profile = reopened.get_device(DEVICE_ID).expect("device loaded");
+    assert_eq!(profile.passkey_credential_id, None);
+    assert_eq!(profile.apns_token.as_deref(), Some(APNS_TOKEN_A));
+    assert_eq!(profile.fcm_token.as_deref(), Some(FCM_TOKEN_A));
+    assert!(
+        reopened.audit_log().iter().any(|entry| {
+            entry.kind == "store_load_scrub"
+                && entry.device_id.as_deref() == Some(DEVICE_ID)
+                && entry.reason.as_deref() == Some("dangling_passkey_credential_id")
+        }),
+        "expected store_load_scrub audit record"
+    );
+}
+
+#[test]
+fn missing_option_key_in_v1_device_record_fails_closed() {
+    let tmp = TempDir::new("missing-opt-key");
+    let cases: &[(&str, &[u8])] = &[
+        (
+            "missing-apns-token.json",
+            br#"{
+                "schema_version": 1,
+                "devices": {
+                    "dev_m": {
+                        "device_id": "dev_m",
+                        "tailnet_identity": "alice@example.com",
+                        "key_id": "k1",
+                        "public_key_x963_b64": "AAAA",
+                        "passkey_credential_id": null,
+                        "apns_environment": null,
+                        "fcm_token": null,
+                        "enrolled_at": "2026-01-01T00:00:00Z",
+                        "revoked": false
+                    }
+                },
+                "passkey_credentials": {}
+            }"#,
+        ),
+        (
+            "missing-fcm-token.json",
+            br#"{
+                "schema_version": 1,
+                "devices": {
+                    "dev_m": {
+                        "device_id": "dev_m",
+                        "tailnet_identity": "alice@example.com",
+                        "key_id": "k1",
+                        "public_key_x963_b64": "AAAA",
+                        "passkey_credential_id": null,
+                        "apns_token": null,
+                        "apns_environment": null,
+                        "enrolled_at": "2026-01-01T00:00:00Z",
+                        "revoked": false
+                    }
+                },
+                "passkey_credentials": {}
+            }"#,
+        ),
+        (
+            "missing-passkey-id.json",
+            br#"{
+                "schema_version": 1,
+                "devices": {
+                    "dev_m": {
+                        "device_id": "dev_m",
+                        "tailnet_identity": "alice@example.com",
+                        "key_id": "k1",
+                        "public_key_x963_b64": "AAAA",
+                        "apns_token": null,
+                        "apns_environment": null,
+                        "fcm_token": null,
+                        "enrolled_at": "2026-01-01T00:00:00Z",
+                        "revoked": false
+                    }
+                },
+                "passkey_credentials": {}
+            }"#,
+        ),
+    ];
+
+    for (name, contents) in cases {
+        let path = tmp.path.join(name);
+        fs::write(&path, contents).expect("write case file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+        }
+        let err = GateStore::open(gate_config(), &path)
+            .err()
+            .unwrap_or_else(|| panic!("{name} must fail closed"));
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{name}");
+    }
+}
+
+#[test]
+fn open_rejects_empty_and_trailing_slash_paths() {
+    for bad in ["", "   ", "/tmp/some-dir/", "/"] {
+        let err = GateStore::open(gate_config(), bad)
+            .err()
+            .unwrap_or_else(|| panic!("path '{bad}' must fail closed"));
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "path={bad:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn open_rejects_permissive_existing_file_and_parent_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Permissive file mode (0644) must be rejected when not running with bypassed checks.
+    let tmp = TempDir::new("permissive-file");
+    let store_path = tmp.path.join("devices.json");
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+    {
+        let store = GateStore::open(gate_config(), &store_path).expect("open store");
+        enroll(
+            &store,
+            &key,
+            EnrollParams {
+                tailnet_id: ALICE,
+                device_id: DEVICE_ID,
+                key_id: KEY_ID,
+                apns_token: None,
+                apns_env: None,
+                fcm_token: None,
+            },
+            now,
+        );
+    }
+    fs::set_permissions(&store_path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    let err = GateStore::open(gate_config(), &store_path)
+        .err()
+        .expect("0644 store file must be rejected");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    // Group/world-writable parent directory must be rejected.
+    let bad_dir_tmp = TempDir::new("permissive-dir");
+    let bad_store_path = bad_dir_tmp.path.join("devices.json");
+    fs::set_permissions(&bad_dir_tmp.path, fs::Permissions::from_mode(0o775)).expect("chmod 0775");
+    let err = GateStore::open(gate_config(), &bad_store_path)
+        .err()
+        .expect("0775 parent dir must be rejected");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+}
+
+fn cbor_uint(out: &mut Vec<u8>, major: u8, n: u64) {
+    let prefix = major << 5;
+    if n < 24 {
+        out.push(prefix | (n as u8));
+    } else if n <= u8::MAX as u64 {
+        out.push(prefix | 24);
+        out.push(n as u8);
+    } else if n <= u16::MAX as u64 {
+        out.push(prefix | 25);
+        out.extend_from_slice(&(n as u16).to_be_bytes());
+    } else if n <= u32::MAX as u64 {
+        out.push(prefix | 26);
+        out.extend_from_slice(&(n as u32).to_be_bytes());
+    } else {
+        out.push(prefix | 27);
+        out.extend_from_slice(&n.to_be_bytes());
+    }
+}
+
+fn cbor_neg(out: &mut Vec<u8>, val: i64) {
+    cbor_uint(out, 1, (-1 - val) as u64);
+}
+
+fn cbor_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    cbor_uint(out, 2, b.len() as u64);
+    out.extend_from_slice(b);
+}
+
+fn cbor_text(out: &mut Vec<u8>, s: &str) {
+    cbor_uint(out, 3, s.len() as u64);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn build_cose_es256_key(x963: &[u8; 65]) -> Vec<u8> {
+    let mut out = Vec::new();
+    cbor_uint(&mut out, 5, 5);
+    cbor_uint(&mut out, 0, 1);
+    cbor_uint(&mut out, 0, 2);
+    cbor_uint(&mut out, 0, 3);
+    cbor_neg(&mut out, -7);
+    cbor_neg(&mut out, -1);
+    cbor_uint(&mut out, 0, 1);
+    cbor_neg(&mut out, -2);
+    cbor_bytes(&mut out, &x963[1..33]);
+    cbor_neg(&mut out, -3);
+    cbor_bytes(&mut out, &x963[33..65]);
+    out
+}
+
+fn build_attestation_object_b64(
+    rp_id: &str,
+    sign_count: u32,
+    cred_id: &[u8],
+    x963: &[u8; 65],
+) -> String {
+    let mut auth_data = Vec::new();
+    auth_data.extend_from_slice(&rp_id_sha256(rp_id));
+    auth_data.push(0x45); // UP | UV | AT
+    auth_data.extend_from_slice(&sign_count.to_be_bytes());
+    auth_data.extend_from_slice(&[0u8; 16]); // AAGUID
+    auth_data.extend_from_slice(&(cred_id.len() as u16).to_be_bytes());
+    auth_data.extend_from_slice(cred_id);
+    auth_data.extend_from_slice(&build_cose_es256_key(x963));
+
+    let mut att = Vec::new();
+    cbor_uint(&mut att, 5, 3);
+    cbor_text(&mut att, "fmt");
+    cbor_text(&mut att, "none");
+    cbor_text(&mut att, "attStmt");
+    cbor_uint(&mut att, 5, 0);
+    cbor_text(&mut att, "authData");
+    cbor_bytes(&mut att, &auth_data);
+    URL_SAFE_NO_PAD.encode(att)
+}
+
+fn build_client_data_b64(kind: &str, challenge: &str, origin: &str) -> (String, Vec<u8>) {
+    let raw = serde_json::to_vec(&json!({
+        "type": kind,
+        "challenge": challenge,
+        "origin": origin,
+    }))
+    .unwrap();
+    (URL_SAFE_NO_PAD.encode(&raw), raw)
+}
+
+#[test]
+fn passkey_registration_persists_and_revocation_clears_across_restart() {
+    let tmp = TempDir::new("passkey-persist");
+    let store_path = tmp.path.join("devices.json");
+    let dev_key = TestKey::generate();
+    let passkey = TestKey::generate();
+    let passkey_x963: [u8; 65] = passkey.pair.public_key().as_ref().try_into().unwrap();
+    let cred_id_raw = b"test-passkey-cred-1";
+    let cred_id_b64 = URL_SAFE_NO_PAD.encode(cred_id_raw);
+    let origin = format!("https://{RP_ID}");
+    let now = OffsetDateTime::now_utc();
+
+    // Enroll device and register Passkey credential.
+    {
+        let store = GateStore::open(gate_config(), &store_path).expect("open store");
+        enroll(
+            &store,
+            &dev_key,
+            EnrollParams {
+                tailnet_id: ALICE,
+                device_id: DEVICE_ID,
+                key_id: KEY_ID,
+                apns_token: None,
+                apns_env: None,
+                fcm_token: None,
+            },
+            now,
+        );
+        let reg_opts = store
+            .issue_passkey_register_options(DEVICE_ID, ALICE, now)
+            .expect("reg options");
+        let (client_data_b64, _) =
+            build_client_data_b64("webauthn.create", &reg_opts.challenge, &origin);
+        let att_b64 = build_attestation_object_b64(RP_ID, 1, cred_id_raw, &passkey_x963);
+        let att_bytes = URL_SAFE_NO_PAD.decode(&att_b64).unwrap();
+        let att_sha = sha256_hex(&att_bytes);
+        let pop_preimage = canonical_passkey_register_preimage(
+            RP_ID,
+            ALICE,
+            DEVICE_ID,
+            KEY_ID,
+            &reg_opts.challenge,
+            &att_sha,
+        )
+        .unwrap();
+        let reg_req = PasskeyRegisterCompleteRequest {
+            device_id: DEVICE_ID.to_string(),
+            key_id: KEY_ID.to_string(),
+            challenge: reg_opts.challenge,
+            client_data_json_b64: client_data_b64,
+            attestation_object_b64: att_b64,
+            device_signature_der_b64: dev_key.sign_der_b64(pop_preimage.as_bytes()),
+        };
+        store
+            .complete_passkey_registration(&reg_req, ALICE, now)
+            .expect("complete passkey registration");
+    }
+
+    // Reopen: credential is present and usable for assertion, advancing sign_count.
+    {
+        let store = GateStore::open(gate_config(), &store_path).expect("reopen with passkey");
+        let cred = store
+            .get_passkey_credential(&cred_id_b64)
+            .expect("credential loaded after restart");
+        assert_eq!(cred.device_id, DEVICE_ID);
+        assert_eq!(cred.sign_count, 1);
+
+        let auth_opts = store
+            .issue_passkey_auth_options(DEVICE_ID, ALICE, now)
+            .expect("auth options");
+        let (client_data_b64, client_data_raw) =
+            build_client_data_b64("webauthn.get", &auth_opts.challenge, &origin);
+        let mut auth_data = Vec::with_capacity(37);
+        auth_data.extend_from_slice(&rp_id_sha256(RP_ID));
+        auth_data.push(0x05); // UP | UV
+        auth_data.extend_from_slice(&2u32.to_be_bytes());
+        let cd_hash = digest(&SHA256, &client_data_raw);
+        let mut sig_msg = Vec::with_capacity(auth_data.len() + 32);
+        sig_msg.extend_from_slice(&auth_data);
+        sig_msg.extend_from_slice(cd_hash.as_ref());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(passkey.pair.sign(&passkey.rng, &sig_msg).unwrap());
+
+        let auth_req = PasskeyAuthCompleteRequest {
+            device_id: DEVICE_ID.to_string(),
+            challenge: auth_opts.challenge,
+            credential_id: cred_id_b64.clone(),
+            client_data_json_b64: client_data_b64,
+            authenticator_data_b64: URL_SAFE_NO_PAD.encode(&auth_data),
+            signature_b64: sig_b64,
+        };
+        let session = store
+            .complete_passkey_auth(&auth_req, ALICE, now)
+            .expect("passkey auth succeeds after restart");
+        assert_eq!(session.device_id, DEVICE_ID);
+    }
+
+    // Reopen again: updated sign_count persisted; now revoke device.
+    {
+        let store = GateStore::open(gate_config(), &store_path).expect("reopen after auth");
+        let cred = store
+            .get_passkey_credential(&cred_id_b64)
+            .expect("credential still present");
+        assert_eq!(cred.sign_count, 2);
+        store
+            .revoke_device(DEVICE_ID, ALICE, now)
+            .expect("revoke device");
+    }
+
+    // Reopen after revoke: credential must be gone and device revoked.
+    let final_store = GateStore::open(gate_config(), &store_path).expect("reopen after revoke");
+    assert!(final_store.get_passkey_credential(&cred_id_b64).is_none());
+    let profile = final_store.get_device(DEVICE_ID).expect("revoked device");
+    assert!(profile.revoked);
+    assert_eq!(profile.passkey_credential_id, None);
+}
+
+#[test]
+fn open_cleans_only_matching_stale_tmp_files() {
+    let tmp = TempDir::new("stale-tmp");
+    let store_path = tmp.path.join("devices.json");
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+
+    // Seed a valid persisted store so reopen exercises the existing-store load + permission path.
+    {
+        let store = GateStore::open(gate_config(), &store_path).expect("open store");
+        enroll(
+            &store,
+            &key,
+            EnrollParams {
+                tailnet_id: ALICE,
+                device_id: DEVICE_ID,
+                key_id: KEY_ID,
+                apns_token: None,
+                apns_env: None,
+                fcm_token: None,
+            },
+            now,
+        );
+    }
+
+    // (a) Stale temp file matching this store's exact `.{file_name}.{pid}.{seq}.tmp` pattern.
+    let matching_stale = tmp.path.join(".devices.json.4242.7.tmp");
+    // (b) Unrelated `.tmp` file (different store name / non-matching pattern).
+    let unrelated_tmp = tmp.path.join(".other.json.4242.7.tmp");
+    let non_numeric_tmp = tmp.path.join(".devices.json.notapid.7.tmp");
+    // (c) Unrelated regular file in the same directory.
+    let unrelated_file = tmp.path.join("keep-me.txt");
+
+    for f in [
+        &matching_stale,
+        &unrelated_tmp,
+        &non_numeric_tmp,
+        &unrelated_file,
+    ] {
+        fs::write(f, b"data").expect("write fixture file");
+    }
+
+    let reopened = GateStore::open(gate_config(), &store_path).expect("reopen store");
+    assert!(reopened.is_device_active(DEVICE_ID));
+
+    assert!(
+        !matching_stale.exists(),
+        "matching stale tmp file must be removed on open()"
+    );
+    assert!(
+        unrelated_tmp.exists(),
+        "unrelated .tmp file must remain intact"
+    );
+    assert!(
+        non_numeric_tmp.exists(),
+        "non-matching .tmp file must remain intact"
+    );
+    assert!(
+        unrelated_file.exists(),
+        "unrelated regular file must remain intact"
+    );
+}
