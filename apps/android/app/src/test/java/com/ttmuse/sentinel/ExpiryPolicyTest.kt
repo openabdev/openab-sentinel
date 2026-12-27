@@ -562,12 +562,8 @@ class ExpiryPolicyTest {
         assertEquals(setOf("evt-grey-1", "evt-grey-2"), state.retainedExpiredEvents.map { it.id }.toSet())
 
         // Dismiss evt-grey-1 via bridge-equivalent local removal.
-        var signCalls = 0
-        var networkCalls = 0
         val removed = state.dismissExpiredEvent("evt-grey-1", nowEpochMs = tAfterExpiry)
         assertTrue(removed)
-        assertEquals(0, signCalls)
-        assertEquals(0, networkCalls)
         assertEquals(listOf("evt-grey-2"), state.retainedExpiredEvents.map { it.id })
         assertTrue(state.isKnownExpired("evt-grey-1"))
 
@@ -653,6 +649,53 @@ class ExpiryPolicyTest {
         val tAfter24h = tAllExpired + ExpiryPolicy.RETENTION_MS
         val evicted = state.pruneRetainedExpired(nowEpochMs = tAfter24h)
         assertEquals(ExpiryPolicy.MAX_RETAINED_EXPIRED - 1, evicted)
+        assertTrue(state.retainedExpiredEvents.isEmpty())
+    }
+
+    @Test
+    fun dismissExpiredSurvivesInstanceChangeAndCursorRegression() {
+        val endpoint = "https://gate.example.com"
+        val t0 = Instant.parse("2026-12-26T12:00:00Z").toEpochMilli()
+        val tAfterExpiry = Instant.parse("2026-12-26T12:10:00Z").toEpochMilli()
+        val state = LiveFeedState()
+        val epoch = state.resetFor(endpoint, initialInstanceId = "inst-1")
+
+        val expired = makeEvent("evt-grey-reg", "2026-12-26T12:05:00Z", cursor = 10L)
+        state.mergeIfActive(endpoint, epoch, isDemoMode = false, incoming = listOf(expired), nowEpochMs = t0)
+        state.pruneExpired(nowEpochMs = tAfterExpiry)
+        assertEquals(listOf("evt-grey-reg"), state.retainedExpiredEvents.map { it.id })
+
+        assertTrue(state.dismissExpiredEvent("evt-grey-reg", nowEpochMs = tAfterExpiry))
+        assertTrue(state.retainedExpiredEvents.isEmpty())
+        assertTrue(state.isKnownExpired("evt-grey-reg"))
+
+        // Server restarts with new instance_id and regressed cursor (clears decidedIds).
+        val freshFromNewInstance = makeEvent("evt-new-inst2", "2026-12-26T13:00:00Z", cursor = 1L)
+        val replayedAsPending = makeEvent("evt-grey-reg", "2026-12-26T13:00:00Z", cursor = 2L)
+        var regressed = false
+        state.reconcileSnapshotIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = listOf(freshFromNewInstance, replayedAsPending),
+            latestCursor = 2L,
+            instanceId = "inst-2",
+            nowEpochMs = tAfterExpiry,
+            onCursorRegressed = { regressed = true }
+        )
+        assertTrue("Expected regression signal on instance change", regressed)
+        assertEquals(listOf("evt-new-inst2"), state.currentEvents.map { it.id })
+        assertTrue("Dismissed expired event must not resurrect after instance change", state.retainedExpiredEvents.isEmpty())
+
+        // Subsequent mergeIfActive with the same dismissed ID must also ignore it.
+        state.mergeIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            incoming = listOf(replayedAsPending, replayedAsPending.copy(status = EventStatus.EXPIRED)),
+            nowEpochMs = tAfterExpiry
+        )
+        assertEquals(listOf("evt-new-inst2"), state.currentEvents.map { it.id })
         assertTrue(state.retainedExpiredEvents.isEmpty())
     }
 }

@@ -476,11 +476,21 @@
     margin-top: 10px;
   }
   .expired-section-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.03em;
     color: #9ca3af;
     margin: 0 2px 6px 2px;
+  }
+  .expired-section-hint {
+    font-size: 11px;
+    font-weight: 500;
+    color: #9ca3af;
+    opacity: 0.85;
   }
   .btn-reject:disabled {
     background: #374151;
@@ -509,6 +519,7 @@
     'zh-Hant': {
       expired: '此請求已過期',
       expiredLabel: '已過期',
+      expiredSwipeHint: '左右滑動移除',
       riskRed: '🔴 紅色鎖定',
       riskOrange: '🟠 橘色警示',
       riskNone: '🟢 無命中',
@@ -555,6 +566,7 @@
     'en': {
       expired: 'This request has expired',
       expiredLabel: 'Expired',
+      expiredSwipeHint: 'Swipe left or right to dismiss',
       riskRed: '🔴 Locked (Red)',
       riskOrange: '🟠 Infra Warning',
       riskNone: '🟢 No Hits',
@@ -1104,11 +1116,16 @@
       axisLocked = null;
       isDragging = true;
       activePointerId = pointerId ?? null;
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerCancel);
     }
 
     function onMove(x, y, preventDefaultFn) {
       if (!isDragging) return;
       if (!cardEl.isConnected) {
+        isDragging = false;
+        activePointerId = null;
         cleanup();
         return;
       }
@@ -1121,6 +1138,8 @@
           cardEl.classList.add('dragging');
         } else if (Math.abs(deltaY) > 10) {
           isDragging = false;
+          activePointerId = null;
+          cleanup();
           resetVisuals();
           return;
         } else {
@@ -1137,14 +1156,12 @@
     }
 
     function onEnd() {
+      cleanup();
       if (!isDragging) return;
       isDragging = false;
       activePointerId = null;
 
-      if (!cardEl.isConnected) {
-        cleanup();
-        return;
-      }
+      if (!cardEl.isConnected) return;
 
       if (axisLocked !== 'x') {
         resetVisuals();
@@ -1157,7 +1174,6 @@
         cardEl.classList.remove('dragging');
         cardEl.style.transform = `translate3d(${direction * 125}%, 0, 0) rotate(${direction * 14}deg)`;
         cardEl.style.opacity = '0';
-        cleanup();
         setTimeout(() => {
           state.expiredCards = state.expiredCards.filter((ev) => ev.id !== eventId);
           sendDismissExpired(eventId);
@@ -1172,6 +1188,8 @@
 
     function onPointerMove(e) {
       if (!cardEl.isConnected) {
+        isDragging = false;
+        activePointerId = null;
         cleanup();
         return;
       }
@@ -1181,6 +1199,8 @@
 
     function onPointerUp(e) {
       if (!cardEl.isConnected) {
+        isDragging = false;
+        activePointerId = null;
         cleanup();
         return;
       }
@@ -1190,6 +1210,8 @@
 
     function onPointerCancel() {
       if (!cardEl.isConnected) {
+        isDragging = false;
+        activePointerId = null;
         cleanup();
         return;
       }
@@ -1200,9 +1222,6 @@
       if (activePointerId !== null) return;
       onStart(e.clientX, e.clientY, e.target, e.pointerId);
     });
-    window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', onPointerUp);
-    window.addEventListener('pointercancel', onPointerCancel);
   }
 
   function render() {
@@ -1238,7 +1257,10 @@
       const expiredHtml = state.expiredCards.map((ev) => renderCard(ev, '', true)).join('');
       html += `
         <section class="expired-section" aria-label="${escapeHtml(t.expiredLabel)}">
-          <div class="expired-section-heading">${escapeHtml(t.expiredLabel)} (${state.expiredCards.length})</div>
+          <div class="expired-section-heading">
+            <span>${escapeHtml(t.expiredLabel)} (${state.expiredCards.length})</span>
+            <span class="expired-section-hint">${escapeHtml(t.expiredSwipeHint)}</span>
+          </div>
           ${expiredHtml}
         </section>
       `;

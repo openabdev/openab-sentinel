@@ -191,7 +191,7 @@ class LiveFeedState {
                 }
                 onCursorAdvanced(evt.cursor)
             }
-            if (evt.id in decidedIds || isRetainedExpired(evt.id)) {
+            if (evt.id in decidedIds || evt.id in expiredEventIds || isRetainedExpired(evt.id)) {
                 events.removeAll { it.id == evt.id }
                 eventLiveSeq.remove(evt.id)
                 return@forEach
@@ -251,7 +251,7 @@ class LiveFeedState {
         var postSnapshotLiveMax = 0L
         events.forEach { existing ->
             val seq = eventLiveSeq[existing.id] ?: -1L
-            if (existing.id !in decidedIds && seq > snapshotStartSeq && existing.cursor > postSnapshotLiveMax) {
+            if (existing.id !in decidedIds && existing.id !in expiredEventIds && seq > snapshotStartSeq && existing.cursor > postSnapshotLiveMax) {
                 postSnapshotLiveMax = existing.cursor
             }
         }
@@ -273,7 +273,7 @@ class LiveFeedState {
             if (evt.cursor > snapshotMax) {
                 snapshotMax = evt.cursor
             }
-            if (evt.id in decidedIds || isRetainedExpired(evt.id)) {
+            if (evt.id in decidedIds || evt.id in expiredEventIds || isRetainedExpired(evt.id)) {
                 return@forEach
             }
             if (evt.status == EventStatus.PENDING && !evt.isExpired(nowEpochMs)) {
@@ -292,7 +292,7 @@ class LiveFeedState {
         // before the 1s prune tick ran (B11 F3).
         val snapshotIds = snapshot.mapTo(mutableSetOf()) { it.id }
         events.toList().forEach { existing ->
-            if (existing.id !in snapshotIds && existing.id !in decidedIds && existing.isExpired(nowEpochMs)) {
+            if (existing.id !in snapshotIds && existing.id !in decidedIds && existing.id !in expiredEventIds && existing.isExpired(nowEpochMs)) {
                 decidedIds.add(existing.id)
                 expiredEventIds.add(existing.id)
                 retainExpired(existing, nowEpochMs)
@@ -303,7 +303,7 @@ class LiveFeedState {
         val preservedLiveIds = mutableSetOf<String>()
         events.forEach { existing ->
             val seq = eventLiveSeq[existing.id] ?: -1L
-            if (existing.id !in decidedIds && !isRetainedExpired(existing.id) && seq > snapshotStartSeq && !existing.isExpired(nowEpochMs)) {
+            if (existing.id !in decidedIds && existing.id !in expiredEventIds && !isRetainedExpired(existing.id) && seq > snapshotStartSeq && !existing.isExpired(nowEpochMs)) {
                 reconciled[existing.id] = existing
                 preservedLiveIds.add(existing.id)
                 if (existing.cursor > postSnapshotLiveMax) {

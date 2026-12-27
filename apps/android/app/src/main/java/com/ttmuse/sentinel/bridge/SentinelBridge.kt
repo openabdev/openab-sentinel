@@ -176,8 +176,8 @@ class SentinelBridge(
         }
 
         /**
-         * Compatibility shim forwarding the exact 2 iOS-style `webkit.messageHandlers` calls
-         * to Android's strictly allowlisted JS interface.
+         * Compatibility shim forwarding the exact 3 `webkit.messageHandlers` calls
+         * (`signDecision`, `openEvent`, `dismissExpired`) to Android's strictly allowlisted JS interface.
          */
         fun webkitBridgeShimJavaScript(): String = """
             (function() {

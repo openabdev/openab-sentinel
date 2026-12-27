@@ -1020,13 +1020,12 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     override fun onDismissExpired(request: DismissExpiredBridgeRequest) {
         runOnUiThread {
-            if (!store.demoModeEnabled) {
-                if (liveFeedState.dismissExpiredEvent(request.eventId)) {
-                    ApprovalNotifier.cancelNotification(this, request.eventId)
-                }
+            if (store.demoModeEnabled) return@runOnUiThread
+            if (liveFeedState.dismissExpiredEvent(request.eventId)) {
+                ApprovalNotifier.cancelNotification(this, request.eventId)
+                pushStateToWebView()
+                ensureExpiryTicker()
             }
-            pushStateToWebView()
-            ensureExpiryTicker()
         }
     }
 
