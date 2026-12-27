@@ -1464,10 +1464,15 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         }
     }
 
-    private fun isLocalSimulatedEvent(eventId: String): Boolean =
-        !store.demoModeEnabled && liveSimulatedEvents.any { it.id == eventId }
+    private fun isLocalSimulatedEvent(event: GateEvent): Boolean =
+        !store.demoModeEnabled && event.isLocalSimulated
 
-    private fun discardExpiredLocally(eventId: String, fallbackEvent: GateEvent? = null, showToast: Boolean = true) {
+    private fun discardExpiredLocally(
+        eventId: String,
+        fallbackEvent: GateEvent? = null,
+        showToast: Boolean = true,
+        refreshHistory: Boolean = false
+    ) {
         val target = DrawerNavigationState.discardExpiredEvent(
             eventId = eventId,
             isDemoMode = store.demoModeEnabled,
@@ -1477,6 +1482,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         )
         if (target == ExpiredDiscardTarget.LIVE) {
             ApprovalNotifier.cancelNotification(this, eventId)
+        }
+        if (refreshHistory) {
+            renderDecisionHistory()
         }
         pushStateToWebView()
         ensureExpiryTicker()
@@ -1661,7 +1669,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             if (ExpiryPolicy.checkAuthoritativePending(
                     eventId = event.id,
                     pendingEvents = currentEvents(),
-                    isKnownExpired = !store.demoModeEnabled && !isLocalSimulatedEvent(event.id) && liveFeedState.isKnownExpired(event.id)
+                    isKnownExpired = !store.demoModeEnabled && !isLocalSimulatedEvent(event) && liveFeedState.isKnownExpired(event.id)
                 ) == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED
             ) {
                 discardExpiredLocally(event.id, fallbackEvent = event)
@@ -1685,7 +1693,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             EventDetailDialog.show(
                 context = this,
                 event = event,
-                isDemo = store.demoModeEnabled || isLocalSimulatedEvent(event.id),
+                isDemo = store.demoModeEnabled || isLocalSimulatedEvent(event),
                 language = store.appLanguage,
                 palette = currentPalette(),
                 isDark = currentIsDark(),
@@ -1759,8 +1767,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         decision: DecisionKind,
         ownerPresenceVerified: Boolean
     ) {
-        if (!store.demoModeEnabled && isLocalSimulatedEvent(event.id)) {
-            liveSimulatedEvents.removeAll { it.id == event.id }
+        if (isLocalSimulatedEvent(event)) {
+            liveSimulatedEvents.removeAll { it.id == event.id && it.isLocalSimulated }
             if (drawerState.selectedDestination == DrawerDestination.HISTORY) {
                 renderDecisionHistory()
             }
@@ -1838,13 +1846,12 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             Toast.makeText(this@MainActivity, e.message, Toast.LENGTH_LONG).show()
         } catch (e: Exception) {
             if (ExpiryPolicy.isExpiredHttpError(e)) {
-                liveFeedState.discardExpiredEvent(event.id, fallbackEvent = event)
-                ApprovalNotifier.cancelNotification(this@MainActivity, event.id)
-                if (drawerState.selectedDestination == DrawerDestination.HISTORY) {
-                    renderDecisionHistory()
-                }
-                pushStateToWebView()
-                ensureExpiryTicker()
+                discardExpiredLocally(
+                    eventId = event.id,
+                    fallbackEvent = event,
+                    showToast = false,
+                    refreshHistory = drawerState.selectedDestination == DrawerDestination.HISTORY
+                )
                 Toast.makeText(this@MainActivity, lctx().getString(R.string.detail_expired_banner), Toast.LENGTH_LONG).show()
             } else {
                 pushStateToWebView()

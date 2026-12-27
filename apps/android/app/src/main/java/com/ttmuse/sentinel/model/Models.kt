@@ -182,6 +182,18 @@ data class DecodedPayload(
     }
 }
 
+/**
+ * Explicit origin marker for a [GateEvent] so ownership checks are structural
+ * rather than inferred from ID membership or naming conventions (#339).
+ */
+enum class EventSource {
+    /** Real event received from the Gate server feed. */
+    LIVE,
+
+    /** Locally synthesized demo / simulated event (never persisted in LiveFeedState). */
+    LOCAL_SIMULATED
+}
+
 data class GateEvent(
     val id: String,
     val cursor: Long = 0L,
@@ -198,8 +210,12 @@ data class GateEvent(
     val visibility: String? = null,
     val rawAction: String? = null,
     val githubLogin: String? = null,
-    val payload: DecodedPayload? = null
+    val payload: DecodedPayload? = null,
+    val source: EventSource = EventSource.LIVE
 ) {
+    val isLocalSimulated: Boolean
+        get() = source == EventSource.LOCAL_SIMULATED
+
     val canSwipeApprove: Boolean
         get() = risk != RiskLevel.RED
 
