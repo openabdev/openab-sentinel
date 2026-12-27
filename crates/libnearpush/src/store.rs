@@ -1945,6 +1945,8 @@ impl GateStore {
             return false;
         }
         event.status = EventStatus::Approved;
+        // Hold-only retention (#274): clear decoded payload immediately on autopilot decision.
+        event.payload = None;
         let marker = status_marker.trim();
         if !marker.is_empty() && !event.title.contains(marker) {
             if event.title.trim().is_empty() {
@@ -3913,9 +3915,33 @@ mod tests {
         already_expired.payload = Some(sample_payload("stale payload"));
         let already_expired_id = insert_raw_event(&store, already_expired);
 
+        let mut exact_expiry = make_event(
+            "ev_exact_expiry",
+            &format_rfc3339(now),
+            EventStatus::Pending,
+        );
+        exact_expiry.payload = Some(sample_payload("exact boundary body"));
+        let exact_expiry_id = insert_raw_event(&store, exact_expiry);
+
+        store.record_audit(
+            now,
+            "test.event",
+            Some("owner.example.ts.net"),
+            Some("dev_test"),
+            Some(&expired_id),
+            None,
+            "recorded",
+            None,
+        );
+        let audit_before = store.audit_log();
+        assert_eq!(audit_before.len(), 1);
+
         // Run sweep WITHOUT reading any event first.
         let purged = store.sweep_expired_payloads_at(now);
         assert_eq!(purged, 2);
+
+        // (0) Audit log is completely untouched by the sweep (AC3).
+        assert_eq!(store.audit_log(), audit_before);
 
         // (1) Inspect raw store state directly: expired unread event is purged.
         {
@@ -3938,6 +3964,18 @@ mod tests {
             assert_eq!(
                 held_raw.payload.as_ref().and_then(|p| p.preview.as_deref()),
                 Some("active hold body")
+            );
+
+            // (2b) Exact expiry boundary (`now == expiry`) keeps status and payload.
+            let exact_cursor = guard.event_cursors[&exact_expiry_id];
+            let exact_raw = &guard.events[&exact_cursor];
+            assert_eq!(exact_raw.status, EventStatus::Pending);
+            assert_eq!(
+                exact_raw
+                    .payload
+                    .as_ref()
+                    .and_then(|p| p.preview.as_deref()),
+                Some("exact boundary body")
             );
         }
 
@@ -3994,6 +4032,70 @@ mod tests {
         assert!(
             purged,
             "background sweep must purge expired payload proactively"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_expiry_sweep_exits_after_store_drop() {
+        let store = GateStore::new(GateConfig::new("sentinel.example.ts.net", "Sentinel Test"));
+        let weak = Arc::downgrade(&store.inner);
+        let handle = store.spawn_expiry_sweep(std::time::Duration::from_millis(15));
+
+        drop(store);
+        assert!(
+            weak.upgrade().is_none(),
+            "sweep task must not keep GateStore alive"
+        );
+
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+        assert!(
+            matches!(joined, Ok(Ok(()))),
+            "sweep task should exit cleanly once store is dropped: {joined:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_autopilot_event_clears_payload() {
+        let store = GateStore::new(GateConfig::new("sentinel.example.ts.net", "Sentinel Test"));
+        let now = OffsetDateTime::now_utc();
+        let mut rx = store.subscribe();
+
+        let mut pending = make_event(
+            "ev_autopilot_resolve",
+            &format_rfc3339(now + Duration::minutes(5)),
+            EventStatus::Pending,
+        );
+        pending.payload = Some(sample_payload("autopilot secret body"));
+        let id = insert_raw_event(&store, pending);
+
+        assert!(store.resolve_autopilot_event(&id, "已由 autopilot 放行"));
+
+        // Raw store state has payload cleared.
+        {
+            let guard = store.inner.read().expect("store lock poisoned");
+            let cursor = guard.event_cursors[&id];
+            let raw = &guard.events[&cursor];
+            assert_eq!(raw.status, EventStatus::Approved);
+            assert!(
+                raw.payload.is_none(),
+                "autopilot approval must clear decoded payload"
+            );
+        }
+
+        // Broadcast update also omits payload.
+        let broadcasted = rx.try_recv().expect("autopilot resolve broadcasts event");
+        assert_eq!(broadcasted.id, id);
+        assert_eq!(broadcasted.status, EventStatus::Approved);
+        assert!(broadcasted.payload.is_none());
+
+        // Replay / wire JSON omits payload.
+        let replayed = store.get_event(&id, now).expect("event retrievable");
+        assert_eq!(replayed.status, EventStatus::Approved);
+        assert!(replayed.payload.is_none());
+        let json = serde_json::to_value(&replayed).expect("serialize approved event");
+        assert!(
+            json.get("payload").is_none(),
+            "autopilot-approved event must omit payload on wire: {json}"
         );
     }
 }
