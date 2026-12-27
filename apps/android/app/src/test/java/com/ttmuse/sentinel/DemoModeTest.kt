@@ -263,4 +263,40 @@ class DemoModeTest {
         assertFalse(DemoNotifier.shouldVibrate(android.media.AudioManager.RINGER_MODE_NORMAL, android.media.AudioManager.MODE_IN_CALL))
         assertFalse(DemoNotifier.shouldVibrate(android.media.AudioManager.RINGER_MODE_NORMAL, android.media.AudioManager.MODE_IN_COMMUNICATION))
     }
+
+    @Test
+    fun avgMinutesPerRequestMatchesIosRoundingForAllSupportedRates() {
+        val expected = mapOf(
+            1 to 60,
+            2 to 30,
+            3 to 20,
+            4 to 15,
+            5 to 12,
+            6 to 10,
+            7 to 9,
+            8 to 8,
+            9 to 7,
+            10 to 6,
+            11 to 5,
+            12 to 5,
+            13 to 5,
+            14 to 4,
+            15 to 4,
+            16 to 4,
+            17 to 4,
+            18 to 3,
+            19 to 3,
+            20 to 3
+        )
+        for (rate in 1..20) {
+            assertEquals(
+                "Mismatch for rate=$rate/hr",
+                expected.getValue(rate),
+                DemoEventGenerator.avgMinutesPerRequest(rate)
+            )
+        }
+        // Out-of-range inputs are clamped to 1..20
+        assertEquals(60, DemoEventGenerator.avgMinutesPerRequest(0))
+        assertEquals(3, DemoEventGenerator.avgMinutesPerRequest(99))
+    }
 }
