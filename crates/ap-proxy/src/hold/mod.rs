@@ -247,10 +247,17 @@ impl Table {
             .flat_map(|vs| vs.iter().map(String::as_str))
             .filter(|vid| g.pending.contains_key(*vid))
             .collect();
-        let pledged_own = pledged
+        // For `pledged_own`, only subtract live victims whose pledging reservation ALSO belongs
+        // to `identity`. Cross-identity pledges offset `total`, never `identity`'s per-identity
+        // cap, so another identity's reserve cannot let `identity` bypass `max_per_identity`.
+        let pledged_own = g
+            .reserved_victims
             .iter()
-            .filter(|vid| g.pending.get(**vid).is_some_and(|e| e.identity == identity))
-            .count();
+            .filter(|(rid, _)| g.reserved.get(*rid).is_some_and(|i| i == identity))
+            .flat_map(|(_, vs)| vs.iter().map(String::as_str))
+            .filter(|vid| g.pending.get(*vid).is_some_and(|e| e.identity == identity))
+            .collect::<HashSet<&str>>()
+            .len();
         let pledged_total = pledged.len();
 
         let raw_own = g

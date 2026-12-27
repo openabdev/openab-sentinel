@@ -1443,3 +1443,47 @@ async fn free_slot_reservation_commits_after_another_reserve_pledges() {
     assert_eq!(t.state(&h1.id), Some(State::Pending));
     assert_eq!(t.state(&h2.id), Some(State::Pending));
 }
+
+#[tokio::test]
+async fn cross_identity_pledge_does_not_bypass_per_identity_cap() {
+    // B5 R4 5-step counterexample: max_total = 3, max_per_identity = 1.
+    // 1. alice holds o1 (Orange).
+    // 2. carol's Red reserve pledges alice's o1 under the total cap.
+    // 3. alice attempts to reserve a 2nd Orange hold while r_carol holds the pledge.
+    // -> MUST be refused with Code::IdentityCap (cross-identity pledge must not lower alice's own count).
+    let t = table(3, 1, 60);
+    let alice_o1 = held(
+        &t,
+        "alice",
+        req_with_risk("a", "o1", libnearpush::RiskLevel::Orange),
+    );
+    let bob_r1 = held(
+        &t,
+        "bob",
+        req_with_risk("b", "r1", libnearpush::RiskLevel::Red),
+    );
+    let carol_r1 = held(
+        &t,
+        "carol",
+        req_with_risk("c", "r1", libnearpush::RiskLevel::Red),
+    );
+    let r_carol = t
+        .reserve(
+            "dave",
+            req_with_risk("d", "r1", libnearpush::RiskLevel::Red),
+        )
+        .expect("dave's Red reserve pledges alice's o1 under total cap");
+    // While dave's reservation holds the pledge on alice's o1, alice MUST still be at cap=1.
+    let err = t
+        .reserve(
+            "alice",
+            req_with_risk("a", "o2", libnearpush::RiskLevel::Orange),
+        )
+        .unwrap_err();
+    assert_eq!(err, Code::IdentityCap);
+    // Drop dave's reservation: alice's o1 survives untouched alongside bob and carol.
+    drop(r_carol);
+    assert_eq!(t.state(&alice_o1.id), Some(State::Pending));
+    assert_eq!(t.state(&bob_r1.id), Some(State::Pending));
+    assert_eq!(t.state(&carol_r1.id), Some(State::Pending));
+}
