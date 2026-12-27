@@ -740,15 +740,13 @@ fn sanitize_multiline_plain_text(input: &str, max_chars: usize) -> (String, bool
             }
         });
     let mut out = String::new();
-    let mut count = 0usize;
     let mut truncated = false;
-    for ch in cleaned {
+    for (count, ch) in cleaned.enumerate() {
         if count >= max_chars {
             truncated = true;
             break;
         }
         out.push(ch);
-        count += 1;
     }
     if truncated {
         let trimmed = out.trim_end();
@@ -918,8 +916,10 @@ pub fn decode_request_payload(
             ("DELETE", ["issues", _, "labels", name]) => {
                 let decoded_name = sanitize_single_line(&percent_decode_utf8(name), MAX_REF_CHARS);
                 if !decoded_name.is_empty() {
-                    let preview =
-                        Some(sanitize_single_line(&decoded_name, MAX_PAYLOAD_PREVIEW_CHARS));
+                    let preview = Some(sanitize_single_line(
+                        &decoded_name,
+                        MAX_PAYLOAD_PREVIEW_CHARS,
+                    ));
                     return Some(DecodedPayload {
                         kind: "labels".to_string(),
                         preview,
@@ -939,8 +939,7 @@ pub fn decode_request_payload(
                 {
                     let clean = sanitize_single_line(name, MAX_REF_CHARS);
                     if !clean.is_empty() {
-                        let preview =
-                            Some(sanitize_single_line(&clean, MAX_PAYLOAD_PREVIEW_CHARS));
+                        let preview = Some(sanitize_single_line(&clean, MAX_PAYLOAD_PREVIEW_CHARS));
                         return Some(DecodedPayload {
                             kind: "labels".to_string(),
                             preview,
@@ -961,12 +960,10 @@ pub fn decode_request_payload(
                 let mut truncated = false;
                 let mut preview = None;
 
-                let pr_title = enriched_title
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| {
-                        obj.and_then(|o| o.get("commit_title"))
-                            .and_then(|v| v.as_str())
-                    });
+                let pr_title = enriched_title.filter(|s| !s.trim().is_empty()).or_else(|| {
+                    obj.and_then(|o| o.get("commit_title"))
+                        .and_then(|v| v.as_str())
+                });
                 if let Some(t) = pr_title {
                     let s = sanitize_single_line(t, MAX_PAYLOAD_PREVIEW_CHARS);
                     if !s.is_empty() {
@@ -2229,7 +2226,10 @@ mod tests {
         assert_eq!(p.kind, "patch_edit");
         assert_eq!(p.preview.as_deref(), Some("Updated title"));
         let labels: Vec<&str> = p.fields.iter().map(|f| f.label.as_str()).collect();
-        assert_eq!(labels, vec!["Title", "State", "Labels", "Assignees", "Body"]);
+        assert_eq!(
+            labels,
+            vec!["Title", "State", "Labels", "Assignees", "Body"]
+        );
         assert_eq!(p.fields[1].value, "closed");
         assert_eq!(p.fields[2].value, "done");
         assert_eq!(p.fields[3].value, "alice, bob");
@@ -2258,7 +2258,10 @@ mod tests {
 
     #[test]
     fn truncates_utf8_safely_and_strips_bidi_format_chars() {
-        let long_cjk = format!("中文測試\u{202E}🚀{}", "字".repeat(MAX_PAYLOAD_FIELD_CHARS + 25));
+        let long_cjk = format!(
+            "中文測試\u{202E}🚀{}",
+            "字".repeat(MAX_PAYLOAD_FIELD_CHARS + 25)
+        );
         let (clean, was_truncated) =
             sanitize_multiline_plain_text(&long_cjk, MAX_PAYLOAD_FIELD_CHARS);
         assert!(was_truncated);
