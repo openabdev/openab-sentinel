@@ -559,11 +559,16 @@ async fn handle_ws(
     // Atomic subscribe + catch-up snapshot under the same store lock.
     let (mut rx, backlog, _snapshot_max) =
         store.subscribe_and_snapshot(since, None, OffsetDateTime::now_utc());
+    #[derive(PartialEq, Eq)]
+    struct SentDisplayMeta {
+        title: String,
+        visibility: Option<String>,
+        github_login: Option<String>,
+        autopilot_deadline_at: Option<String>,
+    }
+
     let mut last_sent_cursor = since.unwrap_or(0);
-    let mut sent_display_meta: HashMap<
-        u64,
-        (String, Option<String>, Option<String>, Option<String>),
-    > = HashMap::new();
+    let mut sent_display_meta: HashMap<u64, SentDisplayMeta> = HashMap::new();
 
     for event in backlog {
         let localized = store.localize_event(event, locale);
@@ -577,12 +582,12 @@ async fn handle_ws(
             if localized.status == EventStatus::Pending {
                 sent_display_meta.insert(
                     localized.cursor,
-                    (
-                        localized.title.clone(),
-                        localized.visibility.clone(),
-                        localized.github_login.clone(),
-                        localized.autopilot_deadline_at.clone(),
-                    ),
+                    SentDisplayMeta {
+                        title: localized.title.clone(),
+                        visibility: localized.visibility.clone(),
+                        github_login: localized.github_login.clone(),
+                        autopilot_deadline_at: localized.autopilot_deadline_at.clone(),
+                    },
                 );
             }
         }
@@ -666,12 +671,12 @@ async fn handle_ws(
                         if event.status != EventStatus::Pending {
                             sent_display_meta.remove(&event.cursor);
                         }
-                        let meta = (
-                            event.title.clone(),
-                            event.visibility.clone(),
-                            event.github_login.clone(),
-                            event.autopilot_deadline_at.clone(),
-                        );
+                        let meta = SentDisplayMeta {
+                            title: event.title.clone(),
+                            visibility: event.visibility.clone(),
+                            github_login: event.github_login.clone(),
+                            autopilot_deadline_at: event.autopilot_deadline_at.clone(),
+                        };
                         let is_display_update = event.cursor <= last_sent_cursor
                             && event.status == EventStatus::Pending
                             && sent_display_meta
