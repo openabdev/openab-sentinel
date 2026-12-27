@@ -1667,14 +1667,16 @@ async fn ws_handshake_recognizes_persisted_device_after_restart_and_rejects_unkn
     revoked_task.abort();
 }
 
-#[tokio::test]
-async fn passkey_ws_requires_fresh_session_after_restart_no_downgrade() {
+async fn assert_passkey_ws_requires_fresh_session_after_restart(
+    label: &str,
+    require_passkey_session: bool,
+) {
     use tokio::net::TcpListener;
     use tokio_tungstenite::connect_async;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::Error as WsError;
 
-    let tmp = TempDir::new("passkey-ws-restart");
+    let tmp = TempDir::new(label);
     let store_path = tmp.path.join("devices.json");
     let dev_key = TestKey::generate();
     let passkey = TestKey::generate();
@@ -1686,7 +1688,7 @@ async fn passkey_ws_requires_fresh_session_after_restart_no_downgrade() {
 
     let passkey_config = || {
         let mut cfg = gate_config();
-        cfg.require_passkey_session = true;
+        cfg.require_passkey_session = require_passkey_session;
         cfg
     };
 
@@ -1839,4 +1841,16 @@ async fn passkey_ws_requires_fresh_session_after_restart_no_downgrade() {
     assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
     let _ = ws.close(None).await;
     task.abort();
+}
+
+#[tokio::test]
+async fn passkey_ws_requires_fresh_session_after_restart_no_downgrade() {
+    assert_passkey_ws_requires_fresh_session_after_restart("passkey-ws-restart-req-true", true)
+        .await;
+}
+
+#[tokio::test]
+async fn passkey_ws_requires_fresh_session_after_restart_when_global_flag_false() {
+    assert_passkey_ws_requires_fresh_session_after_restart("passkey-ws-restart-req-false", false)
+        .await;
 }

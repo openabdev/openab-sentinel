@@ -2073,7 +2073,8 @@ final class WebSocketParityTests: XCTestCase {
 
         // 1. Initial pairing succeeds with real PairingClient + SoftwareDeviceKeyStore.
         await appState.pairDevice()
-        XCTAssertNotNil(appState.activePairedDeviceId)
+        let firstDeviceId = appState.activePairedDeviceId
+        XCTAssertNotNil(firstDeviceId)
         let firstKeyId = realKeyStore.peekExistingKeyInfo()?.keyID
         XCTAssertNotNil(firstKeyId)
         XCTAssertEqual(MockPairingURLProtocol.pairedRequests.count, 1)
@@ -2091,22 +2092,37 @@ final class WebSocketParityTests: XCTestCase {
         await Task.yield()
         await Task.yield()
 
-        // Stale pairing AND dead local key cleared; endpoint preserved.
+        // Stale pairing cleared; endpoint AND local device key preserved (non-destructive).
         XCTAssertNil(appState.activePairedDeviceId)
         XCTAssertEqual(appState.pairingState, .unpaired)
-        XCTAssertNil(realKeyStore.peekExistingKeyInfo())
+        XCTAssertEqual(realKeyStore.peekExistingKeyInfo()?.keyID, firstKeyId)
         XCTAssertFalse(appState.isAuthenticated)
         XCTAssertEqual(appState.endpoint, sampleEndpoint)
         XCTAssertTrue(appState.hasSavedEndpoint)
         XCTAssertNil(appState.eventSocket)
 
-        // 3. One-tap re-pair with the REAL PairingClient succeeds without hitting keyAlreadyEnrolled.
-        await appState.pairDevice()
+        // Restarting the app before tapping "重新配對" must stay in .unpaired repair state,
+        // not misclassify the preserved key as an orphan cleanup key.
+        let relaunchedState = AppState(
+            pairingClient: realPairingClient,
+            passkeySessionStore: InMemoryPasskeySessionStore(),
+            keyStore: realKeyStore,
+            gateClient: StubGateClient(),
+            apnsService: NoopAPNsService(),
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+        XCTAssertEqual(relaunchedState.pairingState, .unpaired)
+        XCTAssertFalse(relaunchedState.needsLocalCleanup)
+        XCTAssertEqual(realKeyStore.peekExistingKeyInfo()?.keyID, firstKeyId)
+
+        // 3. One-tap re-pair with the REAL PairingClient reuses the existing key without keyAlreadyEnrolled.
+        await relaunchedState.pairDevice()
         XCTAssertEqual(MockPairingURLProtocol.pairedRequests.count, 2)
         XCTAssertTrue(MockPairingURLProtocol.pairedRequests[1].hasPrefix("\(sampleEndpoint)|"))
-        XCTAssertNotNil(appState.activePairedDeviceId)
+        XCTAssertNotNil(relaunchedState.activePairedDeviceId)
+        XCTAssertNotEqual(relaunchedState.activePairedDeviceId, firstDeviceId)
         let secondKeyId = realKeyStore.peekExistingKeyInfo()?.keyID
-        XCTAssertNotNil(secondKeyId)
-        XCTAssertNotEqual(secondKeyId, firstKeyId)
+        XCTAssertEqual(secondKeyId, firstKeyId)
     }
 }

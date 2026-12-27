@@ -233,6 +233,15 @@ protocol PairingClientProtocol {
         apnsEnvironment: String?
     ) async throws -> PairingResult
 
+    /// Re-pairs against `endpoint` while reusing the existing local device key non-destructively.
+    func repairExistingKey(
+        endpoint: String,
+        deviceName: String?,
+        passkeyCredentialId: String?,
+        apnsToken: String?,
+        apnsEnvironment: String?
+    ) async throws -> PairingResult
+
     func revokeDevice(endpoint: String, deviceId: String) async throws
 }
 
@@ -244,6 +253,35 @@ extension PairingClientProtocol {
             passkeyCredentialId: nil,
             apnsToken: nil,
             apnsEnvironment: nil
+        )
+    }
+
+    func repairExistingKey(
+        endpoint: String,
+        deviceName: String? = nil
+    ) async throws -> PairingResult {
+        try await repairExistingKey(
+            endpoint: endpoint,
+            deviceName: deviceName,
+            passkeyCredentialId: nil,
+            apnsToken: nil,
+            apnsEnvironment: nil
+        )
+    }
+
+    func repairExistingKey(
+        endpoint: String,
+        deviceName: String?,
+        passkeyCredentialId: String?,
+        apnsToken: String?,
+        apnsEnvironment: String?
+    ) async throws -> PairingResult {
+        try await pair(
+            endpoint: endpoint,
+            deviceName: deviceName,
+            passkeyCredentialId: passkeyCredentialId,
+            apnsToken: apnsToken,
+            apnsEnvironment: apnsEnvironment
         )
     }
 }
@@ -292,10 +330,46 @@ final class PairingClient: PairingClientProtocol {
         apnsToken: String? = nil,
         apnsEnvironment: String? = nil
     ) async throws -> PairingResult {
+        try await performPairing(
+            endpoint: endpoint,
+            deviceName: deviceName,
+            passkeyCredentialId: passkeyCredentialId,
+            apnsToken: apnsToken,
+            apnsEnvironment: apnsEnvironment,
+            reuseExistingKey: false
+        )
+    }
+
+    func repairExistingKey(
+        endpoint: String,
+        deviceName: String? = nil,
+        passkeyCredentialId: String? = nil,
+        apnsToken: String? = nil,
+        apnsEnvironment: String? = nil
+    ) async throws -> PairingResult {
+        try await performPairing(
+            endpoint: endpoint,
+            deviceName: deviceName,
+            passkeyCredentialId: passkeyCredentialId,
+            apnsToken: apnsToken,
+            apnsEnvironment: apnsEnvironment,
+            reuseExistingKey: true
+        )
+    }
+
+    private func performPairing(
+        endpoint: String,
+        deviceName: String?,
+        passkeyCredentialId: String?,
+        apnsToken: String?,
+        apnsEnvironment: String?,
+        reuseExistingKey: Bool
+    ) async throws -> PairingResult {
         let baseURL = try Self.validateBaseURL(endpoint)
 
         // R2-F3 / R3-F1: non-mutating probe so auto-enroll simulator stores never fail first pairing.
-        if let existingKey = keyStore.peekExistingKeyInfo() {
+        let existingKey = keyStore.peekExistingKeyInfo()
+        if !reuseExistingKey, let existingKey {
             throw PairingError.keyAlreadyEnrolled(existingKey.keyID)
         }
 
@@ -314,12 +388,20 @@ final class PairingClient: PairingClientProtocol {
         try requireNonEmpty("tailnet_identity", options.tailnetIdentity)
         try requireNonEmpty("expires_at", options.expiresAt)
 
-        // Step 2: Enroll device key (Secure Enclave on real device; injected store in simulator/tests).
+        // Step 2: Reuse the existing device key on non-destructive re-pair, or enroll a new key on fresh pairing.
         let deviceId = deviceIdGenerator()
         try requireNonEmpty("device_id", deviceId)
-        let keyInfo = try keyStore.enrollNewKey()
+        let keyInfo: DeviceKeyInfo
+        let enrolledNewKey: Bool
+        if reuseExistingKey, let existingKey {
+            keyInfo = existingKey
+            enrolledNewKey = false
+        } else {
+            keyInfo = try keyStore.enrollNewKey()
+            enrolledNewKey = true
+        }
 
-        // Roll back the newly enrolled, not-yet-accepted key if PoP signing or server complete fails.
+        // Roll back only a newly enrolled, not-yet-accepted key. Never delete a reused existing key.
         do {
             // Step 3: Build canonical sentinel-gate-pairing-v1 PoP preimage and sign (ASN.1 DER, Base64).
             let preimage = try PairingCanonicalPayload.buildPreimage(
@@ -382,7 +464,9 @@ final class PairingClient: PairingClientProtocol {
                 pairedAt: now()
             )
         } catch {
-            try? keyStore.deleteKey()
+            if enrolledNewKey {
+                try? keyStore.deleteKey()
+            }
             throw error
         }
     }
