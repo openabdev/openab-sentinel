@@ -112,6 +112,7 @@
     <string name="toast_language_updated">Language switched to English</string>
 
     <!-- Autopilot status summary (#321) -->
+    <string name="autopilot_mode_prefix">Mode: %1$s</string>
     <string name="autopilot_status_loading">Loading…</string>
     <string name="autopilot_status_unavailable">Unavailable</string>
     <string name="autopilot_status_unauthorized">Unauthorized (HTTP 401/403)</string>

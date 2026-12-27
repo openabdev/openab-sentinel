@@ -341,11 +341,7 @@ data class AutopilotUiState(
     }
 
     fun formatModeSummary(resolveString: ((Int) -> String)? = null): String = when {
-        status != null && status.overridden ->
-            "${status.mode.displayLabel} (gen ${status.policyGeneration} · in-memory override; disk: ${status.diskMode.displayLabel})"
-        status != null -> "${status.mode.displayLabel} (gen ${status.policyGeneration})"
-        isLoading -> resolveString?.invoke(R.string.autopilot_status_loading) ?: "Loading…"
-        else -> {
+        errorClass != null -> {
             val res = errorSummaryRes()
             resolveString?.invoke(res) ?: when (res) {
                 R.string.autopilot_status_unauthorized -> "Unauthorized (HTTP 401/403)"
@@ -354,6 +350,17 @@ data class AutopilotUiState(
                 else -> "Unavailable"
             }
         }
+        status != null && status.overridden ->
+            "${status.mode.displayLabel} (gen ${status.policyGeneration} · in-memory override; disk: ${status.diskMode.displayLabel})"
+        status != null -> "${status.mode.displayLabel} (gen ${status.policyGeneration})"
+        isLoading -> resolveString?.invoke(R.string.autopilot_status_loading) ?: "Loading…"
+        else -> resolveString?.invoke(R.string.autopilot_status_unavailable) ?: "Unavailable"
+    }
+
+    fun formatModeLine(resolveString: ((Int) -> String)? = null): String {
+        val summary = formatModeSummary(resolveString)
+        val template = resolveString?.invoke(R.string.autopilot_mode_prefix) ?: "Mode: %1\$s"
+        return String.format(java.util.Locale.ROOT, template, summary)
     }
 
     fun formatScopeSummary(): String {
@@ -768,7 +775,7 @@ object SettingsDialog {
         })
 
         val renderAutopilotState: (AutopilotUiState) -> Unit = { ap ->
-            autopilotModeText.text = "Mode: ${ap.formatModeSummary(lctx::getString)}"
+            autopilotModeText.text = ap.formatModeLine(lctx::getString)
             autopilotModeText.tag = ap.status?.mode
             autopilotScopeText.text = ap.formatScopeSummary()
             autopilotToggleBtn.text = when {

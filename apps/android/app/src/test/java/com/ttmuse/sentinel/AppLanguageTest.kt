@@ -84,6 +84,9 @@ class AppLanguageTest {
         assertEquals("原版燒餅", zhMap["icon_shaobing_name"])
         assertFalse(enMap["icon_pushou_name"]!!.any { it in '\u4e00'..'\u9fff' })
         assertFalse(enMap["icon_shaobing_name"]!!.any { it in '\u4e00'..'\u9fff' })
+        assertEquals("Mode: %1\$s", enMap["autopilot_mode_prefix"])
+        assertEquals("模式：%1\$s", zhMap["autopilot_mode_prefix"])
+        assertFalse(enMap["autopilot_mode_prefix"]!!.any { it in '\u4e00'..'\u9fff' })
     }
 
     @Test
