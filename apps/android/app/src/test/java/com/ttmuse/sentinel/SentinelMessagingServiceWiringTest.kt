@@ -14,43 +14,47 @@ class SentinelMessagingServiceWiringTest {
 
     @Test
     fun missingTypeFailsClosed() {
-        var notifyCalled = false
-        var foregroundCalled = false
-        var nonWakeupCalled = false
-
-        SentinelMessagingService.handleWakeupData(
-            data = mapOf("event_id" to "evt-1"),
-            isForeground = false,
-            nowEpochMs = nowMs,
-            onNotify = { _, _ -> notifyCalled = true },
-            onForegroundRefresh = { foregroundCalled = true },
-            onNonWakeup = { nonWakeupCalled = true }
-        )
-
-        assertFalse(notifyCalled)
-        assertFalse(foregroundCalled)
-        assertTrue(nonWakeupCalled)
-    }
-
-    @Test
-    fun unknownAndBlankTypeFailClosed() {
-        for (badType in listOf("", "   ", "approval_wakeup ", "other_event", "APPROVAL_WAKEUP")) {
+        for (isForeground in listOf(false, true)) {
             var notifyCalled = false
             var foregroundCalled = false
             var nonWakeupCalled = false
 
             SentinelMessagingService.handleWakeupData(
-                data = mapOf("type" to badType, "event_id" to "evt-1"),
-                isForeground = false,
+                data = mapOf("event_id" to "evt-1"),
+                isForeground = isForeground,
                 nowEpochMs = nowMs,
                 onNotify = { _, _ -> notifyCalled = true },
                 onForegroundRefresh = { foregroundCalled = true },
                 onNonWakeup = { nonWakeupCalled = true }
             )
 
-            assertFalse("Expected no notify for type=<$badType>", notifyCalled)
-            assertFalse("Expected no foreground refresh for type=<$badType>", foregroundCalled)
-            assertTrue("Expected onNonWakeup for type=<$badType>", nonWakeupCalled)
+            assertFalse("Expected no notify for isForeground=$isForeground", notifyCalled)
+            assertFalse("Expected no foreground refresh for isForeground=$isForeground", foregroundCalled)
+            assertTrue("Expected onNonWakeup for isForeground=$isForeground", nonWakeupCalled)
+        }
+    }
+
+    @Test
+    fun unknownAndBlankTypeFailClosed() {
+        for (isForeground in listOf(false, true)) {
+            for (badType in listOf("", "   ", "approval_wakeup ", "other_event", "APPROVAL_WAKEUP")) {
+                var notifyCalled = false
+                var foregroundCalled = false
+                var nonWakeupCalled = false
+
+                SentinelMessagingService.handleWakeupData(
+                    data = mapOf("type" to badType, "event_id" to "evt-1"),
+                    isForeground = isForeground,
+                    nowEpochMs = nowMs,
+                    onNotify = { _, _ -> notifyCalled = true },
+                    onForegroundRefresh = { foregroundCalled = true },
+                    onNonWakeup = { nonWakeupCalled = true }
+                )
+
+                assertFalse("Expected no notify for isForeground=$isForeground type=<$badType>", notifyCalled)
+                assertFalse("Expected no foreground refresh for isForeground=$isForeground type=<$badType>", foregroundCalled)
+                assertTrue("Expected onNonWakeup for isForeground=$isForeground type=<$badType>", nonWakeupCalled)
+            }
         }
     }
 
