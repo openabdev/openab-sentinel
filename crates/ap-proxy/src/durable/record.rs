@@ -8,7 +8,7 @@
 
 use std::fmt::Write as _;
 
-use ap_core::audit::{path_only, AuditRec, HoldRec};
+use ap_core::audit::{path_only, AuditRec, AutopilotDecisionRec, HoldRec};
 use ap_core::canon::redact_path;
 use serde::Serialize;
 
@@ -47,6 +47,7 @@ pub enum Kind {
     Start,
     Gap,
     SegmentStart,
+    AutopilotDecision,
 }
 
 impl Kind {
@@ -72,6 +73,7 @@ impl Kind {
             Kind::Start => "start",
             Kind::Gap => "gap",
             Kind::SegmentStart => "segment_start",
+            Kind::AutopilotDecision => "autopilot_decision",
         }
     }
 
@@ -100,7 +102,12 @@ impl Kind {
     pub fn is_gating(self) -> bool {
         matches!(
             self,
-            Kind::Held | Kind::Approved | Kind::ForwardStarted | Kind::Start | Kind::Gap
+            Kind::Held
+                | Kind::Approved
+                | Kind::ForwardStarted
+                | Kind::Start
+                | Kind::Gap
+                | Kind::AutopilotDecision
         )
     }
 }
@@ -236,6 +243,44 @@ impl Record {
                 auth_present: rec.auth_present,
                 trunc,
                 peer: rec.peer.as_ref(),
+            },
+        )
+    }
+
+    /// A durable `autopilot_decision` record written in `fail_closed` mode.
+    pub fn from_autopilot(
+        request_id: &str,
+        rec: &AutopilotDecisionRec,
+    ) -> Result<Record, RecordError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            request_id: &'a str,
+            pipeline: &'static str,
+            approver: &'static str,
+            owner_presence_verified: bool,
+            decision_source: &'static str,
+            final_tier: &'static str,
+            scan_categories: &'a [String],
+            classifier_version: &'static str,
+            policy_generation: u64,
+            grant_id: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            cancel_reason: Option<&'static str>,
+        }
+        Self::from_body(
+            Kind::AutopilotDecision,
+            &Body {
+                request_id,
+                pipeline: Pipeline::Passthrough.as_str(),
+                approver: rec.approver,
+                owner_presence_verified: rec.owner_presence_verified,
+                decision_source: rec.decision_source,
+                final_tier: rec.final_tier,
+                scan_categories: &rec.scan_categories,
+                classifier_version: rec.classifier_version,
+                policy_generation: rec.policy_generation,
+                grant_id: &rec.grant_id,
+                cancel_reason: rec.cancel_reason,
             },
         )
     }

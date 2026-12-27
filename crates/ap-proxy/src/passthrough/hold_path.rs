@@ -59,6 +59,44 @@ pub(super) struct Request<'a> {
     pub drain: Drain,
     /// Whether the pilot token path admitted the request (`pilot_identity`).
     pub token_admitted: bool,
+    /// Global `[autopilot]` config from the policy snapshot that held this request.
+    pub autopilot: ap_core::config::Autopilot,
+    /// Matched hold grant metadata (or `None` on unmatched fail-closed holds).
+    pub matched_hold_grant: Option<ap_core::policy::MatchedHoldGrant>,
+}
+
+/// Spawn the cancellable Autopilot `auto_approved_pending` task if eligible.
+///
+/// Uses the existing hold-approval state machine (`app.hold.approve_if`). Never
+/// retroactively approves already-held cards.
+fn maybe_spawn_autopilot(
+    app: &Arc<PtApp>,
+    held_id: &str,
+    identity: &str,
+    autopilot: &ap_core::config::Autopilot,
+    matched_grant: Option<ap_core::policy::MatchedHoldGrant>,
+    req: &HeldRequest,
+) {
+    if autopilot.max_tier == ap_core::config::AutopilotMaxTier::Off {
+        return;
+    }
+    let _ = crate::autopilot::spawn_auto_approve_if_eligible(
+        app,
+        crate::autopilot::AutoApproveWindowParams {
+            held_id: held_id.to_string(),
+            identity: identity.to_string(),
+            route: req.route.clone(),
+            method: req.method.clone(),
+            path: req.path.clone(),
+            body: req.body.to_vec(),
+            initial_generation: req.generation,
+            initial_max_tier: autopilot.max_tier,
+            initial_grant: matched_grant,
+            pending_window: crate::autopilot::effective_pending_window(
+                autopilot.pending_window_secs,
+            ),
+        },
+    );
 }
 
 /// What the audit records of one held request share. No header value, no body, no query.
@@ -471,6 +509,7 @@ struct HeldBody {
     audit_failed: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     policy_changed: Arc<AtomicBool>,
+    autopilot_approved: bool,
     failed: bool,
     /// `fail_closed`: `approved` and `forward_started` are already durable and the claim is
     /// closed, so the first poll writes nothing and claims nothing (design 3.2).
@@ -512,12 +551,21 @@ impl Stream for HeldBody {
                 .rec(&this.id, &this.digest, "forward_started", None, None, None);
             let audit = &this.app.audit;
             let app = &this.app;
-            let (req, identity) = (&this.req, &this.ctx.identity);
+            let (req, identity, autopilot_approved) =
+                (&this.req, &this.ctx.identity, this.autopilot_approved);
             let claim = app.hold.claim_start(|| {
                 #[cfg(any(test, feature = "matrix-upstream"))]
                 app.pause.in_claim();
                 // The last look at the policy before the first upstream byte: read now, under the
                 // table lock, so a reload that landed after the approve is seen here.
+                if autopilot_approved
+                    && app
+                        .policy
+                        .current()
+                        .is_none_or(|p| p.generation != req.generation)
+                {
+                    return Err(ClaimError::Policy);
+                }
                 if !app.still_holds(identity, req) {
                     return Err(ClaimError::Policy);
                 }
@@ -619,6 +667,8 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
         identity,
         drain,
         token_admitted,
+        autopilot,
+        matched_hold_grant,
     } = r;
 
     // 1-3. Refusals before the body is read.
@@ -720,6 +770,8 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
             deadline: Duration::from_secs(pt.request_deadline_secs),
             idle: Duration::from_secs(pt.upstream_idle_secs),
             identity,
+            autopilot,
+            matched_hold_grant,
         })
         .await);
     }
@@ -739,6 +791,14 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
         Admission::Refused(code) => return Ok(refuse(&app, &trail, code)),
         Admission::Held(h) => h,
     };
+    maybe_spawn_autopilot(
+        &app,
+        &held.id,
+        identity,
+        &autopilot,
+        matched_hold_grant,
+        &req,
+    );
     // A new entry is announced once. A supersede is not announced in option C. In buttons mode
     // the newest entry is announced, because the older message's buttons no longer decide
     // anything. The entry's state does not depend on the outcome, so a failure only leaves a
@@ -939,6 +999,7 @@ async fn forward_approved(f: Forward<'_>) -> Result<Response<Body>, ConnAbort> {
         audit_failed: Arc::clone(&audit_failed),
         shutdown: Arc::clone(&shutdown),
         policy_changed: Arc::clone(&policy_changed),
+        autopilot_approved: approver == crate::autopilot::APPROVER_AUTOPILOT,
         failed: false,
         claimed,
     };

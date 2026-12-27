@@ -1,0 +1,1489 @@
+//! Full Autopilot mode (`openabdev/openab-sentinel#273`).
+//!
+//! Server-side opt-in auto-approval routed strictly through the existing hold
+//! approval state machine ([`crate::hold::Table::approve_if`]). No parallel allow
+//! bypass and no device-side auto-signing exist.
+//!
+//! The existing [`libnearpush::RiskLevel`] enum is reused directly
+//! (`RiskLevel::None` = Green, `RiskLevel::Orange` = Orange, `RiskLevel::Red` = Red).
+//!
+//! ## Red hard invariant
+//! [`evaluate_autopilot`] uses an exhaustive `match` with **no wildcard arm**.
+//! [`RiskLevel::Red`] ALWAYS returns [`AutopilotOutcome::ManualHold`] under every
+//! configuration combination.
+
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ap_core::audit::AutopilotDecisionRec;
+use ap_core::config::{AutopilotMaxTier, DEFAULT_AUTOPILOT_PENDING_WINDOW_SECS};
+use ap_core::policy::{MatchedHoldGrant, Verdict};
+use libnearpush::RiskLevel;
+
+use crate::apns_wiring::{hold_risk_level, is_merge_action};
+use crate::audit_sink::AuditSink;
+use crate::hold::ApproveResult;
+use crate::passthrough::{still_held, PtApp};
+
+/// Classifier version recorded on every Autopilot decision audit line.
+pub const CLASSIFIER_VERSION: &str = "card_display_v1";
+
+/// Approver identifier recorded on Autopilot decisions.
+pub const APPROVER_AUTOPILOT: &str = "autopilot";
+
+/// Decision source marker recorded on won Autopilot approvals.
+pub const DECISION_SOURCE_AUTOPILOT: &str = "autopilot";
+
+/// Decision source marker recorded on cancelled Autopilot outcomes.
+pub const DECISION_SOURCE_CANCELLED: &str = "autopilot_cancelled";
+
+#[cfg(test)]
+thread_local! {
+    static CLASSIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+static TEST_PENDING_WINDOW_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Outcome of the pure Autopilot decision evaluator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AutopilotOutcome {
+    ManualHold,
+    AutoApprove,
+}
+
+/// Stable lowercase string representation of a [`RiskLevel`].
+pub fn risk_level_str(risk: RiskLevel) -> &'static str {
+    match risk {
+        RiskLevel::None => "none",
+        RiskLevel::Orange => "orange",
+        RiskLevel::Red => "red",
+    }
+}
+
+/// Effective duration for the cancellable `auto_approved_pending` window.
+///
+/// `0` maps to [`DEFAULT_AUTOPILOT_PENDING_WINDOW_SECS`].
+#[cfg(test)]
+pub(crate) fn set_test_pending_window(d: Option<Duration>) {
+    let ms = d
+        .map(|dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX).max(1))
+        .unwrap_or(0);
+    TEST_PENDING_WINDOW_MS.store(ms, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn effective_pending_window(configured_secs: u64) -> Duration {
+    #[cfg(test)]
+    {
+        let ms = TEST_PENDING_WINDOW_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    if configured_secs == 0 {
+        Duration::from_secs(DEFAULT_AUTOPILOT_PENDING_WINDOW_SECS)
+    } else {
+        Duration::from_secs(configured_secs)
+    }
+}
+
+/// Classify the final post-escalation [`RiskLevel`] for Autopilot decisions.
+///
+/// - **Red** (fail-closed, never auto-approved): merge actions, ambiguous encodings,
+///   duplicate/malformed GraphQL JSON (via [`hold_risk_level`]), and any `DELETE /repos/...`.
+/// - **Green (`RiskLevel::None`)**: explicitly allowlisted routine low-risk actions only
+///   (GitHub issue/PR comments, comment edits, labels, reactions; Discord channel messages).
+/// - **Orange (`RiskLevel::Orange`)**: fail-closed default for everything else.
+///
+/// Never call this when `max_tier == AutopilotMaxTier::Off`.
+pub fn classify_autopilot_risk(method: &str, path: &str, body: Option<&[u8]>) -> RiskLevel {
+    #[cfg(test)]
+    CLASSIFY_CALLS.with(|c| c.set(c.get() + 1));
+
+    // Step 1: Escalate merge actions, ambiguous encodings, and malformed GraphQL to Red.
+    if hold_risk_level(RiskLevel::None, method, path, body) == RiskLevel::Red {
+        return RiskLevel::Red;
+    }
+
+    let method_upper = method.trim().to_ascii_uppercase();
+    let raw_path = path.split(['?', '#']).next().unwrap_or("");
+    let Some(canon) = ap_core::canon::canonicalize_for_classified_match(raw_path) else {
+        return RiskLevel::Red;
+    };
+    if canon.had_param_or_encoding {
+        return RiskLevel::Red;
+    }
+    let clean_path = canon.canonical.as_str();
+    let segs: Vec<&str> = clean_path.split('/').skip(1).collect();
+
+    // Step 2: Destructive DELETE operations on repositories always escalate to Red.
+    if method_upper == "DELETE"
+        && segs
+            .first()
+            .is_some_and(|s| s.eq_ignore_ascii_case("repos"))
+    {
+        return RiskLevel::Red;
+    }
+
+    // Step 3: Explicit allowlist of low-risk routine actions (Green = RiskLevel::None).
+    let is_green = is_allowlisted_green_action(&method_upper, &segs);
+    if is_green {
+        RiskLevel::None
+    } else {
+        // Fail-closed default for any non-allowlisted action.
+        RiskLevel::Orange
+    }
+}
+
+/// Returns `true` only for explicitly allowlisted routine low-risk actions.
+fn is_allowlisted_green_action(method_upper: &str, segs: &[&str]) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let non_empty = |s: &str| !s.is_empty();
+
+    match (method_upper, segs) {
+        // GitHub: create issue / PR comment.
+        ("POST", [r, o, repo, issues, num, comments])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && issues.eq_ignore_ascii_case("issues")
+                && digits(num)
+                && comments.eq_ignore_ascii_case("comments") =>
+        {
+            true
+        }
+        // GitHub: create PR review comment.
+        ("POST", [r, o, repo, pulls, num, comments])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && pulls.eq_ignore_ascii_case("pulls")
+                && digits(num)
+                && comments.eq_ignore_ascii_case("comments") =>
+        {
+            true
+        }
+        // GitHub: edit an existing issue/PR comment.
+        ("PATCH", [r, o, repo, issues, comments, id])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && issues.eq_ignore_ascii_case("issues")
+                && comments.eq_ignore_ascii_case("comments")
+                && digits(id) =>
+        {
+            true
+        }
+        // GitHub: add labels to an issue/PR.
+        ("POST", [r, o, repo, issues, num, labels])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && issues.eq_ignore_ascii_case("issues")
+                && digits(num)
+                && labels.eq_ignore_ascii_case("labels") =>
+        {
+            true
+        }
+        // GitHub: add reaction to an issue/PR.
+        ("POST", [r, o, repo, issues, num, reactions])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && issues.eq_ignore_ascii_case("issues")
+                && digits(num)
+                && reactions.eq_ignore_ascii_case("reactions") =>
+        {
+            true
+        }
+        // GitHub: add reaction to a comment.
+        ("POST", [r, o, repo, issues, comments, id, reactions])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && issues.eq_ignore_ascii_case("issues")
+                && comments.eq_ignore_ascii_case("comments")
+                && digits(id)
+                && reactions.eq_ignore_ascii_case("reactions") =>
+        {
+            true
+        }
+        // Discord: post a message to a channel.
+        ("POST", [api, v, channels, chan_id, messages])
+            if api.eq_ignore_ascii_case("api")
+                && v.eq_ignore_ascii_case("v10")
+                && channels.eq_ignore_ascii_case("channels")
+                && digits(chan_id)
+                && messages.eq_ignore_ascii_case("messages") =>
+        {
+            true
+        }
+        ("POST", [api, channels, chan_id, messages])
+            if api.eq_ignore_ascii_case("api")
+                && channels.eq_ignore_ascii_case("channels")
+                && digits(chan_id)
+                && messages.eq_ignore_ascii_case("messages") =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Pure, exhaustive Autopilot decision evaluator (NO wildcard arm!).
+///
+/// Always consume the **final** post-escalation `RiskLevel`, never a pre-escalation raw tier.
+pub fn evaluate_autopilot(
+    final_risk_level: RiskLevel,
+    max_tier: AutopilotMaxTier,
+    grant_allows_green: bool,
+    grant_allows_orange: bool,
+) -> AutopilotOutcome {
+    match (
+        final_risk_level,
+        max_tier,
+        grant_allows_green,
+        grant_allows_orange,
+    ) {
+        // Hard invariant: Red is NEVER auto-approved under ANY configuration combination.
+        (RiskLevel::Red, AutopilotMaxTier::Off, false, false)
+        | (RiskLevel::Red, AutopilotMaxTier::Off, false, true)
+        | (RiskLevel::Red, AutopilotMaxTier::Off, true, false)
+        | (RiskLevel::Red, AutopilotMaxTier::Off, true, true)
+        | (RiskLevel::Red, AutopilotMaxTier::Green, false, false)
+        | (RiskLevel::Red, AutopilotMaxTier::Green, false, true)
+        | (RiskLevel::Red, AutopilotMaxTier::Green, true, false)
+        | (RiskLevel::Red, AutopilotMaxTier::Green, true, true)
+        | (RiskLevel::Red, AutopilotMaxTier::Orange, false, false)
+        | (RiskLevel::Red, AutopilotMaxTier::Orange, false, true)
+        | (RiskLevel::Red, AutopilotMaxTier::Orange, true, false)
+        | (RiskLevel::Red, AutopilotMaxTier::Orange, true, true) => AutopilotOutcome::ManualHold,
+
+        // Green (RiskLevel::None): allowed when max_tier is Green or Orange AND grant declares green.
+        (RiskLevel::None, AutopilotMaxTier::Green, true, false)
+        | (RiskLevel::None, AutopilotMaxTier::Green, true, true)
+        | (RiskLevel::None, AutopilotMaxTier::Orange, true, false)
+        | (RiskLevel::None, AutopilotMaxTier::Orange, true, true) => AutopilotOutcome::AutoApprove,
+
+        // Orange: opt-in only — requires max_tier == Orange, grant declares orange, AND grant
+        // allows green (preserves escalation monotonicity: None -> Orange never widens access).
+        (RiskLevel::Orange, AutopilotMaxTier::Orange, true, true) => AutopilotOutcome::AutoApprove,
+
+        // Everything else holds manually.
+        (RiskLevel::None, AutopilotMaxTier::Off, false, false)
+        | (RiskLevel::None, AutopilotMaxTier::Off, false, true)
+        | (RiskLevel::None, AutopilotMaxTier::Off, true, false)
+        | (RiskLevel::None, AutopilotMaxTier::Off, true, true)
+        | (RiskLevel::None, AutopilotMaxTier::Green, false, false)
+        | (RiskLevel::None, AutopilotMaxTier::Green, false, true)
+        | (RiskLevel::None, AutopilotMaxTier::Orange, false, false)
+        | (RiskLevel::None, AutopilotMaxTier::Orange, false, true)
+        | (RiskLevel::Orange, AutopilotMaxTier::Off, false, false)
+        | (RiskLevel::Orange, AutopilotMaxTier::Off, false, true)
+        | (RiskLevel::Orange, AutopilotMaxTier::Off, true, false)
+        | (RiskLevel::Orange, AutopilotMaxTier::Off, true, true)
+        | (RiskLevel::Orange, AutopilotMaxTier::Green, false, false)
+        | (RiskLevel::Orange, AutopilotMaxTier::Green, false, true)
+        | (RiskLevel::Orange, AutopilotMaxTier::Green, true, false)
+        | (RiskLevel::Orange, AutopilotMaxTier::Green, true, true)
+        | (RiskLevel::Orange, AutopilotMaxTier::Orange, false, false)
+        | (RiskLevel::Orange, AutopilotMaxTier::Orange, false, true)
+        | (RiskLevel::Orange, AutopilotMaxTier::Orange, true, false) => {
+            AutopilotOutcome::ManualHold
+        }
+    }
+}
+
+/// Extract deterministic scan category names only (NEVER matched values or payload bytes).
+pub fn extract_scan_categories(method: &str, path: &str, body: Option<&[u8]>) -> Vec<String> {
+    let mut categories = Vec::new();
+    if is_merge_action(method, path, body) {
+        categories.push("merge_action".to_string());
+    }
+    if method.trim().eq_ignore_ascii_case("DELETE") {
+        categories.push("delete_action".to_string());
+    }
+    categories
+}
+
+/// Inputs describing one Autopilot auto-approval decision audit line.
+pub struct DecisionRecordInput<'a> {
+    pub request_id: &'a str,
+    pub grant_id: &'a str,
+    pub final_tier: RiskLevel,
+    pub method: &'a str,
+    pub path: &'a str,
+    pub body: Option<&'a [u8]>,
+    pub policy_generation: u64,
+}
+
+/// Write the fail-closed Autopilot decision audit record.
+///
+/// If this returns `Err`, callers MUST NOT approve or forward the request.
+pub fn try_record_autopilot_decision(
+    input: DecisionRecordInput<'_>,
+    audit: &AuditSink,
+) -> io::Result<AutopilotDecisionRec> {
+    let rec = AutopilotDecisionRec {
+        request_id: input.request_id.to_string(),
+        approver: APPROVER_AUTOPILOT,
+        owner_presence_verified: false,
+        decision_source: DECISION_SOURCE_AUTOPILOT,
+        final_tier: risk_level_str(input.final_tier),
+        scan_categories: extract_scan_categories(input.method, input.path, input.body),
+        classifier_version: CLASSIFIER_VERSION,
+        policy_generation: input.policy_generation,
+        grant_id: input.grant_id.to_string(),
+        cancel_reason: None,
+    };
+    audit.try_write_autopilot_decision(&rec)?;
+    Ok(rec)
+}
+
+/// Build an [`AutopilotDecisionRec`] for either a won approval or a cancelled outcome.
+#[allow(clippy::too_many_arguments)]
+fn build_autopilot_rec(
+    request_id: &str,
+    decision_source: &'static str,
+    cancel_reason: Option<&'static str>,
+    grant_id: &str,
+    final_tier: RiskLevel,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    policy_generation: u64,
+) -> AutopilotDecisionRec {
+    AutopilotDecisionRec {
+        request_id: request_id.to_string(),
+        approver: APPROVER_AUTOPILOT,
+        owner_presence_verified: false,
+        decision_source,
+        final_tier: risk_level_str(final_tier),
+        scan_categories: extract_scan_categories(method, path, body),
+        classifier_version: CLASSIFIER_VERSION,
+        policy_generation,
+        grant_id: grant_id.to_string(),
+        cancel_reason,
+    }
+}
+
+/// Emit an Autopilot audit record through the durable sink in `fail_closed` mode,
+/// or through `app.audit` in `best_effort` mode.
+async fn emit_autopilot_audit(
+    app: &PtApp,
+    request_id: &str,
+    rec: &AutopilotDecisionRec,
+    gating: bool,
+) -> io::Result<()> {
+    if let Some(ref sink) = app.durable {
+        let record = crate::durable::record::Record::from_autopilot(request_id, rec)
+            .map_err(|_| io::Error::other("autopilot durable record encode failed"))?;
+        if gating {
+            sink.append_gating(record)
+                .await
+                .map_err(|_| io::Error::other("autopilot durable audit write failed"))?;
+        } else {
+            sink.append_non_waiting(record);
+        }
+        Ok(())
+    } else {
+        app.audit.try_write_autopilot_decision(rec)
+    }
+}
+
+/// Outcome of running the cancellable `auto_approved_pending` window for one held request.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AutoApproveWindowOutcome {
+    /// Request was not eligible for Autopilot (stayed in normal manual hold).
+    NotEligible,
+    /// Policy generation changed during the pending window; reverted to manual hold.
+    CancelledPolicyChanged,
+    /// Policy lowered/disabled Autopilot or escalated the request tier; reverted to manual hold.
+    CancelledByPolicy,
+    /// Gating audit write failed before `try_approve_keep_hold`; failed closed with zero
+    /// forwarding and entry kept pending in manual hold.
+    CancelledAuditUnavailable,
+    /// Went through `app.hold.approve_if` with `approver = "autopilot"`.
+    Approved(ApproveResult),
+}
+
+/// Parameters for one request's cancellable `auto_approved_pending` window.
+pub struct AutoApproveWindowParams {
+    pub held_id: String,
+    pub identity: String,
+    pub route: String,
+    pub method: String,
+    pub path: String,
+    pub body: Vec<u8>,
+    pub initial_generation: u64,
+    pub initial_max_tier: AutopilotMaxTier,
+    pub initial_grant: Option<MatchedHoldGrant>,
+    pub pending_window: Duration,
+}
+
+/// Run the cancellable `auto_approved_pending` window for one held request.
+///
+/// Returns immediately with [`AutoApproveWindowOutcome::NotEligible`] when
+/// `initial_max_tier == AutopilotMaxTier::Off` — before running any risk classification,
+/// canonicalization, or JSON parsing.
+///
+/// Re-checks the live policy snapshot (generation, `still_held`, `max_tier`, grant tiers,
+/// and classified `RiskLevel`) after the pending window, performs the gating fail-closed
+/// `AutopilotDecisionRec` audit write **before** calling [`crate::hold::Table::try_approve_keep_hold`],
+/// and re-checks the live policy again inside the table lock.
+///
+/// If the gating audit write fails, `try_approve_keep_hold` is never called, zero bytes
+/// are forwarded, and the entry remains pending in manual hold. Non-gating
+/// `autopilot_cancelled` records are emitted best-effort on cancelled outcomes.
+pub async fn run_auto_approve_window(
+    app: &Arc<PtApp>,
+    params: AutoApproveWindowParams,
+) -> AutoApproveWindowOutcome {
+    // Off must be completely inert: skip all classification/canonicalization/JSON parsing.
+    if params.initial_max_tier == AutopilotMaxTier::Off {
+        return AutoApproveWindowOutcome::NotEligible;
+    }
+    let Some(initial_grant) = params.initial_grant.as_ref() else {
+        return AutoApproveWindowOutcome::NotEligible;
+    };
+    let initial_final_risk =
+        classify_autopilot_risk(&params.method, &params.path, Some(&params.body));
+    if evaluate_autopilot(
+        initial_final_risk,
+        params.initial_max_tier,
+        initial_grant.allows_green,
+        initial_grant.allows_orange,
+    ) != AutopilotOutcome::AutoApprove
+    {
+        return AutoApproveWindowOutcome::NotEligible;
+    }
+
+    // Cancellable `auto_approved_pending` window.
+    if !params.pending_window.is_zero() {
+        tokio::time::sleep(params.pending_window).await;
+    }
+
+    // Helper to record a cancelled outcome (non-waiting in durable mode).
+    let emit_cancelled = |grant_id: &str, final_tier: RiskLevel, gen: u64, reason: &'static str| {
+        let app = Arc::clone(app);
+        let held_id = params.held_id.clone();
+        let method = params.method.clone();
+        let path = params.path.clone();
+        let body = params.body.clone();
+        let grant_id = grant_id.to_string();
+        async move {
+            let rec = build_autopilot_rec(
+                &held_id,
+                DECISION_SOURCE_CANCELLED,
+                Some(reason),
+                &grant_id,
+                final_tier,
+                &method,
+                &path,
+                Some(&body),
+                gen,
+            );
+            let _ = emit_autopilot_audit(&app, &held_id, &rec, false).await;
+        }
+    };
+
+    // Pre-approve live policy re-check (no lock yet; avoids dropping on kill-switch).
+    let Some(live) = app.policy.current() else {
+        emit_cancelled(
+            &initial_grant.grant_id,
+            initial_final_risk,
+            params.initial_generation,
+            "policy_unavailable",
+        )
+        .await;
+        return AutoApproveWindowOutcome::CancelledPolicyChanged;
+    };
+    if live.generation != params.initial_generation {
+        emit_cancelled(
+            &initial_grant.grant_id,
+            initial_final_risk,
+            live.generation,
+            "policy_changed",
+        )
+        .await;
+        return AutoApproveWindowOutcome::CancelledPolicyChanged;
+    }
+    let live_max_tier = live.snap.autopilot_max_tier();
+    if live_max_tier == AutopilotMaxTier::Off {
+        emit_cancelled(
+            &initial_grant.grant_id,
+            initial_final_risk,
+            live.generation,
+            "kill_switch_off",
+        )
+        .await;
+        return AutoApproveWindowOutcome::CancelledByPolicy;
+    }
+    let live_grant = match live.snap.evaluate_verdict_with_hold_grant(
+        &params.identity,
+        &params.route,
+        &params.method,
+        &params.path,
+        Some(&params.body),
+    ) {
+        Ok((Verdict::Hold, Some(g))) => g,
+        _ => {
+            emit_cancelled(
+                &initial_grant.grant_id,
+                initial_final_risk,
+                live.generation,
+                "grant_revoked",
+            )
+            .await;
+            return AutoApproveWindowOutcome::CancelledByPolicy;
+        }
+    };
+    let live_final_risk = classify_autopilot_risk(&params.method, &params.path, Some(&params.body));
+    if evaluate_autopilot(
+        live_final_risk,
+        live_max_tier,
+        live_grant.allows_green,
+        live_grant.allows_orange,
+    ) != AutopilotOutcome::AutoApprove
+    {
+        emit_cancelled(
+            &live_grant.grant_id,
+            live_final_risk,
+            live.generation,
+            "policy_ineligible",
+        )
+        .await;
+        return AutoApproveWindowOutcome::CancelledByPolicy;
+    }
+
+    // Gating fail-closed audit write MUST succeed BEFORE `try_approve_keep_hold`.
+    // If it fails: never approve, zero bytes forwarded, entry stays in manual hold.
+    let rec = build_autopilot_rec(
+        &params.held_id,
+        DECISION_SOURCE_AUTOPILOT,
+        None,
+        &live_grant.grant_id,
+        live_final_risk,
+        &params.method,
+        &params.path,
+        Some(&params.body),
+        live.generation,
+    );
+    if emit_autopilot_audit(app, &params.held_id, &rec, true)
+        .await
+        .is_err()
+    {
+        return AutoApproveWindowOutcome::CancelledAuditUnavailable;
+    }
+
+    // Route strictly through the existing hold-approval state machine.
+    // `try_approve_keep_hold` keeps the entry in manual hold when the in-lock recheck fails
+    // (never drops a request during a kill-switch race).
+    let app_for_lock = Arc::clone(app);
+    let initial_gen = params.initial_generation;
+    let outcome_opt = app
+        .hold
+        .try_approve_keep_hold(&params.held_id, APPROVER_AUTOPILOT, |id, held_req| {
+            let Some(current) = app_for_lock.policy.current() else {
+                return false;
+            };
+            if current.generation != initial_gen {
+                return false;
+            }
+            let max_tier = current.snap.autopilot_max_tier();
+            if max_tier == AutopilotMaxTier::Off {
+                return false;
+            }
+            if !still_held(&current.snap, id, held_req) {
+                return false;
+            }
+            let Ok((Verdict::Hold, Some(g))) = current.snap.evaluate_verdict_with_hold_grant(
+                id,
+                &held_req.route,
+                &held_req.method,
+                &held_req.path,
+                Some(&held_req.body),
+            ) else {
+                return false;
+            };
+            let risk =
+                classify_autopilot_risk(&held_req.method, &held_req.path, Some(&held_req.body));
+            evaluate_autopilot(risk, max_tier, g.allows_green, g.allows_orange)
+                == AutopilotOutcome::AutoApprove
+        })
+        .await;
+
+    let Some(result) = outcome_opt else {
+        emit_cancelled(
+            &live_grant.grant_id,
+            live_final_risk,
+            live.generation,
+            "in_lock_recheck_cancelled",
+        )
+        .await;
+        return AutoApproveWindowOutcome::CancelledByPolicy;
+    };
+
+    if result == ApproveResult::Success {
+        if let Some(ref apns) = app.apns {
+            let _ = apns.mark_autopilot_approved(&params.held_id);
+        }
+    } else {
+        emit_cancelled(
+            &live_grant.grant_id,
+            live_final_risk,
+            live.generation,
+            "transition_not_applied",
+        )
+        .await;
+    }
+
+    AutoApproveWindowOutcome::Approved(result)
+}
+
+/// Spawn the cancellable `auto_approved_pending` task only if this newly held request
+/// is currently eligible under the policy snapshot that held it.
+///
+/// Returns `None` immediately when `initial_max_tier == AutopilotMaxTier::Off` without
+/// running any classification, canonicalization, or JSON parsing. Never retroactively
+/// approves already-held cards.
+pub fn spawn_auto_approve_if_eligible(
+    app: &Arc<PtApp>,
+    params: AutoApproveWindowParams,
+) -> Option<tokio::task::JoinHandle<AutoApproveWindowOutcome>> {
+    if params.initial_max_tier == AutopilotMaxTier::Off {
+        return None;
+    }
+    let grant = params.initial_grant.as_ref()?;
+    let final_risk = classify_autopilot_risk(&params.method, &params.path, Some(&params.body));
+    if evaluate_autopilot(
+        final_risk,
+        params.initial_max_tier,
+        grant.allows_green,
+        grant.allows_orange,
+    ) != AutopilotOutcome::AutoApprove
+    {
+        return None;
+    }
+    let app_clone = Arc::clone(app);
+    let log_request_id = params.held_id.clone();
+    let log_grant_id = grant.grant_id.clone();
+    Some(tokio::spawn(async move {
+        let outcome = run_auto_approve_window(&app_clone, params).await;
+        match &outcome {
+            AutoApproveWindowOutcome::Approved(ApproveResult::Success) => {}
+            other => {
+                eprintln!(
+                    "auth-proxy: autopilot_outcome request_id={} grant_id={} outcome={:?}",
+                    log_request_id, log_grant_id, other
+                );
+            }
+        }
+        outcome
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hold::{Confirm, Decision, HeldRequest, Limits, Table, Upstream};
+    use ap_core::config;
+    use std::io::{self, Write};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct SharedBuf {
+        bytes: Arc<Mutex<Vec<u8>>>,
+        fail: Arc<AtomicBool>,
+    }
+
+    impl SharedBuf {
+        fn contents(&self) -> String {
+            String::from_utf8(self.bytes.lock().unwrap().clone()).unwrap()
+        }
+
+        fn set_fail(&self, fail: bool) {
+            self.fail.store(fail, Ordering::SeqCst);
+        }
+    }
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(io::Error::other("simulated sink failure"));
+            }
+            self.bytes.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(io::Error::other("simulated flush failure"));
+            }
+            Ok(())
+        }
+    }
+
+    fn policy_toml(max_tier: &str, grant_tiers: &str) -> String {
+        format!(
+            r#"version = 1
+[listen]
+proxy = "127.0.0.1:8080"
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "agent-a"
+caller_key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+[[route]]
+name = "github"
+host = "api.github.com"
+mode = "passthrough"
+[[grant]]
+identity = "agent-a"
+route = "github"
+methods = ["POST", "PATCH", "DELETE"]
+decision = "hold"
+path_patterns = ["/repos/*/*/issues/*/comments", "/repos/*/*/pulls/*", "/repos/*/*/merges", "/repos/*/*/git/refs/**"]
+autopilot_tiers = {grant_tiers}
+[autopilot]
+max_tier = "{max_tier}"
+pending_window_secs = 10
+"#
+        )
+    }
+
+    fn make_test_app(
+        policy_text: &str,
+        buf: SharedBuf,
+    ) -> (Arc<PtApp>, PathBuf, tempfile_guard::Guard) {
+        let dir = tempfile_guard::create();
+        let policy_path = dir.path.join("policy.toml");
+        std::fs::write(&policy_path, policy_text).unwrap();
+        let cfg = config::load(policy_text).unwrap();
+        let limits = Limits {
+            hold: Duration::from_secs(30),
+            max_total: 16,
+            max_per_identity: 8,
+            cooldown: Duration::from_secs(0),
+        };
+        let app = PtApp::build(
+            policy_path.clone(),
+            cfg,
+            policy_text,
+            AuditSink::new(Box::new(buf)),
+            reqwest::Client::new(),
+            reqwest::Client::new(),
+            limits,
+        );
+        (app, policy_path, dir)
+    }
+
+    mod tempfile_guard {
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        pub struct Guard {
+            pub path: PathBuf,
+        }
+
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+
+        pub fn create() -> Guard {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("ap-autopilot-test-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Guard { path }
+        }
+    }
+
+    fn hold_one(table: &Table, method: &str, path: &str, body: &[u8]) -> crate::hold::Held {
+        let req = Arc::new(HeldRequest {
+            method: method.into(),
+            route: "github".into(),
+            upstream: Upstream {
+                scheme: "https".into(),
+                host: "api.github.com".into(),
+                port: 443,
+                keep_auth: vec![],
+            },
+            generation: 1,
+            path: path.into(),
+            query: None,
+            headers: vec![],
+            body: bytes::Bytes::copy_from_slice(body),
+            token_admitted: false,
+            risk: libnearpush::RiskLevel::None,
+        });
+        match table.admit("agent-a", req, |_, _| Ok(())) {
+            crate::hold::Admission::Held(h) => h,
+            crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+        }
+    }
+
+    fn hold_one_async(table: &Table, method: &str, path: &str, body: &[u8]) -> crate::hold::Held {
+        let req = Arc::new(HeldRequest {
+            method: method.into(),
+            route: "github".into(),
+            upstream: Upstream {
+                scheme: "https".into(),
+                host: "api.github.com".into(),
+                port: 443,
+                keep_auth: vec![],
+            },
+            generation: 1,
+            path: path.into(),
+            query: None,
+            headers: vec![],
+            body: bytes::Bytes::copy_from_slice(body),
+            token_admitted: false,
+            risk: libnearpush::RiskLevel::None,
+        });
+        match table.admit_async("agent-a", req, |_, _| Ok(()), |_, _, _| {}) {
+            crate::hold::Admission::Held(h) => h,
+            crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_autopilot_risk_produces_green_orange_and_red() {
+        // Green (RiskLevel::None): allowlisted routine actions.
+        assert_eq!(
+            classify_autopilot_risk("POST", "/repos/org/repo/issues/1/comments", Some(br#"{}"#)),
+            RiskLevel::None
+        );
+        assert_eq!(
+            classify_autopilot_risk("POST", "/repos/org/repo/pulls/2/comments", Some(br#"{}"#)),
+            RiskLevel::None
+        );
+        assert_eq!(
+            classify_autopilot_risk("PATCH", "/repos/org/repo/issues/comments/9", Some(br#"{}"#)),
+            RiskLevel::None
+        );
+        assert_eq!(
+            classify_autopilot_risk("POST", "/repos/org/repo/issues/1/labels", Some(br#"{}"#)),
+            RiskLevel::None
+        );
+        assert_eq!(
+            classify_autopilot_risk("POST", "/repos/org/repo/issues/1/reactions", Some(br#"{}"#)),
+            RiskLevel::None
+        );
+        assert_eq!(
+            classify_autopilot_risk("POST", "/api/v10/channels/12345/messages", Some(br#"{}"#)),
+            RiskLevel::None
+        );
+
+        // Orange (RiskLevel::Orange): fail-closed default for non-allowlisted actions.
+        assert_eq!(
+            classify_autopilot_risk("PATCH", "/repos/org/repo/pulls/42", Some(br#"{}"#)),
+            RiskLevel::Orange
+        );
+        assert_eq!(
+            classify_autopilot_risk("POST", "/repos/org/repo/pulls", Some(br#"{}"#)),
+            RiskLevel::Orange
+        );
+
+        // Red (RiskLevel::Red): merge, delete, ambiguous encoding, malformed GraphQL.
+        assert_eq!(
+            classify_autopilot_risk("PUT", "/repos/org/repo/pulls/42/merge", Some(br#"{}"#)),
+            RiskLevel::Red
+        );
+        assert_eq!(
+            classify_autopilot_risk("POST", "/repos/org/repo/merges", Some(br#"{}"#)),
+            RiskLevel::Red
+        );
+        assert_eq!(
+            classify_autopilot_risk("DELETE", "/repos/org/repo/git/refs/heads/main", None),
+            RiskLevel::Red
+        );
+        assert_eq!(
+            classify_autopilot_risk("POST", "/repos/org/repo/issues/1/%2e%2e/merges", None),
+            RiskLevel::Red
+        );
+        assert_eq!(
+            classify_autopilot_risk("POST", "/graphql", Some(br#"{"query":"a","query":"b"}"#)),
+            RiskLevel::Red
+        );
+    }
+
+    #[test]
+    fn exhaustive_decision_table_all_36_combinations() {
+        for risk in [RiskLevel::None, RiskLevel::Orange, RiskLevel::Red] {
+            for max_tier in [
+                AutopilotMaxTier::Off,
+                AutopilotMaxTier::Green,
+                AutopilotMaxTier::Orange,
+            ] {
+                for grant_green in [false, true] {
+                    for grant_orange in [false, true] {
+                        let expected = match risk {
+                            RiskLevel::Red => AutopilotOutcome::ManualHold,
+                            RiskLevel::None => {
+                                if matches!(
+                                    max_tier,
+                                    AutopilotMaxTier::Green | AutopilotMaxTier::Orange
+                                ) && grant_green
+                                {
+                                    AutopilotOutcome::AutoApprove
+                                } else {
+                                    AutopilotOutcome::ManualHold
+                                }
+                            }
+                            RiskLevel::Orange => {
+                                if max_tier == AutopilotMaxTier::Orange
+                                    && grant_green
+                                    && grant_orange
+                                {
+                                    AutopilotOutcome::AutoApprove
+                                } else {
+                                    AutopilotOutcome::ManualHold
+                                }
+                            }
+                        };
+                        assert_eq!(
+                            evaluate_autopilot(risk, max_tier, grant_green, grant_orange),
+                            expected,
+                            "risk={risk:?} max_tier={max_tier:?} green={grant_green} orange={grant_orange}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn property_red_always_holds_and_escalation_is_monotonic() {
+        let permissiveness = |o: AutopilotOutcome| -> u8 {
+            match o {
+                AutopilotOutcome::ManualHold => 0,
+                AutopilotOutcome::AutoApprove => 1,
+            }
+        };
+        for max_tier in [
+            AutopilotMaxTier::Off,
+            AutopilotMaxTier::Green,
+            AutopilotMaxTier::Orange,
+        ] {
+            for grant_green in [false, true] {
+                for grant_orange in [false, true] {
+                    let g =
+                        evaluate_autopilot(RiskLevel::None, max_tier, grant_green, grant_orange);
+                    let o =
+                        evaluate_autopilot(RiskLevel::Orange, max_tier, grant_green, grant_orange);
+                    let r = evaluate_autopilot(RiskLevel::Red, max_tier, grant_green, grant_orange);
+
+                    // Hard invariant: Red is NEVER auto-approved under any config combination.
+                    assert_eq!(r, AutopilotOutcome::ManualHold);
+
+                    // Escalation monotonicity: None -> Orange -> Red never becomes more permissive.
+                    assert!(permissiveness(o) <= permissiveness(g));
+                    assert!(permissiveness(r) <= permissiveness(o));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn regression_off_skips_classification_completely() {
+        let buf = SharedBuf::default();
+        let (app, _path, _dir) = make_test_app(&policy_toml("off", r#"["green"]"#), buf.clone());
+        let held = hold_one(
+            &app.hold,
+            "POST",
+            "/graphql",
+            br#"{"query":"a","query":"b"}"#,
+        );
+
+        CLASSIFY_CALLS.with(|c| c.set(0));
+        let spawn = spawn_auto_approve_if_eligible(
+            &app,
+            AutoApproveWindowParams {
+                held_id: held.id.clone(),
+                identity: "agent-a".into(),
+                route: "github".into(),
+                method: "POST".into(),
+                path: "/graphql".into(),
+                body: br#"{"query":"a","query":"b"}"#.to_vec(),
+                initial_generation: 1,
+                initial_max_tier: AutopilotMaxTier::Off,
+                initial_grant: Some(MatchedHoldGrant {
+                    grant_id: "grant:000000000000".into(),
+                    allows_green: true,
+                    allows_orange: false,
+                }),
+                pending_window: Duration::from_millis(10),
+            },
+        );
+        assert!(spawn.is_none());
+        assert_eq!(CLASSIFY_CALLS.with(|c| c.get()), 0);
+
+        let outcome = run_auto_approve_window(
+            &app,
+            AutoApproveWindowParams {
+                held_id: held.id.clone(),
+                identity: "agent-a".into(),
+                route: "github".into(),
+                method: "POST".into(),
+                path: "/graphql".into(),
+                body: br#"{"query":"a","query":"b"}"#.to_vec(),
+                initial_generation: 1,
+                initial_max_tier: AutopilotMaxTier::Off,
+                initial_grant: Some(MatchedHoldGrant {
+                    grant_id: "grant:000000000000".into(),
+                    allows_green: true,
+                    allows_orange: false,
+                }),
+                pending_window: Duration::from_millis(10),
+            },
+        )
+        .await;
+        assert_eq!(outcome, AutoApproveWindowOutcome::NotEligible);
+        assert_eq!(CLASSIFY_CALLS.with(|c| c.get()), 0);
+        assert!(buf.contents().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wiring_blocking_and_async_green_fixture_off_holds_and_green_auto_approves() {
+        for is_async in [false, true] {
+            // 1. max_tier = Off -> stays held.
+            let buf_off = SharedBuf::default();
+            let (app_off, _p, _d) =
+                make_test_app(&policy_toml("off", r#"["green"]"#), buf_off.clone());
+            let mut held_off = if is_async {
+                hold_one_async(
+                    &app_off.hold,
+                    "POST",
+                    "/repos/org/repo/issues/1/comments",
+                    br#"{"body":"hi"}"#,
+                )
+            } else {
+                hold_one(
+                    &app_off.hold,
+                    "POST",
+                    "/repos/org/repo/issues/1/comments",
+                    br#"{"body":"hi"}"#,
+                )
+            };
+            let out_off = run_auto_approve_window(
+                &app_off,
+                AutoApproveWindowParams {
+                    held_id: held_off.id.clone(),
+                    identity: "agent-a".into(),
+                    route: "github".into(),
+                    method: "POST".into(),
+                    path: "/repos/org/repo/issues/1/comments".into(),
+                    body: br#"{"body":"hi"}"#.to_vec(),
+                    initial_generation: 1,
+                    initial_max_tier: AutopilotMaxTier::Off,
+                    initial_grant: Some(MatchedHoldGrant {
+                        grant_id: "grant:111111111111".into(),
+                        allows_green: true,
+                        allows_orange: false,
+                    }),
+                    pending_window: Duration::from_millis(15),
+                },
+            )
+            .await;
+            assert_eq!(out_off, AutoApproveWindowOutcome::NotEligible);
+            assert!(held_off.decision.try_recv().is_err());
+            assert!(buf_off.contents().is_empty());
+
+            // 2. max_tier = Green + grant ["green"] -> auto-approves with approver = "autopilot".
+            let buf_on = SharedBuf::default();
+            let (app_on, _p2, _d2) =
+                make_test_app(&policy_toml("green", r#"["green"]"#), buf_on.clone());
+            let mut held_on = if is_async {
+                hold_one_async(
+                    &app_on.hold,
+                    "POST",
+                    "/repos/org/repo/issues/1/comments",
+                    br#"{"body":"secret-val"}"#,
+                )
+            } else {
+                hold_one(
+                    &app_on.hold,
+                    "POST",
+                    "/repos/org/repo/issues/1/comments",
+                    br#"{"body":"secret-val"}"#,
+                )
+            };
+            let task = tokio::spawn({
+                let app = Arc::clone(&app_on);
+                let id = held_on.id.clone();
+                async move {
+                    run_auto_approve_window(
+                        &app,
+                        AutoApproveWindowParams {
+                            held_id: id,
+                            identity: "agent-a".into(),
+                            route: "github".into(),
+                            method: "POST".into(),
+                            path: "/repos/org/repo/issues/1/comments".into(),
+                            body: br#"{"body":"secret-val"}"#.to_vec(),
+                            initial_generation: 1,
+                            initial_max_tier: AutopilotMaxTier::Green,
+                            initial_grant: Some(MatchedHoldGrant {
+                                grant_id: "grant:111111111111".into(),
+                                allows_green: true,
+                                allows_orange: false,
+                            }),
+                            pending_window: Duration::from_millis(15),
+                        },
+                    )
+                    .await
+                }
+            });
+            let decision = tokio::time::timeout(Duration::from_secs(2), &mut held_on.decision)
+                .await
+                .expect("auto-approve should arrive")
+                .unwrap();
+            match decision {
+                Decision::Approved {
+                    approver, confirm, ..
+                } => {
+                    assert_eq!(approver, "autopilot");
+                    confirm.send(Confirm::Started);
+                }
+                other => panic!("expected Approved, got {other:?}"),
+            }
+            assert_eq!(
+                task.await.unwrap(),
+                AutoApproveWindowOutcome::Approved(ApproveResult::Success)
+            );
+            let raw = buf_on.contents();
+            assert!(!raw.contains("secret-val"));
+            let rec: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+            assert_eq!(rec["approver"], "autopilot");
+            assert_eq!(rec["owner_presence_verified"], false);
+            assert_eq!(rec["decision_source"], "autopilot");
+            assert_eq!(rec["final_tier"], "none");
+        }
+    }
+
+    #[tokio::test]
+    async fn contract_orange_requires_both_max_tier_orange_and_grant_orange() {
+        // Orange is locked off at the policy layer (config::load rejects orange);
+        // verify evaluator-level Orange gating contract directly.
+        assert_eq!(
+            evaluate_autopilot(RiskLevel::Orange, AutopilotMaxTier::Green, true, true),
+            AutopilotOutcome::ManualHold
+        );
+        assert_eq!(
+            evaluate_autopilot(RiskLevel::Orange, AutopilotMaxTier::Orange, true, false),
+            AutopilotOutcome::ManualHold
+        );
+        assert_eq!(
+            evaluate_autopilot(RiskLevel::Orange, AutopilotMaxTier::Orange, false, true),
+            AutopilotOutcome::ManualHold
+        );
+        assert_eq!(
+            evaluate_autopilot(RiskLevel::Orange, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::AutoApprove
+        );
+    }
+
+    #[tokio::test]
+    async fn contract_kill_switch_during_pending_window_reverts_to_manual_hold() {
+        let buf = SharedBuf::default();
+        let (app, policy_path, _dir) =
+            make_test_app(&policy_toml("green", r#"["green"]"#), buf.clone());
+        let mut held = hold_one(
+            &app.hold,
+            "POST",
+            "/repos/org/repo/issues/1/comments",
+            br#"{}"#,
+        );
+
+        let task = tokio::spawn({
+            let app = Arc::clone(&app);
+            let id = held.id.clone();
+            async move {
+                run_auto_approve_window(
+                    &app,
+                    AutoApproveWindowParams {
+                        held_id: id,
+                        identity: "agent-a".into(),
+                        route: "github".into(),
+                        method: "POST".into(),
+                        path: "/repos/org/repo/issues/1/comments".into(),
+                        body: br#"{}"#.to_vec(),
+                        initial_generation: 1,
+                        initial_max_tier: AutopilotMaxTier::Green,
+                        initial_grant: Some(MatchedHoldGrant {
+                            grant_id: "grant:333333333333".into(),
+                            allows_green: true,
+                            allows_orange: false,
+                        }),
+                        pending_window: Duration::from_millis(80),
+                    },
+                )
+                .await
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        std::fs::write(&policy_path, policy_toml("off", r#"["green"]"#)).unwrap();
+        let _ = app.policy.current();
+
+        let out = task.await.unwrap();
+        assert_eq!(out, AutoApproveWindowOutcome::CancelledPolicyChanged);
+        let rec: serde_json::Value = serde_json::from_str(buf.contents().trim()).unwrap();
+        assert_eq!(rec["decision_source"], DECISION_SOURCE_CANCELLED);
+        assert_eq!(rec["cancel_reason"], "policy_changed");
+        assert!(held.decision.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn contract_red_stays_manual_hold_even_under_max_tier_orange() {
+        let buf = SharedBuf::default();
+        let (app, _path, _dir) = make_test_app(&policy_toml("green", r#"["green"]"#), buf.clone());
+        let mut held = hold_one(&app.hold, "POST", "/repos/org/repo/merges", br#"{}"#);
+        let out = run_auto_approve_window(
+            &app,
+            AutoApproveWindowParams {
+                held_id: held.id.clone(),
+                identity: "agent-a".into(),
+                route: "github".into(),
+                method: "POST".into(),
+                path: "/repos/org/repo/merges".into(),
+                body: br#"{}"#.to_vec(),
+                initial_generation: 1,
+                initial_max_tier: AutopilotMaxTier::Orange,
+                initial_grant: Some(MatchedHoldGrant {
+                    grant_id: "grant:444444444444".into(),
+                    allows_green: true,
+                    allows_orange: true,
+                }),
+                pending_window: Duration::from_millis(10),
+            },
+        )
+        .await;
+        assert_eq!(out, AutoApproveWindowOutcome::NotEligible);
+        assert!(buf.contents().is_empty());
+        assert!(held.decision.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn contract_audit_write_failure_fails_closed_and_does_not_forward() {
+        let buf = SharedBuf::default();
+        let (app, _path, _dir) = make_test_app(&policy_toml("green", r#"["green"]"#), buf.clone());
+        let mut held = hold_one(
+            &app.hold,
+            "POST",
+            "/repos/org/repo/issues/1/comments",
+            br#"{}"#,
+        );
+
+        buf.set_fail(true);
+        let out = run_auto_approve_window(
+            &app,
+            AutoApproveWindowParams {
+                held_id: held.id.clone(),
+                identity: "agent-a".into(),
+                route: "github".into(),
+                method: "POST".into(),
+                path: "/repos/org/repo/issues/1/comments".into(),
+                body: br#"{}"#.to_vec(),
+                initial_generation: 1,
+                initial_max_tier: AutopilotMaxTier::Green,
+                initial_grant: Some(MatchedHoldGrant {
+                    grant_id: "grant:5555555555555555".into(),
+                    allows_green: true,
+                    allows_orange: false,
+                }),
+                pending_window: Duration::from_millis(10),
+            },
+        )
+        .await;
+        assert_eq!(out, AutoApproveWindowOutcome::CancelledAuditUnavailable);
+        // Never approved, zero forwarded, entry remains pending in manual hold.
+        assert!(held.decision.try_recv().is_err());
+        assert!(app.hold.list().iter().any(|e| e.id == held.id));
+        assert!(buf.contents().is_empty());
+    }
+
+    #[tokio::test]
+    async fn try_approve_keep_hold_does_not_drop_entry_on_in_lock_cancel() {
+        let buf = SharedBuf::default();
+        let (app, _p, _d) = make_test_app(&policy_toml("green", r#"["green"]"#), buf.clone());
+        let mut held = hold_one(
+            &app.hold,
+            "POST",
+            "/repos/org/repo/issues/1/comments",
+            br#"{}"#,
+        );
+        let res = app
+            .hold
+            .try_approve_keep_hold(&held.id, APPROVER_AUTOPILOT, |_, _| false)
+            .await;
+        assert_eq!(res, None);
+        // Entry must NOT have been dropped!
+        assert!(held.decision.try_recv().is_err());
+        // Owner can still manually approve it afterwards.
+        let manual = tokio::spawn({
+            let app = Arc::clone(&app);
+            let id = held.id.clone();
+            async move { app.hold.approve(&id, "owner").await }
+        });
+        let dec = tokio::time::timeout(Duration::from_secs(2), &mut held.decision)
+            .await
+            .unwrap()
+            .unwrap();
+        match dec {
+            Decision::Approved {
+                approver, confirm, ..
+            } => {
+                assert_eq!(approver, "owner");
+                confirm.send(Confirm::Started);
+            }
+            other => panic!("expected manual Approved, got {other:?}"),
+        }
+        assert_eq!(manual.await.unwrap(), ApproveResult::Success);
+    }
+
+    #[tokio::test]
+    async fn durable_mode_emits_autopilot_decision_and_cancelled_records_to_durable_sink() {
+        use crate::durable::fault::MemFs;
+        use crate::durable::{DurableSink, Params};
+
+        let buf = SharedBuf::default();
+        let (mut app, policy_path, _dir) =
+            make_test_app(&policy_toml("green", r#"["green"]"#), buf.clone());
+        let fs = MemFs::new();
+        let sink = DurableSink::start(
+            Box::new(fs.clone()),
+            Params {
+                channel_capacity: 64,
+                write_timeout: Duration::from_millis(1500),
+                retry: Duration::from_millis(50),
+                max_record_bytes: 4096,
+                max_total_bytes: 1 << 30,
+                group_commit: false,
+                group_commit_max_ms: 5,
+                max_segment_bytes: 67_108_864,
+                shutdown_grace: Duration::from_millis(500),
+                ready_writes: 3,
+                ready_after: Duration::from_millis(200),
+            },
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        Arc::get_mut(&mut app).unwrap().durable = Some(Arc::clone(&sink));
+
+        // 1. Won approval emits autopilot_decision to durable sink.
+        let mut held1 = hold_one(
+            &app.hold,
+            "POST",
+            "/repos/org/repo/issues/1/comments",
+            br#"{}"#,
+        );
+        let t1 = tokio::spawn({
+            let app = Arc::clone(&app);
+            let id = held1.id.clone();
+            async move {
+                run_auto_approve_window(
+                    &app,
+                    AutoApproveWindowParams {
+                        held_id: id,
+                        identity: "agent-a".into(),
+                        route: "github".into(),
+                        method: "POST".into(),
+                        path: "/repos/org/repo/issues/1/comments".into(),
+                        body: br#"{}"#.to_vec(),
+                        initial_generation: 1,
+                        initial_max_tier: AutopilotMaxTier::Green,
+                        initial_grant: Some(MatchedHoldGrant {
+                            grant_id: "grant:0123456789abcdef".into(),
+                            allows_green: true,
+                            allows_orange: false,
+                        }),
+                        pending_window: Duration::from_millis(10),
+                    },
+                )
+                .await
+            }
+        });
+        let dec = tokio::time::timeout(Duration::from_secs(2), &mut held1.decision)
+            .await
+            .unwrap()
+            .unwrap();
+        match dec {
+            Decision::Approved { confirm, .. } => confirm.send(Confirm::Started),
+            other => panic!("expected Approved, got {other:?}"),
+        }
+        assert_eq!(
+            t1.await.unwrap(),
+            AutoApproveWindowOutcome::Approved(ApproveResult::Success)
+        );
+
+        // 2. Cancelled outcome emits autopilot_cancelled to durable sink.
+        let held2 = hold_one(
+            &app.hold,
+            "POST",
+            "/repos/org/repo/issues/1/comments",
+            br#"{}"#,
+        );
+        let t2 = tokio::spawn({
+            let app = Arc::clone(&app);
+            let id = held2.id.clone();
+            async move {
+                run_auto_approve_window(
+                    &app,
+                    AutoApproveWindowParams {
+                        held_id: id,
+                        identity: "agent-a".into(),
+                        route: "github".into(),
+                        method: "POST".into(),
+                        path: "/repos/org/repo/issues/1/comments".into(),
+                        body: br#"{}"#.to_vec(),
+                        initial_generation: 1,
+                        initial_max_tier: AutopilotMaxTier::Green,
+                        initial_grant: Some(MatchedHoldGrant {
+                            grant_id: "grant:0123456789abcdef".into(),
+                            allows_green: true,
+                            allows_orange: false,
+                        }),
+                        pending_window: Duration::from_millis(60),
+                    },
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        std::fs::write(&policy_path, policy_toml("off", r#"["green"]"#)).unwrap();
+        assert_eq!(
+            t2.await.unwrap(),
+            AutoApproveWindowOutcome::CancelledPolicyChanged
+        );
+        let _ = sink.shutdown().await;
+
+        let recs = fs.records();
+        let ap_recs: Vec<_> = recs
+            .iter()
+            .filter(|r| r.get("kind").and_then(|v| v.as_str()) == Some("autopilot_decision"))
+            .collect();
+        assert_eq!(
+            ap_recs.len(),
+            2,
+            "expected approved + cancelled durable records: {recs:?}"
+        );
+        assert!(ap_recs
+            .iter()
+            .any(|r| r["decision_source"] == DECISION_SOURCE_AUTOPILOT));
+        assert!(ap_recs
+            .iter()
+            .any(|r| r["decision_source"] == DECISION_SOURCE_CANCELLED));
+        // Best-effort stdout buffer stays untouched when durable sink is active.
+        assert!(buf.contents().is_empty());
+    }
+}

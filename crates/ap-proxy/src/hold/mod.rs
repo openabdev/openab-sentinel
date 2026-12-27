@@ -566,6 +566,41 @@ impl Table {
         Self::await_confirm(confirmed).await
     }
 
+    /// Like [`Table::approve_if`], but when `still_ok` returns `false` the entry is **NOT**
+    /// dropped: it remains pending in manual hold so the owner can still approve or deny it.
+    ///
+    /// Returns `None` when `still_ok` returned `false` (cancelled back to manual hold), or
+    /// `Some(ApproveResult)` once the transition was attempted.
+    pub async fn try_approve_keep_hold(
+        &self,
+        id: &str,
+        approver: &str,
+        still_ok: impl FnOnce(&str, &HeldRequest) -> bool,
+    ) -> Option<ApproveResult> {
+        let confirmed = {
+            let mut g = self.lock();
+            if g.pending.get(id).map(|e| still_ok(&e.identity, &e.req)) == Some(false) {
+                return None;
+            }
+            match g.finish(id, State::Approved, None) {
+                Some(mut entry) => {
+                    let (ctx, crx) = oneshot::channel();
+                    let decision = Decision::Approved {
+                        approver: approver.to_string(),
+                        confirm: ConfirmTx(ctx),
+                        github_card: entry.github_card.clone().map(Box::new),
+                    };
+                    match entry.tx.take().map(|tx| tx.send(decision)) {
+                        Some(Ok(())) => crx,
+                        _ => return Some(ApproveResult::ApprovedButAbandoned),
+                    }
+                }
+                None => return Some(Self::approve_when_decided(&g, id)),
+            }
+        };
+        Some(Self::await_confirm(confirmed).await)
+    }
+
     /// Wait up to [`CONFIRM_TIMEOUT`] for the handler's answer to an approve that already won.
     pub async fn await_confirm(confirmed: oneshot::Receiver<Confirm>) -> ApproveResult {
         match tokio::time::timeout(CONFIRM_TIMEOUT, confirmed).await {

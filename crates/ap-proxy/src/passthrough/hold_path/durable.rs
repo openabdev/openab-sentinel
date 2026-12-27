@@ -84,6 +84,48 @@ pub(super) enum Refusal {
     Policy { after_persist: bool },
 }
 
+/// Policy predicate checked at both `claim_begin` and `commit`.
+///
+/// For human approvals this is identical to `app.still_holds(identity, req)`.
+/// For Autopilot approvals (`approver == "autopilot"`), it additionally enforces
+/// that the live policy generation still matches `req.generation`, `max_tier` is
+/// not `Off`, and live Autopilot evaluation still yields `AutoApprove`.
+fn claim_policy_ok(
+    app: &PtApp,
+    identity: &str,
+    req: &HeldRequest,
+    autopilot_approved: bool,
+) -> bool {
+    if !autopilot_approved {
+        return app.still_holds(identity, req);
+    }
+    let Some(live) = app.policy.current() else {
+        return false;
+    };
+    if live.generation != req.generation {
+        return false;
+    }
+    let max_tier = live.snap.autopilot_max_tier();
+    if max_tier == ap_core::config::AutopilotMaxTier::Off {
+        return false;
+    }
+    if !super::super::still_held(&live.snap, identity, req) {
+        return false;
+    }
+    let Ok((ap_core::policy::Verdict::Hold, Some(g))) = live.snap.evaluate_verdict_with_hold_grant(
+        identity,
+        &req.route,
+        &req.method,
+        &req.path,
+        Some(&req.body),
+    ) else {
+        return false;
+    };
+    let risk = crate::autopilot::classify_autopilot_risk(&req.method, &req.path, Some(&req.body));
+    crate::autopilot::evaluate_autopilot(risk, max_tier, g.allows_green, g.allows_orange)
+        == crate::autopilot::AutopilotOutcome::AutoApprove
+}
+
 /// The forward claim (design 4.2). In order: mark the claim under the table lock (closed check and
 /// the policy look), enqueue `approved` and `forward_started` as one pair and wait for the ack of
 /// the second with no lock held, then close the claim under the lock (closed and policy again).
@@ -97,9 +139,10 @@ pub(super) async fn claim(
     approver: &str,
 ) -> Result<(), Refusal> {
     let identity = guard.ctx.identity.as_str();
+    let autopilot_approved = approver == crate::autopilot::APPROVER_AUTOPILOT;
     let claim = app
         .hold
-        .claim_begin(|| app.still_holds(identity, req))
+        .claim_begin(|| claim_policy_ok(app, identity, req, autopilot_approved))
         .map_err(|r| match r {
             crate::hold::ClaimRefusal::Closed => Refusal::Shutdown {
                 after_persist: false,
@@ -139,7 +182,7 @@ pub(super) async fn claim(
     // Test-only kill point: D is durable and A has not run.
     crate::durable::failpoints::hit(crate::durable::failpoints::D_DURABLE_BEFORE_A);
     claim
-        .commit(|| app.still_holds(identity, req))
+        .commit(|| claim_policy_ok(app, identity, req, autopilot_approved))
         .map_err(|r| match r {
             crate::hold::ClaimRefusal::Closed => Refusal::Shutdown {
                 after_persist: true,
@@ -194,6 +237,244 @@ pub(super) fn refused(guard: &mut Guard, confirm: &SharedConfirm, r: Refusal) ->
             };
             guard.write(transition, None, Some("dropped_on_reload"), Some(503));
             Code::DroppedOnReload
+        }
+    }
+}
+
+#[cfg(test)]
+mod autopilot_durable_claim_tests {
+    use super::*;
+    use crate::audit_sink::AuditSink;
+    use crate::durable::fault::MemFs;
+    use crate::durable::Params;
+    use crate::hold::Limits;
+    use ap_core::config;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn temp_dir() -> TempDir {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let p =
+            std::env::temp_dir().join(format!("ap-durable-autopilot-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+
+    fn policy_toml(max_tier: &str, async_mode: bool) -> String {
+        let mode_line = if async_mode {
+            "hold_mode = \"async\"\n"
+        } else {
+            ""
+        };
+        format!(
+            r#"version = 1
+[listen]
+proxy = "127.0.0.1:8080"
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "agent-a"
+caller_key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+[[route]]
+name = "github"
+host = "api.github.com"
+mode = "passthrough"
+{mode_line}[[grant]]
+identity = "agent-a"
+route = "github"
+methods = ["POST"]
+decision = "hold"
+path_patterns = ["/repos/*/*/issues/*/comments"]
+autopilot_tiers = ["green"]
+[autopilot]
+max_tier = "{max_tier}"
+pending_window_secs = 10
+"#
+        )
+    }
+
+    fn durable_params() -> Params {
+        Params {
+            channel_capacity: 64,
+            write_timeout: Duration::from_millis(1500),
+            retry: Duration::from_millis(50),
+            max_record_bytes: 4096,
+            max_total_bytes: 1 << 30,
+            group_commit: false,
+            group_commit_max_ms: 5,
+            max_segment_bytes: 67_108_864,
+            shutdown_grace: Duration::from_millis(500),
+            ready_writes: 3,
+            ready_after: Duration::from_millis(200),
+        }
+    }
+
+    async fn setup(
+        async_mode: bool,
+    ) -> (
+        Arc<PtApp>,
+        Arc<DurableSink>,
+        MemFs,
+        PathBuf,
+        TempDir,
+        Arc<HeldRequest>,
+        Guard,
+    ) {
+        let dir = temp_dir();
+        let policy_path = dir.0.join("policy.toml");
+        let text = policy_toml("green", async_mode);
+        std::fs::write(&policy_path, &text).unwrap();
+        let cfg = config::load(&text).unwrap();
+        let fs = MemFs::new();
+        let sink =
+            DurableSink::start(Box::new(fs.clone()), durable_params(), Arc::new(|_| {})).unwrap();
+        let limits = Limits {
+            hold: Duration::from_secs(30),
+            max_total: 16,
+            max_per_identity: 8,
+            cooldown: Duration::from_secs(0),
+        };
+        let mut app_val = PtApp::build(
+            policy_path.clone(),
+            cfg,
+            &text,
+            AuditSink::new(Box::new(std::io::sink())),
+            reqwest::Client::new(),
+            reqwest::Client::new(),
+            limits,
+        );
+        Arc::get_mut(&mut app_val).unwrap().durable = Some(Arc::clone(&sink));
+        let app = app_val;
+        let req = Arc::new(HeldRequest {
+            method: "POST".into(),
+            route: "github".into(),
+            upstream: Upstream {
+                scheme: "https".into(),
+                host: "api.github.com".into(),
+                port: 443,
+                keep_auth: vec![],
+            },
+            generation: 1,
+            path: "/repos/org/repo/issues/1/comments".into(),
+            query: None,
+            headers: vec![],
+            body: Bytes::from_static(br#"{"body":"hello"}"#),
+            token_admitted: false,
+            risk: libnearpush::RiskLevel::None,
+        });
+        let ctx = Ctx {
+            identity: "agent-a".into(),
+            route: Some("github".into()),
+            method: "POST".into(),
+            path: "/repos/org/repo/issues/1/comments".into(),
+            auth_present: true,
+            started: Instant::now(),
+            peer: None,
+            caller_reason: None,
+        };
+        let guard = Guard {
+            app: Arc::clone(&app),
+            ctx,
+            id: "0123456789abcdef0123456789abcdef".into(),
+            digest: "deadbeef".into(),
+            phase: Phase::Done,
+            rx: None,
+            started: Arc::new(Started::new()),
+        };
+        (app, sink, fs, policy_path, dir, req, guard)
+    }
+
+    #[tokio::test]
+    async fn durable_claim_refuses_autopilot_after_kill_switch_before_claim_begin() {
+        for async_mode in [false, true] {
+            let (app, sink, fs, policy_path, _dir, req, guard) = setup(async_mode).await;
+
+            // Reload policy to max_tier = "off" (generation bump 1 -> 2) before claim_begin.
+            std::fs::write(&policy_path, policy_toml("off", async_mode)).unwrap();
+            let res = claim(
+                &app,
+                &sink,
+                &guard,
+                &req,
+                crate::autopilot::APPROVER_AUTOPILOT,
+            )
+            .await;
+            assert_eq!(
+                res,
+                Err(Refusal::Policy {
+                    after_persist: false
+                }),
+                "async_mode={async_mode}: kill switch before claim_begin must refuse"
+            );
+            // Nothing persisted for forward_started, zero bytes forwarded.
+            assert!(
+                !fs.records().iter().any(|r| {
+                    matches!(
+                        r.get("kind").and_then(|v| v.as_str()),
+                        Some("approved" | "forward_started")
+                    )
+                }),
+                "async_mode={async_mode}: no approved/forward_started record may be persisted, got {:?}",
+                fs.records()
+            );
+            let _ = sink.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_claim_refuses_autopilot_after_kill_switch_between_begin_and_commit() {
+        for async_mode in [false, true] {
+            let (app, sink, fs, policy_path, _dir, req, guard) = setup(async_mode).await;
+
+            // Hold claim between claim_begin and commit using the existing pause hook.
+            let gate = crate::passthrough::pause::Gate::new();
+            app.pause.set_claiming(Arc::clone(&gate));
+            let task = tokio::spawn({
+                let app = Arc::clone(&app);
+                let sink = Arc::clone(&sink);
+                let req = Arc::clone(&req);
+                let guard_ctx = guard.ctx.clone();
+                let guard_id = guard.id.clone();
+                let guard_digest = guard.digest.clone();
+                async move {
+                    let g = Guard {
+                        app: Arc::clone(&app),
+                        ctx: guard_ctx,
+                        id: guard_id,
+                        digest: guard_digest,
+                        phase: Phase::Done,
+                        rx: None,
+                        started: Arc::new(Started::new()),
+                    };
+                    claim(&app, &sink, &g, &req, crate::autopilot::APPROVER_AUTOPILOT).await
+                }
+            });
+
+            // Wait until claim_begin succeeded and task is paused before commit.
+            gate.arrived().await;
+
+            // Flip kill switch (max_tier = "off", generation 1 -> 2) before commit.
+            std::fs::write(&policy_path, policy_toml("off", async_mode)).unwrap();
+            gate.release();
+
+            let res = task.await.unwrap();
+            assert_eq!(
+                res,
+                Err(Refusal::Policy {
+                    after_persist: true
+                }),
+                "async_mode={async_mode}: kill switch between claim_begin and commit must refuse"
+            );
+            let _ = sink.shutdown().await;
+            let _ = fs;
         }
     }
 }

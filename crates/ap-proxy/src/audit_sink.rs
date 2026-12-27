@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use ap_core::audit::{AuditRec, HoldRec, WouldHoldRec};
+use ap_core::audit::{AuditRec, AutopilotDecisionRec, HoldRec, WouldHoldRec};
 
 /// Standard output, locked for each write.
 struct Stdout;
@@ -89,6 +89,13 @@ impl AuditSink {
     /// Write a dry-run would-hold event.
     pub fn write_would_hold(&self, rec: &WouldHoldRec) {
         self.write_line(&rec.to_json_line());
+    }
+
+    /// Write an Autopilot decision record, returning an error if it did not reach the sink.
+    ///
+    /// Callers MUST fail closed (do not forward) when this returns `Err`.
+    pub fn try_write_autopilot_decision(&self, rec: &AutopilotDecisionRec) -> io::Result<()> {
+        self.try_write_line(&rec.to_json_line())
     }
 
     /// Number of audit lines that failed to write since start.

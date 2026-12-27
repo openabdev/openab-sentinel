@@ -1770,6 +1770,35 @@ impl GateStore {
         })
     }
 
+    /// Transitions a still-pending event to `EventStatus::Approved`, attaching the
+    /// autopilot status marker (e.g. `"已由 autopilot 放行"`) while **preserving** the
+    /// original title when non-empty, and broadcasts the update so clients leave pending state.
+    pub fn resolve_autopilot_event(&self, event_id: &str, status_marker: &str) -> bool {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        let Some(&cursor) = guard.event_cursors.get(event_id) else {
+            return false;
+        };
+        let Some(event) = guard.events.get_mut(&cursor) else {
+            return false;
+        };
+        Self::refresh_expiry(event, OffsetDateTime::now_utc());
+        if event.status != EventStatus::Pending {
+            return false;
+        }
+        event.status = EventStatus::Approved;
+        let marker = status_marker.trim();
+        if !marker.is_empty() && !event.title.contains(marker) {
+            if event.title.trim().is_empty() {
+                event.title = marker.to_string();
+            } else {
+                event.title = format!("{}（{}）", event.title, marker);
+            }
+        }
+        let updated = event.clone();
+        let _ = guard.tx.send(updated);
+        true
+    }
+
     /// Updates display-only metadata (`title`, `visibility`, `github_login`) on a still-pending
     /// event and broadcasts the updated event to subscribers. Never modifies `risk`, `scan`,
     /// `status`, `decision`, `cursor`, `expiry`, or `raw_action`.

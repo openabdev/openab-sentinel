@@ -5617,3 +5617,367 @@ path_patterns = ["/repos/*/*/pulls/*/merge"]
     let _ = t.app.hold.drop_all();
     let _ = red_task.await;
 }
+
+mod autopilot_production_path_tests {
+    use super::*;
+    use crate::test_support::start_upstream;
+
+    fn autopilot_opts(max_tier: &str, async_mode: bool) -> Opts {
+        let mut o = Opts::default();
+        if async_mode {
+            o.route_extra = "hold_mode = \"async\"".to_string();
+        }
+        o.extra = format!("[autopilot]\nmax_tier = \"{max_tier}\"\npending_window_secs = 10\n");
+        o.tail = r#"
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["POST"]
+decision = "hold"
+path_patterns = ["/repos/*/*/issues/*/comments"]
+autopilot_tiers = ["green"]
+"#
+        .to_string();
+        o
+    }
+
+    #[tokio::test]
+    async fn production_path_blocking_and_async_green_auto_approve() {
+        for async_mode in [false, true] {
+            let up = start_upstream().await;
+            let ht = Ht::with(
+                if async_mode {
+                    "ap-prod-async"
+                } else {
+                    "ap-prod-block"
+                },
+                &up,
+                autopilot_opts("green", async_mode),
+            )
+            .await;
+
+            let req = ht
+                .builder(&ht.key, "POST", "/discord/repos/org/repo/issues/1/comments")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"body":"hello routine comment"}"#))
+                .unwrap();
+
+            crate::autopilot::set_test_pending_window(Some(Duration::from_millis(25)));
+            let resp = crate::passthrough::handle_inner(Arc::clone(&ht.app), req, None)
+                .await
+                .unwrap();
+            crate::autopilot::set_test_pending_window(None);
+
+            if async_mode {
+                assert_eq!(resp.status(), StatusCode::ACCEPTED);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                while up.hits.load(std::sync::atomic::Ordering::SeqCst) == 0
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+                assert_eq!(
+                    up.hits.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "async autopilot must forward once"
+                );
+            } else {
+                assert_eq!(resp.status(), StatusCode::OK);
+                assert_eq!(
+                    up.hits.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "blocking autopilot must forward once"
+                );
+            }
+
+            let raw = String::from_utf8(ht.audit.lock().unwrap().clone()).unwrap();
+            assert!(
+                raw.contains(r#""approver":"autopilot""#),
+                "async_mode={async_mode}: expected autopilot approver in audit: {raw}"
+            );
+            assert!(
+                raw.contains(r#""owner_presence_verified":false"#),
+                "async_mode={async_mode}: expected owner_presence_verified=false in audit: {raw}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn production_path_blocking_and_async_claim_start_rejects_stale_generation() {
+        for async_mode in [false, true] {
+            let up = start_upstream().await;
+            let ht = Ht::with(
+                if async_mode {
+                    "ap-stale-async"
+                } else {
+                    "ap-stale-block"
+                },
+                &up,
+                autopilot_opts("green", async_mode),
+            )
+            .await;
+
+            let gate = crate::passthrough::pause::Gate::new();
+            ht.app.pause.set_in_claim(Arc::clone(&gate));
+
+            let req = ht
+                .builder(&ht.key, "POST", "/discord/repos/org/repo/issues/1/comments")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"body":"hello routine comment"}"#))
+                .unwrap();
+
+            let handler = tokio::spawn({
+                let app = Arc::clone(&ht.app);
+                async move {
+                    crate::autopilot::set_test_pending_window(Some(Duration::from_millis(20)));
+                    let resp = crate::passthrough::handle_inner(app, req, None).await;
+                    crate::autopilot::set_test_pending_window(None);
+                    resp
+                }
+            });
+
+            // Wait until autopilot won approval and entered HeldBody::claim_start.
+            tokio::time::timeout(Duration::from_secs(3), gate.arrived())
+                .await
+                .expect("handler must reach claim_start");
+
+            // Flip kill switch (max_tier = "off", generation bump 1 -> 2) inside claim_start.
+            let old_text = std::fs::read_to_string(&ht.policy).unwrap();
+            let new_text = old_text.replace("max_tier = \"green\"", "max_tier = \"off\"");
+            std::fs::write(&ht.policy, new_text).unwrap();
+            gate.release();
+
+            let resp = handler.await.unwrap().unwrap();
+            if async_mode {
+                assert_eq!(resp.status(), StatusCode::ACCEPTED);
+                ht.app.async_tasks.idle().await;
+            } else {
+                assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            }
+            let raw = String::from_utf8(ht.audit.lock().unwrap().clone()).unwrap();
+            assert!(
+                raw.contains(r#""transition":"dropped_on_reload""#),
+                "async_mode={async_mode}: stale generation in claim_start must record dropped_on_reload: {raw}"
+            );
+            assert!(
+                !raw.contains(r#""transition":"forward_started""#),
+                "async_mode={async_mode}: stale generation in claim_start must never record forward_started: {raw}"
+            );
+            assert!(
+                raw.contains(r#""decision_source":"autopilot_cancelled""#),
+                "async_mode={async_mode}: stale generation in claim_start must emit autopilot_cancelled audit: {raw}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn production_path_audit_write_failure_keeps_hold_and_zero_upstream_hits() {
+        let up = start_upstream().await;
+        let sw = Switch::default();
+        let mut o = autopilot_opts("green", false);
+        o.sink = Some(sw.clone());
+        let ht = Ht::with("ap-audit-fail", &up, o).await;
+
+        let req = ht
+            .builder(&ht.key, "POST", "/discord/repos/org/repo/issues/1/comments")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"body":"hello routine comment"}"#))
+            .unwrap();
+
+        let handler = tokio::spawn({
+            let app = Arc::clone(&ht.app);
+            async move {
+                crate::autopilot::set_test_pending_window(Some(Duration::from_millis(80)));
+                let resp = crate::passthrough::handle_inner(app, req, None).await;
+                crate::autopilot::set_test_pending_window(None);
+                resp
+            }
+        });
+
+        // Wait until the request is admitted into manual hold (held audit succeeded).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let held_id = loop {
+            if let Some(p) = ht.app.hold.list().into_iter().next() {
+                break p.id;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "request was not admitted into hold"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+
+        // Fail the audit sink before autopilot's pending window expires.
+        sw.fail_all.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+
+        // Zero upstream hits and entry MUST remain pending in manual hold!
+        assert_eq!(
+            up.hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "audit write failure must result in zero upstream hits"
+        );
+        assert!(
+            ht.app.hold.list().iter().any(|e| e.id == held_id),
+            "entry must remain pending in manual hold on gating audit write failure"
+        );
+
+        // Owner can still manually deny it after sink recovers.
+        sw.fail_all.store(false, Ordering::SeqCst);
+        assert_eq!(
+            ht.app.hold.deny(&held_id, "owner"),
+            crate::hold::DenyResult::Denied
+        );
+        let resp = handler.await.unwrap().unwrap();
+        assert_eq!(resp.status(), StatusCode::LOCKED);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn production_path_apns_card_sync_approved_preserves_title_and_audit_fail_stays_pending()
+    {
+        fn make_store() -> libnearpush::GateStore {
+            libnearpush::GateStore::new(libnearpush::GateConfig {
+                rp_id: "gate.example.test".to_string(),
+                rp_name: "Sentinel".to_string(),
+                expected_origin: "https://gate.example.test".to_string(),
+                apple_app_id: "TEAM.com.example.sentinel".to_string(),
+                server_public_key_b64: None,
+                protocol_version: "1".to_string(),
+                production_mode: true,
+                require_passkey_session: false,
+            })
+        }
+
+        // Case 1: Autopilot approve transitions GateEvent Pending -> Approved,
+        // includes "已由 autopilot 放行", and preserves original title.
+        let up = start_upstream().await;
+        let mut ht = Ht::with("ap-card-sync-ok", &up, autopilot_opts("green", false)).await;
+        let store = make_store();
+        let _apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut ht.app, store.clone())
+            .expect("attach GateStore");
+
+        let req = ht
+            .builder(&ht.key, "POST", "/discord/repos/org/repo/issues/1/comments")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"body":"hello routine comment"}"#))
+            .unwrap();
+
+        let handler = tokio::spawn({
+            let app = Arc::clone(&ht.app);
+            async move {
+                crate::autopilot::set_test_pending_window(Some(Duration::from_millis(60)));
+                let resp = crate::passthrough::handle_inner(app, req, None).await;
+                crate::autopilot::set_test_pending_window(None);
+                resp
+            }
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let held_id = loop {
+            if let Some(p) = ht.app.hold.list().into_iter().next() {
+                break p.id;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "request was not admitted into hold"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        let now = time::OffsetDateTime::now_utc();
+        let initial_ev = store
+            .get_event(&held_id, now)
+            .expect("GateEvent must be published");
+        assert_eq!(initial_ev.status, libnearpush::EventStatus::Pending);
+        let original_title = if initial_ev.title.trim().is_empty() {
+            let t = "Issue #1 comment".to_string();
+            assert!(store.update_event_display_metadata(&held_id, Some(t.clone()), None, None));
+            t
+        } else {
+            initial_ev.title.clone()
+        };
+
+        let resp = handler.await.unwrap().unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let updated_ev = store
+            .get_event(&held_id, time::OffsetDateTime::now_utc())
+            .expect("GateEvent must still exist");
+        assert_eq!(updated_ev.status, libnearpush::EventStatus::Approved);
+        assert!(
+            updated_ev.title.contains("已由 autopilot 放行"),
+            "title must carry autopilot marker: {:?}",
+            updated_ev.title
+        );
+        assert!(
+            updated_ev.title.contains(&original_title),
+            "original title {:?} must be preserved in {:?}",
+            original_title,
+            updated_ev.title
+        );
+
+        // Case 2: Audit write failure keeps GateEvent Pending and forwards zero bytes.
+        let up2 = start_upstream().await;
+        let sw = Switch::default();
+        let mut o2 = autopilot_opts("green", false);
+        o2.sink = Some(sw.clone());
+        let mut ht2 = Ht::with("ap-card-sync-fail", &up2, o2).await;
+        let store2 = make_store();
+        let _apns2 =
+            crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut ht2.app, store2.clone())
+                .expect("attach GateStore");
+
+        let req2 = ht2
+            .builder(
+                &ht2.key,
+                "POST",
+                "/discord/repos/org/repo/issues/1/comments",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"body":"hello routine comment"}"#))
+            .unwrap();
+
+        let handler2 = tokio::spawn({
+            let app = Arc::clone(&ht2.app);
+            async move {
+                crate::autopilot::set_test_pending_window(Some(Duration::from_millis(80)));
+                let resp = crate::passthrough::handle_inner(app, req2, None).await;
+                crate::autopilot::set_test_pending_window(None);
+                resp
+            }
+        });
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+        let held_id2 = loop {
+            if let Some(p) = ht2.app.hold.list().into_iter().next() {
+                break p.id;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline2,
+                "request was not admitted into hold"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+
+        sw.fail_all.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+
+        assert_eq!(up2.hits.load(Ordering::SeqCst), 0);
+        let ev2 = store2
+            .get_event(&held_id2, time::OffsetDateTime::now_utc())
+            .expect("GateEvent must still exist");
+        assert_eq!(
+            ev2.status,
+            libnearpush::EventStatus::Pending,
+            "card must stay Pending when autopilot gating audit write fails"
+        );
+        assert!(!ev2.title.contains("已由 autopilot 放行"));
+
+        sw.fail_all.store(false, Ordering::SeqCst);
+        assert_eq!(
+            ht2.app.hold.deny(&held_id2, "owner"),
+            crate::hold::DenyResult::Denied
+        );
+        let resp2 = handler2.await.unwrap().unwrap();
+        assert_eq!(resp2.status(), StatusCode::LOCKED);
+    }
+}

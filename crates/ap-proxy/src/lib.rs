@@ -14,6 +14,7 @@ pub mod apns_wiring;
 pub mod approval;
 pub mod async_poll;
 pub mod audit_sink;
+pub mod autopilot;
 pub mod card_display;
 pub mod durable;
 pub mod evidence;

@@ -12,6 +12,7 @@ toml = "0.8"
 http = "1"
 graphql-parser = "=0.4.1"
 oab-tailnet-identity = { path = "../oab-tailnet-identity" }
+sha2 = "0.10"
 
 [dev-dependencies]
 url = "2"
