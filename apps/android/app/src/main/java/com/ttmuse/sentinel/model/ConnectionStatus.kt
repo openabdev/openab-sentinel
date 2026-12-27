@@ -135,7 +135,11 @@ object ConnectionStatusFormatter {
                 wsReconnectExhausted ->
                     ResolvedConnectionPhase(
                         ConnectionPhase.DISCONNECTED,
-                        cleanDetail ?: "Connection failed after retries"
+                        if (cleanDetail != null) {
+                            "$cleanDetail — Retrying automatically…"
+                        } else {
+                            "Connection failed — Retrying automatically…"
+                        }
                     )
                 wsConnecting && wsHasConnectedInSession ->
                     ResolvedConnectionPhase(ConnectionPhase.RECONNECTING, cleanDetail)

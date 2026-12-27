@@ -66,6 +66,8 @@ import com.ttmuse.sentinel.model.SignedDecisionRequest
 import com.ttmuse.sentinel.model.ThemeID
 import com.ttmuse.sentinel.net.EventFeedSocket
 import com.ttmuse.sentinel.net.GateHttpException
+import com.ttmuse.sentinel.net.NetworkRecoveryGate
+import com.ttmuse.sentinel.net.NetworkRecoveryMonitor
 import com.ttmuse.sentinel.net.OkHttpFeedTransport
 import com.ttmuse.sentinel.net.OkHttpTransport
 import com.ttmuse.sentinel.push.AppVisibility
@@ -111,6 +113,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private var resyncJob: Job? = null
     private var expiryTickerJob: Job? = null
     private var eventSocket: EventFeedSocket? = null
+    private var networkMonitor: NetworkRecoveryMonitor? = null
+    private val networkRecoveryGate = NetworkRecoveryGate()
+    private var isSessionAuthBlocked: Boolean = false
     private val unpairCoordinator = UnpairCoordinator(UnpairSessionRegistry.shared)
     private var settingsDialogHandle: SettingsDialog.Handle? = null
     private var autopilotToggleInFlight: Boolean = false
@@ -187,10 +192,12 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         FcmRegistration.syncTokenIfAvailable(this, store, sessionRouter.activePairingClient(), scope)
         pruneExpiredEventsIfNeeded()
         ensureExpiryTicker()
+        startNetworkMonitorIfNeeded()
     }
 
     override fun onStop() {
         isForeground = false
+        stopNetworkMonitor()
         AppVisibility.exitForeground(this)
         expiryTickerJob?.cancel()
         expiryTickerJob = null
@@ -259,6 +266,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         expiryTickerJob = null
         demoGeneratorJob?.cancel()
         demoGeneratorJob = null
+        stopNetworkMonitor()
         eventSocket?.shutdown()
         eventSocket = null
         scope.cancel()
@@ -268,6 +276,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     private fun disconnectEventFeed() {
+        stopNetworkMonitor()
         eventSocket?.shutdown()
         eventSocket = null
         activeTransportEndpoint = null
@@ -277,6 +286,62 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         wsReconnectExhausted = false
         wsLastConnectedAtMillis = null
         wsLastError = null
+    }
+
+    private fun isFeedAuthBlocked(): Boolean =
+        !activeProfileKeyPresent || isSessionAuthBlocked
+
+    private fun startNetworkMonitorIfNeeded() {
+        if (!isForeground || store.demoModeEnabled || isFeedAuthBlocked()) {
+            stopNetworkMonitor()
+            return
+        }
+        val profile = store.getActiveProfile()
+        if (profile == null || !profile.isPaired) {
+            stopNetworkMonitor()
+            return
+        }
+        val monitorGen = networkRecoveryGate.beginSession()
+        networkMonitor?.stop()
+        networkMonitor = NetworkRecoveryMonitor(this) {
+            runOnUiThread {
+                handleNetworkRecovered(monitorGen)
+            }
+        }.also { it.start() }
+    }
+
+    private fun stopNetworkMonitor() {
+        networkRecoveryGate.endSession()
+        networkMonitor?.stop()
+        networkMonitor = null
+    }
+
+    private fun handleNetworkRecovered(monitorGeneration: Long) {
+        val profile = store.getActiveProfile()
+        val isPaired = profile != null && profile.isPaired
+        if (!networkRecoveryGate.canRecover(
+                callbackGeneration = monitorGeneration,
+                isForeground = isForeground,
+                isDemoMode = store.demoModeEnabled,
+                isAuthBlocked = isFeedAuthBlocked(),
+                isPaired = isPaired
+            )
+        ) {
+            return
+        }
+        val activeProfile = profile ?: return
+        if (wsConnected) return
+
+        val endpoint = activeProfile.endpoint.trim()
+        val existing = eventSocket
+        if (existing != null && activeTransportEndpoint == endpoint) {
+            wsReconnectExhausted = false
+            wsConnecting = true
+            updateConnectionIndicator()
+            existing.resetReconnectBudgetAndReconnect()
+        } else {
+            startLiveFeed(activeProfile, liveFeedState.currentEpoch)
+        }
     }
 
     private fun currentConnectionPresentation(): com.ttmuse.sentinel.model.ConnectionStatusPresentation {
@@ -531,6 +596,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
         newCardTracker.reset()
         initialCatchUpFailed = false
+        isSessionAuthBlocked = false
         wsConnected = false
         val sessionEpoch = liveFeedState.resetFor(profile.endpoint, profile.lastInstanceId)
         val existingKey = keyStoreForProfile(profile).peekExistingKeyInfo()
@@ -546,10 +612,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
         // Load card UI shell and start WebSocket + catch-up REST sync.
         startLiveFeed(profile, sessionEpoch)
+        startNetworkMonitorIfNeeded()
     }
 
     private fun startLiveFeed(profile: EndpointProfile, sessionEpoch: Long) {
-        if (store.demoModeEnabled) return
+        if (store.demoModeEnabled || isFeedAuthBlocked()) return
         val activeGate = sessionRouter.activeGateClient()
         val activeFeed = sessionRouter.activeFeedTransport()
 
@@ -668,12 +735,25 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 }
             },
             onReconnectExhausted = {
-                Log.w("SentinelWS", "Event feed reconnect attempts exhausted")
+                Log.w("SentinelWS", "Event feed reconnect attempts exhausted; continuing low-frequency retry")
                 runOnUiThread {
                     if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
                         wsConnected = false
                         wsConnecting = false
                         wsReconnectExhausted = true
+                        updateConnectionIndicator()
+                    }
+                }
+            },
+            onAuthFailure = {
+                Log.w("SentinelWS", "Event feed authentication rejected (HTTP 401); stopping retries")
+                runOnUiThread {
+                    if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
+                        isSessionAuthBlocked = true
+                        wsConnected = false
+                        wsConnecting = false
+                        wsReconnectExhausted = true
+                        stopNetworkMonitor()
                         updateConnectionIndicator()
                     }
                 }
