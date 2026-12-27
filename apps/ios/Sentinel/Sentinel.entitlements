@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>aps-environment</key>
+	<string>production</string>
 	<!-- Configure your Sentinel Gate Relying Party host. For tailnet-private RPs during
 	     real-device development/testing, append ?mode=developer and enable Associated Domains
 	     Development Mode on device (Apple's CDN cannot fetch AASA from private tailnet hosts). -->
