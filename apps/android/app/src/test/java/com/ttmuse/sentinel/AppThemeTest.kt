@@ -13,6 +13,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class AppThemeTest {
 
@@ -145,5 +146,93 @@ class AppThemeTest {
         }
         val statusHexes = ConnectionIndicatorTone.entries.map { it.colorHex }.toSet()
         assertEquals(4, statusHexes.size)
+    }
+
+    private fun repoRoot(): File {
+        var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
+        while (dir != null) {
+            if (File(dir, "apps/shared/themes.json").isFile) return dir
+            dir = dir.parentFile
+        }
+        throw AssertionError("Could not locate apps/shared/themes.json from ${System.getProperty("user.dir")}")
+    }
+
+    private fun extractSection(text: String, startMarker: String, endMarker: String): String {
+        val start = text.indexOf(startMarker)
+        assertTrue("Missing marker '$startMarker'", start >= 0)
+        val end = text.indexOf(endMarker, start + startMarker.length)
+        assertTrue("Missing end marker '$endMarker' after '$startMarker'", end > start)
+        return text.substring(start, end + endMarker.length)
+    }
+
+    @Test
+    fun sharedThemesJsonMatchesAndroidDefinitions() {
+        val json = JSONObject(File(repoRoot(), "apps/shared/themes.json").readText(Charsets.UTF_8))
+
+        assertEquals(json.getString("themePrefKey"), AppTheme.PREF_KEY)
+        assertEquals(json.getString("defaultTheme"), AppTheme.DEFAULT_THEME.storageKey)
+        assertEquals(json.getString("appearancePrefKey"), AppearanceMode.PREF_KEY)
+        assertEquals(json.getString("defaultAppearance"), AppearanceMode.DEFAULT_MODE.storageKey)
+
+        val appearances = json.getJSONArray("appearances")
+        assertEquals(appearances.length(), AppearanceMode.entries.size)
+        for (i in 0 until appearances.length()) {
+            val item = appearances.getJSONObject(i)
+            val mode = AppearanceMode.entries[i]
+            assertEquals("appearance[$i].id", item.getString("id"), mode.storageKey)
+            assertEquals("appearance[$i].displayName", item.getString("displayName"), mode.displayName)
+        }
+
+        val themes = json.getJSONArray("themes")
+        assertEquals(themes.length(), AppTheme.entries.size)
+        for (i in 0 until themes.length()) {
+            val item = themes.getJSONObject(i)
+            val theme = AppTheme.entries[i]
+            assertEquals("theme[$i].id", item.getString("id"), theme.storageKey)
+            assertEquals("theme[$i].displayName", item.getString("displayName"), theme.displayName)
+
+            for ((modeKey, palette) in listOf("light" to theme.lightPalette, "dark" to theme.darkPalette)) {
+                val p = item.getJSONObject(modeKey)
+                val ctx = "${theme.storageKey}.$modeKey"
+                assertEquals("$ctx.appBackground", p.getString("appBackground"), palette.appBackgroundHex)
+                assertEquals("$ctx.surfaceBackground", p.getString("surfaceBackground"), palette.surfaceBackgroundHex)
+                assertEquals("$ctx.surfaceBorder", p.getString("surfaceBorder"), palette.surfaceBorderHex)
+                assertEquals("$ctx.divider", p.getString("divider"), palette.dividerHex)
+                assertEquals("$ctx.primary", p.getString("primary"), palette.primaryHex)
+                assertEquals("$ctx.onPrimary", p.getString("onPrimary"), palette.onPrimaryHex)
+                assertEquals("$ctx.titleText", p.getString("titleText"), palette.titleTextHex)
+                assertEquals("$ctx.accent", p.getString("accent"), palette.accentHex)
+                assertEquals("$ctx.badgeBackground", p.getString("badgeBackground"), palette.badgeBackgroundHex)
+                assertEquals("$ctx.badgeBorder", p.getString("badgeBorder"), palette.badgeBorderHex)
+                assertEquals("$ctx.badgeText", p.getString("badgeText"), palette.badgeTextHex)
+                assertEquals("$ctx.textPrimary", p.getString("textPrimary"), palette.textPrimaryHex)
+                assertEquals("$ctx.textSecondary", p.getString("textSecondary"), palette.textSecondaryHex)
+                assertEquals("$ctx.textMuted", p.getString("textMuted"), palette.textMutedHex)
+                assertEquals("$ctx.selectedSurface", p.getString("selectedSurface"), palette.selectedSurfaceHex)
+            }
+        }
+    }
+
+    @Test
+    fun placeholderCardThemeTokensMatchBetweenAndroidAndIos() {
+        val root = repoRoot()
+        val androidHtml = File(root, "apps/android/app/src/main/assets/placeholder-card.html").readText(Charsets.UTF_8)
+        val iosHtml = File(root, "apps/ios/Sentinel/Resources/placeholder-card.html").readText(Charsets.UTF_8)
+
+        assertEquals(
+            "CSS :root tokens drifted between Android and iOS placeholder-card.html",
+            extractSection(androidHtml, ":root {", "}"),
+            extractSection(iosHtml, ":root {", "}")
+        )
+        assertEquals(
+            "CSS body[data-mode=\"light\"] tokens drifted between Android and iOS placeholder-card.html",
+            extractSection(androidHtml, "body[data-mode=\"light\"] {", "}"),
+            extractSection(iosHtml, "body[data-mode=\"light\"] {", "}")
+        )
+        assertEquals(
+            "JS applyPaletteVars drifted between Android and iOS placeholder-card.html",
+            extractSection(androidHtml, "function applyPaletteVars(palette) {", "\n  }"),
+            extractSection(iosHtml, "function applyPaletteVars(palette) {", "\n  }")
+        )
     }
 }

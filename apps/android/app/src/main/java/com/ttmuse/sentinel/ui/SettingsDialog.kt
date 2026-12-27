@@ -652,6 +652,7 @@ object SettingsDialog {
     class Handle internal constructor(
         private val renderProfileState: (SettingsProfileUiState) -> Unit,
         private val renderAutopilotState: (AutopilotUiState) -> Unit,
+        private val applyThemeAction: () -> Unit,
         private val isShowingProvider: () -> Boolean,
         private val dismissAction: () -> Unit,
         initialState: SettingsProfileUiState,
@@ -674,6 +675,12 @@ object SettingsDialog {
             autopilotState = next
             if (isShowingProvider()) {
                 renderAutopilotState(next)
+            }
+        }
+
+        fun refreshTheme() {
+            if (isShowingProvider()) {
+                applyThemeAction()
             }
         }
 
@@ -1375,6 +1382,15 @@ object SettingsDialog {
             endpointInput.setHintTextColor(currentPalette.textMuted)
             val strokePx = (1 * density).toInt().coerceAtLeast(1)
             val selectedStrokePx = (1.5f * density).toInt().coerceAtLeast(1)
+            themedButtons.forEach { button ->
+                button.setTextColor(currentPalette.primary)
+                button.background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 10f * density
+                    setColor(currentPalette.selectedSurface)
+                    setStroke(strokePx, currentPalette.surfaceBorder)
+                }
+            }
             themeChipViews.forEach { (theme, chip) ->
                 val selected = theme == currentAppTheme
                 chip.setTextColor(if (selected) currentPalette.onPrimary else currentPalette.textPrimary)
@@ -1438,6 +1454,7 @@ object SettingsDialog {
         handle = Handle(
             renderProfileState = renderProfileState,
             renderAutopilotState = renderAutopilotState,
+            applyThemeAction = applyThemeChrome,
             isShowingProvider = { dialog.isShowing },
             dismissAction = { dialog.dismiss() },
             initialState = initialState,

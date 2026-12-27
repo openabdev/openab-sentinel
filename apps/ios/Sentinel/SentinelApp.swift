@@ -99,13 +99,6 @@ struct SentinelApp: App {
         #endif
         _appState = StateObject(wrappedValue: resolvedAppState)
         appDelegate.apnsService = resolvedAppState.apnsService
-        let initialIsDark = resolvedAppState.appearanceMode.isDark(
-            systemIsDark: UITraitCollection.current.userInterfaceStyle == .dark
-        )
-        Self.configureShellAppearance(
-            palette: resolvedAppState.appTheme.palette(isDark: initialIsDark),
-            appearance: resolvedAppState.appearanceMode
-        )
     }
 
     private var effectiveIsDark: Bool {
@@ -130,6 +123,9 @@ struct SentinelApp: App {
             .background(effectivePalette.appBackground.ignoresSafeArea())
             .tint(effectivePalette.primary)
             .preferredColorScheme(appState.appearanceMode.colorScheme)
+            .onAppear {
+                Self.configureShellAppearance(palette: effectivePalette, appearance: appState.appearanceMode)
+            }
             .onChange(of: appState.appTheme) { _, _ in
                 Self.configureShellAppearance(palette: effectivePalette, appearance: appState.appearanceMode)
             }

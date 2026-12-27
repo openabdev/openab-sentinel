@@ -128,4 +128,98 @@ final class AppThemeTests: XCTestCase {
         XCTAssertEqual(obj["surface"] as? String, "#FFFDF8")
         XCTAssertEqual(obj["primary"] as? String, "#0E7A74")
     }
+
+    private func repoRootURL() -> URL {
+        // apps/ios/SentinelTests/AppThemeTests.swift -> repo root is 4 levels up
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
+
+    private func extractSection(from text: String, startMarker: String, endMarker: String) throws -> String {
+        let startRange = try XCTUnwrap(text.range(of: startMarker), "Missing marker '\(startMarker)'")
+        let endRange = try XCTUnwrap(
+            text.range(of: endMarker, range: startRange.upperBound..<text.endIndex),
+            "Missing end marker '\(endMarker)' after '\(startMarker)'"
+        )
+        return String(text[startRange.lowerBound..<endRange.upperBound])
+    }
+
+    func testSharedThemesJsonMatchesIOSDefinitions() throws {
+        let url = repoRootURL().appendingPathComponent("apps/shared/themes.json")
+        let data = try Data(contentsOf: url)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        XCTAssertEqual(json["themePrefKey"] as? String, AppTheme.prefKey)
+        XCTAssertEqual(json["defaultTheme"] as? String, AppTheme.defaultTheme.rawValue)
+        XCTAssertEqual(json["appearancePrefKey"] as? String, AppearanceMode.prefKey)
+        XCTAssertEqual(json["defaultAppearance"] as? String, AppearanceMode.defaultMode.rawValue)
+
+        let appearances = try XCTUnwrap(json["appearances"] as? [[String: String]])
+        XCTAssertEqual(appearances.count, AppearanceMode.allCases.count)
+        for (idx, item) in appearances.enumerated() {
+            let mode = AppearanceMode.allCases[idx]
+            XCTAssertEqual(item["id"], mode.rawValue, "appearance[\(idx)].id")
+            XCTAssertEqual(item["displayName"], mode.displayName, "appearance[\(idx)].displayName")
+        }
+
+        let themes = try XCTUnwrap(json["themes"] as? [[String: Any]])
+        XCTAssertEqual(themes.count, AppTheme.allCases.count)
+        for (idx, item) in themes.enumerated() {
+            let theme = AppTheme.allCases[idx]
+            XCTAssertEqual(item["id"] as? String, theme.rawValue, "theme[\(idx)].id")
+            XCTAssertEqual(item["displayName"] as? String, theme.displayName, "theme[\(idx)].displayName")
+
+            let pairs: [(String, CanonicalPalette)] = [("light", theme.lightPalette), ("dark", theme.darkPalette)]
+            for (modeKey, palette) in pairs {
+                let p = try XCTUnwrap(item[modeKey] as? [String: String], "\(theme.rawValue).\(modeKey)")
+                let ctx = "\(theme.rawValue).\(modeKey)"
+                XCTAssertEqual(p["appBackground"], CanonicalPalette.hexString(palette.appBackgroundHex), "\(ctx).appBackground")
+                XCTAssertEqual(p["surfaceBackground"], CanonicalPalette.hexString(palette.surfaceBackgroundHex), "\(ctx).surfaceBackground")
+                XCTAssertEqual(p["surfaceBorder"], CanonicalPalette.hexString(palette.surfaceBorderHex), "\(ctx).surfaceBorder")
+                XCTAssertEqual(p["divider"], CanonicalPalette.hexString(palette.dividerHex), "\(ctx).divider")
+                XCTAssertEqual(p["primary"], CanonicalPalette.hexString(palette.primaryHex), "\(ctx).primary")
+                XCTAssertEqual(p["onPrimary"], CanonicalPalette.hexString(palette.onPrimaryHex), "\(ctx).onPrimary")
+                XCTAssertEqual(p["titleText"], CanonicalPalette.hexString(palette.titleTextHex), "\(ctx).titleText")
+                XCTAssertEqual(p["accent"], CanonicalPalette.hexString(palette.accentHex), "\(ctx).accent")
+                XCTAssertEqual(p["badgeBackground"], CanonicalPalette.hexString(palette.badgeBackgroundHex), "\(ctx).badgeBackground")
+                XCTAssertEqual(p["badgeBorder"], CanonicalPalette.hexString(palette.badgeBorderHex), "\(ctx).badgeBorder")
+                XCTAssertEqual(p["badgeText"], CanonicalPalette.hexString(palette.badgeTextHex), "\(ctx).badgeText")
+                XCTAssertEqual(p["textPrimary"], CanonicalPalette.hexString(palette.textPrimaryHex), "\(ctx).textPrimary")
+                XCTAssertEqual(p["textSecondary"], CanonicalPalette.hexString(palette.textSecondaryHex), "\(ctx).textSecondary")
+                XCTAssertEqual(p["textMuted"], CanonicalPalette.hexString(palette.textMutedHex), "\(ctx).textMuted")
+                XCTAssertEqual(p["selectedSurface"], CanonicalPalette.hexString(palette.selectedSurfaceHex), "\(ctx).selectedSurface")
+            }
+        }
+    }
+
+    func testPlaceholderCardThemeTokensMatchBetweenIOSAndAndroid() throws {
+        let root = repoRootURL()
+        let androidHtml = try String(
+            contentsOf: root.appendingPathComponent("apps/android/app/src/main/assets/placeholder-card.html"),
+            encoding: .utf8
+        )
+        let iosHtml = try String(
+            contentsOf: root.appendingPathComponent("apps/ios/Sentinel/Resources/placeholder-card.html"),
+            encoding: .utf8
+        )
+
+        XCTAssertEqual(
+            try extractSection(from: androidHtml, startMarker: ":root {", endMarker: "}"),
+            try extractSection(from: iosHtml, startMarker: ":root {", endMarker: "}"),
+            "CSS :root tokens drifted between Android and iOS placeholder-card.html"
+        )
+        XCTAssertEqual(
+            try extractSection(from: androidHtml, startMarker: "body[data-mode=\"light\"] {", endMarker: "}"),
+            try extractSection(from: iosHtml, startMarker: "body[data-mode=\"light\"] {", endMarker: "}"),
+            "CSS body[data-mode=\"light\"] tokens drifted between Android and iOS placeholder-card.html"
+        )
+        XCTAssertEqual(
+            try extractSection(from: androidHtml, startMarker: "function applyPaletteVars(palette) {", endMarker: "\n  }"),
+            try extractSection(from: iosHtml, startMarker: "function applyPaletteVars(palette) {", endMarker: "\n  }"),
+            "JS applyPaletteVars drifted between Android and iOS placeholder-card.html"
+        )
+    }
 }

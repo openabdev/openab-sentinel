@@ -202,6 +202,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         if (store.appearanceMode == AppearanceMode.SYSTEM) {
             applyActiveTheme()
             pushStateToWebView()
+            settingsDialogHandle?.refreshTheme()
         }
     }
 
