@@ -934,7 +934,7 @@ impl FcmDispatcher {
             None => {
                 DISABLED_LOG_ONCE.call_once(|| {
                     eprintln!(
-                        "libnearpush: FCM push disabled (missing FCM configuration); gate/approval flow continues unaffected"
+                        "sentinel-gate-core: FCM push disabled (missing FCM configuration); gate/approval flow continues unaffected"
                     );
                 });
                 None
@@ -946,7 +946,7 @@ impl FcmDispatcher {
     pub fn disabled(store: GateStore) -> Self {
         DISABLED_LOG_ONCE.call_once(|| {
             eprintln!(
-                "libnearpush: FCM push disabled (missing FCM configuration); gate/approval flow continues unaffected"
+                "sentinel-gate-core: FCM push disabled (missing FCM configuration); gate/approval flow continues unaffected"
             );
         });
         Self {

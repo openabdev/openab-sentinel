@@ -110,7 +110,7 @@ class CanonicalPayloadsTest {
         )
         val derSig = ks.sign(preimage)
 
-        // Reconstruct ECPublicKey strictly from the 65-byte X9.63 encoding (same as libnearpush).
+        // Reconstruct ECPublicKey strictly from the 65-byte X9.63 encoding (same as sentinel-gate-core).
         val params = AlgorithmParameters.getInstance("EC").apply {
             init(ECGenParameterSpec("secp256r1"))
         }

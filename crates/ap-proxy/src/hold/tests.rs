@@ -48,7 +48,7 @@ fn req(auth: &str, body: &str) -> Arc<HeldRequest> {
         ],
         body: Bytes::copy_from_slice(body.as_bytes()),
         token_admitted: false,
-        risk: libnearpush::RiskLevel::Orange,
+        risk: sentinel_gate_core::RiskLevel::Orange,
     })
 }
 
@@ -1013,7 +1013,7 @@ async fn an_approved_entry_in_a_claim_is_invisible_to_the_table() {
     drop(c);
 }
 
-fn req_with_risk(auth: &str, body: &str, risk: libnearpush::RiskLevel) -> Arc<HeldRequest> {
+fn req_with_risk(auth: &str, body: &str, risk: sentinel_gate_core::RiskLevel) -> Arc<HeldRequest> {
     Arc::new(HeldRequest {
         method: "POST".into(),
         route: "discord".into(),
@@ -1043,18 +1043,18 @@ async fn tiered_preemption_admits_red_and_evicts_oldest_lower_tier() {
     let mut first = held(
         &t,
         "alice",
-        req_with_risk("a", "1", libnearpush::RiskLevel::Orange),
+        req_with_risk("a", "1", sentinel_gate_core::RiskLevel::Orange),
     );
     let second = held(
         &t,
         "alice",
-        req_with_risk("a", "2", libnearpush::RiskLevel::Orange),
+        req_with_risk("a", "2", sentinel_gate_core::RiskLevel::Orange),
     );
     // Incoming Red request must succeed even though alice is at max_per_identity=2.
     let red1 = held(
         &t,
         "alice",
-        req_with_risk("a", "3", libnearpush::RiskLevel::Red),
+        req_with_risk("a", "3", sentinel_gate_core::RiskLevel::Red),
     );
     // Oldest lower-tier hold is early-expired (Preempted) and no cooldown is started.
     assert!(matches!(first.decision.try_recv(), Ok(Decision::Preempted)));
@@ -1066,7 +1066,7 @@ async fn tiered_preemption_admits_red_and_evicts_oldest_lower_tier() {
     let red2 = held(
         &t,
         "alice",
-        req_with_risk("a", "4", libnearpush::RiskLevel::Red),
+        req_with_risk("a", "4", sentinel_gate_core::RiskLevel::Red),
     );
     assert_eq!(t.state(&second.id), Some(State::Expired));
     assert_eq!(t.state(&red2.id), Some(State::Pending));
@@ -1075,7 +1075,7 @@ async fn tiered_preemption_admits_red_and_evicts_oldest_lower_tier() {
     assert_eq!(
         refused(t.admit(
             "alice",
-            req_with_risk("a", "5", libnearpush::RiskLevel::Red),
+            req_with_risk("a", "5", sentinel_gate_core::RiskLevel::Red),
             |_, _| Ok(())
         )),
         Code::IdentityCap
@@ -1083,7 +1083,7 @@ async fn tiered_preemption_admits_red_and_evicts_oldest_lower_tier() {
     assert_eq!(
         refused(t.admit(
             "alice",
-            req_with_risk("a", "6", libnearpush::RiskLevel::Orange),
+            req_with_risk("a", "6", sentinel_gate_core::RiskLevel::Orange),
             |_, _| Ok(())
         )),
         Code::IdentityCap
@@ -1096,17 +1096,17 @@ async fn tiered_preemption_table_full_evicts_oldest_lower_tier_overall() {
     let mut bob = held(
         &t,
         "bob",
-        req_with_risk("b", "1", libnearpush::RiskLevel::Orange),
+        req_with_risk("b", "1", sentinel_gate_core::RiskLevel::Orange),
     );
     let carol = held(
         &t,
         "carol",
-        req_with_risk("c", "2", libnearpush::RiskLevel::Orange),
+        req_with_risk("c", "2", sentinel_gate_core::RiskLevel::Orange),
     );
     let alice_red = held(
         &t,
         "alice",
-        req_with_risk("a", "3", libnearpush::RiskLevel::Red),
+        req_with_risk("a", "3", sentinel_gate_core::RiskLevel::Red),
     );
     assert!(matches!(bob.decision.try_recv(), Ok(Decision::Preempted)));
     assert_eq!(t.state(&bob.id), Some(State::Expired));
@@ -1122,12 +1122,12 @@ async fn reserve_preemption_is_atomic_victim_survives_failed_admission() {
     let victim = held(
         &t,
         "alice",
-        req_with_risk("a", "1", libnearpush::RiskLevel::Orange),
+        req_with_risk("a", "1", sentinel_gate_core::RiskLevel::Orange),
     );
     let r = t
         .reserve(
             "alice",
-            req_with_risk("a", "2", libnearpush::RiskLevel::Red),
+            req_with_risk("a", "2", sentinel_gate_core::RiskLevel::Red),
         )
         .expect("reserve should allow pending preemption");
     // Before commit, victim MUST still be Pending.
@@ -1139,7 +1139,7 @@ async fn reserve_preemption_is_atomic_victim_survives_failed_admission() {
     let r2 = t
         .reserve(
             "alice",
-            req_with_risk("a", "3", libnearpush::RiskLevel::Red),
+            req_with_risk("a", "3", sentinel_gate_core::RiskLevel::Red),
         )
         .expect("reserve should allow pending preemption");
     assert_eq!(
@@ -1152,7 +1152,7 @@ async fn reserve_preemption_is_atomic_victim_survives_failed_admission() {
     let r3 = t
         .reserve(
             "alice",
-            req_with_risk("a", "4", libnearpush::RiskLevel::Red),
+            req_with_risk("a", "4", sentinel_gate_core::RiskLevel::Red),
         )
         .expect("reserve should allow pending preemption");
     let red = t.commit(r3, |_, _| true).expect("commit should succeed");
@@ -1166,12 +1166,12 @@ async fn reserve_async_preemption_is_atomic_victim_survives_drop() {
     let victim = held(
         &t,
         "bob",
-        req_with_risk("b", "1", libnearpush::RiskLevel::Orange),
+        req_with_risk("b", "1", sentinel_gate_core::RiskLevel::Orange),
     );
     let r = t
         .reserve_async(
             "alice",
-            req_with_risk("a", "2", libnearpush::RiskLevel::Red),
+            req_with_risk("a", "2", sentinel_gate_core::RiskLevel::Red),
         )
         .expect("reserve_async should allow pending preemption");
     assert_eq!(t.state(&victim.id), Some(State::Pending));
@@ -1181,7 +1181,7 @@ async fn reserve_async_preemption_is_atomic_victim_survives_drop() {
     let r2 = t
         .reserve_async(
             "alice",
-            req_with_risk("a", "3", libnearpush::RiskLevel::Red),
+            req_with_risk("a", "3", sentinel_gate_core::RiskLevel::Red),
         )
         .expect("reserve_async should allow pending preemption");
     let red = t.commit(r2, |_, _| true).expect("commit should succeed");
@@ -1195,17 +1195,17 @@ async fn tiered_preemption_prefers_same_identity_over_older_other_identity() {
     let bob_older = held(
         &t,
         "bob",
-        req_with_risk("b", "1", libnearpush::RiskLevel::Orange),
+        req_with_risk("b", "1", sentinel_gate_core::RiskLevel::Orange),
     );
     let alice_newer = held(
         &t,
         "alice",
-        req_with_risk("a", "2", libnearpush::RiskLevel::Orange),
+        req_with_risk("a", "2", sentinel_gate_core::RiskLevel::Orange),
     );
     let alice_red = held(
         &t,
         "alice",
-        req_with_risk("a", "3", libnearpush::RiskLevel::Red),
+        req_with_risk("a", "3", sentinel_gate_core::RiskLevel::Red),
     );
     // Same-identity victim is preferred even though bob's hold is older.
     assert_eq!(t.state(&alice_newer.id), Some(State::Expired));
@@ -1219,17 +1219,17 @@ async fn table_full_cross_identity_eviction_does_not_start_cooldown() {
     let mut bob = held(
         &t,
         "bob",
-        req_with_risk("b", "1", libnearpush::RiskLevel::Orange),
+        req_with_risk("b", "1", sentinel_gate_core::RiskLevel::Orange),
     );
     let _carol = held(
         &t,
         "carol",
-        req_with_risk("c", "2", libnearpush::RiskLevel::Orange),
+        req_with_risk("c", "2", sentinel_gate_core::RiskLevel::Orange),
     );
     let _alice_red = held(
         &t,
         "alice",
-        req_with_risk("a", "3", libnearpush::RiskLevel::Red),
+        req_with_risk("a", "3", sentinel_gate_core::RiskLevel::Red),
     );
     assert!(matches!(bob.decision.try_recv(), Ok(Decision::Preempted)));
     assert_eq!(t.state(&bob.id), Some(State::Expired));
@@ -1237,7 +1237,7 @@ async fn table_full_cross_identity_eviction_does_not_start_cooldown() {
     let _bob_retry = held(
         &t,
         "bob",
-        req_with_risk("b", "4", libnearpush::RiskLevel::Red),
+        req_with_risk("b", "4", sentinel_gate_core::RiskLevel::Red),
     );
 }
 
@@ -1271,12 +1271,12 @@ async fn dual_cap_plan_never_double_counts_or_evicts_on_unsatisfiable_total() {
     let alice_orange = held(
         &t,
         "alice",
-        req_with_risk("a", "1", libnearpush::RiskLevel::Orange),
+        req_with_risk("a", "1", sentinel_gate_core::RiskLevel::Orange),
     );
     let bob_red = held(
         &t,
         "bob",
-        req_with_risk("b", "2", libnearpush::RiskLevel::Red),
+        req_with_risk("b", "2", sentinel_gate_core::RiskLevel::Red),
     );
     // Reserve a slot for carol (pushing total to 3 while carol's sink append is in flight).
     // Manually insert into reserved+reserved_victims to model the dual-cap full state.
@@ -1286,7 +1286,7 @@ async fn dual_cap_plan_never_double_counts_or_evicts_on_unsatisfiable_total() {
     }
     let res = t.admit(
         "alice",
-        req_with_risk("a", "3", libnearpush::RiskLevel::Red),
+        req_with_risk("a", "3", sentinel_gate_core::RiskLevel::Red),
         |_, _| panic!("persist must not be called when dual-cap plan is unsatisfiable"),
     );
     assert_eq!(refused(res), Code::TableFull);
@@ -1302,19 +1302,19 @@ async fn concurrent_red_reserves_cannot_overcommit_single_lower_tier_victim() {
     let victim = held(
         &t,
         "bob",
-        req_with_risk("b", "1", libnearpush::RiskLevel::Orange),
+        req_with_risk("b", "1", sentinel_gate_core::RiskLevel::Orange),
     );
     let r1 = t
         .reserve(
             "alice",
-            req_with_risk("a", "2", libnearpush::RiskLevel::Red),
+            req_with_risk("a", "2", sentinel_gate_core::RiskLevel::Red),
         )
         .expect("first Red reserve pledges the single Orange victim");
     // Second concurrent Red reserve sees the victim already pledged and is rejected cleanly.
     let err = t
         .reserve(
             "carol",
-            req_with_risk("c", "3", libnearpush::RiskLevel::Red),
+            req_with_risk("c", "3", sentinel_gate_core::RiskLevel::Red),
         )
         .unwrap_err();
     assert_eq!(err, Code::TableFull);
@@ -1367,29 +1367,29 @@ async fn two_orange_holds_vs_two_concurrent_red_reserves_both_succeed_third_refu
     let o1 = held(
         &t,
         "alice",
-        req_with_risk("a", "o1", libnearpush::RiskLevel::Orange),
+        req_with_risk("a", "o1", sentinel_gate_core::RiskLevel::Orange),
     );
     let o2 = held(
         &t,
         "alice",
-        req_with_risk("a", "o2", libnearpush::RiskLevel::Orange),
+        req_with_risk("a", "o2", sentinel_gate_core::RiskLevel::Orange),
     );
     let r1 = t
         .reserve(
             "alice",
-            req_with_risk("a", "r1", libnearpush::RiskLevel::Red),
+            req_with_risk("a", "r1", sentinel_gate_core::RiskLevel::Red),
         )
         .expect("first Red reserve pledges first Orange hold");
     let r2 = t
         .reserve(
             "alice",
-            req_with_risk("a", "r2", libnearpush::RiskLevel::Red),
+            req_with_risk("a", "r2", sentinel_gate_core::RiskLevel::Red),
         )
         .expect("second Red reserve pledges second Orange hold");
     assert_eq!(
         t.reserve(
             "alice",
-            req_with_risk("a", "r3", libnearpush::RiskLevel::Red)
+            req_with_risk("a", "r3", sentinel_gate_core::RiskLevel::Red)
         )
         .unwrap_err(),
         Code::IdentityCap
@@ -1417,18 +1417,18 @@ async fn free_slot_reservation_commits_after_another_reserve_pledges() {
     let o1 = held(
         &t,
         "bob",
-        req_with_risk("b", "o1", libnearpush::RiskLevel::Orange),
+        req_with_risk("b", "o1", sentinel_gate_core::RiskLevel::Orange),
     );
     let r1 = t
         .reserve(
             "alice",
-            req_with_risk("a", "r1", libnearpush::RiskLevel::Orange),
+            req_with_risk("a", "r1", sentinel_gate_core::RiskLevel::Orange),
         )
         .expect("r1 takes the genuinely free slot");
     let r2 = t
         .reserve(
             "carol",
-            req_with_risk("c", "r2", libnearpush::RiskLevel::Red),
+            req_with_risk("c", "r2", sentinel_gate_core::RiskLevel::Red),
         )
         .expect("r2 pledges o1");
 
@@ -1455,29 +1455,29 @@ async fn cross_identity_pledge_does_not_bypass_per_identity_cap() {
     let alice_o1 = held(
         &t,
         "alice",
-        req_with_risk("a", "o1", libnearpush::RiskLevel::Orange),
+        req_with_risk("a", "o1", sentinel_gate_core::RiskLevel::Orange),
     );
     let bob_r1 = held(
         &t,
         "bob",
-        req_with_risk("b", "r1", libnearpush::RiskLevel::Red),
+        req_with_risk("b", "r1", sentinel_gate_core::RiskLevel::Red),
     );
     let carol_r1 = held(
         &t,
         "carol",
-        req_with_risk("c", "r1", libnearpush::RiskLevel::Red),
+        req_with_risk("c", "r1", sentinel_gate_core::RiskLevel::Red),
     );
     let r_carol = t
         .reserve(
             "dave",
-            req_with_risk("d", "r1", libnearpush::RiskLevel::Red),
+            req_with_risk("d", "r1", sentinel_gate_core::RiskLevel::Red),
         )
         .expect("dave's Red reserve pledges alice's o1 under total cap");
     // While dave's reservation holds the pledge on alice's o1, alice MUST still be at cap=1.
     let err = t
         .reserve(
             "alice",
-            req_with_risk("a", "o2", libnearpush::RiskLevel::Orange),
+            req_with_risk("a", "o2", sentinel_gate_core::RiskLevel::Orange),
         )
         .unwrap_err();
     assert_eq!(err, Code::IdentityCap);

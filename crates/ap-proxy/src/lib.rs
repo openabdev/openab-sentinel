@@ -577,9 +577,9 @@ a passthrough-only config has no per-UID rules"
             }
         }
     }
-    let gate_config = libnearpush::GateConfig::new("sentinel.local", "Sentinel Gate");
+    let gate_config = sentinel_gate_core::GateConfig::new("sentinel.local", "Sentinel Gate");
     let apns_store = match apns_wiring::device_store_path_from_env() {
-        Some(path) => match libnearpush::GateStore::open(gate_config, &path) {
+        Some(path) => match sentinel_gate_core::GateStore::open(gate_config, &path) {
             Ok(store) => {
                 eprintln!(
                     "auth-proxy: loaded persistent device store from {}",
@@ -600,7 +600,7 @@ a passthrough-only config has no per-UID rules"
                 "auth-proxy: {} unset; device/pairing registrations are in-memory only and will be lost on restart",
                 apns_wiring::DEVICE_STORE_PATH_ENV
             );
-            libnearpush::GateStore::new(gate_config)
+            sentinel_gate_core::GateStore::new(gate_config)
         }
     };
     let apns_state = match apns_wiring::ApnsDaemonState::wire_from_env(&mut app, apns_store) {
@@ -612,7 +612,7 @@ a passthrough-only config has no per-UID rules"
     };
     let payload_sweep_task = apns_state
         .store()
-        .spawn_expiry_sweep(libnearpush::DEFAULT_EXPIRY_SWEEP_INTERVAL);
+        .spawn_expiry_sweep(sentinel_gate_core::DEFAULT_EXPIRY_SWEEP_INTERVAL);
     let gate_bridge_task =
         Some(apns_state.spawn_decision_bridge(Arc::clone(&app.hold), app.policy_source()));
     let apns_listen_env = match apns_wiring::ApnsListenEnv::from_env() {

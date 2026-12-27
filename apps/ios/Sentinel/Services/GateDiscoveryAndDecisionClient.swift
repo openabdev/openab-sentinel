@@ -1,6 +1,6 @@
 import Foundation
 
-/// Response body for `POST /api/v1/decisions` (matches `libnearpush::types::DecisionOutcome`).
+/// Response body for `POST /api/v1/decisions` (matches `sentinel_gate_core::types::DecisionOutcome`).
 struct DecisionOutcomeResponse: Codable, Equatable {
     let decisionId: String
     let eventId: String
@@ -183,7 +183,7 @@ struct SignedAutopilotToggleRequest: Codable, Equatable {
     }
 }
 
-/// Canonical preimage builder matching `crates/libnearpush/src/crypto.rs` (`sentinel-gate-autopilot-v1`).
+/// Canonical preimage builder matching `crates/sentinel-gate-core/src/crypto.rs` (`sentinel-gate-autopilot-v1`).
 enum AutopilotCanonicalPayload {
     static let domain = "sentinel-gate-autopilot-v1"
 

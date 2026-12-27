@@ -9,17 +9,17 @@ use axum::Extension;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use http_body_util::BodyExt;
-use libnearpush::webauthn::{rp_id_sha256, sha256_hex};
-use libnearpush::{
+use ring::digest::{digest, SHA256};
+use ring::rand::SystemRandom;
+use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+use sentinel_gate_core::webauthn::{rp_id_sha256, sha256_hex};
+use sentinel_gate_core::{
     build_router, canonical_decision_preimage, canonical_pairing_preimage,
     canonical_passkey_register_preimage, format_rfc3339, DecisionKind, GateConfig, GateStore,
     PairingCompleteRequest, PasskeyAuthCompleteRequest, PasskeyRegisterCompleteRequest,
     PeerIdentity, PublishEventInput, RiskLevel, ScanSummary, SignedDecisionRequest,
     DEVICE_STORE_SCHEMA_VERSION,
 };
-use ring::digest::{digest, SHA256};
-use ring::rand::SystemRandom;
-use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
@@ -43,7 +43,7 @@ impl TempDir {
     fn new(label: &str) -> Self {
         let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "libnearpush-persist-{label}-{}-{seq}",
+            "sentinel-gate-core-persist-{label}-{}-{seq}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&path);
@@ -1265,7 +1265,7 @@ fn dual_device_first_response_wins_audit_and_online_offline_fanout() {
     );
     let ws_ev = ws_rx.try_recv().expect("online ws receives pending event");
     assert_eq!(ws_ev.id, "evt_fanout_1");
-    assert_eq!(ws_ev.status, libnearpush::EventStatus::Pending);
+    assert_eq!(ws_ev.status, sentinel_gate_core::EventStatus::Pending);
 
     // Device A (Android) approves first -> succeeds, clears payload, broadcasts Approved.
     let signed_at = format_rfc3339(now);
@@ -1294,18 +1294,21 @@ fn dual_device_first_response_wins_audit_and_online_offline_fanout() {
     let outcome_a = store
         .submit_decision(&req_a, ALICE, now)
         .expect("android approve succeeds");
-    assert_eq!(outcome_a.status, libnearpush::EventStatus::Approved);
+    assert_eq!(outcome_a.status, sentinel_gate_core::EventStatus::Approved);
 
     let ws_resolved = ws_rx
         .try_recv()
         .expect("ws receives resolved event broadcast");
     assert_eq!(ws_resolved.id, "evt_fanout_1");
-    assert_eq!(ws_resolved.status, libnearpush::EventStatus::Approved);
+    assert_eq!(
+        ws_resolved.status,
+        sentinel_gate_core::EventStatus::Approved
+    );
     assert!(ws_resolved.payload.is_none());
 
     // Persisted/stored event payload is cleared immediately after finalization.
     let stored = store.get_event("evt_fanout_1", now).expect("get event");
-    assert_eq!(stored.status, libnearpush::EventStatus::Approved);
+    assert_eq!(stored.status, sentinel_gate_core::EventStatus::Approved);
     assert!(stored.payload.is_none());
 
     // Device B (iOS) tries to deny -> 409 already_resolved, state unchanged.
@@ -1338,7 +1341,7 @@ fn dual_device_first_response_wins_audit_and_online_offline_fanout() {
     assert_eq!(err_b.status, axum::http::StatusCode::CONFLICT);
     assert_eq!(
         store.get_event("evt_fanout_1", now).unwrap().status,
-        libnearpush::EventStatus::Approved
+        sentinel_gate_core::EventStatus::Approved
     );
 
     // Audit records actual deciding device_id (Android approved, iOS rejected already_resolved).

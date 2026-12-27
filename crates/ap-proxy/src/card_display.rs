@@ -5,8 +5,8 @@
 //! [`CardDisplay::raw_action`] for detail views.
 
 use http::HeaderMap;
-pub use libnearpush::DisplayLocale;
-use libnearpush::{DecodedPayload, PayloadField};
+pub use sentinel_gate_core::DisplayLocale;
+use sentinel_gate_core::{DecodedPayload, PayloadField};
 use serde_json::Value;
 
 const MAX_DISPLAY_TITLE_CHARS: usize = 120;
@@ -3040,14 +3040,16 @@ mod tests {
 
     #[test]
     fn gate_event_omits_none_payload_and_round_trips_some_payload_in_store() {
-        let store =
-            libnearpush::GateStore::new(libnearpush::GateConfig::new("sentinel.test", "Test"));
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig::new(
+            "sentinel.test",
+            "Test",
+        ));
         let now = time::OffsetDateTime::now_utc();
-        let expiry = libnearpush::format_rfc3339(now + time::Duration::minutes(5));
+        let expiry = sentinel_gate_core::format_rfc3339(now + time::Duration::minutes(5));
 
         let no_payload = store
             .publish_event(
-                libnearpush::PublishEventInput {
+                sentinel_gate_core::PublishEventInput {
                     id: "evt_no_payload".to_string(),
                     caller: "demo-agent".to_string(),
                     target: "org/demo-repo".to_string(),
@@ -3055,8 +3057,8 @@ mod tests {
                     title: "No payload".to_string(),
                     payload_ref: "sha256:0".to_string(),
                     reason: "Synthetic".to_string(),
-                    risk: libnearpush::RiskLevel::None,
-                    scan: libnearpush::ScanSummary::default(),
+                    risk: sentinel_gate_core::RiskLevel::None,
+                    scan: sentinel_gate_core::ScanSummary::default(),
                     expiry: expiry.clone(),
                     visibility: None,
                     raw_action: None,
@@ -3081,7 +3083,7 @@ mod tests {
         };
         let with_payload = store
             .publish_event(
-                libnearpush::PublishEventInput {
+                sentinel_gate_core::PublishEventInput {
                     id: "evt_with_payload".to_string(),
                     caller: "demo-agent".to_string(),
                     target: "org/demo-repo".to_string(),
@@ -3089,8 +3091,8 @@ mod tests {
                     title: String::new(),
                     payload_ref: "sha256:1".to_string(),
                     reason: "Synthetic".to_string(),
-                    risk: libnearpush::RiskLevel::Orange,
-                    scan: libnearpush::ScanSummary::default(),
+                    risk: sentinel_gate_core::RiskLevel::Orange,
+                    scan: sentinel_gate_core::ScanSummary::default(),
                     expiry,
                     visibility: None,
                     raw_action: None,
@@ -3343,7 +3345,7 @@ mod tests {
     fn scan_summary_wire_shape_stays_category_and_count_only() {
         let mut hits = std::collections::BTreeMap::new();
         hits.insert("credential_pattern".to_string(), 2);
-        let summary = libnearpush::ScanSummary {
+        let summary = sentinel_gate_core::ScanSummary {
             hits,
             escalated: true,
         };

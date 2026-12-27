@@ -108,7 +108,9 @@ impl PolicyStore {
                             tailnet_identity: "policy-reload".into(),
                             device_id: "disk".into(),
                             change_id: format!("reload-gen-{}", next.generation),
-                            signed_at: libnearpush::format_rfc3339(time::OffsetDateTime::now_utc()),
+                            signed_at: sentinel_gate_core::format_rfc3339(
+                                time::OffsetDateTime::now_utc(),
+                            ),
                             from_mode: tier_str(prev.snap.autopilot_max_tier()),
                             to_mode: tier_str(next.snap.autopilot_max_tier()),
                             policy_generation: next.generation,
@@ -282,7 +284,7 @@ mod tests {
             "reload record should carry an RFC3339 server timestamp"
         );
         assert!(
-            libnearpush::parse_rfc3339(&recs[0].signed_at).is_ok(),
+            sentinel_gate_core::parse_rfc3339(&recs[0].signed_at).is_ok(),
             "signed_at should parse as RFC3339: {}",
             recs[0].signed_at
         );

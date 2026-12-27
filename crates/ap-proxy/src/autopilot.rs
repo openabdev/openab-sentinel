@@ -4,7 +4,7 @@
 //! approval state machine ([`crate::hold::Table::approve_if`]). No parallel allow
 //! bypass and no device-side auto-signing exist.
 //!
-//! The existing [`libnearpush::RiskLevel`] enum is reused directly
+//! The existing [`sentinel_gate_core::RiskLevel`] enum is reused directly
 //! (`RiskLevel::None` = Green, `RiskLevel::Orange` = Orange, `RiskLevel::Red` = Red).
 //!
 //! ## Red hard invariant
@@ -19,7 +19,7 @@ use std::time::Duration;
 use ap_core::audit::AutopilotDecisionRec;
 use ap_core::config::{AutopilotMaxTier, DEFAULT_AUTOPILOT_PENDING_WINDOW_SECS};
 use ap_core::policy::{MatchedHoldGrant, Verdict};
-use libnearpush::RiskLevel;
+use sentinel_gate_core::RiskLevel;
 
 use crate::apns_wiring::{hold_risk_level, is_merge_action};
 use crate::audit_sink::AuditSink;
@@ -973,7 +973,7 @@ pending_window_secs = 10
             headers: vec![],
             body: bytes::Bytes::copy_from_slice(body),
             token_admitted: false,
-            risk: libnearpush::RiskLevel::None,
+            risk: sentinel_gate_core::RiskLevel::None,
         });
         match table.admit("agent-a", req, |_, _| Ok(())) {
             crate::hold::Admission::Held(h) => h,
@@ -997,7 +997,7 @@ pending_window_secs = 10
             headers: vec![],
             body: bytes::Bytes::copy_from_slice(body),
             token_admitted: false,
-            risk: libnearpush::RiskLevel::None,
+            risk: sentinel_gate_core::RiskLevel::None,
         });
         match table.admit_async("agent-a", req, |_, _| Ok(()), |_, _, _| {}) {
             crate::hold::Admission::Held(h) => h,

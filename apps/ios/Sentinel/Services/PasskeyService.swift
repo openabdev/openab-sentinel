@@ -4,7 +4,7 @@ import Foundation
 import Security
 import UIKit
 
-/// Canonical PoP preimage builder matching `libnearpush::crypto::canonical_passkey_register_preimage`.
+/// Canonical PoP preimage builder matching `sentinel_gate_core::crypto::canonical_passkey_register_preimage`.
 /// Binds WebAuthn registration to the enrolled Secure Enclave device signing key.
 enum PasskeyRegisterCanonicalPayload {
     static let domainSeparator = "sentinel-gate-passkey-register-v1"
@@ -42,7 +42,7 @@ enum PasskeyRegisterCanonicalPayload {
     }
 }
 
-/// Wire models matching `crates/libnearpush/src/types.rs` for Passkey owner-presence ceremonies.
+/// Wire models matching `crates/sentinel-gate-core/src/types.rs` for Passkey owner-presence ceremonies.
 struct PasskeyRegisterOptionsRequest: Codable, Equatable {
     let deviceId: String
 

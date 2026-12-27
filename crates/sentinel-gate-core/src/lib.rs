@@ -1,4 +1,4 @@
-//! `libnearpush`: Sentinel Gate pairing, event feed, and signed-decision intake service.
+//! `sentinel-gate-core`: Sentinel Gate pairing, event feed, and signed-decision intake service.
 //!
 //! Implements the frozen Phase 2-1 API contract (`docs/design/sentinel-gate-api-contract.md`,
 //! `openabdev/openab-sentinel#135`, `Refs #126`) and the versioned Passkey owner-presence

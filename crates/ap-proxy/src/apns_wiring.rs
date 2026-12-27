@@ -2,8 +2,8 @@
 //!
 //! Responsibilities:
 //! - Load optional APNs configuration from environment (`SENTINEL_APNS_*`) via
-//!   `libnearpush::ApnsConfig::from_env`. Missing configuration degrades cleanly to disabled mode.
-//! - Mount the `libnearpush` Axum router exposing:
+//!   `sentinel_gate_core::ApnsConfig::from_env`. Missing configuration degrades cleanly to disabled mode.
+//! - Mount the `sentinel-gate-core` Axum router exposing:
 //!   - `PATCH /api/v1/devices/{device_id}/apns`
 //!   - `DELETE /api/v1/devices/{device_id}/apns`
 //!     (reusing `GateStore::update_apns` / `clear_apns` and `require_trusted_peer` auth checks).
@@ -25,14 +25,14 @@ use axum::Router;
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
-use libnearpush::{
-    build_router, format_rfc3339, parse_rfc3339, verify_whois_enforce, ApnsConfig, ApnsDispatcher,
-    ApnsSendOutcome, DecisionKind, EventStatus, GateError, GateEvent, GateStore, PeerIdentity,
-    PublishEventInput, PublishedEvent, RiskLevel, ScanSummary,
-};
 use oab_tailnet_identity::{
     is_identity_header_to_strip, BindingPolicy, PreAuthAuditLimiter, SelfIdentity, WhoIs,
     WHOIS_TIMEOUT,
+};
+use sentinel_gate_core::{
+    build_router, format_rfc3339, parse_rfc3339, verify_whois_enforce, ApnsConfig, ApnsDispatcher,
+    ApnsSendOutcome, DecisionKind, EventStatus, GateError, GateEvent, GateStore, PeerIdentity,
+    PublishEventInput, PublishedEvent, RiskLevel, ScanSummary,
 };
 use time::OffsetDateTime;
 use tokio::net::TcpListener;
@@ -148,7 +148,7 @@ pub fn parse_device_store_path(raw: Option<&str>) -> Option<std::path::PathBuf> 
 /// Safety margin added on top of `WHOIS_TIMEOUT` for async wrappers around blocking WhoIs.
 pub const WHOIS_ASYNC_MARGIN: Duration = Duration::from_millis(500);
 
-/// Optional environment configuration for mounting the APNs `libnearpush` router on a dedicated
+/// Optional environment configuration for mounting the APNs `sentinel-gate-core` router on a dedicated
 /// tailnet-authenticated `WhoIs` `Enforce` listener.
 ///
 /// Leaving `SENTINEL_APNS_LISTEN` unset disables the listener cleanly so existing deployments
@@ -221,17 +221,19 @@ impl ApnsListenEnv {
 /// disabled or the policy file cannot be read or validated on reload).
 pub type BindingPolicySource = Arc<dyn Fn() -> Option<BindingPolicy> + Send + Sync>;
 
-/// Bridge implementing `libnearpush::AutopilotControl` against `PtApp`'s live `PolicyStore`
+/// Bridge implementing `sentinel_gate_core::AutopilotControl` against `PtApp`'s live `PolicyStore`
 /// and `AuditSink` (`#296`). Holds a `Weak<PtApp>` to avoid a reference cycle.
 struct PtAppAutopilotControl {
     app: std::sync::Weak<crate::passthrough::PtApp>,
 }
 
-fn autopilot_tier_to_mode(tier: ap_core::config::AutopilotMaxTier) -> libnearpush::AutopilotMode {
+fn autopilot_tier_to_mode(
+    tier: ap_core::config::AutopilotMaxTier,
+) -> sentinel_gate_core::AutopilotMode {
     match tier {
-        ap_core::config::AutopilotMaxTier::Off => libnearpush::AutopilotMode::Off,
-        ap_core::config::AutopilotMaxTier::Green => libnearpush::AutopilotMode::Green,
-        ap_core::config::AutopilotMaxTier::Orange => libnearpush::AutopilotMode::Orange,
+        ap_core::config::AutopilotMaxTier::Off => sentinel_gate_core::AutopilotMode::Off,
+        ap_core::config::AutopilotMaxTier::Green => sentinel_gate_core::AutopilotMode::Green,
+        ap_core::config::AutopilotMaxTier::Orange => sentinel_gate_core::AutopilotMode::Orange,
     }
 }
 
@@ -245,14 +247,14 @@ fn autopilot_tier_str(tier: ap_core::config::AutopilotMaxTier) -> &'static str {
 
 fn build_autopilot_status(
     loaded: &crate::policy_store::Loaded,
-) -> libnearpush::AutopilotStatusResponse {
+) -> sentinel_gate_core::AutopilotStatusResponse {
     let ap = loaded.snap.autopilot();
     let disk_tier = loaded.cfg.autopilot.max_tier;
     let active_scope = loaded
         .snap
         .autopilot_scope()
         .into_iter()
-        .map(|s| libnearpush::AutopilotGrantScope {
+        .map(|s| sentinel_gate_core::AutopilotGrantScope {
             grant_id: s.grant_id,
             identity: s.identity,
             route: s.route,
@@ -261,7 +263,7 @@ fn build_autopilot_status(
             tiers: s.tiers,
         })
         .collect();
-    libnearpush::AutopilotStatusResponse {
+    sentinel_gate_core::AutopilotStatusResponse {
         mode: autopilot_tier_to_mode(ap.max_tier),
         disk_mode: autopilot_tier_to_mode(disk_tier),
         overridden: ap.max_tier != disk_tier,
@@ -288,8 +290,8 @@ fn write_autopilot_revert_failed(
     }
 }
 
-impl libnearpush::AutopilotControl for PtAppAutopilotControl {
-    fn status(&self) -> Result<libnearpush::AutopilotStatusResponse, GateError> {
+impl sentinel_gate_core::AutopilotControl for PtAppAutopilotControl {
+    fn status(&self) -> Result<sentinel_gate_core::AutopilotStatusResponse, GateError> {
         let Some(app) = self.app.upgrade() else {
             return Err(GateError::service_unavailable("proxy app unavailable"));
         };
@@ -301,17 +303,17 @@ impl libnearpush::AutopilotControl for PtAppAutopilotControl {
 
     fn set_mode(
         &self,
-        mode: libnearpush::AutopilotMode,
+        mode: sentinel_gate_core::AutopilotMode,
         actor_tailnet_identity: &str,
         device_id: &str,
         change_id: &str,
         signed_at: &str,
         owner_presence_verified: bool,
-    ) -> Result<libnearpush::AutopilotStatusResponse, GateError> {
+    ) -> Result<sentinel_gate_core::AutopilotStatusResponse, GateError> {
         let target_tier = match mode {
-            libnearpush::AutopilotMode::Off => ap_core::config::AutopilotMaxTier::Off,
-            libnearpush::AutopilotMode::Green => ap_core::config::AutopilotMaxTier::Green,
-            libnearpush::AutopilotMode::Orange => {
+            sentinel_gate_core::AutopilotMode::Off => ap_core::config::AutopilotMaxTier::Off,
+            sentinel_gate_core::AutopilotMode::Green => ap_core::config::AutopilotMaxTier::Green,
+            sentinel_gate_core::AutopilotMode::Orange => {
                 return Err(GateError::autopilot_tier_locked(
                     "orange autopilot mode is locked off (MVP lock)",
                 ));
@@ -603,7 +605,7 @@ pub struct ApnsListenerLimits {
     pub header_read: Duration,
 }
 
-/// Remove untrusted forwarded/identity headers before entering `libnearpush` handlers.
+/// Remove untrusted forwarded/identity headers before entering `sentinel-gate-core` handlers.
 fn strip_identity_headers(headers: &mut http::HeaderMap) {
     let to_remove: Vec<http::HeaderName> = headers
         .keys()
@@ -616,7 +618,7 @@ fn strip_identity_headers(headers: &mut http::HeaderMap) {
 }
 
 /// Axum middleware that verifies every incoming request via first-hand `oab-tailnet-identity`
-/// `WhoIs` lookup in strict `WhoIsMode::Enforce` before injecting `libnearpush::PeerIdentity`.
+/// `WhoIs` lookup in strict `WhoIsMode::Enforce` before injecting `sentinel_gate_core::PeerIdentity`.
 ///
 /// Requests missing `ConnectInfo<SocketAddr>`, failing WhoIs lookup, timing out, or rejected by
 /// `verify_whois_enforce` fail closed with `403 untrusted_peer`.
@@ -828,7 +830,7 @@ pub enum GateDecisionOutcome {
 pub struct ApnsDaemonState {
     store: GateStore,
     dispatcher: Arc<ApnsDispatcher>,
-    fcm_dispatcher: Arc<libnearpush::FcmDispatcher>,
+    fcm_dispatcher: Arc<sentinel_gate_core::FcmDispatcher>,
     dispatch_timeout: Duration,
     hold_map: Arc<Mutex<HoldMap>>,
     lagged_skipped_total: Arc<AtomicU64>,
@@ -865,7 +867,7 @@ impl ApnsDaemonState {
         let cfg = ApnsConfig::from_env()?;
         let fcm_dispatcher = Arc::new(crate::fcm_wiring::dispatcher_from_env(store.clone())?);
         if fcm_dispatcher.is_enabled() {
-            eprintln!("libnearpush: FCM push enabled");
+            eprintln!("sentinel-gate-core: FCM push enabled");
         }
         let dispatcher = Arc::new(ApnsDispatcher::new(store.clone(), cfg)?);
         Ok(Self {
@@ -885,7 +887,7 @@ impl ApnsDaemonState {
         dispatch_timeout: Duration,
     ) -> Result<Self, GateError> {
         let dispatcher = Arc::new(ApnsDispatcher::new(store.clone(), config)?);
-        let fcm_dispatcher = Arc::new(libnearpush::FcmDispatcher::disabled(store.clone()));
+        let fcm_dispatcher = Arc::new(sentinel_gate_core::FcmDispatcher::disabled(store.clone()));
         Ok(Self {
             store,
             dispatcher,
@@ -900,7 +902,7 @@ impl ApnsDaemonState {
     pub fn disabled(store: GateStore) -> Self {
         Self {
             dispatcher: Arc::new(ApnsDispatcher::disabled(store.clone())),
-            fcm_dispatcher: Arc::new(libnearpush::FcmDispatcher::disabled(store.clone())),
+            fcm_dispatcher: Arc::new(sentinel_gate_core::FcmDispatcher::disabled(store.clone())),
             store,
             dispatch_timeout: DEFAULT_APNS_DISPATCH_TIMEOUT,
             hold_map: Arc::new(Mutex::new(HoldMap::default())),
@@ -929,11 +931,11 @@ impl ApnsDaemonState {
         self.lagged_skipped_total.load(Ordering::Acquire)
     }
 
-    /// Returns the Axum router mounting `libnearpush` v1 routes, including:
+    /// Returns the Axum router mounting `sentinel-gate-core` v1 routes, including:
     /// - `PATCH /api/v1/devices/{device_id}/apns`
     /// - `DELETE /api/v1/devices/{device_id}/apns`
     ///
-    /// Callers must attach a verified `libnearpush::PeerIdentity` request extension via
+    /// Callers must attach a verified `sentinel_gate_core::PeerIdentity` request extension via
     /// their tailnet WhoIs Enforce middleware; requests without it fail closed with `403`.
     pub fn router(&self) -> Router {
         build_router(self.store.clone())
@@ -1117,7 +1119,7 @@ impl ApnsDaemonState {
         visibility: Option<String>,
         raw_action: Option<String>,
         github_login: Option<String>,
-        payload: Option<libnearpush::DecodedPayload>,
+        payload: Option<sentinel_gate_core::DecodedPayload>,
         hold_ttl: Duration,
         now: OffsetDateTime,
     ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
@@ -1158,7 +1160,7 @@ impl ApnsDaemonState {
         visibility: Option<String>,
         raw_action: Option<String>,
         github_login: Option<String>,
-        payload: Option<libnearpush::DecodedPayload>,
+        payload: Option<sentinel_gate_core::DecodedPayload>,
         hold_ttl: Duration,
         now: OffsetDateTime,
     ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
@@ -1562,13 +1564,13 @@ mod tests {
     use axum::{Extension, Router};
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
-    use libnearpush::{
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    use sentinel_gate_core::{
         canonical_pairing_preimage, format_rfc3339, ApnsConfig, ApnsEnvironment, ApnsSendOutcome,
         GateConfig, GateStore, PairingCompleteRequest, PeerIdentity, PublishEventInput, RiskLevel,
         ScanSummary,
     };
-    use ring::rand::SystemRandom;
-    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
     use serde_json::{json, Value};
     use time::OffsetDateTime;
     use tokio::net::TcpListener;
@@ -2066,13 +2068,13 @@ paths = ["/"]
         let at_301 = store
             .get_event("evt_async_600", now + time::Duration::seconds(301))
             .expect("event must remain readable at t=301s");
-        assert_eq!(at_301.status, libnearpush::EventStatus::Pending);
+        assert_eq!(at_301.status, sentinel_gate_core::EventStatus::Pending);
 
         // Expired once past t = 600s.
         let at_601 = store
             .get_event("evt_async_600", now + time::Duration::seconds(601))
             .expect("event must remain readable at t=601s");
-        assert_eq!(at_601.status, libnearpush::EventStatus::Expired);
+        assert_eq!(at_601.status, sentinel_gate_core::EventStatus::Expired);
     }
 
     fn enroll_alice_returning_key(
@@ -2085,7 +2087,7 @@ paths = ["/"]
             .unwrap();
         let pub_x963_b64 = STANDARD.encode(pair.public_key().as_ref());
         let challenge = store.issue_pairing_challenge(ALICE, now).unwrap();
-        let preimage = libnearpush::canonical_pairing_preimage(
+        let preimage = sentinel_gate_core::canonical_pairing_preimage(
             RP_ID,
             ALICE,
             DEVICE_ID,
@@ -2116,11 +2118,11 @@ paths = ["/"]
         rng: &SystemRandom,
         decision_id: &str,
         event_id: &str,
-        decision: libnearpush::DecisionKind,
+        decision: sentinel_gate_core::DecisionKind,
         signed_at: OffsetDateTime,
-    ) -> libnearpush::SignedDecisionRequest {
+    ) -> sentinel_gate_core::SignedDecisionRequest {
         let signed_at_str = format_rfc3339(signed_at);
-        let preimage = libnearpush::canonical_decision_preimage(
+        let preimage = sentinel_gate_core::canonical_decision_preimage(
             RP_ID,
             DEVICE_ID,
             KEY_ID,
@@ -2131,7 +2133,7 @@ paths = ["/"]
         )
         .unwrap();
         let sig = pair.sign(rng, preimage.as_bytes()).unwrap();
-        libnearpush::SignedDecisionRequest {
+        sentinel_gate_core::SignedDecisionRequest {
             rp_id: RP_ID.to_string(),
             device_id: DEVICE_ID.to_string(),
             key_id: KEY_ID.to_string(),
@@ -2305,11 +2307,11 @@ decision = "hold"
             &rng,
             "dec_approve_1",
             event_id,
-            libnearpush::DecisionKind::Approve,
+            sentinel_gate_core::DecisionKind::Approve,
             now,
         );
         let outcome = store.submit_decision(&req, ALICE, now).unwrap();
-        assert_eq!(outcome.status, libnearpush::EventStatus::Approved);
+        assert_eq!(outcome.status, sentinel_gate_core::EventStatus::Approved);
 
         let approver = tokio::time::timeout(Duration::from_secs(2), handler)
             .await
@@ -2398,11 +2400,11 @@ decision = "hold"
             &rng,
             "dec_deny_1",
             &held.id,
-            libnearpush::DecisionKind::Deny,
+            sentinel_gate_core::DecisionKind::Deny,
             now,
         );
         let outcome = store.submit_decision(&req, ALICE, now).unwrap();
-        assert_eq!(outcome.status, libnearpush::EventStatus::Denied);
+        assert_eq!(outcome.status, sentinel_gate_core::EventStatus::Denied);
 
         let approver = tokio::time::timeout(Duration::from_secs(2), handler)
             .await
@@ -2454,7 +2456,7 @@ decision = "hold"
             &rng,
             "dec_policy_fail_1",
             &held.id,
-            libnearpush::DecisionKind::Approve,
+            sentinel_gate_core::DecisionKind::Approve,
             now,
         );
         store.submit_decision(&req, ALICE, now).unwrap();
@@ -2513,7 +2515,7 @@ decision = "hold"
             &rng,
             "dec_once_a",
             &hold_a_id,
-            libnearpush::DecisionKind::Approve,
+            sentinel_gate_core::DecisionKind::Approve,
             now,
         );
         store.submit_decision(&req_a, ALICE, now).unwrap();
@@ -2566,7 +2568,7 @@ decision = "hold"
             &rng,
             "dec_race_b",
             &hold_b_id,
-            libnearpush::DecisionKind::Deny,
+            sentinel_gate_core::DecisionKind::Deny,
             now,
         );
         store.submit_decision(&req_b, ALICE, now).unwrap();
@@ -2598,7 +2600,7 @@ decision = "hold"
             crate::hold::Admission::Held(h) => h,
             crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
         };
-        let unknown_event = libnearpush::GateEvent {
+        let unknown_event = sentinel_gate_core::GateEvent {
             id: "evt_unknown_999".to_string(),
             cursor: 1,
             caller: "ap-proxy".to_string(),
@@ -2610,8 +2612,8 @@ decision = "hold"
             risk: RiskLevel::Orange,
             scan: ScanSummary::default(),
             expiry: format_rfc3339(now + time::Duration::minutes(5)),
-            status: libnearpush::EventStatus::Approved,
-            resolved_decision: Some(libnearpush::DecisionKind::Approve),
+            status: sentinel_gate_core::EventStatus::Approved,
+            resolved_decision: Some(sentinel_gate_core::DecisionKind::Approve),
             resolved_decision_id: Some("dec_unknown".to_string()),
             resolved_at: Some(format_rfc3339(now)),
             visibility: None,
@@ -2645,7 +2647,7 @@ decision = "hold"
             &rng,
             "dec_expired_2",
             &held_2.id,
-            libnearpush::DecisionKind::Approve,
+            sentinel_gate_core::DecisionKind::Approve,
             now,
         );
         store.submit_decision(&req, ALICE, now).unwrap();
@@ -2673,7 +2675,7 @@ decision = "hold"
             crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
         };
         state.register_hold_mapping("evt_malformed", &held_3.id);
-        let malformed_event = libnearpush::GateEvent {
+        let malformed_event = sentinel_gate_core::GateEvent {
             id: "evt_malformed".to_string(),
             cursor: 2,
             caller: "ap-proxy".to_string(),
@@ -2685,8 +2687,8 @@ decision = "hold"
             risk: RiskLevel::Orange,
             scan: ScanSummary::default(),
             expiry: format_rfc3339(now + time::Duration::minutes(5)),
-            status: libnearpush::EventStatus::Approved,
-            resolved_decision: Some(libnearpush::DecisionKind::Approve),
+            status: sentinel_gate_core::EventStatus::Approved,
+            resolved_decision: Some(sentinel_gate_core::DecisionKind::Approve),
             resolved_decision_id: None,
             resolved_at: Some(format_rfc3339(now)),
             visibility: None,
@@ -3205,13 +3207,13 @@ Host: x
             &rng,
             "dec_lagged_1",
             event_id,
-            libnearpush::DecisionKind::Approve,
+            sentinel_gate_core::DecisionKind::Approve,
             now,
         );
         let outcome = store.submit_decision(&req, ALICE, now).unwrap();
-        assert_eq!(outcome.status, libnearpush::EventStatus::Approved);
+        assert_eq!(outcome.status, sentinel_gate_core::EventStatus::Approved);
 
-        for i in 0..(libnearpush::BROADCAST_CAPACITY + 32) {
+        for i in 0..(sentinel_gate_core::BROADCAST_CAPACITY + 32) {
             store
                 .publish_event(make_event(&format!("evt_lag_burst_{i}"), now), now)
                 .unwrap();
@@ -3378,7 +3380,7 @@ Host: x
             &rng,
             "dec_replay_1",
             event_1,
-            libnearpush::DecisionKind::Approve,
+            sentinel_gate_core::DecisionKind::Approve,
             now,
         );
         let req_2 = sign_decision(
@@ -3386,19 +3388,19 @@ Host: x
             &rng,
             "dec_replay_2",
             event_2,
-            libnearpush::DecisionKind::Approve,
+            sentinel_gate_core::DecisionKind::Approve,
             now,
         );
         assert_eq!(
             store.submit_decision(&req_1, ALICE, now).unwrap().status,
-            libnearpush::EventStatus::Approved
+            sentinel_gate_core::EventStatus::Approved
         );
         assert_eq!(
             store.submit_decision(&req_2, ALICE, now).unwrap().status,
-            libnearpush::EventStatus::Approved
+            sentinel_gate_core::EventStatus::Approved
         );
 
-        for i in 0..(libnearpush::BROADCAST_CAPACITY + 32) {
+        for i in 0..(sentinel_gate_core::BROADCAST_CAPACITY + 32) {
             store
                 .publish_event(make_event(&format!("evt_replay_burst_{i}"), now), now)
                 .unwrap();
@@ -3467,9 +3469,9 @@ Host: x
 
         for round in 0..ROUNDS {
             let decision_kind = if round % 2 == 0 {
-                libnearpush::DecisionKind::Approve
+                sentinel_gate_core::DecisionKind::Approve
             } else {
-                libnearpush::DecisionKind::Deny
+                sentinel_gate_core::DecisionKind::Deny
             };
             let identity = "agent".to_string();
             let held =
@@ -3649,11 +3651,13 @@ Host: x
             if web_won {
                 web_wins += 1;
                 let expected_loser = match decision_kind {
-                    libnearpush::DecisionKind::Approve => super::GateDecisionOutcome::Approved {
-                        hold_id: hold_id.clone(),
-                        result: crate::hold::ApproveResult::AlreadyDecided,
-                    },
-                    libnearpush::DecisionKind::Deny => super::GateDecisionOutcome::Denied {
+                    sentinel_gate_core::DecisionKind::Approve => {
+                        super::GateDecisionOutcome::Approved {
+                            hold_id: hold_id.clone(),
+                            result: crate::hold::ApproveResult::AlreadyDecided,
+                        }
+                    }
+                    sentinel_gate_core::DecisionKind::Deny => super::GateDecisionOutcome::Denied {
                         hold_id: hold_id.clone(),
                         result: crate::hold::DenyResult::AlreadyDecided,
                     },
@@ -3912,7 +3916,7 @@ paths = ["/api/"]
             &rng,
             "dec_presence_true",
             event_true_id,
-            libnearpush::DecisionKind::Approve,
+            sentinel_gate_core::DecisionKind::Approve,
             now,
         );
         req_true.owner_presence_verified = true;
@@ -3968,7 +3972,7 @@ paths = ["/api/"]
             &rng,
             "dec_presence_false",
             event_false_id,
-            libnearpush::DecisionKind::Deny,
+            sentinel_gate_core::DecisionKind::Deny,
             now,
         );
         req_false.owner_presence_verified = false;
@@ -4014,8 +4018,8 @@ paths = ["/api/"]
             )
             .unwrap();
         let mut missing_event = published_missing.event;
-        missing_event.status = libnearpush::EventStatus::Denied;
-        missing_event.resolved_decision = Some(libnearpush::DecisionKind::Deny);
+        missing_event.status = sentinel_gate_core::EventStatus::Denied;
+        missing_event.resolved_decision = Some(sentinel_gate_core::DecisionKind::Deny);
         missing_event.resolved_decision_id = Some("dec_missing".to_string());
         missing_event.resolved_at = Some(format_rfc3339(now));
         let mut logs_missing = Vec::new();
@@ -4187,7 +4191,7 @@ paths = ["/api/"]
 
     #[test]
     fn autopilot_set_mode_reverts_fail_closed_when_audit_write_fails() {
-        use libnearpush::AutopilotControl;
+        use sentinel_gate_core::AutopilotControl;
         use std::io;
 
         struct FailingWriter;
@@ -4228,7 +4232,7 @@ paths = ["/api/"]
         };
         let err = ctrl
             .set_mode(
-                libnearpush::AutopilotMode::Green,
+                sentinel_gate_core::AutopilotMode::Green,
                 "owner@example.com",
                 "dev-1",
                 "chg-fault-1",
@@ -4240,8 +4244,8 @@ paths = ["/api/"]
 
         // Fail-closed: live policy MUST have reverted to Off.
         let status = ctrl.status().expect("status");
-        assert_eq!(status.mode, libnearpush::AutopilotMode::Off);
-        assert_eq!(status.disk_mode, libnearpush::AutopilotMode::Off);
+        assert_eq!(status.mode, sentinel_gate_core::AutopilotMode::Off);
+        assert_eq!(status.disk_mode, sentinel_gate_core::AutopilotMode::Off);
         assert!(!status.overridden);
         assert!(app.audit.failures() >= 1);
 

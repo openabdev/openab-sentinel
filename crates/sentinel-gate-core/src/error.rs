@@ -3,7 +3,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Serialize;
 
-/// Structured fail-closed error returned by `libnearpush` APIs and handlers.
+/// Structured fail-closed error returned by `sentinel-gate-core` APIs and handlers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GateError {
     pub status: StatusCode,

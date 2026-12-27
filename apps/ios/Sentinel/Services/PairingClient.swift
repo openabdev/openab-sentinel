@@ -1,7 +1,7 @@
 import Foundation
 
 /// Frozen #138 canonical pairing proof-of-possession preimage builder.
-/// Must match `crates/libnearpush/src/crypto.rs::canonical_pairing_preimage` byte-for-byte.
+/// Must match `crates/sentinel-gate-core/src/crypto.rs::canonical_pairing_preimage` byte-for-byte.
 enum PairingCanonicalPayload {
     static let domainSeparator = "sentinel-gate-pairing-v1"
 
@@ -43,7 +43,7 @@ enum PairingCanonicalPayload {
     }
 }
 
-/// Request body for `POST /api/v1/pairing/options` (matches `libnearpush::types::PairingOptionsRequest`).
+/// Request body for `POST /api/v1/pairing/options` (matches `sentinel_gate_core::types::PairingOptionsRequest`).
 struct PairingOptionsRequest: Codable, Equatable {
     let deviceName: String?
 
@@ -52,7 +52,7 @@ struct PairingOptionsRequest: Codable, Equatable {
     }
 }
 
-/// Response body for `POST /api/v1/pairing/options` (matches `libnearpush::types::PairingOptionsResponse`).
+/// Response body for `POST /api/v1/pairing/options` (matches `sentinel_gate_core::types::PairingOptionsResponse`).
 struct PairingOptionsResponse: Codable, Equatable {
     let rpId: String
     let rpName: String
@@ -69,7 +69,7 @@ struct PairingOptionsResponse: Codable, Equatable {
     }
 }
 
-/// Request body for `POST /api/v1/pairing/complete` (matches `libnearpush::types::PairingCompleteRequest`).
+/// Request body for `POST /api/v1/pairing/complete` (matches `sentinel_gate_core::types::PairingCompleteRequest`).
 struct PairingCompleteRequest: Codable, Equatable {
     let deviceId: String
     let keyId: String
@@ -94,7 +94,7 @@ struct PairingCompleteRequest: Codable, Equatable {
     }
 }
 
-/// Response body for `POST /api/v1/pairing/complete` (`201 Created`, matches `libnearpush::types::DeviceProfile`).
+/// Response body for `POST /api/v1/pairing/complete` (`201 Created`, matches `sentinel_gate_core::types::DeviceProfile`).
 struct EnrolledDeviceProfile: Codable, Equatable {
     let deviceId: String
     let tailnetIdentity: String
@@ -119,7 +119,7 @@ struct EnrolledDeviceProfile: Codable, Equatable {
     }
 }
 
-/// Response body for `DELETE /api/v1/devices/{device_id}` (matches `libnearpush::types::RevokeDeviceResponse`).
+/// Response body for `DELETE /api/v1/devices/{device_id}` (matches `sentinel_gate_core::types::RevokeDeviceResponse`).
 struct RevokeDeviceResponse: Codable, Equatable {
     let deviceId: String
     let revoked: Bool
@@ -130,7 +130,7 @@ struct RevokeDeviceResponse: Codable, Equatable {
     }
 }
 
-/// Standard JSON error envelope returned by all `libnearpush` endpoints.
+/// Standard JSON error envelope returned by all `sentinel-gate-core` endpoints.
 struct GateErrorEnvelope: Codable, Equatable {
     struct Body: Codable, Equatable {
         let code: String

@@ -28,7 +28,7 @@ interface PairingClientProtocol {
 }
 
 /**
- * Live pairing client implementing the frozen `libnearpush` flow:
+ * Live pairing client implementing the frozen `sentinel-gate-core` flow:
  * 1. `POST /api/v1/pairing/options`
  * 2. Generate a fresh non-exportable EC P-256 candidate key under a pending alias
  *    (so any existing working key for this endpoint is NEVER overwritten until

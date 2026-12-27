@@ -187,7 +187,7 @@ fn announce(
             &req.upstream.host,
             None,
             None,
-            libnearpush::DisplayLocale::ZhHant,
+            sentinel_gate_core::DisplayLocale::ZhHant,
         );
         let display_en = crate::card_display::build_card_display_localized(
             &req.method,
@@ -196,7 +196,7 @@ fn announce(
             &req.upstream.host,
             None,
             None,
-            libnearpush::DisplayLocale::En,
+            sentinel_gate_core::DisplayLocale::En,
         );
         let (reason_present, reason_text) = match ctx.caller_reason.clone() {
             Some(r) => (true, r),

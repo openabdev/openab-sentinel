@@ -3621,7 +3621,7 @@ decision = "allow"
             headers: vec![],
             body: Bytes::from_static(body),
             token_admitted: false,
-            risk: libnearpush::RiskLevel::Orange,
+            risk: sentinel_gate_core::RiskLevel::Orange,
         };
         assert!(still_held(
             &snap,
@@ -5097,7 +5097,7 @@ decision = "hold"
             ..Opts::default()
         };
         let mut f = Ht::with("phase3_s4_hold_path", &mock.up, opts).await;
-        let store = libnearpush::GateStore::new(libnearpush::GateConfig {
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
             rp_id: "gate.example.test".to_string(),
             rp_name: "Sentinel".to_string(),
             expected_origin: "https://gate.example.test".to_string(),
@@ -5143,7 +5143,7 @@ decision = "hold"
         .await;
 
         let ev = store.get_event(&id, now).unwrap();
-        assert_eq!(ev.risk, libnearpush::RiskLevel::Red);
+        assert_eq!(ev.risk, sentinel_gate_core::RiskLevel::Red);
         assert_eq!(ev.action, "合併 PR #42");
         assert_eq!(ev.target, "s4-org/s4-private");
         assert_eq!(ev.title, "S4 Private PR");
@@ -5256,7 +5256,7 @@ decision = "hold"
             ..Opts::default()
         };
         let mut f = Ht::with("phase3_241_patch_identity", &mock.up, opts).await;
-        let store = libnearpush::GateStore::new(libnearpush::GateConfig {
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
             rp_id: "gate.example.test".to_string(),
             rp_name: "Sentinel".to_string(),
             expected_origin: "https://gate.example.test".to_string(),
@@ -5395,7 +5395,7 @@ decision = "hold"
             ..Opts::default()
         };
         let mut f = Ht::with("merge_risk_levels", &mock.up, opts).await;
-        let store = libnearpush::GateStore::new(libnearpush::GateConfig {
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
             rp_id: "gate.example.test".to_string(),
             rp_name: "Sentinel".to_string(),
             expected_origin: "https://gate.example.test".to_string(),
@@ -5408,78 +5408,78 @@ decision = "hold"
         let _apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
             .expect("attach GateStore");
 
-        let cases: Vec<(&str, &str, &'static [u8], libnearpush::RiskLevel)> = vec![
+        let cases: Vec<(&str, &str, &'static [u8], sentinel_gate_core::RiskLevel)> = vec![
             (
                 "PUT",
                 "/github/repos/org/repo/pulls/42/merge",
                 br#"{"commit_title":"Merge PR #42"}"#,
-                libnearpush::RiskLevel::Red,
+                sentinel_gate_core::RiskLevel::Red,
             ),
             (
                 "PUT",
                 "/github/repos/org/repo/pulls/1/merge;x=1",
                 br#"{"commit_title":"Merge PR #1"}"#,
-                libnearpush::RiskLevel::Red,
+                sentinel_gate_core::RiskLevel::Red,
             ),
             (
                 "PUT",
                 "/github/repos/org/repo/pulls/1/merge;x=1/",
                 br#"{"commit_title":"Merge PR #1"}"#,
-                libnearpush::RiskLevel::Red,
+                sentinel_gate_core::RiskLevel::Red,
             ),
             (
                 "POST",
                 "/github/repos/org/repo/merges",
                 br#"{"base":"main","head":"feat"}"#,
-                libnearpush::RiskLevel::Red,
+                sentinel_gate_core::RiskLevel::Red,
             ),
             (
                 "POST",
                 "/github/repos/org/repo/merges;x=1/",
                 br#"{"base":"main","head":"feat"}"#,
-                libnearpush::RiskLevel::Red,
+                sentinel_gate_core::RiskLevel::Red,
             ),
             (
                 "POST",
                 "/github/graphql",
                 br#"{"query":"mutation M { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#,
-                libnearpush::RiskLevel::Red,
+                sentinel_gate_core::RiskLevel::Red,
             ),
             (
                 "POST",
                 "/github/graphql;v=1",
                 br#"{"query":"mutation M { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#,
-                libnearpush::RiskLevel::Red,
+                sentinel_gate_core::RiskLevel::Red,
             ),
             (
                 "POST",
                 "/github/graphql",
                 br#"{"query":"query { viewer { login } }","query":"mutation M { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#,
-                libnearpush::RiskLevel::Red,
+                sentinel_gate_core::RiskLevel::Red,
             ),
             (
                 "POST",
                 "/github/graphql",
                 br#"{"query":"mutation M { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }","query":"query { viewer { login } }"}"#,
-                libnearpush::RiskLevel::Red,
+                sentinel_gate_core::RiskLevel::Red,
             ),
             (
                 "DELETE",
                 "/github/repos/org/repo/issues/7",
                 b"",
-                libnearpush::RiskLevel::Red,
+                sentinel_gate_core::RiskLevel::Red,
             ),
             (
                 "POST",
                 "/github/repos/org/repo/issues",
                 br#"{"title":"New issue"}"#,
-                libnearpush::RiskLevel::Orange,
+                sentinel_gate_core::RiskLevel::Orange,
             ),
             (
                 "POST",
                 "/github/repos/org/repo/issues/1/comments",
                 br#"{"body":"hi"}"#,
-                libnearpush::RiskLevel::None,
+                sentinel_gate_core::RiskLevel::None,
             ),
         ];
 
@@ -5841,8 +5841,8 @@ autopilot_tiers = ["green"]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn production_path_apns_card_sync_approved_preserves_title_and_audit_fail_stays_pending()
     {
-        fn make_store() -> libnearpush::GateStore {
-            libnearpush::GateStore::new(libnearpush::GateConfig {
+        fn make_store() -> sentinel_gate_core::GateStore {
+            sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
                 rp_id: "gate.example.test".to_string(),
                 rp_name: "Sentinel".to_string(),
                 expected_origin: "https://gate.example.test".to_string(),
@@ -5893,7 +5893,7 @@ autopilot_tiers = ["green"]
         let initial_ev = store
             .get_event(&held_id, now)
             .expect("GateEvent must be published");
-        assert_eq!(initial_ev.status, libnearpush::EventStatus::Pending);
+        assert_eq!(initial_ev.status, sentinel_gate_core::EventStatus::Pending);
         let original_title = if initial_ev.title.trim().is_empty() {
             let t = "Issue #1 comment".to_string();
             assert!(store.update_event_display_metadata(&held_id, Some(t.clone()), None, None));
@@ -5908,7 +5908,7 @@ autopilot_tiers = ["green"]
         let updated_ev = store
             .get_event(&held_id, time::OffsetDateTime::now_utc())
             .expect("GateEvent must still exist");
-        assert_eq!(updated_ev.status, libnearpush::EventStatus::Approved);
+        assert_eq!(updated_ev.status, sentinel_gate_core::EventStatus::Approved);
         assert!(
             updated_ev.title.contains("已由 autopilot 放行"),
             "title must carry autopilot marker: {:?}",
@@ -5973,7 +5973,7 @@ autopilot_tiers = ["green"]
             .expect("GateEvent must still exist");
         assert_eq!(
             ev2.status,
-            libnearpush::EventStatus::Pending,
+            sentinel_gate_core::EventStatus::Pending,
             "card must stay Pending when autopilot gating audit write fails"
         );
         assert!(!ev2.title.contains("已由 autopilot 放行"));

@@ -882,7 +882,7 @@ mod tests {
 
     #[test]
     fn update_event_display_metadata_updates_pending_event_only() {
-        let store = libnearpush::GateStore::new(libnearpush::GateConfig {
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
             rp_id: "gate.example.test".to_string(),
             rp_name: "Sentinel".to_string(),
             expected_origin: "https://gate.example.test".to_string(),
@@ -895,7 +895,7 @@ mod tests {
         let now = time::OffsetDateTime::now_utc();
         let published = store
             .publish_event(
-                libnearpush::PublishEventInput {
+                sentinel_gate_core::PublishEventInput {
                     id: "evt_enrich_meta".to_string(),
                     caller: "demo-agent".to_string(),
                     target: "org/demo-private".to_string(),
@@ -903,9 +903,9 @@ mod tests {
                     title: String::new(),
                     payload_ref: "sha256:abc".to_string(),
                     reason: "未提供理由".to_string(),
-                    risk: libnearpush::RiskLevel::Orange,
-                    scan: libnearpush::ScanSummary::default(),
-                    expiry: libnearpush::format_rfc3339(now + time::Duration::minutes(5)),
+                    risk: sentinel_gate_core::RiskLevel::Orange,
+                    scan: sentinel_gate_core::ScanSummary::default(),
+                    expiry: sentinel_gate_core::format_rfc3339(now + time::Duration::minutes(5)),
                     visibility: None,
                     raw_action: Some("PUT /repos/org/demo-private/pulls/42/merge".to_string()),
                     github_login: None,
@@ -929,7 +929,7 @@ mod tests {
         assert_eq!(updated.title, "Tighten retry backoff");
         assert_eq!(updated.visibility.as_deref(), Some("private"));
         assert_eq!(updated.github_login.as_deref(), Some("demo-bot-login"));
-        assert_eq!(updated.risk, libnearpush::RiskLevel::Orange);
+        assert_eq!(updated.risk, sentinel_gate_core::RiskLevel::Orange);
         assert_eq!(
             updated.raw_action.as_deref(),
             Some("PUT /repos/org/demo-private/pulls/42/merge")

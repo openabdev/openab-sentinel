@@ -1,7 +1,7 @@
 # Sentinel Gate API Contract (v1 — Frozen)
 
 - **Issue:** `Fixes #135`, `Refs #126`
-- **Crate:** `crates/libnearpush` (embedded workspace crate inside `openabdev/openab-sentinel`, zero external git deps)
+- **Crate:** `crates/sentinel-gate-core` (embedded workspace crate inside `openabdev/openab-sentinel`, zero external git deps)
 - **Status:** Frozen for Phase 2-1 server & iOS client integration (daemon wiring into `ap-proxy` deferred to follow-up)
 
 ## 1. Frozen PM Contract Decisions
@@ -10,7 +10,7 @@
 2. **`scan` schema:** `risk` (`"none"` | `"orange"` | `"red"`) sits at the **top level** of `GateEvent`; `scan` is `{ "hits": { "<category>": <count> }, "escalated": <bool> }`.
 3. **Canonical preimage & crypto format:** domain-separated UTF-8 with trailing `\n`, no `\n`/`\r` inside any field (see §3). Public key is uncompressed ANSI X9.63 P-256 (65 bytes, Base64, validated as an on-curve NIST P-256 point). Signature is **ECDSA-P256-SHA256 ASN.1 DER** (Base64).
 4. **Feed / WS auth v1:** `oab-tailnet-identity` `WhoIsMode::Enforce` **AND** the connecting peer's tailnet identity must match an active enrolled device profile. A short-lived session bearer token is **planned as a versioned extension** for the Passkey follow-up (non-blocking for v1). `POST /api/v1/pairing/complete` enforces a **16 KiB** body limit.
-5. **`libnearpush` placement:** new workspace crate `crates/libnearpush` inside `openabdev/openab-sentinel` (zero external git deps). Wiring `build_router` into the live `ap-proxy` binary is deferred to a follow-up PR once durable storage and Passkey assertion verification land.
+5. **`sentinel-gate-core` placement:** new workspace crate `crates/sentinel-gate-core` inside `openabdev/openab-sentinel` (zero external git deps). Wiring `build_router` into the live `ap-proxy` binary is deferred to a follow-up PR once durable storage and Passkey assertion verification land.
 
 ## 2. Endpoints
 
@@ -276,7 +276,7 @@ Phase 2-1 implements `GateStore` strictly **in memory**. Callers and operators m
   - `MAX_AUDIT_RECORDS = 10_000`: oldest audit entries are evicted FIFO.
   - `MAX_PENDING_CHALLENGES = 1_024`: expired challenges are pruned on insert; if still full, oldest challenge is evicted FIFO.
   - `BROADCAST_CAPACITY = 256`: slow WS consumers receive a `resync` frame and close (`1013`) to reconnect with `?since=<last_cursor>`.
-- Durable storage backing is explicitly tracked as a follow-up before mounting `libnearpush` into the live `ap-proxy` daemon.
+- Durable storage backing is explicitly tracked as a follow-up before mounting `sentinel-gate-core` into the live `ap-proxy` daemon.
 
 ## 7. Audit Logging
 

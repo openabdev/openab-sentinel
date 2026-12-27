@@ -1,9 +1,12 @@
 [package]
-name = "libnearpush"
+name = "sentinel-gate-core"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
+
+[lib]
+name = "sentinel_gate_core"
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["ws", "json", "query", "http1", "tokio"] }

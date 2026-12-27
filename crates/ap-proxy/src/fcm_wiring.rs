@@ -2,7 +2,7 @@
 //!
 //! Responsibilities:
 //! - Load optional FCM configuration from environment (`SENTINEL_FCM_SERVICE_ACCOUNT_PATH`,
-//!   optional `SENTINEL_FCM_PROJECT_ID`) via `libnearpush::FcmConfig::from_env`. Missing
+//!   optional `SENTINEL_FCM_PROJECT_ID`) via `sentinel_gate_core::FcmConfig::from_env`. Missing
 //!   configuration logs once and degrades cleanly to disabled mode without affecting startup
 //!   or the gate/approval path.
 //! - Dispatch data-only FCM wake-up pushes asynchronously (`tokio::spawn`) wrapped in an
@@ -13,7 +13,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use libnearpush::{
+use sentinel_gate_core::{
     EventStatus, FcmConfig, FcmDispatcher, FcmSendOutcome, GateError, GateStore, PublishedEvent,
 };
 use time::OffsetDateTime;
@@ -25,7 +25,7 @@ pub type FcmDispatchHandle = JoinHandle<()>;
 /// Constructs an optional [`FcmDispatcher`] from environment variables.
 ///
 /// When `SENTINEL_FCM_SERVICE_ACCOUNT_PATH` is unset or empty, returns a disabled dispatcher
-/// (which logs `"libnearpush: FCM push disabled ..."` once) without failing startup.
+/// (which logs `"sentinel-gate-core: FCM push disabled ..."` once) without failing startup.
 pub fn dispatcher_from_env(store: GateStore) -> Result<FcmDispatcher, GateError> {
     let cfg = FcmConfig::from_env()?;
     FcmDispatcher::new(store, cfg)
@@ -103,7 +103,7 @@ pub fn spawn_fcm_dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libnearpush::{GateConfig, PublishEventInput, RiskLevel, ScanSummary};
+    use sentinel_gate_core::{GateConfig, PublishEventInput, RiskLevel, ScanSummary};
 
     fn make_event(id: &str) -> PublishEventInput {
         PublishEventInput {

@@ -1,6 +1,6 @@
 # Sentinel Android
 
-Android v1 companion app for `openab-sentinel`, built on the frozen `sentinel-gate-api-contract.md` / `libnearpush` contract.
+Android v1 companion app for `openab-sentinel`, built on the frozen `sentinel-gate-api-contract.md` / `sentinel-gate-core` contract.
 
 ## Build & Test
 

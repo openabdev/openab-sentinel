@@ -10,7 +10,7 @@ import java.time.format.DateTimeFormatter
 
 /**
  * Frozen canonical preimage builders and X9.63 P-256 helpers matching
- * `crates/libnearpush/src/crypto.rs` byte-for-byte.
+ * `crates/sentinel-gate-core/src/crypto.rs` byte-for-byte.
  */
 object CanonicalPayloads {
     const val DECISION_DOMAIN = "sentinel-gate-decision-v1"
@@ -107,7 +107,7 @@ object CanonicalPayloads {
     }
 
     /**
-     * Canonical Autopilot mode toggle preimage matching `crates/libnearpush/src/crypto.rs`:
+     * Canonical Autopilot mode toggle preimage matching `crates/sentinel-gate-core/src/crypto.rs`:
      * ```
      * sentinel-gate-autopilot-v1\n
      * {rp_id}\n

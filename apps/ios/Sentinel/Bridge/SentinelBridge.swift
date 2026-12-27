@@ -57,7 +57,7 @@ protocol SentinelBridgeDelegate: AnyObject {
 /// Enforces the hybrid bridge contract:
 /// - Strictly exposes ONLY `signDecision(eventId, decision)`, `openEvent(id)`, and local-only `dismissExpired(id)`.
 /// - Zero key material, APNs tokens, or credentials are ever exposed to JS.
-/// - Passes `themeId` (owned by `libnearpush`) into the SPA cleanly.
+/// - Passes `themeId` (owned by `sentinel-gate-core`) into the SPA cleanly.
 final class SentinelBridge: NSObject, WKScriptMessageHandler {
     static let allowedMethods: Set<String> = Set(BridgeMethod.allCases.map(\.rawValue))
 
