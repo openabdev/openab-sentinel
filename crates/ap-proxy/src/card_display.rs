@@ -28,9 +28,9 @@ pub const MAX_PAYLOAD_TOTAL_BYTES: usize = 512 * 1024;
 pub const SENTINEL_REASON_HEADER: &str = "x-sentinel-reason";
 pub const MISSING_REASON_LABEL: &str = "未提供理由";
 
-/// Closed verb set allowed for mapped card-face headlines (`#229`).
-/// Action titles MUST strictly follow `動詞＋名詞（＋編號）` using only these 4 verbs.
-pub const ALLOWED_ACTION_VERBS: &[&str] = &["開", "改", "刪", "合併"];
+/// Closed verb set allowed for mapped card-face headlines (`#229`, extended by `#278`).
+/// Action titles MUST strictly follow `動詞＋名詞（＋編號）` using only these 6 verbs.
+pub const ALLOWED_ACTION_VERBS: &[&str] = &["開", "改", "刪", "合併", "關閉", "重開"];
 
 /// Generic zero-information titles banned from approval card headlines (`#229`).
 /// Every card title must state a concrete operation and resource.
@@ -222,11 +222,11 @@ pub fn map_card_display(
 
 /// Pure version of [`map_card_display`] without stderr logging (for direct unit testing).
 ///
-/// Mapped titles strictly obey the `#229` closed grammar: `動詞＋名詞（＋編號）`, where `動詞`
-/// is strictly one of [`ALLOWED_ACTION_VERBS`] (`開` / `改` / `刪` / `合併`).
+/// Mapped titles strictly obey the `#229` closed grammar (extended by `#278`): `動詞＋名詞（＋編號）`,
+/// where `動詞` is strictly one of [`ALLOWED_ACTION_VERBS`] (`開` / `改` / `刪` / `合併` / `關閉` / `重開`).
 /// Repository identity (`owner/repo`) is always placed in [`CardDisplay::target`] which is
 /// rendered directly on the card face beneath the headline.
-/// Operations that do not fit the 4-verb grammar fall back to `"METHOD resource_type"` and
+/// Operations that do not fit the 6-verb grammar fall back to `"METHOD resource_type"` and
 /// remain flagged `mapped: false` pending Owner ruling.
 pub fn build_card_display(
     method: &str,
@@ -290,11 +290,18 @@ pub fn build_card_display(
                 Some(("開 issue".to_string(), title))
             }
             ("PATCH", ["issues", n]) => {
+                let state_verb = patch_state_verb(body);
+                let verb = state_verb.unwrap_or("改");
+                let suffix = if state_verb.is_some() && patch_has_other_fields(body) {
+                    "（+其他變更）"
+                } else {
+                    ""
+                };
                 let title = enriched
                     .clone()
                     .or_else(|| json_card_title_field(json_body.as_ref(), "title"))
                     .unwrap_or_default();
-                Some((format!("改 issue #{n}"), title))
+                Some((format!("{verb} issue #{n}{suffix}"), title))
             }
             ("DELETE", ["issues", n]) => Some((format!("刪 issue #{n}"), String::new())),
 
@@ -399,11 +406,18 @@ pub fn build_card_display(
                 Some(("開 PR".to_string(), title))
             }
             ("PATCH", ["pulls", n]) => {
+                let state_verb = patch_state_verb(body);
+                let verb = state_verb.unwrap_or("改");
+                let suffix = if state_verb.is_some() && patch_has_other_fields(body) {
+                    "（+其他變更）"
+                } else {
+                    ""
+                };
                 let title = enriched
                     .clone()
                     .or_else(|| json_card_title_field(json_body.as_ref(), "title"))
                     .unwrap_or_default();
-                Some((format!("改 PR #{n}"), title))
+                Some((format!("{verb} PR #{n}{suffix}"), title))
             }
             ("PUT", ["pulls", n, "merge"]) => Some((
                 format!("合併 PR #{n}"),
@@ -702,6 +716,33 @@ pub fn sanitize_card_title(input: &str) -> String {
     } else {
         sanitized
     }
+}
+
+/// Map a GitHub REST `PATCH` `state` field to the owner-approved state-transition verb (`#278`).
+/// Precedence: state transition (`關閉` / `重開`) > merge (`合併`) > general edit (`改`).
+/// Uses strict duplicate-key rejection (`parse_json_no_dup_keys`) and exact string matching
+/// (no whitespace trimming) so ambiguous or malformed `state` values fall back to `改`.
+fn patch_state_verb(body: Option<&[u8]>) -> Option<&'static str> {
+    let strict = ap_core::policy::parse_json_no_dup_keys(body?).ok()?;
+    match strict.get("state")?.as_str()? {
+        "closed" => Some("關閉"),
+        "open" => Some("重開"),
+        _ => None,
+    }
+}
+
+/// Returns `true` when a strictly parsed JSON `PATCH` body contains any key other than `"state"`.
+fn patch_has_other_fields(body: Option<&[u8]>) -> bool {
+    let Some(bytes) = body else {
+        return false;
+    };
+    let Ok(strict) = ap_core::policy::parse_json_no_dup_keys(bytes) else {
+        return false;
+    };
+    strict
+        .as_object()
+        .map(|obj| obj.keys().any(|k| k != "state"))
+        .unwrap_or(false)
 }
 
 fn json_card_title_field(body: Option<&Value>, key: &str) -> Option<String> {
@@ -1419,7 +1460,7 @@ mod tests {
             Some(false),
         );
         assert!(pr.mapped);
-        assert_eq!(pr.action, "改 PR #11");
+        assert_eq!(pr.action, "關閉 PR #11");
         assert_eq!(pr.title, "Refactor parser");
 
         let issue = build_card_display(
@@ -1433,6 +1474,155 @@ mod tests {
         assert!(issue.mapped);
         assert_eq!(issue.action, "改 issue #12");
         assert_eq!(issue.title, "Updated issue title");
+    }
+
+    #[test]
+    fn maps_patch_state_transitions_and_precedence() {
+        // Issue close (state: "closed")
+        let issue_close = build_card_display(
+            "PATCH",
+            "/repos/org/demo-repo/issues/101",
+            Some(br#"{"state":"closed"}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(issue_close.mapped);
+        assert_eq!(issue_close.action, "關閉 issue #101");
+        assert!(!issue_close.action.contains("+其他變更"));
+
+        // Issue reopen (state: "open")
+        let issue_reopen = build_card_display(
+            "PATCH",
+            "/repos/org/demo-repo/issues/101",
+            Some(br#"{"state":"open"}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(issue_reopen.mapped);
+        assert_eq!(issue_reopen.action, "重開 issue #101");
+
+        // PR close (state: "closed")
+        let pr_close = build_card_display(
+            "PATCH",
+            "/repos/org/demo-repo/pulls/202",
+            Some(br#"{"state":"closed"}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(pr_close.mapped);
+        assert_eq!(pr_close.action, "關閉 PR #202");
+
+        // PR reopen (state: "open", symmetric with issue reopen)
+        let pr_reopen = build_card_display(
+            "PATCH",
+            "/repos/org/demo-repo/pulls/202",
+            Some(br#"{"state":"open"}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(pr_reopen.mapped);
+        assert_eq!(pr_reopen.action, "重開 PR #202");
+
+        // PR merge endpoint remains 合併 (unchanged)
+        let pr_merge = build_card_display(
+            "PUT",
+            "/repos/org/demo-repo/pulls/202/merge",
+            None,
+            "api.example.test",
+            Some("Ship feature"),
+            None,
+        );
+        assert!(pr_merge.mapped);
+        assert_eq!(pr_merge.action, "合併 PR #202");
+        assert_eq!(pr_merge.title, "Ship feature");
+
+        // Field-only edits remain 改 (unchanged)
+        let field_only_issue = build_card_display(
+            "PATCH",
+            "/repos/org/demo-repo/issues/101",
+            Some(br#"{"title":"New title","body":"Details","labels":["bug"]}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(field_only_issue.mapped);
+        assert_eq!(field_only_issue.action, "改 issue #101");
+        assert!(!field_only_issue.action.contains("+其他變更"));
+        assert_eq!(field_only_issue.title, "New title");
+
+        let field_only_pr = build_card_display(
+            "PATCH",
+            "/repos/org/demo-repo/pulls/202",
+            Some(br#"{"body":"Updated description"}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(field_only_pr.mapped);
+        assert_eq!(field_only_pr.action, "改 PR #202");
+
+        // Precedence: combined state + field edits classify as state transition, NOT 改
+        let combined_issue_close = build_card_display(
+            "PATCH",
+            "/repos/org/demo-repo/issues/101",
+            Some(br#"{"state":"closed","title":"Closing note","labels":["done"]}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert_eq!(combined_issue_close.action, "關閉 issue #101（+其他變更）");
+        assert_eq!(combined_issue_close.title, "Closing note");
+
+        let combined_issue_reopen = build_card_display(
+            "PATCH",
+            "/repos/org/demo-repo/issues/101",
+            Some(br#"{"state":"open","title":"Reopened for regression"}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert_eq!(combined_issue_reopen.action, "重開 issue #101（+其他變更）");
+        assert_eq!(combined_issue_reopen.title, "Reopened for regression");
+
+        let combined_pr_close = build_card_display(
+            "PATCH",
+            "/repos/org/demo-repo/pulls/202",
+            Some(br#"{"state":"closed","title":"Superseded PR"}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert_eq!(combined_pr_close.action, "關閉 PR #202（+其他變更）");
+        assert_eq!(combined_pr_close.title, "Superseded PR");
+
+        // Unknown, non-string, whitespace-padded, and duplicate-key state fall back to 改
+        for payload in [
+            br#"{"state":"draft"}"#.as_slice(),
+            br#"{"state":123}"#.as_slice(),
+            br#"{"state":null}"#.as_slice(),
+            br#"{"state":" closed "}"#.as_slice(),
+            br#"{"state":"open","state":"closed"}"#.as_slice(),
+            br#"{"state":"closed","state":"open"}"#.as_slice(),
+        ] {
+            let d = build_card_display(
+                "PATCH",
+                "/repos/org/demo-repo/issues/101",
+                Some(payload),
+                "api.example.test",
+                None,
+                None,
+            );
+            assert_eq!(
+                d.action,
+                "改 issue #101",
+                "payload {} must fall back to 改",
+                String::from_utf8_lossy(payload)
+            );
+        }
     }
 
     #[test]
