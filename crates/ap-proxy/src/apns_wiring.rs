@@ -544,33 +544,34 @@ fn emit_enforce_reject(
     }
 }
 
-/// Map a `verify_whois_enforce` error message to a bounded, secret-free reason category.
+/// Map a `verify_whois_enforce` error message to a bounded, secret-free `snake_case` reason
+/// category (normalizing the kebab-case strings from `oab_tailnet_identity::binding_decision`).
 ///
 /// `whois_override_reason` (`"whois_timeout"` or `"whois_task_error"`) is only applied when the
-/// verify reason is `"no-whois"`, so higher-precedence rejections like
-/// `"self-identity-unavailable"` or `"self-peer"` are never masked.
+/// verify reason is `"no_whois"`, so higher-precedence rejections like
+/// `"self_identity_unavailable"` or `"self_peer"` are never masked.
 fn classify_verify_rejection(
     message: &str,
     whois_override_reason: Option<&'static str>,
 ) -> &'static str {
     let base = if let Some(raw) = message.strip_prefix("tailnet WhoIs Enforce rejected peer: ") {
         match raw.trim() {
-            "self-peer" => "self-peer",
-            "self-identity-unavailable" => "self-identity-unavailable",
-            "invalid-binding" => "invalid-binding",
-            "no-whois" => "no-whois",
-            "tagged-node-no-user" => "tagged-node-no-user",
-            "binding-not-matched" => "binding-not-matched",
-            _ => "policy-rejected",
+            "self-peer" => "self_peer",
+            "self-identity-unavailable" => "self_identity_unavailable",
+            "invalid-binding" => "invalid_binding",
+            "no-whois" => "no_whois",
+            "tagged-node-no-user" => "tagged_node_no_user",
+            "binding-not-matched" => "binding_not_matched",
+            _ => "policy_rejected",
         }
     } else if message.contains("missing tailnet WhoIs identity") {
-        "no-whois"
+        "no_whois"
     } else if message.contains("no login or node name") {
         "missing_peer_identity"
     } else {
-        "policy-rejected"
+        "policy_rejected"
     };
-    if base == "no-whois" {
+    if base == "no_whois" {
         whois_override_reason.unwrap_or(base)
     } else {
         base
@@ -637,7 +638,7 @@ async fn whois_enforce_middleware(
     )
     .await;
     // Note: `whois_task_error` only catches `tokio::task::JoinError` (blocking task panic/cancel).
-    // CLI lookup failures return `Ok(Ok(None))` and fall into `"no-whois"`.
+    // CLI lookup failures return `Ok(Ok(None))` and fall into `"no_whois"`.
     let (whois_peer, whois_override_reason) = match lookup_res {
         Ok(Ok(p)) => (p, None),
         Ok(Err(_)) => (None, Some("whois_task_error")),
@@ -4383,7 +4384,7 @@ paths = ["/api/"]
                 "direct_bind_disabled",
                 "allowlist_empty",
                 "all_tags_filtered_by_bindings",
-                "binding-not-matched",
+                "binding_not_matched",
             ]
         );
     }
@@ -4433,7 +4434,7 @@ paths = ["/api/"]
             &axum::http::Method::POST,
             &big_path,
             Some("100.64.0.39".parse().unwrap()),
-            "binding-not-matched",
+            "binding_not_matched",
         );
         {
             let captured = lines.lock().unwrap().clone();
@@ -4647,7 +4648,7 @@ paths = ["/api/"]
         assert_eq!(
             reasons,
             vec![
-                "self-identity-unavailable",
+                "self_identity_unavailable",
                 "whois_timeout",
                 "policy_unavailable",
             ]
@@ -4659,7 +4660,7 @@ paths = ["/api/"]
                 "tailnet WhoIs Enforce rejected peer: invalid-binding",
                 Some("whois_timeout"),
             ),
-            "invalid-binding"
+            "invalid_binding"
         );
         assert_eq!(
             super::classify_verify_rejection(
@@ -4673,7 +4674,7 @@ paths = ["/api/"]
                 "tailnet WhoIs Enforce rejected peer: self-identity-unavailable",
                 Some("whois_task_error"),
             ),
-            "self-identity-unavailable"
+            "self_identity_unavailable"
         );
     }
 
@@ -4768,5 +4769,48 @@ paths = ["/api/"]
         assert!(fallback.buf.is_empty());
         assert_eq!(fallback.flushes, 0);
         assert_eq!(sink.failures(), 0);
+    }
+
+    #[test]
+    fn classify_verify_rejection_normalizes_all_reasons_to_snake_case() {
+        let cases = [
+            (
+                "tailnet WhoIs Enforce rejected peer: self-peer",
+                "self_peer",
+            ),
+            (
+                "tailnet WhoIs Enforce rejected peer: self-identity-unavailable",
+                "self_identity_unavailable",
+            ),
+            (
+                "tailnet WhoIs Enforce rejected peer: invalid-binding",
+                "invalid_binding",
+            ),
+            ("tailnet WhoIs Enforce rejected peer: no-whois", "no_whois"),
+            (
+                "tailnet WhoIs Enforce rejected peer: tagged-node-no-user",
+                "tagged_node_no_user",
+            ),
+            (
+                "tailnet WhoIs Enforce rejected peer: binding-not-matched",
+                "binding_not_matched",
+            ),
+            (
+                "tailnet WhoIs Enforce rejected peer: something-new",
+                "policy_rejected",
+            ),
+            ("missing tailnet WhoIs identity for peer", "no_whois"),
+            ("peer has no login or node name", "missing_peer_identity"),
+            ("unexpected verification failure", "policy_rejected"),
+        ];
+        for (msg, expected) in cases {
+            let actual = super::classify_verify_rejection(msg, None);
+            assert_eq!(actual, expected, "msg={msg}");
+            assert!(
+                !actual.contains('-')
+                    && actual.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+                "reason must be snake_case: {actual}"
+            );
+        }
     }
 }
