@@ -2,8 +2,10 @@ package com.ttmuse.sentinel.ui
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.view.View
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -280,6 +282,14 @@ internal class DemoControlsController(
 }
 
 object SettingsDialog {
+    internal fun contentInsetTypes(): Int =
+        WindowInsetsCompat.Type.systemBars() or
+            WindowInsetsCompat.Type.displayCutout() or
+            WindowInsetsCompat.Type.ime()
+
+    internal fun shouldRevealPairButton(imeBottom: Int, endpointInputFocused: Boolean): Boolean =
+        imeBottom > 0 && endpointInputFocused
+
     interface Listener {
         fun onDemoModeChanged(enabled: Boolean)
         fun onDemoRateChanged(ratePerHour: Int) {}
@@ -481,20 +491,13 @@ object SettingsDialog {
         root.addView(endpointInput)
 
         val scroll = ScrollView(context).apply { addView(root) }
-        ViewCompat.setOnApplyWindowInsetsListener(scroll) { v, windowInsets ->
-            val insets = windowInsets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
-            )
-            v.setPadding(insets.left, insets.top, insets.right, insets.bottom)
-            windowInsets
-        }
         val dialog = AlertDialog.Builder(context)
             .setTitle("Settings")
             .setView(scroll)
             .setPositiveButton("Close", null)
             .create()
 
-        root.addView(Button(context).apply {
+        val pairButton = Button(context).apply {
             text = "Pair Endpoint"
             setOnClickListener {
                 val url = endpointInput.text.toString().trim()
@@ -503,7 +506,21 @@ object SettingsDialog {
                     listener.onPairEndpoint(url)
                 }
             }
-        })
+        }
+        root.addView(pairButton)
+
+        ViewCompat.setOnApplyWindowInsetsListener(scroll) { v, windowInsets ->
+            val insets = windowInsets.getInsets(contentInsetTypes())
+            v.setPadding(insets.left, insets.top, insets.right, insets.bottom)
+            val imeBottom = windowInsets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            if (shouldRevealPairButton(imeBottom, endpointInput.hasFocus())) {
+                scroll.post {
+                    val rect = Rect(0, 0, pairButton.width, pairButton.height)
+                    pairButton.requestRectangleOnScreen(rect, false)
+                }
+            }
+            windowInsets
+        }
 
         root.addView(spacer(context, gap))
         root.addView(sectionTitle(context, "Keystore Diagnostics"))
@@ -577,6 +594,8 @@ object SettingsDialog {
         dialog.setOnDismissListener { onDismiss(handle) }
         dialog.show()
         dialog.window?.let { win ->
+            @Suppress("DEPRECATION")
+            win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             WindowInsetsControllerCompat(win, win.decorView).apply {
                 isAppearanceLightStatusBars = false
                 isAppearanceLightNavigationBars = false

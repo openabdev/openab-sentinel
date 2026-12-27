@@ -12,6 +12,8 @@ import com.ttmuse.sentinel.store.InMemoryPreferencesStore
 import com.ttmuse.sentinel.store.ProfileStore
 import com.ttmuse.sentinel.store.UnpairResult
 import com.ttmuse.sentinel.store.unpairSafely
+import androidx.core.view.WindowInsetsCompat
+import com.ttmuse.sentinel.ui.SettingsDialog
 import com.ttmuse.sentinel.ui.SettingsProfileUiState
 import com.ttmuse.sentinel.ui.UnpairCoordinator
 import com.ttmuse.sentinel.ui.UnpairSessionRegistry
@@ -464,5 +466,30 @@ class SettingsProfileUiStateTest {
         assertTrue("Subsequent unpair after cancellation must proceed", started)
         assertTrue(retryRan)
         assertFalse(coordinator.isUnpairing(profileA.endpoint))
+    }
+
+    @Test
+    fun settingsContentInsetTypesIncludeSystemBarsDisplayCutoutAndIme() {
+        val types = SettingsDialog.contentInsetTypes()
+        assertTrue(
+            "Settings scroll insets must include systemBars",
+            (types and WindowInsetsCompat.Type.systemBars()) == WindowInsetsCompat.Type.systemBars()
+        )
+        assertTrue(
+            "Settings scroll insets must include displayCutout",
+            (types and WindowInsetsCompat.Type.displayCutout()) == WindowInsetsCompat.Type.displayCutout()
+        )
+        assertTrue(
+            "Settings scroll insets must include IME so soft keyboard does not cover Pair Endpoint",
+            (types and WindowInsetsCompat.Type.ime()) == WindowInsetsCompat.Type.ime()
+        )
+    }
+
+    @Test
+    fun shouldRevealPairButtonOnlyWhenImeIsVisibleAndEndpointFocused() {
+        assertTrue(SettingsDialog.shouldRevealPairButton(imeBottom = 800, endpointInputFocused = true))
+        assertFalse(SettingsDialog.shouldRevealPairButton(imeBottom = 0, endpointInputFocused = true))
+        assertFalse(SettingsDialog.shouldRevealPairButton(imeBottom = 800, endpointInputFocused = false))
+        assertFalse(SettingsDialog.shouldRevealPairButton(imeBottom = 0, endpointInputFocused = false))
     }
 }
