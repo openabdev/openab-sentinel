@@ -4,7 +4,7 @@ use std::time::Duration;
 use axum::body::{to_bytes, Body};
 use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Extension, Json, Router};
@@ -63,45 +63,139 @@ const PLACEHOLDER_SPA_HTML: &str = r#"<!doctype html>
 /// Callers must attach a `PeerIdentity` request extension via their tailnet
 /// `oab-tailnet-identity` WhoIs Enforce middleware. Requests without a verified
 /// `PeerIdentity` fail closed with `403 untrusted_peer` on all `/api/v1/*` routes.
+/// Neutral inventory of every HTTP route mounted by [`build_router`].
+///
+/// Each variant corresponds to a single `(method, path)` handler. Callers such as
+/// `ap-proxy` classify every variant exhaustively so adding a route to [`build_router`]
+/// without an explicit allow/deny decision fails to compile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GateRoute {
+    SpaIndex,
+    WellKnown,
+    AppleAppSiteAssociation,
+    PairingOptions,
+    PairingComplete,
+    PasskeyRegisterOptions,
+    PasskeyRegisterComplete,
+    PasskeyAuthOptions,
+    PasskeyAuthComplete,
+    UpdateApns,
+    DeleteApns,
+    UpdateFcm,
+    DeleteFcm,
+    UpdateLocale,
+    RevokeDevice,
+    EventsStream,
+    ListEvents,
+    GetEvent,
+    SubmitDecision,
+    GetAutopilotStatus,
+    SetAutopilotMode,
+}
+
+impl GateRoute {
+    /// Complete ordered list of every route mounted by [`build_router`].
+    pub const ALL: &'static [GateRoute] = &[
+        Self::SpaIndex,
+        Self::WellKnown,
+        Self::AppleAppSiteAssociation,
+        Self::PairingOptions,
+        Self::PairingComplete,
+        Self::PasskeyRegisterOptions,
+        Self::PasskeyRegisterComplete,
+        Self::PasskeyAuthOptions,
+        Self::PasskeyAuthComplete,
+        Self::UpdateApns,
+        Self::DeleteApns,
+        Self::UpdateFcm,
+        Self::DeleteFcm,
+        Self::UpdateLocale,
+        Self::RevokeDevice,
+        Self::EventsStream,
+        Self::ListEvents,
+        Self::GetEvent,
+        Self::SubmitDecision,
+        Self::GetAutopilotStatus,
+        Self::SetAutopilotMode,
+    ];
+
+    /// HTTP method handled by this route.
+    pub const fn method(self) -> Method {
+        match self {
+            Self::SpaIndex
+            | Self::WellKnown
+            | Self::AppleAppSiteAssociation
+            | Self::EventsStream
+            | Self::ListEvents
+            | Self::GetEvent
+            | Self::GetAutopilotStatus => Method::GET,
+            Self::PairingOptions
+            | Self::PairingComplete
+            | Self::PasskeyRegisterOptions
+            | Self::PasskeyRegisterComplete
+            | Self::PasskeyAuthOptions
+            | Self::PasskeyAuthComplete
+            | Self::SubmitDecision
+            | Self::SetAutopilotMode => Method::POST,
+            Self::UpdateApns | Self::UpdateFcm | Self::UpdateLocale => Method::PATCH,
+            Self::DeleteApns | Self::DeleteFcm | Self::RevokeDevice => Method::DELETE,
+        }
+    }
+
+    /// Axum route path pattern for this route.
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::SpaIndex => "/",
+            Self::WellKnown => "/.well-known/sentinel-gate",
+            Self::AppleAppSiteAssociation => "/.well-known/apple-app-site-association",
+            Self::PairingOptions => "/api/v1/pairing/options",
+            Self::PairingComplete => "/api/v1/pairing/complete",
+            Self::PasskeyRegisterOptions => "/api/v1/passkey/register/options",
+            Self::PasskeyRegisterComplete => "/api/v1/passkey/register/complete",
+            Self::PasskeyAuthOptions => "/api/v1/passkey/auth/options",
+            Self::PasskeyAuthComplete => "/api/v1/passkey/auth/complete",
+            Self::UpdateApns | Self::DeleteApns => "/api/v1/devices/{device_id}/apns",
+            Self::UpdateFcm | Self::DeleteFcm => "/api/v1/devices/{device_id}/fcm",
+            Self::UpdateLocale => "/api/v1/devices/{device_id}/locale",
+            Self::RevokeDevice => "/api/v1/devices/{device_id}",
+            Self::EventsStream => "/api/v1/events/stream",
+            Self::ListEvents => "/api/v1/events",
+            Self::GetEvent => "/api/v1/events/{event_id}",
+            Self::SubmitDecision => "/api/v1/decisions",
+            Self::GetAutopilotStatus | Self::SetAutopilotMode => "/api/v1/autopilot",
+        }
+    }
+}
+
 pub fn build_router(store: GateStore) -> Router {
-    Router::new()
-        .route("/", get(spa_index))
-        .route("/.well-known/sentinel-gate", get(well_known))
-        .route(
-            "/.well-known/apple-app-site-association",
-            get(apple_app_site_association),
-        )
-        .route("/api/v1/pairing/options", post(pairing_options))
-        .route("/api/v1/pairing/complete", post(pairing_complete))
-        .route(
-            "/api/v1/passkey/register/options",
-            post(passkey_register_options),
-        )
-        .route(
-            "/api/v1/passkey/register/complete",
-            post(passkey_register_complete),
-        )
-        .route("/api/v1/passkey/auth/options", post(passkey_auth_options))
-        .route("/api/v1/passkey/auth/complete", post(passkey_auth_complete))
-        .route(
-            "/api/v1/devices/{device_id}/apns",
-            patch(update_apns).delete(delete_apns),
-        )
-        .route(
-            "/api/v1/devices/{device_id}/fcm",
-            patch(update_fcm).delete(delete_fcm),
-        )
-        .route("/api/v1/devices/{device_id}/locale", patch(update_locale))
-        .route("/api/v1/devices/{device_id}", delete(revoke_device))
-        .route("/api/v1/events/stream", get(events_stream))
-        .route("/api/v1/events", get(list_events))
-        .route("/api/v1/events/{event_id}", get(get_event))
-        .route("/api/v1/decisions", post(submit_decision))
-        .route(
-            "/api/v1/autopilot",
-            get(get_autopilot_status).post(set_autopilot_mode),
-        )
-        .with_state(store)
+    let mut router = Router::new();
+    for &route in GateRoute::ALL {
+        let handler = match route {
+            GateRoute::SpaIndex => get(spa_index),
+            GateRoute::WellKnown => get(well_known),
+            GateRoute::AppleAppSiteAssociation => get(apple_app_site_association),
+            GateRoute::PairingOptions => post(pairing_options),
+            GateRoute::PairingComplete => post(pairing_complete),
+            GateRoute::PasskeyRegisterOptions => post(passkey_register_options),
+            GateRoute::PasskeyRegisterComplete => post(passkey_register_complete),
+            GateRoute::PasskeyAuthOptions => post(passkey_auth_options),
+            GateRoute::PasskeyAuthComplete => post(passkey_auth_complete),
+            GateRoute::UpdateApns => patch(update_apns),
+            GateRoute::DeleteApns => delete(delete_apns),
+            GateRoute::UpdateFcm => patch(update_fcm),
+            GateRoute::DeleteFcm => delete(delete_fcm),
+            GateRoute::UpdateLocale => patch(update_locale),
+            GateRoute::RevokeDevice => delete(revoke_device),
+            GateRoute::EventsStream => get(events_stream),
+            GateRoute::ListEvents => get(list_events),
+            GateRoute::GetEvent => get(get_event),
+            GateRoute::SubmitDecision => post(submit_decision),
+            GateRoute::GetAutopilotStatus => get(get_autopilot_status),
+            GateRoute::SetAutopilotMode => post(set_autopilot_mode),
+        };
+        router = router.route(route.path(), handler);
+    }
+    router.with_state(store)
 }
 
 async fn read_json_body<T: DeserializeOwned>(body: Body, max_bytes: usize) -> Result<T, GateError> {
@@ -669,4 +763,29 @@ async fn set_autopilot_mode(
     let status =
         store.set_autopilot_mode(&req, &peer.tailnet_identity, OffsetDateTime::now_utc())?;
     Ok((StatusCode::OK, Json(status)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn gate_route_catalog_has_unique_method_path_pairs() {
+        let mut seen_variants = HashSet::new();
+        let mut seen_routes = HashSet::new();
+        for &route in GateRoute::ALL {
+            assert!(
+                seen_variants.insert(route),
+                "duplicate GateRoute variant in GateRoute::ALL: {route:?}"
+            );
+            assert!(
+                seen_routes.insert((route.method(), route.path())),
+                "duplicate (method, path) in GateRoute::ALL: {} {}",
+                route.method(),
+                route.path()
+            );
+        }
+    }
 }
