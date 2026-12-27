@@ -12,7 +12,6 @@ struct PayloadField: Codable, Equatable, Hashable {
 struct DecodedPayload: Codable, Equatable {
     static let untrustedSectionHeading = "請求內容（未信任輸入）"
     static let maxPreviewChars = 120
-    static let initialDetailFieldChars = 600
 
     let kind: String
     let preview: String?

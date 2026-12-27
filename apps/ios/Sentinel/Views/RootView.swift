@@ -671,28 +671,13 @@ private struct EventDetailStubView: View {
 
 private struct PayloadFieldRow: View {
     let field: PayloadField
-    @State private var expanded = false
-
-    private var isLong: Bool {
-        field.value.count > DecodedPayload.initialDetailFieldChars
-    }
-
-    private var displayedText: String {
-        let raw = (expanded || !isLong)
-            ? field.value
-            : DecodedPayload.truncatePlainText(
-                field.value,
-                maxChars: DecodedPayload.initialDetailFieldChars
-            )
-        return DecodedPayload.quoteLinesForDisplay(raw)
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(verbatim: field.label)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-            Text(verbatim: displayedText)
+            Text(verbatim: DecodedPayload.quoteLinesForDisplay(field.value))
                 .font(.footnote.monospaced())
                 .foregroundStyle(SentinelShellPalette.primaryText)
                 .textSelection(.enabled)
@@ -706,14 +691,6 @@ private struct PayloadFieldRow: View {
                     RoundedRectangle(cornerRadius: 8)
                         .stroke(Color(red: 0.20, green: 0.255, blue: 0.333), lineWidth: 1)
                 )
-            if isLong {
-                Button(expanded ? "收合" : "顯示全文") {
-                    expanded.toggle()
-                }
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.plain)
-                .foregroundStyle(Color.accentColor)
-            }
         }
         .padding(.vertical, 4)
     }

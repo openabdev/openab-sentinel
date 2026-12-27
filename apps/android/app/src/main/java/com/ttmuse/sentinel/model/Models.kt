@@ -142,7 +142,6 @@ data class DecodedPayload(
     companion object {
         const val UNTRUSTED_SECTION_HEADING = "請求內容（未信任輸入）"
         const val MAX_PREVIEW_CHARS = 120
-        const val INITIAL_DETAIL_FIELD_CHARS = 600
 
         /**
          * Prefixes every line with a quote bar (`│ `) so untrusted caller text cannot visually
@@ -154,7 +153,7 @@ data class DecodedPayload(
                 .split('\n')
                 .joinToString("\n") { "│ $it" }
 
-        /** UTF-16-safe code-point truncation helper for plain-text rendering. */
+        /** UTF-16-safe code-point truncation helper for single-line card-face preview rendering. */
         fun truncatePlainText(value: String, maxChars: Int): String {
             val cpCount = value.codePointCount(0, value.length)
             if (cpCount <= maxChars) return value

@@ -14,8 +14,12 @@ pub const MAX_REASON_CHARS: usize = 140;
 pub const MAX_GITHUB_LOGIN_CHARS: usize = 39;
 /// Maximum Unicode scalar characters for the single-line card-face payload preview (`#272`).
 pub const MAX_PAYLOAD_PREVIEW_CHARS: usize = 120;
-/// Maximum Unicode scalar characters stored per decoded payload field on the server (`#272`).
-pub const MAX_PAYLOAD_FIELD_CHARS: usize = 16_384;
+/// Maximum UTF-8 bytes stored per decoded payload field on the server (`#272`).
+///
+/// Set to 256 KiB (4× GitHub's own 65,536-char issue/PR/comment body limit) so real GitHub
+/// bodies are never truncated for scrolling approvers, while still bounding WebSocket frame
+/// size and in-memory event storage against pathological multi-MB payloads.
+pub const MAX_PAYLOAD_FIELD_BYTES: usize = 262_144;
 pub const SENTINEL_REASON_HEADER: &str = "x-sentinel-reason";
 pub const MISSING_REASON_LABEL: &str = "未提供理由";
 
@@ -725,10 +729,10 @@ fn sanitize_single_line(input: &str, max_chars: usize) -> String {
 ///
 /// Strips Unicode format/bidi (`Cf`) characters, normalizes line endings (`\r\n`, `\r`,
 /// `U+2028` LINE SEPARATOR, `U+2029` PARAGRAPH SEPARATOR) to `\n`, replaces non-whitespace
-/// control characters with spaces (preserving `\n` and `\t`), and truncates on Unicode scalar
-/// boundaries at `max_chars` with `…`.
+/// control characters with spaces (preserving `\n` and `\t`), and truncates safely on UTF-8
+/// char boundaries at `max_bytes` with `…`.
 /// Returns `(text, was_truncated)`.
-fn sanitize_multiline_plain_text(input: &str, max_chars: usize) -> (String, bool) {
+fn sanitize_multiline_plain_text(input: &str, max_bytes: usize) -> (String, bool) {
     let normalized = input
         .replace("\r\n", "\n")
         .replace(['\r', '\u{2028}', '\u{2029}'], "\n");
@@ -743,13 +747,16 @@ fn sanitize_multiline_plain_text(input: &str, max_chars: usize) -> (String, bool
             }
         });
     let mut out = String::new();
+    let mut byte_len = 0usize;
     let mut truncated = false;
-    for (count, ch) in cleaned.enumerate() {
-        if count >= max_chars {
+    for ch in cleaned {
+        let ch_bytes = ch.len_utf8();
+        if byte_len + ch_bytes > max_bytes {
             truncated = true;
             break;
         }
         out.push(ch);
+        byte_len += ch_bytes;
     }
     if truncated {
         let trimmed = out.trim_end();
@@ -806,7 +813,7 @@ fn push_multiline_field(
     label: &str,
     raw: &str,
 ) {
-    let (value, was_trunc) = sanitize_multiline_plain_text(raw, MAX_PAYLOAD_FIELD_CHARS);
+    let (value, was_trunc) = sanitize_multiline_plain_text(raw, MAX_PAYLOAD_FIELD_BYTES);
     if !value.is_empty() {
         *truncated |= was_trunc;
         fields.push(PayloadField {
@@ -904,7 +911,7 @@ pub fn decode_request_payload(
                 if let Some(labels) = json_body.as_ref().and_then(extract_all_label_names) {
                     let preview = Some(sanitize_single_line(&labels, MAX_PAYLOAD_PREVIEW_CHARS));
                     let (value, truncated) =
-                        sanitize_multiline_plain_text(&labels, MAX_PAYLOAD_FIELD_CHARS);
+                        sanitize_multiline_plain_text(&labels, MAX_PAYLOAD_FIELD_BYTES);
                     return Some(DecodedPayload {
                         kind: "labels".to_string(),
                         preview,
@@ -1097,7 +1104,7 @@ pub fn decode_request_payload(
     if let Some(val) = json_body {
         if let Ok(pretty) = serde_json::to_string_pretty(&val) {
             let (value, truncated) =
-                sanitize_multiline_plain_text(&pretty, MAX_PAYLOAD_FIELD_CHARS);
+                sanitize_multiline_plain_text(&pretty, MAX_PAYLOAD_FIELD_BYTES);
             if !value.is_empty() {
                 return Some(DecodedPayload {
                     kind: "json_fallback".to_string(),
@@ -1112,7 +1119,7 @@ pub fn decode_request_payload(
         }
     }
     let lossy = String::from_utf8_lossy(raw_bytes);
-    let (value, truncated) = sanitize_multiline_plain_text(&lossy, MAX_PAYLOAD_FIELD_CHARS);
+    let (value, truncated) = sanitize_multiline_plain_text(&lossy, MAX_PAYLOAD_FIELD_BYTES);
     if value.is_empty() {
         return None;
     }
@@ -2383,17 +2390,38 @@ mod tests {
     }
 
     #[test]
-    fn truncates_utf8_safely_and_strips_bidi_format_chars() {
-        let long_cjk = format!(
-            "中文測試\u{202E}🚀{}",
-            "字".repeat(MAX_PAYLOAD_FIELD_CHARS + 25)
+    fn preserves_long_github_sized_body_without_truncation() {
+        let body_text = "x".repeat(20_000);
+        let raw = serde_json::json!({ "body": body_text });
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        let d = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/issues/272/comments",
+            Some(&bytes),
+            "api.example.test",
+            None,
+            Some(false),
         );
+        let p = d.payload.expect("expected comment payload");
+        assert!(!p.truncated);
+        assert_eq!(p.fields[0].value.len(), 20_000);
+        assert_eq!(
+            p.preview.as_deref().unwrap().chars().count(),
+            MAX_PAYLOAD_PREVIEW_CHARS + 1
+        );
+    }
+
+    #[test]
+    fn truncates_over_256kib_utf8_safely_and_strips_bidi_format_chars() {
+        // Each '字' is 3 UTF-8 bytes; repeat enough to exceed MAX_PAYLOAD_FIELD_BYTES (256 KiB).
+        let repeat_count = (MAX_PAYLOAD_FIELD_BYTES / 3) + 50;
+        let long_cjk = format!("中文測試\u{202E}🚀{}", "字".repeat(repeat_count));
         let (clean, was_truncated) =
-            sanitize_multiline_plain_text(&long_cjk, MAX_PAYLOAD_FIELD_CHARS);
+            sanitize_multiline_plain_text(&long_cjk, MAX_PAYLOAD_FIELD_BYTES);
         assert!(was_truncated);
         assert!(!clean.contains('\u{202E}'));
         assert!(clean.ends_with('…'));
-        assert_eq!(clean.chars().count(), MAX_PAYLOAD_FIELD_CHARS + 1);
+        assert!(clean.len() <= MAX_PAYLOAD_FIELD_BYTES + '…'.len_utf8());
     }
 
     #[test]
