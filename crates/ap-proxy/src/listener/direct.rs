@@ -38,6 +38,7 @@ use http::Method;
 use hyper::body::Incoming;
 use hyper::service::{service_fn, Service as HyperService};
 use hyper_util::service::TowerToHyperService;
+use libnearpush::GateRoute;
 use oab_tailnet_identity::tls_cert::TlsHolder;
 use oab_tailnet_identity::{
     binding_decision, is_identity_header_to_strip, is_tailnet_ipv4, BindingPolicy,
@@ -747,9 +748,71 @@ fn is_safe_gate_segment(seg: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateRoutePolicy {
+    Allow,
+    Deny,
+}
+
+/// Explicit `[direct_bind]` exposure policy for every route in [`GateRoute`].
+///
+/// This match is intentionally exhaustive (no wildcard arm) so adding a new route to
+/// `libnearpush::GateRoute` fails to compile until it is explicitly allowed or denied.
+const fn gate_route_policy(route: GateRoute) -> GateRoutePolicy {
+    match route {
+        // Intentionally not exposed on `[direct_bind]`.
+        GateRoute::SpaIndex => GateRoutePolicy::Deny,
+        GateRoute::WellKnown
+        | GateRoute::AppleAppSiteAssociation
+        | GateRoute::PairingOptions
+        | GateRoute::PairingComplete
+        | GateRoute::PasskeyRegisterOptions
+        | GateRoute::PasskeyRegisterComplete
+        | GateRoute::PasskeyAuthOptions
+        | GateRoute::PasskeyAuthComplete
+        | GateRoute::UpdateApns
+        | GateRoute::DeleteApns
+        | GateRoute::UpdateFcm
+        | GateRoute::DeleteFcm
+        | GateRoute::UpdateLocale
+        | GateRoute::RevokeDevice
+        | GateRoute::EventsStream
+        | GateRoute::ListEvents
+        | GateRoute::GetEvent
+        | GateRoute::SubmitDecision
+        | GateRoute::GetAutopilotStatus
+        | GateRoute::SetAutopilotMode => GateRoutePolicy::Allow,
+    }
+}
+
+/// Matches a request path against a `GateRoute` pattern segment-by-segment.
+///
+/// Static segments must match verbatim; `{param}` segments must satisfy [`is_safe_gate_segment`].
+fn matches_gate_route_pattern(pattern: &str, path: &str) -> bool {
+    let mut pat_segs = pattern.split('/');
+    let mut path_segs = path.split('/');
+    loop {
+        match (pat_segs.next(), path_segs.next()) {
+            (None, None) => return true,
+            (Some(pat), Some(actual)) => {
+                let matched = if pat.starts_with('{') && pat.ends_with('}') && pat.len() > 2 {
+                    is_safe_gate_segment(actual)
+                } else {
+                    actual == pat
+                };
+                if !matched {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// Strict exact method+path allowlist for `libnearpush` GateStore mobile routes mounted on the
 /// WhoIs-Enforce-verified `[direct_bind]` TLS listener.
 ///
+/// Driven by [`GateRoute::ALL`] and [`gate_route_policy`] so router and allowlist cannot drift.
 /// Rejects percent-encoding (`%`), backslashes (`\`), double slashes (`//`), control bytes,
 /// whitespace, and dot-segment traversal so non-allowlisted paths can never bypass caller-key auth.
 pub(crate) fn is_gate_route(method: &Method, path: &str) -> bool {
@@ -765,40 +828,16 @@ pub(crate) fn is_gate_route(method: &Method, path: &str) -> bool {
     if path.contains("//") {
         return false;
     }
-    match (method, path) {
-        (&Method::GET, "/.well-known/sentinel-gate")
-        | (&Method::GET, "/.well-known/apple-app-site-association")
-        | (&Method::POST, "/api/v1/pairing/options")
-        | (&Method::POST, "/api/v1/pairing/complete")
-        | (&Method::POST, "/api/v1/passkey/register/options")
-        | (&Method::POST, "/api/v1/passkey/register/complete")
-        | (&Method::POST, "/api/v1/passkey/auth/options")
-        | (&Method::POST, "/api/v1/passkey/auth/complete")
-        | (&Method::GET, "/api/v1/events/stream")
-        | (&Method::GET, "/api/v1/events")
-        | (&Method::POST, "/api/v1/decisions")
-        | (&Method::GET, "/api/v1/autopilot")
-        | (&Method::POST, "/api/v1/autopilot") => true,
-        (&Method::GET, p) => p.strip_prefix("/api/v1/events/").is_some_and(|event_id| {
-            !event_id.contains('/') && event_id != "stream" && is_safe_gate_segment(event_id)
-        }),
-        (&Method::PATCH, p) => p
-            .strip_prefix("/api/v1/devices/")
-            .and_then(|rest| {
-                rest.strip_suffix("/apns")
-                    .or_else(|| rest.strip_suffix("/fcm"))
-                    .or_else(|| rest.strip_suffix("/locale"))
-            })
-            .is_some_and(|device_id| !device_id.contains('/') && is_safe_gate_segment(device_id)),
-        (&Method::DELETE, p) => p.strip_prefix("/api/v1/devices/").is_some_and(|rest| {
-            let device_id = rest
-                .strip_suffix("/apns")
-                .or_else(|| rest.strip_suffix("/fcm"))
-                .unwrap_or(rest);
-            !device_id.contains('/') && is_safe_gate_segment(device_id)
-        }),
-        _ => false,
+    let mut allowed = false;
+    for &route in GateRoute::ALL {
+        if route.method() == *method && matches_gate_route_pattern(route.path(), path) {
+            match gate_route_policy(route) {
+                GateRoutePolicy::Deny => return false,
+                GateRoutePolicy::Allow => allowed = true,
+            }
+        }
     }
+    allowed
 }
 
 /// Minimal health/smoke-only loopback listener used in `direct_only` mode.
