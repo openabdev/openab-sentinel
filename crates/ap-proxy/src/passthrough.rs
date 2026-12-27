@@ -94,8 +94,95 @@ pub struct PtApp {
     /// duplicate requests for the same PR.
     pub(crate) enrichment_inflight:
         Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
+    /// Bounded per-identity coalescer for `identity_cap` owner notifications. Audit records
+    /// remain per-event; only owner notifications are throttled.
+    pub(crate) cap_notify_limiter: Arc<std::sync::Mutex<CapNotifyLimiter>>,
     #[cfg(any(test, feature = "matrix-upstream"))]
     pub(crate) pause: pause::Pause,
+}
+
+const CAP_NOTIFY_COOLDOWN: Duration = Duration::from_secs(60);
+/// Short backoff applied after a failed or timed-out `identity_cap` owner notification so a
+/// transient error does not silence alerts for the full 60s window while still preventing
+/// unbounded immediate retry amplification.
+const CAP_NOTIFY_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
+const CAP_NOTIFY_MAX_IDENTITIES: usize = 256;
+
+#[derive(Clone, Copy)]
+struct LimitEntry {
+    attempt: Instant,
+    next_allowed: Instant,
+}
+
+/// Bounded per-identity coalescing window for `identity_cap` owner notifications.
+/// Successful deliveries coalesce for `window` (60s). Failed/timed-out deliveries shorten
+/// the remaining hold-off to `failure_backoff` (5s) so retries are bounded without silencing
+/// an identity for the full coalescing window.
+pub(crate) struct CapNotifyLimiter {
+    entries: std::collections::HashMap<String, LimitEntry>,
+    window: Duration,
+    failure_backoff: Duration,
+    max_identities: usize,
+}
+
+impl CapNotifyLimiter {
+    pub(crate) fn new(window: Duration, max_identities: usize) -> Self {
+        Self::with_backoff(window, CAP_NOTIFY_FAILURE_BACKOFF, max_identities)
+    }
+
+    pub(crate) fn with_backoff(
+        window: Duration,
+        failure_backoff: Duration,
+        max_identities: usize,
+    ) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            window,
+            failure_backoff,
+            max_identities,
+        }
+    }
+
+    /// Returns `true` if a notification should be sent for `identity` at `now`, reserving the
+    /// full `window` while delivery is in flight so concurrent bursts coalesce.
+    pub(crate) fn should_notify(&mut self, identity: &str, now: Instant) -> bool {
+        if let Some(entry) = self.entries.get(identity) {
+            if now < entry.next_allowed {
+                return false;
+            }
+        }
+        if self.entries.len() >= self.max_identities && !self.entries.contains_key(identity) {
+            self.entries.retain(|_, entry| now < entry.next_allowed);
+            if self.entries.len() >= self.max_identities {
+                if let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.next_allowed)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.entries.remove(&oldest);
+                }
+            }
+        }
+        self.entries.insert(
+            identity.to_string(),
+            LimitEntry {
+                attempt: now,
+                next_allowed: now + self.window,
+            },
+        );
+        true
+    }
+
+    /// Apply `failure_backoff` after a failed or timed-out delivery, **only** if the stored
+    /// attempt timestamp still matches `attempt` (so a newer attempt or success is never clobbered).
+    pub(crate) fn record_failure(&mut self, identity: &str, attempt: Instant, failed_at: Instant) {
+        if let Some(entry) = self.entries.get_mut(identity) {
+            if entry.attempt == attempt {
+                entry.next_allowed = failed_at + self.failure_backoff;
+            }
+        }
+    }
 }
 
 impl PtApp {
@@ -318,6 +405,10 @@ impl PtApp {
             enrichment_tokens: std::collections::HashMap::new(),
             enrichment_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENRICHMENTS)),
             enrichment_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            cap_notify_limiter: Arc::new(std::sync::Mutex::new(CapNotifyLimiter::new(
+                CAP_NOTIFY_COOLDOWN,
+                CAP_NOTIFY_MAX_IDENTITIES,
+            ))),
             #[cfg(any(test, feature = "matrix-upstream"))]
             pause: pause::Pause::new(),
         })
@@ -440,11 +531,73 @@ impl std::fmt::Debug for Trail {
 }
 
 /// A gate refusal: audit line, evidence line, status, `X-AP-Decision` and JSON body.
+pub(crate) fn format_identity_cap_log(
+    identity: &str,
+    route: &str,
+    method: &str,
+    path: &str,
+) -> String {
+    format!(
+        "auth-proxy: identity_cap_denied identity={identity} route={route} method={method} path={path}"
+    )
+}
+
+fn notify_identity_cap(app: &PtApp, trail: &Trail) {
+    let route = trail.route.as_deref().unwrap_or("-");
+    // Always emit a concise, non-sensitive stderr log line (no request body/headers/secrets).
+    // Audit records are emitted per-event by the caller before invoking this helper.
+    eprintln!(
+        "{}",
+        format_identity_cap_log(&trail.identity, route, &trail.method, &trail.path)
+    );
+    let Some(notifier) = app.notifier.clone() else {
+        return;
+    };
+    let attempt = Instant::now();
+    let allowed = app
+        .cap_notify_limiter
+        .lock()
+        .map(|mut l| l.should_notify(&trail.identity, attempt))
+        .unwrap_or(false);
+    if !allowed {
+        return;
+    }
+    let limiter = Arc::clone(&app.cap_notify_limiter);
+    let identity = trail.identity.clone();
+    let approval_url = app.approval_base.clone().unwrap_or_default();
+    let method = trail.method.clone();
+    let host = route.to_string();
+    let path = trail.path.clone();
+    let request_id = format!("cap-{}", crate::hold::digest::random_hex(6));
+    let text = "Request rejected: identity_cap reached for this caller.";
+    let _ = tokio::spawn(async move {
+        let summary = crate::notify::RequestSummary {
+            method: &method,
+            host: &host,
+            path: &path,
+        };
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            notifier.notify(&request_id, text, summary, &approval_url, None),
+        )
+        .await;
+        if !matches!(res, Ok(Ok(()))) {
+            if let Ok(mut l) = limiter.lock() {
+                l.record_failure(&identity, attempt, Instant::now());
+            }
+            eprintln!("auth-proxy: identity_cap_notify_failed request_id={request_id}");
+        }
+    });
+}
+
 pub(crate) fn refuse(app: &PtApp, trail: &Trail, code: Code) -> Response<Body> {
     let (status, _, _) = render_passthrough(code);
     app.audit
         .write_rec(&trail.rec("deny", Some(code.code_str()), status));
     trail.write_evidence(&app.audit, status);
+    if code == Code::IdentityCap {
+        notify_identity_cap(app, trail);
+    }
     refusal_response(code)
 }
 
@@ -454,6 +607,9 @@ pub(crate) fn refuse_held(app: &PtApp, trail: &Trail, code: Code) -> Response<Bo
     let (status, _, _) = render_passthrough(code);
     app.hold_deny(&trail.rec("deny", Some(code.code_str()), status));
     trail.write_evidence(&app.audit, status);
+    if code == Code::IdentityCap {
+        notify_identity_cap(app, trail);
+    }
     refusal_response(code)
 }
 

@@ -268,6 +268,10 @@ async fn drive(d: Drive) {
             guard.phase = Phase::Done;
             fin.finish(Final::Dropped);
         }
+        Decision::Preempted => {
+            guard.phase = Phase::Done;
+            fin.finish(Final::Expired);
+        }
         Decision::Shutdown => {
             shutdown(&mut guard);
             fin.finish(Final::Dropped);

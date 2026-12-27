@@ -1720,6 +1720,7 @@ decision = "hold"
             headers: Vec::new(),
             body: bytes::Bytes::from_static(body),
             token_admitted: false,
+            risk: RiskLevel::Orange,
         })
     }
 

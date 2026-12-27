@@ -25,6 +25,7 @@ use std::time::Duration;
 use ap_core::canon::redact_path;
 use ap_core::config::Passthrough;
 use ap_core::error::Code;
+use libnearpush::RiskLevel;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -48,7 +49,7 @@ pub struct Limits {
     pub hold: Duration,
     pub max_total: usize,
     pub max_per_identity: usize,
-    /// Refusal window after a human deny or an expiry. Zero disables it.
+    /// Refusal window after a human deny (hold expiry does not trigger cooldown). Zero disables it.
     pub cooldown: Duration,
 }
 
@@ -110,6 +111,9 @@ struct Inner {
     /// Reservations of `fail_closed` admission (id to identity): counted toward the caps, never
     /// visible as entries.
     reserved: HashMap<String, String>,
+    /// Lower-tier pending entry IDs pledged to live `fail_closed` reservations (reservation id
+    /// to victim ids), so concurrent higher-tier reserves cannot over-commit the same victim.
+    reserved_victims: HashMap<String, Vec<String>>,
     /// Open forward claims of `fail_closed`.
     claiming: usize,
 }
@@ -167,6 +171,7 @@ impl Table {
                 closed: false,
                 next_seq: 0,
                 reserved: HashMap::new(),
+                reserved_victims: HashMap::new(),
                 claiming: 0,
             }),
             claims_idle: tokio::sync::Notify::new(),
@@ -206,6 +211,156 @@ impl Table {
         }
     }
 
+    pub(crate) fn risk_rank(risk: RiskLevel) -> u8 {
+        match risk {
+            RiskLevel::None => 0,
+            RiskLevel::Orange => 1,
+            RiskLevel::Red => 2,
+        }
+    }
+
+    /// Compute a single complete, distinct eviction plan that satisfies **both**
+    /// `max_per_identity` and `max_total` (accounting for live `pending`, `reserved`, and
+    /// `reserved_victims` pledges) **without mutating the table**.
+    ///
+    /// Never double-counts a victim across both caps, and never returns a partial plan: if the
+    /// full plan cannot satisfy both caps, returns `Err(Code::IdentityCap)` or
+    /// `Err(Code::TableFull)` with zero victims touched.
+    ///
+    /// Residual risk: under `max_total` (`table_full`), a higher-tier request from an identity
+    /// below its own per-identity cap may evict another identity's oldest lower-tier hold.
+    fn plan_evictions(
+        &self,
+        g: &Inner,
+        identity: &str,
+        incoming: RiskLevel,
+        check_per_identity: bool,
+    ) -> Result<Vec<String>, Code> {
+        let incoming_rank = Self::risk_rank(incoming);
+        // Only count pledged victims that are still `Pending` (an entry may have been approved,
+        // expired, or dropped after a reservation pledged it). Subtracting active pledges from
+        // `pending + reserved` prevents double-counting a reserved slot together with the victim
+        // it is pledged to replace.
+        let pledged: HashSet<&str> = g
+            .reserved_victims
+            .values()
+            .flat_map(|vs| vs.iter().map(String::as_str))
+            .filter(|vid| g.pending.contains_key(*vid))
+            .collect();
+        // For `pledged_own`, only subtract live victims whose pledging reservation ALSO belongs
+        // to `identity`. Cross-identity pledges offset `total`, never `identity`'s per-identity
+        // cap, so another identity's reserve cannot let `identity` bypass `max_per_identity`.
+        let pledged_own = g
+            .reserved_victims
+            .iter()
+            .filter(|(rid, _)| g.reserved.get(*rid).is_some_and(|i| i == identity))
+            .flat_map(|(_, vs)| vs.iter().map(String::as_str))
+            .filter(|vid| g.pending.get(*vid).is_some_and(|e| e.identity == identity))
+            .collect::<HashSet<&str>>()
+            .len();
+        let pledged_total = pledged.len();
+
+        let raw_own = g
+            .pending
+            .values()
+            .filter(|e| e.identity == identity)
+            .count()
+            + g.reserved.values().filter(|i| *i == identity).count();
+        let raw_total = g.pending.len() + g.reserved.len();
+        let own = raw_own.saturating_sub(pledged_own);
+        let total = raw_total.saturating_sub(pledged_total);
+
+        let own_need = if check_per_identity {
+            (own + 1).saturating_sub(self.limits.max_per_identity)
+        } else {
+            0
+        };
+        let mut total_need = (total + 1).saturating_sub(self.limits.max_total);
+
+        let mut victims: Vec<String> = Vec::new();
+        let mut chosen: HashSet<String> = HashSet::new();
+
+        if own_need > 0 {
+            if incoming_rank == 0 {
+                return Err(Code::IdentityCap);
+            }
+            let mut candidates: Vec<(u64, &str)> = g
+                .pending
+                .iter()
+                .filter(|(id, e)| {
+                    e.identity == identity
+                        && Self::risk_rank(e.req.risk) < incoming_rank
+                        && !pledged.contains(id.as_str())
+                })
+                .map(|(id, e)| (e.seq, id.as_str()))
+                .collect();
+            candidates.sort_by_key(|(seq, _)| *seq);
+            if candidates.len() < own_need {
+                return Err(Code::IdentityCap);
+            }
+            for (_, id) in candidates.into_iter().take(own_need) {
+                let owned = id.to_string();
+                chosen.insert(owned.clone());
+                victims.push(owned);
+            }
+            // Each evicted same-identity entry frees both a per-identity slot and a total slot.
+            total_need = total_need.saturating_sub(victims.len());
+        }
+
+        if total_need > 0 {
+            if incoming_rank == 0 {
+                return Err(Code::TableFull);
+            }
+            let mut candidates: Vec<(bool, u64, &str)> = g
+                .pending
+                .iter()
+                .filter(|(id, e)| {
+                    Self::risk_rank(e.req.risk) < incoming_rank
+                        && !pledged.contains(id.as_str())
+                        && !chosen.contains(id.as_str())
+                })
+                .map(|(id, e)| (e.identity != identity, e.seq, id.as_str()))
+                .collect();
+            // Prefer same-identity victims first, then oldest overall.
+            candidates.sort_by_key(|(other_id, seq, _)| (*other_id, *seq));
+            if candidates.len() < total_need {
+                return Err(Code::TableFull);
+            }
+            for (_, _, id) in candidates.into_iter().take(total_need) {
+                let owned = id.to_string();
+                chosen.insert(owned.clone());
+                victims.push(owned);
+            }
+        }
+
+        Ok(victims)
+    }
+
+    /// Execute a complete eviction plan returned by [`Self::plan_evictions`].
+    /// Preemption does **not** start cooldown for any evicted identity.
+    fn apply_evictions(g: &mut Inner, victims: Vec<String>) {
+        for victim_id in victims {
+            if let Some(mut old) = g.finish(&victim_id, State::Expired, None) {
+                if let Some(tx) = old.tx.take() {
+                    let _ = tx.send(Decision::Preempted);
+                }
+            }
+        }
+    }
+
+    /// Compute and execute a complete eviction plan atomically under the table lock.
+    fn enforce_caps_with_preemption(
+        &self,
+        g: &mut Inner,
+        identity: &str,
+        incoming: RiskLevel,
+        check_per_identity: bool,
+    ) -> Result<(), Code> {
+        let victims = self.plan_evictions(g, identity, incoming, check_per_identity)?;
+        Self::apply_evictions(g, victims);
+        Ok(())
+    }
+
     /// Admit a new hold, in the order of design 3.4 step 5: cooldown, then dedupe, then the caps.
     ///
     /// `persist` writes the fallible `held` audit record. It runs under the table lock, after
@@ -233,16 +388,8 @@ impl Table {
             .find(|(_, e)| e.identity == identity && e.fingerprint == fingerprint)
             .map(|(id, _)| id.clone());
         if duplicate.is_none() {
-            let own = g
-                .pending
-                .values()
-                .filter(|e| e.identity == identity)
-                .count();
-            if own >= self.limits.max_per_identity {
-                return Admission::Refused(Code::IdentityCap);
-            }
-            if g.pending.len() >= self.limits.max_total {
-                return Admission::Refused(Code::TableFull);
+            if let Err(code) = self.plan_evictions(&g, identity, req.risk, true) {
+                return Admission::Refused(code);
             }
         }
         let id = digest::random_hex(16);
@@ -250,6 +397,11 @@ impl Table {
         let view_token = digest::random_hex(16);
         if persist(&id, &digest).is_err() {
             return Admission::Refused(Code::AuditUnavailable);
+        }
+        if duplicate.is_none() {
+            if let Err(code) = self.enforce_caps_with_preemption(&mut g, identity, req.risk, true) {
+                return Admission::Refused(code);
+            }
         }
         if let Some(old_id) = &duplicate {
             if let Some(mut old) = g.finish(old_id, State::Superseded, Some(id.clone())) {
@@ -323,19 +475,11 @@ impl Table {
             return Admission::Refused(Code::AuditUnavailable);
         }
         g.cooldown.retain(|_, until| *until > now);
-        let own = g
-            .pending
-            .values()
-            .filter(|e| e.identity == identity)
-            .count();
         let refusal = if g.cooldown.contains_key(identity) {
             Some(Code::Cooldown)
-        } else if own >= self.limits.max_per_identity {
-            Some(Code::IdentityCap)
-        } else if g.pending.len() >= self.limits.max_total {
-            Some(Code::TableFull)
         } else {
-            None
+            self.enforce_caps_with_preemption(&mut g, identity, req.risk, true)
+                .err()
         };
         if let Some(code) = refusal {
             refused(&id, &digest, code);
@@ -478,17 +622,12 @@ impl Table {
     }
 
     /// `hold_secs` elapsed. Called by the handler whose timer fired. Returns `true` when the
-    /// entry moved to `Expired`, which also starts the cooldown; `false` means another
-    /// transition won first and the decision is already in the handler's channel.
+    /// entry moved to `Expired`; `false` means another transition won first and the decision is
+    /// already in the handler's channel. Expiry does **not** start cooldown — only a human deny
+    /// triggers cooldown.
     pub fn expire(&self, id: &str) -> bool {
         let mut g = self.lock();
-        match g.finish(id, State::Expired, None) {
-            Some(entry) => {
-                self.start_cooldown(&mut g, &entry.identity);
-                true
-            }
-            None => false,
-        }
+        g.finish(id, State::Expired, None).is_some()
     }
 
     /// The caller went away. Called from the handler's drop guard. Returns `true` when the entry

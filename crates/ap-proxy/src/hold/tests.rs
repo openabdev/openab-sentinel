@@ -48,6 +48,7 @@ fn req(auth: &str, body: &str) -> Arc<HeldRequest> {
         ],
         body: Bytes::copy_from_slice(body.as_bytes()),
         token_admitted: false,
+        risk: libnearpush::RiskLevel::Orange,
     })
 }
 
@@ -97,6 +98,7 @@ fn handler(h: Held, mode: Mode) -> tokio::task::JoinHandle<&'static str> {
             Ok(Decision::Denied { .. }) => "denied",
             Ok(Decision::Superseded { .. }) => "superseded",
             Ok(Decision::Dropped) => "dropped",
+            Ok(Decision::Preempted) => "preempted",
             Ok(Decision::Shutdown) => "shutdown",
             Err(_) => "no_decision",
         }
@@ -458,14 +460,30 @@ async fn deny_starts_a_cooldown_that_ends() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn expiry_starts_a_cooldown() {
+async fn expiry_does_not_start_a_cooldown() {
     let t = table(8, 4, 60);
     let a = held(&t, "muse", req(SECRET_AUTH, "1"));
     assert!(t.expire(&a.id));
+    // Immediately after hold expiry, the same identity is NOT blocked by cooldown.
+    let _b = held(&t, "muse", req(SECRET_AUTH, "2"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn human_deny_still_blocks_within_cooldown_window() {
+    let t = table(8, 4, 60);
+    let a = held(&t, "muse", req(SECRET_AUTH, "1"));
+    assert_eq!(t.deny(&a.id, "owner"), DenyResult::Denied);
     assert_eq!(
         refused(admit(&t, "muse", req(SECRET_AUTH, "2"))),
         Code::Cooldown
     );
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert_eq!(
+        refused(admit(&t, "muse", req(SECRET_AUTH, "3"))),
+        Code::Cooldown
+    );
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let _ok = held(&t, "muse", req(SECRET_AUTH, "4"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -477,7 +495,7 @@ async fn cooldown_zero_disables_it() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_deny_and_expiry_start_a_cooldown() {
+async fn only_deny_starts_a_cooldown() {
     let t = table(8, 4, 60);
 
     let a = held(&t, "muse", req(SECRET_AUTH, "abandon"));
@@ -993,4 +1011,479 @@ async fn an_approved_entry_in_a_claim_is_invisible_to_the_table() {
     assert!(t.list().is_empty());
     assert_eq!(t.approve(&id, "b").await, ApproveResult::AlreadyDecided);
     drop(c);
+}
+
+fn req_with_risk(auth: &str, body: &str, risk: libnearpush::RiskLevel) -> Arc<HeldRequest> {
+    Arc::new(HeldRequest {
+        method: "POST".into(),
+        route: "discord".into(),
+        upstream: Upstream {
+            scheme: "https".into(),
+            host: "discord.example.test".into(),
+            port: 443,
+            keep_auth: Vec::new(),
+        },
+        generation: 1,
+        path: "/channels/1/messages".into(),
+        query: Some("wait=true".into()),
+        headers: vec![
+            ("authorization".into(), auth.as_bytes().to_vec()),
+            ("content-type".into(), b"application/json".to_vec()),
+            ("x-api-key".into(), SECRET_KEY.as_bytes().to_vec()),
+        ],
+        body: Bytes::copy_from_slice(body.as_bytes()),
+        token_admitted: false,
+        risk,
+    })
+}
+
+#[tokio::test]
+async fn tiered_preemption_admits_red_and_evicts_oldest_lower_tier() {
+    let t = table(4, 2, 60);
+    let mut first = held(
+        &t,
+        "alice",
+        req_with_risk("a", "1", libnearpush::RiskLevel::Orange),
+    );
+    let second = held(
+        &t,
+        "alice",
+        req_with_risk("a", "2", libnearpush::RiskLevel::Orange),
+    );
+    // Incoming Red request must succeed even though alice is at max_per_identity=2.
+    let red1 = held(
+        &t,
+        "alice",
+        req_with_risk("a", "3", libnearpush::RiskLevel::Red),
+    );
+    // Oldest lower-tier hold is early-expired (Preempted) and no cooldown is started.
+    assert!(matches!(first.decision.try_recv(), Ok(Decision::Preempted)));
+    assert_eq!(t.state(&first.id), Some(State::Expired));
+    assert_eq!(t.state(&second.id), Some(State::Pending));
+    assert_eq!(t.state(&red1.id), Some(State::Pending));
+
+    // A second Red request preempts the remaining Orange hold.
+    let red2 = held(
+        &t,
+        "alice",
+        req_with_risk("a", "4", libnearpush::RiskLevel::Red),
+    );
+    assert_eq!(t.state(&second.id), Some(State::Expired));
+    assert_eq!(t.state(&red2.id), Some(State::Pending));
+
+    // Equal-or-higher tier holds are never evicted: another Red or Orange is refused.
+    assert_eq!(
+        refused(t.admit(
+            "alice",
+            req_with_risk("a", "5", libnearpush::RiskLevel::Red),
+            |_, _| Ok(())
+        )),
+        Code::IdentityCap
+    );
+    assert_eq!(
+        refused(t.admit(
+            "alice",
+            req_with_risk("a", "6", libnearpush::RiskLevel::Orange),
+            |_, _| Ok(())
+        )),
+        Code::IdentityCap
+    );
+}
+
+#[tokio::test]
+async fn tiered_preemption_table_full_evicts_oldest_lower_tier_overall() {
+    let t = table(2, 2, 0);
+    let mut bob = held(
+        &t,
+        "bob",
+        req_with_risk("b", "1", libnearpush::RiskLevel::Orange),
+    );
+    let carol = held(
+        &t,
+        "carol",
+        req_with_risk("c", "2", libnearpush::RiskLevel::Orange),
+    );
+    let alice_red = held(
+        &t,
+        "alice",
+        req_with_risk("a", "3", libnearpush::RiskLevel::Red),
+    );
+    assert!(matches!(bob.decision.try_recv(), Ok(Decision::Preempted)));
+    assert_eq!(t.state(&bob.id), Some(State::Expired));
+    assert_eq!(t.state(&carol.id), Some(State::Pending));
+    assert_eq!(t.state(&alice_red.id), Some(State::Pending));
+}
+
+#[tokio::test]
+async fn reserve_preemption_is_atomic_victim_survives_failed_admission() {
+    // When reserve succeeds for a Red request at cap, dropping the Reservation (e.g. durable
+    // sink append failure) must NOT evict the lower-tier pending hold.
+    let t = table(4, 1, 60);
+    let victim = held(
+        &t,
+        "alice",
+        req_with_risk("a", "1", libnearpush::RiskLevel::Orange),
+    );
+    let r = t
+        .reserve(
+            "alice",
+            req_with_risk("a", "2", libnearpush::RiskLevel::Red),
+        )
+        .expect("reserve should allow pending preemption");
+    // Before commit, victim MUST still be Pending.
+    assert_eq!(t.state(&victim.id), Some(State::Pending));
+    drop(r);
+    assert_eq!(t.state(&victim.id), Some(State::Pending));
+
+    // When commit fails policy revalidation (DroppedOnReload), victim MUST still survive.
+    let r2 = t
+        .reserve(
+            "alice",
+            req_with_risk("a", "3", libnearpush::RiskLevel::Red),
+        )
+        .expect("reserve should allow pending preemption");
+    assert_eq!(
+        t.commit(r2, |_, _| false).unwrap_err(),
+        Code::DroppedOnReload
+    );
+    assert_eq!(t.state(&victim.id), Some(State::Pending));
+
+    // Only when commit succeeds is the victim atomically evicted.
+    let r3 = t
+        .reserve(
+            "alice",
+            req_with_risk("a", "4", libnearpush::RiskLevel::Red),
+        )
+        .expect("reserve should allow pending preemption");
+    let red = t.commit(r3, |_, _| true).expect("commit should succeed");
+    assert_eq!(t.state(&victim.id), Some(State::Expired));
+    assert_eq!(t.state(&red.id), Some(State::Pending));
+}
+
+#[tokio::test]
+async fn reserve_async_preemption_is_atomic_victim_survives_drop() {
+    let t = table(1, 1, 60);
+    let victim = held(
+        &t,
+        "bob",
+        req_with_risk("b", "1", libnearpush::RiskLevel::Orange),
+    );
+    let r = t
+        .reserve_async(
+            "alice",
+            req_with_risk("a", "2", libnearpush::RiskLevel::Red),
+        )
+        .expect("reserve_async should allow pending preemption");
+    assert_eq!(t.state(&victim.id), Some(State::Pending));
+    drop(r);
+    assert_eq!(t.state(&victim.id), Some(State::Pending));
+
+    let r2 = t
+        .reserve_async(
+            "alice",
+            req_with_risk("a", "3", libnearpush::RiskLevel::Red),
+        )
+        .expect("reserve_async should allow pending preemption");
+    let red = t.commit(r2, |_, _| true).expect("commit should succeed");
+    assert_eq!(t.state(&victim.id), Some(State::Expired));
+    assert_eq!(t.state(&red.id), Some(State::Pending));
+}
+
+#[tokio::test]
+async fn tiered_preemption_prefers_same_identity_over_older_other_identity() {
+    let t = table(2, 2, 0);
+    let bob_older = held(
+        &t,
+        "bob",
+        req_with_risk("b", "1", libnearpush::RiskLevel::Orange),
+    );
+    let alice_newer = held(
+        &t,
+        "alice",
+        req_with_risk("a", "2", libnearpush::RiskLevel::Orange),
+    );
+    let alice_red = held(
+        &t,
+        "alice",
+        req_with_risk("a", "3", libnearpush::RiskLevel::Red),
+    );
+    // Same-identity victim is preferred even though bob's hold is older.
+    assert_eq!(t.state(&alice_newer.id), Some(State::Expired));
+    assert_eq!(t.state(&bob_older.id), Some(State::Pending));
+    assert_eq!(t.state(&alice_red.id), Some(State::Pending));
+}
+
+#[tokio::test]
+async fn table_full_cross_identity_eviction_does_not_start_cooldown() {
+    let t = table(2, 2, 60);
+    let mut bob = held(
+        &t,
+        "bob",
+        req_with_risk("b", "1", libnearpush::RiskLevel::Orange),
+    );
+    let _carol = held(
+        &t,
+        "carol",
+        req_with_risk("c", "2", libnearpush::RiskLevel::Orange),
+    );
+    let _alice_red = held(
+        &t,
+        "alice",
+        req_with_risk("a", "3", libnearpush::RiskLevel::Red),
+    );
+    assert!(matches!(bob.decision.try_recv(), Ok(Decision::Preempted)));
+    assert_eq!(t.state(&bob.id), Some(State::Expired));
+    // Evicting bob under table_full must NOT put bob into cooldown.
+    let _bob_retry = held(
+        &t,
+        "bob",
+        req_with_risk("b", "4", libnearpush::RiskLevel::Red),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn callback_deny_still_starts_cooldown() {
+    let t = table(8, 4, 60);
+    let h = held(&t, "muse", req(SECRET_AUTH, "1"));
+    let tr = t.transition_by_callback(&h.id, &h.nonce, CallbackAction::Deny, "owner", |_, _| true);
+    assert!(matches!(tr, CallbackTransition::Denied));
+    assert_eq!(
+        refused(admit(&t, "muse", req(SECRET_AUTH, "2"))),
+        Code::Cooldown
+    );
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert_eq!(
+        refused(admit(&t, "muse", req(SECRET_AUTH, "3"))),
+        Code::Cooldown
+    );
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let _ok = held(&t, "muse", req(SECRET_AUTH, "4"));
+}
+
+#[tokio::test]
+async fn dual_cap_plan_never_double_counts_or_evicts_on_unsatisfiable_total() {
+    // B4 counterexample: max_total = 2, max_per_identity = 1.
+    // Pending: alice=Orange, bob=Red. Reserved: carol (so total=3 >= max_total=2).
+    // Incoming alice=Red needs own_need=1 (alice=Orange) AND total_need=2 (1 more distinct
+    // lower-tier victim). bob=Red is NOT lower-tier, so no complete plan exists.
+    // alice=Orange MUST NOT be double-counted or evicted.
+    let t = table(2, 1, 60);
+    let alice_orange = held(
+        &t,
+        "alice",
+        req_with_risk("a", "1", libnearpush::RiskLevel::Orange),
+    );
+    let bob_red = held(
+        &t,
+        "bob",
+        req_with_risk("b", "2", libnearpush::RiskLevel::Red),
+    );
+    // Reserve a slot for carol (pushing total to 3 while carol's sink append is in flight).
+    // Manually insert into reserved+reserved_victims to model the dual-cap full state.
+    {
+        let mut g = t.lock();
+        g.reserved.insert("carol-res".into(), "carol".into());
+    }
+    let res = t.admit(
+        "alice",
+        req_with_risk("a", "3", libnearpush::RiskLevel::Red),
+        |_, _| panic!("persist must not be called when dual-cap plan is unsatisfiable"),
+    );
+    assert_eq!(refused(res), Code::TableFull);
+    // Both existing pending holds survive untouched (no partial eviction, no orphan audit).
+    assert_eq!(t.state(&alice_orange.id), Some(State::Pending));
+    assert_eq!(t.state(&bob_red.id), Some(State::Pending));
+}
+
+#[tokio::test]
+async fn concurrent_red_reserves_cannot_overcommit_single_lower_tier_victim() {
+    // B5 counterexample: 1 Orange pending vs 2 concurrent Red reserves (max_total=1, max_per_identity=1).
+    let t = table(1, 1, 60);
+    let victim = held(
+        &t,
+        "bob",
+        req_with_risk("b", "1", libnearpush::RiskLevel::Orange),
+    );
+    let r1 = t
+        .reserve(
+            "alice",
+            req_with_risk("a", "2", libnearpush::RiskLevel::Red),
+        )
+        .expect("first Red reserve pledges the single Orange victim");
+    // Second concurrent Red reserve sees the victim already pledged and is rejected cleanly.
+    let err = t
+        .reserve(
+            "carol",
+            req_with_risk("c", "3", libnearpush::RiskLevel::Red),
+        )
+        .unwrap_err();
+    assert_eq!(err, Code::TableFull);
+    assert_eq!(t.state(&victim.id), Some(State::Pending));
+
+    // If the first reserve commits, the victim is evicted atomically.
+    let red1 = t
+        .commit(r1, |_, _| true)
+        .expect("first Red commit succeeds");
+    assert_eq!(t.state(&victim.id), Some(State::Expired));
+    assert_eq!(t.state(&red1.id), Some(State::Pending));
+}
+
+#[tokio::test]
+async fn cap_notify_limiter_applies_short_backoff_on_failure_and_full_window_on_success() {
+    let mut lim = crate::passthrough::CapNotifyLimiter::with_backoff(
+        Duration::from_secs(60),
+        Duration::from_secs(5),
+        4,
+    );
+    let t0 = std::time::Instant::now();
+    // Attempt 1 succeeds (no record_failure): coalesced for the full 60s window.
+    assert!(lim.should_notify("alice", t0));
+    assert!(!lim.should_notify("alice", t0 + Duration::from_secs(1)));
+    assert!(!lim.should_notify("alice", t0 + Duration::from_secs(59)));
+    let t1 = t0 + Duration::from_secs(60);
+    assert!(lim.should_notify("alice", t1));
+
+    // Attempt 2 fails at t1: immediate retries within the 5s short backoff are suppressed.
+    lim.record_failure("alice", t1, t1);
+    assert!(!lim.should_notify("alice", t1 + Duration::from_secs(1)));
+    assert!(!lim.should_notify("alice", t1 + Duration::from_secs(4)));
+    // Once the 5s short backoff elapses (well before 60s), retry succeeds.
+    let t2 = t1 + Duration::from_secs(5);
+    assert!(lim.should_notify("alice", t2));
+
+    // A stale failure callback does NOT shorten a newer attempt's full window.
+    lim.record_failure("alice", t1, t2);
+    assert!(!lim.should_notify("alice", t2 + Duration::from_secs(10)));
+    assert!(!lim.should_notify("alice", t2 + Duration::from_secs(59)));
+    assert!(lim.should_notify("alice", t2 + Duration::from_secs(60)));
+}
+
+#[tokio::test]
+async fn two_orange_holds_vs_two_concurrent_red_reserves_both_succeed_third_refused() {
+    // B5 counterexample (a): max_per_identity = 2, 2 Orange pending.
+    // r1 pledges victim 1; r2 must NOT double-count r1 + victim 1 and MUST pledge victim 2.
+    // r3 has no unpledged victim left and MUST be refused with IdentityCap.
+    let t = table(4, 2, 60);
+    let o1 = held(
+        &t,
+        "alice",
+        req_with_risk("a", "o1", libnearpush::RiskLevel::Orange),
+    );
+    let o2 = held(
+        &t,
+        "alice",
+        req_with_risk("a", "o2", libnearpush::RiskLevel::Orange),
+    );
+    let r1 = t
+        .reserve(
+            "alice",
+            req_with_risk("a", "r1", libnearpush::RiskLevel::Red),
+        )
+        .expect("first Red reserve pledges first Orange hold");
+    let r2 = t
+        .reserve(
+            "alice",
+            req_with_risk("a", "r2", libnearpush::RiskLevel::Red),
+        )
+        .expect("second Red reserve pledges second Orange hold");
+    assert_eq!(
+        t.reserve(
+            "alice",
+            req_with_risk("a", "r3", libnearpush::RiskLevel::Red)
+        )
+        .unwrap_err(),
+        Code::IdentityCap
+    );
+
+    let h1 = t
+        .commit(r1, |_, _| true)
+        .expect("first Red commit succeeds");
+    let h2 = t
+        .commit(r2, |_, _| true)
+        .expect("second Red commit succeeds");
+    assert_eq!(t.state(&o1.id), Some(State::Expired));
+    assert_eq!(t.state(&o2.id), Some(State::Expired));
+    assert_eq!(t.state(&h1.id), Some(State::Pending));
+    assert_eq!(t.state(&h2.id), Some(State::Pending));
+}
+
+#[tokio::test]
+async fn free_slot_reservation_commits_after_another_reserve_pledges() {
+    // B5 counterexample (b): max_total = 2, max_per_identity = 2.
+    // o1 (bob) pending -> r1 (alice) takes the genuinely free slot (pledges nothing).
+    // r2 (carol) then pledges o1.
+    // When r1 commits, o1's pledge offsets r2, so r1 sees total=1 < 2 and MUST commit cleanly.
+    let t = table(2, 2, 60);
+    let o1 = held(
+        &t,
+        "bob",
+        req_with_risk("b", "o1", libnearpush::RiskLevel::Orange),
+    );
+    let r1 = t
+        .reserve(
+            "alice",
+            req_with_risk("a", "r1", libnearpush::RiskLevel::Orange),
+        )
+        .expect("r1 takes the genuinely free slot");
+    let r2 = t
+        .reserve(
+            "carol",
+            req_with_risk("c", "r2", libnearpush::RiskLevel::Red),
+        )
+        .expect("r2 pledges o1");
+
+    let h1 = t
+        .commit(r1, |_, _| true)
+        .expect("free-slot r1 must commit even after r2 pledged o1");
+    assert_eq!(t.state(&h1.id), Some(State::Pending));
+    assert_eq!(t.state(&o1.id), Some(State::Pending));
+
+    let h2 = t.commit(r2, |_, _| true).expect("r2 commit evicts o1");
+    assert_eq!(t.state(&o1.id), Some(State::Expired));
+    assert_eq!(t.state(&h1.id), Some(State::Pending));
+    assert_eq!(t.state(&h2.id), Some(State::Pending));
+}
+
+#[tokio::test]
+async fn cross_identity_pledge_does_not_bypass_per_identity_cap() {
+    // B5 R4 5-step counterexample: max_total = 3, max_per_identity = 1.
+    // 1. alice holds o1 (Orange).
+    // 2. carol's Red reserve pledges alice's o1 under the total cap.
+    // 3. alice attempts to reserve a 2nd Orange hold while r_carol holds the pledge.
+    // -> MUST be refused with Code::IdentityCap (cross-identity pledge must not lower alice's own count).
+    let t = table(3, 1, 60);
+    let alice_o1 = held(
+        &t,
+        "alice",
+        req_with_risk("a", "o1", libnearpush::RiskLevel::Orange),
+    );
+    let bob_r1 = held(
+        &t,
+        "bob",
+        req_with_risk("b", "r1", libnearpush::RiskLevel::Red),
+    );
+    let carol_r1 = held(
+        &t,
+        "carol",
+        req_with_risk("c", "r1", libnearpush::RiskLevel::Red),
+    );
+    let r_carol = t
+        .reserve(
+            "dave",
+            req_with_risk("d", "r1", libnearpush::RiskLevel::Red),
+        )
+        .expect("dave's Red reserve pledges alice's o1 under total cap");
+    // While dave's reservation holds the pledge on alice's o1, alice MUST still be at cap=1.
+    let err = t
+        .reserve(
+            "alice",
+            req_with_risk("a", "o2", libnearpush::RiskLevel::Orange),
+        )
+        .unwrap_err();
+    assert_eq!(err, Code::IdentityCap);
+    // Drop dave's reservation: alice's o1 survives untouched alongside bob and carol.
+    drop(r_carol);
+    assert_eq!(t.state(&alice_o1.id), Some(State::Pending));
+    assert_eq!(t.state(&bob_r1.id), Some(State::Pending));
+    assert_eq!(t.state(&carol_r1.id), Some(State::Pending));
 }

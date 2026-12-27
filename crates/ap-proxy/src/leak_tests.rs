@@ -883,6 +883,11 @@ async fn every_row_of_the_outcome_contract_is_generated_through_the_pipeline() {
             "expired",
         )
         .await;
+        // Hold expiry no longer triggers cooldown; trigger cooldown via a human deny instead.
+        let denied_req = t.spawn(t.post("/discord/hold/ok", r#"{"deny":1}"#));
+        let denied_id = t.held(2).await;
+        assert_eq!(t.app.hold.deny(&denied_id, "owner"), DenyResult::Denied);
+        let _ = denied_req.await.unwrap().unwrap();
         r.send(
             "cooldown",
             &t,

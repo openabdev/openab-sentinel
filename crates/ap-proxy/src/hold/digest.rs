@@ -160,6 +160,7 @@ mod tests {
             ],
             token_admitted: false,
             body: Bytes::from_static(b"{\"content\":\"hi\"}"),
+            risk: libnearpush::RiskLevel::Orange,
         }
     }
 

@@ -68,6 +68,10 @@ pub struct HeldRequest {
     /// token-admitted hold is claimed only while a token identity of the same name still carries
     /// the held token.
     pub token_admitted: bool,
+    /// Risk tier used for tiered admission (priority preemption) when a hold cap is reached.
+    /// Higher-tier requests (`Red` > `Orange` > `None`) may early-expire the oldest strictly
+    /// lower-tier pending hold instead of being refused with `identity_cap` / `table_full`.
+    pub risk: libnearpush::RiskLevel,
 }
 
 impl HeldRequest {
@@ -94,6 +98,7 @@ impl fmt::Debug for HeldRequest {
             .field("route", &self.route)
             .field("headers", &self.headers.len())
             .field("body_len", &self.body.len())
+            .field("risk", &self.risk)
             .finish_non_exhaustive()
     }
 }
@@ -131,6 +136,8 @@ pub enum Decision {
     },
     /// Identity removed by a reload, or the policy file went away.
     Dropped,
+    /// Early-expired (evicted) to admit a higher-tier (`Red` / `Orange`) request at the cap.
+    Preempted,
     /// The gate is shutting down.
     Shutdown,
 }

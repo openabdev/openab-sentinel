@@ -60,7 +60,9 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         if self.armed {
-            self.table.lock().reserved.remove(&self.id);
+            let mut g = self.table.lock();
+            g.reserved.remove(&self.id);
+            g.reserved_victims.remove(&self.id);
         }
     }
 }
@@ -150,8 +152,18 @@ impl Table {
         if g.cooldown.contains_key(identity) {
             return Err(Code::Cooldown);
         }
-        self.check_caps(&g, identity)?;
-        Ok(self.take(&mut g, identity, req, digest, fingerprint, Mode::Blocking))
+        // Compute the full eviction plan without mutating `pending`, and pledge its victims to
+        // this reservation so concurrent reserves cannot over-commit the same lower-tier hold.
+        let victims = self.plan_evictions(&g, identity, req.risk, true)?;
+        Ok(self.take(
+            &mut g,
+            identity,
+            req,
+            digest,
+            fingerprint,
+            Mode::Blocking,
+            victims,
+        ))
     }
 
     /// Step 1 of admission on the async path: closed, cooldown and caps, in that order, before the
@@ -172,27 +184,23 @@ impl Table {
         if g.cooldown.contains_key(identity) {
             return Err(Code::Cooldown);
         }
-        self.check_caps(&g, identity)?;
-        Ok(self.take(&mut g, identity, req, digest, fingerprint, Mode::Async))
+        // Compute the full eviction plan without mutating `pending`, and pledge its victims to
+        // this reservation so concurrent reserves cannot over-commit the same lower-tier hold.
+        let victims = self.plan_evictions(&g, identity, req.risk, true)?;
+        Ok(self.take(
+            &mut g,
+            identity,
+            req,
+            digest,
+            fingerprint,
+            Mode::Async,
+            victims,
+        ))
     }
 
-    /// Pending entries plus reservations against the caps.
-    fn check_caps(&self, g: &Inner, identity: &str) -> Result<(), Code> {
-        let own = g
-            .pending
-            .values()
-            .filter(|e| e.identity == identity)
-            .count()
-            + g.reserved.values().filter(|i| *i == identity).count();
-        if own >= self.limits.max_per_identity {
-            return Err(Code::IdentityCap);
-        }
-        if g.pending.len() + g.reserved.len() >= self.limits.max_total {
-            return Err(Code::TableFull);
-        }
-        Ok(())
-    }
+    // Cap enforcement with tiered preemption lives on `Table::enforce_caps_with_preemption`.
 
+    #[allow(clippy::too_many_arguments)]
     fn take(
         self: &Arc<Self>,
         g: &mut Inner,
@@ -201,9 +209,13 @@ impl Table {
         digest: String,
         fingerprint: digest::Fingerprint,
         mode: Mode,
+        victims: Vec<String>,
     ) -> Reservation {
         let id = digest::random_hex(16);
         g.reserved.insert(id.clone(), identity.to_string());
+        if !victims.is_empty() {
+            g.reserved_victims.insert(id.clone(), victims);
+        }
         Reservation {
             table: Arc::clone(self),
             id,
@@ -229,8 +241,9 @@ impl Table {
     ) -> Result<Held, Code> {
         let now = Instant::now();
         let mut g = self.lock();
-        // The reservation leaves the counters either way.
+        // The reservation (and any victim pledge) leaves the counters either way.
         g.reserved.remove(&r.id);
+        g.reserved_victims.remove(&r.id);
         r.armed = false;
         if g.closed {
             return Err(Code::Shutdown);
@@ -246,11 +259,11 @@ impl Table {
         } else {
             None
         };
-        if duplicate.is_none() && r.mode == Mode::Blocking {
-            // The caps were checked at reserve time against the table as it was then. Another
-            // commit may have taken the slot since (a reservation that skipped the caps because
-            // it duplicated an entry that has since gone), so check once more.
-            self.check_caps(&g, &r.identity)?;
+        if duplicate.is_none() {
+            // Enforce caps and perform any priority preemption atomically with the `pending`
+            // insert below (for both blocking and async modes), after `closed` and `still_held`
+            // checks have passed.
+            self.enforce_caps_with_preemption(&mut g, &r.identity, r.req.risk, true)?;
         }
         let id = r.id.clone();
         if let Some(old_id) = &duplicate {
