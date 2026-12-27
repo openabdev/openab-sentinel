@@ -1026,3 +1026,66 @@ fn passkey_registration_persists_and_revocation_clears_across_restart() {
     assert!(profile.revoked);
     assert_eq!(profile.passkey_credential_id, None);
 }
+
+#[test]
+fn open_cleans_only_matching_stale_tmp_files() {
+    let tmp = TempDir::new("stale-tmp");
+    let store_path = tmp.path.join("devices.json");
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+
+    // Seed a valid persisted store so reopen exercises the existing-store load + permission path.
+    {
+        let store = GateStore::open(gate_config(), &store_path).expect("open store");
+        enroll(
+            &store,
+            &key,
+            EnrollParams {
+                tailnet_id: ALICE,
+                device_id: DEVICE_ID,
+                key_id: KEY_ID,
+                apns_token: None,
+                apns_env: None,
+                fcm_token: None,
+            },
+            now,
+        );
+    }
+
+    // (a) Stale temp file matching this store's exact `.{file_name}.{pid}.{seq}.tmp` pattern.
+    let matching_stale = tmp.path.join(".devices.json.4242.7.tmp");
+    // (b) Unrelated `.tmp` file (different store name / non-matching pattern).
+    let unrelated_tmp = tmp.path.join(".other.json.4242.7.tmp");
+    let non_numeric_tmp = tmp.path.join(".devices.json.notapid.7.tmp");
+    // (c) Unrelated regular file in the same directory.
+    let unrelated_file = tmp.path.join("keep-me.txt");
+
+    for f in [
+        &matching_stale,
+        &unrelated_tmp,
+        &non_numeric_tmp,
+        &unrelated_file,
+    ] {
+        fs::write(f, b"data").expect("write fixture file");
+    }
+
+    let reopened = GateStore::open(gate_config(), &store_path).expect("reopen store");
+    assert!(reopened.is_device_active(DEVICE_ID));
+
+    assert!(
+        !matching_stale.exists(),
+        "matching stale tmp file must be removed on open()"
+    );
+    assert!(
+        unrelated_tmp.exists(),
+        "unrelated .tmp file must remain intact"
+    );
+    assert!(
+        non_numeric_tmp.exists(),
+        "non-matching .tmp file must remain intact"
+    );
+    assert!(
+        unrelated_file.exists(),
+        "unrelated regular file must remain intact"
+    );
+}

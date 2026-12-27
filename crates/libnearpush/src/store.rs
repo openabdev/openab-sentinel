@@ -501,6 +501,64 @@ fn open_unique_temp_file(path: &Path) -> io::Result<(PathBuf, File)> {
     Ok((tmp_path, file))
 }
 
+fn is_stale_store_tmp_name(store_file_name: &str, candidate: &str) -> bool {
+    let prefix = format!(".{store_file_name}.");
+    let Some(rest) = candidate
+        .strip_prefix(&prefix)
+        .and_then(|s| s.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((pid, seq)) = rest.split_once('.') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !seq.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn cleanup_stale_tmp_files(path: &Path) {
+    let parent = parent_dir(path);
+    let store_file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("devices.json");
+    let entries = match fs::read_dir(parent) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => {
+            eprintln!(
+                "libnearpush: warning: failed to scan device store directory for stale tmp files ({:?})",
+                e.kind()
+            );
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!(
+                    "libnearpush: warning: failed to read device store directory entry ({:?})",
+                    e.kind()
+                );
+                continue;
+            }
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !is_stale_store_tmp_name(store_file_name, &name) {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        remove_tmp_best_effort(&entry.path());
+    }
+}
+
 fn probe_store_path_writable(path: &Path) -> io::Result<()> {
     let (tmp_path, file) = open_unique_temp_file(path)?;
     drop(file);
@@ -763,6 +821,7 @@ impl GateStore {
                 (HashMap::new(), HashMap::new(), Vec::new())
             }
         };
+        cleanup_stale_tmp_files(&path);
         let store = Self::build(config, Some(path), devices, passkey_credentials);
         if !scrubbed.is_empty() {
             let now = OffsetDateTime::now_utc();
