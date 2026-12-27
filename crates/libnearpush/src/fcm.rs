@@ -9,6 +9,19 @@
 //!   affecting the gate/approval path.
 //! - Raw FCM registration tokens, service-account private keys, and OAuth2 access tokens are
 //!   never logged or included in `Debug` output.
+//!
+//! Canonical `expires_at` contract (`openabdev/openab-sentinel#253`, fail-closed symmetry with
+//! Android `ApprovalNotifier.resolveWakeupExpiry` / `SentinelMessagingService`):
+//! - Absent (`None`, legacy caller / legacy server): server sends with `FCM_DEFAULT_TTL_SECS`
+//!   (`600s`) and omits `data.expires_at`; Android posts with `timeoutAfterMs = null`.
+//! - Present and valid RFC 3339: server normalizes `data.expires_at` to RFC 3339 UTC and clamps
+//!   `android.ttl` to `[FCM_MIN_TTL_SECS, FCM_DEFAULT_TTL_SECS]`; Android posts with
+//!   `timeoutAfterMs = remainingMs` if live (`remainingMs > 0`) or drops if already expired.
+//! - Present and malformed/blank/unparseable: both sides **fail closed** — server skips sending
+//!   (`FcmWakeupPayload::wakeup_with_expiry` returns `None`; `FcmClient::send_wakeup_with_expiry`
+//!   returns `FailedPermanent { status: 400, reason: Some("invalid_expires_at"), attempts: 0 }`
+//!   without leaking the raw value or contacting OAuth2/FCM) and relies on `GateStore` normal
+//!   expiry; Android returns `WakeupExpiryDecision.Drop` without posting a notification.
 
 use std::fmt;
 use std::sync::{Arc, Once};
@@ -314,21 +327,34 @@ impl FcmWakeupPayload {
     }
 
     /// Builds a data-only wake-up payload carrying non-sensitive `expires_at` metadata (RFC 3339
-    /// UTC) and bounding `android.ttl` to the remaining hold TTL in `[FCM_MIN_TTL_SECS, FCM_DEFAULT_TTL_SECS]`.
+    /// UTC) and bounding `android.ttl` to the remaining hold TTL in
+    /// `[FCM_MIN_TTL_SECS, FCM_DEFAULT_TTL_SECS]`.
+    ///
+    /// Canonical contract (`#253`, fail-closed symmetry with Android
+    /// `ApprovalNotifier.resolveWakeupExpiry`):
+    /// - `None` (legacy caller): returns `Some(payload)` with `data.expires_at = None` and
+    ///   `android.ttl = "600s"` (`FCM_DEFAULT_TTL_SECS`).
+    /// - `Some(raw)` with valid RFC 3339: returns `Some(payload)` with normalized UTC
+    ///   `data.expires_at` and clamped `android.ttl`.
+    /// - `Some(raw)` that fails RFC 3339 parsing: returns `None` (fail closed; callers must
+    ///   skip sending rather than falling back to a default `600s` wake-up).
     pub fn wakeup_with_expiry(
         token: impl Into<String>,
         event_id: impl Into<String>,
         expires_at: Option<&str>,
         now: OffsetDateTime,
-    ) -> Self {
-        let parsed_expiry = expires_at.and_then(|raw| parse_rfc3339(raw).ok());
+    ) -> Option<Self> {
+        let parsed_expiry = match expires_at {
+            Some(raw) => Some(parse_rfc3339(raw).ok()?),
+            None => None,
+        };
         let ttl_secs = match parsed_expiry {
             Some(expiry_dt) => (expiry_dt - now)
                 .whole_seconds()
                 .clamp(FCM_MIN_TTL_SECS, FCM_DEFAULT_TTL_SECS),
             None => FCM_DEFAULT_TTL_SECS,
         };
-        Self {
+        Some(Self {
             message: FcmMessage {
                 token: token.into(),
                 data: FcmWakeupData {
@@ -341,7 +367,7 @@ impl FcmWakeupPayload {
                     ttl: format!("{ttl_secs}s"),
                 },
             },
-        }
+        })
     }
 }
 
@@ -744,6 +770,11 @@ impl FcmClient {
     /// Sends a data-only wake-up push for `event_id` with optional non-sensitive `expires_at`
     /// metadata (RFC 3339 UTC) and bounded `android.ttl`.
     ///
+    /// Fails closed on malformed `Some(raw)` `expires_at` (`#253`): returns
+    /// `FcmSendOutcome::FailedPermanent { status: 400, reason: Some("invalid_expires_at"), attempts: 0 }`
+    /// without acquiring an OAuth2 token, sending an FCM request, or echoing `raw`.
+    /// Legacy `None` keeps `FCM_DEFAULT_TTL_SECS` (`600s`).
+    ///
     /// Never logs `fcm_token`, private keys, or OAuth2 access tokens.
     pub async fn send_wakeup_with_expiry(
         &self,
@@ -761,6 +792,15 @@ impl FcmClient {
                     attempts: 0,
                 };
             }
+        };
+
+        let Some(payload) = FcmWakeupPayload::wakeup_with_expiry(token, event_id, expires_at, now)
+        else {
+            return FcmSendOutcome::FailedPermanent {
+                status: 400,
+                reason: Some("invalid_expires_at".to_string()),
+                attempts: 0,
+            };
         };
 
         let now_unix = OffsetDateTime::now_utc().unix_timestamp();
@@ -789,7 +829,6 @@ impl FcmClient {
             "{}/v1/projects/{}/messages:send",
             self.endpoint, self.project_id
         );
-        let payload = FcmWakeupPayload::wakeup_with_expiry(token, event_id, expires_at, now);
         let body = match serde_json::to_vec(&payload) {
             Ok(b) => b,
             Err(_) => {
