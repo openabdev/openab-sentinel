@@ -286,6 +286,7 @@ final class SnapshotHeadersTests: XCTestCase {
     func testChangedInstanceIdWithMalformedLatestCursorTriggersRegression() {
         let state = LiveFeedState()
         state.reset(endpoint: endpoint, epoch: 1, initialCursor: 42, initialInstanceId: "boot-1")
+        state.removeEvent(eventId: "evt_new")
 
         var regressedTo: Int64?
         var resetCursor: Int64?
@@ -306,11 +307,127 @@ final class SnapshotHeadersTests: XCTestCase {
         XCTAssertEqual(resetCursor, 3)
         XCTAssertEqual(state.lastKnownInstanceId, "boot-2")
         XCTAssertEqual(state.highestCursor, 3)
+        XCTAssertEqual(state.currentEvents.map(\.id), ["evt_new"])
+    }
+
+    func testSameInstanceWithMalformedLatestCursorIsMonotonicAndDoesNotReconnect() {
+        let state = LiveFeedState()
+        state.reset(endpoint: endpoint, epoch: 1, initialCursor: 50, initialInstanceId: "boot-1")
+
+        var regressedCalls = 0
+        var resetCursor: Int64?
+        state.reconcileSnapshotIfActive(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: [makeEvent(id: "evt_older", cursor: 12, title: "Older pending")],
+            previousCursor: 50,
+            latestCursor: nil,
+            instanceId: "boot-1",
+            now: futureNow,
+            onCursorReset: { resetCursor = $0 },
+            onCursorRegressed: { _ in regressedCalls += 1 }
+        )
+
+        XCTAssertEqual(regressedCalls, 0)
+        XCTAssertEqual(resetCursor, 50)
+        XCTAssertEqual(state.highestCursor, 50)
+        XCTAssertEqual(state.lastKnownInstanceId, "boot-1")
+        XCTAssertEqual(state.currentEvents.map(\.id), ["evt_older"])
+
+        state.reconcileSnapshotIfActive(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: [makeEvent(id: "evt_newer", cursor: 64, title: "Newer pending")],
+            previousCursor: 50,
+            latestCursor: nil,
+            instanceId: "boot-1",
+            now: futureNow,
+            onCursorReset: { resetCursor = $0 },
+            onCursorRegressed: { _ in regressedCalls += 1 }
+        )
+
+        XCTAssertEqual(regressedCalls, 0)
+        XCTAssertEqual(resetCursor, 64)
+        XCTAssertEqual(state.highestCursor, 64)
+        XCTAssertEqual(state.lastKnownInstanceId, "boot-1")
+    }
+
+    func testMissingInstanceIdWithLowerLatestCursorTriggersRegressionAndClearsDecidedIds() {
+        let state = LiveFeedState()
+        state.reset(endpoint: endpoint, epoch: 1, initialCursor: 50, initialInstanceId: "boot-1")
+        state.removeEvent(eventId: "evt_r3")
+
+        var regressedTo: Int64?
+        var resetCursor: Int64?
+        state.reconcileSnapshotIfActive(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: [makeEvent(id: "evt_r3", cursor: 10, title: "Regressed")],
+            previousCursor: 50,
+            latestCursor: 10,
+            instanceId: nil,
+            now: futureNow,
+            onCursorReset: { resetCursor = $0 },
+            onCursorRegressed: { regressedTo = $0 }
+        )
+
+        XCTAssertEqual(regressedTo, 10)
+        XCTAssertEqual(resetCursor, 10)
+        XCTAssertEqual(state.highestCursor, 10)
+        XCTAssertEqual(state.lastKnownInstanceId, "boot-1")
+        XCTAssertEqual(state.currentEvents.map(\.id), ["evt_r3"])
+    }
+
+    func testMissingInstanceIdWithEqualOrHigherLatestCursorDoesNotRegress() {
+        let state = LiveFeedState()
+        state.reset(endpoint: endpoint, epoch: 1, initialCursor: 50, initialInstanceId: "boot-1")
+
+        var regressedCalls = 0
+        var resetCursor: Int64?
+        state.reconcileSnapshotIfActive(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: [],
+            previousCursor: 50,
+            latestCursor: 50,
+            instanceId: nil,
+            now: futureNow,
+            onCursorReset: { resetCursor = $0 },
+            onCursorRegressed: { _ in regressedCalls += 1 }
+        )
+
+        XCTAssertEqual(regressedCalls, 0)
+        XCTAssertEqual(resetCursor, 50)
+        XCTAssertEqual(state.highestCursor, 50)
+        XCTAssertEqual(state.lastKnownInstanceId, "boot-1")
+
+        state.reconcileSnapshotIfActive(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: [],
+            previousCursor: 50,
+            latestCursor: 65,
+            instanceId: nil,
+            now: futureNow,
+            onCursorReset: { resetCursor = $0 },
+            onCursorRegressed: { _ in regressedCalls += 1 }
+        )
+
+        XCTAssertEqual(regressedCalls, 0)
+        XCTAssertEqual(resetCursor, 65)
+        XCTAssertEqual(state.highestCursor, 65)
+        XCTAssertEqual(state.lastKnownInstanceId, "boot-1")
     }
 
     func testColdStartFirstSnapshotWithLowerLatestCursorTriggersRegression() {
         let state = LiveFeedState()
         state.reset(endpoint: endpoint, epoch: 1, initialCursor: 50, initialInstanceId: nil)
+        state.removeEvent(eventId: "evt_boot2")
 
         var regressedTo: Int64?
         var resetCursor: Int64?
@@ -331,6 +448,7 @@ final class SnapshotHeadersTests: XCTestCase {
         XCTAssertEqual(resetCursor, 1)
         XCTAssertEqual(state.highestCursor, 1)
         XCTAssertEqual(state.lastKnownInstanceId, "boot-new")
+        XCTAssertEqual(state.currentEvents.map(\.id), ["evt_boot2"])
     }
 
     @MainActor
@@ -401,6 +519,197 @@ final class SnapshotHeadersTests: XCTestCase {
         _ = await app3.refreshPendingEvents()
         XCTAssertEqual(app3.liveFeedState.highestCursor, 0)
         XCTAssertEqual(app3.liveFeedState.lastKnownInstanceId, "boot-persisted-2")
+    }
+
+    @MainActor
+    func testAppStateLiveCursorAdvanceIsMonotonicOnDisk() async {
+        let suiteName = "sentinel.snapshot.mono.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(endpoint, forKey: "sentinel.endpoint")
+        let stub = SnapshotStubGateClient(
+            nextSnapshot: EventsSnapshot(
+                events: [],
+                latestCursor: 42,
+                instanceId: "boot-mono"
+            )
+        )
+        let app = AppState(
+            passkeySessionStore: SnapshotInMemorySessionStore(),
+            gateClient: stub,
+            userDefaults: defaults
+        )
+        _ = await app.refreshPendingEvents()
+        let epoch = app.liveFeedState.activeEpoch
+
+        // Lower and equal live display-update cursors must not regress persisted cursor.
+        app.mergeLiveEvents(
+            [makeEvent(id: "evt_display_old", cursor: 10)],
+            endpoint: endpoint,
+            epoch: epoch
+        )
+        app.mergeLiveEvents(
+            [makeEvent(id: "evt_display_eq", cursor: 42)],
+            endpoint: endpoint,
+            epoch: epoch
+        )
+        let persistedAfterNonAdvancing = try? JSONDecoder().decode(
+            PersistedBlob.self,
+            from: defaults.data(forKey: "sentinel.cursor_state") ?? Data()
+        )
+        XCTAssertEqual(persistedAfterNonAdvancing?.last_cursor, 42)
+        XCTAssertEqual(persistedAfterNonAdvancing?.last_instance_id, "boot-mono")
+
+        // Strictly higher live cursor advances disk copy and preserves instance_id.
+        app.mergeLiveEvents(
+            [makeEvent(id: "evt_higher", cursor: 58)],
+            endpoint: endpoint,
+            epoch: epoch
+        )
+        let persistedAfterAdvance = try? JSONDecoder().decode(
+            PersistedBlob.self,
+            from: defaults.data(forKey: "sentinel.cursor_state") ?? Data()
+        )
+        XCTAssertEqual(persistedAfterAdvance?.last_cursor, 58)
+        XCTAssertEqual(persistedAfterAdvance?.last_instance_id, "boot-mono")
+    }
+
+    @MainActor
+    func testAppStateIsolatesPersistedCursorStateByEndpoint() async {
+        let suiteName = "sentinel.snapshot.isolation.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let endpointA = "https://gate-a.example.test"
+        let endpointB = "https://gate-b.example.test"
+
+        defaults.set(endpointA, forKey: "sentinel.endpoint")
+        let stubA = SnapshotStubGateClient(
+            nextSnapshot: EventsSnapshot(
+                events: [],
+                latestCursor: 42,
+                instanceId: "boot-ep-a"
+            )
+        )
+        let appA = AppState(
+            passkeySessionStore: SnapshotInMemorySessionStore(),
+            gateClient: stubA,
+            userDefaults: defaults
+        )
+        _ = await appA.refreshPendingEvents()
+        XCTAssertEqual(appA.liveFeedState.highestCursor, 42)
+        XCTAssertEqual(appA.liveFeedState.lastKnownInstanceId, "boot-ep-a")
+
+        defaults.set(endpointB, forKey: "sentinel.endpoint")
+        let stubB = SnapshotStubGateClient(
+            nextSnapshot: EventsSnapshot(events: [], latestCursor: nil, instanceId: nil)
+        )
+        let appB = AppState(
+            passkeySessionStore: SnapshotInMemorySessionStore(),
+            gateClient: stubB,
+            userDefaults: defaults
+        )
+        _ = await appB.refreshPendingEvents()
+        XCTAssertEqual(appB.liveFeedState.highestCursor, 0)
+        XCTAssertNil(appB.liveFeedState.lastKnownInstanceId)
+    }
+
+    @MainActor
+    func testAppStateDegradesGracefullyOnMalformedPersistedCursorBlob() async {
+        let suiteName = "sentinel.snapshot.malformed.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(endpoint, forKey: "sentinel.endpoint")
+        defaults.set(Data("{not-json".utf8), forKey: "sentinel.cursor_state")
+
+        let stub = SnapshotStubGateClient(
+            nextSnapshot: EventsSnapshot(events: [], latestCursor: nil, instanceId: nil)
+        )
+        let app = AppState(
+            passkeySessionStore: SnapshotInMemorySessionStore(),
+            gateClient: stub,
+            userDefaults: defaults
+        )
+        _ = await app.refreshPendingEvents()
+        XCTAssertEqual(app.liveFeedState.highestCursor, 0)
+        XCTAssertNil(app.liveFeedState.lastKnownInstanceId)
+
+        stub.nextSnapshot = EventsSnapshot(
+            events: [],
+            latestCursor: 12,
+            instanceId: "boot-recovered"
+        )
+        _ = await app.refreshPendingEvents()
+
+        let stub2 = SnapshotStubGateClient(
+            nextSnapshot: EventsSnapshot(events: [], latestCursor: nil, instanceId: "boot-recovered")
+        )
+        let app2 = AppState(
+            passkeySessionStore: SnapshotInMemorySessionStore(),
+            gateClient: stub2,
+            userDefaults: defaults
+        )
+        _ = await app2.refreshPendingEvents()
+        XCTAssertEqual(app2.liveFeedState.highestCursor, 12)
+        XCTAssertEqual(app2.liveFeedState.lastKnownInstanceId, "boot-recovered")
+    }
+
+    @MainActor
+    func testUnpairClearsPersistedCursorStateAndResetsLiveFeedState() async {
+        let suiteName = "sentinel.snapshot.unpair.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(endpoint, forKey: "sentinel.endpoint")
+        let stub = SnapshotStubGateClient(
+            nextSnapshot: EventsSnapshot(
+                events: [
+                    makeEvent(id: "evt_expired", cursor: 41, title: "Expired before unpair"),
+                    makeEvent(id: "evt_decided", cursor: 42, title: "Before unpair")
+                ],
+                latestCursor: 42,
+                instanceId: "boot-unpair"
+            )
+        )
+        let app = AppState(
+            passkeySessionStore: SnapshotInMemorySessionStore(),
+            gateClient: stub,
+            userDefaults: defaults
+        )
+        _ = await app.refreshPendingEvents()
+        app.liveFeedState.removeEvent(eventId: "evt_decided")
+        app.discardExpiredEvent(eventId: "evt_expired", showBanner: false)
+
+        XCTAssertNotNil(defaults.data(forKey: "sentinel.cursor_state"))
+        XCTAssertEqual(app.liveFeedState.highestCursor, 42)
+        XCTAssertEqual(app.liveFeedState.lastKnownInstanceId, "boot-unpair")
+        XCTAssertFalse(app.retainedExpiredCards.isEmpty)
+
+        await app.unpairDevice()
+
+        XCTAssertNil(defaults.data(forKey: "sentinel.cursor_state"))
+        XCTAssertEqual(app.liveFeedState.highestCursor, 0)
+        XCTAssertNil(app.liveFeedState.lastKnownInstanceId)
+        XCTAssertTrue(app.events.isEmpty)
+        XCTAssertTrue(app.retainedExpiredCards.isEmpty)
+
+        // Same endpoint re-paired in-process must not inherit previous session's decidedIds.
+        stub.nextSnapshot = EventsSnapshot(
+            events: [makeEvent(id: "evt_decided", cursor: 1, title: "After re-pair")],
+            latestCursor: 1,
+            instanceId: "boot-unpair"
+        )
+        _ = await app.refreshPendingEvents()
+        XCTAssertEqual(app.events.map(\.id), ["evt_decided"])
+        XCTAssertEqual(app.liveFeedState.highestCursor, 1)
+    }
+
+    private struct PersistedBlob: Decodable {
+        let endpoint: String
+        let last_cursor: Int64
+        let last_instance_id: String?
     }
 
     func testGateClientParsesOptionalSnapshotHeadersAndFallsBackWhenMissing() async throws {

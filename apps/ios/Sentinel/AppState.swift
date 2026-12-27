@@ -1081,7 +1081,25 @@ final class AppState: ObservableObject {
         return state
     }
 
-    private func persistCursorAndInstanceId(
+    private func persistLiveCursorAdvance(
+        endpoint endpointRaw: String,
+        cursor: Int64
+    ) {
+        let normalized = endpointRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty, cursor > 0 else { return }
+        let existing = persistedCursorState(for: normalized)
+        guard cursor > (existing?.lastCursor ?? 0) else { return }
+        let updated = PersistedCursorState(
+            endpoint: normalized,
+            lastCursor: cursor,
+            lastInstanceId: existing?.lastInstanceId
+        )
+        if let data = try? JSONEncoder().encode(updated) {
+            userDefaults.set(data, forKey: DefaultsKeys.cursorState)
+        }
+    }
+
+    private func persistSnapshotCursorAndInstanceId(
         endpoint endpointRaw: String,
         cursor: Int64,
         instanceId: String?
@@ -1108,9 +1126,19 @@ final class AppState: ObservableObject {
     }
 
     private func clearPairingRecord() {
+        profileGeneration &+= 1
         disconnectEventFeed()
         clearPasskeyState()
         clearPersistedCursorState()
+        liveFeedState.reset(
+            endpoint: "",
+            epoch: profileGeneration,
+            initialCursor: 0,
+            initialInstanceId: nil
+        )
+        events = []
+        retainedExpiredCards = []
+        selectedEventForDetail = nil
         userDefaults.removeObject(forKey: DefaultsKeys.pairedDeviceID)
         userDefaults.removeObject(forKey: DefaultsKeys.pairedRPID)
         userDefaults.removeObject(forKey: DefaultsKeys.pairedKeyID)
@@ -1697,10 +1725,9 @@ final class AppState: ObservableObject {
             isDemoMode: isDemoMode,
             incoming: incoming,
             onCursorAdvanced: { [weak self] cursor in
-                self?.persistCursorAndInstanceId(
+                self?.persistLiveCursorAdvance(
                     endpoint: endpoint,
-                    cursor: cursor,
-                    instanceId: nil
+                    cursor: cursor
                 )
                 self?.eventSocket?.updateCursor(cursor)
             }
@@ -1754,7 +1781,7 @@ final class AppState: ObservableObject {
                 latestCursor: snapshot.latestCursor,
                 instanceId: snapshot.instanceId,
                 onCursorReset: { [weak self] cursor in
-                    self?.persistCursorAndInstanceId(
+                    self?.persistSnapshotCursorAndInstanceId(
                         endpoint: trimmedEndpoint,
                         cursor: cursor,
                         instanceId: snapshot.instanceId
