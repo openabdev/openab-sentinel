@@ -781,7 +781,8 @@ fn wakeup_payload_with_expiry_includes_rfc3339_expires_at_and_bounds_ttl() {
     // Live expiry within cap: exact remaining TTL and normalized RFC 3339 UTC string.
     let exp_120 = libnearpush::format_rfc3339(now + time::Duration::seconds(120));
     let payload =
-        FcmWakeupPayload::wakeup_with_expiry(FCM_TOKEN_A, "evt_exp_1", Some(&exp_120), now);
+        FcmWakeupPayload::wakeup_with_expiry(FCM_TOKEN_A, "evt_exp_1", Some(&exp_120), now)
+            .expect("valid expires_at should produce payload");
     let value = serde_json::to_value(&payload).unwrap();
     assert_eq!(value["message"]["data"]["type"], "approval_wakeup");
     assert_eq!(value["message"]["data"]["event_id"], "evt_exp_1");
@@ -811,27 +812,66 @@ fn wakeup_payload_with_expiry_includes_rfc3339_expires_at_and_bounds_ttl() {
         assert!(!data_obj.contains_key(forbidden));
     }
 
+    // Legacy absent expiry (`None`) keeps default 600s TTL and omits expires_at.
+    let legacy_payload = FcmWakeupPayload::wakeup_with_expiry(FCM_TOKEN_A, "evt_legacy", None, now)
+        .expect("absent expires_at should preserve legacy 600s payload");
+    assert_eq!(legacy_payload.message.android.ttl, "600s");
+    assert!(legacy_payload.message.data.expires_at.is_none());
+
     // Far-future expiry is capped at 600s.
     let exp_far = libnearpush::format_rfc3339(now + time::Duration::seconds(3600));
     let far_payload =
-        FcmWakeupPayload::wakeup_with_expiry(FCM_TOKEN_A, "evt_far", Some(&exp_far), now);
+        FcmWakeupPayload::wakeup_with_expiry(FCM_TOKEN_A, "evt_far", Some(&exp_far), now)
+            .expect("valid far-future expires_at should produce payload");
     assert_eq!(far_payload.message.android.ttl, "600s");
 
     // Past expiry clamps TTL to 1s floor while keeping valid expires_at metadata.
     let exp_past = libnearpush::format_rfc3339(now - time::Duration::seconds(30));
     let past_payload =
-        FcmWakeupPayload::wakeup_with_expiry(FCM_TOKEN_A, "evt_past", Some(&exp_past), now);
+        FcmWakeupPayload::wakeup_with_expiry(FCM_TOKEN_A, "evt_past", Some(&exp_past), now)
+            .expect("valid past expires_at should produce payload");
     assert_eq!(past_payload.message.android.ttl, "1s");
     assert_eq!(
         past_payload.message.data.expires_at.as_deref(),
         Some(exp_past.as_str())
     );
 
-    // Unparseable expiry falls back to omitting expires_at and default 600s TTL.
-    let bad_payload =
-        FcmWakeupPayload::wakeup_with_expiry(FCM_TOKEN_A, "evt_bad", Some("not-a-timestamp"), now);
-    assert_eq!(bad_payload.message.android.ttl, "600s");
-    assert!(bad_payload.message.data.expires_at.is_none());
+    // Malformed/blank expiry fails closed (`None`), matching Android Drop behavior (#253).
+    for bad in ["not-a-timestamp", "", "   ", "2026-13-45T99:00:00Z"] {
+        assert!(
+            FcmWakeupPayload::wakeup_with_expiry(FCM_TOKEN_A, "evt_bad", Some(bad), now).is_none(),
+            "expected fail-closed None for malformed expires_at"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mock_fcm_send_with_malformed_expiry_fails_closed_without_sending() {
+    let (priv_pem, _) = generate_test_rsa_keypair();
+    let (base_url, state) = start_mock_fcm(vec![]).await;
+
+    let cfg = FcmConfig::new(TEST_PROJECT_ID, TEST_SA_EMAIL, priv_pem)
+        .with_token_uri(format!("{base_url}/token"))
+        .with_endpoint_override(&base_url)
+        .with_retry_policy(1, Duration::from_millis(1));
+    let client = FcmClient::new(cfg).unwrap();
+
+    let now = OffsetDateTime::from_unix_timestamp(1_750_000_000).unwrap();
+    let bad_raw = "not-a-timestamp-secret-marker";
+    let outcome = client
+        .send_wakeup_with_expiry(FCM_TOKEN_A, "evt_bad_http", Some(bad_raw), now)
+        .await;
+    assert_eq!(
+        outcome,
+        FcmSendOutcome::FailedPermanent {
+            status: 400,
+            reason: Some("invalid_expires_at".to_string()),
+            attempts: 0,
+        }
+    );
+    assert!(!format!("{outcome:?}").contains(bad_raw));
+    assert_eq!(*state.token_hits.lock().unwrap(), 0);
+    assert!(state.fcm_requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
