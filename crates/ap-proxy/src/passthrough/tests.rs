@@ -1795,4 +1795,46 @@ paths = ["/api/"]
             vec!["tag:allowed-a".to_string(), "tag:allowed-b".to_string()]
         );
     }
+
+    #[test]
+    fn direct_bind_policy_result_source_distinguishes_unavailable_reasons() {
+        use crate::apns_wiring::PolicyUnavailableReason;
+
+        let (app_all_bound, _s1) = build_direct_bind_app(
+            "db-policy-reason-all-bound",
+            "[]",
+            r#"["tag:secret-bound"]"#,
+            vec![ap_core::config::TagNodeBinding {
+                tag: "tag:secret-bound".to_string(),
+                node_id: "nExampleNode123".to_string(),
+                ip: None,
+            }],
+        );
+        assert_eq!(
+            app_all_bound.direct_bind_policy_result_source()().unwrap_err(),
+            PolicyUnavailableReason::AllTagsFilteredByBindings
+        );
+
+        let (app_empty, _s2) = build_direct_bind_app("db-policy-reason-empty", "[]", "[]", vec![]);
+        assert_eq!(
+            app_empty.direct_bind_policy_result_source()().unwrap_err(),
+            PolicyUnavailableReason::AllowlistEmpty
+        );
+
+        let (app_disabled, _s3) = build_direct_bind_app(
+            "db-policy-reason-disabled",
+            r#"["alice@example.ts.net"]"#,
+            "[]",
+            vec![],
+        );
+        let disabled_path = _s3.path().join("policy.toml");
+        let disabled_text = std::fs::read_to_string(&disabled_path)
+            .unwrap()
+            .replace("enabled = true", "enabled = false");
+        std::fs::write(&disabled_path, disabled_text).unwrap();
+        assert_eq!(
+            app_disabled.direct_bind_policy_result_source()().unwrap_err(),
+            PolicyUnavailableReason::DirectBindDisabled
+        );
+    }
 }

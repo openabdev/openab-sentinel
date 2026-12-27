@@ -626,8 +626,8 @@ a passthrough-only config has no per-UID rules"
         let enforce_policy_source = {
             let has_explicit_env =
                 !apns_listen.require_users.is_empty() || !apns_listen.require_tags.is_empty();
-            let policy_src = (!has_explicit_env).then(|| app.direct_bind_policy_source());
-            let has_inheritable_policy = policy_src.as_ref().is_some_and(|src| (src)().is_some());
+            let policy_src = (!has_explicit_env).then(|| app.direct_bind_policy_result_source());
+            let has_inheritable_policy = policy_src.as_ref().is_some_and(|src| (src)().is_ok());
             match resolve_apns_policy_mode(
                 &apns_listen,
                 direct_cfg.as_ref(),
@@ -683,10 +683,15 @@ a passthrough-only config has no per-UID rules"
                 return 2;
             }
         };
+        let audit_app = Arc::clone(&app);
+        let apns_audit: apns_wiring::ApnsEnforceAuditSink =
+            Arc::new(move |line: &str| audit_app.audit.write_line(line));
         let enforce = match enforce_policy_source {
-            Some(policy_source) => {
-                apns_wiring::ApnsWhoIsEnforce::with_policy_source(whois, policy_source, self_id)
-            }
+            Some(policy_source) => apns_wiring::ApnsWhoIsEnforce::with_policy_result_source(
+                whois,
+                policy_source,
+                self_id,
+            ),
             None => apns_wiring::ApnsWhoIsEnforce::new(
                 whois,
                 oab_tailnet_identity::BindingPolicy::new(
@@ -697,7 +702,8 @@ a passthrough-only config has no per-UID rules"
                 ),
                 self_id,
             ),
-        };
+        }
+        .with_audit_sink(apns_audit);
         let apns_router = apns_state.router_with_whois_enforce(enforce);
         Some((apns_listener, apns_router))
     } else {
