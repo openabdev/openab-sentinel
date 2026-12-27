@@ -1,0 +1,225 @@
+/* Sentinel iOS - English (en) */
+
+/* General */
+"app_name" = "Sentinel";
+"action_close" = "Close";
+"action_exit" = "Exit";
+"action_clear" = "Clear";
+"action_menu" = "Menu";
+"action_close_menu" = "Close menu";
+"action_dismiss_banner" = "Dismiss banner";
+
+/* Navigation & Drawer */
+"nav_cards" = "Cards";
+"nav_history" = "History";
+"nav_settings" = "Settings";
+"nav_title_cards" = "Gate Cards";
+"nav_title_cards_demo" = "Demo · Gate Cards";
+"nav_title_history" = "Decision History";
+"nav_title_history_demo" = "Demo · Decision History";
+"nav_title_settings" = "Settings";
+"nav_title_settings_demo" = "Demo · Settings";
+"nav_title_detail" = "Event Detail [STUB]";
+"nav_title_detail_demo" = "Demo · Event Detail";
+"drawer_subtitle_live" = "Gate Client";
+"drawer_subtitle_demo" = "Offline Demo Mode";
+"drawer_simulate_event" = "Simulate Event";
+"drawer_theme" = "Theme";
+"drawer_exit_demo" = "Exit Demo";
+
+/* Demo Banner */
+"demo_badge" = "DEMO";
+"demo_banner_text" = "Offline sample data · never transmitted";
+
+/* Settings */
+"settings_section_language" = "Language";
+"settings_language_hint" = "Changes apply immediately and persist across restarts.";
+"settings_language_switched" = "Language switched to English";
+"settings_section_demo" = "0. Demo Mode (Offline Preview)";
+"settings_demo_current_profile" = "Current Profile";
+"settings_demo_rate" = "Fake request rate: %d / hr (~%d min avg)";
+"settings_demo_active_note" = "You are in offline Demo Mode. All decisions are stored locally in DEMO space and never touch real pairing keys or data.";
+"settings_demo_exit" = "Exit Demo Mode";
+"settings_demo_intro" = "Try the full card, swipe, and Face ID policy flow offline using sample events without pairing or an endpoint.";
+"settings_demo_try" = "Try the demo";
+"settings_section_endpoint" = "1. Sentinel Endpoint (Self-hosted)";
+"settings_pairing_status" = "Pairing Status";
+"settings_device_id" = "Device ID";
+"settings_rp_id" = "RP ID";
+"settings_pair_empty_error" = "Please enter a self-hosted Sentinel endpoint URL first.";
+"settings_pair_connecting" = "Connecting to %@ to pair…";
+"settings_pair_success" = "Paired device %@ (RP: %@).";
+"settings_pair_failed" = "Pairing failed: %@";
+"settings_pairing_in_progress" = "Pairing…";
+"settings_pair_button" = "Pair Device";
+"settings_repair_note" = "Unpair the current device before re-pairing to avoid overwriting the active device key.";
+"settings_unpair_button" = "Unpair Device";
+"settings_retry_unpair_button" = "Retry Unpair";
+"settings_clear_key_button" = "Clear Local Key";
+"settings_section_theme" = "2. Card Theme (Owned by libnearpush)";
+"settings_theme_picker" = "Theme";
+"settings_theme_hint" = "Re-renders WKWebView immediately via the bridge. Default is Style B (Action-first).";
+"settings_swipe_swap" = "Swap swipe direction";
+"settings_swipe_swapped_hint" = "Current: Right = Approve (Go) · Left = Deny (No Go)";
+"settings_swipe_default_hint" = "Current (Default): Left = Approve (Go) · Right = Deny (No Go)";
+"settings_section_faceid" = "3. Face ID Verification";
+"settings_faceid_reject_note" = "This policy applies only to approve decisions; deny never requires Face ID even if biometrics are unavailable.";
+"settings_section_connection" = "4. Connection Mode (Background wake via APNs)";
+"settings_connection_picker" = "Connection Mode";
+"settings_section_identity" = "5. Two-Layer Identity";
+"settings_identity_device" = "Device Layer (Tailnet direct-bind)";
+"settings_identity_paired" = "Paired";
+"settings_identity_unpaired" = "Unpaired";
+"settings_identity_key" = "Secure Enclave Device Key";
+"settings_identity_enrolled" = "Enrolled";
+"settings_identity_not_enrolled" = "Not enrolled (pair required)";
+"settings_identity_passkey" = "Owner Presence (Passkey)";
+"settings_identity_followup" = "Not enrolled [FOLLOW-UP]";
+"settings_identity_faceid" = "Owner Presence (Face ID)";
+"settings_identity_faceid_real" = "REAL LocalAuthentication";
+"settings_identity_apns" = "APNs Push Token";
+"settings_section_icon" = "6. App Icon";
+"settings_icon_pushou_title" = "Pu-Shou K";
+"settings_icon_pushou_subtitle" = "Default";
+"settings_icon_shaobing_title" = "Classic Shaobing";
+"settings_icon_shaobing_subtitle" = "Alternate";
+"settings_icon_hint" = "Default is Pu-Shou K. You can switch to Classic Shaobing at any time. iOS shows a system confirmation alert.";
+"settings_icon_unsupported" = "This device does not support alternate app icons";
+"settings_icon_failed" = "Failed to switch app icon: %@";
+"settings_icon_switched" = "Switched app icon to \"%@\"";
+"settings_section_status_notes" = "Status Notes (Real vs Follow-up)";
+"settings_notes_real" = "REAL: Bundle config, UserDefaults persistence, WKWebView 2-method bridge, live Style A/B switching, Face ID LocalAuthentication, Secure Enclave P-256 keys with ECDSA-DER signing, live /api/v1/pairing/* PoP client, local decision history.";
+"settings_notes_followup" = "FOLLOW-UP: Passkey WebAuthn attestation, APNs .p8 push registration/delivery, live Sentinel / WebSocket event stream and full-text/diff API.";
+
+/* Pairing Status */
+"pairing_unpaired" = "Unpaired";
+"pairing_pairing" = "Pairing…";
+"pairing_paired" = "Paired";
+"pairing_pending_revoke" = "Pending revoke";
+"pairing_pending_cleanup" = "Pending key cleanup";
+"pairing_failed" = "Pairing failed";
+
+/* Themes */
+"theme_style_a" = "Style A — Title-first";
+"theme_style_b" = "Style B — Action-first (Default)";
+"theme_style_c" = "Style C — Context-first";
+"theme_style_d" = "Style D — Compact";
+
+/* Face ID Policies */
+"faceid_all_name" = "All approvals";
+"faceid_all_desc" = "Require Face ID for every approve decision; deny never prompts.";
+"faceid_none_name" = "No approvals";
+"faceid_none_desc" = "Skip Face ID on approve (login unlock and red-card detail lock still apply); deny never prompts.";
+"faceid_medium_high_name" = "Medium & high risk";
+"faceid_medium_high_desc" = "Require Face ID for medium (orange) and high (red) approvals; low-risk signs directly; deny never prompts.";
+"faceid_high_only_name" = "High risk only";
+"faceid_high_only_desc" = "Default: require Face ID for high (red) approvals only; medium/low sign directly; deny never prompts.";
+
+/* Connection Modes */
+"conn_apns_name" = "APNs Push (Default)";
+"conn_apns_desc" = "No standing connection. Once APNs is enabled, it wakes the app with minimal action + target metadata, then fetches full details.";
+"conn_ws_name" = "WebSocket (Foreground only)";
+"conn_ws_desc" = "Real-time cards while foregrounded and duplicate-push suppression. Background falls back to APNs because iOS suspends WebSockets.";
+
+/* Risk Levels */
+"risk_none" = "No hits";
+"risk_orange" = "Infra hit";
+"risk_red" = "Locked (Red)";
+
+/* Visibility */
+"visibility_private" = "Private repo";
+"visibility_public" = "Public repo";
+
+/* Event Detail */
+"detail_section_summary" = "Event Summary";
+"detail_label_mode" = "Mode";
+"detail_demo_badge" = "DEMO · Local only";
+"detail_label_id" = "ID";
+"detail_label_action" = "Action";
+"detail_label_target" = "Target";
+"detail_label_visibility" = "Visibility";
+"detail_label_caller" = "Caller";
+"detail_label_risk" = "Risk";
+"detail_section_title_reason" = "Title & Reason";
+"detail_reason_missing" = "No reason provided";
+"detail_reason_label" = "Reason (agent self-reported)";
+"detail_section_scan" = "Scan Results (category × count)";
+"detail_scan_none" = "No hits";
+"detail_scan_escalated_label" = "Escalation";
+"detail_scan_escalated_value" = "Escalated";
+"detail_payload_heading" = "Request payload (untrusted input)";
+"detail_payload_truncated" = "(Truncated by server)";
+"detail_payload_ref" = "Ref: %@";
+"detail_payload_empty" = "No decoded request payload attached to this event.";
+"detail_expired_banner" = "This request has expired";
+"detail_verifying" = "Verifying…";
+
+/* Decision History */
+"history_empty_title" = "No decisions yet";
+"history_empty_desc" = "Decisions signed with Face ID from the card deck will appear here.";
+"history_section_demo" = "DEMO — Local decision history (never transmitted)";
+"history_section_live" = "Signed local decisions";
+"history_approve" = "Approve";
+"history_deny" = "Deny";
+"history_auth_method" = "Auth: %@";
+"history_time" = "Time: %@";
+"history_signature" = "Signature: %@";
+"history_cleared_demo" = "Cleared DEMO local decision history";
+"history_cleared_live" = "Cleared local decision history";
+
+/* Login View */
+"login_subtitle" = "iPhone Hybrid Client Prototype";
+"login_offline_note" = "Offline · Local card and authentication prototype only";
+"login_faceid_authenticating" = "Verifying…";
+"login_faceid_unlock" = "Unlock with Face ID (REAL)";
+"login_passkey_register" = "Register Passkey (Face ID)";
+"login_passkey_reauth" = "Re-verify with Passkey";
+"login_passkey_lost" = "Passkey lost · Re-pair required";
+"login_passkey_login" = "Sign in with Passkey (Face ID)";
+"login_passkey_expired_note" = "Feed session expired. Re-verify with Passkey + Face ID (no auto-renew).";
+"login_passkey_lost_note" = "Passkey credential lost or invalid. Re-pair device (keys are never silently regenerated).";
+"login_passkey_ready_note" = "Passkey ready. Tap to obtain a short-lived Feed session.";
+"login_footer_1" = "Two-layer identity: Tailnet node (device) + Passkey/Face ID (owner presence)";
+"login_footer_2" = "APNs push is currently [STUB] · Device key signing (ECDSA-P256-SHA256 DER)";
+
+/* Banners & Errors */
+"banner_bridge_rejected" = "Bridge rejected unknown or invalid call %@: %@";
+"banner_demo_entered" = "Entered offline Demo Mode (local sample data only; real pairing untouched)";
+"banner_demo_pairing_busy" = "Pairing or unpairing is in progress. Please wait before entering Demo Mode.";
+"banner_already_paired" = "Device is already paired. Please unpair before re-pairing.";
+"banner_orphan_key_cleanup" = "An unbound local key exists. Clear it before re-pairing.";
+"banner_paired_device" = "Paired device: %@";
+"banner_unpaired" = "Unpaired (remote revoked, local key deleted)";
+"banner_orphan_cleared" = "Cleared orphan local key. You can now re-pair.";
+"banner_simulated_event" = "Simulated event %@ (not connected to a live Sentinel)";
+"banner_auth_success" = "Owner presence verified via %@";
+"banner_auth_failed" = "Authentication failed: %@";
+"banner_sign_failed" = "Signing canceled or failed: %@";
+"banner_decision_recorded" = "Recorded \"%@\" %@ (%@ · %@)";
+"decision_approve_short" = "Approve";
+"decision_deny_short" = "Deny";
+
+/* Auth Method Labels */
+"auth_method_fallback" = "No biometrics (simulated/test fallback)";
+"auth_method_policy_bypass" = "No auth (per user policy)";
+"auth_method_reject_bypass" = "No auth (deny action)";
+
+/* Passkey Status & Errors */
+"passkey_endpoint_required" = "Please configure a Sentinel endpoint first";
+"passkey_registered" = "Passkey registered. Use Face ID to obtain a short-lived Feed session.";
+"passkey_register_failed" = "Passkey registration failed: %@";
+"passkey_auth_success" = "Owner presence verified via Passkey (short-lived session active)";
+"passkey_auth_failed" = "Passkey verification failed: %@";
+"passkey_err_not_paired" = "Device is not paired yet. Complete device pairing before registering a Passkey.";
+"passkey_err_invalid_endpoint" = "Invalid Sentinel endpoint: %@";
+"passkey_err_canceled" = "Passkey verification canceled.";
+"passkey_err_credential_lost" = "Passkey credential lost or invalid (%@). Re-pair device (keys are never silently regenerated).";
+"passkey_err_session_expired" = "Feed session expired. Re-verify with Passkey + Face ID.";
+"passkey_err_session_required" = "A Passkey session is required to connect to the event feed.";
+"passkey_err_counter_regression" = "Passkey signature counter regression detected; server rejected the request.";
+"passkey_err_rp_id_mismatch" = "Relying Party ID mismatch: %@";
+"passkey_err_rate_limited" = "Too many Passkey requests. Please try again later.";
+"passkey_err_redirect_rejected" = "HTTP redirect rejected (%d).";
+"passkey_err_transport" = "Passkey network request failed: %@";
+"passkey_err_invalid_response" = "Invalid Passkey response format: %@";
+"passkey_err_auth_failed" = "Passkey system authentication failed: %@";

@@ -1,0 +1,138 @@
+import XCTest
+@testable import Sentinel
+
+@MainActor
+final class AppLanguageTests: XCTestCase {
+    private var suiteName: String!
+    private var defaults: UserDefaults!
+
+    override func setUp() {
+        super.setUp()
+        suiteName = "com.ttmuse.sentinel.tests.language.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+    }
+
+    override func tearDown() {
+        defaults.removePersistentDomain(forName: suiteName)
+        defaults = nil
+        suiteName = nil
+        super.tearDown()
+    }
+
+    func testDefaultLanguageIsTraditionalChinese() {
+        let state = AppState(userDefaults: defaults)
+        XCTAssertEqual(state.appLanguage, .zhHant)
+        XCTAssertEqual(state.appLanguage.rawValue, "zh-Hant")
+        XCTAssertEqual(state.appLanguage.displayName, "繁體中文")
+    }
+
+    func testLanguageSwitchPersistsAcrossAppStateRestart() {
+        let first = AppState(userDefaults: defaults)
+        XCTAssertEqual(first.appLanguage, .zhHant)
+
+        first.appLanguage = .en
+        let second = AppState(userDefaults: defaults)
+        XCTAssertEqual(second.appLanguage, .en)
+        XCTAssertEqual(second.appLanguage.displayName, "English")
+
+        second.appLanguage = .zhHant
+        let third = AppState(userDefaults: defaults)
+        XCTAssertEqual(third.appLanguage, .zhHant)
+    }
+
+    func testFromWireNormalizesAndFallsBackToZhHant() {
+        XCTAssertEqual(AppLanguage.fromWire(nil), .zhHant)
+        XCTAssertEqual(AppLanguage.fromWire(""), .zhHant)
+        XCTAssertEqual(AppLanguage.fromWire("zh-Hant"), .zhHant)
+        XCTAssertEqual(AppLanguage.fromWire("zh-TW"), .zhHant)
+        XCTAssertEqual(AppLanguage.fromWire("zh-hk"), .zhHant)
+        XCTAssertEqual(AppLanguage.fromWire("ja-JP"), .zhHant)
+        XCTAssertEqual(AppLanguage.fromWire("en"), .en)
+        XCTAssertEqual(AppLanguage.fromWire("EN-US"), .en)
+    }
+
+    func testLocalizedStringsResolveDistinctZhHantAndEnValues() {
+        XCTAssertEqual(L10n.t("nav_title_settings", .zhHant), "設定")
+        XCTAssertEqual(L10n.t("nav_title_settings", .en), "Settings")
+
+        XCTAssertEqual(L10n.t("settings_section_language", .zhHant), "語言")
+        XCTAssertEqual(L10n.t("settings_section_language", .en), "Language")
+
+        XCTAssertEqual(L10n.t("detail_expired_banner", .zhHant), "此請求已過期")
+        XCTAssertEqual(L10n.t("detail_expired_banner", .en), "This request has expired")
+
+        XCTAssertEqual(L10n.t("detail_reason_missing", .zhHant), "未提供理由")
+        XCTAssertEqual(L10n.t("detail_reason_missing", .en), "No reason provided")
+
+        XCTAssertEqual(L10n.t("risk_red", .zhHant), "紅色鎖定")
+        XCTAssertEqual(L10n.t("risk_red", .en), "Locked (Red)")
+
+        XCTAssertEqual(L10n.t("history_empty_title", .zhHant), "尚無決定紀錄")
+        XCTAssertEqual(L10n.t("history_empty_title", .en), "No decisions yet")
+
+        XCTAssertEqual(L10n.t("settings_icon_pushou_title", .zhHant), "鋪首獸面 K")
+        XCTAssertEqual(L10n.t("settings_icon_pushou_title", .en), "Pu-Shou K")
+        XCTAssertEqual(L10n.t("settings_icon_shaobing_title", .zhHant), "原版燒餅")
+        XCTAssertEqual(L10n.t("settings_icon_shaobing_title", .en), "Classic Shaobing")
+        XCTAssertNil(L10n.t("settings_icon_pushou_title", .en).range(of: "[\\u4e00-\\u9fff]", options: .regularExpression))
+        XCTAssertNil(L10n.t("settings_icon_shaobing_title", .en).range(of: "[\\u4e00-\\u9fff]", options: .regularExpression))
+    }
+
+    func testBridgeSetLocaleJavaScriptEncodesWireValue() {
+        XCTAssertTrue(SentinelBridge.setLocaleJavaScript(language: .zhHant).contains("setLocale(\"zh-Hant\")"))
+        XCTAssertTrue(SentinelBridge.setLocaleJavaScript(language: .en).contains("setLocale(\"en\")"))
+    }
+
+    func testLocalizedPasskeyAndAuthMethodLabels() {
+        XCTAssertEqual(
+            PasskeyError.notPaired.localizedDescription(for: .en),
+            L10n.t("passkey_err_not_paired", .en)
+        )
+        XCTAssertEqual(
+            PasskeyError.notPaired.localizedDescription(for: .zhHant),
+            L10n.t("passkey_err_not_paired", .zhHant)
+        )
+        XCTAssertNotEqual(
+            PasskeyError.sessionExpired.localizedDescription(for: .en),
+            PasskeyError.sessionExpired.localizedDescription(for: .zhHant)
+        )
+
+        XCTAssertEqual(
+            L10n.authMethodLabel(LocalAuthSigningService.fallbackAuthMethodLabel, .en),
+            L10n.t("auth_method_fallback", .en)
+        )
+        XCTAssertEqual(
+            L10n.authMethodLabel(LocalAuthSigningService.policyBypassAuthMethodLabel, .zhHant),
+            L10n.t("auth_method_policy_bypass", .zhHant)
+        )
+        XCTAssertEqual(
+            L10n.authMethodLabel(LocalAuthSigningService.rejectBypassAuthMethodLabel, .en),
+            L10n.t("auth_method_reject_bypass", .en)
+        )
+    }
+
+    func testMissingKeyFallsBackToRawKeyWithoutCrashingWhenAssertDisabled() {
+        XCTAssertEqual(L10n.t("nonexistent_key_xyz", .zhHant, assertOnMissing: false), "nonexistent_key_xyz")
+        XCTAssertEqual(L10n.t("nonexistent_key_xyz", .en, assertOnMissing: false), "nonexistent_key_xyz")
+    }
+
+    func testLocalizableStringsKeyParityBetweenZhHantAndEn() throws {
+        let zhURL = try XCTUnwrap(Bundle.main.url(forResource: "Localizable", withExtension: "strings", subdirectory: nil, localization: "zh-Hant"))
+        let enURL = try XCTUnwrap(Bundle.main.url(forResource: "Localizable", withExtension: "strings", subdirectory: nil, localization: "en"))
+        let zhDict = try XCTUnwrap(NSDictionary(contentsOf: zhURL) as? [String: String])
+        let enDict = try XCTUnwrap(NSDictionary(contentsOf: enURL) as? [String: String])
+        XCTAssertEqual(Set(zhDict.keys), Set(enDict.keys), "zh-Hant and en Localizable.strings must have exact key parity")
+    }
+
+    func testHtmlSetLocaleUsesStrictNormalization() throws {
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "placeholder-card", withExtension: "html"))
+        let html = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertFalse(html.contains(".startsWith('en')"), "setLocale must not prefix-match 'en'")
+        XCTAssertTrue(html.contains(".trim().toLowerCase()"))
+        XCTAssertTrue(html.contains("normalized === 'en' ? 'en' : 'zh-Hant'"))
+        XCTAssertFalse(html.contains("EXPIRED_LABEL"), "EXPIRED_LABEL must not remain hardcoded outside i18n table")
+        XCTAssertTrue(html.contains("expiredLabel: '已過期'"))
+        XCTAssertTrue(html.contains("expiredLabel: 'Expired'"))
+    }
+}

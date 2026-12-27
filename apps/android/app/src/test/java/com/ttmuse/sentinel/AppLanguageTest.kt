@@ -1,0 +1,135 @@
+package com.ttmuse.sentinel
+
+import com.ttmuse.sentinel.bridge.SentinelBridge
+import com.ttmuse.sentinel.model.AppLanguage
+import com.ttmuse.sentinel.store.InMemoryPreferencesStore
+import com.ttmuse.sentinel.store.ProfileStore
+import com.ttmuse.sentinel.ui.AppLocalizer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import javax.xml.parsers.DocumentBuilderFactory
+
+class AppLanguageTest {
+
+    @Test
+    fun defaultLanguageIsTraditionalChinese() {
+        val store = ProfileStore(InMemoryPreferencesStore())
+        assertEquals(AppLanguage.ZH_HANT, store.appLanguage)
+        assertEquals("zh-Hant", store.appLanguage.wireValue)
+        assertEquals("繁體中文", store.appLanguage.displayName)
+    }
+
+    @Test
+    fun languageSwitchPersistsAcrossStoreRestart() {
+        val prefs = InMemoryPreferencesStore()
+        val firstSession = ProfileStore(prefs)
+        assertEquals(AppLanguage.ZH_HANT, firstSession.appLanguage)
+
+        firstSession.appLanguage = AppLanguage.EN
+        val secondSession = ProfileStore(prefs)
+        assertEquals(AppLanguage.EN, secondSession.appLanguage)
+        assertEquals("English", secondSession.appLanguage.displayName)
+
+        secondSession.appLanguage = AppLanguage.ZH_HANT
+        val thirdSession = ProfileStore(prefs)
+        assertEquals(AppLanguage.ZH_HANT, thirdSession.appLanguage)
+    }
+
+    @Test
+    fun fromWireNormalizesKnownTagsAndFallsBackToZhHant() {
+        assertEquals(AppLanguage.ZH_HANT, AppLanguage.fromWire(null))
+        assertEquals(AppLanguage.ZH_HANT, AppLanguage.fromWire(""))
+        assertEquals(AppLanguage.ZH_HANT, AppLanguage.fromWire("zh-Hant"))
+        assertEquals(AppLanguage.ZH_HANT, AppLanguage.fromWire("zh-TW"))
+        assertEquals(AppLanguage.ZH_HANT, AppLanguage.fromWire("zh-hk"))
+        assertEquals(AppLanguage.ZH_HANT, AppLanguage.fromWire("fr-FR"))
+        assertEquals(AppLanguage.EN, AppLanguage.fromWire("en"))
+        assertEquals(AppLanguage.EN, AppLanguage.fromWire("EN-US"))
+        assertEquals(AppLanguage.EN, AppLanguage.fromWire("en-gb"))
+    }
+
+    @Test
+    fun bridgeSetLocaleJavaScriptEncodesWireValue() {
+        val zhJs = SentinelBridge.setLocaleJavaScript(AppLanguage.ZH_HANT)
+        assertTrue(zhJs.contains("setLocale(\"zh-Hant\")"))
+
+        val enJs = SentinelBridge.setLocaleJavaScript(AppLanguage.EN)
+        assertTrue(enJs.contains("setLocale(\"en\")"))
+    }
+
+    @Test
+    fun stringTablesHaveKeyParityAndLocalizedValues() {
+        val enMap = loadStringXml("src/main/res/values/strings.xml")
+        val zhMap = loadStringXml("src/main/res/values-zh-rTW/strings.xml")
+
+        assertEquals("Missing keys between en and zh-rTW strings.xml", enMap.keys, zhMap.keys)
+        assertEquals("Settings", enMap["settings_title"])
+        assertEquals("設定", zhMap["settings_title"])
+        assertEquals("Language", enMap["settings_section_language"])
+        assertEquals("語言", zhMap["settings_section_language"])
+        assertEquals("This request has expired", enMap["detail_expired_banner"])
+        assertEquals("此請求已過期", zhMap["detail_expired_banner"])
+        assertEquals("No reason provided", enMap["detail_reason_missing"])
+        assertEquals("未提供理由", zhMap["detail_reason_missing"])
+        assertEquals("Approve", enMap["toast_decision_approve"])
+        assertEquals("核准", zhMap["toast_decision_approve"])
+        assertEquals("Deny", enMap["toast_decision_deny"])
+        assertEquals("駁回", zhMap["toast_decision_deny"])
+        assertEquals("Pu-Shou K (Default)", enMap["icon_pushou_name"])
+        assertEquals("鋪首獸面 K（預設）", zhMap["icon_pushou_name"])
+        assertEquals("Classic Shaobing", enMap["icon_shaobing_name"])
+        assertEquals("原版燒餅", zhMap["icon_shaobing_name"])
+        assertFalse(enMap["icon_pushou_name"]!!.any { it in '\u4e00'..'\u9fff' })
+        assertFalse(enMap["icon_shaobing_name"]!!.any { it in '\u4e00'..'\u9fff' })
+    }
+
+    @Test
+    fun missingKeyFallbackFollowsSelectedThenEnglishThenRawKeyWithDebugAssert() {
+        val selected = mapOf("k_zh" to "中文")
+        val english = mapOf("k_zh" to "EN", "k_en_only" to "Fallback EN")
+        val asserted = mutableListOf<String>()
+
+        assertEquals(
+            "中文",
+            AppLocalizer.resolveWithFallback("k_zh", selected, english) { asserted.add(it) }
+        )
+        assertEquals(
+            "Fallback EN",
+            AppLocalizer.resolveWithFallback("k_en_only", selected, english) { asserted.add(it) }
+        )
+        assertTrue(asserted.isEmpty())
+
+        assertEquals(
+            "k_missing",
+            AppLocalizer.resolveWithFallback("k_missing", selected, english) { asserted.add(it) }
+        )
+        assertEquals(listOf("k_missing"), asserted)
+    }
+
+    @Test
+    fun htmlSetLocaleUsesStrictTrimmedEquality() {
+        val html = File("src/main/assets/placeholder-card.html").readText()
+        assertFalse("must not use startsWith('en')", html.contains(".startsWith('en')"))
+        assertTrue(html.contains(".trim().toLowerCase()"))
+        assertTrue(html.contains("normalized === 'en' ? 'en' : 'zh-Hant'"))
+        assertFalse("EXPIRED_LABEL must not remain hardcoded outside i18n table", html.contains("EXPIRED_LABEL"))
+        assertTrue(html.contains("expiredLabel: '已過期'"))
+        assertTrue(html.contains("expiredLabel: 'Expired'"))
+    }
+
+    private fun loadStringXml(relativePath: String): Map<String, String> {
+        val file = File(relativePath)
+        val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file)
+        val nodes = doc.getElementsByTagName("string")
+        val map = mutableMapOf<String, String>()
+        for (i in 0 until nodes.length) {
+            val node = nodes.item(i)
+            val name = node.attributes.getNamedItem("name").nodeValue
+            map[name] = node.textContent
+        }
+        return map
+    }
+}

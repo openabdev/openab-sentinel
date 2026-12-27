@@ -1,0 +1,113 @@
+<resources>
+    <string name="app_name">Sentinel</string>
+    <string name="demo_banner">DEMO — 僅使用離線範例事件，絕無網路連線。</string>
+    <string name="key_lost_banner">裝置金鑰遺失 — 須重新配對，絕不自動重建。</string>
+    <string name="settings_title">設定</string>
+    <string name="action_close">關閉</string>
+    <string name="action_use">使用</string>
+    <string name="action_unpair">解除配對</string>
+    <string name="action_unpairing">解除配對中…</string>
+    <string name="action_pair_endpoint">配對端點</string>
+    <string name="action_reset_demo">重設 4 筆示範事件</string>
+
+    <!-- Status bar -->
+    <string name="status_demo">DEMO（離線 · 每小時 %1$d 筆）</string>
+    <string name="status_not_paired">尚未配對 — 請開啟設定</string>
+    <string name="status_repair_required">須重新配對</string>
+    <string name="status_connecting">連線中…</string>
+    <string name="status_connected_ws">已連線（WS）</string>
+    <string name="status_reconnecting">重新連線中…</string>
+    <string name="status_reconnecting_detail">重新連線中…（%1$s）</string>
+    <string name="status_catchup_error">同步錯誤：%1$s</string>
+
+    <!-- Settings sections -->
+    <string name="settings_section_language">語言</string>
+    <string name="settings_language_zh_hant">繁體中文</string>
+    <string name="settings_language_en">English</string>
+    <string name="settings_language_hint">切換後立即生效，重啟後仍會保留。</string>
+    <string name="settings_section_demo">Demo 模式（#149）</string>
+    <string name="settings_demo_switch">離線 Demo 模式（零網路呼叫）</string>
+    <string name="settings_demo_rate">假請求頻率：每小時 %1$d 筆（平均約 %2$d 分鐘）</string>
+    <string name="settings_section_biometric">生物辨識政策（#130）</string>
+    <string name="settings_section_theme">卡片主題（預設 Style B）</string>
+    <string name="settings_section_swipe">滑動方向</string>
+    <string name="settings_swipe_swap">交換滑動方向（左滑＝駁回、右滑＝核准）</string>
+    <string name="settings_section_app_icon">App 圖示（#141）</string>
+    <string name="settings_section_endpoints">端點設定檔</string>
+    <string name="settings_endpoint_hint">https://gate.example.com</string>
+    <string name="settings_no_endpoints">尚未配對任何端點。</string>
+    <string name="settings_active_badge"> [使用中]</string>
+    <string name="settings_profile_meta">金鑰：%1$s  裝置：%2$s</string>
+    <string name="settings_meta_none">無</string>
+    <string name="settings_section_keystore">Keystore 診斷資訊</string>
+    <string name="settings_keystore_empty">尚未註冊硬體裝置金鑰。</string>
+    <string name="settings_keystore_info">金鑰 ID：%1$s\n來源：%2$s\n硬體保護：%3$s\n安全等級：%4$s</string>
+
+    <!-- Risk levels -->
+    <string name="risk_none">無命中</string>
+    <string name="risk_orange">基礎設施警示</string>
+    <string name="risk_red">紅色鎖定</string>
+
+    <!-- Themes -->
+    <string name="theme_style_a">Style A — 標題領銜</string>
+    <string name="theme_style_b">Style B — 動作領銜（預設）</string>
+    <string name="theme_style_c">Style C — 脈絡領銜</string>
+    <string name="theme_style_d">Style D — 精簡</string>
+
+    <!-- Biometric policy -->
+    <string name="bio_all_name">所有核准都需要</string>
+    <string name="bio_all_desc">每次核准都須生物辨識；駁回永遠免驗證。</string>
+    <string name="bio_none_name">所有核准都不需要</string>
+    <string name="bio_none_desc">核准略過生物辨識（紅卡詳情鎖定仍生效）；駁回永遠免驗證。</string>
+    <string name="bio_medium_high_name">中高風險</string>
+    <string name="bio_medium_high_desc">橘燈／紅燈核准須生物辨識；低風險直接簽署；駁回永遠免驗證。</string>
+    <string name="bio_high_only_name">僅高風險（預設）</string>
+    <string name="bio_high_only_desc">僅紅燈核准須生物辨識；橘燈／低風險直接核准；駁回永遠免驗證。</string>
+
+    <!-- App icon -->
+    <string name="icon_pushou_name">鋪首獸面 K（預設）</string>
+    <string name="icon_shaobing_name">原版燒餅</string>
+
+    <!-- Event detail -->
+    <string name="detail_demo_badge">DEMO 事件 — 僅供本機預覽</string>
+    <string name="detail_label_caller">呼叫者</string>
+    <string name="detail_label_github">GitHub</string>
+    <string name="detail_github_unknown">GitHub 身分未知</string>
+    <string name="detail_label_target">目標</string>
+    <string name="detail_label_visibility">可見度</string>
+    <string name="detail_visibility_private">私人 repo</string>
+    <string name="detail_visibility_public">公開 repo</string>
+    <string name="detail_label_request">請求</string>
+    <string name="detail_label_event_id">事件 ID</string>
+    <string name="detail_label_expires">逾時時間</string>
+    <string name="detail_reason_missing">未提供理由</string>
+    <string name="detail_reason_label">理由（agent 自述）\n「%1$s」</string>
+    <string name="detail_scan_hits">掃描命中</string>
+    <string name="detail_scan_escalated">（已升級）</string>
+    <string name="detail_payload_heading">請求內容（未信任輸入）</string>
+    <string name="detail_payload_truncated">（伺服器已截斷超長內容）</string>
+    <string name="detail_expired_banner">此請求已過期</string>
+    <string name="detail_cd_deny">駁回</string>
+    <string name="detail_cd_approve">核准</string>
+
+    <!-- Toasts / errors -->
+    <string name="toast_red_card_locked">紅色高風險卡片已鎖定 — 請開啟詳情頁核准。</string>
+    <string name="toast_bridge_rejected">Bridge 拒絕呼叫 %1$s：%2$s</string>
+    <string name="toast_demo_approved">DEMO：已核准（僅本機）</string>
+    <string name="toast_demo_denied">DEMO：已駁回（僅本機）</string>
+    <string name="toast_not_paired">尚未配對任何 Gate 端點。</string>
+    <string name="toast_decision_approve">核准</string>
+    <string name="toast_decision_deny">駁回</string>
+    <string name="toast_decision_submitted">已送出：%1$s</string>
+    <string name="toast_submit_failed">送出失敗：%1$s</string>
+    <string name="toast_biometric_updated">生物辨識政策：%1$s</string>
+    <string name="toast_icon_updated">App 圖示已更新為 %1$s</string>
+    <string name="toast_demo_pair_blocked">配對正式端點前，請先關閉 Demo 模式。</string>
+    <string name="toast_demo_unpair_blocked">解除正式端點配對前，請先關閉 Demo 模式。</string>
+    <string name="toast_paired">已配對（%1$s）</string>
+    <string name="toast_pairing_failed">配對失敗：%1$s</string>
+    <string name="toast_unpaired">已成功解除配對。</string>
+    <string name="toast_unpair_failed">解除配對失敗 — 伺服器未撤銷裝置（%1$s）。本機金鑰已保留，請重試。</string>
+    <string name="toast_demo_reset">已重設示範事件</string>
+    <string name="toast_language_updated">已切換為繁體中文</string>
+</resources>

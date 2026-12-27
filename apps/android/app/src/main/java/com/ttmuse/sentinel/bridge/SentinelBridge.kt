@@ -1,6 +1,7 @@
 package com.ttmuse.sentinel.bridge
 
 import android.webkit.JavascriptInterface
+import com.ttmuse.sentinel.model.AppLanguage
 import com.ttmuse.sentinel.model.DecisionKind
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.ThemeID
@@ -153,6 +154,11 @@ class SentinelBridge(
                 JSONObject().put("swapSwipeDirection", swapSwipeDirection).toString()
             )
             return "window.SentinelApp && typeof window.SentinelApp.setSwipeConfig === 'function' && window.SentinelApp.setSwipeConfig($json);"
+        }
+
+        fun setLocaleJavaScript(language: AppLanguage): String {
+            val literal = sanitizeForScriptContext(JSONObject.quote(language.wireValue))
+            return "window.SentinelApp && typeof window.SentinelApp.setLocale === 'function' && window.SentinelApp.setLocale($literal);"
         }
 
         /**

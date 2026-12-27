@@ -270,7 +270,9 @@ struct GateEvent: Codable, Equatable, Identifiable {
         }
     }
 
-    static let expiredMessage = "此請求已過期"
+    static var expiredMessage: String {
+        L10n.t("detail_expired_banner", .default)
+    }
     static let expiredLabel = "已過期"
     static let expiredRetentionInterval: TimeInterval = 24 * 60 * 60
     static let maxRetainedExpiredCards: Int = 20

@@ -8,12 +8,16 @@ enum AppDestination: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var label: String {
+    func localizedLabel(_ language: AppLanguage) -> String {
         switch self {
-        case .cards: return "卡片"
-        case .history: return "紀錄"
-        case .settings: return "設定"
+        case .cards: return L10n.t("nav_cards", language)
+        case .history: return L10n.t("nav_history", language)
+        case .settings: return L10n.t("nav_settings", language)
         }
+    }
+
+    var label: String {
+        localizedLabel(.default)
     }
 
     var systemImage: String {
@@ -32,15 +36,18 @@ enum AppDestination: String, CaseIterable, Identifiable {
 struct ShellTopBar<Trailing: View>: View {
     let title: String
     let onOpenDrawer: (() -> Void)?
+    var menuAccessibilityLabel: String = "選單"
     @ViewBuilder let trailing: () -> Trailing
 
     init(
         title: String,
         onOpenDrawer: (() -> Void)? = nil,
+        menuAccessibilityLabel: String = "選單",
         @ViewBuilder trailing: @escaping () -> Trailing = { EmptyView() }
     ) {
         self.title = title
         self.onOpenDrawer = onOpenDrawer
+        self.menuAccessibilityLabel = menuAccessibilityLabel
         self.trailing = trailing
     }
 
@@ -55,7 +62,7 @@ struct ShellTopBar<Trailing: View>: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("選單")
+                .accessibilityLabel(menuAccessibilityLabel)
                 .accessibilityIdentifier("drawerMenuButton")
             } else {
                 Color.clear
@@ -97,15 +104,16 @@ struct RootView: View {
 
                         VStack(spacing: 0) {
                             if appState.isDemoMode {
-                                DemoModeBanner {
+                                DemoModeBanner(language: appState.appLanguage) {
                                     appState.exitDemoMode()
                                 }
                             }
 
                             if selectedDestination == .cards {
                                 ShellTopBar(
-                                    title: appState.isDemoMode ? "Demo · Gate 卡片" : "Gate 卡片",
-                                    onOpenDrawer: openDrawer
+                                    title: L10n.t(appState.isDemoMode ? "nav_title_cards_demo" : "nav_title_cards", appState.appLanguage),
+                                    onOpenDrawer: openDrawer,
+                                    menuAccessibilityLabel: L10n.t("action_menu", appState.appLanguage)
                                 ) {
                                     ConnectionStatusPill(
                                         presentation: appState.connectionStatusPresentation
@@ -124,6 +132,7 @@ struct RootView: View {
                                     events: appState.displayEvents,
                                     themeID: appState.themeID,
                                     swapSwipeDirection: appState.swapSwipeDirection,
+                                    language: appState.appLanguage,
                                     cardRenderRevision: appState.cardRenderRevision,
                                     onSignDecision: { request in
                                         Task {
@@ -135,7 +144,7 @@ struct RootView: View {
                                     },
                                     onRejectMessage: { error, method in
                                         appState.setStatusBanner(
-                                            "Bridge 拒絕未知或無效呼叫 \(method): \(error)",
+                                            L10n.f("banner_bridge_rejected", appState.appLanguage, method, "\(error)"),
                                             isError: true
                                         )
                                     }
@@ -187,7 +196,7 @@ struct RootView: View {
                     .onTapGesture {
                         closeDrawer()
                     }
-                    .accessibilityLabel("關閉選單")
+                    .accessibilityLabel(L10n.t("action_close_menu", appState.appLanguage))
                     .accessibilityAddTraits(.isButton)
                     .accessibilityIdentifier("drawerBackdrop")
                     .accessibilityAction(.escape) {
@@ -216,10 +225,10 @@ struct RootView: View {
     private var drawerMenu: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(appState.isDemoMode ? "Demo" : "Sentinel")
+                Text(appState.isDemoMode ? "Demo" : L10n.t("app_name", appState.appLanguage))
                     .font(.title2.bold())
                     .foregroundStyle(appState.isDemoMode ? .orange : .primary)
-                Text(appState.isDemoMode ? "Offline Demo Mode" : "Gate Client")
+                Text(L10n.t(appState.isDemoMode ? "drawer_subtitle_demo" : "drawer_subtitle_live", appState.appLanguage))
                     .font(.caption)
                     .foregroundStyle(appState.isDemoMode ? .orange.opacity(0.9) : .secondary)
             }
@@ -240,7 +249,7 @@ struct RootView: View {
                             Image(systemName: destination.systemImage)
                                 .font(.body.weight(isSelected ? .semibold : .regular))
                                 .frame(width: 24)
-                            Text(destination.label)
+                            Text(destination.localizedLabel(appState.appLanguage))
                                 .font(.body.weight(isSelected ? .semibold : .regular))
                             Spacer()
                             if isSelected {
@@ -278,7 +287,7 @@ struct RootView: View {
                             Image(systemName: "plus.bubble")
                                 .font(.body)
                                 .frame(width: 24)
-                            Text("模擬事件")
+                            Text(L10n.t("drawer_simulate_event", appState.appLanguage))
                                 .font(.body)
                             Spacer()
                         }
@@ -300,9 +309,9 @@ struct RootView: View {
                             .font(.body)
                             .frame(width: 24)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("主題")
+                            Text(L10n.t("drawer_theme", appState.appLanguage))
                                 .font(.body)
-                            Text(appState.themeID.displayName)
+                            Text(L10n.themeName(appState.themeID, appState.appLanguage))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -331,7 +340,7 @@ struct RootView: View {
                             Image(systemName: "rectangle.portrait.and.arrow.right")
                                 .font(.body)
                                 .frame(width: 24)
-                            Text("Exit Demo")
+                            Text(L10n.t("drawer_exit_demo", appState.appLanguage))
                                 .font(.body.weight(.semibold))
                             Spacer()
                         }
@@ -388,7 +397,7 @@ struct RootView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("關閉提示")
+            .accessibilityLabel(L10n.t("action_dismiss_banner", appState.appLanguage))
             .accessibilityIdentifier("dismissStatusBannerButton")
         }
         .padding(.horizontal, 12)
@@ -420,25 +429,26 @@ struct RootView: View {
 }
 
 struct DemoModeBanner: View {
+    var language: AppLanguage = .default
     let onExit: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
-            Text("DEMO")
+            Text(L10n.t("demo_badge", language))
                 .font(.caption2.weight(.heavy))
                 .foregroundStyle(.black)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background(Capsule().fill(Color.orange))
 
-            Text("Offline sample data · never transmitted")
+            Text(L10n.t("demo_banner_text", language))
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.orange)
                 .lineLimit(1)
 
             Spacer(minLength: 4)
 
-            Button("Exit", action: onExit)
+            Button(L10n.t("action_exit", language), action: onExit)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.black)
                 .padding(.horizontal, 10)
@@ -480,14 +490,14 @@ private struct EventDetailStubView: View {
 
             VStack(spacing: 0) {
                 if appState.isDemoMode {
-                    DemoModeBanner {
+                    DemoModeBanner(language: appState.appLanguage) {
                         dismiss()
                         appState.exitDemoMode()
                     }
                 }
 
-                ShellTopBar(title: appState.isDemoMode ? "Demo · 事件詳情" : "事件詳情 [STUB]") {
-                    Button("關閉") { dismiss() }
+                ShellTopBar(title: L10n.t(appState.isDemoMode ? "nav_title_detail_demo" : "nav_title_detail", appState.appLanguage)) {
+                    Button(L10n.t("action_close", appState.appLanguage)) { dismiss() }
                         .buttonStyle(.plain)
                         .foregroundStyle(SentinelShellPalette.primaryText)
                         .padding(.horizontal, 12)
@@ -500,7 +510,7 @@ private struct EventDetailStubView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "clock.badge.exclamationmark")
                             .foregroundStyle(.red)
-                        Text(GateEvent.expiredMessage)
+                        Text(L10n.t("detail_expired_banner", appState.appLanguage))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.red)
                         Spacer()
@@ -513,34 +523,34 @@ private struct EventDetailStubView: View {
                 }
 
                 List {
-                    Section("事件摘要") {
+                    Section(L10n.t("detail_section_summary", appState.appLanguage)) {
                         if appState.isDemoMode || event.id.hasPrefix("evt_demo_") {
-                            LabeledContent("模式") {
-                                Text("DEMO · Local only")
+                            LabeledContent(L10n.t("detail_label_mode", appState.appLanguage)) {
+                                Text(L10n.t("detail_demo_badge", appState.appLanguage))
                                     .font(.caption.bold())
                                     .foregroundStyle(.orange)
                             }
                         }
-                        LabeledContent("ID", value: event.id)
-                        LabeledContent("動作 (action)", value: event.action)
-                        LabeledContent("目標 (target)", value: event.target)
-                        if let visibilityLabel = event.visibilityDisplayLabel {
-                            LabeledContent("可見度 (visibility)", value: visibilityLabel)
+                        LabeledContent(L10n.t("detail_label_id", appState.appLanguage), value: event.id)
+                        LabeledContent(L10n.t("detail_label_action", appState.appLanguage), value: event.action)
+                        LabeledContent(L10n.t("detail_label_target", appState.appLanguage), value: event.target)
+                        if let visibilityLabel = L10n.visibilityLabel(event.visibility, appState.appLanguage) {
+                            LabeledContent(L10n.t("detail_label_visibility", appState.appLanguage), value: visibilityLabel)
                         }
-                        LabeledContent("呼叫者 (caller)", value: event.caller)
-                        LabeledContent("風險 (risk)", value: event.risk.displayLabel)
+                        LabeledContent(L10n.t("detail_label_caller", appState.appLanguage), value: event.caller)
+                        LabeledContent(L10n.t("detail_label_risk", appState.appLanguage), value: L10n.riskLabel(event.risk, appState.appLanguage))
                     }
                     .listRowBackground(SentinelShellPalette.surface)
 
-                    Section("標題與理由") {
+                    Section(L10n.t("detail_section_title_reason", appState.appLanguage)) {
                         Text(event.title).font(.headline)
                         if event.isReasonMissing {
-                            Text("未提供理由")
+                            Text(L10n.t("detail_reason_missing", appState.appLanguage))
                                 .font(.subheadline.bold())
                                 .foregroundStyle(.orange)
                         } else {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("理由（agent 自述）")
+                                Text(L10n.t("detail_reason_label", appState.appLanguage))
                                     .font(.caption.bold())
                                     .foregroundStyle(.secondary)
                                 Text(verbatim: "「\(event.reason.trimmingCharacters(in: .whitespacesAndNewlines))」")
@@ -550,15 +560,18 @@ private struct EventDetailStubView: View {
                     }
                     .listRowBackground(SentinelShellPalette.surface)
 
-                    Section("掃描結果（類別 × 次數）") {
+                    Section(L10n.t("detail_section_scan", appState.appLanguage)) {
                         if event.scan.isEmpty {
-                            Text("無命中").foregroundStyle(.green)
+                            Text(L10n.t("detail_scan_none", appState.appLanguage)).foregroundStyle(.green)
                         } else {
                             ForEach(event.scan.sortedHits, id: \.category) { hit in
                                 LabeledContent(hit.category, value: "× \(hit.count)")
                             }
                             if event.scan.escalated {
-                                LabeledContent("升級風險", value: "已升級")
+                                LabeledContent(
+                                    L10n.t("detail_scan_escalated_label", appState.appLanguage),
+                                    value: L10n.t("detail_scan_escalated_value", appState.appLanguage)
+                                )
                                     .foregroundStyle(.red)
                             }
                         }
@@ -566,23 +579,23 @@ private struct EventDetailStubView: View {
                     .listRowBackground(SentinelShellPalette.surface)
 
                     if let payload = event.payload, !payload.fields.isEmpty {
-                        Section(DecodedPayload.untrustedSectionHeading) {
+                        Section(L10n.t("detail_payload_heading", appState.appLanguage)) {
                             ForEach(Array(payload.fields.enumerated()), id: \.offset) { _, field in
                                 PayloadFieldRow(field: field)
                             }
                             if payload.truncated {
-                                Text("（伺服器已截斷超長內容）")
+                                Text(L10n.t("detail_payload_truncated", appState.appLanguage))
                                     .font(.caption)
                                     .foregroundStyle(.orange)
                             }
                         }
                         .listRowBackground(SentinelShellPalette.surface)
                     } else {
-                        Section(DecodedPayload.untrustedSectionHeading) {
-                            Text("引用：\(event.bodyRef ?? "none")")
+                        Section(L10n.t("detail_payload_heading", appState.appLanguage)) {
+                            Text(L10n.f("detail_payload_ref", appState.appLanguage, event.bodyRef ?? "none"))
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
-                            Text("此事件未附帶解碼後的請求內容。")
+                            Text(L10n.t("detail_payload_empty", appState.appLanguage))
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -613,7 +626,7 @@ private struct EventDetailStubView: View {
                             }
                         }
                     } label: {
-                        Text(isSigning ? "驗證中..." : "✓")
+                        Text(isSigning ? L10n.t("detail_verifying", appState.appLanguage) : "✓")
                             .fontWeight(.bold)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 12)
@@ -713,6 +726,7 @@ struct SentinelWebView: UIViewRepresentable {
     let events: [GateEvent]
     let themeID: ThemeID
     let swapSwipeDirection: Bool
+    var language: AppLanguage = .default
     let cardRenderRevision: Int
     let onSignDecision: (SignDecisionRequest) -> Void
     let onOpenEvent: (OpenEventRequest) -> Void
@@ -742,6 +756,7 @@ struct SentinelWebView: UIViewRepresentable {
 
         context.coordinator.lastThemeID = themeID
         context.coordinator.lastSwapSwipeDirection = swapSwipeDirection
+        context.coordinator.lastLanguage = language
         context.coordinator.lastEvents = events
         context.coordinator.lastCardRenderRevision = cardRenderRevision
 
@@ -758,10 +773,12 @@ struct SentinelWebView: UIViewRepresentable {
             events: events,
             themeID: themeID,
             swapSwipeDirection: swapSwipeDirection,
+            language: language,
             cardRenderRevision: cardRenderRevision
         )
         context.coordinator.lastThemeID = themeID
         context.coordinator.lastSwapSwipeDirection = swapSwipeDirection
+        context.coordinator.lastLanguage = language
         context.coordinator.lastEvents = events
         context.coordinator.lastCardRenderRevision = cardRenderRevision
         guard context.coordinator.didFinishLoading, needsPush else { return }
@@ -781,6 +798,7 @@ struct SentinelWebView: UIViewRepresentable {
         var didFinishLoading = false
         var lastThemeID: ThemeID = .default
         var lastSwapSwipeDirection = false
+        var lastLanguage: AppLanguage = .default
         var lastEvents: [GateEvent] = []
         var lastCardRenderRevision: Int = 0
 
@@ -788,11 +806,13 @@ struct SentinelWebView: UIViewRepresentable {
             events: [GateEvent],
             themeID: ThemeID,
             swapSwipeDirection: Bool,
+            language: AppLanguage = .default,
             cardRenderRevision: Int
         ) -> Bool {
             lastEvents != events
                 || lastThemeID != themeID
                 || lastSwapSwipeDirection != swapSwipeDirection
+                || lastLanguage != language
                 || lastCardRenderRevision != cardRenderRevision
         }
 
@@ -814,6 +834,7 @@ struct SentinelWebView: UIViewRepresentable {
         }
 
         func pushState(to webView: WKWebView) {
+            webView.evaluateJavaScript(SentinelBridge.setLocaleJavaScript(language: lastLanguage))
             if let js = SentinelBridge.setEventsJavaScript(events: lastEvents) {
                 webView.evaluateJavaScript(js)
             }

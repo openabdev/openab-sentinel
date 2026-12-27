@@ -222,38 +222,42 @@ enum PasskeyError: LocalizedError, Equatable {
     case authorizationFailed(String)
 
     var errorDescription: String? {
+        localizedDescription(for: .default)
+    }
+
+    func localizedDescription(for language: AppLanguage) -> String {
         switch self {
         case .notPaired:
-            return "裝置尚未配對，請先完成裝置配對後再註冊 Passkey。"
+            return L10n.t("passkey_err_not_paired", language)
         case .invalidEndpoint(let msg):
-            return "無效的 Sentinel endpoint：\(msg)"
+            return L10n.f("passkey_err_invalid_endpoint", language, msg)
         case .canceled:
-            return "已取消 Passkey 驗證。"
+            return L10n.t("passkey_err_canceled", language)
         case .credentialLost(let msg):
-            return "Passkey 憑證遺失或已失效（\(msg)），請重新配對裝置（不會自動重建金鑰）。"
+            return L10n.f("passkey_err_credential_lost", language, msg)
         case .sessionExpired:
-            return "Feed Session 已過期，請重新以 Passkey + Face ID 驗證。"
+            return L10n.t("passkey_err_session_expired", language)
         case .sessionRequired:
-            return "需要 Passkey Session 才能連線事件 Feed。"
+            return L10n.t("passkey_err_session_required", language)
         case .counterRegression:
-            return "偵測到 Passkey 簽章計數器回退，伺服器已拒絕。"
+            return L10n.t("passkey_err_counter_regression", language)
         case .rpIdMismatch(let msg):
-            return "Relying Party ID 不符：\(msg)"
+            return L10n.f("passkey_err_rp_id_mismatch", language, msg)
         case .rateLimited:
-            return "Passkey 請求過於頻繁，請稍後再試。"
+            return L10n.t("passkey_err_rate_limited", language)
         case .redirectRejected(let status):
-            return "拒絕 HTTP 重新導向（\(status)）。"
+            return L10n.f("passkey_err_redirect_rejected", language, status)
         case .transportError(let msg):
-            return "Passkey 網路請求失敗：\(msg)"
+            return L10n.f("passkey_err_transport", language, msg)
         case .invalidResponse(let msg):
-            return "Passkey 回應格式無效：\(msg)"
+            return L10n.f("passkey_err_invalid_response", language, msg)
         case .httpError(_, let code, let message):
             if let code, !code.isEmpty {
                 return "\(message) (\(code))"
             }
             return message
         case .authorizationFailed(let msg):
-            return "Passkey 系統驗證失敗：\(msg)"
+            return L10n.f("passkey_err_auth_failed", language, msg)
         }
     }
 }
