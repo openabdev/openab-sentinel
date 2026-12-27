@@ -466,14 +466,19 @@ fn classify_graphql_request(body: Option<&[u8]>) -> GitHubAction {
 /// field names of the selected mutation operation (using the same selection rules as
 /// `classify_graphql`).
 ///
-/// Returns `None` if the body is not valid JSON, lacks a parseable `query`, has an
-/// ambiguous or mismatched `operationName`, is a query/subscription, or fails fragment
-/// expansion. Callers must treat a returned `Vec` with `len() != 1` as a multi-operation
-/// (batched) mutation and avoid summarizing it as just one field.
+/// Returns `None` if the body is not valid JSON, lacks a parseable `query`, has a
+/// non-string/non-null, ambiguous, or mismatched `operationName`, defines duplicate
+/// fragment names, is a query/subscription, or fails fragment expansion. Callers must
+/// treat a returned `Vec` with `len() != 1` as a multi-operation (batched) mutation and
+/// avoid summarizing it as just one field.
 pub fn extract_graphql_mutation_fields(body: &[u8]) -> Option<Vec<String>> {
     let val: serde_json::Value = serde_json::from_slice(body).ok()?;
     let query_str = val.get("query").and_then(|q| q.as_str())?;
-    let op_name = val.get("operationName").and_then(|v| v.as_str());
+    let op_name = match val.get("operationName") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.as_str()),
+        Some(_) => return None,
+    };
 
     let doc = parse_query::<&str>(query_str).ok()?;
     let mut ops = Vec::new();
@@ -482,7 +487,9 @@ pub fn extract_graphql_mutation_fields(body: &[u8]) -> Option<Vec<String>> {
         match def {
             Definition::Operation(op) => ops.push(op),
             Definition::Fragment(frag) => {
-                fragments.insert(frag.name, frag);
+                if fragments.insert(frag.name, frag).is_some() {
+                    return None;
+                }
             }
         }
     }

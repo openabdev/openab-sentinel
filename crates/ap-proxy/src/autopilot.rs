@@ -27,7 +27,7 @@ use crate::hold::ApproveResult;
 use crate::passthrough::{still_held, PtApp};
 
 /// Classifier version recorded on every Autopilot decision audit line.
-pub const CLASSIFIER_VERSION: &str = "card_display_v1";
+pub const CLASSIFIER_VERSION: &str = "card_display_v2";
 
 /// Approver identifier recorded on Autopilot decisions.
 pub const APPROVER_AUTOPILOT: &str = "autopilot";
@@ -1229,6 +1229,114 @@ pending_window_secs = 10
         assert_eq!(
             classify_autopilot_risk("POST", "/graphql", None),
             RiskLevel::Red
+        );
+
+        // Aliased mutations classify by real schema field name (alias ignored).
+        assert_eq!(
+            classify_autopilot_risk(
+                "POST",
+                "/graphql",
+                Some(&gql(
+                    r#"mutation { x: addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#
+                )),
+            ),
+            RiskLevel::None
+        );
+        assert_eq!(
+            classify_autopilot_risk(
+                "POST",
+                "/graphql",
+                Some(&gql(
+                    r#"mutation { x: createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } }"#
+                )),
+            ),
+            RiskLevel::Orange
+        );
+
+        // Adversarial table: duplicate fragment names, non-string/non-null operationName,
+        // batched Orange+unknown and any+mergePullRequest, and nested duplicate JSON keys.
+        for (label, body) in [
+            (
+                "duplicate fragment names (both green)",
+                gql(r#"mutation { ...F } fragment F on Mutation { addComment(input:{subjectId:"id",body:"a"}) { clientMutationId } } fragment F on Mutation { addComment(input:{subjectId:"id",body:"b"}) { clientMutationId } }"#),
+            ),
+            (
+                "duplicate fragment names (green + red)",
+                gql(r#"mutation { ...F } fragment F on Mutation { addComment(input:{subjectId:"id",body:"a"}) { clientMutationId } } fragment F on Mutation { mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#),
+            ),
+            (
+                "operationName is number",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
+                    "operationName": 123
+                }))
+                .unwrap(),
+            ),
+            (
+                "operationName is boolean",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
+                    "operationName": true
+                }))
+                .unwrap(),
+            ),
+            (
+                "operationName is object",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
+                    "operationName": { "name": "Op" }
+                }))
+                .unwrap(),
+            ),
+            (
+                "operationName is array",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
+                    "operationName": ["Op"]
+                }))
+                .unwrap(),
+            ),
+            (
+                "batched Orange + unknown",
+                gql(r#"mutation { createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } unknownFutureMutation(input:{}) { clientMutationId } }"#),
+            ),
+            (
+                "batched Green + mergePullRequest",
+                gql(r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#),
+            ),
+            (
+                "batched Orange + mergePullRequest",
+                gql(r#"mutation { createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#),
+            ),
+            (
+                "batched Green + aliased mergePullRequest",
+                gql(r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } safeAlias: mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#),
+            ),
+            (
+                "nested duplicate JSON key in variables",
+                br#"{"query":"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }","variables":{"a":1,"a":2}}"#.to_vec(),
+            ),
+            (
+                "deeply nested duplicate JSON key",
+                br#"{"query":"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }","variables":{"input":{"x":1,"x":2}}}"#.to_vec(),
+            ),
+        ] {
+            assert_eq!(
+                classify_autopilot_risk("POST", "/graphql", Some(&body)),
+                RiskLevel::Red,
+                "expected Red for adversarial case: {label}"
+            );
+        }
+
+        // Null operationName on a single Green mutation remains valid (Green).
+        let null_op = serde_json::to_vec(&serde_json::json!({
+            "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
+            "operationName": null
+        }))
+        .unwrap();
+        assert_eq!(
+            classify_autopilot_risk("POST", "/graphql", Some(&null_op)),
+            RiskLevel::None
         );
     }
 
