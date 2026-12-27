@@ -5383,7 +5383,7 @@ async_hold_secs = 30
 identity = "muse-pilot"
 route = "github"
 methods = ["PUT", "POST", "DELETE"]
-path_patterns = ["/repos/*/*/pulls/*/merge", "/repos/*/*/merges", "/graphql", "/repos/*/*/issues", "/repos/*/*/issues/*"]
+path_patterns = ["/repos/*/*/pulls/*/merge", "/repos/*/*/merges", "/graphql", "/repos/*/*/issues", "/repos/*/*/issues/*", "/repos/*/*/issues/*/comments"]
 decision = "hold"
 "#
         );
@@ -5467,13 +5467,19 @@ decision = "hold"
                 "DELETE",
                 "/github/repos/org/repo/issues/7",
                 b"",
-                libnearpush::RiskLevel::Orange,
+                libnearpush::RiskLevel::Red,
             ),
             (
                 "POST",
                 "/github/repos/org/repo/issues",
                 br#"{"title":"New issue"}"#,
                 libnearpush::RiskLevel::Orange,
+            ),
+            (
+                "POST",
+                "/github/repos/org/repo/issues/1/comments",
+                br#"{"body":"hi"}"#,
+                libnearpush::RiskLevel::None,
             ),
         ];
 
