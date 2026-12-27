@@ -165,6 +165,24 @@ class AppLanguageTest {
                 "settings_status_unpaired"
             ).any { key -> enMap[key]!!.any { it in '\u4e00'..'\u9fff' } }
         )
+
+        // Drawer menu bilingual assertions (#326)
+        assertEquals("Menu", enMap["action_menu"])
+        assertEquals("選單", zhMap["action_menu"])
+        assertEquals("Close menu", enMap["action_close_menu"])
+        assertEquals("關閉選單", zhMap["action_close_menu"])
+        assertEquals("Cards", enMap["nav_cards"])
+        assertEquals("卡片", zhMap["nav_cards"])
+        assertEquals("History", enMap["nav_history"])
+        assertEquals("紀錄", zhMap["nav_history"])
+        assertEquals("Settings", enMap["nav_settings"])
+        assertEquals("設定", zhMap["nav_settings"])
+        assertEquals("Simulate Event", enMap["drawer_simulate_event"])
+        assertEquals("模擬事件", zhMap["drawer_simulate_event"])
+        assertEquals("Theme", enMap["drawer_theme"])
+        assertEquals("主題", zhMap["drawer_theme"])
+        assertEquals("Exit Demo", enMap["drawer_exit_demo"])
+        assertEquals("離開 Demo", zhMap["drawer_exit_demo"])
     }
 
     @Test

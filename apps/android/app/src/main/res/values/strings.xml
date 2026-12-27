@@ -145,4 +145,36 @@
     <string name="autopilot_status_unauthorized">Unauthorized (HTTP 401/403)</string>
     <string name="autopilot_status_not_configured">Control not configured (HTTP 503)</string>
     <string name="autopilot_status_network_error">Network or server error</string>
+
+    <!-- Drawer navigation (#326) -->
+    <string name="action_menu">Menu</string>
+    <string name="action_close_menu">Close menu</string>
+    <string name="action_clear">Clear</string>
+    <string name="nav_cards">Cards</string>
+    <string name="nav_history">History</string>
+    <string name="nav_settings">Settings</string>
+    <string name="nav_title_history">Decision History</string>
+    <string name="nav_title_history_demo">Demo · Decision History</string>
+    <string name="drawer_subtitle_live">Gate Client</string>
+    <string name="drawer_subtitle_demo">Offline Demo Mode</string>
+    <string name="drawer_simulate_event">Simulate Event</string>
+    <string name="drawer_theme">Theme</string>
+    <string name="drawer_exit_demo">Exit Demo</string>
+    <string name="toast_simulated_event">Simulated event added: %1$s</string>
+    <string name="toast_theme_updated">Theme: %1$s</string>
+
+    <!-- Decision history (#326) -->
+    <string name="history_empty_title">No decisions yet</string>
+    <string name="history_empty_desc">Approved or denied decisions from the card deck will appear here.</string>
+    <string name="history_section_demo">DEMO — Local decision history (never transmitted)</string>
+    <string name="history_section_live">Signed local decisions</string>
+    <string name="history_approve">Approve</string>
+    <string name="history_deny">Deny</string>
+    <string name="history_auth_biometric">Biometric verified</string>
+    <string name="history_auth_direct">Direct signature</string>
+    <string name="history_auth_method">Auth: %1$s</string>
+    <string name="history_time">Time: %1$s</string>
+    <string name="history_signature">Signature: %1$s</string>
+    <string name="history_cleared_demo">Cleared DEMO local decision history</string>
+    <string name="history_cleared_live">Cleared local decision history</string>
 </resources>
