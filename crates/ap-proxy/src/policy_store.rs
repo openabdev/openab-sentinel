@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use ap_core::config::{self, Config};
+use ap_core::config::{self, AutopilotMaxTier, Config};
 use ap_core::policy::Snapshot;
 
 /// The bytes of the policy file, or `None` when it cannot be read.
@@ -82,6 +82,31 @@ impl PolicyStore {
         loaded
     }
 
+    /// Updates the in-memory Autopilot `max_tier` immediately without rewriting the policy file.
+    ///
+    /// Bumps `policy_generation` so any in-flight `auto_approved_pending` task observes the
+    /// generation change and cancels cleanly. Returns `(from_tier, to_tier, new_generation)`, or
+    /// `None` if no valid policy is currently loaded.
+    pub(crate) fn set_autopilot_max_tier(
+        &self,
+        new_tier: AutopilotMaxTier,
+    ) -> Option<(AutopilotMaxTier, AutopilotMaxTier, u64)> {
+        // Ensure disk state is fresh first (clears stale snapshot if file disappeared/corrupted).
+        let _ = self.current()?;
+        let mut slot = self.slot.write().ok()?;
+        let cur = slot.as_ref()?;
+        let from_tier = cur.snap.autopilot_max_tier();
+        let next_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let next_snap = Arc::new(cur.snap.with_autopilot_max_tier(new_tier));
+        *slot = Some(Loaded {
+            source: Arc::clone(&cur.source),
+            generation: next_gen,
+            cfg: Arc::clone(&cur.cfg),
+            snap: next_snap,
+        });
+        Some((from_tier, new_tier, next_gen))
+    }
+
     fn drop_policy(&self) {
         if let Ok(mut slot) = self.slot.write() {
             *slot = None;
@@ -123,5 +148,46 @@ mod tests {
                 .evaluate_verdict("muse", "discord", "GET", "/api/v10/channels/1/messages")
         });
         assert_eq!(got, Some(Err(Code::PolicyDenied)));
+    }
+
+    #[test]
+    fn set_autopilot_max_tier_updates_in_memory_and_bumps_generation() {
+        let text = "version = 1\n[listen]\nproxy = \"127.0.0.1:8443\"\n[passthrough]\npublic_authority = \"gate.example.test\"\n[autopilot]\nmax_tier = \"off\"\n[[identity]]\nname = \"muse\"\ncaller_key_sha256 = \"1111111111111111111111111111111111111111111111111111111111111111\"\n[[route]]\nname = \"discord\"\nhost = \"discord.com\"\nmode = \"passthrough\"\n[[grant]]\nidentity = \"muse\"\nroute = \"discord\"\ndecision = \"hold\"\nmethods = [\"POST\"]\npath_patterns = [\"/api/v10/channels/*/messages\"]\nautopilot_tiers = [\"green\"]\n";
+        let cfg = load(text).expect("valid policy");
+        let path = std::env::temp_dir().join(format!(
+            "ap-policy-store-autopilot-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, text).expect("write policy");
+        let store = PolicyStore::new(path.clone(), cfg, text);
+
+        let before = store.current().expect("loaded");
+        assert_eq!(before.snap.autopilot_max_tier(), AutopilotMaxTier::Off);
+        assert_eq!(before.generation, 1);
+        assert_eq!(before.snap.autopilot_scope().len(), 1);
+        assert_eq!(before.snap.autopilot_scope()[0].tiers, vec!["green"]);
+
+        let (from, to, new_gen) = store
+            .set_autopilot_max_tier(AutopilotMaxTier::Green)
+            .expect("toggle off -> green");
+        assert_eq!(from, AutopilotMaxTier::Off);
+        assert_eq!(to, AutopilotMaxTier::Green);
+        assert_eq!(new_gen, 2);
+
+        let after = store.current().expect("loaded");
+        assert_eq!(after.snap.autopilot_max_tier(), AutopilotMaxTier::Green);
+        assert_eq!(after.generation, 2);
+
+        // Disk file was NOT modified.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        // Toggle back green -> off bumps generation again.
+        let (from2, to2, gen3) = store
+            .set_autopilot_max_tier(AutopilotMaxTier::Off)
+            .expect("toggle green -> off");
+        assert_eq!(from2, AutopilotMaxTier::Green);
+        assert_eq!(to2, AutopilotMaxTier::Off);
+        assert_eq!(gen3, 3);
+        let _ = std::fs::remove_file(&path);
     }
 }

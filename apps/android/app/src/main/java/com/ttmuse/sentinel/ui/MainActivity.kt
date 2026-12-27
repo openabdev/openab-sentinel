@@ -48,12 +48,14 @@ import com.ttmuse.sentinel.demo.DemoNotifier
 import com.ttmuse.sentinel.demo.DemoSession
 import com.ttmuse.sentinel.demo.SentinelSessionRouter
 import com.ttmuse.sentinel.model.AppIconChoice
+import com.ttmuse.sentinel.model.AutopilotMode
 import com.ttmuse.sentinel.model.BiometricPolicy
 import com.ttmuse.sentinel.model.DecisionKind
 import com.ttmuse.sentinel.model.EndpointProfile
 import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
+import com.ttmuse.sentinel.model.SignedAutopilotToggleRequest
 import com.ttmuse.sentinel.model.SignedDecisionRequest
 import com.ttmuse.sentinel.model.ThemeID
 import com.ttmuse.sentinel.net.EventFeedSocket
@@ -676,12 +678,123 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             listener = this,
             initialUnpairingEndpoints = unpairCoordinator.inFlightEndpoints,
             initialUnpairErrors = unpairCoordinator.errorsByEndpoint,
+            initialAutopilotState = AutopilotUiState(isLoading = !store.demoModeEnabled && store.getActiveProfile()?.isPaired == true),
             onDismiss = { dismissed ->
                 if (settingsDialogHandle === dismissed) {
                     settingsDialogHandle = null
                 }
             }
         )
+        if (!store.demoModeEnabled && store.getActiveProfile()?.isPaired == true) {
+            onRefreshAutopilot()
+        }
+    }
+
+    override fun onRefreshAutopilot() {
+        if (store.demoModeEnabled) return
+        val profile = store.getActiveProfile()
+        if (profile == null || !profile.isPaired) {
+            settingsDialogHandle?.updateAutopilotState(
+                AutopilotUiState(errorMessage = "Pair an endpoint first to inspect Autopilot status.")
+            )
+            return
+        }
+        val prev = settingsDialogHandle?.autopilotState ?: AutopilotUiState()
+        settingsDialogHandle?.updateAutopilotState(prev.copy(isLoading = true, errorMessage = null))
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { sessionRouter.activeGateClient().getAutopilotStatus(profile.endpoint) }
+            }
+            result.onSuccess { status ->
+                settingsDialogHandle?.updateAutopilotState(
+                    AutopilotUiState(status = status, isLoading = false, isUpdating = false)
+                )
+            }.onFailure { err ->
+                settingsDialogHandle?.updateAutopilotState(
+                    prev.copy(
+                        isLoading = false,
+                        isUpdating = false,
+                        errorMessage = "Failed to load Autopilot status: ${err.message}"
+                    )
+                )
+            }
+        }
+    }
+
+    override fun onToggleAutopilot(targetMode: AutopilotMode) {
+        if (store.demoModeEnabled) return
+        if (targetMode == AutopilotMode.ORANGE) {
+            settingsDialogHandle?.updateAutopilotState(
+                (settingsDialogHandle?.autopilotState ?: AutopilotUiState())
+                    .copy(errorMessage = "Orange mode is locked off (MVP lock).")
+            )
+            return
+        }
+        val profile = store.getActiveProfile()
+        if (profile == null || !profile.isPaired || profile.rpId == null || profile.deviceId == null || profile.keyId == null) {
+            settingsDialogHandle?.updateAutopilotState(
+                AutopilotUiState(errorMessage = "Pair an endpoint first to change Autopilot mode.")
+            )
+            return
+        }
+        val prev = settingsDialogHandle?.autopilotState ?: AutopilotUiState()
+        settingsDialogHandle?.updateAutopilotState(prev.copy(isUpdating = true, errorMessage = null))
+        scope.launch {
+            val auth = biometricGate.authorize(
+                policy = BiometricPolicy.ALL,
+                decision = DecisionKind.APPROVE,
+                risk = RiskLevel.ORANGE,
+                eventId = "Autopilot -> ${targetMode.displayLabel}"
+            )
+            if (auth !is BiometricGateResult.Allowed) {
+                val msg = if (auth is BiometricGateResult.Denied) auth.reason else "Biometric verification cancelled."
+                settingsDialogHandle?.updateAutopilotState(
+                    prev.copy(isUpdating = false, errorMessage = msg)
+                )
+                return@launch
+            }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val changeId = UUID.randomUUID().toString().lowercase()
+                    val signedAt = CanonicalPayloads.formatRfc3339UtcSeconds()
+                    val preimage = CanonicalPayloads.buildAutopilotPreimage(
+                        rpId = profile.rpId,
+                        deviceId = profile.deviceId,
+                        keyId = profile.keyId,
+                        changeId = changeId,
+                        mode = targetMode,
+                        signedAt = signedAt
+                    )
+                    val sigB64 = Base64.getEncoder().encodeToString(keyStoreForProfile(profile).sign(preimage))
+                    val req = SignedAutopilotToggleRequest(
+                        rpId = profile.rpId,
+                        deviceId = profile.deviceId,
+                        keyId = profile.keyId,
+                        changeId = changeId,
+                        mode = targetMode,
+                        signedAt = signedAt,
+                        signatureDerB64 = sigB64,
+                        ownerPresenceVerified = true
+                    )
+                    val activeGate = sessionRouter.activeGateClient()
+                    activeGate.setAutopilotMode(profile.endpoint, req)
+                    activeGate.getAutopilotStatus(profile.endpoint)
+                }
+            }
+            result.onSuccess { refreshed ->
+                settingsDialogHandle?.updateAutopilotState(
+                    AutopilotUiState(status = refreshed, isLoading = false, isUpdating = false)
+                )
+            }.onFailure { err ->
+                settingsDialogHandle?.updateAutopilotState(
+                    prev.copy(
+                        isLoading = false,
+                        isUpdating = false,
+                        errorMessage = "Autopilot switch failed: ${err.message}"
+                    )
+                )
+            }
+        }
     }
 
     // MARK: - SentinelBridgeDelegate

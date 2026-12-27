@@ -1,8 +1,10 @@
 package com.ttmuse.sentinel.net
 
+import com.ttmuse.sentinel.model.AutopilotStatusResponse
 import com.ttmuse.sentinel.model.DecisionOutcomeResponse
 import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
+import com.ttmuse.sentinel.model.SignedAutopilotToggleRequest
 import com.ttmuse.sentinel.model.SignedDecisionRequest
 import com.ttmuse.sentinel.model.WellKnownConfig
 import org.json.JSONArray
@@ -95,5 +97,28 @@ class GateClient(
             throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
         }
         return DecisionOutcomeResponse.fromJson(JSONObject(resp.body))
+    }
+
+    fun getAutopilotStatus(endpointRaw: String): AutopilotStatusResponse {
+        val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
+        val url = UrlNormalizer.buildUrl(baseUrl, "/api/v1/autopilot")
+        val resp = transport.get(url)
+        if (resp.code != 200) {
+            throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
+        }
+        return AutopilotStatusResponse.fromJson(JSONObject(resp.body))
+    }
+
+    fun setAutopilotMode(
+        endpointRaw: String,
+        request: SignedAutopilotToggleRequest
+    ): AutopilotStatusResponse {
+        val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
+        val url = UrlNormalizer.buildUrl(baseUrl, "/api/v1/autopilot")
+        val resp = transport.postJson(url, request.toJson().toString())
+        if (resp.code != 200) {
+            throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
+        }
+        return AutopilotStatusResponse.fromJson(JSONObject(resp.body))
     }
 }

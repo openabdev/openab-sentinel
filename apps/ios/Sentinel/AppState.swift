@@ -147,6 +147,10 @@ final class AppState: ObservableObject {
     /// forces a re-push and restores any swiped-off card back into view for retry.
     @Published private(set) var cardRenderRevision: Int = 0
     @Published var decisionHistory: [SignedDecision] = []
+    @Published var autopilotStatus: AutopilotStatusResponse?
+    @Published var autopilotIsLoading: Bool = false
+    @Published var autopilotIsUpdating: Bool = false
+    @Published var autopilotErrorMessage: String?
     @Published var identityStatus: IdentityLayerStatus = IdentityLayerStatus(
         deviceLayerTailnetConnected: false,
         deviceLayerEnrolledKey: false,
@@ -181,6 +185,77 @@ final class AppState: ObservableObject {
 
     func isEventKnownExpired(id: String) -> Bool {
         expiredEventIds.contains(id) || liveFeedState.isKnownExpired(eventId: id)
+    }
+
+    func refreshAutopilotStatus() async {
+        guard !isDemoMode else { return }
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, activeEnrollmentRecord != nil else {
+            autopilotErrorMessage = "請先配對 Sentinel endpoint 以讀取 Autopilot 狀態。"
+            return
+        }
+        autopilotIsLoading = true
+        autopilotErrorMessage = nil
+        defer { autopilotIsLoading = false }
+        do {
+            let status = try await gateClient.getAutopilotStatus(endpointRaw: trimmed)
+            autopilotStatus = status
+        } catch {
+            autopilotErrorMessage = "無法取得 Autopilot 狀態：\(error.localizedDescription)"
+        }
+    }
+
+    func toggleAutopilotMode(to targetMode: AutopilotMode) async {
+        guard !isDemoMode else { return }
+        if targetMode == .orange {
+            autopilotErrorMessage = "Orange 模式於 MVP 階段鎖定關閉。"
+            return
+        }
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let record = activeEnrollmentRecord, let keyId = record.keyId else {
+            autopilotErrorMessage = "請先配對裝置後再切換 Autopilot 模式。"
+            return
+        }
+        autopilotIsUpdating = true
+        autopilotErrorMessage = nil
+        defer { autopilotIsUpdating = false }
+        do {
+            guard let localSigner = signingService as? LocalAuthSigningService else {
+                throw SigningError.ownerPresenceDenied("Biometric signing service unavailable.")
+            }
+            let auth = try await localSigner.authenticateOwnerPresenceWithVerification(
+                reason: "確認機主在場以將 Autopilot 切換為 \(targetMode.displayLabel)"
+            )
+            guard auth.verified else {
+                throw SigningError.ownerPresenceDenied("切換 Autopilot 需要真實生物辨識驗證。")
+            }
+            let changeId = UUID().uuidString.lowercased()
+            let signedAt = DecisionCanonicalPayload.formatRFC3339UTCSeconds(nowProvider())
+            let preimage = try AutopilotCanonicalPayload.buildPreimage(
+                rpId: record.rpId,
+                deviceId: record.deviceId,
+                keyId: keyId,
+                changeId: changeId,
+                mode: targetMode,
+                signedAt: signedAt
+            )
+            let sigData = try keyStore.sign(preimage: preimage)
+            let req = SignedAutopilotToggleRequest(
+                rpId: record.rpId,
+                deviceId: record.deviceId,
+                keyId: keyId,
+                changeId: changeId,
+                mode: targetMode,
+                signedAt: signedAt,
+                signatureDerB64: sigData.base64EncodedString(),
+                ownerPresenceVerified: true
+            )
+            _ = try await gateClient.setAutopilotMode(req, endpointRaw: trimmed)
+            let refreshed = try await gateClient.getAutopilotStatus(endpointRaw: trimmed)
+            autopilotStatus = refreshed
+        } catch {
+            autopilotErrorMessage = "切換 Autopilot 失敗：\(error.localizedDescription)"
+        }
     }
     private(set) var eventSocket: EventFeedSocket?
     private var eventSocketEndpoint: String?

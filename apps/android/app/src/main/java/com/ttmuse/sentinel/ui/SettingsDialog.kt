@@ -20,6 +20,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.ttmuse.sentinel.crypto.DeviceKeyInfo
 import com.ttmuse.sentinel.demo.DemoEventGenerator
 import com.ttmuse.sentinel.model.AppIconChoice
+import com.ttmuse.sentinel.model.AutopilotMode
+import com.ttmuse.sentinel.model.AutopilotStatusResponse
 import com.ttmuse.sentinel.model.BiometricPolicy
 import com.ttmuse.sentinel.model.EndpointProfile
 import com.ttmuse.sentinel.model.ThemeID
@@ -279,6 +281,37 @@ internal class DemoControlsController(
     }
 }
 
+/**
+ * Immutable UI snapshot for the Autopilot section of [SettingsDialog] (#296).
+ * Pure Kotlin so JVM unit tests can verify formatting and state transitions.
+ */
+data class AutopilotUiState(
+    val status: AutopilotStatusResponse? = null,
+    val isLoading: Boolean = false,
+    val isUpdating: Boolean = false,
+    val errorMessage: String? = null
+) {
+    val isGreen: Boolean get() = status?.mode == AutopilotMode.GREEN
+
+    fun formatModeSummary(): String = when {
+        status != null -> "${status.mode.displayLabel} (gen ${status.policyGeneration})"
+        isLoading -> "Loading…"
+        else -> "Unavailable"
+    }
+
+    fun formatScopeSummary(): String {
+        val current = status ?: return "Connect to a paired endpoint to inspect live Autopilot scope."
+        if (current.activeScope.isEmpty()) {
+            return "No grants have autopilot_tiers enabled."
+        }
+        return current.activeScope.joinToString("\n") { scope ->
+            val methods = scope.methods.joinToString(",")
+            val paths = scope.paths.joinToString(", ")
+            "• ${scope.identity} → ${scope.route} [$methods] $paths"
+        }
+    }
+}
+
 object SettingsDialog {
     interface Listener {
         fun onDemoModeChanged(enabled: Boolean)
@@ -291,6 +324,8 @@ object SettingsDialog {
         fun onSelectProfile(endpoint: String)
         fun onUnpairProfile(endpoint: String)
         fun onResetDemo()
+        fun onRefreshAutopilot() {}
+        fun onToggleAutopilot(targetMode: AutopilotMode) {}
     }
 
     /**
@@ -299,17 +334,29 @@ object SettingsDialog {
      */
     class Handle internal constructor(
         private val renderProfileState: (SettingsProfileUiState) -> Unit,
+        private val renderAutopilotState: (AutopilotUiState) -> Unit,
         private val isShowingProvider: () -> Boolean,
         private val dismissAction: () -> Unit,
-        initialState: SettingsProfileUiState
+        initialState: SettingsProfileUiState,
+        initialAutopilotState: AutopilotUiState
     ) {
         var state: SettingsProfileUiState = initialState
+            private set
+
+        var autopilotState: AutopilotUiState = initialAutopilotState
             private set
 
         fun updateProfileState(next: SettingsProfileUiState) {
             state = next
             if (isShowingProvider()) {
                 renderProfileState(next)
+            }
+        }
+
+        fun updateAutopilotState(next: AutopilotUiState) {
+            autopilotState = next
+            if (isShowingProvider()) {
+                renderAutopilotState(next)
             }
         }
 
@@ -327,6 +374,7 @@ object SettingsDialog {
         listener: Listener,
         initialUnpairingEndpoints: Set<String> = emptySet(),
         initialUnpairErrors: Map<String, String> = emptyMap(),
+        initialAutopilotState: AutopilotUiState = AutopilotUiState(),
         onDismiss: (Handle) -> Unit = {}
     ): Handle {
         val density = context.resources.displayMetrics.density
@@ -506,6 +554,75 @@ object SettingsDialog {
         })
 
         root.addView(spacer(context, gap))
+        root.addView(sectionTitle(context, "Autopilot (#296)"))
+        val autopilotModeText = TextView(context).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor("#E5E7EB"))
+        }
+        root.addView(autopilotModeText)
+        val autopilotScopeText = TextView(context).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#9CA3AF"))
+            setPadding(0, 4, 0, 6)
+        }
+        root.addView(autopilotScopeText)
+        val autopilotErrorText = TextView(context).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#FCA5A5"))
+            visibility = View.GONE
+        }
+        root.addView(autopilotErrorText)
+        val autopilotActions = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val autopilotToggleBtn = Button(context).apply {
+            text = "Switch to Green"
+            setOnClickListener {
+                val target = if (autopilotModeText.tag == AutopilotMode.GREEN) {
+                    AutopilotMode.OFF
+                } else {
+                    AutopilotMode.GREEN
+                }
+                listener.onToggleAutopilot(target)
+            }
+        }
+        val autopilotRefreshBtn = Button(context).apply {
+            text = "Refresh"
+            setOnClickListener { listener.onRefreshAutopilot() }
+        }
+        autopilotActions.addView(autopilotToggleBtn)
+        autopilotActions.addView(autopilotRefreshBtn)
+        root.addView(autopilotActions)
+        root.addView(TextView(context).apply {
+            text = "Orange stays locked off (MVP lock). Red is always type-locked. Switching requires biometric confirmation."
+            textSize = 11f
+            setTextColor(Color.parseColor("#9CA3AF"))
+            setPadding(0, 2, 0, 4)
+        })
+
+        val renderAutopilotState: (AutopilotUiState) -> Unit = { ap ->
+            autopilotModeText.text = "Mode: ${ap.formatModeSummary()}"
+            autopilotModeText.tag = ap.status?.mode
+            autopilotScopeText.text = ap.formatScopeSummary()
+            autopilotToggleBtn.text = when {
+                ap.isUpdating -> "Updating…"
+                ap.isGreen -> "Switch to Off"
+                else -> "Switch to Green"
+            }
+            autopilotToggleBtn.isEnabled = !store.demoModeEnabled &&
+                ap.status != null &&
+                !ap.isLoading &&
+                !ap.isUpdating
+            autopilotRefreshBtn.isEnabled = !store.demoModeEnabled && !ap.isLoading && !ap.isUpdating
+            if (!ap.errorMessage.isNullOrBlank()) {
+                autopilotErrorText.text = ap.errorMessage
+                autopilotErrorText.visibility = View.VISIBLE
+            } else {
+                autopilotErrorText.visibility = View.GONE
+            }
+        }
+
+        root.addView(spacer(context, gap))
         root.addView(sectionTitle(context, "Keystore Diagnostics"))
         val diagView = TextView(context).apply {
             textSize = 12f
@@ -568,11 +685,14 @@ object SettingsDialog {
 
         handle = Handle(
             renderProfileState = renderProfileState,
+            renderAutopilotState = renderAutopilotState,
             isShowingProvider = { dialog.isShowing },
             dismissAction = { dialog.dismiss() },
-            initialState = initialState
+            initialState = initialState,
+            initialAutopilotState = initialAutopilotState
         )
         renderProfileState(initialState)
+        renderAutopilotState(initialAutopilotState)
 
         dialog.setOnDismissListener { onDismiss(handle) }
         dialog.show()

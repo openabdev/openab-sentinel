@@ -1247,3 +1247,204 @@ fn payload_is_cleared_after_expiry_and_omitted_from_get_and_list() {
     assert_eq!(item.payload, None);
     assert!(serde_json::to_value(item).unwrap().get("payload").is_none());
 }
+
+#[tokio::test]
+async fn autopilot_status_and_signed_toggle_contract() {
+    use libnearpush::{
+        canonical_autopilot_preimage, AutopilotControl, AutopilotGrantScope, AutopilotMode,
+        AutopilotStatusResponse, GateError, SignedAutopilotToggleRequest,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct FakeAutopilot {
+        mode: Mutex<AutopilotMode>,
+        generation: Mutex<u64>,
+        changes: Mutex<Vec<(String, String, String, String, u64)>>,
+    }
+
+    impl AutopilotControl for FakeAutopilot {
+        fn status(&self) -> Result<AutopilotStatusResponse, GateError> {
+            Ok(AutopilotStatusResponse {
+                mode: *self.mode.lock().unwrap(),
+                pending_window_secs: 15,
+                policy_generation: *self.generation.lock().unwrap(),
+                orange_locked: true,
+                active_scope: vec![AutopilotGrantScope {
+                    grant_id: "grant:0123456789abcdef".into(),
+                    identity: "muse".into(),
+                    route: "discord".into(),
+                    methods: vec!["POST".into()],
+                    paths: vec!["/api/v10/channels/*/messages".into()],
+                    tiers: vec!["green".into()],
+                }],
+            })
+        }
+
+        fn set_mode(
+            &self,
+            mode: AutopilotMode,
+            actor_tailnet_identity: &str,
+            device_id: &str,
+            change_id: &str,
+            _signed_at: &str,
+            _owner_presence_verified: bool,
+        ) -> Result<AutopilotStatusResponse, GateError> {
+            if mode == AutopilotMode::Orange {
+                return Err(GateError::autopilot_tier_locked("orange locked"));
+            }
+            let mut m = self.mode.lock().unwrap();
+            let from = m.as_str().to_string();
+            *m = mode;
+            let mut g = self.generation.lock().unwrap();
+            *g += 1;
+            self.changes.lock().unwrap().push((
+                actor_tailnet_identity.into(),
+                device_id.into(),
+                change_id.into(),
+                format!("{from}->{}", mode.as_str()),
+                *g,
+            ));
+            drop(m);
+            drop(g);
+            self.status()
+        }
+    }
+
+    let store = make_store();
+    let ctrl = Arc::new(FakeAutopilot {
+        mode: Mutex::new(AutopilotMode::Off),
+        generation: Mutex::new(1),
+        changes: Mutex::new(Vec::new()),
+    });
+    store.set_autopilot_control(ctrl.clone());
+    let key = TestKey::generate();
+    let peer = PeerIdentity::new(ALICE, None);
+    let app = make_app(store.clone(), Some(peer.clone()));
+    let unauth_app = make_app(store.clone(), None);
+
+    // Enroll Alice's device.
+    let (st, opts) = send_json(&app, "POST", "/api/v1/pairing/options", Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let challenge = opts["challenge"].as_str().unwrap().to_string();
+    let pre = canonical_pairing_preimage(RP_ID, ALICE, DEVICE_ID, KEY_ID, &challenge).unwrap();
+    let sig = key.sign_der_b64(pre.as_bytes());
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/pairing/complete",
+        Some(
+            serde_json::to_value(PairingCompleteRequest {
+                challenge,
+                device_id: DEVICE_ID.into(),
+                key_id: KEY_ID.into(),
+                public_key_x963_b64: key.pub_x963_b64.clone(),
+                challenge_signature_der_b64: sig,
+                passkey_credential_id: None,
+                apns_token: None,
+                apns_environment: None,
+                fcm_token: None,
+                simulated: false,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Unauthenticated GET and POST fail closed with 403.
+    let (st, _) = send_raw(&unauth_app, "GET", "/api/v1/autopilot", None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_raw(&unauth_app, "POST", "/api/v1/autopilot", None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // GET returns live status and scope.
+    let (st, body) = send_raw(&app, "GET", "/api/v1/autopilot", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["mode"], "off");
+    assert_eq!(body["orange_locked"], true);
+    assert_eq!(body["policy_generation"], 1);
+    assert_eq!(body["active_scope"][0]["route"], "discord");
+
+    let sign_toggle = |change_id: &str, mode: AutopilotMode, op_verified: bool| {
+        let signed_at = format_rfc3339(OffsetDateTime::now_utc());
+        let pre =
+            canonical_autopilot_preimage(RP_ID, DEVICE_ID, KEY_ID, change_id, mode, &signed_at)
+                .unwrap();
+        SignedAutopilotToggleRequest {
+            rp_id: RP_ID.into(),
+            device_id: DEVICE_ID.into(),
+            key_id: KEY_ID.into(),
+            change_id: change_id.into(),
+            mode,
+            signed_at,
+            signature_der_b64: key.sign_der_b64(pre.as_bytes()),
+            owner_presence_verified: op_verified,
+        }
+    };
+
+    // Reject orange (MVP lock).
+    let req_orange = sign_toggle("chg-orange", AutopilotMode::Orange, true);
+    let (st, err) = send_json(
+        &app,
+        "POST",
+        "/api/v1/autopilot",
+        Some(serde_json::to_value(&req_orange).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "autopilot_tier_locked");
+
+    // Reject non-biometric (owner_presence_verified = false).
+    let req_no_bio = sign_toggle("chg-nobio", AutopilotMode::Green, false);
+    let (st, err) = send_json(
+        &app,
+        "POST",
+        "/api/v1/autopilot",
+        Some(serde_json::to_value(&req_no_bio).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(err["error"]["code"], "owner_presence_required");
+
+    // Toggle off -> green succeeds immediately and audits transition.
+    let req_green = sign_toggle("chg-1", AutopilotMode::Green, true);
+    let (st, res) = send_json(
+        &app,
+        "POST",
+        "/api/v1/autopilot",
+        Some(serde_json::to_value(&req_green).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["mode"], "green");
+    assert_eq!(res["policy_generation"], 2);
+
+    // Idempotent replay returns same status without double-applying.
+    let (st, replay) = send_json(
+        &app,
+        "POST",
+        "/api/v1/autopilot",
+        Some(serde_json::to_value(&req_green).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(replay["policy_generation"], 2);
+
+    // Toggle green -> off succeeds and bumps generation again.
+    let req_off = sign_toggle("chg-2", AutopilotMode::Off, true);
+    let (st, res) = send_json(
+        &app,
+        "POST",
+        "/api/v1/autopilot",
+        Some(serde_json::to_value(&req_off).unwrap()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["mode"], "off");
+    assert_eq!(res["policy_generation"], 3);
+
+    let recorded = ctrl.changes.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].3, "off->green");
+    assert_eq!(recorded[1].3, "green->off");
+}

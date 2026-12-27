@@ -15,18 +15,18 @@ use tokio::sync::{broadcast, watch};
 
 use crate::apns::{validate_apns_environment, validate_apns_token};
 use crate::crypto::{
-    canonical_decision_preimage, canonical_pairing_preimage, canonical_passkey_register_preimage,
-    decode_x963_p256_public_key, format_rfc3339, parse_rfc3339, validate_signed_at,
-    verify_decision_signature,
+    canonical_autopilot_preimage, canonical_decision_preimage, canonical_pairing_preimage,
+    canonical_passkey_register_preimage, decode_x963_p256_public_key, format_rfc3339,
+    parse_rfc3339, validate_signed_at, verify_decision_signature,
 };
 use crate::error::GateError;
 use crate::fcm::validate_fcm_token;
 use crate::types::{
-    AuditRecord, DecisionKind, DecisionOutcome, DeviceProfile, EventStatus, GateEvent,
-    PairingCompleteRequest, PairingOptionsResponse, PasskeyAuthCompleteRequest,
-    PasskeyAuthOptionsResponse, PasskeyCredentialRecord, PasskeyRegisterCompleteRequest,
-    PasskeyRegisterOptionsResponse, PasskeySessionResponse, PublishEventInput,
-    SignedDecisionRequest, WellKnownConfig,
+    AuditRecord, AutopilotMode, AutopilotStatusResponse, DecisionKind, DecisionOutcome,
+    DeviceProfile, EventStatus, GateEvent, PairingCompleteRequest, PairingOptionsResponse,
+    PasskeyAuthCompleteRequest, PasskeyAuthOptionsResponse, PasskeyCredentialRecord,
+    PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsResponse, PasskeySessionResponse,
+    PublishEventInput, SignedAutopilotToggleRequest, SignedDecisionRequest, WellKnownConfig,
 };
 use crate::webauthn::{
     decode_b64_flexible, parse_attestation_object, parse_authenticator_data, sha256_hex,
@@ -38,6 +38,28 @@ pub const MAX_EVENTS: usize = 10_000;
 
 /// Maximum number of decision replay records retained in memory (FIFO eviction when exceeded).
 pub const MAX_DECISIONS: usize = 10_000;
+
+/// Maximum number of Autopilot mode-change replay records retained in memory.
+pub const MAX_AUTOPILOT_CHANGES: usize = 1024;
+
+/// Bridge allowing `libnearpush` HTTP handlers to read and mutate the live in-memory
+/// Autopilot policy mode owned by `ap-proxy` (`#296`).
+pub trait AutopilotControl: Send + Sync {
+    /// Returns the live Autopilot mode, pending window, policy generation, and active grant scope.
+    fn status(&self) -> Result<AutopilotStatusResponse, GateError>;
+
+    /// Switches the live Autopilot mode in memory, bumps `policy_generation`, and writes a
+    /// fail-closed audit record before returning the updated status.
+    fn set_mode(
+        &self,
+        mode: AutopilotMode,
+        actor_tailnet_identity: &str,
+        device_id: &str,
+        change_id: &str,
+        signed_at: &str,
+        owner_presence_verified: bool,
+    ) -> Result<AutopilotStatusResponse, GateError>;
+}
 
 /// Maximum number of audit log entries retained in memory (FIFO eviction when exceeded).
 pub const MAX_AUDIT_RECORDS: usize = 10_000;
@@ -722,6 +744,11 @@ struct RecordedDecision {
     outcome: DecisionOutcome,
 }
 
+struct RecordedAutopilotChange {
+    request: SignedAutopilotToggleRequest,
+    status: AutopilotStatusResponse,
+}
+
 struct StoreInner {
     rng: SystemRandom,
     next_cursor: u64,
@@ -732,6 +759,9 @@ struct StoreInner {
     event_cursors: HashMap<String, u64>,
     decisions: HashMap<String, RecordedDecision>,
     decision_order: VecDeque<String>,
+    autopilot_control: Option<Arc<dyn AutopilotControl>>,
+    autopilot_changes: HashMap<String, RecordedAutopilotChange>,
+    autopilot_change_order: VecDeque<String>,
     /// Active WebSocket connection count keyed by `device_id`.
     active_ws: HashMap<String, usize>,
     /// Revocation signal sender keyed by `device_id`.
@@ -872,6 +902,9 @@ impl GateStore {
             event_cursors: HashMap::new(),
             decisions: HashMap::new(),
             decision_order: VecDeque::new(),
+            autopilot_control: None,
+            autopilot_changes: HashMap::new(),
+            autopilot_change_order: VecDeque::new(),
             active_ws: HashMap::new(),
             revoke_tx,
             passkey_credentials,
@@ -2295,6 +2328,271 @@ impl GateStore {
         );
 
         Ok(outcome)
+    }
+
+    /// Attaches the live Autopilot policy controller (called by `ap-proxy` during startup wiring).
+    pub fn set_autopilot_control(&self, control: Arc<dyn AutopilotControl>) {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        guard.autopilot_control = Some(control);
+    }
+
+    /// Returns the live Autopilot mode and active grant scope (`GET /api/v1/autopilot`).
+    pub fn get_autopilot_status(&self) -> Result<AutopilotStatusResponse, GateError> {
+        let ctrl = {
+            let guard = self.inner.read().expect("store lock poisoned");
+            guard.autopilot_control.clone()
+        };
+        let Some(ctrl) = ctrl else {
+            return Err(GateError::service_unavailable(
+                "autopilot control is not configured on this server",
+            ));
+        };
+        ctrl.status()
+    }
+
+    /// Verifies and applies a signed, biometric-gated Autopilot mode change (`POST /api/v1/autopilot`).
+    ///
+    /// Fail-closed checks:
+    /// - Rejects `AutopilotMode::Orange` (locked off per MVP lock).
+    /// - Requires `owner_presence_verified == true`.
+    /// - Validates `rp_id`, canonical preimage, and `signed_at` freshness window.
+    /// - Verifies enrolled, non-revoked device owned by `tailnet_identity` and `key_id`.
+    /// - Verifies ECDSA-P256-SHA256 ASN.1 DER signature over `canonical_autopilot_preimage`.
+    /// - Enforces idempotent replay / conflict detection by `change_id`.
+    pub fn set_autopilot_mode(
+        &self,
+        req: &SignedAutopilotToggleRequest,
+        tailnet_identity: &str,
+        now: OffsetDateTime,
+    ) -> Result<AutopilotStatusResponse, GateError> {
+        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+
+        if req.mode == AutopilotMode::Orange {
+            self.record_audit(
+                now,
+                "autopilot_toggle",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                Some(&req.change_id),
+                "rejected",
+                Some("autopilot_tier_locked"),
+            );
+            return Err(GateError::autopilot_tier_locked(
+                "orange autopilot mode is locked off (MVP lock)",
+            ));
+        }
+
+        if !req.owner_presence_verified {
+            self.record_audit(
+                now,
+                "autopilot_toggle",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                Some(&req.change_id),
+                "rejected",
+                Some("owner_presence_required"),
+            );
+            return Err(GateError::owner_presence_required(
+                "biometric owner-presence verification is required to change autopilot mode",
+            ));
+        }
+
+        if req.rp_id != self.config.rp_id {
+            self.record_audit(
+                now,
+                "autopilot_toggle",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                Some(&req.change_id),
+                "rejected",
+                Some("rp_id_mismatch"),
+            );
+            return Err(GateError::rp_id_mismatch(format!(
+                "expected rp_id '{}', got '{}'",
+                self.config.rp_id, req.rp_id
+            )));
+        }
+
+        let preimage = canonical_autopilot_preimage(
+            &req.rp_id,
+            &req.device_id,
+            &req.key_id,
+            &req.change_id,
+            req.mode,
+            &req.signed_at,
+        )?;
+        validate_signed_at(&req.signed_at, now)?;
+
+        let ctrl = {
+            let mut guard = self.inner.write().expect("store lock poisoned");
+
+            let Some(device) = guard.devices.get(&req.device_id).cloned() else {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "autopilot_toggle",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    Some(&req.change_id),
+                    "rejected",
+                    Some("unenrolled_device"),
+                );
+                return Err(GateError::unenrolled_device(format!(
+                    "device '{}' is not enrolled",
+                    req.device_id
+                )));
+            };
+
+            if device.tailnet_identity != norm_id {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "autopilot_toggle",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    Some(&req.change_id),
+                    "rejected",
+                    Some("device_identity_mismatch"),
+                );
+                return Err(GateError::device_identity_mismatch(
+                    "authenticated peer does not own the signing device",
+                ));
+            }
+
+            if device.revoked {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "autopilot_toggle",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    Some(&req.change_id),
+                    "rejected",
+                    Some("device_revoked"),
+                );
+                return Err(GateError::device_revoked("signing device has been revoked"));
+            }
+
+            if device.key_id != req.key_id {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "autopilot_toggle",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    Some(&req.change_id),
+                    "rejected",
+                    Some("key_id_mismatch"),
+                );
+                return Err(GateError::key_id_mismatch(
+                    "key_id does not match enrolled device key",
+                ));
+            }
+
+            if let Err(err) = verify_decision_signature(
+                &device.public_key_x963_b64,
+                preimage.as_bytes(),
+                &req.signature_der_b64,
+            ) {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "autopilot_toggle",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    Some(&req.change_id),
+                    "rejected",
+                    Some(err.code),
+                );
+                return Err(err);
+            }
+
+            if let Some(prev) = guard.autopilot_changes.get(&req.change_id) {
+                if prev.request == *req {
+                    let replay = prev.status.clone();
+                    Self::push_audit(
+                        &mut guard,
+                        now,
+                        "autopilot_toggle",
+                        Some(&norm_id),
+                        Some(&req.device_id),
+                        None,
+                        Some(&req.change_id),
+                        "idempotent_replay",
+                        None,
+                    );
+                    return Ok(replay);
+                }
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "autopilot_toggle",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    Some(&req.change_id),
+                    "rejected",
+                    Some("replay_conflict"),
+                );
+                return Err(GateError::replay_conflict(format!(
+                    "change_id '{}' was already used with different request parameters",
+                    req.change_id
+                )));
+            }
+
+            let Some(ctrl) = guard.autopilot_control.clone() else {
+                return Err(GateError::service_unavailable(
+                    "autopilot control is not configured on this server",
+                ));
+            };
+            ctrl
+        };
+
+        let status = ctrl.set_mode(
+            req.mode,
+            &norm_id,
+            &req.device_id,
+            &req.change_id,
+            &req.signed_at,
+            req.owner_presence_verified,
+        )?;
+
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        while guard.autopilot_changes.len() >= MAX_AUTOPILOT_CHANGES {
+            if let Some(oldest) = guard.autopilot_change_order.pop_front() {
+                guard.autopilot_changes.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        guard.autopilot_change_order.push_back(req.change_id.clone());
+        guard.autopilot_changes.insert(
+            req.change_id.clone(),
+            RecordedAutopilotChange {
+                request: req.clone(),
+                status: status.clone(),
+            },
+        );
+        Self::push_audit(
+            &mut guard,
+            now,
+            "autopilot_toggle",
+            Some(&norm_id),
+            Some(&req.device_id),
+            None,
+            Some(&req.change_id),
+            req.mode.as_str(),
+            None,
+        );
+        Ok(status)
     }
 
     /// Issues a single-use 300s WebAuthn registration challenge for an active enrolled device.

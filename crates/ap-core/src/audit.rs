@@ -198,6 +198,34 @@ impl AutopilotDecisionRec {
     }
 }
 
+/// Audit record emitted when the owner switches the live Autopilot mode (`#296`).
+///
+/// Captures who (tailnet identity + paired device), when (`signed_at`), the transition
+/// (`from_mode -> to_mode`), and the resulting `policy_generation`. Never carries secrets,
+/// signatures, tokens, or request bodies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AutopilotModeChangeRec {
+    /// Always `"autopilot_mode_changed"`.
+    pub event: &'static str,
+    pub tailnet_identity: String,
+    pub device_id: String,
+    pub change_id: String,
+    pub signed_at: String,
+    pub from_mode: &'static str,
+    pub to_mode: &'static str,
+    pub policy_generation: u64,
+    pub owner_presence_verified: bool,
+}
+
+impl AutopilotModeChangeRec {
+    /// Serialize as one JSON line with a trailing newline.
+    pub fn to_json_line(&self) -> String {
+        let mut line = serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string());
+        line.push('\n');
+        line
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +436,41 @@ mod tests {
                 "policy_generation",
                 "request_id",
                 "scan_categories",
+            ]
+        );
+    }
+
+    #[test]
+    fn autopilot_mode_change_rec_json_keys_are_exact() {
+        let rec = AutopilotModeChangeRec {
+            event: "autopilot_mode_changed",
+            tailnet_identity: "owner.example.ts.net".into(),
+            device_id: "dev-1".into(),
+            change_id: "chg-1".into(),
+            signed_at: "2026-12-27T00:00:00Z".into(),
+            from_mode: "off",
+            to_mode: "green",
+            policy_generation: 2,
+            owner_presence_verified: true,
+        };
+        let line = rec.to_json_line();
+        assert!(line.ends_with('\n'));
+        assert_eq!(line.matches('\n').count(), 1);
+        let v: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "change_id",
+                "device_id",
+                "event",
+                "from_mode",
+                "owner_presence_verified",
+                "policy_generation",
+                "signed_at",
+                "tailnet_identity",
+                "to_mode",
             ]
         );
     }

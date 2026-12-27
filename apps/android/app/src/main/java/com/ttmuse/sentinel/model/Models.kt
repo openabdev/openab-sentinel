@@ -512,3 +512,95 @@ data class EndpointProfile(
         )
     }
 }
+
+enum class AutopilotMode(val wireValue: String, val displayLabel: String) {
+    OFF("off", "Off"),
+    GREEN("green", "Green"),
+    ORANGE("orange", "Orange (Locked)");
+
+    companion object {
+        fun fromWire(value: String): AutopilotMode =
+            entries.firstOrNull { it.wireValue == value.trim().lowercase() } ?: OFF
+    }
+}
+
+data class AutopilotGrantScope(
+    val grantId: String,
+    val identity: String,
+    val route: String,
+    val methods: List<String>,
+    val paths: List<String>,
+    val tiers: List<String>
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): AutopilotGrantScope = AutopilotGrantScope(
+            grantId = obj.getString("grant_id"),
+            identity = obj.getString("identity"),
+            route = obj.getString("route"),
+            methods = jsonStringList(obj.optJSONArray("methods")),
+            paths = jsonStringList(obj.optJSONArray("paths")),
+            tiers = jsonStringList(obj.optJSONArray("tiers"))
+        )
+
+        private fun jsonStringList(arr: JSONArray?): List<String> {
+            if (arr == null) return emptyList()
+            return buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i, "").trim()
+                    if (v.isNotEmpty()) add(v)
+                }
+            }
+        }
+    }
+}
+
+data class AutopilotStatusResponse(
+    val mode: AutopilotMode,
+    val pendingWindowSecs: Long,
+    val policyGeneration: Long,
+    val orangeLocked: Boolean,
+    val activeScope: List<AutopilotGrantScope>
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): AutopilotStatusResponse {
+            val scopeArr = obj.optJSONArray("active_scope")
+            val scope = if (scopeArr == null) {
+                emptyList()
+            } else {
+                buildList(scopeArr.length()) {
+                    for (i in 0 until scopeArr.length()) {
+                        scopeArr.optJSONObject(i)?.let { add(AutopilotGrantScope.fromJson(it)) }
+                    }
+                }
+            }
+            return AutopilotStatusResponse(
+                mode = AutopilotMode.fromWire(obj.getString("mode")),
+                pendingWindowSecs = obj.optLong("pending_window_secs", 15L),
+                policyGeneration = obj.optLong("policy_generation", 0L),
+                orangeLocked = obj.optBoolean("orange_locked", true),
+                activeScope = scope
+            )
+        }
+    }
+}
+
+data class SignedAutopilotToggleRequest(
+    val rpId: String,
+    val deviceId: String,
+    val keyId: String,
+    val changeId: String,
+    val mode: AutopilotMode,
+    val signedAt: String,
+    val signatureDerB64: String,
+    val ownerPresenceVerified: Boolean
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("rp_id", rpId)
+        .put("device_id", deviceId)
+        .put("key_id", keyId)
+        .put("change_id", changeId)
+        .put("mode", mode.wireValue)
+        .put("signed_at", signedAt)
+        .put("signature_der_b64", signatureDerB64)
+        .put("owner_presence_verified", ownerPresenceVerified)
+}

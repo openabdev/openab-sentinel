@@ -15,6 +15,7 @@ import java.time.format.DateTimeFormatter
 object CanonicalPayloads {
     const val DECISION_DOMAIN = "sentinel-gate-decision-v1"
     const val PAIRING_DOMAIN = "sentinel-gate-pairing-v1"
+    const val AUTOPILOT_DOMAIN = "sentinel-gate-autopilot-v1"
 
     private val RFC3339_SECONDS: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'").withZone(ZoneOffset.UTC)
@@ -101,6 +102,44 @@ object CanonicalPayloads {
             append(deviceId).append('\n')
             append(keyId).append('\n')
             append(challenge).append('\n')
+        }
+        return text.toByteArray(Charsets.UTF_8)
+    }
+
+    /**
+     * Canonical Autopilot mode toggle preimage matching `crates/libnearpush/src/crypto.rs`:
+     * ```
+     * sentinel-gate-autopilot-v1\n
+     * {rp_id}\n
+     * {device_id}\n
+     * {key_id}\n
+     * {change_id}\n
+     * {mode}\n
+     * {signed_at}\n
+     * ```
+     */
+    fun buildAutopilotPreimage(
+        rpId: String,
+        deviceId: String,
+        keyId: String,
+        changeId: String,
+        mode: com.ttmuse.sentinel.model.AutopilotMode,
+        signedAt: String
+    ): ByteArray {
+        validatePreimageField("rp_id", rpId)
+        validatePreimageField("device_id", deviceId)
+        validatePreimageField("key_id", keyId)
+        validatePreimageField("change_id", changeId)
+        validatePreimageField("signed_at", signedAt)
+
+        val text = buildString {
+            append(AUTOPILOT_DOMAIN).append('\n')
+            append(rpId).append('\n')
+            append(deviceId).append('\n')
+            append(keyId).append('\n')
+            append(changeId).append('\n')
+            append(mode.wireValue).append('\n')
+            append(signedAt).append('\n')
         }
         return text.toByteArray(Charsets.UTF_8)
     }

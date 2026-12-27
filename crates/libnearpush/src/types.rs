@@ -405,3 +405,66 @@ pub struct PasskeySessionResponse {
     pub device_id: String,
     pub rp_id: String,
 }
+
+/// Global Autopilot mode exposed to paired Settings clients (`#296`).
+///
+/// `Red` is type-excluded and never representable here. `Orange` stays locked off per MVP lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutopilotMode {
+    Off,
+    Green,
+    Orange,
+}
+
+impl AutopilotMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Green => "green",
+            Self::Orange => "orange",
+        }
+    }
+}
+
+/// Non-secret summary of a grant with `autopilot_tiers` enabled (`#296`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutopilotGrantScope {
+    pub grant_id: String,
+    pub identity: String,
+    pub route: String,
+    pub methods: Vec<String>,
+    pub paths: Vec<String>,
+    pub tiers: Vec<String>,
+}
+
+/// Response for `GET /api/v1/autopilot` and `POST /api/v1/autopilot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutopilotStatusResponse {
+    pub mode: AutopilotMode,
+    pub pending_window_secs: u64,
+    pub policy_generation: u64,
+    /// `true` while Orange remains locked off per MVP lock.
+    pub orange_locked: bool,
+    pub active_scope: Vec<AutopilotGrantScope>,
+}
+
+/// Signed request body for `POST /api/v1/autopilot` (`#296`).
+///
+/// Signed with the enrolled device P-256 key over `canonical_autopilot_preimage`
+/// (`sentinel-gate-autopilot-v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedAutopilotToggleRequest {
+    pub rp_id: String,
+    pub device_id: String,
+    pub key_id: String,
+    pub change_id: String,
+    pub mode: AutopilotMode,
+    /// RFC 3339 UTC timestamp with seconds precision (no fractional seconds, trailing `Z`).
+    pub signed_at: String,
+    /// Base64-encoded ECDSA-P256-SHA256 ASN.1 DER signature over `canonical_autopilot_preimage`.
+    pub signature_der_b64: String,
+    /// Must be `true` (client verified owner presence / biometric prompt before signing).
+    #[serde(default)]
+    pub owner_presence_verified: bool,
+}

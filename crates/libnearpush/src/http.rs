@@ -21,8 +21,8 @@ use crate::store::GateStore;
 use crate::types::{
     EventStatus, PairingCompleteRequest, PairingOptionsRequest, PairingOptionsResponse,
     PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest, PasskeyRegisterCompleteRequest,
-    PasskeyRegisterOptionsRequest, RevokeDeviceResponse, SignedDecisionRequest, UpdateApnsRequest,
-    UpdateFcmRequest,
+    PasskeyRegisterOptionsRequest, RevokeDeviceResponse, SignedAutopilotToggleRequest,
+    SignedDecisionRequest, UpdateApnsRequest, UpdateFcmRequest,
 };
 
 /// Maximum body size allowed on `POST /api/v1/pairing/complete` (16 KiB).
@@ -95,6 +95,10 @@ pub fn build_router(store: GateStore) -> Router {
         .route("/api/v1/events", get(list_events))
         .route("/api/v1/events/{event_id}", get(get_event))
         .route("/api/v1/decisions", post(submit_decision))
+        .route(
+            "/api/v1/autopilot",
+            get(get_autopilot_status).post(set_autopilot_mode),
+        )
         .with_state(store)
 }
 
@@ -585,4 +589,33 @@ async fn submit_decision(
     let req: SignedDecisionRequest = read_json_body(body, DEFAULT_JSON_MAX_BYTES).await?;
     let outcome = store.submit_decision(&req, &peer.tailnet_identity, OffsetDateTime::now_utc())?;
     Ok((StatusCode::OK, Json(outcome)))
+}
+
+async fn get_autopilot_status(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let bearer = extract_bearer_token(&headers);
+    let now = OffsetDateTime::now_utc();
+    let (_device_id, _session_hash) = store.check_peer_feed_access_with_session(
+        &peer.tailnet_identity,
+        bearer.as_deref(),
+        now,
+    )?;
+    let status = store.get_autopilot_status()?;
+    Ok((StatusCode::OK, Json(status)))
+}
+
+async fn set_autopilot_mode(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    body: Body,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let req: SignedAutopilotToggleRequest = read_json_body(body, DEFAULT_JSON_MAX_BYTES).await?;
+    let status =
+        store.set_autopilot_mode(&req, &peer.tailnet_identity, OffsetDateTime::now_utc())?;
+    Ok((StatusCode::OK, Json(status)))
 }

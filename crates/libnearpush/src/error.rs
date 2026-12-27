@@ -119,6 +119,22 @@ impl GateError {
         Self::new(StatusCode::UNAUTHORIZED, "counter_regression", message)
     }
 
+    pub fn owner_presence_required(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "owner_presence_required", message)
+    }
+
+    pub fn service_unavailable(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            message,
+        )
+    }
+
+    pub fn autopilot_tier_locked(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "autopilot_tier_locked", message)
+    }
+
     pub fn user_verification_required(message: impl Into<String>) -> Self {
         Self::new(
             StatusCode::UNAUTHORIZED,
