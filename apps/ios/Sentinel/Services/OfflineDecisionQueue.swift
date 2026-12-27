@@ -1,4 +1,7 @@
 import Foundation
+import os
+
+private let queueLogger = Logger(subsystem: "com.ttmuse.sentinel", category: "OfflineDecisionQueue")
 
 /// Simple Codable persistent stub queue for signed decisions awaiting delivery.
 /// Decisions are enqueued when offline or relay delivery fails; Sentinel remains fail-closed on expiry.
@@ -6,9 +9,14 @@ final class OfflineDecisionQueue {
     private let fileURL: URL
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
+    private let now: () -> Date
 
-    init(fileURL: URL = OfflineDecisionQueue.defaultFileURL()) {
+    init(
+        fileURL: URL = OfflineDecisionQueue.defaultFileURL(),
+        now: @escaping () -> Date = Date.init
+    ) {
         self.fileURL = fileURL
+        self.now = now
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         self.encoder = encoder
@@ -31,7 +39,12 @@ final class OfflineDecisionQueue {
             return []
         }
         let data = try Data(contentsOf: fileURL)
-        return try decoder.decode([SignedDecision].self, from: data)
+        do {
+            return try decoder.decode([SignedDecision].self, from: data)
+        } catch let decodeError as DecodingError {
+            try quarantineUnreadableFile(reason: decodeError)
+            return []
+        }
     }
 
     func enqueue(_ decision: SignedDecision) throws {
@@ -54,5 +67,42 @@ final class OfflineDecisionQueue {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let data = try encoder.encode(items)
         try data.write(to: fileURL, options: .atomic)
+    }
+
+    private func quarantineUnreadableFile(reason: Error) throws {
+        let fm = FileManager.default
+        let backupURL = makeQuarantineURL(fileManager: fm)
+        do {
+            try fm.moveItem(at: fileURL, to: backupURL)
+            queueLogger.warning(
+                "Quarantined unreadable offline decision queue to \(backupURL.lastPathComponent, privacy: .public): \(reason.localizedDescription, privacy: .public)"
+            )
+        } catch {
+            queueLogger.error(
+                "Failed to quarantine unreadable offline decision queue \(self.fileURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+            throw error
+        }
+    }
+
+    private func makeQuarantineURL(fileManager: FileManager) -> URL {
+        let directory = fileURL.deletingLastPathComponent()
+        let stem = fileURL.deletingPathExtension().lastPathComponent
+        let ext = fileURL.pathExtension.isEmpty ? "json" : fileURL.pathExtension
+        let timestamp = Self.formatQuarantineTimestamp(now())
+
+        let baseCandidate = directory.appendingPathComponent("\(stem).corrupt.\(timestamp).\(ext)")
+        if !fileManager.fileExists(atPath: baseCandidate.path) {
+            return baseCandidate
+        }
+        let suffix = String(UUID().uuidString.lowercased().prefix(8))
+        return directory.appendingPathComponent("\(stem).corrupt.\(timestamp)-\(suffix).\(ext)")
+    }
+
+    private static func formatQuarantineTimestamp(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withYear, .withMonth, .withDay, .withTime, .withTimeZone]
+        return formatter.string(from: date)
     }
 }
