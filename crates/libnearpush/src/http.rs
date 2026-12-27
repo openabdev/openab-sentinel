@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
@@ -412,6 +413,8 @@ async fn handle_ws(
     let (mut rx, backlog, _snapshot_max) =
         store.subscribe_and_snapshot(since, None, OffsetDateTime::now_utc());
     let mut last_sent_cursor = since.unwrap_or(0);
+    let mut sent_display_meta: HashMap<u64, (String, Option<String>, Option<String>)> =
+        HashMap::new();
 
     for event in backlog {
         if let Ok(json) = serde_json::to_string(&event) {
@@ -420,6 +423,16 @@ async fn handle_ws(
             }
             if event.cursor > last_sent_cursor {
                 last_sent_cursor = event.cursor;
+            }
+            if event.status == EventStatus::Pending {
+                sent_display_meta.insert(
+                    event.cursor,
+                    (
+                        event.title.clone(),
+                        event.visibility.clone(),
+                        event.github_login.clone(),
+                    ),
+                );
             }
         }
     }
@@ -498,14 +511,33 @@ async fn handle_ws(
                                 break;
                             }
                         }
-                        if event.cursor <= last_sent_cursor {
+                        if event.status != EventStatus::Pending {
+                            sent_display_meta.remove(&event.cursor);
+                        }
+                        let meta = (
+                            event.title.clone(),
+                            event.visibility.clone(),
+                            event.github_login.clone(),
+                        );
+                        let is_display_update = event.cursor <= last_sent_cursor
+                            && event.status == EventStatus::Pending
+                            && (!meta.0.is_empty() || meta.1.is_some() || meta.2.is_some())
+                            && sent_display_meta.get(&event.cursor) != Some(&meta);
+                        if event.cursor <= last_sent_cursor && !is_display_update {
                             continue;
                         }
                         if let Ok(json) = serde_json::to_string(&event) {
                             if socket.send(Message::Text(json.into())).await.is_err() {
                                 break;
                             }
-                            last_sent_cursor = event.cursor;
+                            if event.cursor > last_sent_cursor {
+                                last_sent_cursor = event.cursor;
+                            }
+                            if event.status == EventStatus::Pending {
+                                sent_display_meta.insert(event.cursor, meta);
+                            } else {
+                                sent_display_meta.remove(&event.cursor);
+                            }
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
