@@ -31,7 +31,8 @@ use libnearpush::{
     PublishEventInput, PublishedEvent, RiskLevel, ScanSummary,
 };
 use oab_tailnet_identity::{
-    is_identity_header_to_strip, BindingPolicy, SelfIdentity, WhoIs, WHOIS_TIMEOUT,
+    is_identity_header_to_strip, BindingPolicy, PreAuthAuditLimiter, SelfIdentity, WhoIs,
+    WHOIS_TIMEOUT,
 };
 use time::OffsetDateTime;
 use tokio::net::TcpListener;
@@ -348,16 +349,75 @@ impl libnearpush::AutopilotControl for PtAppAutopilotControl {
     }
 }
 
+/// Maximum byte length of `path` emitted in an `apns_enforce_reject` audit record before
+/// truncation (UTF-8 char-boundary safe, matching durable audit size bounds).
+const APNS_AUDIT_PATH_MAX_BYTES: usize = 256;
+/// Explicit marker appended when an `apns_enforce_reject` audit `path` exceeds
+/// [`APNS_AUDIT_PATH_MAX_BYTES`].
+const APNS_AUDIT_PATH_TRUNCATED_SUFFIX: &str = "...(truncated)";
+
+/// Secret-free reason category describing why a dynamic [`BindingPolicy`] source failed closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyUnavailableReason {
+    /// `policy.toml` could not be read or validated on reload.
+    PolicyLoadFailed,
+    /// `[direct_bind]` section is absent from the loaded policy.
+    DirectBindMissing,
+    /// `[direct_bind]` is present with `enabled = false`.
+    DirectBindDisabled,
+    /// Both `require_users` and `require_tags` are empty (before bound-tag filtering), or a
+    /// non-empty allowlist field normalized to empty (`BindingPolicy::has_invalid_binding()`).
+    AllowlistEmpty,
+    /// `require_users` is empty and all configured `require_tags` were stripped by
+    /// `require_tag_nodes` bindings.
+    ///
+    /// Precedence: when `raw_policy.has_invalid_binding()` is `true`, the resolver classifies the
+    /// policy as [`Self::AllowlistEmpty`] instead of this variant (frozen 6-variant taxonomy).
+    AllTagsFilteredByBindings,
+    /// A legacy [`BindingPolicySource`] returned `None` without a sub-reason.
+    Unavailable,
+}
+
+impl PolicyUnavailableReason {
+    /// Stable, secret-free string emitted in audit records.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PolicyLoadFailed => "policy_load_failed",
+            Self::DirectBindMissing => "direct_bind_missing",
+            Self::DirectBindDisabled => "direct_bind_disabled",
+            Self::AllowlistEmpty => "allowlist_empty",
+            Self::AllTagsFilteredByBindings => "all_tags_filtered_by_bindings",
+            Self::Unavailable => "policy_unavailable",
+        }
+    }
+}
+
+/// Dynamic resolver returning either the active [`BindingPolicy`] or a secret-free
+/// [`PolicyUnavailableReason`] explaining why it failed closed.
+pub type BindingPolicyResultSource =
+    Arc<dyn Fn() -> Result<BindingPolicy, PolicyUnavailableReason> + Send + Sync>;
+
+/// Sink callback receiving one JSONL audit line per APNs enforce rejection.
+pub type ApnsEnforceAuditSink = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Dependencies for the `oab-tailnet-identity` `WhoIs` `Enforce` middleware wrapping the mounted
 /// `ApnsDaemonState::router()`.
 #[derive(Clone)]
 pub struct ApnsWhoIsEnforce {
     pub whois: Arc<WhoIs>,
     pub policy: BindingPolicySource,
+    /// Optional structured policy resolver carrying [`PolicyUnavailableReason`] on failure.
+    pub policy_result: Option<BindingPolicyResultSource>,
     pub self_id: Option<SelfIdentity>,
     /// Upper bound on each blocking WhoIs lookup; defaults to
     /// `WHOIS_TIMEOUT + WHOIS_ASYNC_MARGIN` via [`ApnsWhoIsEnforce::new`].
     pub whois_timeout: Duration,
+    /// Optional audit sink for APNs enforce rejections. When `None`, rejections are logged to
+    /// stderr as a single JSON line.
+    pub audit: Option<ApnsEnforceAuditSink>,
+    /// Per-peer rate limiter shared across requests (`burst = 10`, `window = 60s`,
+    /// `peers_cap = 1024`) to prevent rejection-audit flooding.
+    pub audit_limiter: Arc<PreAuthAuditLimiter>,
 }
 
 impl ApnsWhoIsEnforce {
@@ -377,9 +437,125 @@ impl ApnsWhoIsEnforce {
         Self {
             whois,
             policy,
+            policy_result: None,
             self_id,
             whois_timeout: WHOIS_TIMEOUT.saturating_add(WHOIS_ASYNC_MARGIN),
+            audit: None,
+            audit_limiter: Arc::new(PreAuthAuditLimiter::new()),
         }
+    }
+
+    /// Creates an enforcer backed by a [`BindingPolicyResultSource`] so policy-unavailable
+    /// rejections record the specific [`PolicyUnavailableReason`] without exposing config contents.
+    pub fn with_policy_result_source(
+        whois: Arc<WhoIs>,
+        policy_result: BindingPolicyResultSource,
+        self_id: Option<SelfIdentity>,
+    ) -> Self {
+        let fallback_src = Arc::clone(&policy_result);
+        Self {
+            whois,
+            policy: Arc::new(move || (fallback_src)().ok()),
+            policy_result: Some(policy_result),
+            self_id,
+            whois_timeout: WHOIS_TIMEOUT.saturating_add(WHOIS_ASYNC_MARGIN),
+            audit: None,
+            audit_limiter: Arc::new(PreAuthAuditLimiter::new()),
+        }
+    }
+
+    /// Attaches a sink receiving one secret-free JSON line for every APNs enforce rejection.
+    pub fn with_audit_sink(mut self, audit: ApnsEnforceAuditSink) -> Self {
+        self.audit = Some(audit);
+        self
+    }
+
+    fn current_policy(&self) -> Result<BindingPolicy, PolicyUnavailableReason> {
+        if let Some(ref src) = self.policy_result {
+            (src)()
+        } else {
+            (self.policy)().ok_or(PolicyUnavailableReason::Unavailable)
+        }
+    }
+}
+
+/// Strip query/fragment and cap `path` to [`APNS_AUDIT_PATH_MAX_BYTES`] bytes (on a UTF-8 char
+/// boundary) with an explicit truncation marker.
+fn bounded_audit_path(raw_path: &str) -> String {
+    let clean = ap_core::audit::path_only(raw_path);
+    if clean.len() <= APNS_AUDIT_PATH_MAX_BYTES {
+        return clean;
+    }
+    let mut end = APNS_AUDIT_PATH_MAX_BYTES;
+    while end > 0 && !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + APNS_AUDIT_PATH_TRUNCATED_SUFFIX.len());
+    out.push_str(&clean[..end]);
+    out.push_str(APNS_AUDIT_PATH_TRUNCATED_SUFFIX);
+    out
+}
+
+/// Emit one secret-free JSONL audit record for an APNs enforce rejection, rate-limited per peer IP.
+fn emit_enforce_reject(
+    audit: Option<&ApnsEnforceAuditSink>,
+    limiter: &PreAuthAuditLimiter,
+    method: &http::Method,
+    raw_path: &str,
+    peer_ip: Option<std::net::IpAddr>,
+    reason: &str,
+) {
+    let key_ip = peer_ip.unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    if !limiter.allow(key_ip) {
+        return;
+    }
+    let line = serde_json::json!({
+        "event": "apns_enforce_reject",
+        "decision": "deny",
+        "code": "untrusted_peer",
+        "status": 403,
+        "method": method.as_str(),
+        "path": bounded_audit_path(raw_path),
+        "peer_ip": peer_ip.map(|ip| ip.to_string()),
+        "reason": reason,
+    })
+    .to_string();
+    match audit {
+        Some(sink) => sink(&line),
+        None => eprintln!("{line}"),
+    }
+}
+
+/// Map a `verify_whois_enforce` error message to a bounded, secret-free reason category.
+///
+/// `whois_override_reason` (`"whois_timeout"` or `"whois_task_error"`) is only applied when the
+/// verify reason is `"no-whois"`, so higher-precedence rejections like
+/// `"self-identity-unavailable"` or `"self-peer"` are never masked.
+fn classify_verify_rejection(
+    message: &str,
+    whois_override_reason: Option<&'static str>,
+) -> &'static str {
+    let base = if let Some(raw) = message.strip_prefix("tailnet WhoIs Enforce rejected peer: ") {
+        match raw.trim() {
+            "self-peer" => "self-peer",
+            "self-identity-unavailable" => "self-identity-unavailable",
+            "invalid-binding" => "invalid-binding",
+            "no-whois" => "no-whois",
+            "tagged-node-no-user" => "tagged-node-no-user",
+            "binding-not-matched" => "binding-not-matched",
+            _ => "policy-rejected",
+        }
+    } else if message.contains("missing tailnet WhoIs identity") {
+        "no-whois"
+    } else if message.contains("no login or node name") {
+        "missing_peer_identity"
+    } else {
+        "policy-rejected"
+    };
+    if base == "no-whois" {
+        whois_override_reason.unwrap_or(base)
+    } else {
+        base
     }
 }
 
@@ -419,8 +595,19 @@ async fn whois_enforce_middleware(
     // Never trust a pre-existing PeerIdentity extension from any outer layer.
     req.extensions_mut().remove::<PeerIdentity>();
 
+    let method = req.method().clone();
+    let raw_path = req.uri().path().to_string();
+
     let Some(ConnectInfo(peer_addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>().copied()
     else {
+        emit_enforce_reject(
+            enforce.audit.as_ref(),
+            &enforce.audit_limiter,
+            &method,
+            &raw_path,
+            None,
+            "missing_peer_addr",
+        );
         return GateError::untrusted_peer("missing peer socket address").into_response();
     };
     let peer_ip = peer_addr.ip();
@@ -431,13 +618,28 @@ async fn whois_enforce_middleware(
         tokio::task::spawn_blocking(move || whois.lookup(peer_ip)),
     )
     .await;
-    let whois_peer = match lookup_res {
-        Ok(Ok(p)) => p,
-        _ => None,
+    // Note: `whois_task_error` only catches `tokio::task::JoinError` (blocking task panic/cancel).
+    // CLI lookup failures return `Ok(Ok(None))` and fall into `"no-whois"`.
+    let (whois_peer, whois_override_reason) = match lookup_res {
+        Ok(Ok(p)) => (p, None),
+        Ok(Err(_)) => (None, Some("whois_task_error")),
+        Err(_) => (None, Some("whois_timeout")),
     };
 
-    let Some(policy) = (enforce.policy)() else {
-        return GateError::untrusted_peer("binding policy unavailable or disabled").into_response();
+    let policy = match enforce.current_policy() {
+        Ok(p) => p,
+        Err(reason) => {
+            emit_enforce_reject(
+                enforce.audit.as_ref(),
+                &enforce.audit_limiter,
+                &method,
+                &raw_path,
+                Some(peer_ip),
+                reason.as_str(),
+            );
+            return GateError::untrusted_peer("binding policy unavailable or disabled")
+                .into_response();
+        }
     };
     match verify_whois_enforce(
         peer_ip,
@@ -449,7 +651,18 @@ async fn whois_enforce_middleware(
             req.extensions_mut().insert(identity);
             next.run(req).await
         }
-        Err(err) => err.into_response(),
+        Err(err) => {
+            let reason = classify_verify_rejection(&err.message, whois_override_reason);
+            emit_enforce_reject(
+                enforce.audit.as_ref(),
+                &enforce.audit_limiter,
+                &method,
+                &raw_path,
+                Some(peer_ip),
+                reason,
+            );
+            err.into_response()
+        }
     }
 }
 
@@ -3954,5 +4167,446 @@ paths = ["/api/"]
         assert!(app.audit.failures() >= 1);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn whois_enforce_middleware_emits_secret_free_audit_records_on_rejections() {
+        use axum::body::Body;
+        use oab_tailnet_identity::{
+            BindingPolicy, CliFn, SelfIdentity, WhoIs, WhoIsConfig, WhoIsMode,
+        };
+        use tower::ServiceExt;
+
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let apns_state = ApnsDaemonState::disabled(store);
+
+        let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let lines_sink = Arc::clone(&lines);
+        let audit_sink: super::ApnsEnforceAuditSink =
+            Arc::new(move |line: &str| lines_sink.lock().unwrap().push(line.to_string()));
+
+        let bob_whois = json!({
+            "Node": { "Name": "bob-iphone.tailnet.ts.net.", "StableID": "node-bob" },
+            "UserProfile": { "LoginName": BOB }
+        })
+        .to_string();
+        let cli: Arc<CliFn> = Arc::new(move |_args, _timeout| Ok(bob_whois.clone()));
+        let whois = Arc::new(WhoIs::with_config(
+            cli,
+            WhoIsConfig {
+                positive_ttl: Duration::ZERO,
+                negative_ttl: Duration::ZERO,
+                ..WhoIsConfig::default()
+            },
+        ));
+        let self_id = Some(SelfIdentity {
+            ips: vec!["100.64.0.99".parse().unwrap()],
+            node_id: Some("node-self-proxy".to_string()),
+        });
+
+        // 1. Missing ConnectInfo -> missing_peer_addr, query string secret never logged.
+        let enforce = super::ApnsWhoIsEnforce::new(
+            Arc::clone(&whois),
+            BindingPolicy::new(
+                WhoIsMode::Enforce,
+                true,
+                [ALICE],
+                std::iter::empty::<&str>(),
+            ),
+            self_id.clone(),
+        )
+        .with_audit_sink(Arc::clone(&audit_sink));
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/pairing/options?token=SECRET_TOKEN_123")
+            .header("x-apns-token", "SECRET_HEADER_456")
+            .body(Body::empty())
+            .unwrap();
+        let resp = apns_state
+            .router_with_whois_enforce(enforce)
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+
+        // 2. Distinguishable PolicyUnavailableReason values emit distinct reason strings
+        //    and keep client response generic.
+        for reason in [
+            super::PolicyUnavailableReason::PolicyLoadFailed,
+            super::PolicyUnavailableReason::DirectBindMissing,
+            super::PolicyUnavailableReason::DirectBindDisabled,
+            super::PolicyUnavailableReason::AllowlistEmpty,
+            super::PolicyUnavailableReason::AllTagsFilteredByBindings,
+        ] {
+            let enforce = super::ApnsWhoIsEnforce::with_policy_result_source(
+                Arc::clone(&whois),
+                Arc::new(move || Err(reason)),
+                self_id.clone(),
+            )
+            .with_audit_sink(Arc::clone(&audit_sink));
+            let mut req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/v1/pairing/options?apns=SECRET_TOKEN_789")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+                    "100.64.0.2:41234".parse().unwrap(),
+                ));
+            let resp = apns_state
+                .router_with_whois_enforce(enforce)
+                .oneshot(req)
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+        }
+
+        // 3. Policy check fails with binding-not-matched without leaking allowlist user.
+        let enforce = super::ApnsWhoIsEnforce::new(
+            Arc::clone(&whois),
+            BindingPolicy::new(
+                WhoIsMode::Enforce,
+                true,
+                [ALICE],
+                std::iter::empty::<&str>(),
+            ),
+            self_id,
+        )
+        .with_audit_sink(Arc::clone(&audit_sink));
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/pairing/options")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+                "100.64.0.3:41235".parse().unwrap(),
+            ));
+        let resp = apns_state
+            .router_with_whois_enforce(enforce)
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+
+        let captured = lines.lock().unwrap().clone();
+        assert_eq!(captured.len(), 7);
+        let reasons: Vec<String> = captured
+            .iter()
+            .map(|line| {
+                let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(v["event"], "apns_enforce_reject");
+                assert_eq!(v["decision"], "deny");
+                assert_eq!(v["code"], "untrusted_peer");
+                assert_eq!(v["status"], 403);
+                assert_eq!(v["path"], "/api/v1/pairing/options");
+                assert!(!line.contains("SECRET_TOKEN_123"));
+                assert!(!line.contains("SECRET_HEADER_456"));
+                assert!(!line.contains("SECRET_TOKEN_789"));
+                assert!(!line.contains(ALICE));
+                v["reason"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                "missing_peer_addr",
+                "policy_load_failed",
+                "direct_bind_missing",
+                "direct_bind_disabled",
+                "allowlist_empty",
+                "all_tags_filtered_by_bindings",
+                "binding-not-matched",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn whois_enforce_middleware_truncates_path_and_rate_limits_audit() {
+        use axum::body::Body;
+        use oab_tailnet_identity::{
+            BindingPolicy, CliFn, SelfIdentity, WhoIs, WhoIsConfig, WhoIsMode, PREAUTH_AUDIT_BURST,
+        };
+        use tower::ServiceExt;
+
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let apns_state = ApnsDaemonState::disabled(store);
+
+        let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let lines_sink = Arc::clone(&lines);
+        let audit_sink: super::ApnsEnforceAuditSink =
+            Arc::new(move |line: &str| lines_sink.lock().unwrap().push(line.to_string()));
+
+        let bob_whois = json!({
+            "Node": { "Name": "bob-iphone.tailnet.ts.net.", "StableID": "node-bob" },
+            "UserProfile": { "LoginName": BOB }
+        })
+        .to_string();
+        let cli: Arc<CliFn> = Arc::new(move |_args, _timeout| Ok(bob_whois.clone()));
+        let whois = Arc::new(WhoIs::with_config(
+            cli,
+            WhoIsConfig {
+                positive_ttl: Duration::ZERO,
+                negative_ttl: Duration::ZERO,
+                ..WhoIsConfig::default()
+            },
+        ));
+        let self_id = Some(SelfIdentity {
+            ips: vec!["100.64.0.99".parse().unwrap()],
+            node_id: Some("node-self-proxy".to_string()),
+        });
+
+        // 1a. Direct emit_enforce_reject with ~300 KiB path + secret query -> single valid JSONL
+        //     line, truncated to <= 256B + marker (http::Uri rejects >~64 KiB before middleware).
+        let big_path = format!("/api/v1/{}?token=SECRET_BIG_QUERY", "a".repeat(300 * 1024));
+        let test_limiter = oab_tailnet_identity::PreAuthAuditLimiter::new();
+        super::emit_enforce_reject(
+            Some(&audit_sink),
+            &test_limiter,
+            &axum::http::Method::POST,
+            &big_path,
+            Some("100.64.0.39".parse().unwrap()),
+            "binding-not-matched",
+        );
+        {
+            let captured = lines.lock().unwrap().clone();
+            assert_eq!(captured.len(), 1);
+            assert!(!captured[0].contains('\n'));
+            assert!(!captured[0].contains("SECRET_BIG_QUERY"));
+            let v: serde_json::Value = serde_json::from_str(&captured[0]).unwrap();
+            let logged_path = v["path"].as_str().unwrap();
+            assert!(
+                logged_path.ends_with(super::APNS_AUDIT_PATH_TRUNCATED_SUFFIX),
+                "expected truncation suffix, got {logged_path}"
+            );
+            assert!(
+                logged_path.len()
+                    <= super::APNS_AUDIT_PATH_MAX_BYTES
+                        + super::APNS_AUDIT_PATH_TRUNCATED_SUFFIX.len(),
+                "logged path exceeded cap: {}",
+                logged_path.len()
+            );
+        }
+        lines.lock().unwrap().clear();
+
+        // 1b. End-to-end middleware with oversized valid URI (4 KiB) + secret query -> truncated.
+        let enforce = super::ApnsWhoIsEnforce::new(
+            Arc::clone(&whois),
+            BindingPolicy::new(
+                WhoIsMode::Enforce,
+                true,
+                [ALICE],
+                std::iter::empty::<&str>(),
+            ),
+            self_id.clone(),
+        )
+        .with_audit_sink(Arc::clone(&audit_sink));
+        let over_cap_path = format!("/api/v1/{}", "b".repeat(4096));
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("{over_cap_path}?token=SECRET_BIG_QUERY"))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+                "100.64.0.40:50000".parse().unwrap(),
+            ));
+        let resp = apns_state
+            .router_with_whois_enforce(enforce)
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+        let captured = lines.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1);
+        assert!(!captured[0].contains('\n'));
+        assert!(!captured[0].contains("SECRET_BIG_QUERY"));
+        let v: serde_json::Value = serde_json::from_str(&captured[0]).unwrap();
+        let logged_path = v["path"].as_str().unwrap();
+        assert!(
+            logged_path.ends_with(super::APNS_AUDIT_PATH_TRUNCATED_SUFFIX),
+            "expected truncation suffix, got {logged_path}"
+        );
+        assert!(
+            logged_path.len()
+                <= super::APNS_AUDIT_PATH_MAX_BYTES + super::APNS_AUDIT_PATH_TRUNCATED_SUFFIX.len(),
+            "logged path exceeded cap: {}",
+            logged_path.len()
+        );
+
+        // 2. PREAUTH_AUDIT_BURST + 5 rejections from one peer_ip -> emitted count == BURST (10).
+        lines.lock().unwrap().clear();
+        let enforce = super::ApnsWhoIsEnforce::new(
+            Arc::clone(&whois),
+            BindingPolicy::new(
+                WhoIsMode::Enforce,
+                true,
+                [ALICE],
+                std::iter::empty::<&str>(),
+            ),
+            self_id,
+        )
+        .with_audit_sink(Arc::clone(&audit_sink));
+        let router = apns_state.router_with_whois_enforce(enforce);
+        for _ in 0..(PREAUTH_AUDIT_BURST + 5) {
+            let mut req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/v1/pairing/options")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+                    "100.64.0.50:50001".parse().unwrap(),
+                ));
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+        }
+        assert_eq!(lines.lock().unwrap().len(), PREAUTH_AUDIT_BURST as usize);
+    }
+
+    #[tokio::test]
+    async fn whois_enforce_middleware_timeout_does_not_mask_self_identity_unavailable() {
+        use axum::body::Body;
+        use oab_tailnet_identity::{BindingPolicy, CliFn, SelfIdentity, WhoIs, WhoIsMode};
+        use tower::ServiceExt;
+
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let apns_state = ApnsDaemonState::disabled(store);
+
+        let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let lines_sink = Arc::clone(&lines);
+        let audit_sink: super::ApnsEnforceAuditSink =
+            Arc::new(move |line: &str| lines_sink.lock().unwrap().push(line.to_string()));
+
+        // Hanging WhoIs CLI triggers whois_timeout.
+        let slow_cli: Arc<CliFn> = Arc::new(|_args, _timeout| {
+            std::thread::sleep(Duration::from_millis(200));
+            Err("timed out".to_string())
+        });
+        let whois = Arc::new(WhoIs::new(slow_cli));
+
+        // 1. Timeout + self_id: None -> self-identity-unavailable (NOT whois_timeout).
+        let mut enforce_no_self = super::ApnsWhoIsEnforce::new(
+            Arc::clone(&whois),
+            BindingPolicy::new(
+                WhoIsMode::Enforce,
+                true,
+                [ALICE],
+                std::iter::empty::<&str>(),
+            ),
+            None,
+        )
+        .with_audit_sink(Arc::clone(&audit_sink));
+        enforce_no_self.whois_timeout = Duration::from_millis(20);
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/pairing/options")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+                "100.64.0.60:50002".parse().unwrap(),
+            ));
+        let resp = apns_state
+            .router_with_whois_enforce(enforce_no_self)
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+
+        // 2. Timeout + self_id: Some(...) -> whois_timeout.
+        let mut enforce_with_self = super::ApnsWhoIsEnforce::new(
+            Arc::clone(&whois),
+            BindingPolicy::new(
+                WhoIsMode::Enforce,
+                true,
+                [ALICE],
+                std::iter::empty::<&str>(),
+            ),
+            Some(SelfIdentity {
+                ips: vec!["100.64.0.99".parse().unwrap()],
+                node_id: Some("node-self-proxy".to_string()),
+            }),
+        )
+        .with_audit_sink(Arc::clone(&audit_sink));
+        enforce_with_self.whois_timeout = Duration::from_millis(20);
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/pairing/options")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+                "100.64.0.61:50003".parse().unwrap(),
+            ));
+        let resp = apns_state
+            .router_with_whois_enforce(enforce_with_self)
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+
+        // 3. Legacy BindingPolicySource returning None -> policy_unavailable.
+        let enforce_legacy =
+            super::ApnsWhoIsEnforce::with_policy_source(whois, Arc::new(|| None), None)
+                .with_audit_sink(Arc::clone(&audit_sink));
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/pairing/options")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+                "100.64.0.62:50004".parse().unwrap(),
+            ));
+        let resp = apns_state
+            .router_with_whois_enforce(enforce_legacy)
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+
+        let reasons: Vec<String> = lines
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["reason"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                "self-identity-unavailable",
+                "whois_timeout",
+                "policy_unavailable",
+            ]
+        );
+
+        // 4. Direct unit check for invalid-binding and whois_task_error classification.
+        assert_eq!(
+            super::classify_verify_rejection(
+                "tailnet WhoIs Enforce rejected peer: invalid-binding",
+                Some("whois_timeout"),
+            ),
+            "invalid-binding"
+        );
+        assert_eq!(
+            super::classify_verify_rejection(
+                "tailnet WhoIs Enforce rejected peer: no-whois",
+                Some("whois_task_error"),
+            ),
+            "whois_task_error"
+        );
+        assert_eq!(
+            super::classify_verify_rejection(
+                "tailnet WhoIs Enforce rejected peer: self-identity-unavailable",
+                Some("whois_task_error"),
+            ),
+            "self-identity-unavailable"
+        );
     }
 }

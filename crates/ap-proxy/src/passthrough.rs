@@ -347,12 +347,41 @@ impl PtApp {
     /// `require_users`/`require_tags` must set `SENTINEL_APNS_REQUIRE_USERS` or
     /// `SENTINEL_APNS_REQUIRE_TAGS` explicitly for the APNs listener.
     pub fn direct_bind_policy_source(self: &Arc<Self>) -> crate::apns_wiring::BindingPolicySource {
+        let result_src = self.direct_bind_policy_result_source();
+        Arc::new(move || (result_src)().ok())
+    }
+
+    /// Same as [`PtApp::direct_bind_policy_source`], but returns a secret-free
+    /// [`crate::apns_wiring::PolicyUnavailableReason`] describing why the policy failed closed so
+    /// APNs enforce audit records can distinguish disabled/load-failure from bound-tag filtering.
+    pub fn direct_bind_policy_result_source(
+        self: &Arc<Self>,
+    ) -> crate::apns_wiring::BindingPolicyResultSource {
+        use crate::apns_wiring::PolicyUnavailableReason;
         let app = Arc::clone(self);
         Arc::new(move || {
-            let snap = app.policy.current()?;
-            let d = snap.cfg.direct_bind.as_ref()?;
+            let snap = app
+                .policy
+                .current()
+                .ok_or(PolicyUnavailableReason::PolicyLoadFailed)?;
+            let d = snap
+                .cfg
+                .direct_bind
+                .as_ref()
+                .ok_or(PolicyUnavailableReason::DirectBindMissing)?;
             if !d.enabled {
-                return None;
+                return Err(PolicyUnavailableReason::DirectBindDisabled);
+            }
+            // Check whether any non-blank allowlist entries exist before bound-tag filtering so
+            // audit records can distinguish an empty allowlist from all tags being filtered out.
+            let raw_policy = oab_tailnet_identity::BindingPolicy::new(
+                oab_tailnet_identity::WhoIsMode::Enforce,
+                true,
+                d.require_users.iter(),
+                d.require_tags.iter(),
+            );
+            if raw_policy.require_users.is_empty() && raw_policy.require_tags.is_empty() {
+                return Err(PolicyUnavailableReason::AllowlistEmpty);
             }
             // Defense in depth: even if a config bypassed validation, never let a tag bound
             // by `require_tag_nodes` be admitted via legacy tag-only `require_tags`.
@@ -373,9 +402,14 @@ impl PtApp {
                 effective_tags,
             );
             if policy.require_users.is_empty() && policy.require_tags.is_empty() {
-                return None;
+                // Precedence: if a non-empty allowlist field normalized to empty (invalid binding),
+                // report `AllowlistEmpty` rather than `AllTagsFilteredByBindings`.
+                if raw_policy.has_invalid_binding() {
+                    return Err(PolicyUnavailableReason::AllowlistEmpty);
+                }
+                return Err(PolicyUnavailableReason::AllTagsFilteredByBindings);
             }
-            Some(policy)
+            Ok(policy)
         })
     }
 

@@ -1795,4 +1795,168 @@ paths = ["/api/"]
             vec!["tag:allowed-a".to_string(), "tag:allowed-b".to_string()]
         );
     }
+
+    #[test]
+    fn direct_bind_policy_result_source_distinguishes_unavailable_reasons() {
+        use crate::apns_wiring::PolicyUnavailableReason;
+
+        let (app_all_bound, _s1) = build_direct_bind_app(
+            "db-policy-reason-all-bound",
+            "[]",
+            r#"["tag:secret-bound"]"#,
+            vec![ap_core::config::TagNodeBinding {
+                tag: "tag:secret-bound".to_string(),
+                node_id: "nExampleNode123".to_string(),
+                ip: None,
+            }],
+        );
+        assert_eq!(
+            app_all_bound.direct_bind_policy_result_source()().unwrap_err(),
+            PolicyUnavailableReason::AllTagsFilteredByBindings
+        );
+
+        // Precedence: when `raw_policy.has_invalid_binding()` is true (blank `require_users`
+        // bypassing config validation) and all `require_tags` are bound, report `AllowlistEmpty`
+        // (not `AllTagsFilteredByBindings`).
+        let s_inv = Scratch::new("db-policy-reason-invalid-precedence");
+        let inv_text = format!(
+            r#"version = 1
+
+[listen]
+proxy = "127.0.0.1:8443"
+
+[limits]
+max_body_bytes = 1024
+
+[passthrough]
+public_authority = "{AUTH}"
+body_read_secs = 1
+
+[direct_bind]
+enabled = true
+mode = "direct_only"
+listen = "100.64.0.10:8444"
+cert_dir = "{cert_dir}"
+whois_mode = "enforce"
+require_users = []
+require_tags = ["tag:secret-bound"]
+
+[[identity]]
+name = "muse-pilot"
+caller_key_sha256 = "{sha}"
+
+[[route]]
+name = "discord"
+host = "{HOST}"
+port = 443
+mode = "passthrough"
+
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["GET"]
+paths = ["/api/"]
+"#,
+            cert_dir = s_inv.path().display(),
+            sha = sha256_hex(&caller_key()),
+        );
+        let inv_path = s_inv.path().join("policy.toml");
+        std::fs::write(&inv_path, &inv_text).unwrap();
+        let mut inv_cfg = ap_core::config::load(&inv_text).unwrap();
+        let inv_db = inv_cfg.direct_bind.as_mut().unwrap();
+        inv_db.require_users.push("   ".to_string());
+        inv_db
+            .require_tag_nodes
+            .push(ap_core::config::TagNodeBinding {
+                tag: "tag:secret-bound".to_string(),
+                node_id: "nExampleNode123".to_string(),
+                ip: None,
+            });
+        let (inv_sink, _inv_audit) = buffer_sink();
+        let app_invalid_and_bound = PtApp::new(
+            inv_path,
+            inv_cfg,
+            &inv_text,
+            inv_sink,
+            reqwest::Client::new(),
+        );
+        assert_eq!(
+            app_invalid_and_bound.direct_bind_policy_result_source()().unwrap_err(),
+            PolicyUnavailableReason::AllowlistEmpty
+        );
+
+        let (app_empty, _s2) = build_direct_bind_app("db-policy-reason-empty", "[]", "[]", vec![]);
+        assert_eq!(
+            app_empty.direct_bind_policy_result_source()().unwrap_err(),
+            PolicyUnavailableReason::AllowlistEmpty
+        );
+
+        let (app_disabled, _s3) = build_direct_bind_app(
+            "db-policy-reason-disabled",
+            r#"["alice@example.ts.net"]"#,
+            "[]",
+            vec![],
+        );
+        let disabled_path = _s3.path().join("policy.toml");
+        let disabled_text = std::fs::read_to_string(&disabled_path)
+            .unwrap()
+            .replace("enabled = true", "enabled = false");
+        std::fs::write(&disabled_path, disabled_text).unwrap();
+        assert_eq!(
+            app_disabled.direct_bind_policy_result_source()().unwrap_err(),
+            PolicyUnavailableReason::DirectBindDisabled
+        );
+
+        // Missing `[direct_bind]` section -> DirectBindMissing.
+        let (app_missing, _s4) = build_direct_bind_app(
+            "db-policy-reason-missing",
+            r#"["alice@example.ts.net"]"#,
+            "[]",
+            vec![],
+        );
+        let missing_path = _s4.path().join("policy.toml");
+        let missing_text = format!(
+            r#"version = 1
+
+[listen]
+proxy = "127.0.0.1:8443"
+
+[limits]
+max_body_bytes = 1024
+
+[passthrough]
+public_authority = "{AUTH}"
+body_read_secs = 1
+
+[[identity]]
+name = "muse-pilot"
+caller_key_sha256 = "{sha}"
+
+[[route]]
+name = "discord"
+host = "{HOST}"
+port = 443
+mode = "passthrough"
+
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["GET"]
+paths = ["/api/"]
+"#,
+            sha = sha256_hex(&caller_key()),
+        );
+        std::fs::write(&missing_path, missing_text).unwrap();
+        assert_eq!(
+            app_missing.direct_bind_policy_result_source()().unwrap_err(),
+            PolicyUnavailableReason::DirectBindMissing
+        );
+
+        // Unreadable / invalid policy.toml -> PolicyLoadFailed.
+        std::fs::write(&missing_path, "not valid toml [[[").unwrap();
+        assert_eq!(
+            app_missing.direct_bind_policy_result_source()().unwrap_err(),
+            PolicyUnavailableReason::PolicyLoadFailed
+        );
+    }
 }
