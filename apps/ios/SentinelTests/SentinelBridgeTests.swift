@@ -364,9 +364,11 @@ final class SentinelBridgeTests: XCTestCase {
             let mockSigning = MockSigningService()
             let state = AppState(
                 signingService: mockSigning,
+                gateClient: AcceptingGateClient(),
                 decisionQueue: OfflineDecisionQueue(fileURL: tempQueueURL),
                 userDefaults: defaults
             )
+            state.endpoint = "https://sentinel.example.test"
             let event = GateEvent(
                 id: "evt_\(policy.rawValue)_\(risk.rawValue)",
                 caller: "ttmuse",
@@ -418,9 +420,11 @@ final class SentinelBridgeTests: XCTestCase {
         )
         let state = AppState(
             signingService: service,
+            gateClient: AcceptingGateClient(),
             decisionQueue: OfflineDecisionQueue(fileURL: tempQueueURL),
             userDefaults: defaults
         )
+        state.endpoint = "https://sentinel.example.test"
         let orangeEvent = GateEvent(
             id: "evt_orange_fc",
             caller: "ttmuse",
@@ -561,9 +565,11 @@ final class SentinelBridgeTests: XCTestCase {
                 let mockSigning = MockSigningService()
                 let state = AppState(
                     signingService: mockSigning,
+                    gateClient: AcceptingGateClient(),
                     decisionQueue: OfflineDecisionQueue(fileURL: tempQueueURL),
                     userDefaults: defaults
                 )
+                state.endpoint = "https://sentinel.example.test"
                 state.faceIDPolicy = policy
                 let event = GateEvent(
                     id: "evt_deny_\(policy.rawValue)_\(risk.rawValue)",
@@ -647,9 +653,11 @@ final class SentinelBridgeTests: XCTestCase {
         // AppState flow: approve red fails closed under .all and .highOnly; deny red succeeds immediately.
         let state = AppState(
             signingService: failClosedService,
+            gateClient: AcceptingGateClient(),
             decisionQueue: OfflineDecisionQueue(fileURL: tempQueueURL),
             userDefaults: defaults
         )
+        state.endpoint = "https://sentinel.example.test"
         let redEvent = GateEvent(
             id: "evt_red_reject_vs_approve",
             caller: "ttmuse",
@@ -852,9 +860,11 @@ final class SentinelBridgeTests: XCTestCase {
         let mockSigning = MockSigningService()
         let state = AppState(
             signingService: mockSigning,
+            gateClient: AcceptingGateClient(),
             decisionQueue: OfflineDecisionQueue(fileURL: tempQueueURL),
             userDefaults: defaults
         )
+        state.endpoint = "https://sentinel.example.test"
         state.faceIDPolicy = .all
         let redEvent = GateEvent(
             id: "evt_red_deny",
@@ -1020,9 +1030,11 @@ final class SentinelBridgeTests: XCTestCase {
         )
         let state = AppState(
             signingService: signing,
+            gateClient: AcceptingGateClient(),
             decisionQueue: OfflineDecisionQueue(fileURL: tempQueueURL),
             userDefaults: defaults
         )
+        state.endpoint = "https://sentinel.example.test"
         state.events = [redEvent]
         state.faceIDPolicy = .highOnly
 
@@ -1165,5 +1177,34 @@ final class SentinelBridgeTests: XCTestCase {
         XCTAssertTrue(html.contains("sg-reason-missing"))
         XCTAssertFalse(html.contains("event.visibility || '公開 repo'"), "Must not default missing visibility to 公開 repo")
         XCTAssertFalse(html.contains("body[data-theme=\"style-b\"] .sg-reason {"), "Reason styles must be unscoped for Style A parity")
+    }
+}
+
+private final class AcceptingGateClient: GateDiscoveryAndDecisionClientProtocol {
+    func discoverGate(endpointRaw: String) async throws -> WellKnownConfig {
+        throw PairingError.invalidResponse("unused")
+    }
+
+    func fetchPendingEvents(
+        endpointRaw: String,
+        bearerToken: String?,
+        locale: String?
+    ) async throws -> [GateEvent] {
+        []
+    }
+
+    func submitDecision(
+        _ request: SignedDecisionRequest,
+        endpointRaw: String
+    ) async throws -> DecisionOutcomeResponse {
+        DecisionOutcomeResponse(
+            decisionId: request.decisionId,
+            eventId: request.eventId,
+            decision: request.decision,
+            status: request.decision == .approve ? .approved : .denied,
+            idempotentReplay: false,
+            ownerPresenceVerified: request.ownerPresenceVerified,
+            resolvedAt: request.signedAt
+        )
     }
 }

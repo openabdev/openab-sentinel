@@ -409,6 +409,8 @@ final class AppState: ObservableObject {
     private let demoEventGenerator = DemoEventGenerator()
     private var expiryTickerTask: Task<Void, Never>?
     private var expiredEventIds: Set<String> = []
+    private var inFlightDecisionEventTokens: [String: UInt64] = [:]
+    private var decisionSubmissionSeq: UInt64 = 0
     var nowProvider: () -> Date = { Date() }
     let liveFeedState = LiveFeedState()
 
@@ -765,6 +767,7 @@ final class AppState: ObservableObject {
             return
         }
         profileGeneration &+= 1
+        inFlightDecisionEventTokens.removeAll()
         disconnectEventFeed()
         realProfileSnapshot = RealProfileSnapshot(
             isAuthenticated: isAuthenticated,
@@ -834,6 +837,7 @@ final class AppState: ObservableObject {
     func exitDemoMode() {
         guard isDemoMode else { return }
         profileGeneration &+= 1
+        inFlightDecisionEventTokens.removeAll()
         bannerDismissTask?.cancel()
         bannerDismissTask = nil
         apnsSyncInFlightTarget = nil
@@ -1170,6 +1174,7 @@ final class AppState: ObservableObject {
 
     private func clearPairingRecord() {
         profileGeneration &+= 1
+        inFlightDecisionEventTokens.removeAll()
         disconnectEventFeed()
         clearPasskeyState()
         clearPersistedCursorState()
@@ -1384,9 +1389,16 @@ final class AppState: ObservableObject {
     }
 
     func signDecision(request: SignDecisionRequest) async {
+        // Prevent duplicate concurrent submissions for the same eventId.
+        guard inFlightDecisionEventTokens[request.eventId] == nil else { return }
+
         let capturedGeneration = profileGeneration
+        let capturedDemoMode = isDemoMode
         let capturedSigner = activeSigningService
         let capturedQueue = activeDecisionQueue
+        let capturedGateClient = gateClient
+        let capturedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+
         // Authoritative check (#220, B11 R2-F1): an event must be present in the current pending
         // deck (`events`), not tombstoned as expired, and unexpired. Never fall back to a stale
         // `selectedEventForDetail` copy.
@@ -1399,43 +1411,109 @@ final class AppState: ObservableObject {
             discardExpiredEvent(eventId: request.eventId)
             return
         }
+        if !capturedDemoMode, capturedEndpoint.isEmpty {
+            cardRenderRevision &+= 1
+            setStatusBanner(L10n.t("banner_submit_endpoint_missing", appLanguage), isError: true)
+            return
+        }
+
+        decisionSubmissionSeq &+= 1
+        let submissionToken = decisionSubmissionSeq
+        inFlightDecisionEventTokens[request.eventId] = submissionToken
+        defer {
+            if inFlightDecisionEventTokens[request.eventId] == submissionToken {
+                inFlightDecisionEventTokens.removeValue(forKey: request.eventId)
+            }
+        }
+
         let eventRisk = initialEvent.risk
         // Owner rule (openabdev/openab-sentinel#130): Face ID policy only governs approve; deny never runs Face ID.
         let requiresFaceID = (request.decision == .approve) && faceIDPolicy.requiresFaceID(for: eventRisk)
+
+        let signed: SignedDecision
         do {
-            let signed = try await capturedSigner.signDecision(
+            signed = try await capturedSigner.signDecision(
                 eventId: request.eventId,
                 decision: request.decision,
                 requireOwnerPresence: requiresFaceID
             )
+        } catch {
             guard profileGeneration == capturedGeneration else { return }
-            // Fresh post-await authoritative check so a card retired/omitted by a snapshot or
-            // expired during signing is never enqueued or recorded in history (#220, B11 R2-F1).
-            if isEventKnownExpired(id: request.eventId) {
-                discardExpiredEvent(eventId: request.eventId)
+            handleDecisionSubmissionError(error, eventId: request.eventId, isDeliveryPhase: false)
+            return
+        }
+
+        guard profileGeneration == capturedGeneration else { return }
+        if !capturedDemoMode, endpoint.trimmingCharacters(in: .whitespacesAndNewlines) != capturedEndpoint {
+            return
+        }
+        // Fresh post-await authoritative check so a card retired/omitted by a snapshot or
+        // expired during signing is never submitted or recorded in history (#220, B11 R2-F1).
+        if isEventKnownExpired(id: request.eventId) {
+            discardExpiredEvent(eventId: request.eventId)
+            return
+        }
+        guard let latestEvent = events.first(where: { $0.id == request.eventId }),
+              !latestEvent.isExpired(at: nowProvider()) else {
+            discardExpiredEvent(eventId: request.eventId)
+            return
+        }
+
+        let decisionLabel = request.decision == .approve
+            ? L10n.t("decision_approve_short", appLanguage)
+            : L10n.t("decision_deny_short", appLanguage)
+
+        if capturedDemoMode {
+            // Demo Mode is strictly local-only and never invokes network delivery.
+            do {
+                try capturedQueue.enqueue(signed)
+            } catch {
+                handleDecisionSubmissionError(error, eventId: request.eventId, isDeliveryPhase: false)
                 return
             }
-            guard let latestEvent = events.first(where: { $0.id == request.eventId }),
-                  !latestEvent.isExpired(at: nowProvider()) else {
-                discardExpiredEvent(eventId: request.eventId)
-                return
-            }
-            try capturedQueue.enqueue(signed)
             decisionHistory.insert(signed, at: 0)
-            liveFeedState.removeEvent(eventId: request.eventId)
             events.removeAll { $0.id == request.eventId }
+            if selectedEventForDetail?.id == request.eventId {
+                selectedEventForDetail = nil
+            }
             ensureExpiryTicker()
-            let decisionLabel = request.decision == .approve
-                ? L10n.t("decision_approve_short", appLanguage)
-                : L10n.t("decision_deny_short", appLanguage)
             setStatusBanner(
                 L10n.f("banner_decision_recorded", appLanguage, decisionLabel, request.eventId, signed.authMethodLabel, signed.keySource.displayLabel),
                 isError: false
             )
-        } catch {
-            guard profileGeneration == capturedGeneration else { return }
-            handleDecisionSubmissionError(error, eventId: request.eventId)
+            return
         }
+
+        // Live Mode: deliver signed decision to POST /api/v1/decisions and only dismiss the card
+        // after server acceptance (#380).
+        do {
+            _ = try await capturedGateClient.submitDecision(signed.wireRequest, endpointRaw: capturedEndpoint)
+        } catch {
+            guard profileGeneration == capturedGeneration,
+                  endpoint.trimmingCharacters(in: .whitespacesAndNewlines) == capturedEndpoint else {
+                return
+            }
+            handleDecisionSubmissionError(error, eventId: request.eventId, isDeliveryPhase: true)
+            return
+        }
+
+        guard profileGeneration == capturedGeneration,
+              endpoint.trimmingCharacters(in: .whitespacesAndNewlines) == capturedEndpoint else {
+            return
+        }
+        // Best-effort local audit history persistence after server acceptance.
+        try? capturedQueue.enqueue(signed)
+        decisionHistory.insert(signed, at: 0)
+        liveFeedState.removeEvent(eventId: request.eventId)
+        events.removeAll { $0.id == request.eventId }
+        if selectedEventForDetail?.id == request.eventId {
+            selectedEventForDetail = nil
+        }
+        ensureExpiryTicker()
+        setStatusBanner(
+            L10n.f("banner_decision_submitted", appLanguage, decisionLabel, request.eventId, signed.authMethodLabel, signed.keySource.displayLabel),
+            isError: false
+        )
     }
 
     /// Locally transitions an expired card to the inert grey `"已過期"` retained list without
@@ -1463,13 +1541,31 @@ final class AppState: ObservableObject {
     /// Handles errors thrown during decision signing or submission.
     /// When the server responds `410` / `event_expired`, retires the card locally to an inert grey
     /// `"已過期"` card and displays the explicit expired message instead of a generic failure banner (#220, #304).
-    func handleDecisionSubmissionError(_ error: Error, eventId: String) {
-        if let pairingError = error as? PairingError, pairingError.isEventExpiredError {
-            discardExpiredEvent(eventId: eventId, showBanner: true)
-            return
+    func handleDecisionSubmissionError(_ error: Error, eventId: String, isDeliveryPhase: Bool = false) {
+        if let pairingError = error as? PairingError {
+            if pairingError.isEventExpiredError {
+                discardExpiredEvent(eventId: eventId, showBanner: true)
+                return
+            }
+            if case .httpError(let statusCode, let code, let message) = pairingError {
+                cardRenderRevision &+= 1
+                switch statusCode {
+                case 401:
+                    handleFeedSessionExpired()
+                case 409:
+                    setStatusBanner(L10n.t("banner_submit_conflict", appLanguage), isError: true)
+                case 404:
+                    setStatusBanner(L10n.t("banner_submit_not_found", appLanguage), isError: true)
+                default:
+                    let detail = (code?.isEmpty == false) ? "\(code!) \(message)" : message
+                    setStatusBanner(L10n.f("banner_submit_http_error", appLanguage, statusCode, detail), isError: true)
+                }
+                return
+            }
         }
         cardRenderRevision &+= 1
-        setStatusBanner(L10n.f("banner_sign_failed", appLanguage, error.localizedDescription), isError: true)
+        let key = isDeliveryPhase ? "banner_submit_failed" : "banner_sign_failed"
+        setStatusBanner(L10n.f(key, appLanguage, error.localizedDescription), isError: true)
     }
 
     /// Proactively transitions any expired hold cards from `liveFeedState` and `events` into the

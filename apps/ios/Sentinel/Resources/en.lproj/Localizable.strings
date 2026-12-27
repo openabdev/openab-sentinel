@@ -202,6 +202,12 @@
 "banner_auth_failed" = "Authentication failed: %@";
 "banner_sign_failed" = "Signing canceled or failed: %@";
 "banner_decision_recorded" = "Recorded \"%@\" %@ (%@ · %@)";
+"banner_decision_submitted" = "Submitted \"%@\" %@ (%@ · %@)";
+"banner_submit_endpoint_missing" = "Sentinel endpoint is not configured. Decision was not sent; please pair first.";
+"banner_submit_failed" = "Failed to submit decision: %@";
+"banner_submit_conflict" = "This request has already been decided or changed (HTTP 409). Please refresh to verify.";
+"banner_submit_not_found" = "This request was not found or has expired (HTTP 404). Please refresh to verify.";
+"banner_submit_http_error" = "Server rejected decision (HTTP %d): %@";
 "decision_approve_short" = "Approve";
 "decision_deny_short" = "Deny";
 
