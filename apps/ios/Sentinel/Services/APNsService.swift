@@ -34,7 +34,7 @@ enum APNsEnvironment: String, Codable, Equatable {
 }
 
 /// Request body for `PATCH /api/v1/devices/{device_id}/apns`
-/// (matches `crates/libnearpush/src/types.rs::UpdateApnsRequest`).
+/// (matches `crates/sentinel-gate-core/src/types.rs::UpdateApnsRequest`).
 struct UpdateApnsTokenRequest: Codable, Equatable {
     let apnsToken: String
     let apnsEnvironment: String?

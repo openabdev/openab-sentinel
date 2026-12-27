@@ -42,7 +42,7 @@ pub const MAX_DECISIONS: usize = 10_000;
 /// Maximum number of Autopilot mode-change replay records retained in memory.
 pub const MAX_AUTOPILOT_CHANGES: usize = 1024;
 
-/// Bridge allowing `libnearpush` HTTP handlers to read and mutate the live in-memory
+/// Bridge allowing `sentinel-gate-core` HTTP handlers to read and mutate the live in-memory
 /// Autopilot policy mode owned by `ap-proxy` (`#296`).
 pub trait AutopilotControl: Send + Sync {
     /// Returns the live Autopilot mode, pending window, policy generation, and active grant scope.
@@ -453,14 +453,14 @@ fn sync_dir_best_effort(dir: &Path, context: &str) {
         Ok(handle) => {
             if let Err(e) = handle.sync_all() {
                 eprintln!(
-                    "libnearpush: warning: failed to sync device store {context} ({:?})",
+                    "sentinel-gate-core: warning: failed to sync device store {context} ({:?})",
                     e.kind()
                 );
             }
         }
         Err(e) => {
             eprintln!(
-                "libnearpush: warning: failed to open device store {context} for sync ({:?})",
+                "sentinel-gate-core: warning: failed to open device store {context} for sync ({:?})",
                 e.kind()
             );
         }
@@ -471,7 +471,7 @@ fn remove_tmp_best_effort(tmp_path: &Path) {
     if let Err(e) = fs::remove_file(tmp_path) {
         if e.kind() != io::ErrorKind::NotFound {
             eprintln!(
-                "libnearpush: warning: failed to remove temporary device store file ({:?})",
+                "sentinel-gate-core: warning: failed to remove temporary device store file ({:?})",
                 e.kind()
             );
         }
@@ -556,7 +556,7 @@ fn cleanup_stale_tmp_files(path: &Path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return,
         Err(e) => {
             eprintln!(
-                "libnearpush: warning: failed to scan device store directory for stale tmp files ({:?})",
+                "sentinel-gate-core: warning: failed to scan device store directory for stale tmp files ({:?})",
                 e.kind()
             );
             return;
@@ -567,7 +567,7 @@ fn cleanup_stale_tmp_files(path: &Path) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!(
-                    "libnearpush: warning: failed to read device store directory entry ({:?})",
+                    "sentinel-gate-core: warning: failed to read device store directory entry ({:?})",
                     e.kind()
                 );
                 continue;
@@ -788,7 +788,7 @@ struct StoreInner {
     tx: broadcast::Sender<GateEvent>,
 }
 
-/// Thread-safe bounded state store for `libnearpush` with optional durable device persistence.
+/// Thread-safe bounded state store for `sentinel-gate-core` with optional durable device persistence.
 #[derive(Clone)]
 pub struct GateStore {
     inner: Arc<RwLock<StoreInner>>,
@@ -952,7 +952,7 @@ impl GateStore {
         };
         write_persisted_store(path, snapshot).map_err(|e| {
             eprintln!(
-                "libnearpush: failed to persist device store ({:?})",
+                "sentinel-gate-core: failed to persist device store ({:?})",
                 e.kind()
             );
             GateError::internal_error("failed to persist device store")
@@ -1459,7 +1459,7 @@ impl GateStore {
             );
             if let Err(e) = write_persisted_store(path, &snapshot) {
                 eprintln!(
-                    "libnearpush: failed to persist apns invalidation ({:?})",
+                    "sentinel-gate-core: failed to persist apns invalidation ({:?})",
                     e.kind()
                 );
                 return false;
@@ -1643,7 +1643,7 @@ impl GateStore {
             );
             if let Err(e) = write_persisted_store(path, &snapshot) {
                 eprintln!(
-                    "libnearpush: failed to persist fcm invalidation ({:?})",
+                    "sentinel-gate-core: failed to persist fcm invalidation ({:?})",
                     e.kind()
                 );
                 return false;

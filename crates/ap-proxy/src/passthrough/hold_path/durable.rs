@@ -368,7 +368,7 @@ pending_window_secs = 10
             headers: vec![],
             body: Bytes::from_static(br#"{"body":"hello"}"#),
             token_admitted: false,
-            risk: libnearpush::RiskLevel::None,
+            risk: sentinel_gate_core::RiskLevel::None,
         });
         let ctx = Ctx {
             identity: "agent-a".into(),

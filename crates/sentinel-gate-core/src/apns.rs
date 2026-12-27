@@ -635,7 +635,7 @@ impl ApnsDispatcher {
             None => {
                 DISABLED_LOG_ONCE.call_once(|| {
                     eprintln!(
-                        "libnearpush: APNs push disabled (missing APNs configuration); gate/approval flow continues unaffected"
+                        "sentinel-gate-core: APNs push disabled (missing APNs configuration); gate/approval flow continues unaffected"
                     );
                 });
                 None
@@ -647,7 +647,7 @@ impl ApnsDispatcher {
     pub fn disabled(store: GateStore) -> Self {
         DISABLED_LOG_ONCE.call_once(|| {
             eprintln!(
-                "libnearpush: APNs push disabled (missing APNs configuration); gate/approval flow continues unaffected"
+                "sentinel-gate-core: APNs push disabled (missing APNs configuration); gate/approval flow continues unaffected"
             );
         });
         Self {

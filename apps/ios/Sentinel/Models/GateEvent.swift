@@ -205,7 +205,7 @@ struct DecodedPayload: Codable, Equatable {
 
 /// Structured Gate Event schema matching openabdev/openab-sentinel#126 and frozen #135 contract.
 /// Policy engine and pattern scanner operate strictly on this structured model;
-/// presentation (SPA via `libnearpush`) only renders it according to `ThemeID`.
+/// presentation (SPA via `sentinel-gate-core`) only renders it according to `ThemeID`.
 struct GateEvent: Codable, Equatable, Identifiable {
     let id: String
     let cursor: Int64
@@ -404,7 +404,7 @@ enum DecisionKind: String, Codable, Equatable, CaseIterable {
     case deny = "deny"
 }
 
-/// Lifecycle status of a `GateEvent` matching frozen `libnearpush::types::EventStatus`.
+/// Lifecycle status of a `GateEvent` matching frozen `sentinel_gate_core::types::EventStatus`.
 enum EventStatus: String, Codable, Equatable, CaseIterable {
     case pending
     case approved
@@ -412,7 +412,7 @@ enum EventStatus: String, Codable, Equatable, CaseIterable {
     case expired
 }
 
-/// Theme IDs owned by `libnearpush`; native shell only stores and forwards the ID.
+/// Theme IDs owned by `sentinel-gate-core`; native shell only stores and forwards the ID.
 enum ThemeID: String, Codable, Equatable, CaseIterable, Identifiable {
     case styleA = "style-a"
     case styleB = "style-b"
@@ -517,7 +517,7 @@ enum ConnectionMode: String, Codable, Equatable, CaseIterable, Identifiable {
     }
 }
 
-/// Response body for `GET /.well-known/sentinel-gate` matching frozen `libnearpush::types::WellKnownConfig`.
+/// Response body for `GET /.well-known/sentinel-gate` matching frozen `sentinel_gate_core::types::WellKnownConfig`.
 struct WellKnownConfig: Codable, Equatable {
     let protocolVersion: String
     let rpId: String

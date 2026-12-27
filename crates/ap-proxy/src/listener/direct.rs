@@ -38,12 +38,12 @@ use http::Method;
 use hyper::body::Incoming;
 use hyper::service::{service_fn, Service as HyperService};
 use hyper_util::service::TowerToHyperService;
-use libnearpush::GateRoute;
 use oab_tailnet_identity::tls_cert::TlsHolder;
 use oab_tailnet_identity::{
     binding_decision, is_identity_header_to_strip, is_tailnet_ipv4, BindingPolicy,
     PreAuthAuditLimiter, SelfIdentity, WhoIs, WhoIsMode, WHOIS_TIMEOUT,
 };
+use sentinel_gate_core::GateRoute;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -659,19 +659,20 @@ async fn handle_accepted_stream_with_permit(
             if let Some(router) = gate_router {
                 if is_gate_route(req.method(), req.uri().path()) {
                     // Never trust a pre-existing PeerIdentity extension from any outer layer.
-                    req.extensions_mut().remove::<libnearpush::PeerIdentity>();
+                    req.extensions_mut()
+                        .remove::<sentinel_gate_core::PeerIdentity>();
                     let gate_peer = if matched_tag_node.is_some() {
                         let identity = peer.node_name.trim().to_ascii_lowercase();
                         if identity.is_empty() {
                             drop(arm_tx.lock().ok().and_then(|mut g| g.take()));
-                            return Ok(libnearpush::GateError::untrusted_peer(
+                            return Ok(sentinel_gate_core::GateError::untrusted_peer(
                                 "tailnet peer identity has no login or node name",
                             )
                             .into_response());
                         }
-                        libnearpush::PeerIdentity::new(identity, peer.node_id.clone())
+                        sentinel_gate_core::PeerIdentity::new(identity, peer.node_id.clone())
                     } else {
-                        match libnearpush::verify_whois_enforce(
+                        match sentinel_gate_core::verify_whois_enforce(
                             peer_ip,
                             Some(peer.as_ref()),
                             binding_policy.as_ref(),
@@ -757,7 +758,7 @@ enum GateRoutePolicy {
 /// Explicit `[direct_bind]` exposure policy for every route in [`GateRoute`].
 ///
 /// This match is intentionally exhaustive (no wildcard arm) so adding a new route to
-/// `libnearpush::GateRoute` fails to compile until it is explicitly allowed or denied.
+/// `sentinel_gate_core::GateRoute` fails to compile until it is explicitly allowed or denied.
 const fn gate_route_policy(route: GateRoute) -> GateRoutePolicy {
     match route {
         // Intentionally not exposed on `[direct_bind]`.
@@ -809,7 +810,7 @@ fn matches_gate_route_pattern(pattern: &str, path: &str) -> bool {
     }
 }
 
-/// Strict exact method+path allowlist for `libnearpush` GateStore mobile routes mounted on the
+/// Strict exact method+path allowlist for `sentinel-gate-core` GateStore mobile routes mounted on the
 /// WhoIs-Enforce-verified `[direct_bind]` TLS listener.
 ///
 /// Driven by [`GateRoute::ALL`] and [`gate_route_policy`] so router and allowlist cannot drift.
@@ -1998,7 +1999,7 @@ decision = "hold"
         assert_eq!(a2["peer"]["ip"], "fd7a:115c:a1e0::1");
     }
     fn attach_disabled_apns(app: &mut Arc<PtApp>) {
-        let store = libnearpush::GateStore::new(libnearpush::GateConfig::new(
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig::new(
             "sentinel.local",
             "Sentinel Gate",
         ));
@@ -2260,7 +2261,7 @@ decision = "hold"
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (mut app, _buf, _key, _scratch, _up) = setup_app().await;
-        let store = libnearpush::GateStore::new(libnearpush::GateConfig::new(
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig::new(
             "sentinel.local",
             "Sentinel Gate",
         ));
@@ -2273,7 +2274,7 @@ decision = "hold"
         let challenge = store
             .issue_pairing_challenge("alice@example.com", now)
             .unwrap();
-        let preimage = libnearpush::canonical_pairing_preimage(
+        let preimage = sentinel_gate_core::canonical_pairing_preimage(
             "sentinel.local",
             "alice@example.com",
             "dev-ws-test",
@@ -2284,7 +2285,7 @@ decision = "hold"
         let sig = pair.sign(&rng, preimage.as_bytes()).unwrap();
         store
             .enroll_device(
-                &libnearpush::PairingCompleteRequest {
+                &sentinel_gate_core::PairingCompleteRequest {
                     device_id: "dev-ws-test".to_string(),
                     key_id: "key-ws-test".to_string(),
                     public_key_x963_b64: STANDARD.encode(pair.public_key().as_ref()),
@@ -2424,7 +2425,7 @@ decision = "hold"
         use ring::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_ASN1_SIGNING};
 
         let (mut app, buf, key, scratch, up) = setup_app().await;
-        let store = libnearpush::GateStore::new(libnearpush::GateConfig::new(
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig::new(
             "sentinel.local",
             "Sentinel Gate",
         ));
@@ -2436,7 +2437,7 @@ decision = "hold"
         let challenge = store
             .issue_pairing_challenge("alice@example.com", now)
             .unwrap();
-        let preimage = libnearpush::canonical_pairing_preimage(
+        let preimage = sentinel_gate_core::canonical_pairing_preimage(
             "sentinel.local",
             "alice@example.com",
             "dev-ws-cap",
@@ -2447,7 +2448,7 @@ decision = "hold"
         let sig = pair.sign(&rng, preimage.as_bytes()).unwrap();
         store
             .enroll_device(
-                &libnearpush::PairingCompleteRequest {
+                &sentinel_gate_core::PairingCompleteRequest {
                     device_id: "dev-ws-cap".to_string(),
                     key_id: "key-ws-cap".to_string(),
                     public_key_x963_b64: STANDARD.encode(pair.public_key().as_ref()),

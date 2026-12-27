@@ -10,7 +10,7 @@ The iOS client is a strict hybrid split: **native shell for identity & delivery;
 | Layer | Owns | Must NEVER Do |
 | --- | --- | --- |
 | **Native shell (Swift / iOS)** | APNs registration & receipt, Secure Enclave device key signing, Face ID gate (before signing), notification tap deep-link routing, offline decision queue, Passkey + Face ID pairing (`endpoint` → well-known config → passkey + device key + APNs token), user settings persistence (endpoint profiles, theme ID, connection mode). | Render gate event cards natively. |
-| **SPA (`WKWebView`, served by Sentinel via `libnearpush`)** | Card list, card rendering & theme application (Style B "action-first" default), full body/diff view, audit history. | Access private keys, Secure Enclave handles, raw APNs tokens, Passkey credentials, or GitHub credentials. |
+| **SPA (`WKWebView`, served by Sentinel via `sentinel-gate-core`)** | Card list, card rendering & theme application (Style B "action-first" default), full body/diff view, audit history. | Access private keys, Secure Enclave handles, raw APNs tokens, Passkey credentials, or GitHub credentials. |
 
 > **Web NEVER touches keys; Native NEVER renders cards.**
 
@@ -80,7 +80,7 @@ The following must **never** be exposed to JS:
 
 ## 3. Theme / Config Handoff
 
-Theme definitions are owned by `libnearpush` so web and iOS never drift.
+Theme definitions are owned by `sentinel-gate-core` so web and iOS never drift.
 
 - The user selects a theme ID in native `SettingsView` (default: **`style-b`**, "action-first": Action → Target → Caller → Content).
 - Native passes the selected `themeId` (and non-sensitive display config only) to the SPA via:

@@ -71,7 +71,7 @@ pub struct HeldRequest {
     /// Risk tier used for tiered admission (priority preemption) when a hold cap is reached.
     /// Higher-tier requests (`Red` > `Orange` > `None`) may early-expire the oldest strictly
     /// lower-tier pending hold instead of being refused with `identity_cap` / `table_full`.
-    pub risk: libnearpush::RiskLevel,
+    pub risk: sentinel_gate_core::RiskLevel,
 }
 
 impl HeldRequest {

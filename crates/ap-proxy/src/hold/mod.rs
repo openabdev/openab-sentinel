@@ -25,7 +25,7 @@ use std::time::Duration;
 use ap_core::canon::redact_path;
 use ap_core::config::Passthrough;
 use ap_core::error::Code;
-use libnearpush::RiskLevel;
+use sentinel_gate_core::RiskLevel;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 

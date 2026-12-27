@@ -11,15 +11,15 @@ use axum::routing::post;
 use axum::{Json, Router};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
-use libnearpush::{
+use ring::rand::SystemRandom;
+use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+use sentinel_gate_core::{
     build_router, canonical_pairing_preimage, format_rfc3339, validate_fcm_token, FcmClient,
     FcmConfig, FcmDispatcher, FcmJwtSigner, FcmSendOutcome, FcmWakeupPayload, GateConfig,
     GateStore, PairingCompleteRequest, PeerIdentity, PublishEventInput, RiskLevel, ScanSummary,
     WellKnownConfig, FCM_JWT_LIFETIME_SECS, FCM_OAUTH_SCOPE, FCM_TOKEN_MAX_LEN, FCM_TOKEN_MIN_LEN,
     FCM_TOKEN_REFRESH_MARGIN_SECS,
 };
-use ring::rand::SystemRandom;
-use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 use tokio::net::TcpListener;
@@ -782,7 +782,7 @@ fn wakeup_payload_with_expiry_includes_rfc3339_expires_at_and_bounds_ttl() {
     let now = OffsetDateTime::from_unix_timestamp(1_750_000_000).unwrap();
 
     // Live expiry within cap: exact remaining TTL and normalized RFC 3339 UTC string.
-    let exp_120 = libnearpush::format_rfc3339(now + time::Duration::seconds(120));
+    let exp_120 = sentinel_gate_core::format_rfc3339(now + time::Duration::seconds(120));
     let payload =
         FcmWakeupPayload::wakeup_with_expiry(FCM_TOKEN_A, "evt_exp_1", Some(&exp_120), now)
             .expect("valid expires_at should produce payload");
@@ -795,7 +795,7 @@ fn wakeup_payload_with_expiry_includes_rfc3339_expires_at_and_bounds_ttl() {
     assert!(value["message"].get("notification").is_none());
 
     let parsed =
-        libnearpush::parse_rfc3339(value["message"]["data"]["expires_at"].as_str().unwrap());
+        sentinel_gate_core::parse_rfc3339(value["message"]["data"]["expires_at"].as_str().unwrap());
     assert!(parsed.is_ok());
 
     let data_obj = value["message"]["data"].as_object().unwrap();
@@ -822,14 +822,14 @@ fn wakeup_payload_with_expiry_includes_rfc3339_expires_at_and_bounds_ttl() {
     assert!(legacy_payload.message.data.expires_at.is_none());
 
     // Far-future expiry is capped at 600s.
-    let exp_far = libnearpush::format_rfc3339(now + time::Duration::seconds(3600));
+    let exp_far = sentinel_gate_core::format_rfc3339(now + time::Duration::seconds(3600));
     let far_payload =
         FcmWakeupPayload::wakeup_with_expiry(FCM_TOKEN_A, "evt_far", Some(&exp_far), now)
             .expect("valid far-future expires_at should produce payload");
     assert_eq!(far_payload.message.android.ttl, "600s");
 
     // Past expiry clamps TTL to 1s floor while keeping valid expires_at metadata.
-    let exp_past = libnearpush::format_rfc3339(now - time::Duration::seconds(30));
+    let exp_past = sentinel_gate_core::format_rfc3339(now - time::Duration::seconds(30));
     let past_payload =
         FcmWakeupPayload::wakeup_with_expiry(FCM_TOKEN_A, "evt_past", Some(&exp_past), now)
             .expect("valid past expires_at should produce payload");
@@ -889,7 +889,7 @@ async fn mock_fcm_send_with_expiry_sends_expires_at_and_bounded_ttl() {
     let client = FcmClient::new(cfg).unwrap();
 
     let now = OffsetDateTime::from_unix_timestamp(1_750_000_000).unwrap();
-    let exp = libnearpush::format_rfc3339(now + time::Duration::seconds(90));
+    let exp = sentinel_gate_core::format_rfc3339(now + time::Duration::seconds(90));
     let outcome = client
         .send_wakeup_with_expiry(FCM_TOKEN_A, "evt_exp_http", Some(&exp), now)
         .await;

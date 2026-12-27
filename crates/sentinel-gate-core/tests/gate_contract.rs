@@ -7,15 +7,15 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
-use libnearpush::{
+use oab_tailnet_identity::{BindingPolicy, PeerIdentity as TailnetPeer, SelfIdentity, WhoIsMode};
+use ring::rand::SystemRandom;
+use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+use sentinel_gate_core::{
     build_router, canonical_decision_preimage, canonical_pairing_preimage, format_rfc3339,
     validate_signed_at, verify_decision_signature, verify_whois_enforce, DecisionKind, EventStatus,
     GateConfig, GateEvent, GateStore, PairingCompleteRequest, PeerIdentity, PublishEventInput,
     RiskLevel, ScanSummary, SignedDecisionRequest, PAIRING_COMPLETE_MAX_BYTES,
 };
-use oab_tailnet_identity::{BindingPolicy, PeerIdentity as TailnetPeer, SelfIdentity, WhoIsMode};
-use ring::rand::SystemRandom;
-use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 use serde_json::{json, Value};
 use time::{Duration, OffsetDateTime};
 use tokio::net::TcpListener;
@@ -1008,14 +1008,14 @@ async fn snapshot_headers_report_latest_cursor_and_stable_instance_id_when_pendi
     assert_eq!(resp0.status(), StatusCode::OK);
     let cursor0 = resp0
         .headers()
-        .get(libnearpush::HEADER_LATEST_CURSOR)
+        .get(sentinel_gate_core::HEADER_LATEST_CURSOR)
         .expect("latest_cursor header missing")
         .to_str()
         .unwrap()
         .to_string();
     let inst0 = resp0
         .headers()
-        .get(libnearpush::HEADER_INSTANCE_ID)
+        .get(sentinel_gate_core::HEADER_INSTANCE_ID)
         .expect("instance_id header missing")
         .to_str()
         .unwrap()
@@ -1061,14 +1061,14 @@ async fn snapshot_headers_report_latest_cursor_and_stable_instance_id_when_pendi
     assert_eq!(resp1.status(), StatusCode::OK);
     let cursor1 = resp1
         .headers()
-        .get(libnearpush::HEADER_LATEST_CURSOR)
+        .get(sentinel_gate_core::HEADER_LATEST_CURSOR)
         .unwrap()
         .to_str()
         .unwrap()
         .to_string();
     let inst1 = resp1
         .headers()
-        .get(libnearpush::HEADER_INSTANCE_ID)
+        .get(sentinel_gate_core::HEADER_INSTANCE_ID)
         .unwrap()
         .to_str()
         .unwrap()
@@ -1136,7 +1136,7 @@ async fn snapshot_headers_report_higher_latest_cursor_when_only_older_events_pen
     assert_eq!(resp.status(), StatusCode::OK);
     let latest = resp
         .headers()
-        .get(libnearpush::HEADER_LATEST_CURSOR)
+        .get(sentinel_gate_core::HEADER_LATEST_CURSOR)
         .unwrap()
         .to_str()
         .unwrap()
@@ -1180,10 +1180,10 @@ fn payload_is_cleared_after_approve_or_deny_decision() {
         ("evt_ret_deny", "dec_ret_deny", DecisionKind::Deny),
     ] {
         let mut input = sample_event_input(evt_id, now + Duration::minutes(5), RiskLevel::None);
-        input.payload = Some(libnearpush::DecodedPayload {
+        input.payload = Some(sentinel_gate_core::DecodedPayload {
             kind: "comment".to_string(),
             preview: Some("Synthetic preview".to_string()),
-            fields: vec![libnearpush::PayloadField {
+            fields: vec![sentinel_gate_core::PayloadField {
                 label: "Comment".to_string(),
                 value: "Synthetic secret comment body".to_string(),
             }],
@@ -1222,10 +1222,10 @@ fn payload_is_cleared_after_expiry_and_omitted_from_get_and_list() {
         now + Duration::seconds(30),
         RiskLevel::None,
     );
-    input.payload = Some(libnearpush::DecodedPayload {
+    input.payload = Some(sentinel_gate_core::DecodedPayload {
         kind: "issue_create".to_string(),
         preview: Some("Expiring issue".to_string()),
-        fields: vec![libnearpush::PayloadField {
+        fields: vec![sentinel_gate_core::PayloadField {
             label: "Body".to_string(),
             value: "Expiring synthetic body".to_string(),
         }],
@@ -1252,7 +1252,7 @@ fn payload_is_cleared_after_expiry_and_omitted_from_get_and_list() {
 
 #[tokio::test]
 async fn autopilot_status_and_signed_toggle_contract() {
-    use libnearpush::{
+    use sentinel_gate_core::{
         canonical_autopilot_preimage, AutopilotControl, AutopilotGrantScope, AutopilotMode,
         AutopilotStatusResponse, GateError, SignedAutopilotToggleRequest,
     };

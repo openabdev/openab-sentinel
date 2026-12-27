@@ -1,16 +1,16 @@
-name: libnearpush
+name: sentinel-gate-core
 
 on:
   pull_request:
     paths:
-      - "crates/libnearpush/**"
+      - "crates/sentinel-gate-core/**"
       - "docs/design/sentinel-gate-api-contract.md"
-      - ".github/workflows/libnearpush.yml"
+      - ".github/workflows/sentinel-gate-core.yml"
   push:
     paths:
-      - "crates/libnearpush/**"
+      - "crates/sentinel-gate-core/**"
       - "docs/design/sentinel-gate-api-contract.md"
-      - ".github/workflows/libnearpush.yml"
+      - ".github/workflows/sentinel-gate-core.yml"
 
 permissions:
   contents: read
@@ -26,10 +26,10 @@ jobs:
           components: rustfmt, clippy
 
       - name: Format
-        run: cargo fmt -p libnearpush --check
+        run: cargo fmt -p sentinel-gate-core --check
 
       - name: Clippy
-        run: cargo clippy -p libnearpush --all-targets -- -D warnings
+        run: cargo clippy -p sentinel-gate-core --all-targets -- -D warnings
 
       - name: Unit and integration tests
-        run: cargo test -p libnearpush
+        run: cargo test -p sentinel-gate-core

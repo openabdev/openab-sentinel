@@ -4,18 +4,18 @@ use axum::{Extension, Router};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use http_body_util::BodyExt;
-use libnearpush::webauthn::{
+use ring::digest::{digest, SHA256};
+use ring::rand::SystemRandom;
+use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+use sentinel_gate_core::webauthn::{
     rp_id_sha256, sha256_hex, AUTH_FLAG_AT, AUTH_FLAG_ED, AUTH_FLAG_UP, AUTH_FLAG_UV,
 };
-use libnearpush::{
+use sentinel_gate_core::{
     build_router, canonical_pairing_preimage, canonical_passkey_register_preimage, format_rfc3339,
     DecisionKind, GateConfig, GateStore, PairingCompleteRequest, PasskeyAuthCompleteRequest,
     PasskeyRegisterCompleteRequest, PeerIdentity, PublishEventInput, RiskLevel, ScanSummary,
     SignedDecisionRequest, MAX_PASSKEY_CHALLENGES_PER_DEVICE, PASSKEY_SESSION_TTL_SECS,
 };
-use ring::digest::{digest, SHA256};
-use ring::rand::SystemRandom;
-use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 use serde_json::{json, Value};
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;

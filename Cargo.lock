@@ -81,12 +81,12 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
- "libnearpush",
  "oab-tailnet-identity",
  "rcgen",
  "reqwest",
  "ring",
  "rustls",
+ "sentinel-gate-core",
  "serde",
  "serde_json",
  "sha2",
@@ -838,26 +838,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
-name = "libnearpush"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "futures-util",
- "http",
- "http-body-util",
- "oab-tailnet-identity",
- "reqwest",
- "ring",
- "serde",
- "serde_json",
- "time",
- "tokio",
- "tokio-tungstenite",
- "tower",
-]
-
-[[package]]
 name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1279,6 +1259,26 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+
+[[package]]
+name = "sentinel-gate-core"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "oab-tailnet-identity",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tokio-tungstenite",
+ "tower",
+]
 
 [[package]]
 name = "serde"
