@@ -3182,12 +3182,13 @@ impl GateStore {
         guard.audit_log.iter().cloned().collect()
     }
 
+    /// Expires a pending event once `now > expiry`, or immediately if `expiry`
+    /// cannot be parsed as RFC 3339 (fail-closed aging).
     fn refresh_expiry(event: &mut GateEvent, now: OffsetDateTime) {
         if event.status == EventStatus::Pending {
-            if let Ok(exp) = parse_rfc3339(&event.expiry) {
-                if now > exp {
-                    event.status = EventStatus::Expired;
-                }
+            match parse_rfc3339(&event.expiry) {
+                Ok(exp) if now <= exp => {}
+                Ok(_) | Err(_) => event.status = EventStatus::Expired,
             }
         }
     }
@@ -3243,5 +3244,111 @@ impl GateStore {
             outcome: outcome.to_string(),
             reason: reason.map(str::to_string),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{RiskLevel, ScanSummary};
+
+    fn make_event(id: &str, expiry: &str, status: EventStatus) -> GateEvent {
+        GateEvent {
+            id: id.to_string(),
+            cursor: 1,
+            caller: "caller".to_string(),
+            target: "target".to_string(),
+            action: "exec".to_string(),
+            title: "title".to_string(),
+            payload_ref: "ref".to_string(),
+            reason: "reason".to_string(),
+            risk: RiskLevel::None,
+            scan: ScanSummary::default(),
+            expiry: expiry.to_string(),
+            status,
+            resolved_decision: None,
+            resolved_decision_id: None,
+            resolved_at: None,
+            visibility: None,
+            raw_action: None,
+            github_login: None,
+        }
+    }
+
+    fn insert_raw_event(store: &GateStore, mut event: GateEvent) -> String {
+        let mut guard = store.inner.write().expect("store lock poisoned");
+        let cursor = guard.next_cursor;
+        guard.next_cursor += 1;
+        event.cursor = cursor;
+        let id = event.id.clone();
+        guard.event_cursors.insert(id.clone(), cursor);
+        guard.events.insert(cursor, event);
+        id
+    }
+
+    #[test]
+    fn refresh_expiry_fails_closed_for_unparseable_expiry() {
+        let store = GateStore::new(GateConfig::new("sentinel.example.ts.net", "Sentinel Test"));
+        let now = OffsetDateTime::now_utc();
+        for (idx, bad) in ["not-a-timestamp", "", "   "].into_iter().enumerate() {
+            let id = insert_raw_event(
+                &store,
+                make_event(&format!("ev_bad_{idx}"), bad, EventStatus::Pending),
+            );
+            let event = store.get_event(&id, now).expect("event exists");
+            assert_eq!(
+                event.status,
+                EventStatus::Expired,
+                "unparseable expiry {bad:?} must fail closed to Expired"
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_expiry_preserves_valid_future_and_expires_valid_past() {
+        let store = GateStore::new(GateConfig::new("sentinel.example.ts.net", "Sentinel Test"));
+        let now = OffsetDateTime::now_utc();
+
+        let future_id = insert_raw_event(
+            &store,
+            make_event(
+                "ev_future",
+                &format_rfc3339(now + Duration::minutes(5)),
+                EventStatus::Pending,
+            ),
+        );
+        let past_id = insert_raw_event(
+            &store,
+            make_event(
+                "ev_past",
+                &format_rfc3339(now - Duration::seconds(1)),
+                EventStatus::Pending,
+            ),
+        );
+        let exact_id = insert_raw_event(
+            &store,
+            make_event("ev_exact", &format_rfc3339(now), EventStatus::Pending),
+        );
+        let approved_id = insert_raw_event(
+            &store,
+            make_event("ev_approved", "not-a-timestamp", EventStatus::Approved),
+        );
+
+        assert_eq!(
+            store.get_event(&future_id, now).expect("future").status,
+            EventStatus::Pending
+        );
+        assert_eq!(
+            store.get_event(&exact_id, now).expect("exact").status,
+            EventStatus::Pending
+        );
+        assert_eq!(
+            store.get_event(&past_id, now).expect("past").status,
+            EventStatus::Expired
+        );
+        assert_eq!(
+            store.get_event(&approved_id, now).expect("approved").status,
+            EventStatus::Approved
+        );
     }
 }
