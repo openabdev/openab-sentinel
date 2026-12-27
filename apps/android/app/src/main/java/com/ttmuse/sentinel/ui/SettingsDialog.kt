@@ -376,6 +376,69 @@ data class AutopilotUiState(
     }
 }
 
+
+/**
+ * Pure Kotlin single-source-of-truth spec for a single-choice [RadioGroup] (#315).
+ * Assigns unique non-[View.NO_ID] IDs, resolves the initial selection ID from the
+ * stored/default value, and maps checked-ID callbacks back to the option value.
+ */
+class SingleChoiceRadioSpec<T>(
+    val options: List<T>,
+    val initialSelection: T,
+    val labelOf: (T) -> String,
+    idProvider: () -> Int
+) {
+    init {
+        require(options.isNotEmpty()) { "RadioGroup options must not be empty" }
+    }
+
+    val idsByOption: Map<T, Int> = linkedMapOf<T, Int>().apply {
+        val usedIds = mutableSetOf<Int>()
+        for (option in options) {
+            var id = idProvider()
+            while (id == View.NO_ID || !usedIds.add(id)) {
+                id = idProvider()
+            }
+            put(option, id)
+        }
+    }
+
+    val optionsById: Map<Int, T> = idsByOption.entries.associate { (option, id) -> id to option }
+
+    val initialCheckedId: Int = idsByOption[initialSelection]
+        ?: error("Initial selection $initialSelection is not present in options $options")
+
+    fun optionForCheckedId(checkedId: Int): T? = optionsById[checkedId]
+}
+
+/**
+ * Pure Kotlin host abstraction for [bindSingleChoiceRadioGroup] so unit tests can
+ * verify the exact add-unchecked -> check(id) -> setOnCheckedChangeListener sequence (#315).
+ */
+internal interface SingleChoiceRadioHost {
+    fun addUncheckedButton(id: Int, label: String)
+    fun check(id: Int)
+    fun setOnCheckedChangeListener(listener: (Int) -> Unit)
+}
+
+internal fun <T> bindSingleChoiceRadioGroup(
+    host: SingleChoiceRadioHost,
+    spec: SingleChoiceRadioSpec<T>,
+    onSelected: (T) -> Unit
+) {
+    for (option in spec.options) {
+        host.addUncheckedButton(
+            id = spec.idsByOption.getValue(option),
+            label = spec.labelOf(option)
+        )
+    }
+    host.check(spec.initialCheckedId)
+    host.setOnCheckedChangeListener { checkedId ->
+        val selected = spec.optionForCheckedId(checkedId) ?: return@setOnCheckedChangeListener
+        onSelected(selected)
+    }
+}
+
 object SettingsDialog {
     internal fun contentInsetTypes(): Int =
         WindowInsetsCompat.Type.systemBars() or
@@ -580,36 +643,28 @@ object SettingsDialog {
 
         root.addView(spacer(context, gap))
         root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_biometric)))
-        val bioGroup = RadioGroup(context)
-        BiometricPolicy.entries.forEach { policy ->
-            val rb = RadioButton(context).apply {
-                text = "${AppLocalizer.biometricName(lctx, policy)}\n${AppLocalizer.biometricDescription(lctx, policy)}"
-                textSize = 12f
-                setTextColor(Color.parseColor("#E5E7EB"))
-                isChecked = store.biometricPolicy == policy
-                setOnClickListener {
-                    store.biometricPolicy = policy
-                    listener.onBiometricPolicyChanged(policy)
-                }
-            }
-            bioGroup.addView(rb)
+        val bioGroup = buildSingleChoiceRadioGroup(
+            context = context,
+            options = BiometricPolicy.entries,
+            initialSelection = store.biometricPolicy,
+            labelOf = { "${AppLocalizer.biometricName(lctx, it)}\n${AppLocalizer.biometricDescription(lctx, it)}" },
+            textSizeSp = 12f
+        ) { policy ->
+            store.biometricPolicy = policy
+            listener.onBiometricPolicyChanged(policy)
         }
         root.addView(bioGroup)
 
         root.addView(spacer(context, gap))
         root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_theme)))
-        val themeGroup = RadioGroup(context)
-        ThemeID.entries.forEach { theme ->
-            val rb = RadioButton(context).apply {
-                text = AppLocalizer.themeLabel(lctx, theme)
-                setTextColor(Color.parseColor("#E5E7EB"))
-                isChecked = store.themeId == theme
-                setOnClickListener {
-                    store.themeId = theme
-                    listener.onThemeChanged(theme)
-                }
-            }
-            themeGroup.addView(rb)
+        val themeGroup = buildSingleChoiceRadioGroup(
+            context = context,
+            options = ThemeID.entries,
+            initialSelection = store.themeId,
+            labelOf = { AppLocalizer.themeLabel(lctx, it) }
+        ) { theme ->
+            store.themeId = theme
+            listener.onThemeChanged(theme)
         }
         root.addView(themeGroup)
 
@@ -628,18 +683,14 @@ object SettingsDialog {
 
         root.addView(spacer(context, gap))
         root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_app_icon)))
-        val iconGroup = RadioGroup(context)
-        AppIconChoice.entries.forEach { choice ->
-            val rb = RadioButton(context).apply {
-                text = AppLocalizer.appIconName(lctx, choice)
-                setTextColor(Color.parseColor("#E5E7EB"))
-                isChecked = store.appIconChoice == choice
-                setOnClickListener {
-                    store.appIconChoice = choice
-                    listener.onAppIconChanged(choice)
-                }
-            }
-            iconGroup.addView(rb)
+        val iconGroup = buildSingleChoiceRadioGroup(
+            context = context,
+            options = AppIconChoice.entries,
+            initialSelection = store.appIconChoice,
+            labelOf = { AppLocalizer.appIconName(lctx, it) }
+        ) { choice ->
+            store.appIconChoice = choice
+            listener.onAppIconChanged(choice)
         }
         root.addView(iconGroup)
 
@@ -896,6 +947,50 @@ object SettingsDialog {
         }
         ViewCompat.requestApplyInsets(scroll)
         return handle
+    }
+
+    private fun <T> buildSingleChoiceRadioGroup(
+        context: Context,
+        options: List<T>,
+        initialSelection: T,
+        labelOf: (T) -> String,
+        textSizeSp: Float? = null,
+        onSelected: (T) -> Unit
+    ): RadioGroup {
+        val spec = SingleChoiceRadioSpec(
+            options = options,
+            initialSelection = initialSelection,
+            labelOf = labelOf,
+            idProvider = { View.generateViewId() }
+        )
+        val group = RadioGroup(context)
+        bindSingleChoiceRadioGroup(
+            host = object : SingleChoiceRadioHost {
+                override fun addUncheckedButton(id: Int, label: String) {
+                    val rb = RadioButton(context).apply {
+                        this.id = id
+                        text = label
+                        textSizeSp?.let { textSize = it }
+                        setTextColor(Color.parseColor("#E5E7EB"))
+                        isChecked = false
+                    }
+                    group.addView(rb)
+                }
+
+                override fun check(id: Int) {
+                    group.check(id)
+                }
+
+                override fun setOnCheckedChangeListener(listener: (Int) -> Unit) {
+                    group.setOnCheckedChangeListener { _, checkedId ->
+                        listener(checkedId)
+                    }
+                }
+            },
+            spec = spec,
+            onSelected = onSelected
+        )
+        return group
     }
 
     private fun sectionTitle(context: Context, title: String): TextView =
