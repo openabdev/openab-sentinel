@@ -26,6 +26,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.ttmuse.sentinel.BuildConfig
 import com.ttmuse.sentinel.R
 import com.ttmuse.sentinel.crypto.DeviceKeyInfo
 import com.ttmuse.sentinel.demo.DemoEventGenerator
@@ -54,7 +55,34 @@ data class ProfileSplitMenuItem(
 )
 
 /**
- * Pure presentation-layer masking helper for key IDs and device IDs (#360).
+ * Pure presentation-layer snapshot for the read-only endpoint info rows at the top
+ * of Settings, mirroring iOS Settings section 1 (#360).
+ *
+ * Endpoint URL, pairing status, Device ID, and RP ID are displayed unmasked;
+ * masking applies strictly to key material.
+ */
+data class EndpointInfoSnapshot(
+    val endpoint: String,
+    val isPaired: Boolean,
+    val deviceId: String,
+    val rpId: String
+)
+
+/**
+ * Pure presentation-layer formatter for the Settings Version read-only info row (#360).
+ */
+fun formatAppVersion(
+    versionName: String?,
+    versionCode: Int?,
+    placeholder: String = "—"
+): String {
+    val name = versionName?.trim().orEmpty()
+    if (name.isEmpty()) return placeholder
+    return if (versionCode != null && versionCode > 0) "$name ($versionCode)" else name
+}
+
+/**
+ * Pure presentation-layer masking helper for sensitive key material (#360).
  * Never mutates stored values.
  */
 fun maskIdentifier(
@@ -84,6 +112,32 @@ data class SettingsProfileUiState(
     val unpairErrorsByEndpoint: Map<String, String> = emptyMap()
 ) {
     val isEmpty: Boolean get() = profiles.isEmpty()
+
+    val activeProfile: EndpointProfile?
+        get() = profiles.firstOrNull { it.endpoint == activeEndpoint }
+
+    fun endpointInfoSnapshot(placeholder: String = "—"): EndpointInfoSnapshot {
+        val current = activeProfile
+        return if (current != null) {
+            EndpointInfoSnapshot(
+                endpoint = current.endpoint,
+                isPaired = true,
+                deviceId = current.deviceId?.takeIf { it.isNotBlank() } ?: placeholder,
+                rpId = current.rpId.takeIf { it.isNotBlank() } ?: placeholder
+            )
+        } else {
+            EndpointInfoSnapshot(
+                endpoint = placeholder,
+                isPaired = false,
+                deviceId = placeholder,
+                rpId = placeholder
+            )
+        }
+    }
+
+    fun formatProfileMetaValues(profile: EndpointProfile, noneLabel: String = "none"): Pair<String, String> =
+        maskIdentifier(profile.keyId, noneLabel = noneLabel) to
+            (profile.deviceId?.takeIf { it.isNotBlank() } ?: noneLabel)
 
     fun isUnpairing(endpoint: String): Boolean = endpoint in unpairingEndpoints
 
@@ -644,6 +698,38 @@ object SettingsDialog {
             setPadding(pad, pad, pad, pad)
         }
 
+        // Read-only current endpoint info card mirroring iOS Settings section 1 (#360).
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_current_endpoint)))
+        val infoCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedCardBackground(density)
+            setPadding(
+                (12 * density).toInt(),
+                (10 * density).toInt(),
+                (12 * density).toInt(),
+                (10 * density).toInt()
+            )
+        }
+        val infoEndpointValue = infoValueView(context, monospace = true)
+        val infoStatusValue = infoValueView(context, monospace = false)
+        val infoDeviceIdValue = infoValueView(context, monospace = true)
+        val infoRpIdValue = infoValueView(context, monospace = true)
+        val infoPlaceholderInitial = lctx.getString(R.string.settings_value_placeholder)
+        val infoVersionValue = infoValueView(context, monospace = true).apply {
+            text = formatAppVersion(
+                versionName = BuildConfig.VERSION_NAME,
+                versionCode = BuildConfig.VERSION_CODE,
+                placeholder = infoPlaceholderInitial
+            )
+        }
+        infoCard.addView(infoRow(context, density, lctx.getString(R.string.settings_label_endpoint), infoEndpointValue))
+        infoCard.addView(infoRow(context, density, lctx.getString(R.string.settings_label_pairing_status), infoStatusValue))
+        infoCard.addView(infoRow(context, density, lctx.getString(R.string.settings_label_device_id), infoDeviceIdValue))
+        infoCard.addView(infoRow(context, density, lctx.getString(R.string.settings_label_rp_id), infoRpIdValue))
+        infoCard.addView(infoRow(context, density, lctx.getString(R.string.settings_label_version), infoVersionValue))
+        root.addView(infoCard)
+
+        root.addView(spacer(context, gap))
         root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_language)))
         val languageGroup = RadioGroup(context)
         AppLanguage.entries.forEach { lang ->
@@ -999,7 +1085,21 @@ object SettingsDialog {
         lateinit var handle: Handle
 
         val demoUnpairMessage = lctx.getString(R.string.toast_demo_unpair_blocked)
+        val infoPlaceholder = lctx.getString(R.string.settings_value_placeholder)
         val renderProfileState: (SettingsProfileUiState) -> Unit = { state ->
+            val info = state.endpointInfoSnapshot(placeholder = infoPlaceholder)
+            infoEndpointValue.text = info.endpoint
+            infoStatusValue.text = if (info.isPaired) {
+                lctx.getString(R.string.settings_status_paired)
+            } else {
+                lctx.getString(R.string.settings_status_unpaired)
+            }
+            infoStatusValue.setTextColor(
+                if (info.isPaired) Color.parseColor("#4ADE80") else Color.parseColor("#9CA3AF")
+            )
+            infoDeviceIdValue.text = info.deviceId
+            infoRpIdValue.text = info.rpId
+
             profilesContainer.removeAllViews()
             if (state.isEmpty) {
                 profilesContainer.addView(TextView(context).apply {
@@ -1040,10 +1140,11 @@ object SettingsDialog {
                         setTextColor(Color.parseColor("#F3F4F6"))
                     })
                     card.addView(TextView(context).apply {
+                        val (maskedKey, visibleDeviceId) = state.formatProfileMetaValues(p, noneLabel = noneLabel)
                         text = lctx.getString(
                             R.string.settings_profile_meta,
-                            maskIdentifier(p.keyId, noneLabel = noneLabel),
-                            maskIdentifier(p.deviceId, noneLabel = noneLabel)
+                            maskedKey,
+                            visibleDeviceId
                         )
                         textSize = 11.5f
                         typeface = Typeface.MONOSPACE
@@ -1202,6 +1303,40 @@ object SettingsDialog {
         )
         return group
     }
+
+    private fun infoValueView(context: Context, monospace: Boolean): TextView =
+        TextView(context).apply {
+            textSize = if (monospace) 11.5f else 12.5f
+            if (monospace) {
+                typeface = Typeface.MONOSPACE
+            }
+            setTextColor(Color.parseColor("#F3F4F6"))
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+        }
+
+    private fun infoRow(
+        context: Context,
+        density: Float,
+        label: String,
+        valueView: TextView
+    ): LinearLayout =
+        LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            setPadding(0, (3 * density).toInt(), 0, (3 * density).toInt())
+            addView(TextView(context).apply {
+                text = label
+                textSize = 12f
+                setTextColor(Color.parseColor("#9CA3AF"))
+                setPadding(0, 0, (12 * density).toInt(), 0)
+            })
+            addView(valueView)
+        }
 
     private fun roundedCardBackground(density: Float): GradientDrawable =
         GradientDrawable().apply {

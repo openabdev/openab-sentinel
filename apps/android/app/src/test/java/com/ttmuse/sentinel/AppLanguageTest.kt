@@ -100,6 +100,24 @@ class AppLanguageTest {
         assertEquals("更新中…", zhMap["settings_autopilot_updating"])
         assertEquals("Refresh", enMap["settings_autopilot_refresh"])
         assertEquals("重新整理", zhMap["settings_autopilot_refresh"])
+        assertEquals("Current Endpoint", enMap["settings_section_current_endpoint"])
+        assertEquals("目前端點", zhMap["settings_section_current_endpoint"])
+        assertEquals("Endpoint", enMap["settings_label_endpoint"])
+        assertEquals("端點", zhMap["settings_label_endpoint"])
+        assertEquals("Pairing Status", enMap["settings_label_pairing_status"])
+        assertEquals("配對狀態", zhMap["settings_label_pairing_status"])
+        assertEquals("Device ID", enMap["settings_label_device_id"])
+        assertEquals("裝置 ID", zhMap["settings_label_device_id"])
+        assertEquals("RP ID", enMap["settings_label_rp_id"])
+        assertEquals("RP ID", zhMap["settings_label_rp_id"])
+        assertEquals("Version", enMap["settings_label_version"])
+        assertEquals("版本", zhMap["settings_label_version"])
+        assertEquals("Paired", enMap["settings_status_paired"])
+        assertEquals("已配對", zhMap["settings_status_paired"])
+        assertEquals("Unpaired", enMap["settings_status_unpaired"])
+        assertEquals("未配對", zhMap["settings_status_unpaired"])
+        assertEquals("—", enMap["settings_value_placeholder"])
+        assertEquals("—", zhMap["settings_value_placeholder"])
         assertFalse(enMap["icon_pushou_name"]!!.any { it in '\u4e00'..'\u9fff' })
         assertFalse(enMap["icon_shaobing_name"]!!.any { it in '\u4e00'..'\u9fff' })
         assertEquals("Mode: %1\$s", enMap["autopilot_mode_prefix"])
@@ -136,7 +154,15 @@ class AppLanguageTest {
                 "settings_autopilot_refresh",
                 "action_details",
                 "dialog_profile_details_title",
-                "dialog_profile_details_message"
+                "dialog_profile_details_message",
+                "settings_section_current_endpoint",
+                "settings_label_endpoint",
+                "settings_label_pairing_status",
+                "settings_label_device_id",
+                "settings_label_rp_id",
+                "settings_label_version",
+                "settings_status_paired",
+                "settings_status_unpaired"
             ).any { key -> enMap[key]!!.any { it in '\u4e00'..'\u9fff' } }
         )
     }

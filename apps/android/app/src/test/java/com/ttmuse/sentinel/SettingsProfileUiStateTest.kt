@@ -22,6 +22,7 @@ import com.ttmuse.sentinel.ui.SettingsDialog
 import com.ttmuse.sentinel.ui.SettingsProfileUiState
 import com.ttmuse.sentinel.ui.UnpairCoordinator
 import com.ttmuse.sentinel.ui.UnpairSessionRegistry
+import com.ttmuse.sentinel.ui.formatAppVersion
 import com.ttmuse.sentinel.ui.maskIdentifier
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -881,5 +882,51 @@ class SettingsProfileUiStateTest {
         assertFalse(unpairingItems.first { it.action == ProfileMenuAction.UNPAIR }.enabled)
         assertTrue(unpairingItems.first { it.action == ProfileMenuAction.DETAILS }.enabled)
         assertFalse(unpairingItems.first { it.action == ProfileMenuAction.DELETE }.enabled)
+    }
+
+    @Test
+    fun endpointInfoSnapshotShowsUnmaskedEndpointDeviceIdAndRpIdWithPlaceholderWhenUnpaired() {
+        val longDeviceId = "dev_550e8400-e29b-41d4-a716-446655440000"
+        val longKeyId = "pk_0123456789abcdef9876543210"
+        val pairedProfile = profileA.copy(
+            deviceId = longDeviceId,
+            keyId = longKeyId
+        )
+        val pairedState = SettingsProfileUiState(
+            profiles = listOf(pairedProfile),
+            activeEndpoint = pairedProfile.endpoint,
+            keyInfo = keyInfoA.copy(keyId = longKeyId)
+        )
+        val info = pairedState.endpointInfoSnapshot()
+        assertTrue(info.isPaired)
+        assertEquals(pairedProfile.endpoint, info.endpoint)
+        assertEquals(longDeviceId, info.deviceId)
+        assertEquals(pairedProfile.rpId, info.rpId)
+
+        // Key material stays masked while Device ID is displayed unmasked.
+        val (maskedKey, visibleDeviceId) = pairedState.formatProfileMetaValues(pairedProfile)
+        assertEquals("pk_0…3210", maskedKey)
+        assertEquals(longDeviceId, visibleDeviceId)
+
+        // Unpaired state uses clean placeholder, never blank.
+        val unpairedState = SettingsProfileUiState(
+            profiles = emptyList(),
+            activeEndpoint = null,
+            keyInfo = null
+        )
+        val unpairedInfo = unpairedState.endpointInfoSnapshot(placeholder = "—")
+        assertFalse(unpairedInfo.isPaired)
+        assertEquals("—", unpairedInfo.endpoint)
+        assertEquals("—", unpairedInfo.deviceId)
+        assertEquals("—", unpairedInfo.rpId)
+    }
+
+    @Test
+    fun formatAppVersionFormatsNameAndCodeWithPlaceholderFallback() {
+        assertEquals("0.1.0 (1)", formatAppVersion("0.1.0", 1))
+        assertEquals("0.1.0", formatAppVersion("0.1.0", null))
+        assertEquals("0.1.0", formatAppVersion("0.1.0", 0))
+        assertEquals("—", formatAppVersion(null, 1))
+        assertEquals("—", formatAppVersion("   ", 1))
     }
 }

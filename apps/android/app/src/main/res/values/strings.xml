@@ -37,6 +37,15 @@
     <string name="settings_section_swipe">Swipe Direction</string>
     <string name="settings_swipe_swap">Swap swipe direction (left = deny, right = approve)</string>
     <string name="settings_section_app_icon">App Icon (#141)</string>
+    <string name="settings_section_current_endpoint">Current Endpoint</string>
+    <string name="settings_label_endpoint">Endpoint</string>
+    <string name="settings_label_pairing_status">Pairing Status</string>
+    <string name="settings_label_device_id">Device ID</string>
+    <string name="settings_label_rp_id">RP ID</string>
+    <string name="settings_label_version">Version</string>
+    <string name="settings_status_paired">Paired</string>
+    <string name="settings_status_unpaired">Unpaired</string>
+    <string name="settings_value_placeholder">—</string>
     <string name="settings_section_endpoints">Endpoint Profiles</string>
     <string name="settings_endpoint_hint">https://gate.example.com</string>
     <string name="settings_no_endpoints">No paired endpoints yet.</string>
