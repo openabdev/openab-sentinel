@@ -1,5 +1,6 @@
 package com.ttmuse.sentinel
 
+import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.push.ApprovalNotifier
 import com.ttmuse.sentinel.push.WakeupExpiryDecision
 import java.time.Instant
@@ -185,5 +186,65 @@ class PerEventNotificationTest {
             WakeupExpiryDecision.Post(timeoutAfterMs = 120_000L),
             ApprovalNotifier.resolveWakeupExpiry("2026-12-26T19:02:00-0500", nowMs)
         )
+    }
+
+    @Test
+    fun resolveWakeupExpiryDropsExtremePastWithoutUnderflowAndMatchesGateEvent() {
+        val extremePast = Instant.ofEpochMilli(Long.MIN_VALUE).toString()
+        val sampleNowValues = listOf(1_000L, 1_750_000_000_000L, Long.MAX_VALUE)
+
+        for (nowMs in sampleNowValues) {
+            val event = GateEvent(
+                id = "evt-extreme-past",
+                caller = "caller",
+                target = "target",
+                action = "action",
+                title = "title",
+                reason = "reason",
+                expiry = extremePast
+            )
+            assertEquals(
+                "Expected Drop for expiry=$extremePast at nowMs=$nowMs",
+                WakeupExpiryDecision.Drop,
+                ApprovalNotifier.resolveWakeupExpiry(extremePast, nowMs)
+            )
+            assertTrue(
+                "Expected GateEvent.isExpired == true for expiry=$extremePast at nowMs=$nowMs",
+                event.isExpired(nowMs)
+            )
+        }
+    }
+
+    @Test
+    fun resolveWakeupExpirySaturatesPositiveOverflowAndMatchesGateEvent() {
+        val epochZero = Instant.ofEpochMilli(0L).toString()
+        val extremeFuture = Instant.ofEpochMilli(Long.MAX_VALUE).toString()
+
+        val overflowCases = listOf(
+            epochZero to Long.MIN_VALUE,
+            extremeFuture to Long.MIN_VALUE,
+            extremeFuture to -1_000L
+        )
+
+        for ((expiry, nowMs) in overflowCases) {
+            val event = GateEvent(
+                id = "evt-extreme-future",
+                caller = "caller",
+                target = "target",
+                action = "action",
+                title = "title",
+                reason = "reason",
+                expiry = expiry
+            )
+            assertEquals(
+                "Expected saturated Post(Long.MAX_VALUE) for expiry=$expiry at nowMs=$nowMs",
+                WakeupExpiryDecision.Post(timeoutAfterMs = Long.MAX_VALUE),
+                ApprovalNotifier.resolveWakeupExpiry(expiry, nowMs)
+            )
+            assertFalse(
+                "Expected GateEvent.isExpired == false for expiry=$expiry at nowMs=$nowMs",
+                event.isExpired(nowMs)
+            )
+        }
     }
 }
