@@ -10,6 +10,7 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
@@ -48,6 +49,9 @@ data class SettingsProfileUiState(
 
     fun isUnpairing(endpoint: String): Boolean = endpoint in unpairingEndpoints
 
+    fun canSelect(endpoint: String): Boolean =
+        endpoint != activeEndpoint && !isUnpairing(endpoint)
+
     fun errorFor(endpoint: String): String? = unpairErrorsByEndpoint[endpoint]
 
     fun withUnpairStarted(endpoint: String): SettingsProfileUiState =
@@ -70,7 +74,10 @@ data class SettingsProfileUiState(
             unpairErrorsByEndpoint = unpairErrorsByEndpoint - unpairedEndpoint
         )
 
-    fun withUnpairFailed(endpoint: String, message: String): SettingsProfileUiState =
+    fun withUnpairFailed(
+        endpoint: String,
+        message: String
+    ): SettingsProfileUiState =
         copy(
             unpairingEndpoints = unpairingEndpoints - endpoint,
             unpairErrorsByEndpoint = unpairErrorsByEndpoint + (endpoint to message)
@@ -167,6 +174,9 @@ class UnpairCoordinator(
 
         fun formatFailureMessage(error: Throwable): String =
             "Unpair failed — server did not revoke device (${error.message}). Local key kept; please retry."
+
+        fun formatLocalDeleteFailureMessage(error: Throwable): String =
+            "Failed to delete local device key (${error.message}). Local profile kept; please retry."
     }
 
     val inFlightEndpoints: Set<String>
@@ -181,7 +191,8 @@ class UnpairCoordinator(
 
     fun recordSuccess(endpoint: String) = registry.recordSuccess(endpoint)
 
-    fun recordFailure(endpoint: String, message: String) = registry.recordFailure(endpoint, message)
+    fun recordFailure(endpoint: String, message: String) =
+        registry.recordFailure(endpoint, message)
 
     fun buildState(
         profiles: List<EndpointProfile>,
@@ -194,6 +205,48 @@ class UnpairCoordinator(
         unpairingEndpoints = registry.inFlightEndpoints,
         unpairErrorsByEndpoint = registry.errorsByEndpoint
     )
+
+    private suspend fun executeGuarded(
+        endpoint: String,
+        isDemoMode: Boolean,
+        runAction: suspend () -> UnpairResult,
+        formatError: (Throwable) -> String,
+        onStarted: () -> Unit,
+        onFinished: (UnpairResult, String?) -> Unit,
+        onDemoBlocked: (String) -> Unit
+    ): Boolean {
+        if (isDemoMode) {
+            recordFailure(endpoint, DEMO_MODE_UNPAIR_MESSAGE)
+            onDemoBlocked(DEMO_MODE_UNPAIR_MESSAGE)
+            return false
+        }
+        if (!tryStart(endpoint)) {
+            return false
+        }
+        var settled = false
+        return try {
+            onStarted()
+            val result = runAction()
+            val errorMessage = when (result) {
+                is UnpairResult.Success -> {
+                    recordSuccess(endpoint)
+                    null
+                }
+                is UnpairResult.Failed -> {
+                    val msg = formatError(result.error)
+                    recordFailure(endpoint, msg)
+                    msg
+                }
+            }
+            settled = true
+            onFinished(result, errorMessage)
+            true
+        } finally {
+            if (!settled) {
+                registry.clearInFlight(endpoint)
+            }
+        }
+    }
 
     /**
      * Guards and executes an async unpair request.
@@ -209,39 +262,35 @@ class UnpairCoordinator(
         onStarted: () -> Unit = {},
         onFinished: (UnpairResult, String?) -> Unit = { _, _ -> },
         onDemoBlocked: (String) -> Unit = {}
-    ): Boolean {
-        if (isDemoMode) {
-            recordFailure(endpoint, DEMO_MODE_UNPAIR_MESSAGE)
-            onDemoBlocked(DEMO_MODE_UNPAIR_MESSAGE)
-            return false
-        }
-        if (!tryStart(endpoint)) {
-            return false
-        }
-        var settled = false
-        return try {
-            onStarted()
-            val result = runUnpair()
-            val errorMessage = when (result) {
-                is UnpairResult.Success -> {
-                    recordSuccess(endpoint)
-                    null
-                }
-                is UnpairResult.Failed -> {
-                    val msg = formatFailureMessage(result.error)
-                    recordFailure(endpoint, msg)
-                    msg
-                }
-            }
-            settled = true
-            onFinished(result, errorMessage)
-            true
-        } finally {
-            if (!settled) {
-                registry.clearInFlight(endpoint)
-            }
-        }
-    }
+    ): Boolean = executeGuarded(
+        endpoint = endpoint,
+        isDemoMode = isDemoMode,
+        runAction = runUnpair,
+        formatError = ::formatFailureMessage,
+        onStarted = onStarted,
+        onFinished = onFinished,
+        onDemoBlocked = onDemoBlocked
+    )
+
+    /**
+     * Guards and executes a user-confirmed local-only profile removal (#317).
+     */
+    suspend fun removeLocalOnly(
+        endpoint: String,
+        isDemoMode: Boolean,
+        runRemoveLocal: suspend () -> UnpairResult,
+        onStarted: () -> Unit = {},
+        onFinished: (UnpairResult, String?) -> Unit = { _, _ -> },
+        onDemoBlocked: (String) -> Unit = {}
+    ): Boolean = executeGuarded(
+        endpoint = endpoint,
+        isDemoMode = isDemoMode,
+        runAction = runRemoveLocal,
+        formatError = ::formatLocalDeleteFailureMessage,
+        onStarted = onStarted,
+        onFinished = onFinished,
+        onDemoBlocked = onDemoBlocked
+    )
 }
 
 /**
@@ -481,6 +530,7 @@ object SettingsDialog {
         fun onPairEndpoint(endpoint: String)
         fun onSelectProfile(endpoint: String)
         fun onUnpairProfile(endpoint: String)
+        fun onRemoveLocalProfileOnly(endpoint: String) {}
         fun onResetDemo()
         fun onRefreshAutopilot() {}
         fun onToggleAutopilot(targetMode: AutopilotMode) {}
@@ -779,7 +829,7 @@ object SettingsDialog {
         }
 
         root.addView(spacer(context, gap))
-        root.addView(sectionTitle(context, "Autopilot (#296)"))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_autopilot)))
         val autopilotModeText = TextView(context).apply {
             textSize = 13f
             setTextColor(Color.parseColor("#E5E7EB"))
@@ -819,7 +869,7 @@ object SettingsDialog {
         autopilotActions.addView(autopilotRefreshBtn)
         root.addView(autopilotActions)
         root.addView(TextView(context).apply {
-            text = "In-memory only — server restart reverts to policy.toml value (重啟回 policy.toml 值). Orange stays locked off (MVP lock). Red is always type-locked. Switching requires biometric confirmation."
+            text = lctx.getString(R.string.settings_autopilot_note)
             textSize = 11f
             setTextColor(Color.parseColor("#9CA3AF"))
             setPadding(0, 2, 0, 4)
@@ -895,10 +945,12 @@ object SettingsDialog {
                         setTextColor(Color.parseColor("#E5E7EB"))
                         setPadding(0, 6, 0, 2)
                     })
+                    val canSelect = state.canSelect(p.endpoint)
                     val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
                     row.addView(Button(context).apply {
                         text = lctx.getString(R.string.action_use)
-                        isEnabled = !unpairing
+                        isEnabled = canSelect
+                        alpha = if (canSelect) 1.0f else 0.45f
                         setOnClickListener { listener.onSelectProfile(p.endpoint) }
                     })
                     row.addView(Button(context).apply {
@@ -909,6 +961,35 @@ object SettingsDialog {
                         }
                         isEnabled = !unpairing
                         setOnClickListener { listener.onUnpairProfile(p.endpoint) }
+                    })
+                    row.addView(Button(context).apply {
+                        text = "▽"
+                        contentDescription = lctx.getString(R.string.cd_more_profile_actions)
+                        isEnabled = !unpairing
+                        minimumWidth = (44 * density).toInt()
+                        setPadding((10 * density).toInt(), 0, (10 * density).toInt(), 0)
+                        setOnClickListener { anchor ->
+                            PopupMenu(context, anchor).apply {
+                                menu.add(lctx.getString(R.string.action_delete))
+                                setOnMenuItemClickListener {
+                                    AlertDialog.Builder(context)
+                                        .setTitle(lctx.getString(R.string.dialog_remove_local_title))
+                                        .setMessage(
+                                            lctx.getString(
+                                                R.string.dialog_remove_local_message,
+                                                p.endpoint
+                                            )
+                                        )
+                                        .setNegativeButton(lctx.getString(R.string.action_cancel), null)
+                                        .setPositiveButton(lctx.getString(R.string.action_delete)) { _, _ ->
+                                            listener.onRemoveLocalProfileOnly(p.endpoint)
+                                        }
+                                        .show()
+                                    true
+                                }
+                                show()
+                            }
+                        }
                     })
                     profilesContainer.addView(row)
                     if (!rowError.isNullOrBlank()) {

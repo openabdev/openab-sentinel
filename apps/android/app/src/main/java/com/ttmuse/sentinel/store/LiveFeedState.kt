@@ -6,6 +6,7 @@ import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.net.GateHttpException
 import com.ttmuse.sentinel.net.PairingClientProtocol
+import java.io.IOException
 
 /**
  * An expired hold card retained in memory for display-only `"已過期"` rendering (#304).
@@ -451,8 +452,22 @@ class LiveFeedState {
 
 sealed class UnpairResult {
     data class Success(val endpoint: String) : UnpairResult()
-    data class Failed(val endpoint: String, val error: Throwable) : UnpairResult()
+    data class Failed(
+        val endpoint: String,
+        val error: Throwable,
+        val isUnreachable: Boolean = isServerUnreachable(error)
+    ) : UnpairResult()
 }
+
+/**
+ * Returns true when [error] indicates the server could not be reached over the network
+ * (e.g., DNS failure, connection refused, timeout, or no route to host).
+ *
+ * Reachable-server failures such as [GateHttpException] (HTTP 4xx/5xx) or protocol
+ * mismatches return `false` so they stay on the normal retryable unpair path.
+ */
+fun isServerUnreachable(error: Throwable): Boolean =
+    generateSequence(error) { it.cause }.any { it is IOException }
 
 /**
  * Revokes the device on the server BEFORE deleting the local key alias and profile (B11-F5).
@@ -477,6 +492,30 @@ fun unpairSafely(
     }
     val alias = profile.keyAlias ?: KeyAliasPolicy.aliasForEndpoint(profile.endpoint)
     runCatching { keyStoreProvider.forAlias(alias).deleteKey() }
+    store.removeProfile(profile.endpoint)
+    return UnpairResult.Success(profile.endpoint)
+}
+
+/**
+ * Deletes a profile and its local key material WITHOUT contacting the server.
+ * Intended only for user-confirmed cleanup of a local profile (#317).
+ *
+ * Key deletion is the only security control on this path, so any keystore
+ * failure aborts removal and preserves the profile so the user can retry.
+ */
+fun removeLocalProfileOnly(
+    endpoint: String,
+    store: ProfileStore,
+    keyStoreProvider: KeyStoreProvider
+): UnpairResult {
+    val profile = store.getProfile(endpoint)
+        ?: return UnpairResult.Success(endpoint)
+    val alias = profile.keyAlias ?: KeyAliasPolicy.aliasForEndpoint(profile.endpoint)
+    try {
+        keyStoreProvider.forAlias(alias).deleteKey()
+    } catch (e: Throwable) {
+        return UnpairResult.Failed(profile.endpoint, e)
+    }
     store.removeProfile(profile.endpoint)
     return UnpairResult.Success(profile.endpoint)
 }

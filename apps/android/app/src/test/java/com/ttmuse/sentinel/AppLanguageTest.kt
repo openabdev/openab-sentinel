@@ -82,11 +82,40 @@ class AppLanguageTest {
         assertEquals("鋪首獸面 K（預設）", zhMap["icon_pushou_name"])
         assertEquals("Classic Shaobing", enMap["icon_shaobing_name"])
         assertEquals("原版燒餅", zhMap["icon_shaobing_name"])
+        assertEquals("Add Pairing Endpoint", enMap["action_pair_endpoint"])
+        assertEquals("新增配對端點", zhMap["action_pair_endpoint"])
+        assertFalse(enMap.containsKey("action_remove_local_only"))
+        assertFalse(zhMap.containsKey("action_remove_local_only"))
+        assertEquals("Delete", enMap["action_delete"])
+        assertEquals("刪除", zhMap["action_delete"])
+        assertEquals("More profile actions", enMap["cd_more_profile_actions"])
+        assertEquals("更多設定檔操作", zhMap["cd_more_profile_actions"])
         assertFalse(enMap["icon_pushou_name"]!!.any { it in '\u4e00'..'\u9fff' })
         assertFalse(enMap["icon_shaobing_name"]!!.any { it in '\u4e00'..'\u9fff' })
         assertEquals("Mode: %1\$s", enMap["autopilot_mode_prefix"])
         assertEquals("模式：%1\$s", zhMap["autopilot_mode_prefix"])
         assertFalse(enMap["autopilot_mode_prefix"]!!.any { it in '\u4e00'..'\u9fff' })
+        assertFalse(enMap["action_pair_endpoint"]!!.any { it in '\u4e00'..'\u9fff' })
+        assertFalse(enMap["action_delete"]!!.any { it in '\u4e00'..'\u9fff' })
+        assertFalse(enMap["cd_more_profile_actions"]!!.any { it in '\u4e00'..'\u9fff' })
+        assertTrue(enMap["toast_unpair_unreachable"]!!.contains("▽ → Delete"))
+        assertTrue(zhMap["toast_unpair_unreachable"]!!.contains("▽ → 刪除"))
+        assertFalse(enMap["toast_remove_local_failed"]!!.any { it in '\u4e00'..'\u9fff' })
+        assertTrue(zhMap["toast_remove_local_failed"]!!.contains("刪除"))
+        assertTrue(enMap["dialog_remove_local_message"]!!.contains("orphaned"))
+        assertTrue(zhMap["dialog_remove_local_message"]!!.contains("孤兒"))
+        assertEquals("Autopilot (#296)", enMap["settings_section_autopilot"])
+        assertEquals("自動允許模式（#296）", zhMap["settings_section_autopilot"])
+        assertFalse(zhMap["settings_section_autopilot"]!!.contains("Autopilot", ignoreCase = true))
+        assertFalse(zhMap["settings_autopilot_note"]!!.contains("Autopilot", ignoreCase = true))
+        assertFalse(
+            "English Autopilot section title must not contain CJK characters",
+            enMap["settings_section_autopilot"]!!.any { it in '\u4e00'..'\u9fff' }
+        )
+        assertFalse(
+            "English Autopilot note must not contain CJK characters (#322)",
+            enMap["settings_autopilot_note"]!!.any { it in '\u4e00'..'\u9fff' }
+        )
     }
 
     @Test

@@ -79,6 +79,13 @@ final class AppLanguageTests: XCTestCase {
         XCTAssertEqual(L10n.t("settings_app_version", .en), "Version")
         XCTAssertNil(L10n.t("settings_icon_pushou_title", .en).range(of: "[\\u4e00-\\u9fff]", options: .regularExpression))
         XCTAssertNil(L10n.t("settings_icon_shaobing_title", .en).range(of: "[\\u4e00-\\u9fff]", options: .regularExpression))
+
+        XCTAssertEqual(L10n.t("settings_section_autopilot", .zhHant), "7. 自動允許模式（#296）")
+        XCTAssertEqual(L10n.t("settings_section_autopilot", .en), "7. Autopilot (#296)")
+        XCTAssertFalse(L10n.t("settings_section_autopilot", .zhHant).localizedCaseInsensitiveContains("Autopilot"))
+        XCTAssertFalse(L10n.t("settings_autopilot_note", .zhHant).localizedCaseInsensitiveContains("Autopilot"))
+        XCTAssertNil(L10n.t("settings_section_autopilot", .en).range(of: "[\\u4e00-\\u9fff]", options: .regularExpression))
+        XCTAssertNil(L10n.t("settings_autopilot_note", .en).range(of: "[\\u4e00-\\u9fff]", options: .regularExpression))
     }
 
     func testBridgeSetLocaleJavaScriptEncodesWireValue() {
