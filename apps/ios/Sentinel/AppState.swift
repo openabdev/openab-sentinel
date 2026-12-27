@@ -411,6 +411,20 @@ final class AppState: ObservableObject {
     private var expiredEventIds: Set<String> = []
     var nowProvider: () -> Date = { Date() }
     let liveFeedState = LiveFeedState()
+    let newCardTracker = NewCardTracker()
+    var hapticPlayer: CardHapticsPlaying = SystemCardHapticsPlayer()
+    var callStateChecker: CallStateChecking = SystemCallStateChecker()
+    private(set) var isAppInForeground: Bool = true
+
+    func triggerNewCardHapticsIfNeeded(for newlyArrived: [GateEvent]) {
+        guard !newlyArrived.isEmpty else { return }
+        guard HapticPolicy.shouldVibrate(
+            isInCall: callStateChecker.isInCall,
+            isForeground: isAppInForeground
+        ) else { return }
+        guard let risk = NewCardHaptics.highestRisk(in: newlyArrived) else { return }
+        hapticPlayer.play(for: risk)
+    }
 
     func isEventKnownExpired(id: String) -> Bool {
         expiredEventIds.contains(id) || liveFeedState.isKnownExpired(eventId: id)
@@ -766,6 +780,7 @@ final class AppState: ObservableObject {
         }
         profileGeneration &+= 1
         disconnectEventFeed()
+        newCardTracker.reset()
         realProfileSnapshot = RealProfileSnapshot(
             isAuthenticated: isAuthenticated,
             lastAuthMethod: lastAuthMethod,
@@ -840,6 +855,7 @@ final class AppState: ObservableObject {
         isSwitchingProfile = true
         defer { isSwitchingProfile = false }
         stopDemoGenerator()
+        newCardTracker.reset()
         events.removeAll { $0.id.hasPrefix("evt_demo_") }
         isDemoMode = false
         if let snapshot = realProfileSnapshot {
@@ -1574,10 +1590,12 @@ final class AppState: ObservableObject {
     func handleScenePhaseChanged(_ phase: ScenePhase) {
         switch phase {
         case .active:
+            isAppInForeground = true
             _ = pruneExpiredEvents()
             ensureExpiryTicker()
             handleSceneDidBecomeActive()
         case .background:
+            isAppInForeground = false
             stopExpiryTicker()
             disconnectEventFeed()
         case .inactive:
@@ -1644,6 +1662,7 @@ final class AppState: ObservableObject {
                 initialCursor: persisted?.lastCursor ?? 0,
                 initialInstanceId: persisted?.lastInstanceId
             )
+            newCardTracker.reset()
             retainedExpiredCards = []
         }
 
@@ -1697,6 +1716,7 @@ final class AppState: ObservableObject {
                         self.wsReconnectExhausted = false
                         self.wsLastConnectedAt = Date()
                         self.wsDisconnectDetail = nil
+                        self.newCardTracker.markSeededIfUnseeded()
                     } else {
                         self.wsConnecting = !self.wsReconnectExhausted
                     }
@@ -1830,6 +1850,7 @@ final class AppState: ObservableObject {
                 initialCursor: persisted?.lastCursor ?? 0,
                 initialInstanceId: persisted?.lastInstanceId
             )
+            newCardTracker.reset()
             retainedExpiredCards = []
         }
         let accepted = liveFeedState.mergeEventsIfActive(
@@ -1850,6 +1871,8 @@ final class AppState: ObservableObject {
             syncRetainedExpiredFromLiveFeed()
             reconcileSelectedEventForDetail(removedNotice: false)
             ensureExpiryTicker()
+            let newlyArrived = newCardTracker.onLiveEvents(incoming, now: nowProvider())
+            triggerNewCardHapticsIfNeeded(for: newlyArrived)
         }
     }
 
@@ -1872,6 +1895,7 @@ final class AppState: ObservableObject {
                 initialCursor: persisted?.lastCursor ?? 0,
                 initialInstanceId: persisted?.lastInstanceId
             )
+            newCardTracker.reset()
             retainedExpiredCards = []
         }
         let snapshotStartSeq = liveFeedState.markSnapshotStart()
@@ -1911,6 +1935,8 @@ final class AppState: ObservableObject {
             syncRetainedExpiredFromLiveFeed()
             reconcileSelectedEventForDetail(removedNotice: true)
             ensureExpiryTicker()
+            let newlyArrived = newCardTracker.reconcileWakeupSnapshot(events, now: nowProvider())
+            triggerNewCardHapticsIfNeeded(for: newlyArrived)
             let fetchedIds = Set(events.map(\.id))
             let hasNewData = fetchedIds != previousIds
             return hasNewData ? .newData : .noData

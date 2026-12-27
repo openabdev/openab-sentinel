@@ -203,8 +203,10 @@ protocol NotificationCenterAuthorizing {
 
 struct SystemNotificationCenterAuthorizer: NotificationCenterAuthorizing {
     func requestAuthorization(options: UNAuthorizationOptions) async -> Bool {
+        let center = UNUserNotificationCenter.current()
+        center.setNotificationCategories([WakeupNotificationBuilder.makeCategory(language: .default)])
         do {
-            return try await UNUserNotificationCenter.current().requestAuthorization(options: options)
+            return try await center.requestAuthorization(options: options)
         } catch {
             return false
         }

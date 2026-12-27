@@ -1,0 +1,287 @@
+import XCTest
+import UserNotifications
+@testable import Sentinel
+
+private final class SpyHapticPlayer: CardHapticsPlaying {
+    private(set) var playedRisks: [GateEvent.RiskLevel] = []
+
+    @MainActor func play(for risk: GateEvent.RiskLevel) {
+        playedRisks.append(risk)
+    }
+}
+
+private final class StubCallStateChecker: CallStateChecking {
+    var isInCall: Bool = false
+    init(isInCall: Bool = false) {
+        self.isInCall = isInCall
+    }
+}
+
+private final class StubGateClientForHaptics: GateDiscoveryAndDecisionClientProtocol {
+    var pendingEvents: [GateEvent] = []
+
+    func discoverGate(endpointRaw: String) async throws -> WellKnownConfig {
+        throw PairingError.invalidResponse("unused")
+    }
+
+    func fetchPendingEvents(
+        endpointRaw: String,
+        bearerToken: String?,
+        locale: String?
+    ) async throws -> [GateEvent] {
+        pendingEvents
+    }
+
+    func submitDecision(
+        _ request: SignedDecisionRequest,
+        endpointRaw: String
+    ) async throws -> DecisionOutcomeResponse {
+        throw PairingError.invalidResponse("unused")
+    }
+}
+
+final class NewCardHapticsTests: XCTestCase {
+    private let baseNow = Date(timeIntervalSince1970: 1_760_000_000)
+
+    private func makeEvent(
+        id: String,
+        cursor: Int64 = 1,
+        risk: GateEvent.RiskLevel = .none,
+        status: EventStatus = .pending,
+        expiresIn: TimeInterval = 300
+    ) -> GateEvent {
+        GateEvent(
+            id: id,
+            cursor: cursor,
+            caller: "demo-agent",
+            target: "demo-org/demo-repo",
+            action: "POST /repos/demo-org/demo-repo/issues",
+            title: "Demo approval request",
+            reason: "Unit test fixture",
+            bodyRef: nil,
+            scan: GateEvent.ScanSummary(),
+            risk: risk,
+            expiry: baseNow.addingTimeInterval(expiresIn),
+            status: status
+        )
+    }
+
+    // MARK: - Risk Tier -> Haptic Pattern Mapping
+
+    func testRiskTierMappingProducesDistinctOneTwoThreePatterns() {
+        XCTAssertEqual(
+            NewCardHaptics.pattern(for: .none),
+            CardHapticPattern(tier: 1, pulseCount: 1, style: .light)
+        )
+        XCTAssertEqual(
+            NewCardHaptics.pattern(for: .orange),
+            CardHapticPattern(tier: 2, pulseCount: 2, style: .medium)
+        )
+        XCTAssertEqual(
+            NewCardHaptics.pattern(for: .red),
+            CardHapticPattern(tier: 3, pulseCount: 3, style: .heavy)
+        )
+    }
+
+    func testHighestRiskPicksMostSevereTier() {
+        XCTAssertNil(NewCardHaptics.highestRisk(in: []))
+        XCTAssertEqual(NewCardHaptics.highestRisk(in: [makeEvent(id: "e1", risk: .none)]), GateEvent.RiskLevel.none)
+        XCTAssertEqual(
+            NewCardHaptics.highestRisk(in: [
+                makeEvent(id: "e1", risk: .none),
+                makeEvent(id: "e2", risk: .orange),
+            ]),
+            .orange
+        )
+        XCTAssertEqual(
+            NewCardHaptics.highestRisk(in: [
+                makeEvent(id: "e1", risk: .none),
+                makeEvent(id: "e2", risk: .red),
+                makeEvent(id: "e3", risk: .orange),
+            ]),
+            .red
+        )
+    }
+
+    // MARK: - HapticPolicy
+
+    func testHapticPolicySuppressesInCallAndBackground() {
+        XCTAssertTrue(HapticPolicy.shouldVibrate(isInCall: false, isForeground: true))
+        XCTAssertFalse(HapticPolicy.shouldVibrate(isInCall: true, isForeground: true))
+        XCTAssertFalse(HapticPolicy.shouldVibrate(isInCall: false, isForeground: false))
+        XCTAssertFalse(HapticPolicy.shouldVibrate(isInCall: true, isForeground: false))
+    }
+
+    // MARK: - NewCardTracker Deduplication & Suppression
+
+    func testInitialSnapshotSeedsWithoutTriggeringVibration() {
+        let tracker = NewCardTracker()
+        let initial = [makeEvent(id: "evt_1", cursor: 1), makeEvent(id: "evt_2", cursor: 2)]
+
+        let result = tracker.reconcileWakeupSnapshot(initial, now: baseNow)
+        XCTAssertTrue(result.isEmpty)
+        XCTAssertTrue(tracker.isSeeded)
+        XCTAssertTrue(tracker.hasSeen(eventId: "evt_1"))
+        XCTAssertTrue(tracker.hasSeen(eventId: "evt_2"))
+    }
+
+    func testReconnectReplayAndDuplicateLiveFramesDoNotReVibrate() {
+        let tracker = NewCardTracker()
+        let existing = makeEvent(id: "evt_1", cursor: 1, risk: .orange)
+        tracker.seedFromSnapshot([existing])
+
+        // Reconnect replay of already-seen event
+        XCTAssertTrue(tracker.onLiveEvents([existing], now: baseNow).isEmpty)
+
+        // Genuinely new card arrives once
+        let fresh = makeEvent(id: "evt_2", cursor: 2, risk: .red)
+        XCTAssertEqual(tracker.onLiveEvents([fresh], now: baseNow).map(\.id), ["evt_2"])
+
+        // Duplicate live frame for evt_2
+        XCTAssertTrue(tracker.onLiveEvents([fresh], now: baseNow).isEmpty)
+
+        // State change for already-seen card
+        let updated = makeEvent(id: "evt_2", cursor: 3, risk: .red, status: .approved)
+        XCTAssertTrue(tracker.onLiveEvents([updated], now: baseNow).isEmpty)
+
+        // Refresh snapshot containing evt_1 and evt_2
+        XCTAssertTrue(tracker.reconcileWakeupSnapshot([existing, fresh], now: baseNow).isEmpty)
+    }
+
+    func testExpiredOrNonPendingEventsNeverTriggerVibration() {
+        let tracker = NewCardTracker()
+        tracker.seedFromSnapshot([])
+
+        let expired = makeEvent(id: "evt_exp", cursor: 1, risk: .red, expiresIn: -10)
+        let denied = makeEvent(id: "evt_den", cursor: 2, risk: .orange, status: .denied)
+        let pending = makeEvent(id: "evt_ok", cursor: 3, risk: .none, status: .pending)
+
+        let newlyArrived = tracker.onLiveEvents([expired, denied, pending], now: baseNow)
+        XCTAssertEqual(newlyArrived.map(\.id), ["evt_ok"])
+    }
+
+    func testMarkSeededIfUnseededAllowsSubsequentLiveEventsToVibrate() {
+        let tracker = NewCardTracker()
+        let beforeSeed = makeEvent(id: "evt_0", cursor: 1)
+        XCTAssertTrue(tracker.onLiveEvents([beforeSeed], now: baseNow).isEmpty)
+
+        tracker.markSeededIfUnseeded()
+        let afterSeed = makeEvent(id: "evt_1", cursor: 2, risk: .orange)
+        XCTAssertEqual(tracker.onLiveEvents([afterSeed], now: baseNow).map(\.id), ["evt_1"])
+    }
+
+    func testWakeupSnapshotAfterSeedReturnsOnlyNewPendingCards() {
+        let tracker = NewCardTracker()
+        let evt1 = makeEvent(id: "evt_1", cursor: 1)
+        XCTAssertTrue(tracker.reconcileWakeupSnapshot([evt1], now: baseNow).isEmpty)
+
+        let evt2 = makeEvent(id: "evt_2", cursor: 2, risk: .red)
+        let evt3Expired = makeEvent(id: "evt_3", cursor: 3, risk: .orange, expiresIn: -5)
+        let arrived = tracker.reconcileWakeupSnapshot([evt1, evt2, evt3Expired], now: baseNow)
+        XCTAssertEqual(arrived.map(\.id), ["evt_2"])
+    }
+
+    func testResetClearsSeenIdsAndUnseeds() {
+        let tracker = NewCardTracker()
+        let evt1 = makeEvent(id: "evt_1", cursor: 1)
+        tracker.seedFromSnapshot([evt1])
+        XCTAssertTrue(tracker.hasSeen(eventId: "evt_1"))
+
+        tracker.reset()
+        XCTAssertFalse(tracker.isSeeded)
+        XCTAssertFalse(tracker.hasSeen(eventId: "evt_1"))
+    }
+
+    // MARK: - Generic Lock-Screen Notification Builder (#224 Scenarios 1 & 2)
+
+    func testGenericWakeupNotificationContentNeverExposesRequestDetails() {
+        for lang in AppLanguage.allCases {
+            let content = WakeupNotificationBuilder.makeContent(language: lang)
+            XCTAssertFalse(content.title.isEmpty)
+            XCTAssertFalse(content.body.isEmpty)
+            XCTAssertEqual(content.sound, .default)
+            XCTAssertEqual(content.categoryIdentifier, WakeupNotificationBuilder.categoryIdentifier)
+            XCTAssertFalse(content.body.contains("DELETE"))
+            XCTAssertFalse(content.body.contains("POST"))
+            XCTAssertFalse(content.body.contains("http"))
+
+            let category = WakeupNotificationBuilder.makeCategory(language: lang)
+            XCTAssertEqual(category.identifier, WakeupNotificationBuilder.categoryIdentifier)
+            XCTAssertEqual(category.hiddenPreviewsBodyPlaceholder, content.body)
+        }
+    }
+
+    func testNotificationIdentifierIsPerEventWithFallback() {
+        XCTAssertEqual(
+            WakeupNotificationBuilder.notificationIdentifier(for: "evt_abc123"),
+            "sentinel_event_evt_abc123"
+        )
+        XCTAssertEqual(
+            WakeupNotificationBuilder.notificationIdentifier(for: "   "),
+            WakeupNotificationBuilder.genericIdentifier
+        )
+        XCTAssertEqual(
+            WakeupNotificationBuilder.notificationIdentifier(for: nil),
+            WakeupNotificationBuilder.genericIdentifier
+        )
+    }
+
+    // MARK: - AppState Integration
+
+    @MainActor
+    func testAppStateSeedsOnInitialSnapshotVibratesOncePerNewLiveCardAndRespectsSuppression() async throws {
+        let suite = "com.ttmuse.sentinel.tests.haptics-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let tempQueue = FileManager.default.temporaryDirectory
+            .appendingPathComponent("haptics-queue-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempQueue) }
+
+        let stubClient = StubGateClientForHaptics()
+        let spy = SpyHapticPlayer()
+        let callChecker = StubCallStateChecker(isInCall: false)
+
+        let state = AppState(
+            gateClient: stubClient,
+            decisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+            userDefaults: defaults,
+            demoDecisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+            demoPreferences: InMemoryPreferencesStore()
+        )
+        state.nowProvider = { self.baseNow }
+        state.hapticPlayer = spy
+        state.callStateChecker = callChecker
+        state.endpoint = "https://demo.example.invalid"
+
+        // 1. Initial snapshot seeds without vibration
+        let evt1 = makeEvent(id: "evt_seed_1", cursor: 1, risk: .orange)
+        stubClient.pendingEvents = [evt1]
+        _ = await state.refreshPendingEvents()
+        XCTAssertEqual(spy.playedRisks, [])
+
+        // 2. Live arrival of a new red card plays tier 3 haptic once
+        let evt2 = makeEvent(id: "evt_live_2", cursor: 2, risk: .red)
+        state.mergeLiveEvents([evt2], endpoint: state.endpoint, epoch: 0)
+        XCTAssertEqual(spy.playedRisks, [.red])
+
+        // 3. Replaying evt2 via WS or refresh does NOT vibrate again
+        state.mergeLiveEvents([evt2], endpoint: state.endpoint, epoch: 0)
+        stubClient.pendingEvents = [evt1, evt2]
+        _ = await state.refreshPendingEvents()
+        XCTAssertEqual(spy.playedRisks, [.red])
+
+        // 4. In-call suppression prevents haptic even for a brand-new card
+        callChecker.isInCall = true
+        let evt3 = makeEvent(id: "evt_call_3", cursor: 3, risk: .orange)
+        state.mergeLiveEvents([evt3], endpoint: state.endpoint, epoch: 0)
+        XCTAssertEqual(spy.playedRisks, [.red])
+
+        // 5. Background suppression prevents foreground haptic
+        callChecker.isInCall = false
+        state.handleScenePhaseChanged(.background)
+        let evt4 = makeEvent(id: "evt_bg_4", cursor: 4, risk: .none)
+        state.mergeLiveEvents([evt4], endpoint: state.endpoint, epoch: 0)
+        XCTAssertEqual(spy.playedRisks, [.red])
+    }
+}

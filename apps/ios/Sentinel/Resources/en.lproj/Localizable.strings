@@ -233,3 +233,7 @@
 /* Autopilot */
 "settings_section_autopilot" = "7. Autopilot (#296)";
 "settings_autopilot_note" = "In-memory only — server restart reverts to policy.toml value. Orange stays locked off (MVP lock). Red is always type-locked. Every switch requires biometric confirmation and is recorded in the server audit log.";
+
+/* Wake-up Notifications (generic lock-screen text only, #224) */
+"notif_wakeup_title" = "Sentinel";
+"notif_wakeup_body" = "New approval request";
