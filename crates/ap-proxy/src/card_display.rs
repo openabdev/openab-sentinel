@@ -20,6 +20,11 @@ pub const MAX_PAYLOAD_PREVIEW_CHARS: usize = 120;
 /// bodies are never truncated for scrolling approvers, while still bounding WebSocket frame
 /// size and in-memory event storage against pathological multi-MB payloads.
 pub const MAX_PAYLOAD_FIELD_BYTES: usize = 262_144;
+/// Maximum total UTF-8 bytes across all fields of a single decoded payload (`#279`).
+///
+/// Set to 512 KiB (fits 2× full 65,536-char 3-byte CJK GitHub bodies untruncated) while
+/// capping worst-case per-event memory and WebSocket frame size strictly at 512 KiB.
+pub const MAX_PAYLOAD_TOTAL_BYTES: usize = 512 * 1024;
 pub const SENTINEL_REASON_HEADER: &str = "x-sentinel-reason";
 pub const MISSING_REASON_LABEL: &str = "未提供理由";
 
@@ -823,6 +828,40 @@ fn push_multiline_field(
     }
 }
 
+/// Enforce the per-event total UTF-8 byte budget (`MAX_PAYLOAD_TOTAL_BYTES`) across all fields
+/// of a decoded payload (`#279`). Each field is capped to `min(MAX_PAYLOAD_FIELD_BYTES, remaining_bytes)`
+/// on UTF-8 char boundaries. When `remaining_bytes == 0` or a field is cut by the budget, sets
+/// `payload.truncated = true` honestly and skips appending empty truncated fields.
+fn enforce_total_payload_budget(mut payload: DecodedPayload) -> DecodedPayload {
+    let mut remaining_bytes = MAX_PAYLOAD_TOTAL_BYTES;
+    let mut truncated = payload.truncated;
+    let mut kept = Vec::with_capacity(payload.fields.len());
+    for field in payload.fields {
+        if remaining_bytes == 0 {
+            truncated = true;
+            break;
+        }
+        let field_cap = MAX_PAYLOAD_FIELD_BYTES.min(remaining_bytes);
+        if field.value.len() <= field_cap {
+            remaining_bytes -= field.value.len();
+            kept.push(field);
+        } else {
+            let (capped, _) = sanitize_multiline_plain_text(&field.value, field_cap);
+            truncated = true;
+            if !capped.is_empty() && capped != "…" {
+                remaining_bytes = remaining_bytes.saturating_sub(capped.len());
+                kept.push(PayloadField {
+                    label: field.label,
+                    value: capped,
+                });
+            }
+        }
+    }
+    payload.fields = kept;
+    payload.truncated = truncated;
+    payload
+}
+
 /// Decode a held request's payload into a structured plain-text [`DecodedPayload`] (`#272`).
 ///
 /// Handles:
@@ -833,6 +872,16 @@ fn push_multiline_field(
 /// - Issue/PR edit (`PATCH /repos/{o}/{r}/issues/{n}`, `PATCH /repos/{o}/{r}/pulls/{n}`)
 /// - Fallback for unrecognized shapes (pretty-printed JSON or raw UTF-8 text, safely truncated)
 pub fn decode_request_payload(
+    method_upper: &str,
+    segs: &[&str],
+    body: Option<&[u8]>,
+    enriched_title: Option<&str>,
+) -> Option<DecodedPayload> {
+    decode_request_payload_inner(method_upper, segs, body, enriched_title)
+        .map(enforce_total_payload_budget)
+}
+
+fn decode_request_payload_inner(
     method_upper: &str,
     segs: &[&str],
     body: Option<&[u8]>,
@@ -2495,6 +2544,45 @@ mod tests {
         assert!(labels_field.value.len() <= MAX_PAYLOAD_FIELD_BYTES + ellipsis_len);
         assert!(assignees_field.value.ends_with('…'));
         assert!(assignees_field.value.len() <= MAX_PAYLOAD_FIELD_BYTES + ellipsis_len);
+    }
+
+    #[test]
+    fn enforces_512kib_total_budget_across_multiple_fields() {
+        // 3 fields × 200 KiB (each under 256 KiB individually, 600 KiB total > 512 KiB).
+        let chunk = "a".repeat(200 * 1024);
+        let payload = DecodedPayload {
+            kind: "patch_edit".to_string(),
+            preview: Some("Budget test".to_string()),
+            fields: vec![
+                PayloadField {
+                    label: "Title".to_string(),
+                    value: chunk.clone(),
+                },
+                PayloadField {
+                    label: "Labels".to_string(),
+                    value: chunk.clone(),
+                },
+                PayloadField {
+                    label: "Body".to_string(),
+                    value: chunk,
+                },
+            ],
+            truncated: false,
+        };
+
+        let bounded = enforce_total_payload_budget(payload);
+        assert!(bounded.truncated);
+        let ellipsis_len = '…'.len_utf8();
+        let total_bytes: usize = bounded.fields.iter().map(|f| f.value.len()).sum();
+        // The last truncated field may carry the 3-byte '…' indicator after capping to remaining_bytes.
+        assert!(total_bytes <= MAX_PAYLOAD_TOTAL_BYTES + ellipsis_len);
+        assert_eq!(bounded.fields[0].value.len(), 200 * 1024);
+        assert_eq!(bounded.fields[1].value.len(), 200 * 1024);
+        assert!(bounded.fields[2].value.ends_with('…'));
+        assert_eq!(
+            bounded.fields[2].value.len(),
+            (MAX_PAYLOAD_TOTAL_BYTES - 400 * 1024) + ellipsis_len
+        );
     }
 
     #[test]
