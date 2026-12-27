@@ -74,6 +74,24 @@ final class LiveFeedState {
         return before - retainedExpiredCards.count
     }
 
+    /// Permanently removes a retained expired grey card from local display state (#337).
+    /// Keeps the event tombstoned in `decidedIds`/`expiredEventIds` so subsequent snapshots
+    /// or late WS frames cannot resurrect it. Never removes an active pending card.
+    @discardableResult
+    func dismissRetainedExpired(eventId: String) -> Bool {
+        if currentEvents.contains(where: { $0.id == eventId }) {
+            return false
+        }
+        let before = retainedExpiredCards.count
+        retainedExpiredCards.removeAll { $0.event.id == eventId }
+        let removed = retainedExpiredCards.count != before
+        if removed {
+            decidedIds.insert(eventId)
+            expiredEventIds.insert(eventId)
+        }
+        return removed
+    }
+
     /// Clears all retained expired grey cards (e.g. cold launch / session reset).
     func clearRetainedExpired() {
         retainedExpiredCards.removeAll()

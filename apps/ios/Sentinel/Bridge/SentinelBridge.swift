@@ -1,7 +1,7 @@
 import Foundation
 import WebKit
 
-/// Strictly typed bridge requests for the 2-method JS↔native action bridge.
+/// Strictly typed bridge requests for the allowlisted JS↔native action bridge.
 struct SignDecisionRequest: Codable, Equatable {
     let eventId: String
     let decision: DecisionKind
@@ -20,9 +20,18 @@ struct OpenEventRequest: Codable, Equatable {
     }
 }
 
+struct DismissExpiredRequest: Codable, Equatable {
+    let id: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+    }
+}
+
 enum BridgeMethod: String, CaseIterable {
     case signDecision
     case openEvent
+    case dismissExpired
 }
 
 enum BridgeError: Error, Equatable {
@@ -35,16 +44,18 @@ enum BridgeError: Error, Equatable {
 enum BridgeAction: Equatable {
     case signDecision(SignDecisionRequest)
     case openEvent(OpenEventRequest)
+    case dismissExpired(DismissExpiredRequest)
 }
 
 protocol SentinelBridgeDelegate: AnyObject {
     func bridgeDidRequestSignDecision(_ request: SignDecisionRequest)
     func bridgeDidRequestOpenEvent(_ request: OpenEventRequest)
+    func bridgeDidRequestDismissExpired(_ request: DismissExpiredRequest)
     func bridgeDidRejectMessage(_ error: BridgeError, method: String)
 }
 
 /// Enforces the hybrid bridge contract:
-/// - Strictly exposes ONLY `signDecision(eventId, decision)` and `openEvent(id)`.
+/// - Strictly exposes ONLY `signDecision(eventId, decision)`, `openEvent(id)`, and local-only `dismissExpired(id)`.
 /// - Zero key material, APNs tokens, or credentials are ever exposed to JS.
 /// - Passes `themeId` (owned by `libnearpush`) into the SPA cleanly.
 final class SentinelBridge: NSObject, WKScriptMessageHandler {
@@ -52,10 +63,11 @@ final class SentinelBridge: NSObject, WKScriptMessageHandler {
 
     private static let allowedSignDecisionKeys: Set<String> = ["eventId", "decision"]
     private static let allowedOpenEventKeys: Set<String> = ["id"]
+    private static let allowedDismissExpiredKeys: Set<String> = ["id"]
 
     weak var delegate: SentinelBridgeDelegate?
 
-    /// Parses and validates a raw bridge invocation against the strict 2-method allowlist.
+    /// Parses and validates a raw bridge invocation against the strict method allowlist.
     static func parse(method: String, body: Any) throws -> BridgeAction {
         guard allowedMethods.contains(method), let parsedMethod = BridgeMethod(rawValue: method) else {
             throw BridgeError.unknownMethod(method)
@@ -95,6 +107,19 @@ final class SentinelBridge: NSObject, WKScriptMessageHandler {
                 throw BridgeError.emptyIdentifier("id")
             }
             return .openEvent(OpenEventRequest(id: id))
+
+        case .dismissExpired:
+            let extraKeys = Set(dictionary.keys).subtracting(allowedDismissExpiredKeys)
+            if !extraKeys.isEmpty {
+                throw BridgeError.unexpectedFields(extraKeys)
+            }
+            guard let id = dictionary["id"] as? String else {
+                throw BridgeError.invalidPayload("Missing string field 'id'")
+            }
+            guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw BridgeError.emptyIdentifier("id")
+            }
+            return .dismissExpired(DismissExpiredRequest(id: id))
         }
     }
 
@@ -231,6 +256,8 @@ final class SentinelBridge: NSObject, WKScriptMessageHandler {
                 delegate?.bridgeDidRequestSignDecision(request)
             case .openEvent(let request):
                 delegate?.bridgeDidRequestOpenEvent(request)
+            case .dismissExpired(let request):
+                delegate?.bridgeDidRequestDismissExpired(request)
             }
         } catch let error as BridgeError {
             delegate?.bridgeDidRejectMessage(error, method: message.name)
