@@ -269,12 +269,18 @@ pub fn build_card_display(
                 Some(("開 issue".to_string(), title))
             }
             ("PATCH", ["issues", n]) => {
-                let verb = patch_state_verb(body).unwrap_or("改");
+                let state_verb = patch_state_verb(body);
+                let verb = state_verb.unwrap_or("改");
+                let suffix = if state_verb.is_some() && patch_has_other_fields(body) {
+                    "（+其他變更）"
+                } else {
+                    ""
+                };
                 let title = enriched
                     .clone()
                     .or_else(|| json_card_title_field(json_body.as_ref(), "title"))
                     .unwrap_or_default();
-                Some((format!("{verb} issue #{n}"), title))
+                Some((format!("{verb} issue #{n}{suffix}"), title))
             }
             ("DELETE", ["issues", n]) => Some((format!("刪 issue #{n}"), String::new())),
 
@@ -379,12 +385,18 @@ pub fn build_card_display(
                 Some(("開 PR".to_string(), title))
             }
             ("PATCH", ["pulls", n]) => {
-                let verb = patch_state_verb(body).unwrap_or("改");
+                let state_verb = patch_state_verb(body);
+                let verb = state_verb.unwrap_or("改");
+                let suffix = if state_verb.is_some() && patch_has_other_fields(body) {
+                    "（+其他變更）"
+                } else {
+                    ""
+                };
                 let title = enriched
                     .clone()
                     .or_else(|| json_card_title_field(json_body.as_ref(), "title"))
                     .unwrap_or_default();
-                Some((format!("{verb} PR #{n}"), title))
+                Some((format!("{verb} PR #{n}{suffix}"), title))
             }
             ("PUT", ["pulls", n, "merge"]) => Some((
                 format!("合併 PR #{n}"),
@@ -693,6 +705,20 @@ fn patch_state_verb(body: Option<&[u8]>) -> Option<&'static str> {
     }
 }
 
+/// Returns `true` when a strictly parsed JSON `PATCH` body contains any key other than `"state"`.
+fn patch_has_other_fields(body: Option<&[u8]>) -> bool {
+    let Some(bytes) = body else {
+        return false;
+    };
+    let Ok(strict) = ap_core::policy::parse_json_no_dup_keys(bytes) else {
+        return false;
+    };
+    strict
+        .as_object()
+        .map(|obj| obj.keys().any(|k| k != "state"))
+        .unwrap_or(false)
+}
+
 fn json_card_title_field(body: Option<&Value>, key: &str) -> Option<String> {
     body?
         .get(key)?
@@ -990,6 +1016,7 @@ mod tests {
         );
         assert!(issue_close.mapped);
         assert_eq!(issue_close.action, "關閉 issue #101");
+        assert!(!issue_close.action.contains("+其他變更"));
 
         // Issue reopen (state: "open")
         let issue_reopen = build_card_display(
@@ -1051,6 +1078,7 @@ mod tests {
         );
         assert!(field_only_issue.mapped);
         assert_eq!(field_only_issue.action, "改 issue #101");
+        assert!(!field_only_issue.action.contains("+其他變更"));
         assert_eq!(field_only_issue.title, "New title");
 
         let field_only_pr = build_card_display(
@@ -1073,7 +1101,7 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(combined_issue_close.action, "關閉 issue #101");
+        assert_eq!(combined_issue_close.action, "關閉 issue #101（+其他變更）");
         assert_eq!(combined_issue_close.title, "Closing note");
 
         let combined_issue_reopen = build_card_display(
@@ -1084,7 +1112,7 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(combined_issue_reopen.action, "重開 issue #101");
+        assert_eq!(combined_issue_reopen.action, "重開 issue #101（+其他變更）");
         assert_eq!(combined_issue_reopen.title, "Reopened for regression");
 
         let combined_pr_close = build_card_display(
@@ -1095,7 +1123,7 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(combined_pr_close.action, "關閉 PR #202");
+        assert_eq!(combined_pr_close.action, "關閉 PR #202（+其他變更）");
         assert_eq!(combined_pr_close.title, "Superseded PR");
 
         // Unknown, non-string, whitespace-padded, and duplicate-key state fall back to 改
