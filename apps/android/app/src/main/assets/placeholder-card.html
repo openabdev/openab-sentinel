@@ -446,9 +446,14 @@
     filter: grayscale(1);
     box-shadow: none;
     cursor: default;
+    touch-action: pan-y;
+    transition: transform 0.2s ease, opacity 0.2s ease;
     user-select: none;
     -webkit-user-select: none;
     margin-bottom: 10px;
+  }
+  .card.is-expired.dragging {
+    transition: none;
   }
   .card.is-expired .hero-action,
   .card.is-expired .card-title {
@@ -690,13 +695,17 @@
       .replace(/'/g, '&#39;');
   }
 
-  // Strictly calls ONLY the 2 allowed native bridge methods.
+  // Strictly calls ONLY the 3 allowed native bridge methods.
   function sendSignDecision(eventId, decision) {
     window.webkit?.messageHandlers?.signDecision?.postMessage({ eventId, decision });
   }
 
   function sendOpenEvent(id) {
     window.webkit?.messageHandlers?.openEvent?.postMessage({ id });
+  }
+
+  function sendDismissExpired(eventId) {
+    window.webkit?.messageHandlers?.dismissExpired?.postMessage({ eventId });
   }
 
   function riskLabel(risk) {
@@ -1061,6 +1070,141 @@
     window.addEventListener('pointercancel', onEnd);
   }
 
+  // Expired grey cards: swipe either direction to discard locally (#336).
+  // Zero signing, zero network call; native removes it from the retained store.
+  function attachExpiredSwipeHandlers(cardEl) {
+    if (!cardEl) return;
+    const eventId = cardEl.getAttribute('data-event-id');
+    if (!eventId) return;
+
+    let startX = 0;
+    let startY = 0;
+    let dx = 0;
+    let isDragging = false;
+    let axisLocked = null;
+    let activePointerId = null;
+
+    function resetVisuals() {
+      cardEl.classList.remove('dragging');
+      cardEl.style.transform = '';
+      cardEl.style.opacity = '';
+    }
+
+    function cleanup() {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+    }
+
+    function onStart(x, y, target, pointerId) {
+      if (target && target.closest('button')) return;
+      startX = x;
+      startY = y;
+      dx = 0;
+      axisLocked = null;
+      isDragging = true;
+      activePointerId = pointerId ?? null;
+    }
+
+    function onMove(x, y, preventDefaultFn) {
+      if (!isDragging) return;
+      if (!cardEl.isConnected) {
+        cleanup();
+        return;
+      }
+      const deltaX = x - startX;
+      const deltaY = y - startY;
+
+      if (!axisLocked) {
+        if (Math.abs(deltaX) > 8 && Math.abs(deltaX) > Math.abs(deltaY)) {
+          axisLocked = 'x';
+          cardEl.classList.add('dragging');
+        } else if (Math.abs(deltaY) > 10) {
+          isDragging = false;
+          resetVisuals();
+          return;
+        } else {
+          return;
+        }
+      }
+
+      if (axisLocked === 'x' && preventDefaultFn) preventDefaultFn();
+
+      dx = deltaX;
+      const rotate = dx * 0.035;
+      cardEl.style.transform = `translate3d(${dx}px, 0, 0) rotate(${rotate}deg)`;
+      cardEl.style.opacity = String(Math.max(0.25, 0.76 - Math.abs(dx) / 360));
+    }
+
+    function onEnd() {
+      if (!isDragging) return;
+      isDragging = false;
+      activePointerId = null;
+
+      if (!cardEl.isConnected) {
+        cleanup();
+        return;
+      }
+
+      if (axisLocked !== 'x') {
+        resetVisuals();
+        return;
+      }
+
+      const threshold = Math.max(85, cardEl.offsetWidth * 0.26);
+      if (Math.abs(dx) >= threshold) {
+        const direction = dx > 0 ? 1 : -1;
+        cardEl.classList.remove('dragging');
+        cardEl.style.transform = `translate3d(${direction * 125}%, 0, 0) rotate(${direction * 14}deg)`;
+        cardEl.style.opacity = '0';
+        cleanup();
+        setTimeout(() => {
+          state.expiredCards = state.expiredCards.filter((ev) => ev.id !== eventId);
+          sendDismissExpired(eventId);
+          render();
+          ensureExpiryTimer();
+        }, 180);
+        return;
+      }
+
+      resetVisuals();
+    }
+
+    function onPointerMove(e) {
+      if (!cardEl.isConnected) {
+        cleanup();
+        return;
+      }
+      if (activePointerId !== null && e.pointerId !== activePointerId) return;
+      onMove(e.clientX, e.clientY, () => e.preventDefault());
+    }
+
+    function onPointerUp(e) {
+      if (!cardEl.isConnected) {
+        cleanup();
+        return;
+      }
+      if (activePointerId !== null && e.pointerId !== activePointerId) return;
+      onEnd();
+    }
+
+    function onPointerCancel() {
+      if (!cardEl.isConnected) {
+        cleanup();
+        return;
+      }
+      onEnd();
+    }
+
+    cardEl.addEventListener('pointerdown', (e) => {
+      if (activePointerId !== null) return;
+      onStart(e.clientX, e.clientY, e.target, e.pointerId);
+    });
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
+  }
+
   function render() {
     const t = tr();
     document.documentElement.lang = state.locale;
@@ -1103,6 +1247,9 @@
     const topCard = container.querySelector('.deck-card.is-top:not(.is-expired)');
     attachActionHandlers(container);
     attachSwipeHandlers(topCard);
+    container.querySelectorAll('.card.is-expired').forEach((cardEl) => {
+      attachExpiredSwipeHandlers(cardEl);
+    });
   }
 
   function attachActionHandlers(container) {

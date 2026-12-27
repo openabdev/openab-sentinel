@@ -543,4 +543,116 @@ class ExpiryPolicyTest {
         assertTrue(state.isKnownExpired(detailCopy.id))
         assertEquals("此請求已過期", ExpiryPolicy.MESSAGE_EXPIRED)
     }
+
+    @Test
+    fun dismissExpiredRemovesFromRetainedStoreAndDoesNotResurrectOnRefresh() {
+        val endpoint = "https://gate.example.com"
+        val t0 = Instant.parse("2026-12-26T12:00:00Z").toEpochMilli()
+        val tAfterExpiry = Instant.parse("2026-12-26T12:10:00Z").toEpochMilli()
+        val state = LiveFeedState()
+        val epoch = state.resetFor(endpoint)
+
+        val exp1 = makeEvent("evt-grey-1", "2026-12-26T12:05:00Z", cursor = 1L)
+        val exp2 = makeEvent("evt-grey-2", "2026-12-26T12:06:00Z", cursor = 2L)
+        val pending = makeEvent("evt-pending-1", "2026-12-26T13:00:00Z", cursor = 3L)
+
+        state.mergeIfActive(endpoint, epoch, isDemoMode = false, incoming = listOf(exp1, exp2, pending), nowEpochMs = t0)
+        state.pruneExpired(nowEpochMs = tAfterExpiry)
+        assertEquals(listOf("evt-pending-1"), state.currentEvents.map { it.id })
+        assertEquals(setOf("evt-grey-1", "evt-grey-2"), state.retainedExpiredEvents.map { it.id }.toSet())
+
+        // Dismiss evt-grey-1 via bridge-equivalent local removal.
+        var signCalls = 0
+        var networkCalls = 0
+        val removed = state.dismissExpiredEvent("evt-grey-1", nowEpochMs = tAfterExpiry)
+        assertTrue(removed)
+        assertEquals(0, signCalls)
+        assertEquals(0, networkCalls)
+        assertEquals(listOf("evt-grey-2"), state.retainedExpiredEvents.map { it.id })
+        assertTrue(state.isKnownExpired("evt-grey-1"))
+
+        // Pending card must be unaffected.
+        assertEquals(listOf("evt-pending-1"), state.currentEvents.map { it.id })
+        assertFalse(state.dismissExpiredEvent("evt-pending-1", nowEpochMs = tAfterExpiry))
+        assertEquals(listOf("evt-pending-1"), state.currentEvents.map { it.id })
+
+        // Subsequent mergeIfActive / reconcileSnapshotIfActive must NOT resurrect evt-grey-1.
+        state.mergeIfActive(
+            endpoint,
+            epoch,
+            isDemoMode = false,
+            incoming = listOf(exp1, exp1.copy(status = EventStatus.EXPIRED), pending),
+            nowEpochMs = tAfterExpiry
+        )
+        assertEquals(listOf("evt-grey-2"), state.retainedExpiredEvents.map { it.id })
+        assertEquals(listOf("evt-pending-1"), state.currentEvents.map { it.id })
+
+        state.reconcileSnapshotIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = listOf(exp1, exp1.copy(status = EventStatus.EXPIRED), pending),
+            nowEpochMs = tAfterExpiry
+        )
+        assertEquals(listOf("evt-grey-2"), state.retainedExpiredEvents.map { it.id })
+        assertEquals(listOf("evt-pending-1"), state.currentEvents.map { it.id })
+        assertEquals(listOf("evt-pending-1", "evt-grey-2"), state.displayEvents.map { it.id })
+    }
+
+    @Test
+    fun dismissExpiredBeforePruneTickRemovesAndDoesNotRetain() {
+        val endpoint = "https://gate.example.com"
+        val t0 = Instant.parse("2026-12-26T12:00:00Z").toEpochMilli()
+        val tAfterExpiry = Instant.parse("2026-12-26T12:10:00Z").toEpochMilli()
+        val state = LiveFeedState()
+        val epoch = state.resetFor(endpoint)
+
+        val evt = makeEvent("evt-race-grey", "2026-12-26T12:05:00Z", cursor = 1L)
+        state.mergeIfActive(endpoint, epoch, isDemoMode = false, incoming = listOf(evt), nowEpochMs = t0)
+
+        // User swipes away the expired card before native 1s prune tick ran.
+        assertTrue(state.dismissExpiredEvent(evt.id, nowEpochMs = tAfterExpiry))
+        assertTrue(state.currentEvents.isEmpty())
+        assertTrue(state.retainedExpiredEvents.isEmpty())
+        assertTrue(state.isKnownExpired(evt.id))
+
+        // Refresh must not resurrect it.
+        state.reconcileSnapshotIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = listOf(evt),
+            nowEpochMs = tAfterExpiry
+        )
+        assertTrue(state.currentEvents.isEmpty())
+        assertTrue(state.retainedExpiredEvents.isEmpty())
+    }
+
+    @Test
+    fun retentionAutoPruneStillAppliesAfterManualDismiss() {
+        val endpoint = "https://gate.example.com"
+        val base = Instant.parse("2026-12-26T12:00:00Z")
+        val state = LiveFeedState()
+        val epoch = state.resetFor(endpoint)
+
+        // Add 22 events that expire 1 minute apart.
+        val events = (1..22).map { i ->
+            val expiry = base.plusSeconds(i * 60L).toString()
+            makeEvent("evt-cap-$i", expiry, cursor = i.toLong())
+        }
+        val tAllExpired = base.plusSeconds(25 * 60L).toEpochMilli()
+        state.mergeIfActive(endpoint, epoch, isDemoMode = false, incoming = events, nowEpochMs = base.toEpochMilli())
+        state.pruneExpired(nowEpochMs = tAllExpired)
+
+        // Cap of 20 keeps the 20 most recent (evt-cap-3..evt-cap-22).
+        assertEquals(ExpiryPolicy.MAX_RETAINED_EXPIRED, state.retainedExpiredEvents.size)
+        assertTrue(state.dismissExpiredEvent("evt-cap-22", nowEpochMs = tAllExpired))
+        assertEquals(ExpiryPolicy.MAX_RETAINED_EXPIRED - 1, state.retainedExpiredEvents.size)
+
+        // 24h TTL still prunes remaining un-swiped cards.
+        val tAfter24h = tAllExpired + ExpiryPolicy.RETENTION_MS
+        val evicted = state.pruneRetainedExpired(nowEpochMs = tAfter24h)
+        assertEquals(ExpiryPolicy.MAX_RETAINED_EXPIRED - 1, evicted)
+        assertTrue(state.retainedExpiredEvents.isEmpty())
+    }
 }

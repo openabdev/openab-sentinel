@@ -10,10 +10,12 @@ import java.net.URI
 
 data class SignDecisionBridgeRequest(val eventId: String, val decision: DecisionKind)
 data class OpenEventBridgeRequest(val id: String)
+data class DismissExpiredBridgeRequest(val eventId: String)
 
 sealed class BridgeAction {
     data class SignDecision(val request: SignDecisionBridgeRequest) : BridgeAction()
     data class OpenEvent(val request: OpenEventBridgeRequest) : BridgeAction()
+    data class DismissExpired(val request: DismissExpiredBridgeRequest) : BridgeAction()
 }
 
 sealed class BridgeError(message: String) : Exception(message) {
@@ -68,12 +70,14 @@ object WebViewOriginAllowlist {
 interface SentinelBridgeDelegate {
     fun onSignDecision(request: SignDecisionBridgeRequest)
     fun onOpenEvent(request: OpenEventBridgeRequest)
+    fun onDismissExpired(request: DismissExpiredBridgeRequest)
     fun onRejected(error: BridgeError, method: String)
 }
 
 /**
- * Enforces the exact hybrid WebView bridge contract matching iOS `SentinelBridge.swift`:
- * - Strictly exposes ONLY 2 methods: `signDecision(eventId, decision)` and `openEvent(id)`.
+ * Enforces the strict hybrid WebView bridge contract:
+ * - Strictly exposes ONLY 3 methods: `signDecision(eventId, decision)`, `openEvent(id)`,
+ *   and local-only `dismissExpired(eventId)`.
  * - Passes `themeId` (plus events & swipe direction) into the SPA via JSON-encoded JS snippets.
  * - Zero key material, tokens, or credentials are ever exposed to JS.
  */
@@ -83,12 +87,13 @@ class SentinelBridge(
 ) {
     companion object {
         const val JS_OBJECT_NAME = "SentinelNative"
-        val ALLOWED_METHODS: Set<String> = setOf("signDecision", "openEvent")
+        val ALLOWED_METHODS: Set<String> = setOf("signDecision", "openEvent", "dismissExpired")
         private val ALLOWED_SIGN_KEYS = setOf("eventId", "decision")
         private val ALLOWED_OPEN_KEYS = setOf("id")
+        private val ALLOWED_DISMISS_EXPIRED_KEYS = setOf("eventId")
 
         /**
-         * Parses and strictly validates a raw bridge call against the 2-method allowlist.
+         * Parses and strictly validates a raw bridge call against the strict method allowlist.
          */
         fun parse(method: String, jsonPayload: String): BridgeAction {
             if (method !in ALLOWED_METHODS) {
@@ -128,6 +133,15 @@ class SentinelBridge(
                         ?: throw BridgeError.InvalidPayload("Missing string field 'id'")
                     if (id.trim().isEmpty()) throw BridgeError.EmptyIdentifier("id")
                     BridgeAction.OpenEvent(OpenEventBridgeRequest(id))
+                }
+
+                "dismissExpired" -> {
+                    val extra = keys - ALLOWED_DISMISS_EXPIRED_KEYS
+                    if (extra.isNotEmpty()) throw BridgeError.UnexpectedFields(extra)
+                    val eventId = obj.opt("eventId") as? String
+                        ?: throw BridgeError.InvalidPayload("Missing string field 'eventId'")
+                    if (eventId.trim().isEmpty()) throw BridgeError.EmptyIdentifier("eventId")
+                    BridgeAction.DismissExpired(DismissExpiredBridgeRequest(eventId))
                 }
 
                 else -> throw BridgeError.UnknownMethod(method)
@@ -180,6 +194,11 @@ class SentinelBridge(
                   window.$JS_OBJECT_NAME.openEvent(JSON.stringify(payload));
                 }
               };
+              window.webkit.messageHandlers.dismissExpired = {
+                postMessage: function(payload) {
+                  window.$JS_OBJECT_NAME.dismissExpired(JSON.stringify(payload));
+                }
+              };
             })();
         """.trimIndent()
     }
@@ -196,6 +215,11 @@ class SentinelBridge(
         fun openEvent(payloadJson: String) {
             dispatch("openEvent", payloadJson)
         }
+
+        @JavascriptInterface
+        fun dismissExpired(payloadJson: String) {
+            dispatch("dismissExpired", payloadJson)
+        }
     }
 
     private fun dispatch(method: String, payloadJson: String) {
@@ -207,6 +231,7 @@ class SentinelBridge(
             when (val action = parse(method, payloadJson)) {
                 is BridgeAction.SignDecision -> delegate.onSignDecision(action.request)
                 is BridgeAction.OpenEvent -> delegate.onOpenEvent(action.request)
+                is BridgeAction.DismissExpired -> delegate.onDismissExpired(action.request)
             }
         } catch (e: BridgeError) {
             delegate.onRejected(e, method)

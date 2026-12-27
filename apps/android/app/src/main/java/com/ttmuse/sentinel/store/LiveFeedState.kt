@@ -397,6 +397,36 @@ class LiveFeedState {
     }
 
     /**
+     * Locally dismisses an expired grey card from the retained list (#336).
+     * Never removes unexpired pending cards, never signs, and performs zero network mutation.
+     * Tombstones the dismissed ID in [decidedIds] and [expiredEventIds] so subsequent
+     * `mergeIfActive` / `reconcileSnapshotIfActive` / `setEvents` refreshes cannot resurrect it.
+     * Returns `true` if a card was removed.
+     */
+    fun dismissExpiredEvent(
+        eventId: String,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val removedRetained = retainedExpired.removeAll { it.event.id == eventId }
+        if (removedRetained) {
+            decidedIds.add(eventId)
+            expiredEventIds.add(eventId)
+            eventLiveSeq.remove(eventId)
+            events.removeAll { it.id == eventId }
+            return true
+        }
+        val pending = events.firstOrNull { it.id == eventId }
+        if (pending != null && pending.isExpired(nowEpochMs)) {
+            decidedIds.add(eventId)
+            expiredEventIds.add(eventId)
+            eventLiveSeq.remove(eventId)
+            events.removeAll { it.id == eventId }
+            return true
+        }
+        return false
+    }
+
+    /**
      * Proactively transitions any buffered events whose [GateEvent.isExpired] is true at [nowEpochMs]
      * from the pending deck into the inert grey `"已過期"` retained list (#304), and prunes retained
      * cards past the 24h TTL or 20-card cap.
