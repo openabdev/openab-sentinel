@@ -237,19 +237,31 @@ impl Table {
         check_per_identity: bool,
     ) -> Result<Vec<String>, Code> {
         let incoming_rank = Self::risk_rank(incoming);
+        // Only count pledged victims that are still `Pending` (an entry may have been approved,
+        // expired, or dropped after a reservation pledged it). Subtracting active pledges from
+        // `pending + reserved` prevents double-counting a reserved slot together with the victim
+        // it is pledged to replace.
         let pledged: HashSet<&str> = g
             .reserved_victims
             .values()
             .flat_map(|vs| vs.iter().map(String::as_str))
+            .filter(|vid| g.pending.contains_key(*vid))
             .collect();
+        let pledged_own = pledged
+            .iter()
+            .filter(|vid| g.pending.get(**vid).is_some_and(|e| e.identity == identity))
+            .count();
+        let pledged_total = pledged.len();
 
-        let own = g
+        let raw_own = g
             .pending
             .values()
             .filter(|e| e.identity == identity)
             .count()
             + g.reserved.values().filter(|i| *i == identity).count();
-        let total = g.pending.len() + g.reserved.len();
+        let raw_total = g.pending.len() + g.reserved.len();
+        let own = raw_own.saturating_sub(pledged_own);
+        let total = raw_total.saturating_sub(pledged_total);
 
         let own_need = if check_per_identity {
             (own + 1).saturating_sub(self.limits.max_per_identity)

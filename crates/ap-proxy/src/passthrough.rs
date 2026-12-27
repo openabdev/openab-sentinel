@@ -102,56 +102,85 @@ pub struct PtApp {
 }
 
 const CAP_NOTIFY_COOLDOWN: Duration = Duration::from_secs(60);
+/// Short backoff applied after a failed or timed-out `identity_cap` owner notification so a
+/// transient error does not silence alerts for the full 60s window while still preventing
+/// unbounded immediate retry amplification.
+const CAP_NOTIFY_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 const CAP_NOTIFY_MAX_IDENTITIES: usize = 256;
 
+#[derive(Clone, Copy)]
+struct LimitEntry {
+    attempt: Instant,
+    next_allowed: Instant,
+}
+
 /// Bounded per-identity coalescing window for `identity_cap` owner notifications.
+/// Successful deliveries coalesce for `window` (60s). Failed/timed-out deliveries shorten
+/// the remaining hold-off to `failure_backoff` (5s) so retries are bounded without silencing
+/// an identity for the full coalescing window.
 pub(crate) struct CapNotifyLimiter {
-    last_sent: std::collections::HashMap<String, Instant>,
+    entries: std::collections::HashMap<String, LimitEntry>,
     window: Duration,
+    failure_backoff: Duration,
     max_identities: usize,
 }
 
 impl CapNotifyLimiter {
     pub(crate) fn new(window: Duration, max_identities: usize) -> Self {
+        Self::with_backoff(window, CAP_NOTIFY_FAILURE_BACKOFF, max_identities)
+    }
+
+    pub(crate) fn with_backoff(
+        window: Duration,
+        failure_backoff: Duration,
+        max_identities: usize,
+    ) -> Self {
         Self {
-            last_sent: std::collections::HashMap::new(),
+            entries: std::collections::HashMap::new(),
             window,
+            failure_backoff,
             max_identities,
         }
     }
 
-    /// Returns `true` if a notification should be sent for `identity` at `now`, recording `now`.
-    /// Returns `false` if one was already sent within `window`.
+    /// Returns `true` if a notification should be sent for `identity` at `now`, reserving the
+    /// full `window` while delivery is in flight so concurrent bursts coalesce.
     pub(crate) fn should_notify(&mut self, identity: &str, now: Instant) -> bool {
-        if let Some(&prev) = self.last_sent.get(identity) {
-            if now.saturating_duration_since(prev) < self.window {
+        if let Some(entry) = self.entries.get(identity) {
+            if now < entry.next_allowed {
                 return false;
             }
         }
-        if self.last_sent.len() >= self.max_identities && !self.last_sent.contains_key(identity) {
-            let window = self.window;
-            self.last_sent
-                .retain(|_, &mut ts| now.saturating_duration_since(ts) < window);
-            if self.last_sent.len() >= self.max_identities {
+        if self.entries.len() >= self.max_identities && !self.entries.contains_key(identity) {
+            self.entries.retain(|_, entry| now < entry.next_allowed);
+            if self.entries.len() >= self.max_identities {
                 if let Some(oldest) = self
-                    .last_sent
+                    .entries
                     .iter()
-                    .min_by_key(|(_, &ts)| ts)
+                    .min_by_key(|(_, entry)| entry.next_allowed)
                     .map(|(k, _)| k.clone())
                 {
-                    self.last_sent.remove(&oldest);
+                    self.entries.remove(&oldest);
                 }
             }
         }
-        self.last_sent.insert(identity.to_string(), now);
+        self.entries.insert(
+            identity.to_string(),
+            LimitEntry {
+                attempt: now,
+                next_allowed: now + self.window,
+            },
+        );
         true
     }
 
-    /// Roll back the coalescing window entry if delivery failed or timed out, **only** if the
-    /// stored timestamp still matches `attempt` (so a newer successful notify is never clobbered).
-    pub(crate) fn rollback(&mut self, identity: &str, attempt: Instant) {
-        if self.last_sent.get(identity).copied() == Some(attempt) {
-            self.last_sent.remove(identity);
+    /// Apply `failure_backoff` after a failed or timed-out delivery, **only** if the stored
+    /// attempt timestamp still matches `attempt` (so a newer attempt or success is never clobbered).
+    pub(crate) fn record_failure(&mut self, identity: &str, attempt: Instant, failed_at: Instant) {
+        if let Some(entry) = self.entries.get_mut(identity) {
+            if entry.attempt == attempt {
+                entry.next_allowed = failed_at + self.failure_backoff;
+            }
         }
     }
 }
@@ -554,7 +583,7 @@ fn notify_identity_cap(app: &PtApp, trail: &Trail) {
         .await;
         if !matches!(res, Ok(Ok(()))) {
             if let Ok(mut l) = limiter.lock() {
-                l.rollback(&identity, attempt);
+                l.record_failure(&identity, attempt, Instant::now());
             }
             eprintln!("auth-proxy: identity_cap_notify_failed request_id={request_id}");
         }

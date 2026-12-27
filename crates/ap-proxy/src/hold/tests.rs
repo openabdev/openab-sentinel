@@ -1329,18 +1329,117 @@ async fn concurrent_red_reserves_cannot_overcommit_single_lower_tier_victim() {
 }
 
 #[tokio::test]
-async fn cap_notify_limiter_rolls_back_on_failure_and_preserves_newer_window() {
-    let mut lim = crate::passthrough::CapNotifyLimiter::new(Duration::from_secs(60), 4);
+async fn cap_notify_limiter_applies_short_backoff_on_failure_and_full_window_on_success() {
+    let mut lim = crate::passthrough::CapNotifyLimiter::with_backoff(
+        Duration::from_secs(60),
+        Duration::from_secs(5),
+        4,
+    );
     let t0 = std::time::Instant::now();
+    // Attempt 1 succeeds (no record_failure): coalesced for the full 60s window.
     assert!(lim.should_notify("alice", t0));
-    // While in flight, duplicate alerts are coalesced.
     assert!(!lim.should_notify("alice", t0 + Duration::from_secs(1)));
-    // Failure/timeout rolls back the window so the next alert retries immediately.
-    lim.rollback("alice", t0);
-    assert!(lim.should_notify("alice", t0 + Duration::from_secs(2)));
-    // A stale rollback does NOT clobber a newer timestamp.
-    let t1 = t0 + Duration::from_secs(120);
+    assert!(!lim.should_notify("alice", t0 + Duration::from_secs(59)));
+    let t1 = t0 + Duration::from_secs(60);
     assert!(lim.should_notify("alice", t1));
-    lim.rollback("alice", t0);
+
+    // Attempt 2 fails at t1: immediate retries within the 5s short backoff are suppressed.
+    lim.record_failure("alice", t1, t1);
     assert!(!lim.should_notify("alice", t1 + Duration::from_secs(1)));
+    assert!(!lim.should_notify("alice", t1 + Duration::from_secs(4)));
+    // Once the 5s short backoff elapses (well before 60s), retry succeeds.
+    let t2 = t1 + Duration::from_secs(5);
+    assert!(lim.should_notify("alice", t2));
+
+    // A stale failure callback does NOT shorten a newer attempt's full window.
+    lim.record_failure("alice", t1, t2);
+    assert!(!lim.should_notify("alice", t2 + Duration::from_secs(10)));
+    assert!(!lim.should_notify("alice", t2 + Duration::from_secs(59)));
+    assert!(lim.should_notify("alice", t2 + Duration::from_secs(60)));
+}
+
+#[tokio::test]
+async fn two_orange_holds_vs_two_concurrent_red_reserves_both_succeed_third_refused() {
+    // B5 counterexample (a): max_per_identity = 2, 2 Orange pending.
+    // r1 pledges victim 1; r2 must NOT double-count r1 + victim 1 and MUST pledge victim 2.
+    // r3 has no unpledged victim left and MUST be refused with IdentityCap.
+    let t = table(4, 2, 60);
+    let o1 = held(
+        &t,
+        "alice",
+        req_with_risk("a", "o1", libnearpush::RiskLevel::Orange),
+    );
+    let o2 = held(
+        &t,
+        "alice",
+        req_with_risk("a", "o2", libnearpush::RiskLevel::Orange),
+    );
+    let r1 = t
+        .reserve(
+            "alice",
+            req_with_risk("a", "r1", libnearpush::RiskLevel::Red),
+        )
+        .expect("first Red reserve pledges first Orange hold");
+    let r2 = t
+        .reserve(
+            "alice",
+            req_with_risk("a", "r2", libnearpush::RiskLevel::Red),
+        )
+        .expect("second Red reserve pledges second Orange hold");
+    assert_eq!(
+        t.reserve(
+            "alice",
+            req_with_risk("a", "r3", libnearpush::RiskLevel::Red)
+        )
+        .unwrap_err(),
+        Code::IdentityCap
+    );
+
+    let h1 = t
+        .commit(r1, |_, _| true)
+        .expect("first Red commit succeeds");
+    let h2 = t
+        .commit(r2, |_, _| true)
+        .expect("second Red commit succeeds");
+    assert_eq!(t.state(&o1.id), Some(State::Expired));
+    assert_eq!(t.state(&o2.id), Some(State::Expired));
+    assert_eq!(t.state(&h1.id), Some(State::Pending));
+    assert_eq!(t.state(&h2.id), Some(State::Pending));
+}
+
+#[tokio::test]
+async fn free_slot_reservation_commits_after_another_reserve_pledges() {
+    // B5 counterexample (b): max_total = 2, max_per_identity = 2.
+    // o1 (bob) pending -> r1 (alice) takes the genuinely free slot (pledges nothing).
+    // r2 (carol) then pledges o1.
+    // When r1 commits, o1's pledge offsets r2, so r1 sees total=1 < 2 and MUST commit cleanly.
+    let t = table(2, 2, 60);
+    let o1 = held(
+        &t,
+        "bob",
+        req_with_risk("b", "o1", libnearpush::RiskLevel::Orange),
+    );
+    let r1 = t
+        .reserve(
+            "alice",
+            req_with_risk("a", "r1", libnearpush::RiskLevel::Orange),
+        )
+        .expect("r1 takes the genuinely free slot");
+    let r2 = t
+        .reserve(
+            "carol",
+            req_with_risk("c", "r2", libnearpush::RiskLevel::Red),
+        )
+        .expect("r2 pledges o1");
+
+    let h1 = t
+        .commit(r1, |_, _| true)
+        .expect("free-slot r1 must commit even after r2 pledged o1");
+    assert_eq!(t.state(&h1.id), Some(State::Pending));
+    assert_eq!(t.state(&o1.id), Some(State::Pending));
+
+    let h2 = t.commit(r2, |_, _| true).expect("r2 commit evicts o1");
+    assert_eq!(t.state(&o1.id), Some(State::Expired));
+    assert_eq!(t.state(&h1.id), Some(State::Pending));
+    assert_eq!(t.state(&h2.id), Some(State::Pending));
 }
