@@ -17,6 +17,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.ttmuse.sentinel.model.DecisionKind
+import com.ttmuse.sentinel.model.DecodedPayload
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
 import com.ttmuse.sentinel.store.ExpiryPolicy
