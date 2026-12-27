@@ -27,7 +27,7 @@ use crate::hold::ApproveResult;
 use crate::passthrough::{still_held, PtApp};
 
 /// Classifier version recorded on every Autopilot decision audit line.
-pub const CLASSIFIER_VERSION: &str = "card_display_v1";
+pub const CLASSIFIER_VERSION: &str = "card_display_v2";
 
 /// Approver identifier recorded on Autopilot decisions.
 pub const APPROVER_AUTOPILOT: &str = "autopilot";
@@ -90,11 +90,15 @@ pub fn effective_pending_window(configured_secs: u64) -> Duration {
 
 /// Classify the final post-escalation [`RiskLevel`] for Autopilot decisions.
 ///
-/// - **Red** (fail-closed, never auto-approved): merge actions, ambiguous encodings,
-///   duplicate/malformed GraphQL JSON (via [`hold_risk_level`]), and any `DELETE /repos/...`.
+/// - **Red** (fail-closed manual hold, never auto-approved under any `max_tier`):
+///   merge actions, ambiguous encodings, duplicate/malformed GraphQL JSON (via
+///   [`hold_risk_level`]), any `DELETE /repos/...`, and **any unclassified action shape**
+///   (both REST endpoints and GraphQL operations/mutations not on an explicit positive list).
 /// - **Green (`RiskLevel::None`)**: explicitly allowlisted routine low-risk actions only
-///   (GitHub issue/PR comments, comment edits, labels, reactions; Discord channel messages).
-/// - **Orange (`RiskLevel::Orange`)**: fail-closed default for everything else.
+///   (GitHub issue/PR comments, comment edits, labels, reactions; Discord channel messages;
+///   and matching allowlisted GraphQL mutations).
+/// - **Orange (`RiskLevel::Orange`)**: explicitly allowlisted moderate-risk actions only
+///   (REST and GraphQL positive lists).
 ///
 /// Never call this when `max_tier == AutopilotMaxTier::Off`.
 pub fn classify_autopilot_risk(method: &str, path: &str, body: Option<&[u8]>) -> RiskLevel {
@@ -126,13 +130,75 @@ pub fn classify_autopilot_risk(method: &str, path: &str, body: Option<&[u8]>) ->
         return RiskLevel::Red;
     }
 
-    // Step 3: Explicit allowlist of low-risk routine actions (Green = RiskLevel::None).
-    let is_green = is_allowlisted_green_action(&method_upper, &segs);
-    if is_green {
+    // Step 3: Mutation-aware GraphQL classification (positive list per real field name).
+    if method_upper == "POST" && clean_path.eq_ignore_ascii_case("/graphql") {
+        return classify_graphql_autopilot_risk(body);
+    }
+
+    // Step 4: Explicit positive lists for Green and Orange REST actions.
+    // Anything unclassified falls back to Red (fail-closed manual hold).
+    if is_allowlisted_green_action(&method_upper, &segs) {
         RiskLevel::None
-    } else {
-        // Fail-closed default for any non-allowlisted action.
+    } else if is_allowlisted_orange_action(&method_upper, &segs) {
         RiskLevel::Orange
+    } else {
+        RiskLevel::Red
+    }
+}
+
+/// Classify a `POST /graphql` request by the real schema field names of its selected mutation.
+///
+/// Queries, subscriptions, unparseable/missing bodies, duplicate JSON keys, empty mutations,
+/// ambiguous `operationName`, fragment expansion failures, and any unclassified mutation field
+/// all fail closed to [`RiskLevel::Red`] (manual hold).
+///
+/// For batched mutations containing multiple fields, the most restrictive tier wins:
+/// any `Red` -> `Red`, else any `Orange` -> `Orange`, else `None` (Green).
+fn classify_graphql_autopilot_risk(body: Option<&[u8]>) -> RiskLevel {
+    let Some(bytes) = body else {
+        return RiskLevel::Red;
+    };
+    if ap_core::policy::parse_json_no_dup_keys(bytes).is_err() {
+        return RiskLevel::Red;
+    }
+    let Some(fields) = ap_core::github::extract_graphql_mutation_fields(bytes) else {
+        return RiskLevel::Red;
+    };
+    if fields.is_empty() {
+        return RiskLevel::Red;
+    }
+
+    let mut highest = RiskLevel::None;
+    for field in &fields {
+        let tier = classify_graphql_mutation_field(field);
+        match tier {
+            RiskLevel::Red => return RiskLevel::Red,
+            RiskLevel::Orange => highest = RiskLevel::Orange,
+            RiskLevel::None => {}
+        }
+    }
+    highest
+}
+
+/// Positive-list classification for an individual GraphQL mutation field name.
+fn classify_graphql_mutation_field(field_name: &str) -> RiskLevel {
+    match field_name {
+        // Green: routine low-risk comment/label/reaction mutations.
+        "addComment"
+        | "updateIssueComment"
+        | "addLabelsToLabelable"
+        | "addReaction"
+        | "addPullRequestReviewComment" => RiskLevel::None,
+        // Orange: explicit positive list of non-destructive moderate-risk mutations.
+        "createIssue"
+        | "updateIssue"
+        | "createPullRequest"
+        | "updatePullRequest"
+        | "addPullRequestReview"
+        | "requestReviews"
+        | "updatePullRequestReviewComment" => RiskLevel::Orange,
+        // Everything else (including mergePullRequest and any unknown mutation) -> manual hold.
+        _ => RiskLevel::Red,
     }
 }
 
@@ -224,6 +290,90 @@ fn is_allowlisted_green_action(method_upper: &str, segs: &[&str]) -> bool {
                 && channels.eq_ignore_ascii_case("channels")
                 && digits(chan_id)
                 && messages.eq_ignore_ascii_case("messages") =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` only for explicitly allowlisted moderate-risk (Orange) REST actions.
+///
+/// Anything outside this positive list and [`is_allowlisted_green_action`] falls back to
+/// [`RiskLevel::Red`] (manual hold) and can never be auto-approved under any `max_tier`.
+fn is_allowlisted_orange_action(method_upper: &str, segs: &[&str]) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let non_empty = |s: &str| !s.is_empty();
+
+    match (method_upper, segs) {
+        // GitHub: create issue.
+        ("POST", [r, o, repo, issues])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && issues.eq_ignore_ascii_case("issues") =>
+        {
+            true
+        }
+        // GitHub: update issue.
+        ("PATCH", [r, o, repo, issues, num])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && issues.eq_ignore_ascii_case("issues")
+                && digits(num) =>
+        {
+            true
+        }
+        // GitHub: create pull request.
+        ("POST", [r, o, repo, pulls])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && pulls.eq_ignore_ascii_case("pulls") =>
+        {
+            true
+        }
+        // GitHub: update pull request.
+        ("PATCH", [r, o, repo, pulls, num])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && pulls.eq_ignore_ascii_case("pulls")
+                && digits(num) =>
+        {
+            true
+        }
+        // GitHub: submit pull request review.
+        ("POST", [r, o, repo, pulls, num, reviews])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && pulls.eq_ignore_ascii_case("pulls")
+                && digits(num)
+                && reviews.eq_ignore_ascii_case("reviews") =>
+        {
+            true
+        }
+        // GitHub: request pull request reviewers.
+        ("POST", [r, o, repo, pulls, num, reviewers])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && pulls.eq_ignore_ascii_case("pulls")
+                && digits(num)
+                && reviewers.eq_ignore_ascii_case("requested_reviewers") =>
+        {
+            true
+        }
+        // GitHub: edit pull request review comment.
+        ("PATCH", [r, o, repo, pulls, comments, id])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && pulls.eq_ignore_ascii_case("pulls")
+                && comments.eq_ignore_ascii_case("comments")
+                && digits(id) =>
         {
             true
         }
@@ -883,7 +1033,7 @@ pending_window_secs = 10
             RiskLevel::None
         );
 
-        // Orange (RiskLevel::Orange): fail-closed default for non-allowlisted actions.
+        // Orange (RiskLevel::Orange): explicit positive-list moderate-risk actions only.
         assert_eq!(
             classify_autopilot_risk("PATCH", "/repos/org/repo/pulls/42", Some(br#"{}"#)),
             RiskLevel::Orange
@@ -914,6 +1064,338 @@ pending_window_secs = 10
             classify_autopilot_risk("POST", "/graphql", Some(br#"{"query":"a","query":"b"}"#)),
             RiskLevel::Red
         );
+    }
+
+    #[test]
+    fn classify_autopilot_risk_positive_list_orange_and_unclassified_holds() {
+        // Explicit Orange positive list.
+        for (method, path) in [
+            ("POST", "/repos/org/repo/issues"),
+            ("PATCH", "/repos/org/repo/issues/12"),
+            ("POST", "/repos/org/repo/pulls"),
+            ("PATCH", "/repos/org/repo/pulls/42"),
+            ("POST", "/repos/org/repo/pulls/42/reviews"),
+            ("POST", "/repos/org/repo/pulls/42/requested_reviewers"),
+            ("PATCH", "/repos/org/repo/pulls/comments/99"),
+        ] {
+            assert_eq!(
+                classify_autopilot_risk(method, path, Some(br#"{}"#)),
+                RiskLevel::Orange,
+                "expected Orange for {method} {path}"
+            );
+        }
+
+        // Unclassified REST shapes MUST fail closed to Red and never auto-approve under ANY max_tier.
+        for (method, path) in [
+            (
+                "POST",
+                "/repos/org/repo/actions/workflows/deploy/dispatches",
+            ),
+            ("PUT", "/repos/org/repo/branches/main/protection"),
+            ("POST", "/repos/org/repo/hooks"),
+            ("POST", "/orgs/org/repos"),
+            ("POST", "/repos/org/repo/releases"),
+            ("PATCH", "/unknown/future/endpoint"),
+        ] {
+            let risk = classify_autopilot_risk(method, path, Some(br#"{}"#));
+            assert_eq!(risk, RiskLevel::Red, "expected Red for {method} {path}");
+            for max_tier in [
+                AutopilotMaxTier::Off,
+                AutopilotMaxTier::Green,
+                AutopilotMaxTier::Orange,
+            ] {
+                for grant_green in [false, true] {
+                    for grant_orange in [false, true] {
+                        assert_eq!(
+                            evaluate_autopilot(risk, max_tier, grant_green, grant_orange),
+                            AutopilotOutcome::ManualHold,
+                            "unclassified {method} {path} must hold under max_tier={max_tier:?} green={grant_green} orange={grant_orange}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn classify_autopilot_risk_graphql_mutation_aware() {
+        let gql = |q: &str| serde_json::to_vec(&serde_json::json!({ "query": q })).unwrap();
+
+        // Green-shaped mutations.
+        for query in [
+            r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
+            r#"mutation { updateIssueComment(input:{id:"id",body:"edit"}) { clientMutationId } }"#,
+            r#"mutation { addLabelsToLabelable(input:{labelableId:"id",labelIds:[]}) { clientMutationId } }"#,
+            r#"mutation { addReaction(input:{subjectId:"id",content:THUMBS_UP}) { clientMutationId } }"#,
+            r#"mutation { addPullRequestReviewComment(input:{body:"ok"}) { clientMutationId } }"#,
+        ] {
+            let body = gql(query);
+            assert_eq!(
+                classify_autopilot_risk("POST", "/graphql", Some(&body)),
+                RiskLevel::None,
+                "expected Green for {query}"
+            );
+        }
+
+        // Orange-shaped mutations.
+        for query in [
+            r#"mutation { createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } }"#,
+            r#"mutation { updateIssue(input:{id:"i",title:"t"}) { clientMutationId } }"#,
+            r#"mutation { createPullRequest(input:{repositoryId:"r",baseRefName:"main",headRefName:"f",title:"t"}) { clientMutationId } }"#,
+            r#"mutation { updatePullRequest(input:{pullRequestId:"p",title:"t"}) { clientMutationId } }"#,
+            r#"mutation { addPullRequestReview(input:{pullRequestId:"p"}) { clientMutationId } }"#,
+            r#"mutation { requestReviews(input:{pullRequestId:"p"}) { clientMutationId } }"#,
+            r#"mutation { updatePullRequestReviewComment(input:{pullRequestReviewCommentId:"c",body:"b"}) { clientMutationId } }"#,
+        ] {
+            let body = gql(query);
+            assert_eq!(
+                classify_autopilot_risk("POST", "/graphql", Some(&body)),
+                RiskLevel::Orange,
+                "expected Orange for {query}"
+            );
+        }
+
+        // Hold/unclassified mutations, aliases, fragments, batched mutations, queries, and errors.
+        for body in [
+            gql(r#"mutation { deleteRepository(input:{id:"r"}) { clientMutationId } }"#),
+            gql(r#"mutation { updateBranchProtectionRule(input:{branchProtectionRuleId:"b"}) { clientMutationId } }"#),
+            gql(r#"mutation { unknownFutureMutation(input:{}) { clientMutationId } }"#),
+            gql(r#"mutation { safeAlias: deleteRepository(input:{id:"r"}) { clientMutationId } }"#),
+            gql(r#"mutation { safeAlias: mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#),
+            gql(r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } unknownFutureMutation(input:{}) { clientMutationId } }"#),
+            gql(r#"mutation { ...Frag } fragment Frag on Mutation { unknownFutureMutation(input:{}) { clientMutationId } }"#),
+            gql(r#"query { viewer { login } }"#),
+            gql(r#"subscription { dummy }"#),
+            br#"{"query":"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }","query":"mutation { deleteRepository(input:{id:"r"}) { clientMutationId } }"}"#.to_vec(),
+        ] {
+            assert_eq!(
+                classify_autopilot_risk("POST", "/graphql", Some(&body)),
+                RiskLevel::Red,
+                "expected Red for {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+
+        // Batched Green + Orange escalates to Orange.
+        let green_and_orange = gql(
+            r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } }"#,
+        );
+        assert_eq!(
+            classify_autopilot_risk("POST", "/graphql", Some(&green_and_orange)),
+            RiskLevel::Orange
+        );
+
+        // Multi-operation document disambiguated by operationName.
+        let multi_doc = serde_json::json!({
+            "query": r#"
+                mutation SafeComment { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }
+                mutation RiskyDelete { deleteRepository(input:{id:"r"}) { clientMutationId } }
+            "#,
+            "operationName": "SafeComment"
+        });
+        assert_eq!(
+            classify_autopilot_risk(
+                "POST",
+                "/graphql",
+                Some(&serde_json::to_vec(&multi_doc).unwrap())
+            ),
+            RiskLevel::None
+        );
+        let multi_doc_risky = serde_json::json!({
+            "query": multi_doc["query"],
+            "operationName": "RiskyDelete"
+        });
+        assert_eq!(
+            classify_autopilot_risk(
+                "POST",
+                "/graphql",
+                Some(&serde_json::to_vec(&multi_doc_risky).unwrap())
+            ),
+            RiskLevel::Red
+        );
+        let multi_doc_missing_op = serde_json::json!({
+            "query": multi_doc["query"],
+        });
+        assert_eq!(
+            classify_autopilot_risk(
+                "POST",
+                "/graphql",
+                Some(&serde_json::to_vec(&multi_doc_missing_op).unwrap())
+            ),
+            RiskLevel::Red
+        );
+
+        // Missing body fails closed to Red.
+        assert_eq!(
+            classify_autopilot_risk("POST", "/graphql", None),
+            RiskLevel::Red
+        );
+
+        // Aliased mutations classify by real schema field name (alias ignored).
+        assert_eq!(
+            classify_autopilot_risk(
+                "POST",
+                "/graphql",
+                Some(&gql(
+                    r#"mutation { x: addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#
+                )),
+            ),
+            RiskLevel::None
+        );
+        assert_eq!(
+            classify_autopilot_risk(
+                "POST",
+                "/graphql",
+                Some(&gql(
+                    r#"mutation { x: createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } }"#
+                )),
+            ),
+            RiskLevel::Orange
+        );
+
+        // Adversarial table: duplicate fragment names, non-string/non-null operationName,
+        // batched Orange+unknown and any+mergePullRequest, and nested duplicate JSON keys.
+        for (label, body) in [
+            (
+                "duplicate fragment names (both green)",
+                gql(r#"mutation { ...F } fragment F on Mutation { addComment(input:{subjectId:"id",body:"a"}) { clientMutationId } } fragment F on Mutation { addComment(input:{subjectId:"id",body:"b"}) { clientMutationId } }"#),
+            ),
+            (
+                "duplicate fragment names (green + red)",
+                gql(r#"mutation { ...F } fragment F on Mutation { addComment(input:{subjectId:"id",body:"a"}) { clientMutationId } } fragment F on Mutation { mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#),
+            ),
+            (
+                "operationName is number",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
+                    "operationName": 123
+                }))
+                .unwrap(),
+            ),
+            (
+                "operationName is boolean",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
+                    "operationName": true
+                }))
+                .unwrap(),
+            ),
+            (
+                "operationName is object",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
+                    "operationName": { "name": "Op" }
+                }))
+                .unwrap(),
+            ),
+            (
+                "operationName is array",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
+                    "operationName": ["Op"]
+                }))
+                .unwrap(),
+            ),
+            (
+                "batched Orange + unknown",
+                gql(r#"mutation { createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } unknownFutureMutation(input:{}) { clientMutationId } }"#),
+            ),
+            (
+                "batched Green + mergePullRequest",
+                gql(r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#),
+            ),
+            (
+                "batched Orange + mergePullRequest",
+                gql(r#"mutation { createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#),
+            ),
+            (
+                "batched Green + aliased mergePullRequest",
+                gql(r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } safeAlias: mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#),
+            ),
+            (
+                "nested duplicate JSON key in variables",
+                br#"{"query":"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }","variables":{"a":1,"a":2}}"#.to_vec(),
+            ),
+            (
+                "deeply nested duplicate JSON key",
+                br#"{"query":"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }","variables":{"input":{"x":1,"x":2}}}"#.to_vec(),
+            ),
+        ] {
+            assert_eq!(
+                classify_autopilot_risk("POST", "/graphql", Some(&body)),
+                RiskLevel::Red,
+                "expected Red for adversarial case: {label}"
+            );
+        }
+
+        // Null operationName on a single Green mutation remains valid (Green).
+        let null_op = serde_json::to_vec(&serde_json::json!({
+            "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
+            "operationName": null
+        }))
+        .unwrap();
+        assert_eq!(
+            classify_autopilot_risk("POST", "/graphql", Some(&null_op)),
+            RiskLevel::None
+        );
+    }
+
+    #[tokio::test]
+    async fn contract_unclassified_shape_never_auto_approved_under_any_max_tier() {
+        let buf = SharedBuf::default();
+        let (app, _path, _dir) = make_test_app(&policy_toml("green", r#"["green"]"#), buf.clone());
+        let cases: Vec<(&str, &str, Vec<u8>)> = vec![
+            (
+                "POST",
+                "/repos/org/repo/actions/workflows/deploy/dispatches",
+                br#"{}"#.to_vec(),
+            ),
+            (
+                "POST",
+                "/graphql",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation { unknownFutureMutation(input:{}) { clientMutationId } }"#
+                }))
+                .unwrap(),
+            ),
+        ];
+
+        for (method, path, body) in cases {
+            for max_tier in [
+                AutopilotMaxTier::Off,
+                AutopilotMaxTier::Green,
+                AutopilotMaxTier::Orange,
+            ] {
+                let mut held = hold_one(&app.hold, method, path, &body);
+                let out = run_auto_approve_window(
+                    &app,
+                    AutoApproveWindowParams {
+                        held_id: held.id.clone(),
+                        identity: "agent-a".into(),
+                        route: "github".into(),
+                        method: method.into(),
+                        path: path.into(),
+                        body: body.clone(),
+                        initial_generation: 1,
+                        initial_max_tier: max_tier,
+                        initial_grant: Some(MatchedHoldGrant {
+                            grant_id: "grant:666666666666".into(),
+                            allows_green: true,
+                            allows_orange: true,
+                        }),
+                        pending_window: Duration::from_millis(10),
+                    },
+                )
+                .await;
+                assert_eq!(
+                    out,
+                    AutoApproveWindowOutcome::NotEligible,
+                    "{method} {path} must not auto-approve under {max_tier:?}"
+                );
+                assert!(held.decision.try_recv().is_err());
+            }
+        }
+        assert!(buf.contents().is_empty());
     }
 
     #[test]
