@@ -110,4 +110,11 @@
     <string name="toast_unpair_failed">Unpair failed — server did not revoke device (%1$s). Local key kept; please retry.</string>
     <string name="toast_demo_reset">Demo events reset</string>
     <string name="toast_language_updated">Language switched to English</string>
+
+    <!-- Autopilot status summary (#321) -->
+    <string name="autopilot_status_loading">Loading…</string>
+    <string name="autopilot_status_unavailable">Unavailable</string>
+    <string name="autopilot_status_unauthorized">Unauthorized (HTTP 401/403)</string>
+    <string name="autopilot_status_not_configured">Control not configured (HTTP 503)</string>
+    <string name="autopilot_status_network_error">Network or server error</string>
 </resources>

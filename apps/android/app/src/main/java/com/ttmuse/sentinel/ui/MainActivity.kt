@@ -873,7 +873,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             return
         }
         val prev = settingsDialogHandle?.autopilotState ?: AutopilotUiState()
-        settingsDialogHandle?.updateAutopilotState(prev.copy(isLoading = true, errorMessage = null))
+        settingsDialogHandle?.updateAutopilotState(prev.copy(isLoading = true, errorMessage = null, errorClass = null))
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching { sessionRouter.activeGateClient().getAutopilotStatus(profile.endpoint) }
@@ -887,7 +887,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     prev.copy(
                         isLoading = false,
                         isUpdating = false,
-                        errorMessage = "Failed to load Autopilot status: ${err.message}"
+                        errorMessage = "Failed to load Autopilot status: ${err.message}",
+                        errorClass = com.ttmuse.sentinel.ui.AutopilotErrorClass.fromThrowable(err)
                     )
                 )
             }

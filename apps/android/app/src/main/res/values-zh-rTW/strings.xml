@@ -110,4 +110,11 @@
     <string name="toast_unpair_failed">解除配對失敗 — 伺服器未撤銷裝置（%1$s）。本機金鑰已保留，請重試。</string>
     <string name="toast_demo_reset">已重設示範事件</string>
     <string name="toast_language_updated">已切換為繁體中文</string>
+
+    <!-- Autopilot status summary (#321) -->
+    <string name="autopilot_status_loading">載入中…</string>
+    <string name="autopilot_status_unavailable">無法使用</string>
+    <string name="autopilot_status_unauthorized">未授權（HTTP 401/403）</string>
+    <string name="autopilot_status_not_configured">控制端未設定（HTTP 503）</string>
+    <string name="autopilot_status_network_error">網路或伺服器錯誤</string>
 </resources>
