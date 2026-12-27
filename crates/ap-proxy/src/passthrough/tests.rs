@@ -2115,6 +2115,193 @@ paths = ["/api/"]
 }
 
 #[tokio::test]
+async fn ghes_alias_skipped_when_explicit_api_route_exists() {
+    let up = start_upstream().await;
+    let s = Scratch::new("ghes_explicit_api");
+    let key = caller_key();
+    let text = format!(
+        r#"
+version = 1
+
+[listen]
+proxy = "127.0.0.1:8443"
+
+[passthrough]
+public_authority = "{AUTH}"
+body_read_secs = 1
+
+[[identity]]
+name = "muse-pilot"
+caller_key_sha256 = "{sha}"
+
+[[route]]
+name = "api"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+
+[[route]]
+name = "github"
+host = "github.example.test"
+port = 443
+mode = "passthrough"
+
+[[grant]]
+identity = "muse-pilot"
+route = "api"
+methods = ["GET"]
+paths = ["/v3/"]
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["GET"]
+paths = ["/repos/"]
+"#,
+        sha = sha256_hex(&key),
+        port = up.addr.port(),
+    );
+    let path = s.path().join("policy.toml");
+    std::fs::write(&path, &text).unwrap();
+    let cfg = ap_core::config::load(&text).expect("valid");
+    let (sink, audit) = buffer_sink();
+    let app = PtApp::new(path, cfg, &text, sink, client_for(&up));
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/v3/repos/org/repo/issues/echo2?state=open")
+        .header("host", AUTH)
+        .header("x-ap-caller-key", &key)
+        .body(Body::empty())
+        .unwrap();
+    let resp = handle(app, req).await.unwrap();
+    let (p, b) = resp.into_parts();
+    let bytes = b.collect().await.unwrap().to_bytes();
+    assert_eq!(p.status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        v["path"].as_str(),
+        Some("/v3/repos/org/repo/issues/echo2?state=open"),
+        "expected byte-unchanged path forwarded to explicit api route: {v}"
+    );
+    let audit_text = String::from_utf8(audit.lock().unwrap().clone()).unwrap();
+    assert!(
+        audit_text.contains("\"route\":\"api\"")
+            && audit_text.contains("\"path\":\"/v3/repos/org/repo/issues/echo2\""),
+        "audit must record explicit api route and path: {audit_text}"
+    );
+    assert!(
+        !audit_text.contains("\"route\":\"github\""),
+        "must not rewrite to github when explicit api route exists: {audit_text}"
+    );
+}
+
+#[tokio::test]
+async fn ghes_alias_token_pilot_evaluates_canonical_github_route() {
+    struct FixedClock(u64);
+    impl ap_broker::clock::Clock for FixedClock {
+        fn now(&self) -> u64 {
+            self.0
+        }
+    }
+
+    const PILOT_NAME: &str = "pilot-gh";
+    const PILOT_AUTH: &str = "Bot pilot-gh-example-token-0001";
+    const PILOT_NOW: u64 = 1_797_724_800; // 2026-12-20T00:00:00Z
+
+    let up = start_upstream().await;
+    let s = Scratch::new("ghes_token_pilot");
+    let text = format!(
+        r#"
+version = 1
+
+[listen]
+proxy = "127.0.0.1:8443"
+
+[passthrough]
+public_authority = "{AUTH}"
+body_read_secs = 1
+hold_secs = 5
+
+[[identity]]
+name = "muse-pilot"
+caller_key_sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
+
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+
+[[token_identity]]
+name = "{PILOT_NAME}"
+route = "github"
+token_sha256 = "{sha}"
+expires = "2026-12-20"
+
+[[grant]]
+identity = "{PILOT_NAME}"
+route = "github"
+methods = ["POST"]
+decision = "hold"
+path_patterns = ["/repos/*/*/issues"]
+"#,
+        sha = sha256_hex(PILOT_AUTH),
+        port = up.addr.port(),
+    );
+    let path = s.path().join("policy.toml");
+    std::fs::write(&path, &text).unwrap();
+    let cfg = ap_core::config::load(&text).expect("valid");
+    let (sink, audit) = buffer_sink();
+    let mut app = PtApp::new(path, cfg, &text, sink, client_for(&up));
+    PtApp::set_clock(&mut app, Arc::new(FixedClock(PILOT_NOW)));
+
+    let send_keyless = |uri: &str| {
+        let app = Arc::clone(&app);
+        let payload = r#"{"title":"hello"}"#;
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("host", AUTH)
+            .header("authorization", PILOT_AUTH)
+            .header("content-type", "application/json")
+            .header("content-length", payload.len())
+            .body(Body::from(payload))
+            .unwrap();
+        async move {
+            let resp = handle(app, req).await.unwrap();
+            let (p, b) = resp.into_parts();
+            let bytes = b.collect().await.unwrap().to_bytes();
+            (p, bytes)
+        }
+    };
+
+    // Unmatched path on /api/v3/... stays caller_rejected (401).
+    let (p, b) = send_keyless("/api/v3/repos/org/repo/other").await;
+    assert_eq!(p.status, 401, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(code(&b), "caller_rejected");
+
+    // Matched path on /api/v3/... evaluates canonical /github/repos/org/repo/issues hold grant.
+    let (p, b) = send_keyless("/api/v3/repos/org/repo/issues").await;
+    assert_ne!(p.status, 401, "{}", String::from_utf8_lossy(&b));
+    assert_ne!(code(&b), "caller_rejected");
+    assert_ne!(code(&b), "route_unknown");
+    assert_ne!(code(&b), "no_grant");
+
+    let audit_text = String::from_utf8(audit.lock().unwrap().clone()).unwrap();
+    assert!(
+        audit_text.contains("\"identity\":\"pilot-gh\"")
+            && audit_text.contains("\"route\":\"github\"")
+            && audit_text.contains("\"path\":\"/repos/org/repo/issues\""),
+        "audit must record pilot identity, canonical github route, and canonical path: {audit_text}"
+    );
+    assert!(
+        !audit_text.contains("/api/v3/"),
+        "audit must not contain raw /api/v3/ alias path: {audit_text}"
+    );
+}
+
+#[tokio::test]
 async fn ghes_alias_fails_closed_without_github_route() {
     let t = Pt::new("ghes_no_gh").await;
     for (method, path) in [
