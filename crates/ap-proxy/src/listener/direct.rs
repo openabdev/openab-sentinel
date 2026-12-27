@@ -325,7 +325,7 @@ fn match_tag_node_binding(
         return None;
     }
     for rule in bindings {
-        let rule_tag = rule.tag.trim().to_ascii_lowercase();
+        let rule_tag = oab_tailnet_identity::normalize_tag(&rule.tag);
         let rule_node_id = rule.node_id.trim();
         if rule_tag.is_empty() || rule_node_id.is_empty() {
             continue;
@@ -341,7 +341,7 @@ fn match_tag_node_binding(
         if peer
             .tags
             .iter()
-            .any(|t| t.trim().to_ascii_lowercase() == rule_tag)
+            .any(|t| oab_tailnet_identity::normalize_tag(t) == rule_tag)
         {
             return Some(MatchedTagNode {
                 tag: rule_tag,
@@ -503,13 +503,13 @@ async fn handle_accepted_stream_with_permit(
                 let bound_tags: std::collections::HashSet<String> = d
                     .require_tag_nodes
                     .iter()
-                    .map(|b| b.tag.trim().to_ascii_lowercase())
+                    .map(|b| oab_tailnet_identity::normalize_tag(&b.tag))
                     .filter(|t| !t.is_empty())
                     .collect();
                 let effective_tags = d
                     .require_tags
                     .iter()
-                    .filter(|t| !bound_tags.contains(&t.trim().to_ascii_lowercase()));
+                    .filter(|t| !bound_tags.contains(&oab_tailnet_identity::normalize_tag(t)));
                 let policy = BindingPolicy::new(
                     WhoIsMode::Enforce,
                     true,
@@ -3316,6 +3316,148 @@ paths = ["/api/"]
                     && l.contains("\"node_id\":\"nExampleNode123\"")
             }),
             "expected tag_node_matched audit for control case, got:\n{lines}"
+        );
+    }
+
+    #[tokio::test]
+    async fn require_tag_nodes_ascii_only_folding_never_matches_unicode_confusables() {
+        // Bypass config validation by injecting non-ASCII / confusable tags directly so we
+        // verify runtime `match_tag_node_binding` never folds Unicode characters onto ASCII tags.
+        let up = start_upstream().await;
+        let s = Scratch::new("direct-tag-nodes-ascii-only");
+        let key = caller_key();
+        let text = format!(
+            r#"version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[passthrough]
+public_authority = "gate.example.test"
+body_read_secs = 1
+[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.1:8444"
+cert_dir = "/tmp/direct-bind-test-certs"
+whois_mode = "enforce"
+require_users = []
+require_tags = []
+[[identity]]
+name = "example-caller"
+caller_key_sha256 = "{}"
+[[route]]
+name = "api"
+host = "{HOST}"
+port = {}
+mode = "passthrough"
+[[grant]]
+identity = "example-caller"
+route = "api"
+methods = ["GET"]
+paths = ["/api/"]
+"#,
+            sha256_hex(&key),
+            up.addr.port()
+        );
+        let path = s.path().join("policy.toml");
+        std::fs::write(&path, &text).unwrap();
+        let mut cfg = ap_core::config::load(&text).unwrap();
+        let bindings = &mut cfg.direct_bind.as_mut().unwrap().require_tag_nodes;
+        bindings.push(ap_core::config::TagNodeBinding {
+            tag: "  TAG:CAFÉ  ".to_string(),
+            node_id: "nExampleNode123".to_string(),
+            ip: None,
+        });
+        bindings.push(ap_core::config::TagNodeBinding {
+            tag: "tag:\u{212a}".to_string(),
+            node_id: "nExampleNode123".to_string(),
+            ip: None,
+        });
+        bindings.push(ap_core::config::TagNodeBinding {
+            tag: "  TAG:Example-Bot  ".to_string(),
+            node_id: "nExampleNode123".to_string(),
+            ip: None,
+        });
+        let (sink, audit) = buffer_sink();
+        let app = PtApp::new(path, cfg, &text, sink, client_for(&up));
+
+        // 1. Non-ASCII `tag:café` MUST NOT match `TAG:CAFÉ` under ASCII-only normalization.
+        let cafe_whois = mock_whois(
+            Ok(whois_json(
+                "example-bot",
+                "nExampleNode123",
+                None,
+                &["tag:café"],
+            )),
+            Duration::ZERO,
+        );
+        let denied_cafe = send_direct_get(
+            Arc::clone(&app),
+            cafe_whois,
+            "100.64.0.42:55130".parse().unwrap(),
+            &key,
+        )
+        .await;
+        assert_eq!(
+            denied_cafe, "",
+            "non-ASCII tag:café must never match TAG:CAFÉ"
+        );
+
+        // 2. Kelvin sign `tag:K` (U+212A) MUST NOT match ASCII `tag:k`.
+        let kelvin_whois = mock_whois(
+            Ok(whois_json(
+                "example-bot",
+                "nExampleNode123",
+                None,
+                &["tag:k"],
+            )),
+            Duration::ZERO,
+        );
+        let denied_kelvin = send_direct_get(
+            Arc::clone(&app),
+            kelvin_whois,
+            "100.64.0.42:55131".parse().unwrap(),
+            &key,
+        )
+        .await;
+        assert_eq!(
+            denied_kelvin, "",
+            "Kelvin sign tag:\u{212a} must never match ASCII tag:k"
+        );
+
+        let lines = String::from_utf8(audit.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            lines
+                .lines()
+                .filter(|l| l.contains("\"decision\":\"deny\""))
+                .count(),
+            2,
+            "expected two deny audit lines for non-ASCII/confusable tags, got:\n{lines}"
+        );
+
+        // 3. Control case: ASCII mixed-case `TAG:Example-Bot` MUST match `tag:example-bot`.
+        let ascii_whois = mock_whois(
+            Ok(whois_json(
+                "example-bot",
+                "nExampleNode123",
+                None,
+                &["tag:example-bot"],
+            )),
+            Duration::ZERO,
+        );
+        let allowed_resp =
+            send_direct_get(app, ascii_whois, "100.64.0.42:55132".parse().unwrap(), &key).await;
+        assert!(
+            allowed_resp.starts_with("HTTP/1.1 200"),
+            "ASCII mixed-case matching tag + node must be allowed: {allowed_resp}"
+        );
+        let lines = String::from_utf8(audit.lock().unwrap().clone()).unwrap();
+        assert!(
+            lines.lines().any(|l| {
+                l.contains("\"code\":\"tag_node_matched\"")
+                    && l.contains("\"decision\":\"allow\"")
+                    && l.contains("\"node_id\":\"nExampleNode123\"")
+            }),
+            "expected tag_node_matched allow audit with node_id, got:\n{lines}"
         );
     }
 }

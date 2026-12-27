@@ -11,6 +11,7 @@ serde_json = "1"
 toml = "0.8"
 http = "1"
 graphql-parser = "=0.4.1"
+oab-tailnet-identity = { path = "../oab-tailnet-identity" }
 
 [dev-dependencies]
 url = "2"
