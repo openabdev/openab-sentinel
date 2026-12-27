@@ -780,3 +780,170 @@ async fn require_passkey_session_disables_legacy_fallback() {
         .unwrap_err();
     assert_eq!(err.code, "session_required");
 }
+
+#[tokio::test]
+async fn dual_device_sessions_revocation_and_ws_isolation() {
+    let store = make_store();
+    let app = make_app(store.clone(), Some(PEER_A));
+    let now = OffsetDateTime::now_utc();
+    let origin = format!("https://{RP_ID}");
+
+    let dev_a_kp = enroll_device(&store, PEER_A, "dev_a", "key_a");
+    let dev_b_kp = enroll_device(&store, PEER_A, "dev_b", "key_b");
+
+    // Register a separate passkey and obtain a separate session for each device.
+    let mut sessions = Vec::new();
+    for (device_id, key_id, dev_kp, cred_bytes) in [
+        (
+            "dev_a",
+            "key_a",
+            &dev_a_kp,
+            b"cred-dual-device-a".as_slice(),
+        ),
+        (
+            "dev_b",
+            "key_b",
+            &dev_b_kp,
+            b"cred-dual-device-b".as_slice(),
+        ),
+    ] {
+        let (status, reg_opts) = send_req(
+            &app,
+            "POST",
+            "/api/v1/passkey/register/options",
+            None,
+            Some(json!({ "device_id": device_id })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let reg_challenge = reg_opts["challenge"].as_str().unwrap().to_string();
+
+        let (pk_kp, _pk_b64, pk_x963) = make_keypair();
+        let cred_id = URL_SAFE_NO_PAD.encode(cred_bytes);
+        let (cd_b64, _) = build_client_data_b64("webauthn.create", &reg_challenge, &origin);
+        let att_b64 = build_attestation_object_b64(
+            RP_ID,
+            AUTH_FLAG_UP | AUTH_FLAG_UV | AUTH_FLAG_AT,
+            0,
+            cred_bytes,
+            &pk_x963,
+        );
+        let pop_sig =
+            sign_register_pop(dev_kp, PEER_A, device_id, key_id, &reg_challenge, &att_b64);
+
+        let (status, cred_resp) = send_req(
+            &app,
+            "POST",
+            "/api/v1/passkey/register/complete",
+            None,
+            Some(json!({
+                "device_id": device_id,
+                "key_id": key_id,
+                "challenge": reg_challenge,
+                "client_data_json_b64": cd_b64,
+                "attestation_object_b64": att_b64,
+                "device_signature_der_b64": pop_sig,
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "reg failed for {device_id}: {cred_resp}"
+        );
+        assert_eq!(cred_resp["credential_id"], json!(cred_id));
+
+        let (status, auth_opts) = send_req(
+            &app,
+            "POST",
+            "/api/v1/passkey/auth/options",
+            None,
+            Some(json!({ "device_id": device_id })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let auth_challenge = auth_opts["challenge"].as_str().unwrap().to_string();
+
+        let (auth_cd_b64, auth_cd_raw) =
+            build_client_data_b64("webauthn.get", &auth_challenge, &origin);
+        let auth_data_raw = build_auth_data_raw(RP_ID, AUTH_FLAG_UP | AUTH_FLAG_UV, 0);
+        let sig_b64 = sign_assertion(&pk_kp, &auth_data_raw, &auth_cd_raw);
+
+        let (status, auth_res) = send_req(
+            &app,
+            "POST",
+            "/api/v1/passkey/auth/complete",
+            None,
+            Some(json!({
+                "device_id": device_id,
+                "challenge": auth_challenge,
+                "credential_id": cred_id,
+                "client_data_json_b64": auth_cd_b64,
+                "authenticator_data_b64": URL_SAFE_NO_PAD.encode(&auth_data_raw),
+                "signature_b64": sig_b64,
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "auth failed for {device_id}: {auth_res}"
+        );
+        sessions.push(auth_res["session_token"].as_str().unwrap().to_string());
+    }
+    let (sess_a, sess_b) = (&sessions[0], &sessions[1]);
+
+    // (a) Each device session resolves independently to its own device_id.
+    let (dev_from_a, _) = store
+        .check_peer_feed_access_with_session(PEER_A, Some(sess_a), now)
+        .expect("dev_a session must resolve");
+    let (dev_from_b, _) = store
+        .check_peer_feed_access_with_session(PEER_A, Some(sess_b), now)
+        .expect("dev_b session must resolve");
+    assert_eq!(dev_from_a, "dev_a");
+    assert_eq!(dev_from_b, "dev_b");
+
+    // Legacy no-session fallback fails closed when multiple active devices exist.
+    let no_sess_err = store
+        .check_peer_feed_access_with_session(PEER_A, None, now)
+        .unwrap_err();
+    assert_eq!(no_sess_err.code, "session_required");
+
+    // (c) WS presence is tracked per actual connected device.
+    let guard_a = store.ws_connected_device("dev_a").expect("ws dev_a");
+    let revoke_rx_a = guard_a.revoke_receiver();
+    assert!(store.is_device_online("dev_a"));
+    assert!(!store.is_device_online("dev_b"));
+
+    let guard_b = store.ws_connected_device("dev_b").expect("ws dev_b");
+    let revoke_rx_b = guard_b.revoke_receiver();
+    assert!(store.is_device_online("dev_a"));
+    assert!(store.is_device_online("dev_b"));
+
+    // (d) Revoking dev_a fires only dev_a socket revoke signal; dev_b stays connected.
+    store
+        .revoke_device("dev_a", PEER_A, now)
+        .expect("revoke dev_a");
+    assert!(*revoke_rx_a.borrow(), "revoked dev_a socket must be kicked");
+    assert!(
+        !*revoke_rx_b.borrow(),
+        "sibling dev_b socket must remain connected"
+    );
+
+    // (b) Revoked dev_a is excluded from feed/WS even while sibling dev_b is active and online.
+    let ws_err = store
+        .ws_connected_device("dev_a")
+        .err()
+        .expect("revoked dev_a ws must be rejected");
+    assert_eq!(ws_err.code, "device_revoked");
+    let sess_a_err = store
+        .check_peer_feed_access_with_session(PEER_A, Some(sess_a), now)
+        .unwrap_err();
+    assert_eq!(sess_a_err.code, "invalid_session");
+
+    // Sibling dev_b session still resolves to dev_b cleanly.
+    let (dev_from_b_after, _) = store
+        .check_peer_feed_access_with_session(PEER_A, Some(sess_b), now)
+        .expect("sibling dev_b session must remain valid");
+    assert_eq!(dev_from_b_after, "dev_b");
+}
