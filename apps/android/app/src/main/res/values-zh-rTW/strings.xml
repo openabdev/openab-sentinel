@@ -8,6 +8,7 @@
     <string name="action_use">使用</string>
     <string name="action_unpair">解除配對</string>
     <string name="action_unpairing">解除配對中…</string>
+    <string name="action_details">詳細資訊</string>
     <string name="action_delete">刪除</string>
     <string name="cd_more_profile_actions">更多設定檔操作</string>
     <string name="action_pair_endpoint">新增配對端點</string>
@@ -36,6 +37,15 @@
     <string name="settings_section_swipe">滑動方向</string>
     <string name="settings_swipe_swap">交換滑動方向（左滑＝駁回、右滑＝核准）</string>
     <string name="settings_section_app_icon">App 圖示（#141）</string>
+    <string name="settings_section_current_endpoint">目前端點</string>
+    <string name="settings_label_endpoint">端點</string>
+    <string name="settings_label_pairing_status">配對狀態</string>
+    <string name="settings_label_device_id">裝置 ID</string>
+    <string name="settings_label_rp_id">RP ID</string>
+    <string name="settings_label_version">版本</string>
+    <string name="settings_status_paired">已配對</string>
+    <string name="settings_status_unpaired">未配對</string>
+    <string name="settings_value_placeholder">—</string>
     <string name="settings_section_endpoints">端點設定檔</string>
     <string name="settings_endpoint_hint">https://gate.example.com</string>
     <string name="settings_no_endpoints">尚未配對任何端點。</string>
@@ -44,6 +54,11 @@
     <string name="settings_meta_none">無</string>
     <string name="settings_section_keystore">Keystore 診斷資訊</string>
     <string name="settings_section_autopilot">自動允許模式（#296）</string>
+    <string name="settings_autopilot_mode_label">模式：%1$s</string>
+    <string name="settings_autopilot_switch_to_green">切換為綠燈</string>
+    <string name="settings_autopilot_switch_to_off">切換為關閉</string>
+    <string name="settings_autopilot_updating">更新中…</string>
+    <string name="settings_autopilot_refresh">重新整理</string>
     <string name="settings_autopilot_note">僅於記憶體生效 — 伺服器重啟後會恢復為 policy.toml 的設定值。橘燈於 MVP 階段鎖定關閉；紅燈永遠為型別鎖定。切換時需要生物辨識確認。</string>
     <string name="settings_keystore_empty">尚未註冊硬體裝置金鑰。</string>
     <string name="settings_keystore_info">金鑰 ID：%1$s\n來源：%2$s\n硬體保護：%3$s\n安全等級：%4$s</string>
@@ -118,6 +133,8 @@
     <string name="toast_remove_local_failed">刪除本機裝置金鑰失敗（%1$s）。本機設定檔已保留，請重試。</string>
     <string name="dialog_remove_local_title">刪除本機設定檔？</string>
     <string name="dialog_remove_local_message">這只會刪除 %1$s 的本機設定檔與裝置金鑰，不會連線至伺服器。若伺服器仍在運作，伺服器端的裝置記錄可能會成為孤兒記錄。若此端點已停用，這是無害的。</string>
+    <string name="dialog_profile_details_title">端點詳細資訊</string>
+    <string name="dialog_profile_details_message">端點：%1$s\nRP ID：%2$s\n金鑰 ID：%3$s\n裝置 ID：%4$s</string>
     <string name="toast_demo_reset">已重設示範事件</string>
     <string name="toast_language_updated">已切換為繁體中文</string>
 

@@ -4,7 +4,12 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.content.res.ColorStateList
 import android.os.Build
+import android.text.TextUtils
+import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
@@ -21,6 +26,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.ttmuse.sentinel.BuildConfig
 import com.ttmuse.sentinel.R
 import com.ttmuse.sentinel.crypto.DeviceKeyInfo
 import com.ttmuse.sentinel.demo.DemoEventGenerator
@@ -35,6 +41,66 @@ import com.ttmuse.sentinel.store.ProfileStore
 import com.ttmuse.sentinel.store.UnpairResult
 
 /**
+ * Overflow menu entries exposed by the endpoint profile row's Material split button (#360).
+ */
+enum class ProfileMenuAction {
+    UNPAIR,
+    DETAILS,
+    DELETE
+}
+
+data class ProfileSplitMenuItem(
+    val action: ProfileMenuAction,
+    val enabled: Boolean
+)
+
+/**
+ * Pure presentation-layer snapshot for the read-only endpoint info rows at the top
+ * of Settings, mirroring the iOS endpoint section (#360).
+ *
+ * Endpoint URL, pairing status, Device ID, and RP ID are displayed unmasked;
+ * masking applies strictly to key material.
+ */
+data class EndpointInfoSnapshot(
+    val endpoint: String,
+    val isPaired: Boolean,
+    val deviceId: String,
+    val rpId: String
+)
+
+/**
+ * Pure presentation-layer formatter for the Settings Version read-only info row (#360).
+ */
+fun formatAppVersion(
+    versionName: String?,
+    versionCode: Int?,
+    placeholder: String = "—"
+): String {
+    val name = versionName?.trim().orEmpty()
+    if (name.isEmpty()) return placeholder
+    return if (versionCode != null && versionCode > 0) "$name ($versionCode)" else name
+}
+
+/**
+ * Pure presentation-layer masking helper for sensitive key material (#360).
+ * Never mutates stored values.
+ */
+fun maskIdentifier(
+    raw: String?,
+    noneLabel: String = "none",
+    head: Int = 4,
+    tail: Int = 4
+): String {
+    val value = raw?.trim().orEmpty()
+    if (value.isEmpty()) return noneLabel
+    if (value.length <= 4) return value
+    if (value.length <= head + tail + 2) {
+        return "${value.take(2)}…${value.takeLast(2)}"
+    }
+    return "${value.take(head)}…${value.takeLast(tail)}"
+}
+
+/**
  * Immutable UI snapshot for the Endpoint Profiles and Keystore Diagnostics sections
  * of [SettingsDialog]. Pure Kotlin so unit tests can verify unpair transitions.
  */
@@ -47,10 +113,45 @@ data class SettingsProfileUiState(
 ) {
     val isEmpty: Boolean get() = profiles.isEmpty()
 
+    val activeProfile: EndpointProfile?
+        get() = profiles.firstOrNull { it.endpoint == activeEndpoint }
+
+    fun endpointInfoSnapshot(placeholder: String = "—"): EndpointInfoSnapshot {
+        val current = activeProfile
+        return if (current != null) {
+            EndpointInfoSnapshot(
+                endpoint = current.endpoint,
+                isPaired = true,
+                deviceId = current.deviceId?.takeIf { it.isNotBlank() } ?: placeholder,
+                rpId = current.rpId?.takeIf { it.isNotBlank() } ?: placeholder
+            )
+        } else {
+            EndpointInfoSnapshot(
+                endpoint = placeholder,
+                isPaired = false,
+                deviceId = placeholder,
+                rpId = placeholder
+            )
+        }
+    }
+
+    fun formatProfileMetaValues(profile: EndpointProfile, noneLabel: String = "none"): Pair<String, String> =
+        maskIdentifier(profile.keyId, noneLabel = noneLabel) to
+            (profile.deviceId?.takeIf { it.isNotBlank() } ?: noneLabel)
+
     fun isUnpairing(endpoint: String): Boolean = endpoint in unpairingEndpoints
 
     fun canSelect(endpoint: String): Boolean =
         endpoint != activeEndpoint && !isUnpairing(endpoint)
+
+    fun splitMenuItems(endpoint: String): List<ProfileSplitMenuItem> {
+        val unpairing = isUnpairing(endpoint)
+        return listOf(
+            ProfileSplitMenuItem(ProfileMenuAction.UNPAIR, enabled = !unpairing),
+            ProfileSplitMenuItem(ProfileMenuAction.DETAILS, enabled = true),
+            ProfileSplitMenuItem(ProfileMenuAction.DELETE, enabled = !unpairing)
+        )
+    }
 
     fun errorFor(endpoint: String): String? = unpairErrorsByEndpoint[endpoint]
 
@@ -86,16 +187,17 @@ data class SettingsProfileUiState(
     fun formatKeyDiagnostics(context: Context? = null): String {
         if (context == null) {
             return if (keyInfo != null) {
-                "Key ID: ${keyInfo.keyId}\nSource: ${keyInfo.keySource.displayLabel}\n" +
+                "Key ID: ${maskIdentifier(keyInfo.keyId)}\nSource: ${keyInfo.keySource.displayLabel}\n" +
                     "Hardware backed: ${keyInfo.insideSecureHardware}\nSecurity level: ${keyInfo.securityLevelLabel}"
             } else {
                 "No hardware device key enrolled yet."
             }
         }
+        val noneLabel = context.getString(R.string.settings_meta_none)
         return if (keyInfo != null) {
             context.getString(
                 R.string.settings_keystore_info,
-                keyInfo.keyId,
+                maskIdentifier(keyInfo.keyId, noneLabel = noneLabel),
                 keyInfo.keySource.displayLabel,
                 keyInfo.insideSecureHardware.toString(),
                 keyInfo.securityLevelLabel
@@ -596,6 +698,40 @@ object SettingsDialog {
             setPadding(pad, pad, pad, pad)
         }
 
+        // Read-only current endpoint info card mirroring the iOS endpoint section (#360).
+        // Palette colors are dark-surface inspired-by tones (not exact SentinelShellPalette values).
+        // Version row is an Android-only addition per owner direction.
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_current_endpoint)))
+        val infoCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedCardBackground(density)
+            setPadding(
+                (12 * density).toInt(),
+                (10 * density).toInt(),
+                (12 * density).toInt(),
+                (10 * density).toInt()
+            )
+        }
+        val infoEndpointValue = infoValueView(context, monospace = true)
+        val infoStatusValue = infoValueView(context, monospace = false)
+        val infoDeviceIdValue = infoValueView(context, monospace = true)
+        val infoRpIdValue = infoValueView(context, monospace = true)
+        val infoPlaceholderInitial = lctx.getString(R.string.settings_value_placeholder)
+        val infoVersionValue = infoValueView(context, monospace = true).apply {
+            text = formatAppVersion(
+                versionName = BuildConfig.VERSION_NAME,
+                versionCode = BuildConfig.VERSION_CODE,
+                placeholder = infoPlaceholderInitial
+            )
+        }
+        infoCard.addView(infoRow(context, density, lctx.getString(R.string.settings_label_endpoint), infoEndpointValue))
+        infoCard.addView(infoRow(context, density, lctx.getString(R.string.settings_label_pairing_status), infoStatusValue))
+        infoCard.addView(infoRow(context, density, lctx.getString(R.string.settings_label_device_id), infoDeviceIdValue))
+        infoCard.addView(infoRow(context, density, lctx.getString(R.string.settings_label_rp_id), infoRpIdValue))
+        infoCard.addView(infoRow(context, density, lctx.getString(R.string.settings_label_version), infoVersionValue))
+        root.addView(infoCard)
+
+        root.addView(spacer(context, gap))
         root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_language)))
         val languageGroup = RadioGroup(context)
         AppLanguage.entries.forEach { lang ->
@@ -685,9 +821,16 @@ object SettingsDialog {
                 }
             })
         })
-        demoControlsContainer.addView(Button(context).apply {
-            text = lctx.getString(R.string.action_reset_demo)
-            setOnClickListener { listener.onResetDemo() }
+        demoControlsContainer.addView(modernActionButton(
+            context = context,
+            label = lctx.getString(R.string.action_reset_demo),
+            primary = false,
+            density = density
+        ) { listener.onResetDemo() }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (6 * density).toInt() }
         })
         root.addView(demoControlsContainer)
 
@@ -765,15 +908,22 @@ object SettingsDialog {
             .setPositiveButton(lctx.getString(R.string.action_close), null)
             .create()
 
-        val pairButton = Button(context).apply {
-            text = lctx.getString(R.string.action_pair_endpoint)
-            setOnClickListener {
-                val url = endpointInput.text.toString().trim()
-                if (url.isNotEmpty()) {
-                    dialog.dismiss()
-                    listener.onPairEndpoint(url)
-                }
+        val pairButton = modernActionButton(
+            context = context,
+            label = lctx.getString(R.string.action_pair_endpoint),
+            primary = true,
+            density = density
+        ) {
+            val url = endpointInput.text.toString().trim()
+            if (url.isNotEmpty()) {
+                dialog.dismiss()
+                listener.onPairEndpoint(url)
             }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (8 * density).toInt() }
         }
         root.addView(pairButton)
 
@@ -849,24 +999,42 @@ object SettingsDialog {
         root.addView(autopilotErrorText)
         val autopilotActions = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, (4 * density).toInt(), 0, (4 * density).toInt())
         }
-        val autopilotToggleBtn = Button(context).apply {
-            text = "Switch to Green"
-            setOnClickListener {
-                val target = if (autopilotModeText.tag == AutopilotMode.GREEN) {
-                    AutopilotMode.OFF
-                } else {
-                    AutopilotMode.GREEN
-                }
-                listener.onToggleAutopilot(target)
+        val autopilotToggleBtn = modernActionButton(
+            context = context,
+            label = lctx.getString(R.string.settings_autopilot_switch_to_green),
+            primary = false,
+            density = density
+        ) {
+            val target = if (autopilotModeText.tag == AutopilotMode.GREEN) {
+                AutopilotMode.OFF
+            } else {
+                AutopilotMode.GREEN
             }
+            listener.onToggleAutopilot(target)
         }
-        val autopilotRefreshBtn = Button(context).apply {
-            text = "Refresh"
-            setOnClickListener { listener.onRefreshAutopilot() }
-        }
-        autopilotActions.addView(autopilotToggleBtn)
-        autopilotActions.addView(autopilotRefreshBtn)
+        val autopilotRefreshBtn = modernActionButton(
+            context = context,
+            label = lctx.getString(R.string.settings_autopilot_refresh),
+            primary = false,
+            density = density
+        ) { listener.onRefreshAutopilot() }
+        autopilotActions.addView(
+            autopilotToggleBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = (8 * density).toInt() }
+        )
+        autopilotActions.addView(
+            autopilotRefreshBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
         root.addView(autopilotActions)
         root.addView(TextView(context).apply {
             text = lctx.getString(R.string.settings_autopilot_note)
@@ -880,15 +1048,19 @@ object SettingsDialog {
             autopilotModeText.tag = ap.status?.mode
             autopilotScopeText.text = ap.formatScopeSummary()
             autopilotToggleBtn.text = when {
-                ap.isUpdating -> "Updating…"
-                ap.isGreen -> "Switch to Off"
-                else -> "Switch to Green"
+                ap.isUpdating -> lctx.getString(R.string.settings_autopilot_updating)
+                ap.isGreen -> lctx.getString(R.string.settings_autopilot_switch_to_off)
+                else -> lctx.getString(R.string.settings_autopilot_switch_to_green)
             }
-            autopilotToggleBtn.isEnabled = !store.demoModeEnabled &&
+            val toggleEnabled = !store.demoModeEnabled &&
                 ap.status != null &&
                 !ap.isLoading &&
                 !ap.isUpdating
-            autopilotRefreshBtn.isEnabled = !store.demoModeEnabled && !ap.isLoading && !ap.isUpdating
+            val refreshEnabled = !store.demoModeEnabled && !ap.isLoading && !ap.isUpdating
+            autopilotToggleBtn.isEnabled = toggleEnabled
+            autopilotToggleBtn.alpha = if (toggleEnabled) 1.0f else 0.45f
+            autopilotRefreshBtn.isEnabled = refreshEnabled
+            autopilotRefreshBtn.alpha = if (refreshEnabled) 1.0f else 0.45f
             if (!ap.errorMessage.isNullOrBlank()) {
                 autopilotErrorText.text = ap.errorMessage
                 autopilotErrorText.visibility = View.VISIBLE
@@ -915,7 +1087,21 @@ object SettingsDialog {
         lateinit var handle: Handle
 
         val demoUnpairMessage = lctx.getString(R.string.toast_demo_unpair_blocked)
+        val infoPlaceholder = lctx.getString(R.string.settings_value_placeholder)
         val renderProfileState: (SettingsProfileUiState) -> Unit = { state ->
+            val info = state.endpointInfoSnapshot(placeholder = infoPlaceholder)
+            infoEndpointValue.text = info.endpoint
+            infoStatusValue.text = if (info.isPaired) {
+                lctx.getString(R.string.settings_status_paired)
+            } else {
+                lctx.getString(R.string.settings_status_unpaired)
+            }
+            infoStatusValue.setTextColor(
+                if (info.isPaired) Color.parseColor("#4ADE80") else Color.parseColor("#9CA3AF")
+            )
+            infoDeviceIdValue.text = info.deviceId
+            infoRpIdValue.text = info.rpId
+
             profilesContainer.removeAllViews()
             if (state.isEmpty) {
                 profilesContainer.addView(TextView(context).apply {
@@ -935,71 +1121,117 @@ object SettingsDialog {
                         if (raw == UnpairCoordinator.DEMO_MODE_UNPAIR_MESSAGE) demoUnpairMessage else raw
                     }
                     val noneLabel = lctx.getString(R.string.settings_meta_none)
-                    profilesContainer.addView(TextView(context).apply {
-                        text = "${p.endpoint}$activeMark\n" + lctx.getString(
-                            R.string.settings_profile_meta,
-                            p.keyId ?: noneLabel,
-                            p.deviceId ?: noneLabel
+                    val card = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = roundedCardBackground(density)
+                        setPadding(
+                            (12 * density).toInt(),
+                            (10 * density).toInt(),
+                            (12 * density).toInt(),
+                            (10 * density).toInt()
                         )
-                        textSize = 12f
-                        setTextColor(Color.parseColor("#E5E7EB"))
-                        setPadding(0, 6, 0, 2)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = (8 * density).toInt() }
+                    }
+                    card.addView(TextView(context).apply {
+                        text = "${p.endpoint}$activeMark"
+                        textSize = 13f
+                        typeface = Typeface.DEFAULT_BOLD
+                        setTextColor(Color.parseColor("#F3F4F6"))
+                    })
+                    card.addView(TextView(context).apply {
+                        val (maskedKey, visibleDeviceId) = state.formatProfileMetaValues(p, noneLabel = noneLabel)
+                        text = lctx.getString(
+                            R.string.settings_profile_meta,
+                            maskedKey,
+                            visibleDeviceId
+                        )
+                        textSize = 11.5f
+                        typeface = Typeface.MONOSPACE
+                        setTextColor(Color.parseColor("#9CA3AF"))
+                        setPadding(0, (2 * density).toInt(), 0, (8 * density).toInt())
                     })
                     val canSelect = state.canSelect(p.endpoint)
-                    val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-                    row.addView(Button(context).apply {
-                        text = lctx.getString(R.string.action_use)
-                        isEnabled = canSelect
-                        alpha = if (canSelect) 1.0f else 0.45f
-                        setOnClickListener { listener.onSelectProfile(p.endpoint) }
-                    })
-                    row.addView(Button(context).apply {
-                        text = if (unpairing) {
-                            lctx.getString(R.string.action_unpairing)
-                        } else {
-                            lctx.getString(R.string.action_unpair)
-                        }
-                        isEnabled = !unpairing
-                        setOnClickListener { listener.onUnpairProfile(p.endpoint) }
-                    })
-                    row.addView(Button(context).apply {
-                        text = "▽"
-                        contentDescription = lctx.getString(R.string.cd_more_profile_actions)
-                        isEnabled = !unpairing
-                        minimumWidth = (44 * density).toInt()
-                        setPadding((10 * density).toInt(), 0, (10 * density).toInt(), 0)
-                        setOnClickListener { anchor ->
+                    val menuItems = state.splitMenuItems(p.endpoint)
+                    val splitButton = createProfileSplitButton(
+                        context = context,
+                        density = density,
+                        useLabel = lctx.getString(R.string.action_use),
+                        canSelect = canSelect,
+                        chevronContentDescription = lctx.getString(R.string.cd_more_profile_actions),
+                        onUse = { listener.onSelectProfile(p.endpoint) },
+                        onOpenMenu = { anchor ->
                             PopupMenu(context, anchor).apply {
-                                menu.add(lctx.getString(R.string.action_delete))
-                                setOnMenuItemClickListener {
-                                    AlertDialog.Builder(context)
-                                        .setTitle(lctx.getString(R.string.dialog_remove_local_title))
-                                        .setMessage(
-                                            lctx.getString(
-                                                R.string.dialog_remove_local_message,
-                                                p.endpoint
-                                            )
-                                        )
-                                        .setNegativeButton(lctx.getString(R.string.action_cancel), null)
-                                        .setPositiveButton(lctx.getString(R.string.action_delete)) { _, _ ->
-                                            listener.onRemoveLocalProfileOnly(p.endpoint)
+                                menuItems.forEachIndexed { idx, item ->
+                                    val title = when (item.action) {
+                                        ProfileMenuAction.UNPAIR -> if (unpairing) {
+                                            lctx.getString(R.string.action_unpairing)
+                                        } else {
+                                            lctx.getString(R.string.action_unpair)
                                         }
-                                        .show()
-                                    true
+                                        ProfileMenuAction.DETAILS -> lctx.getString(R.string.action_details)
+                                        ProfileMenuAction.DELETE -> lctx.getString(R.string.action_delete)
+                                    }
+                                    menu.add(0, item.action.ordinal, idx, title).isEnabled = item.enabled
+                                }
+                                setOnMenuItemClickListener { menuItem ->
+                                    when (ProfileMenuAction.entries.getOrNull(menuItem.itemId)) {
+                                        ProfileMenuAction.UNPAIR -> {
+                                            listener.onUnpairProfile(p.endpoint)
+                                            true
+                                        }
+                                        ProfileMenuAction.DETAILS -> {
+                                            AlertDialog.Builder(context)
+                                                .setTitle(lctx.getString(R.string.dialog_profile_details_title))
+                                                .setMessage(
+                                                    lctx.getString(
+                                                        R.string.dialog_profile_details_message,
+                                                        p.endpoint,
+                                                        p.rpId,
+                                                        p.keyId ?: noneLabel,
+                                                        p.deviceId ?: noneLabel
+                                                    )
+                                                )
+                                                .setPositiveButton(lctx.getString(R.string.action_close), null)
+                                                .show()
+                                            true
+                                        }
+                                        ProfileMenuAction.DELETE -> {
+                                            // Reuses #323's exact local-only delete confirmation & callback.
+                                            AlertDialog.Builder(context)
+                                                .setTitle(lctx.getString(R.string.dialog_remove_local_title))
+                                                .setMessage(
+                                                    lctx.getString(
+                                                        R.string.dialog_remove_local_message,
+                                                        p.endpoint
+                                                    )
+                                                )
+                                                .setNegativeButton(lctx.getString(R.string.action_cancel), null)
+                                                .setPositiveButton(lctx.getString(R.string.action_delete)) { _, _ ->
+                                                    listener.onRemoveLocalProfileOnly(p.endpoint)
+                                                }
+                                                .show()
+                                            true
+                                        }
+                                        null -> false
+                                    }
                                 }
                                 show()
                             }
                         }
-                    })
-                    profilesContainer.addView(row)
+                    )
+                    card.addView(splitButton)
                     if (!rowError.isNullOrBlank()) {
-                        profilesContainer.addView(TextView(context).apply {
+                        card.addView(TextView(context).apply {
                             text = rowError
                             textSize = 12f
                             setTextColor(Color.parseColor("#FCA5A5"))
-                            setPadding(0, 2, 0, 6)
+                            setPadding(0, (6 * density).toInt(), 0, 0)
                         })
                     }
+                    profilesContainer.addView(card)
                 }
             }
             diagView.text = state.formatKeyDiagnostics(lctx)
@@ -1072,6 +1304,189 @@ object SettingsDialog {
             onSelected = onSelected
         )
         return group
+    }
+
+    private fun infoValueView(context: Context, monospace: Boolean): TextView =
+        TextView(context).apply {
+            textSize = if (monospace) 11.5f else 12.5f
+            if (monospace) {
+                typeface = Typeface.MONOSPACE
+            }
+            setTextColor(Color.parseColor("#F3F4F6"))
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+        }
+
+    private fun infoRow(
+        context: Context,
+        density: Float,
+        label: String,
+        valueView: TextView
+    ): LinearLayout =
+        LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            setPadding(0, (3 * density).toInt(), 0, (3 * density).toInt())
+            addView(TextView(context).apply {
+                text = label
+                textSize = 12f
+                setTextColor(Color.parseColor("#9CA3AF"))
+                setPadding(0, 0, (12 * density).toInt(), 0)
+            })
+            addView(valueView)
+        }
+
+    private fun roundedCardBackground(density: Float): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 12f * density
+            setColor(Color.parseColor("#1E2430"))
+            setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#2E3748"))
+        }
+
+    private fun modernActionButton(
+        context: Context,
+        label: String,
+        primary: Boolean,
+        density: Float,
+        onClick: () -> Unit
+    ): Button {
+        val radius = 10f * density
+        val fillColor = if (primary) Color.parseColor("#2563EB") else Color.parseColor("#262D3B")
+        val strokeColor = if (primary) Color.parseColor("#3B82F6") else Color.parseColor("#3B4559")
+        val rippleColor = if (primary) Color.parseColor("#40FFFFFF") else Color.parseColor("#3093C5FD")
+        val shape = GradientDrawable().apply {
+            cornerRadius = radius
+            setColor(fillColor)
+            setStroke((1 * density).toInt().coerceAtLeast(1), strokeColor)
+        }
+        return Button(context).apply {
+            text = label
+            isAllCaps = false
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(if (primary) Color.WHITE else Color.parseColor("#E5E7EB"))
+            background = RippleDrawable(ColorStateList.valueOf(rippleColor), shape, shape)
+            minHeight = (40 * density).toInt()
+            minimumHeight = (40 * density).toInt()
+            minWidth = 0
+            minimumWidth = 0
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(
+                (14 * density).toInt(),
+                (8 * density).toInt(),
+                (14 * density).toInt(),
+                (8 * density).toInt()
+            )
+            stateListAnimator = null
+            setOnClickListener { onClick() }
+        }
+    }
+
+    /**
+     * Renders a single Android-original Material 3-inspired split button per #360 owner
+     * direction (iOS has no split button; it uses separate Form buttons):
+     * `[ primary "Use" | ▽ ]` sharing one rounded pill outline and vertical divider.
+     * Uses `content = null` with an opaque mask so each segment ripples cleanly on press.
+     */
+    private fun createProfileSplitButton(
+        context: Context,
+        density: Float,
+        useLabel: String,
+        canSelect: Boolean,
+        chevronContentDescription: String,
+        onUse: () -> Unit,
+        onOpenMenu: (View) -> Unit
+    ): LinearLayout {
+        val heightPx = (38 * density).toInt()
+        val radius = 19f * density
+        val containerShape = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radius
+            setColor(Color.parseColor("#262D3B"))
+            setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#3B4559"))
+        }
+        val leftRippleMask = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadii = floatArrayOf(radius, radius, 0f, 0f, 0f, 0f, radius, radius)
+            setColor(Color.WHITE)
+        }
+        val rightRippleMask = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadii = floatArrayOf(0f, 0f, radius, radius, radius, radius, 0f, 0f)
+            setColor(Color.WHITE)
+        }
+        val rippleColor = ColorStateList.valueOf(Color.parseColor("#3093C5FD"))
+
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = containerShape
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                heightPx
+            )
+        }
+
+        val primarySegment = TextView(context).apply {
+            text = useLabel
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(Color.parseColor("#E5E7EB"))
+            isEnabled = canSelect
+            isClickable = canSelect
+            isFocusable = canSelect
+            alpha = if (canSelect) 1.0f else 0.45f
+            background = RippleDrawable(rippleColor, null, leftRippleMask)
+            setPadding((16 * density).toInt(), 0, (14 * density).toInt(), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
+            if (canSelect) {
+                setOnClickListener { onUse() }
+            }
+        }
+
+        val divider = View(context).apply {
+            setBackgroundColor(Color.parseColor("#3B4559"))
+            layoutParams = LinearLayout.LayoutParams(
+                (1 * density).toInt().coerceAtLeast(1),
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val menuSegment = TextView(context).apply {
+            text = "▽"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#E5E7EB"))
+            contentDescription = chevronContentDescription
+            isClickable = true
+            isFocusable = true
+            background = RippleDrawable(rippleColor, null, rightRippleMask)
+            minWidth = (40 * density).toInt()
+            setPadding((10 * density).toInt(), 0, (12 * density).toInt(), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener { onOpenMenu(it) }
+        }
+
+        container.addView(primarySegment)
+        container.addView(divider)
+        container.addView(menuSegment)
+        return container
     }
 
     private fun sectionTitle(context: Context, title: String): TextView =
