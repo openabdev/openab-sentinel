@@ -205,11 +205,11 @@ pub fn map_card_display(
 
 /// Pure version of [`map_card_display`] without stderr logging (for direct unit testing).
 ///
-/// Mapped titles strictly obey the `#229` closed grammar: `動詞＋名詞（＋編號）`, where `動詞`
-/// is strictly one of [`ALLOWED_ACTION_VERBS`] (`開` / `改` / `刪` / `合併`).
+/// Mapped titles strictly obey the `#229` closed grammar (extended by `#278`): `動詞＋名詞（＋編號）`,
+/// where `動詞` is strictly one of [`ALLOWED_ACTION_VERBS`] (`開` / `改` / `刪` / `合併` / `關閉` / `重開`).
 /// Repository identity (`owner/repo`) is always placed in [`CardDisplay::target`] which is
 /// rendered directly on the card face beneath the headline.
-/// Operations that do not fit the 4-verb grammar fall back to `"METHOD resource_type"` and
+/// Operations that do not fit the 6-verb grammar fall back to `"METHOD resource_type"` and
 /// remain flagged `mapped: false` pending Owner ruling.
 pub fn build_card_display(
     method: &str,
@@ -269,7 +269,7 @@ pub fn build_card_display(
                 Some(("開 issue".to_string(), title))
             }
             ("PATCH", ["issues", n]) => {
-                let verb = patch_state_verb(json_body.as_ref()).unwrap_or("改");
+                let verb = patch_state_verb(body).unwrap_or("改");
                 let title = enriched
                     .clone()
                     .or_else(|| json_card_title_field(json_body.as_ref(), "title"))
@@ -379,7 +379,7 @@ pub fn build_card_display(
                 Some(("開 PR".to_string(), title))
             }
             ("PATCH", ["pulls", n]) => {
-                let verb = patch_state_verb(json_body.as_ref()).unwrap_or("改");
+                let verb = patch_state_verb(body).unwrap_or("改");
                 let title = enriched
                     .clone()
                     .or_else(|| json_card_title_field(json_body.as_ref(), "title"))
@@ -682,8 +682,11 @@ pub fn sanitize_card_title(input: &str) -> String {
 
 /// Map a GitHub REST `PATCH` `state` field to the owner-approved state-transition verb (`#278`).
 /// Precedence: state transition (`關閉` / `重開`) > merge (`合併`) > general edit (`改`).
-fn patch_state_verb(body: Option<&Value>) -> Option<&'static str> {
-    match body?.get("state")?.as_str()?.trim() {
+/// Uses strict duplicate-key rejection (`parse_json_no_dup_keys`) and exact string matching
+/// (no whitespace trimming) so ambiguous or malformed `state` values fall back to `改`.
+fn patch_state_verb(body: Option<&[u8]>) -> Option<&'static str> {
+    let strict = ap_core::policy::parse_json_no_dup_keys(body?).ok()?;
+    match strict.get("state")?.as_str()? {
         "closed" => Some("關閉"),
         "open" => Some("重開"),
         _ => None,
@@ -1095,16 +1098,30 @@ mod tests {
         assert_eq!(combined_pr_close.action, "關閉 PR #202");
         assert_eq!(combined_pr_close.title, "Superseded PR");
 
-        // Unknown / non-string state falls back to 改
-        let unknown_state = build_card_display(
-            "PATCH",
-            "/repos/org/demo-repo/issues/101",
-            Some(br#"{"state":"draft"}"#),
-            "api.example.test",
-            None,
-            None,
-        );
-        assert_eq!(unknown_state.action, "改 issue #101");
+        // Unknown, non-string, whitespace-padded, and duplicate-key state fall back to 改
+        for payload in [
+            br#"{"state":"draft"}"#.as_slice(),
+            br#"{"state":123}"#.as_slice(),
+            br#"{"state":null}"#.as_slice(),
+            br#"{"state":" closed "}"#.as_slice(),
+            br#"{"state":"open","state":"closed"}"#.as_slice(),
+            br#"{"state":"closed","state":"open"}"#.as_slice(),
+        ] {
+            let d = build_card_display(
+                "PATCH",
+                "/repos/org/demo-repo/issues/101",
+                Some(payload),
+                "api.example.test",
+                None,
+                None,
+            );
+            assert_eq!(
+                d.action,
+                "改 issue #101",
+                "payload {} must fall back to 改",
+                String::from_utf8_lossy(payload)
+            );
+        }
     }
 
     #[test]
