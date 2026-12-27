@@ -1,5 +1,29 @@
 import SwiftUI
 
+enum AppVersionDisplay {
+    static func formatted(bundle: Bundle = .main) -> String {
+        formatted(
+            shortVersion: bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+            buildNumber: bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        )
+    }
+
+    static func formatted(shortVersion: String?, buildNumber: String?) -> String {
+        let short = shortVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let build = buildNumber?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch (!short.isEmpty, !build.isEmpty) {
+        case (true, true):
+            return "\(short) (\(build))"
+        case (true, false):
+            return short
+        case (false, true):
+            return build
+        case (false, false):
+            return "—"
+        }
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject var appState: AppState
     var onOpenDrawer: (() -> Void)? = nil
@@ -106,6 +130,13 @@ struct SettingsView: View {
                             .font(.caption.monospaced())
                             .foregroundStyle(SentinelShellPalette.secondaryText)
                     }
+                }
+
+                LabeledContent(L10n.t("settings_app_version", appState.appLanguage)) {
+                    Text(AppVersionDisplay.formatted())
+                        .font(.caption.monospaced())
+                        .foregroundStyle(SentinelShellPalette.secondaryText)
+                        .accessibilityIdentifier("appVersionText")
                 }
 
                 if !appState.canUnpair && !appState.needsLocalCleanup {

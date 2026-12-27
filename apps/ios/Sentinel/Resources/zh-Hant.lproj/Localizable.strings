@@ -47,6 +47,7 @@
 "settings_pairing_status" = "配對狀態";
 "settings_device_id" = "Device ID";
 "settings_rp_id" = "RP ID";
+"settings_app_version" = "版本";
 "settings_pair_empty_error" = "請先輸入 self-hosted Sentinel endpoint URL。";
 "settings_pair_connecting" = "正在連線至 %@ 執行配對…";
 "settings_pair_success" = "已成功配對裝置 %@（RP: %@）。";

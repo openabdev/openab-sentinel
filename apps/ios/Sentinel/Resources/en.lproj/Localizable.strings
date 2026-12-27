@@ -47,6 +47,7 @@
 "settings_pairing_status" = "Pairing Status";
 "settings_device_id" = "Device ID";
 "settings_rp_id" = "RP ID";
+"settings_app_version" = "Version";
 "settings_pair_empty_error" = "Please enter a self-hosted Sentinel endpoint URL first.";
 "settings_pair_connecting" = "Connecting to %@ to pair…";
 "settings_pair_success" = "Paired device %@ (RP: %@).";

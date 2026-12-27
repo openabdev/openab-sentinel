@@ -75,6 +75,8 @@ final class AppLanguageTests: XCTestCase {
         XCTAssertEqual(L10n.t("settings_icon_pushou_title", .en), "Pu-Shou K")
         XCTAssertEqual(L10n.t("settings_icon_shaobing_title", .zhHant), "原版燒餅")
         XCTAssertEqual(L10n.t("settings_icon_shaobing_title", .en), "Classic Shaobing")
+        XCTAssertEqual(L10n.t("settings_app_version", .zhHant), "版本")
+        XCTAssertEqual(L10n.t("settings_app_version", .en), "Version")
         XCTAssertNil(L10n.t("settings_icon_pushou_title", .en).range(of: "[\\u4e00-\\u9fff]", options: .regularExpression))
         XCTAssertNil(L10n.t("settings_icon_shaobing_title", .en).range(of: "[\\u4e00-\\u9fff]", options: .regularExpression))
     }
