@@ -70,7 +70,14 @@ jobs:
           if not candidates:
               sys.exit("No available iPhone iOS >= 17.0 simulator found")
 
-          candidates.sort(reverse=True)
+          def sort_key(item):
+              ver, name, _udid = item
+              is_se = bool(re.search(r"\bSE\b", name))
+              gen_match = re.search(r"\biPhone\s+(\d+)\b", name)
+              gen = int(gen_match.group(1)) if gen_match else -1
+              return (0 if is_se else 1, ver, gen, name)
+
+          candidates.sort(key=sort_key, reverse=True)
           ver, name, udid = candidates[0]
           print(f"Selected simulator: {name} (iOS {ver[0]}.{ver[1]}, udid={udid})")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
