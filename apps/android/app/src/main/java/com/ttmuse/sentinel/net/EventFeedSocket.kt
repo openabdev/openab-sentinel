@@ -171,7 +171,7 @@ class EventFeedSocket(
     fun resetCursorAndReconnect(cursor: Long) {
         synchronized(lock) {
             lastCursor = cursor.coerceAtLeast(0L)
-            if (stopped) return
+            if (stopped || authFailed) return
             reconnectAttempt = 0
             exhaustedNotified = false
             needsResyncOnOpen = false

@@ -593,6 +593,11 @@ class EventFeedSocketTest {
         feed.resetReconnectBudgetAndReconnect()
         assertEquals(3, transport.openedSockets.size)
 
+        // Cursor-regression reset must update the cursor without reviving a 401-rejected socket.
+        feed.resetCursorAndReconnect(42L)
+        assertEquals(42L, feed.lastCursor)
+        assertEquals(3, transport.openedSockets.size)
+
         feed.shutdown()
     }
 

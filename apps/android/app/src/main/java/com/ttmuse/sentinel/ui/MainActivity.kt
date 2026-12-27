@@ -364,6 +364,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             wsConnecting = wsConnecting,
             wsHasConnectedInSession = wsHasConnectedInSession,
             wsReconnectExhausted = wsReconnectExhausted,
+            wsAuthFailed = isSessionAuthBlocked,
             wsDisconnectDetail = wsLastError
         )
         return ConnectionStatusFormatter.present(

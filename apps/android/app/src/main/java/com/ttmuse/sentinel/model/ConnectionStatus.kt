@@ -105,6 +105,7 @@ object ConnectionStatusFormatter {
         wsConnecting: Boolean = false,
         wsHasConnectedInSession: Boolean = false,
         wsReconnectExhausted: Boolean = false,
+        wsAuthFailed: Boolean = false,
         wsDisconnectDetail: String? = null
     ): ResolvedConnectionPhase {
         if (isDemoMode || transportMode == ConnectionTransportMode.DEMO) {
@@ -132,6 +133,15 @@ object ConnectionStatusFormatter {
                     ResolvedConnectionPhase(ConnectionPhase.CONNECTED, null)
                 wsConnected ->
                     ResolvedConnectionPhase(ConnectionPhase.DISCONNECTED, "Transport endpoint mismatch")
+                wsAuthFailed ->
+                    ResolvedConnectionPhase(
+                        ConnectionPhase.DISCONNECTED,
+                        if (cleanDetail != null) {
+                            "$cleanDetail — Re-pair required"
+                        } else {
+                            "Authentication failed — re-pair required"
+                        }
+                    )
                 wsReconnectExhausted ->
                     ResolvedConnectionPhase(
                         ConnectionPhase.DISCONNECTED,

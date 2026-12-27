@@ -202,6 +202,41 @@ class ConnectionStatusTest {
     }
 
     @Test
+    fun `resolvePhase reports auth failure without retrying message`() {
+        val withDetail = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode = false,
+            isPaired = true,
+            keyPresent = true,
+            transportMode = ConnectionTransportMode.WEBSOCKET,
+            transportBoundToActiveEndpoint = true,
+            wsConnected = false,
+            wsConnecting = false,
+            wsHasConnectedInSession = false,
+            wsReconnectExhausted = true,
+            wsAuthFailed = true,
+            wsDisconnectDetail = "HTTP 401 Unauthorized"
+        )
+        assertEquals(ConnectionPhase.DISCONNECTED, withDetail.phase)
+        assertEquals("HTTP 401 Unauthorized — Re-pair required", withDetail.lastError)
+
+        val noDetail = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode = false,
+            isPaired = true,
+            keyPresent = true,
+            transportMode = ConnectionTransportMode.WEBSOCKET,
+            transportBoundToActiveEndpoint = true,
+            wsConnected = false,
+            wsConnecting = false,
+            wsHasConnectedInSession = false,
+            wsReconnectExhausted = true,
+            wsAuthFailed = true,
+            wsDisconnectDetail = null
+        )
+        assertEquals(ConnectionPhase.DISCONNECTED, noDetail.phase)
+        assertEquals("Authentication failed — re-pair required", noDetail.lastError)
+    }
+
+    @Test
     fun `resolvePhase returns disconnected on first-connection failure when not retrying`() {
         val resolved = ConnectionStatusFormatter.resolvePhase(
             isDemoMode = false,
