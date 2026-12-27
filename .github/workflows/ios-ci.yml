@@ -1,0 +1,114 @@
+name: ios-ci
+
+on:
+  pull_request:
+    paths:
+      - "apps/ios/**"
+      - ".github/workflows/ios-ci.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/ios/**"
+      - ".github/workflows/ios-ci.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/ios
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install xcodegen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Select available iOS Simulator
+        run: |
+          python3 - <<'EOF'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          raw = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"])
+          devices_by_runtime = json.loads(raw)["devices"]
+          candidates = []
+          for runtime, devices in devices_by_runtime.items():
+              if "SimRuntime.iOS-" not in runtime:
+                  continue
+              m = re.search(r"iOS-(\d+)-(\d+)", runtime)
+              ver = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+              if ver < (17, 0):
+                  continue
+              for dev in devices:
+                  if dev.get("isAvailable") and "iPhone" in dev.get("name", ""):
+                      candidates.append((ver, dev["name"], dev["udid"]))
+
+          if not candidates:
+              sys.exit("No available iPhone iOS >= 17.0 simulator found")
+
+          candidates.sort(reverse=True)
+          ver, name, udid = candidates[0]
+          print(f"Selected simulator: {name} (iOS {ver[0]}.{ver[1]}, udid={udid})")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"SIM_UDID={udid}\n")
+              env_file.write(f"SIM_NAME={name}\n")
+          EOF
+
+      - name: Build and run SentinelTests
+        run: |
+          xcodebuild test \
+            -project Sentinel.xcodeproj \
+            -scheme Sentinel \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -derivedDataPath build/DerivedData \
+            -only-testing:SentinelTests \
+            CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=YES
+
+      - name: Assert Assets.car icon entries via assetutil (#145)
+        run: |
+          python3 - <<'EOF'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          assets_car = "build/DerivedData/Build/Products/Debug-iphonesimulator/Sentinel.app/Assets.car"
+          if not os.path.isfile(assets_car):
+              sys.exit(f"Compiled Assets.car not found at {assets_car}")
+
+          raw = subprocess.check_output(["assetutil", "--info", assets_car])
+          entries = json.loads(raw)
+          names = {e.get("Name") for e in entries if isinstance(e, dict) and e.get("Name")}
+          required = {"AppIcon", "AppIconShaobing"}
+          missing = sorted(required - names)
+          print(f"Assets.car entries: {sorted(names)}")
+          if missing:
+              sys.exit(f"Missing required icon entries in Assets.car: {missing}")
+          print("OK: required icon entries present (AppIcon, AppIconShaobing)")
+          EOF
