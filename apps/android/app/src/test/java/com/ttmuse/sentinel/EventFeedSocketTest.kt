@@ -832,4 +832,103 @@ class EventFeedSocketTest {
 
         feed.shutdown()
     }
+
+    @Test
+    fun handshake403StopsReconnectLoopAndInvokesPairingRejected() {
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        val stateChanges = mutableListOf<Boolean>()
+        val rejected = mutableListOf<Pair<Int, String>>()
+
+        val feed = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate.example.com",
+            initialCursor = 7L,
+            onEvent = {},
+            onResyncRequested = {},
+            onStateChange = { stateChanges.add(it) },
+            onPairingRejected = { code, detail -> rejected.add(code to detail) },
+            reconnectDelayMillis = { 0L },
+            scheduler = scheduler
+        )
+
+        feed.connect()
+        assertEquals(1, transport.openedSockets.size)
+        val (ws1, listener1) = transport.openedSockets[0]
+
+        listener1.onFailure(ws1, IOException("handshake failed"), errorResponse(403, "Forbidden"))
+
+        assertEquals(0, scheduler.pendingCount())
+        assertEquals(listOf(false), stateChanges)
+        assertEquals(1, rejected.size)
+        assertEquals(403, rejected[0].first)
+        assertEquals("HTTP 403 handshake failed", rejected[0].second)
+        assertEquals(1, transport.openedSockets.size)
+
+        // Calling runNext should have nothing queued.
+        assertFalse(scheduler.runNext())
+        feed.shutdown()
+    }
+
+    @Test
+    fun clearPairingKeepEndpointClearsStaleCredentialsAndPreservesSavedEndpoint() {
+        val store = com.ttmuse.sentinel.store.ProfileStore(
+            com.ttmuse.sentinel.store.InMemoryPreferencesStore()
+        )
+        val original = com.ttmuse.sentinel.model.EndpointProfile(
+            endpoint = "https://gate.example.com",
+            rpId = "gate.example.com",
+            rpName = "Sentinel Test",
+            deviceId = "dev-stale-1",
+            keyId = "key-stale-1",
+            keyAlias = "alias-stale-1",
+            tailnetIdentity = "alice@example.com",
+            lastCursor = 42L,
+            lastInstanceId = "inst-1"
+        )
+        store.saveProfile(original)
+        store.activeEndpoint = original.endpoint
+        assertTrue(store.getActiveProfile()!!.isPaired)
+
+        val cleared = store.clearPairingKeepEndpoint(original.endpoint)
+        assertEquals("https://gate.example.com", cleared?.endpoint)
+        assertEquals("https://gate.example.com", store.activeEndpoint)
+
+        val saved = store.getActiveProfile()!!
+        assertEquals("https://gate.example.com", saved.endpoint)
+        assertEquals("gate.example.com", saved.rpId)
+        assertEquals("Sentinel Test", saved.rpName)
+        assertFalse(saved.isPaired)
+        assertEquals(null, saved.deviceId)
+        assertEquals(null, saved.keyId)
+        assertEquals(null, saved.keyAlias)
+        assertEquals(null, saved.tailnetIdentity)
+        assertEquals(0L, saved.lastCursor)
+        assertEquals(null, saved.lastInstanceId)
+    }
+
+    @Test
+    fun settingsProfileUiStateExposesOnlySingleCurrentEndpoint() {
+        val active = com.ttmuse.sentinel.model.EndpointProfile(
+            endpoint = "https://primary.example.com",
+            rpId = "primary.example.com",
+            rpName = "Primary",
+            deviceId = null,
+            keyId = null
+        )
+        val leftover = com.ttmuse.sentinel.model.EndpointProfile(
+            endpoint = "https://old.example.com",
+            rpId = "old.example.com",
+            rpName = "Old",
+            deviceId = "dev-old",
+            keyId = "key-old"
+        )
+        val state = com.ttmuse.sentinel.ui.SettingsProfileUiState(
+            profiles = listOf(leftover, active),
+            activeEndpoint = active.endpoint,
+            keyInfo = null
+        )
+        assertEquals(active, state.currentEndpointProfile)
+        assertEquals("https://primary.example.com", state.currentEndpointProfile?.endpoint)
+    }
 }

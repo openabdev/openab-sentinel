@@ -179,6 +179,26 @@ class ProfileStore(
         }
     }
 
+    /**
+     * Clears stale pairing credentials for [endpointRaw] (e.g. after HTTP 403 WS rejection)
+     * while preserving the saved endpoint URL and metadata so one-tap re-pairing works without
+     * re-entering the endpoint.
+     */
+    fun clearPairingKeepEndpoint(endpointRaw: String): EndpointProfile? {
+        val existing = getProfile(endpointRaw) ?: return null
+        val cleared = existing.copy(
+            deviceId = null,
+            keyId = null,
+            keyAlias = null,
+            tailnetIdentity = null,
+            lastCursor = 0L,
+            lastInstanceId = null
+        )
+        saveProfile(cleared)
+        activeEndpoint = cleared.endpoint
+        return cleared
+    }
+
     fun updateCursor(endpointRaw: String, cursor: Long) {
         val existing = getProfile(endpointRaw) ?: return
         if (cursor > existing.lastCursor) {

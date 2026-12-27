@@ -529,16 +529,32 @@ async fn events_stream(
     query: Result<Query<StreamQuery>, axum::extract::rejection::QueryRejection>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, GateError> {
-    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0)).inspect_err(|err| {
+        if err.status == StatusCode::FORBIDDEN {
+            eprintln!(
+                "libnearpush: ws handshake rejected status={} code={} reason={}",
+                err.status.as_u16(),
+                err.code,
+                err.message
+            );
+        }
+    })?;
     let Query(query) =
         query.map_err(|err| GateError::invalid_request(format!("invalid query params: {err}")))?;
     let bearer = extract_bearer_token(&headers);
     let now = OffsetDateTime::now_utc();
-    let (device_id, session_hash) = store.check_peer_feed_access_with_session(
-        &peer.tailnet_identity,
-        bearer.as_deref(),
-        now,
-    )?;
+    let (device_id, session_hash) = store
+        .check_peer_feed_access_with_session(&peer.tailnet_identity, bearer.as_deref(), now)
+        .inspect_err(|err| {
+            if err.status == StatusCode::FORBIDDEN {
+                eprintln!(
+                    "libnearpush: ws handshake rejected status={} code={} reason={}",
+                    err.status.as_u16(),
+                    err.code,
+                    err.message
+                );
+            }
+        })?;
     let since = query.since;
     let locale = resolve_display_locale(&store, &device_id, query.locale.as_deref());
     Ok(ws

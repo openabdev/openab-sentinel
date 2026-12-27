@@ -32,6 +32,7 @@ struct SettingsView: View {
     var isTopBarActive: Bool = true
     var onShowConnectionDetail: () -> Void = {}
     @State private var pairingMessage: String?
+    @State private var isEditingEndpoint = false
     @State private var activeAlternateIconName: String? = UIApplication.shared.alternateIconName
 
     var body: some View {
@@ -243,11 +244,27 @@ struct SettingsView: View {
             .listRowBackground(palette.surfaceBackground)
 
             Section(L10n.t("settings_section_endpoint", appState.appLanguage)) {
-                TextField("https://sentinel.example.ts.net", text: $appState.endpoint)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                    .accessibilityIdentifier("endpointTextField")
+                if appState.hasSavedEndpoint && !isEditingEndpoint {
+                    LabeledContent("Endpoint") {
+                        Text(appState.endpoint)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(SentinelShellPalette.primaryText)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .accessibilityIdentifier("savedEndpointText")
+                    }
+                    Button("變更 Endpoint") {
+                        isEditingEndpoint = true
+                    }
+                    .font(.caption)
+                    .accessibilityIdentifier("changeEndpointButton")
+                } else {
+                    TextField("https://sentinel.example.ts.net", text: $appState.endpoint)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .accessibilityIdentifier("endpointTextField")
+                }
 
                 LabeledContent(L10n.t("settings_pairing_status", appState.appLanguage)) {
                     Text(pairingStatusLabel)
@@ -309,7 +326,7 @@ struct SettingsView: View {
                             } else {
                                 Image(systemName: "link.badge.plus")
                             }
-                            Text(L10n.t("settings_pair_button", appState.appLanguage))
+                            Text(appState.hasSavedEndpoint ? "重新配對" : L10n.t("settings_pair_button", appState.appLanguage))
                         }
                     }
                     .disabled(appState.pairingState == .pairing || appState.isDemoMode)

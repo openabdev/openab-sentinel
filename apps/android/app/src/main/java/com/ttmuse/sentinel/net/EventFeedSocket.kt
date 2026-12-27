@@ -67,6 +67,7 @@ class EventFeedSocket(
     private val onStateChange: (connected: Boolean) -> Unit = {},
     private val onTransportError: (Throwable) -> Unit = {},
     private val onDisconnectDetail: (detail: String) -> Unit = {},
+    private val onPairingRejected: (statusCode: Int, detail: String) -> Unit = { _, _ -> },
     private val onProtocolWarning: (warning: String) -> Unit = {},
     private val reconnectDelayMillis: (attempt: Int) -> Long = ::defaultReconnectDelayMillis,
     private val maxReconnectAttempts: Int = DEFAULT_MAX_RECONNECT_ATTEMPTS,
@@ -321,17 +322,31 @@ class EventFeedSocket(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val pairingRejected = response?.code == 403
+                val detail = formatFailureDetail(t, response)
                 val shouldNotify = synchronized(lock) {
                     if (stopped || gen != socketGeneration) return
                     socket = null
-                    needsResyncOnOpen = true
+                    if (pairingRejected) {
+                        stopped = true
+                        socketGeneration += 1L
+                        reconnectFuture?.cancel(false)
+                        reconnectFuture = null
+                        needsResyncOnOpen = false
+                    } else {
+                        needsResyncOnOpen = true
+                    }
                     true
                 }
                 if (shouldNotify) {
                     onTransportError(t)
-                    onDisconnectDetail(formatFailureDetail(t, response))
+                    onDisconnectDetail(detail)
                     onStateChange(false)
-                    scheduleReconnect(gen, response?.code)
+                    if (pairingRejected) {
+                        onPairingRejected(403, detail)
+                    } else {
+                        scheduleReconnect(gen, response?.code)
+                    }
                 }
             }
         }

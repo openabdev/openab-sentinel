@@ -33,6 +33,34 @@ struct LoginView: View {
                 }
 
                 VStack(spacing: 12) {
+                    if !appState.canUnpair && !appState.needsLocalCleanup && appState.hasSavedEndpoint && !appState.isDemoMode {
+                        Button {
+                            Task {
+                                isAuthenticating = true
+                                await appState.pairDevice()
+                                isAuthenticating = false
+                            }
+                        } label: {
+                            HStack {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                Text(appState.pairingState == .pairing ? "配對中..." : "重新配對")
+                                    .fontWeight(.semibold)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isAuthenticating || appState.pairingState == .pairing)
+                        .accessibilityIdentifier("repairDeviceButton")
+
+                        Text(appState.endpoint)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .accessibilityIdentifier("savedEndpointLabel")
+                    }
+
                     Button {
                         Task {
                             isAuthenticating = true

@@ -611,6 +611,10 @@ final class AppState: ObservableObject {
         !isDemoMode && activePairedDeviceId != nil
     }
 
+    var hasSavedEndpoint: Bool {
+        !endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     init(
         signingService: SigningServiceProtocol? = nil,
         pairingClient: PairingClientProtocol? = nil,
@@ -1390,6 +1394,28 @@ final class AppState: ObservableObject {
         setStatusBanner(PasskeyError.sessionExpired.localizedDescription(for: appLanguage), isError: true)
     }
 
+    func handlePairingRejected(detail: String) {
+        disconnectEventFeed()
+        // Clear stale pairing credentials while preserving `endpoint` so the user can
+        // immediately re-pair with one tap without re-entering the URL.
+        clearPairingRecord()
+        passkeySessionStore.clearSession()
+        passkeySession = nil
+        if let localSigning = signingService as? LocalAuthSigningService {
+            signingService = localSigning.withPairing(
+                deviceId: LocalAuthSigningService.unpairedDeviceID,
+                rpId: LocalAuthSigningService.defaultRPID,
+                expectedKeyId: nil
+            )
+        }
+        identityStatus.deviceLayerEnrolledKey = false
+        identityStatus.deviceLayerTailnetConnected = false
+        pairingState = .unpaired
+        isAuthenticated = false
+        wsDisconnectDetail = detail
+        setStatusBanner("配對已失效（HTTP 403），請點擊「重新配對」。", isError: true)
+    }
+
     func handlePasskeyCredentialLost(_ reason: String) {
         disconnectEventFeed()
         passkeySessionStore.clearSession()
@@ -1913,6 +1939,18 @@ final class AppState: ObservableObject {
                         return
                     }
                     self.handleFeedSessionExpired()
+                }
+            },
+            onPairingRejected: { [weak self] _, detail in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          !self.isDemoMode,
+                          self.profileGeneration == capturedGeneration,
+                          let createdSocket = weakSocket,
+                          self.eventSocket === createdSocket else {
+                        return
+                    }
+                    self.handlePairingRejected(detail: detail)
                 }
             },
             onReconnectExhausted: { [weak self] in

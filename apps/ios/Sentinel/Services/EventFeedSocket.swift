@@ -169,6 +169,7 @@ final class EventFeedSocket {
     static let defaultLowFrequencyRetryInterval: TimeInterval = 45
 
     private let onSessionExpired: () -> Void
+    private let onPairingRejected: (_ httpStatusCode: Int, _ detail: String) -> Void
     private let onProtocolWarning: (_ warning: String) -> Void
     private let onReconnectExhausted: () -> Void
     private let maxReconnectAttempts: Int
@@ -216,6 +217,7 @@ final class EventFeedSocket {
         onTransportError: @escaping (_ error: Error) -> Void = { _ in },
         onDisconnectDetail: @escaping (_ detail: String) -> Void = { _ in },
         onSessionExpired: @escaping () -> Void = {},
+        onPairingRejected: @escaping (_ httpStatusCode: Int, _ detail: String) -> Void = { _, _ in },
         onProtocolWarning: @escaping (_ warning: String) -> Void = { _ in },
         maxReconnectAttempts: Int = EventFeedSocket.defaultMaxReconnectAttempts,
         lowFrequencyRetryInterval: TimeInterval? = EventFeedSocket.defaultLowFrequencyRetryInterval,
@@ -239,6 +241,7 @@ final class EventFeedSocket {
         self.onTransportError = onTransportError
         self.onDisconnectDetail = onDisconnectDetail
         self.onSessionExpired = onSessionExpired
+        self.onPairingRejected = onPairingRejected
         self.onProtocolWarning = onProtocolWarning
         self.maxReconnectAttempts = max(0, maxReconnectAttempts)
         if let interval = lowFrequencyRetryInterval, interval > 0 {
@@ -266,6 +269,10 @@ final class EventFeedSocket {
     static func isSessionExpiredClose(code: Int, reason: String) -> Bool {
         let normalized = reason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return normalized == "session_expired"
+    }
+
+    static func isPairingRejectedStatus(_ statusCode: Int?) -> Bool {
+        statusCode == 403
     }
 
     func isCurrentGeneration(_ generation: UInt64) -> Bool {
@@ -647,13 +654,15 @@ final class EventFeedSocket {
         pingWorkItem = nil
         activeHandle = nil
         let detail = Self.formatFailureDetail(error: error, httpStatusCode: httpStatusCode)
-        let expired = (httpStatusCode == 401)
+        let pairingRejected = Self.isPairingRejectedStatus(httpStatusCode)
+        let expired = !pairingRejected && (httpStatusCode == 401)
         var exhausted = false
-        if expired {
+        if pairingRejected || expired {
             stopped = true
             socketGeneration &+= 1
             reconnectWorkItem?.cancel()
             reconnectWorkItem = nil
+            needsResyncOnOpen = false
         } else {
             needsResyncOnOpen = true
             exhausted = scheduleReconnectLocked(generation: generation)
@@ -667,7 +676,9 @@ final class EventFeedSocket {
         if exhausted {
             onReconnectExhausted()
         }
-        if expired {
+        if pairingRejected {
+            onPairingRejected(httpStatusCode ?? 403, detail)
+        } else if expired {
             onSessionExpired()
         }
     }

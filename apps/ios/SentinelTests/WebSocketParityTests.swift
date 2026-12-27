@@ -1902,4 +1902,144 @@ final class WebSocketParityTests: XCTestCase {
         )
         XCTAssertTrue(feed.currentEvents.isEmpty)
     }
+
+    func testHandshake403StopsReconnectLoopAndCallsOnPairingRejected() {
+        let transport = FakeFeedTransport()
+        var scheduledCount = 0
+        var stateChanges: [Bool] = []
+        var rejected: [(Int, String)] = []
+
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: sampleEndpoint,
+            initialCursor: 7,
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            onStateChange: { stateChanges.append($0) },
+            onPairingRejected: { code, detail in rejected.append((code, detail)) },
+            reconnectDelay: { _ in 0 },
+            scheduleWork: { _, _ in
+                scheduledCount += 1
+                return DispatchWorkItem {}
+            }
+        )
+
+        socket.connect()
+        XCTAssertEqual(transport.opened.count, 1)
+
+        let err = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorBadServerResponse,
+            userInfo: [NSLocalizedDescriptionKey: "handshake rejected"]
+        )
+        transport.opened[0].listener.onFailure(err, 403)
+
+        XCTAssertEqual(scheduledCount, 0)
+        XCTAssertEqual(stateChanges, [false])
+        XCTAssertEqual(rejected.count, 1)
+        XCTAssertEqual(rejected[0].0, 403)
+        XCTAssertTrue(rejected[0].1.contains("HTTP 403"))
+        XCTAssertEqual(transport.opened.count, 1)
+
+        socket.disconnect()
+    }
+
+    @MainActor
+    func testAppState403ClearsStalePairingKeepsEndpointAndAllowsOneTapRepair() async {
+        final class RecordingPairingClient: PairingClientProtocol {
+            var lastEndpoint: String?
+            func pair(
+                endpoint: String,
+                deviceName: String?,
+                passkeyCredentialId: String?,
+                apnsToken: String?,
+                apnsEnvironment: String?
+            ) async throws -> PairingResult {
+                lastEndpoint = endpoint
+                return PairingResult(
+                    profile: EnrolledDeviceProfile(
+                        deviceId: "dev-repaired-01",
+                        tailnetIdentity: "alice@example.com",
+                        keyId: "key-test-01",
+                        publicKeyX963B64: "BAECAwQ=",
+                        passkeyCredentialId: passkeyCredentialId,
+                        apnsToken: apnsToken,
+                        apnsEnvironment: apnsEnvironment,
+                        enrolledAt: "2026-12-27T00:00:00Z",
+                        revoked: false
+                    ),
+                    rpId: "gate.example.com",
+                    rpName: "Sentinel Test",
+                    keySource: .simulatorSoftwareKey,
+                    pairedAt: Date()
+                )
+            }
+            func revokeDevice(endpoint: String, deviceId: String) async throws {}
+        }
+
+        let suiteName = "sentinel.ws.403.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-stale-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        final class NoopAPNsService: APNsServiceProtocol {
+            var currentTokenHex: String? = nil
+            var registrationState: APNsRegistrationState = .idle
+            var tokenSyncState: APNsTokenSyncState = .idle
+            var lastUnregisterError: String? = nil
+            var onOpenEvent: ((String) -> Void)?
+            var onSilentPushWakeup: (() async -> UIBackgroundFetchResult)?
+            var onRegistrationStateChanged: ((APNsRegistrationState) -> Void)?
+            func registerForRemoteNotifications() async -> String? { nil }
+            func didRegisterForRemoteNotifications(deviceToken: Data) {}
+            func didFailToRegisterForRemoteNotifications(error: Error) {}
+            func handleNotificationTap(payload: APNsWakePayload) {}
+            func handleRemoteNotification(userInfo: [AnyHashable: Any], fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {
+                completionHandler(.noData)
+            }
+            func syncToken(endpointRaw: String, deviceId: String) async {}
+            func unregisterToken(endpointRaw: String, deviceId: String) async throws {}
+        }
+
+        let transport = FakeFeedTransport()
+        let pairingClient = RecordingPairingClient()
+        let appState = AppState(
+            pairingClient: pairingClient,
+            passkeySessionStore: InMemoryPasskeySessionStore(),
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: StubGateClient(),
+            apnsService: NoopAPNsService(),
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+        appState.isAuthenticated = true
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+
+        let err = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorBadServerResponse,
+            userInfo: [NSLocalizedDescriptionKey: "Forbidden"]
+        )
+        transport.opened[0].listener.onFailure(err, 403)
+        await Task.yield()
+        await Task.yield()
+
+        XCTAssertNil(appState.activePairedDeviceId)
+        XCTAssertEqual(appState.pairingState, .unpaired)
+        XCTAssertFalse(appState.isAuthenticated)
+        XCTAssertEqual(appState.endpoint, sampleEndpoint)
+        XCTAssertTrue(appState.hasSavedEndpoint)
+        XCTAssertNil(appState.eventSocket)
+
+        // One-tap re-pair uses the saved endpoint without requiring re-entry.
+        await appState.pairDevice()
+        XCTAssertEqual(pairingClient.lastEndpoint, sampleEndpoint)
+        XCTAssertNotNil(appState.activePairedDeviceId)
+    }
 }

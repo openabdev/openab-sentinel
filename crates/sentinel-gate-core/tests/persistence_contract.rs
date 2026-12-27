@@ -1577,3 +1577,91 @@ fn per_identity_device_cap_enforced_fail_closed() {
     assert!(store.is_device_active(&fallback_dev));
     assert!(fallback_sess.is_none());
 }
+
+#[tokio::test]
+async fn ws_handshake_recognizes_persisted_device_after_restart_and_rejects_unknown_or_revoked_with_403(
+) {
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::Error as WsError;
+
+    let tmp = TempDir::new("ws-restart-403");
+    let store_path = tmp.path.join("devices.json");
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+
+    // Process 1: enroll Alice and drop the store.
+    {
+        let store = GateStore::open(gate_config(), &store_path).expect("open store");
+        enroll(
+            &store,
+            &key,
+            EnrollParams {
+                tailnet_id: ALICE,
+                device_id: DEVICE_ID,
+                key_id: KEY_ID,
+                apns_token: None,
+                apns_env: None,
+                fcm_token: None,
+            },
+            now,
+        );
+    }
+
+    // Process 2: reopen from the same persistent store path (simulated restart).
+    let reopened = GateStore::open(gate_config(), &store_path).expect("reopen store");
+
+    // Helper to mount a router with a fixed PeerIdentity on an ephemeral loopback port.
+    async fn spawn_with_peer(
+        store: GateStore,
+        peer_id: &str,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let peer = PeerIdentity::new(peer_id.to_string(), None);
+        let app = build_router(store).layer(Extension(peer));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, task)
+    }
+
+    // 1. Previously paired Alice connects over WebSocket after restart without re-pairing.
+    let (alice_addr, alice_task) = spawn_with_peer(reopened.clone(), ALICE).await;
+    let alice_url = format!("ws://{alice_addr}/api/v1/events/stream?since=0");
+    let (mut ws, resp) = connect_async(&alice_url)
+        .await
+        .expect("paired device must reconnect after restart");
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let _ = ws.close(None).await;
+    alice_task.abort();
+
+    // 2. Unknown peer gets HTTP 403 on WebSocket handshake.
+    let (unknown_addr, unknown_task) = spawn_with_peer(reopened.clone(), "stranger@example.com").await;
+    let unknown_url = format!("ws://{unknown_addr}/api/v1/events/stream?since=0");
+    let err = connect_async(&unknown_url)
+        .await
+        .expect_err("unknown peer must be rejected");
+    match err {
+        WsError::Http(resp) => assert_eq!(resp.status(), StatusCode::FORBIDDEN),
+        other => panic!("expected HTTP 403 handshake rejection, got: {other:?}"),
+    }
+    unknown_task.abort();
+
+    // 3. Revoked device also gets HTTP 403 after restart.
+    reopened
+        .revoke_device(DEVICE_ID, ALICE, now)
+        .expect("revoke device");
+    let reopened_after_revoke =
+        GateStore::open(gate_config(), &store_path).expect("reopen after revoke");
+    let (revoked_addr, revoked_task) = spawn_with_peer(reopened_after_revoke, ALICE).await;
+    let revoked_url = format!("ws://{revoked_addr}/api/v1/events/stream?since=0");
+    let err = connect_async(&revoked_url)
+        .await
+        .expect_err("revoked peer must be rejected");
+    match err {
+        WsError::Http(resp) => assert_eq!(resp.status(), StatusCode::FORBIDDEN),
+        other => panic!("expected HTTP 403 handshake rejection, got: {other:?}"),
+    }
+    revoked_task.abort();
+}
