@@ -172,9 +172,25 @@ final class ConnectionStatusTests: XCTestCase {
             wsHasConnectedInSession: false,
             wsDisconnectDetail: nil,
             apnsRegistrationState: .registered(tokenHex: "abc"),
-            apnsTokenSyncState: .idle
+            apnsTokenSyncState: .idle,
+            apnsSyncInFlightMatchesActiveTarget: true
         )
         XCTAssertEqual(apnsSyncing.phase, .connecting)
+
+        let apnsIdleNotInFlight = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode: false,
+            isPaired: true,
+            connectionMode: .apns,
+            wsConnected: false,
+            wsConnecting: false,
+            wsHasConnectedInSession: false,
+            wsDisconnectDetail: nil,
+            apnsRegistrationState: .registered(tokenHex: "abc"),
+            apnsTokenSyncState: .idle,
+            apnsSyncInFlightMatchesActiveTarget: false
+        )
+        XCTAssertEqual(apnsIdleNotInFlight.phase, .disconnected)
+        XCTAssertEqual(apnsIdleNotInFlight.lastError, "APNs token not synced for active endpoint")
 
         let apnsSyncFailed = ConnectionStatusFormatter.resolvePhase(
             isDemoMode: false,
@@ -324,7 +340,8 @@ final class ConnectionStatusTests: XCTestCase {
             apnsTokenSyncState: .synced(tokenHex: "tok-a"),
             apnsSyncMatchesActiveTarget: false
         )
-        XCTAssertEqual(wrongTarget.phase, .connecting)
+        XCTAssertEqual(wrongTarget.phase, .disconnected)
+        XCTAssertEqual(wrongTarget.lastError, "APNs token not synced for active endpoint")
 
         let wrongToken = ConnectionStatusFormatter.resolvePhase(
             isDemoMode: false,
@@ -340,7 +357,8 @@ final class ConnectionStatusTests: XCTestCase {
             apnsTokenSyncState: .synced(tokenHex: "tok-old"),
             apnsSyncMatchesActiveTarget: true
         )
-        XCTAssertEqual(wrongToken.phase, .connecting)
+        XCTAssertEqual(wrongToken.phase, .disconnected)
+        XCTAssertEqual(wrongToken.lastError, "APNs token not synced for active endpoint")
 
         let foreignFailure = ConnectionStatusFormatter.resolvePhase(
             isDemoMode: false,
@@ -357,8 +375,27 @@ final class ConnectionStatusTests: XCTestCase {
             apnsSyncMatchesActiveTarget: false,
             apnsFailureMatchesActiveTarget: false
         )
-        XCTAssertEqual(foreignFailure.phase, .connecting)
-        XCTAssertNil(foreignFailure.lastError)
+        XCTAssertEqual(foreignFailure.phase, .disconnected)
+        XCTAssertEqual(foreignFailure.lastError, "APNs token not synced for active endpoint")
+
+        let foreignFailureWhileInFlight = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode: false,
+            isPaired: true,
+            keyPresent: true,
+            connectionMode: .apns,
+            transportBoundToActiveEndpoint: false,
+            wsConnected: false,
+            wsConnecting: false,
+            wsHasConnectedInSession: false,
+            wsDisconnectDetail: nil,
+            apnsRegistrationState: .registered(tokenHex: "tok-a"),
+            apnsTokenSyncState: .failed("HTTP 502"),
+            apnsSyncMatchesActiveTarget: false,
+            apnsFailureMatchesActiveTarget: false,
+            apnsSyncInFlightMatchesActiveTarget: true
+        )
+        XCTAssertEqual(foreignFailureWhileInFlight.phase, .connecting)
+        XCTAssertNil(foreignFailureWhileInFlight.lastError)
     }
 
     func testFormatTimestampFormatsPositiveDate() {

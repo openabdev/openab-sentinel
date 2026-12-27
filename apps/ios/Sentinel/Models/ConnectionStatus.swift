@@ -143,7 +143,8 @@ enum ConnectionStatusFormatter {
         apnsRegistrationState: APNsRegistrationState,
         apnsTokenSyncState: APNsTokenSyncState,
         apnsSyncMatchesActiveTarget: Bool = true,
-        apnsFailureMatchesActiveTarget: Bool = true
+        apnsFailureMatchesActiveTarget: Bool = true,
+        apnsSyncInFlightMatchesActiveTarget: Bool = false
     ) -> (phase: ConnectionPhase, lastError: String?) {
         if isDemoMode {
             return (.demo, nil)
@@ -177,6 +178,7 @@ enum ConnectionStatusFormatter {
             return (.disconnected, cleanDetail)
 
         case .apns:
+            let notSyncedMessage = "APNs token not synced for active endpoint"
             switch apnsRegistrationState {
             case .registered(let registeredToken):
                 switch apnsTokenSyncState {
@@ -184,17 +186,25 @@ enum ConnectionStatusFormatter {
                     if apnsSyncMatchesActiveTarget && syncedToken == registeredToken {
                         return (.connected, nil)
                     }
-                    return (.connecting, nil)
+                    return apnsSyncInFlightMatchesActiveTarget
+                        ? (.connecting, nil)
+                        : (.disconnected, notSyncedMessage)
                 case .idle:
-                    return (.connecting, nil)
+                    return apnsSyncInFlightMatchesActiveTarget
+                        ? (.connecting, nil)
+                        : (.disconnected, notSyncedMessage)
                 case .failed(let message):
                     if apnsFailureMatchesActiveTarget {
                         return (.disconnected, message)
                     }
-                    return (.connecting, nil)
+                    return apnsSyncInFlightMatchesActiveTarget
+                        ? (.connecting, nil)
+                        : (.disconnected, notSyncedMessage)
                 }
             case .idle:
-                return (.connecting, nil)
+                return apnsSyncInFlightMatchesActiveTarget
+                    ? (.connecting, nil)
+                    : (.disconnected, notSyncedMessage)
             case .denied:
                 return (.disconnected, "Push notifications denied")
             case .failed(let message):

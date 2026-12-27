@@ -92,6 +92,7 @@ final class AppState: ObservableObject {
     @Published private(set) var apnsTokenSyncState: APNsTokenSyncState = .idle
     @Published private(set) var apnsLastSyncRecord: APNsSyncRecord?
     @Published private(set) var apnsLastSyncFailure: APNsSyncFailureRecord?
+    @Published private(set) var apnsSyncInFlightTarget: APNsSyncTarget?
     @Published private(set) var apnsLastUnregisterError: String?
     @Published private(set) var wsConnected: Bool = false
     @Published private(set) var wsConnecting: Bool = false
@@ -140,6 +141,17 @@ final class AppState: ObservableObject {
             apnsFailureMatchesTarget = true
         }
 
+        var apnsSyncInFlightMatchesTarget = false
+        if case .registered(let regToken) = apnsRegistrationState,
+           let inFlight = apnsSyncInFlightTarget,
+           let activeDeviceId = deviceId,
+           !trimmedEndpoint.isEmpty,
+           inFlight.endpoint == trimmedEndpoint,
+           inFlight.deviceId == activeDeviceId,
+           inFlight.tokenHex == regToken {
+            apnsSyncInFlightMatchesTarget = true
+        }
+
         let resolved = ConnectionStatusFormatter.resolvePhase(
             isDemoMode: isDemoMode,
             isPaired: isPaired,
@@ -154,7 +166,8 @@ final class AppState: ObservableObject {
             apnsRegistrationState: apnsRegistrationState,
             apnsTokenSyncState: apnsTokenSyncState,
             apnsSyncMatchesActiveTarget: apnsSyncMatchesTarget,
-            apnsFailureMatchesActiveTarget: apnsFailureMatchesTarget
+            apnsFailureMatchesActiveTarget: apnsFailureMatchesTarget,
+            apnsSyncInFlightMatchesActiveTarget: apnsSyncInFlightMatchesTarget
         )
         let transport: ConnectionTransportMode
         if isDemoMode {
@@ -183,6 +196,10 @@ final class AppState: ObservableObject {
                 disconnectEventFeed()
                 if !isDemoMode, isAuthenticated, connectionMode == .websocket {
                     connectEventFeedIfNeeded()
+                } else if !isDemoMode, connectionMode == .apns, activePairedDeviceId != nil {
+                    Task { @MainActor [weak self] in
+                        await self?.syncAPNsTokenIfAvailable()
+                    }
                 }
             }
         }
@@ -203,6 +220,11 @@ final class AppState: ObservableObject {
                 connectEventFeedIfNeeded()
             } else {
                 disconnectEventFeed()
+                if !isDemoMode, activePairedDeviceId != nil {
+                    Task { @MainActor [weak self] in
+                        await self?.syncAPNsTokenIfAvailable()
+                    }
+                }
             }
         }
     }
@@ -601,6 +623,7 @@ final class AppState: ObservableObject {
         profileGeneration &+= 1
         bannerDismissTask?.cancel()
         bannerDismissTask = nil
+        apnsSyncInFlightTarget = nil
         isSwitchingProfile = true
         defer { isSwitchingProfile = false }
         stopDemoGenerator()
@@ -1221,6 +1244,18 @@ final class AppState: ObservableObject {
               let deviceId = activePairedDeviceId else { return }
         let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedEndpoint.isEmpty else { return }
+        let activeToken = apnsService.currentTokenHex?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target: APNsSyncTarget? = (activeToken?.isEmpty == false)
+            ? APNsSyncTarget(endpoint: trimmedEndpoint, deviceId: deviceId, tokenHex: activeToken!)
+            : nil
+        if let target {
+            apnsSyncInFlightTarget = target
+        }
+        defer {
+            if let target, apnsSyncInFlightTarget == target {
+                apnsSyncInFlightTarget = nil
+            }
+        }
         await apnsService.syncToken(endpointRaw: trimmedEndpoint, deviceId: deviceId)
         apnsRegistrationState = apnsService.registrationState
         apnsTokenSyncState = apnsService.tokenSyncState

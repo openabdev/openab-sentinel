@@ -63,6 +63,13 @@ enum APNsTokenSyncState: Equatable {
     case failed(String)
 }
 
+/// Target key scoping APNs sync state to `(endpoint, deviceId, tokenHex)`.
+struct APNsSyncTarget: Equatable {
+    let endpoint: String
+    let deviceId: String
+    let tokenHex: String
+}
+
 /// Per-target APNs token sync success metadata scoped to `(endpoint, deviceId, tokenHex)`.
 struct APNsSyncRecord: Equatable {
     let endpoint: String
