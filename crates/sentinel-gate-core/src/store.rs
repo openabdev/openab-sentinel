@@ -76,6 +76,9 @@ pub const BROADCAST_CAPACITY: usize = 256;
 /// Short-lived Passkey session bearer TTL (seconds): 15 minutes.
 pub const PASSKEY_SESSION_TTL_SECS: i64 = 900;
 
+/// Maximum number of active (non-revoked) devices allowed per tailnet identity.
+pub const MAX_DEVICES_PER_IDENTITY: usize = 8;
+
 /// Maximum number of Passkey credentials retained in memory.
 pub const MAX_PASSKEY_CREDENTIALS: usize = 1_024;
 
@@ -1035,7 +1038,8 @@ impl GateStore {
     /// - Single-use, unexpired challenge bound to `tailnet_identity` (`401 invalid_challenge`)
     /// - ECDSA-P256-SHA256 ASN.1 DER signature over `canonical_pairing_preimage` (`401 invalid_signature`)
     /// - No silent `device_id` overwrite (`409 device_already_enrolled`); multiple distinct active
-    ///   `device_id`s may share the same `tailnet_identity`
+    ///   `device_id`s may share the same `tailnet_identity` up to [`MAX_DEVICES_PER_IDENTITY`]
+    ///   (`409 device_limit_reached`, fail-closed, never evicts an existing device)
     pub fn enroll_device(
         &self,
         req: &PairingCompleteRequest,
@@ -1167,6 +1171,29 @@ impl GateStore {
             );
             return Err(GateError::device_already_enrolled(format!(
                 "device '{existing_id}' is already enrolled (revoked={existing_revoked}); silent key overwrite is forbidden"
+            )));
+        }
+
+        // Enforce per-identity cap on active (non-revoked) devices (fail-closed; never evict).
+        let active_for_identity = guard
+            .devices
+            .values()
+            .filter(|d| !d.revoked && d.tailnet_identity == norm_id)
+            .count();
+        if active_for_identity >= MAX_DEVICES_PER_IDENTITY {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "pairing_complete",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("device_limit_reached"),
+            );
+            return Err(GateError::device_limit_reached(format!(
+                "active device limit ({MAX_DEVICES_PER_IDENTITY}) reached for this identity; revoke an unused device before enrolling another"
             )));
         }
 

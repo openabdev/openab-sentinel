@@ -18,7 +18,7 @@ use sentinel_gate_core::{
     canonical_passkey_register_preimage, format_rfc3339, DecisionKind, GateConfig, GateStore,
     PairingCompleteRequest, PasskeyAuthCompleteRequest, PasskeyRegisterCompleteRequest,
     PeerIdentity, PublishEventInput, RiskLevel, ScanSummary, SignedDecisionRequest,
-    DEVICE_STORE_SCHEMA_VERSION,
+    DEVICE_STORE_SCHEMA_VERSION, MAX_DEVICES_PER_IDENTITY,
 };
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
@@ -1445,4 +1445,129 @@ fn sessionless_fallback_is_history_aware_after_sibling_revocation() {
         .expect("clean single-device identity allows legacy session-less access");
     assert_eq!(bob_dev, "dev_bob_only");
     assert!(bob_sess.is_none());
+}
+
+fn build_pairing_req(
+    store: &GateStore,
+    key: &TestKey,
+    tailnet_id: &str,
+    device_id: &str,
+    key_id: &str,
+    now: OffsetDateTime,
+) -> PairingCompleteRequest {
+    let opts = store.issue_pairing_challenge(tailnet_id, now).unwrap();
+    let preimage = canonical_pairing_preimage(
+        RP_ID,
+        &tailnet_id.trim().to_ascii_lowercase(),
+        device_id,
+        key_id,
+        &opts.challenge,
+    )
+    .unwrap();
+    PairingCompleteRequest {
+        device_id: device_id.to_string(),
+        key_id: key_id.to_string(),
+        public_key_x963_b64: key.pub_x963_b64.clone(),
+        challenge: opts.challenge,
+        challenge_signature_der_b64: key.sign_der_b64(preimage.as_bytes()),
+        passkey_credential_id: None,
+        apns_token: None,
+        apns_environment: None,
+        fcm_token: None,
+        locale: None,
+        simulated: false,
+    }
+}
+
+#[test]
+fn per_identity_device_cap_enforced_fail_closed() {
+    assert_eq!(MAX_DEVICES_PER_IDENTITY, 8);
+    let tmp = TempDir::new("device_cap");
+    let store_path = tmp.path.join("devices.json");
+    let now = OffsetDateTime::now_utc();
+    let bob = "bob@example.com";
+    let store = GateStore::open(gate_config(), &store_path).expect("open store");
+
+    // 1. Enrolling up to MAX_DEVICES_PER_IDENTITY (8) active devices for ALICE succeeds.
+    for i in 0..MAX_DEVICES_PER_IDENTITY {
+        let key = TestKey::generate();
+        let req = build_pairing_req(
+            &store,
+            &key,
+            ALICE,
+            &format!("dev_cap_{i}"),
+            &format!("key_cap_{i}"),
+            now,
+        );
+        store
+            .enroll_device(&req, ALICE, now)
+            .unwrap_or_else(|e| panic!("enroll device {i} failed: {e:?}"));
+    }
+    for i in 0..MAX_DEVICES_PER_IDENTITY {
+        assert!(store.is_device_active(&format!("dev_cap_{i}")));
+    }
+
+    // 2. Duplicate device_id at the cap still returns 409 device_already_enrolled.
+    let dup_key = TestKey::generate();
+    let dup_req = build_pairing_req(&store, &dup_key, ALICE, "dev_cap_0", "key_cap_dup", now);
+    let dup_err = store.enroll_device(&dup_req, ALICE, now).unwrap_err();
+    assert_eq!(dup_err.status, StatusCode::CONFLICT);
+    assert_eq!(dup_err.code, "device_already_enrolled");
+
+    // 3. 9th active device returns 409 device_limit_reached + audit and keeps all 8 intact.
+    let ninth_key = TestKey::generate();
+    let ninth_req = build_pairing_req(&store, &ninth_key, ALICE, "dev_cap_8", "key_cap_8", now);
+    let cap_err = store.enroll_device(&ninth_req, ALICE, now).unwrap_err();
+    assert_eq!(cap_err.status, StatusCode::CONFLICT);
+    assert_eq!(cap_err.code, "device_limit_reached");
+    assert!(!store.is_device_active("dev_cap_8"));
+    for i in 0..MAX_DEVICES_PER_IDENTITY {
+        assert!(
+            store.is_device_active(&format!("dev_cap_{i}")),
+            "existing active device dev_cap_{i} must remain intact"
+        );
+    }
+    assert!(
+        store.audit_log().iter().any(|e| {
+            e.kind == "pairing_complete"
+                && e.tailnet_identity.as_deref() == Some(ALICE)
+                && e.device_id.as_deref() == Some("dev_cap_8")
+                && e.outcome == "rejected"
+                && e.reason.as_deref() == Some("device_limit_reached")
+        }),
+        "audit log must record rejected device_limit_reached"
+    );
+
+    // 4. Different identity has an independent cap.
+    let bob_key = TestKey::generate();
+    let bob_req = build_pairing_req(&store, &bob_key, bob, "dev_bob_cap_0", "key_bob_cap_0", now);
+    store
+        .enroll_device(&bob_req, bob, now)
+        .expect("bob should enroll independently of alice's cap");
+    assert!(store.is_device_active("dev_bob_cap_0"));
+
+    // 5. Revoking 1 device frees a slot (only active devices are counted).
+    store
+        .revoke_device("dev_cap_0", ALICE, now)
+        .expect("revoke dev_cap_0");
+    assert!(!store.is_device_active("dev_cap_0"));
+    let replacement_key = TestKey::generate();
+    let replacement_req = build_pairing_req(
+        &store,
+        &replacement_key,
+        ALICE,
+        "dev_cap_8",
+        "key_cap_8",
+        now,
+    );
+    store
+        .enroll_device(&replacement_req, ALICE, now)
+        .expect("new device should enroll after revoking one active device");
+    assert!(store.is_device_active("dev_cap_8"));
+
+    // 6. Monotonic history flag preserved across revoke: session-less fallback stays fail-closed.
+    let fallback_err = store
+        .check_peer_feed_access_with_session(ALICE, None, now)
+        .unwrap_err();
+    assert_eq!(fallback_err.code, "session_required");
 }
