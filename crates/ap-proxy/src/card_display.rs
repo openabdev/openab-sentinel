@@ -5,12 +5,17 @@
 //! [`CardDisplay::raw_action`] for detail views.
 
 use http::HeaderMap;
+use libnearpush::{DecodedPayload, PayloadField};
 use serde_json::Value;
 
 const MAX_DISPLAY_TITLE_CHARS: usize = 120;
 const MAX_REF_CHARS: usize = 120;
 pub const MAX_REASON_CHARS: usize = 140;
 pub const MAX_GITHUB_LOGIN_CHARS: usize = 39;
+/// Maximum Unicode scalar characters for the single-line card-face payload preview (`#272`).
+pub const MAX_PAYLOAD_PREVIEW_CHARS: usize = 120;
+/// Maximum Unicode scalar characters stored per decoded payload field on the server (`#272`).
+pub const MAX_PAYLOAD_FIELD_CHARS: usize = 16_384;
 pub const SENTINEL_REASON_HEADER: &str = "x-sentinel-reason";
 pub const MISSING_REASON_LABEL: &str = "未提供理由";
 
@@ -160,6 +165,9 @@ pub struct CardDisplay {
     pub visibility: Option<String>,
     /// `true` if a deterministic route mapping matched; `false` for unmapped fallback routes.
     pub mapped: bool,
+    /// Optional server-decoded plain-text request payload for card preview and detail view (`#272`).
+    /// Strictly display-only; never enters allow/hold/deny decisions or pattern-scan output.
+    pub payload: Option<DecodedPayload>,
 }
 
 /// Convert an optional `repo_private` boolean into the wire visibility string.
@@ -235,6 +243,7 @@ pub fn build_card_display(
 
     // GraphQL endpoint: POST /graphql
     if method_upper == "POST" && segs.as_slice() == ["graphql"] {
+        let payload = decode_request_payload(&method_upper, &segs, body, enriched.as_deref());
         if let Some((action, title)) = map_graphql_display(body) {
             return CardDisplay {
                 action,
@@ -243,6 +252,7 @@ pub fn build_card_display(
                 raw_action,
                 visibility,
                 mapped: true,
+                payload,
             };
         }
         return CardDisplay {
@@ -252,6 +262,7 @@ pub fn build_card_display(
             raw_action,
             visibility,
             mapped: false,
+            payload,
         };
     }
 
@@ -261,6 +272,7 @@ pub fn build_card_display(
         let target = format!("{owner}/{repo}");
         let rest = &segs[3..];
         let json_body = body.and_then(|b| serde_json::from_slice::<Value>(b).ok());
+        let payload = decode_request_payload(&method_upper, &segs, body, enriched.as_deref());
 
         let mapped = match (method_upper.as_str(), rest) {
             // --- Issues ---
@@ -488,6 +500,7 @@ pub fn build_card_display(
                             raw_action,
                             visibility,
                             mapped: false,
+                            payload,
                         };
                     }
                 }
@@ -536,6 +549,7 @@ pub fn build_card_display(
                 raw_action,
                 visibility,
                 mapped: true,
+                payload,
             };
         }
 
@@ -548,11 +562,13 @@ pub fn build_card_display(
             raw_action,
             visibility,
             mapped: false,
+            payload,
         };
     }
 
     // Unmapped route outside /repos/... -> HTTP method + parsed resource type
     let resource_type = parse_resource_type(&segs);
+    let payload = decode_request_payload(&method_upper, &segs, body, enriched.as_deref());
     CardDisplay {
         action: format!("{method_upper} {resource_type}"),
         title: String::new(),
@@ -560,6 +576,7 @@ pub fn build_card_display(
         raw_action,
         visibility,
         mapped: false,
+        payload,
     }
 }
 
@@ -702,6 +719,412 @@ fn sanitize_single_line(input: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+/// Sanitize untrusted multi-line plain text for approval detail display (`#272`).
+///
+/// Strips Unicode format/bidi (`Cf`) characters, normalizes line endings (`\r\n`, `\r`,
+/// `U+2028` LINE SEPARATOR, `U+2029` PARAGRAPH SEPARATOR) to `\n`, replaces non-whitespace
+/// control characters with spaces (preserving `\n` and `\t`), and truncates on Unicode scalar
+/// boundaries at `max_chars` with `…`.
+/// Returns `(text, was_truncated)`.
+fn sanitize_multiline_plain_text(input: &str, max_chars: usize) -> (String, bool) {
+    let normalized = input
+        .replace("\r\n", "\n")
+        .replace(['\r', '\u{2028}', '\u{2029}'], "\n");
+    let cleaned = normalized
+        .chars()
+        .filter(|&c| !is_unicode_format_char(c))
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                ' '
+            } else {
+                c
+            }
+        });
+    let mut out = String::new();
+    let mut truncated = false;
+    for (count, ch) in cleaned.enumerate() {
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+    }
+    if truncated {
+        let trimmed = out.trim_end();
+        let mut final_out = trimmed.to_string();
+        final_out.push('…');
+        (final_out, true)
+    } else {
+        (out.trim_end().to_string(), false)
+    }
+}
+
+/// Extract the first non-empty line of text as a sanitized single-line preview.
+fn first_line_preview(input: &str) -> Option<String> {
+    let line = input
+        .lines()
+        .map(|l| sanitize_single_line(l, MAX_PAYLOAD_PREVIEW_CHARS))
+        .find(|l| !l.is_empty())?;
+    Some(line)
+}
+
+/// Extract all label/assignee string names from a JSON array of strings or `{ "name" | "login" }` objects.
+fn extract_string_list(val: &Value, object_key: &str) -> Option<String> {
+    let arr = val.as_array()?;
+    let names: Vec<String> = arr
+        .iter()
+        .filter_map(|item| {
+            item.as_str()
+                .or_else(|| item.get(object_key).and_then(|v| v.as_str()))
+        })
+        .map(|s| sanitize_single_line(s, MAX_REF_CHARS))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
+        None
+    } else {
+        Some(names.join(", "))
+    }
+}
+
+/// Extract all label names from a JSON body (`["bug","docs"]` or `{"labels":[...]}`).
+fn extract_all_label_names(body: &Value) -> Option<String> {
+    match body {
+        Value::Array(_) => extract_string_list(body, "name"),
+        Value::Object(map) => map
+            .get("labels")
+            .and_then(|v| extract_string_list(v, "name")),
+        _ => None,
+    }
+}
+
+fn push_multiline_field(
+    fields: &mut Vec<PayloadField>,
+    truncated: &mut bool,
+    label: &str,
+    raw: &str,
+) {
+    let (value, was_trunc) = sanitize_multiline_plain_text(raw, MAX_PAYLOAD_FIELD_CHARS);
+    if !value.is_empty() {
+        *truncated |= was_trunc;
+        fields.push(PayloadField {
+            label: label.to_string(),
+            value,
+        });
+    }
+}
+
+/// Decode a held request's payload into a structured plain-text [`DecodedPayload`] (`#272`).
+///
+/// Handles:
+/// - Issue create (`POST /repos/{o}/{r}/issues`)
+/// - Issue/PR comment (`POST /issues/{n}/comments`, `PATCH /issues/comments/{id}`, PR comments)
+/// - Label add/remove (`POST|PUT /issues/{n}/labels`, `DELETE /issues/{n}/labels/{name}`, `POST /labels`)
+/// - PR merge (`PUT /repos/{o}/{r}/pulls/{n}/merge`)
+/// - Issue/PR edit (`PATCH /repos/{o}/{r}/issues/{n}`, `PATCH /repos/{o}/{r}/pulls/{n}`)
+/// - Fallback for unrecognized shapes (pretty-printed JSON or raw UTF-8 text, safely truncated)
+pub fn decode_request_payload(
+    method_upper: &str,
+    segs: &[&str],
+    body: Option<&[u8]>,
+    enriched_title: Option<&str>,
+) -> Option<DecodedPayload> {
+    let json_body = body.and_then(|b| {
+        if b.is_empty() {
+            None
+        } else {
+            serde_json::from_slice::<Value>(b).ok()
+        }
+    });
+
+    if segs.len() >= 3 && segs[0] == "repos" {
+        let rest = &segs[3..];
+        match (method_upper, rest) {
+            // 1. Issue create
+            ("POST", ["issues"]) => {
+                if let Some(obj) = json_body.as_ref().and_then(|v| v.as_object()) {
+                    let mut fields = Vec::new();
+                    let mut truncated = false;
+                    let mut preview = None;
+
+                    if let Some(title) = obj.get("title").and_then(|v| v.as_str()) {
+                        let s = sanitize_single_line(title, MAX_PAYLOAD_PREVIEW_CHARS);
+                        if !s.is_empty() {
+                            preview = Some(s);
+                        }
+                        push_multiline_field(&mut fields, &mut truncated, "Title", title);
+                    }
+                    if let Some(body_str) = obj.get("body").and_then(|v| v.as_str()) {
+                        if preview.is_none() {
+                            preview = first_line_preview(body_str);
+                        }
+                        push_multiline_field(&mut fields, &mut truncated, "Body", body_str);
+                    }
+                    if !fields.is_empty() {
+                        return Some(DecodedPayload {
+                            kind: "issue_create".to_string(),
+                            preview,
+                            fields,
+                            truncated,
+                        });
+                    }
+                }
+            }
+
+            // 2. Issue / PR comment
+            ("POST", ["issues", _, "comments"])
+            | ("PATCH", ["issues", "comments", _])
+            | ("POST", ["pulls", _, "comments"])
+            | ("POST", ["pulls", _, "comments", _, "replies"])
+            | ("PATCH", ["pulls", "comments", _]) => {
+                if let Some(body_str) = json_body
+                    .as_ref()
+                    .and_then(|v| v.get("body"))
+                    .and_then(|v| v.as_str())
+                {
+                    let mut fields = Vec::new();
+                    let mut truncated = false;
+                    let preview = first_line_preview(body_str);
+                    push_multiline_field(&mut fields, &mut truncated, "Comment", body_str);
+                    if !fields.is_empty() {
+                        return Some(DecodedPayload {
+                            kind: "comment".to_string(),
+                            preview,
+                            fields,
+                            truncated,
+                        });
+                    }
+                }
+            }
+
+            // 3. Label add / replace / remove
+            ("POST", ["issues", _, "labels"]) | ("PUT", ["issues", _, "labels"]) => {
+                if let Some(labels) = json_body.as_ref().and_then(extract_all_label_names) {
+                    let preview = Some(sanitize_single_line(&labels, MAX_PAYLOAD_PREVIEW_CHARS));
+                    let (value, truncated) =
+                        sanitize_multiline_plain_text(&labels, MAX_PAYLOAD_FIELD_CHARS);
+                    return Some(DecodedPayload {
+                        kind: "labels".to_string(),
+                        preview,
+                        fields: vec![PayloadField {
+                            label: "Labels".to_string(),
+                            value,
+                        }],
+                        truncated,
+                    });
+                }
+            }
+            ("DELETE", ["issues", _, "labels", name]) => {
+                let decoded_name = sanitize_single_line(&percent_decode_utf8(name), MAX_REF_CHARS);
+                if !decoded_name.is_empty() {
+                    let preview = Some(sanitize_single_line(
+                        &decoded_name,
+                        MAX_PAYLOAD_PREVIEW_CHARS,
+                    ));
+                    return Some(DecodedPayload {
+                        kind: "labels".to_string(),
+                        preview,
+                        fields: vec![PayloadField {
+                            label: "Label (remove)".to_string(),
+                            value: decoded_name,
+                        }],
+                        truncated: false,
+                    });
+                }
+            }
+            ("POST", ["labels"]) => {
+                if let Some(name) = json_body
+                    .as_ref()
+                    .and_then(|v| v.get("name"))
+                    .and_then(|v| v.as_str())
+                {
+                    let clean = sanitize_single_line(name, MAX_REF_CHARS);
+                    if !clean.is_empty() {
+                        let preview = Some(sanitize_single_line(&clean, MAX_PAYLOAD_PREVIEW_CHARS));
+                        return Some(DecodedPayload {
+                            kind: "labels".to_string(),
+                            preview,
+                            fields: vec![PayloadField {
+                                label: "Label".to_string(),
+                                value: clean,
+                            }],
+                            truncated: false,
+                        });
+                    }
+                }
+            }
+
+            // 4. PR merge — emit ONLY what the request body actually carries, accurately labeled.
+            // Do NOT label caller-supplied fields as authoritative PR Title or head -> base branch.
+            ("PUT", ["pulls", _, "merge"]) => {
+                let obj = json_body.as_ref().and_then(|v| v.as_object());
+                let mut fields = Vec::new();
+                let mut truncated = false;
+                let mut preview = None;
+
+                if let Some(t) = obj
+                    .and_then(|o| o.get("commit_title"))
+                    .and_then(|v| v.as_str())
+                {
+                    let s = sanitize_single_line(t, MAX_PAYLOAD_PREVIEW_CHARS);
+                    if !s.is_empty() {
+                        preview = Some(s);
+                    }
+                    push_multiline_field(&mut fields, &mut truncated, "Commit Title", t);
+                }
+
+                if let Some(msg) = obj
+                    .and_then(|o| o.get("commit_message"))
+                    .and_then(|v| v.as_str())
+                {
+                    push_multiline_field(&mut fields, &mut truncated, "Commit Message", msg);
+                }
+
+                if let Some(method) = obj
+                    .and_then(|o| o.get("merge_method"))
+                    .and_then(|v| v.as_str())
+                {
+                    let m = sanitize_single_line(method, 32);
+                    if !m.is_empty() {
+                        if preview.is_none() {
+                            preview = Some(m.clone());
+                        }
+                        fields.push(PayloadField {
+                            label: "Merge Method".to_string(),
+                            value: m,
+                        });
+                    }
+                }
+
+                if let Some(sha) = obj.and_then(|o| o.get("sha")).and_then(|v| v.as_str()) {
+                    let s = sanitize_single_line(sha, 64);
+                    if !s.is_empty() {
+                        fields.push(PayloadField {
+                            label: "Requested SHA".to_string(),
+                            value: s,
+                        });
+                    }
+                }
+
+                if !fields.is_empty() {
+                    return Some(DecodedPayload {
+                        kind: "pr_merge".to_string(),
+                        preview,
+                        fields,
+                        truncated,
+                    });
+                }
+            }
+
+            // 5. Issue / PR edit (PATCH)
+            ("PATCH", ["issues", _]) | ("PATCH", ["pulls", _]) => {
+                if let Some(obj) = json_body.as_ref().and_then(|v| v.as_object()) {
+                    let mut fields = Vec::new();
+                    let mut truncated = false;
+                    let mut preview = None;
+
+                    if let Some(title) = obj.get("title").and_then(|v| v.as_str()) {
+                        let s = sanitize_single_line(title, MAX_PAYLOAD_PREVIEW_CHARS);
+                        if !s.is_empty() {
+                            preview = Some(s);
+                        }
+                        push_multiline_field(&mut fields, &mut truncated, "Title", title);
+                    }
+                    if let Some(state) = obj.get("state").and_then(|v| v.as_str()) {
+                        let s = sanitize_single_line(state, 32);
+                        if !s.is_empty() {
+                            if preview.is_none() {
+                                preview = Some(format!("state: {s}"));
+                            }
+                            fields.push(PayloadField {
+                                label: "State".to_string(),
+                                value: s,
+                            });
+                        }
+                    }
+                    if let Some(labels) = obj
+                        .get("labels")
+                        .and_then(|v| extract_string_list(v, "name"))
+                    {
+                        fields.push(PayloadField {
+                            label: "Labels".to_string(),
+                            value: labels,
+                        });
+                    }
+                    if let Some(assignees) = obj
+                        .get("assignees")
+                        .and_then(|v| extract_string_list(v, "login"))
+                    {
+                        fields.push(PayloadField {
+                            label: "Assignees".to_string(),
+                            value: assignees,
+                        });
+                    }
+                    if let Some(body_str) = obj.get("body").and_then(|v| v.as_str()) {
+                        if preview.is_none() {
+                            preview = first_line_preview(body_str);
+                        }
+                        push_multiline_field(&mut fields, &mut truncated, "Body", body_str);
+                    }
+
+                    if !fields.is_empty() {
+                        if preview.is_none() {
+                            preview = enriched_title
+                                .map(|s| sanitize_single_line(s, MAX_PAYLOAD_PREVIEW_CHARS))
+                                .filter(|s| !s.is_empty());
+                        }
+                        return Some(DecodedPayload {
+                            kind: "patch_edit".to_string(),
+                            preview,
+                            fields,
+                            truncated,
+                        });
+                    }
+                }
+            }
+
+            _ => {}
+        }
+    }
+
+    // 6. Fallback: pretty-printed JSON or safe raw UTF-8 text when body is non-empty
+    let raw_bytes = body?;
+    if raw_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    if let Some(val) = json_body {
+        if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+            let (value, truncated) =
+                sanitize_multiline_plain_text(&pretty, MAX_PAYLOAD_FIELD_CHARS);
+            if !value.is_empty() {
+                return Some(DecodedPayload {
+                    kind: "json_fallback".to_string(),
+                    preview: None,
+                    fields: vec![PayloadField {
+                        label: "Payload (JSON)".to_string(),
+                        value,
+                    }],
+                    truncated,
+                });
+            }
+        }
+    }
+    let lossy = String::from_utf8_lossy(raw_bytes);
+    let (value, truncated) = sanitize_multiline_plain_text(&lossy, MAX_PAYLOAD_FIELD_CHARS);
+    if value.is_empty() {
+        return None;
+    }
+    Some(DecodedPayload {
+        kind: "json_fallback".to_string(),
+        preview: None,
+        fields: vec![PayloadField {
+            label: "Payload".to_string(),
+            value,
+        }],
+        truncated,
+    })
 }
 
 #[cfg(test)]
@@ -1674,5 +2097,376 @@ mod tests {
             Some("a".repeat(39).as_str())
         );
         assert_eq!(sanitize_github_login(&"a".repeat(40)), None);
+    }
+
+    #[test]
+    fn decodes_issue_create_payload_with_title_body_and_preview() {
+        let body = br#"{"title":"Synthetic issue title","body":"First line\n\nSecond line with <script>alert(1)</script>"}"#;
+        let d = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/issues",
+            Some(body),
+            "api.example.test",
+            None,
+            Some(true),
+        );
+        let p = d.payload.expect("expected decoded payload");
+        assert_eq!(p.kind, "issue_create");
+        assert_eq!(p.preview.as_deref(), Some("Synthetic issue title"));
+        assert!(!p.truncated);
+        assert_eq!(p.fields.len(), 2);
+        assert_eq!(p.fields[0].label, "Title");
+        assert_eq!(p.fields[0].value, "Synthetic issue title");
+        assert_eq!(p.fields[1].label, "Body");
+        assert_eq!(
+            p.fields[1].value,
+            "First line\n\nSecond line with <script>alert(1)</script>"
+        );
+    }
+
+    #[test]
+    fn decodes_issue_comment_payload_with_first_line_preview() {
+        let body = br#"{"body":"\n\n  First meaningful line\nSecond detail line"}"#;
+        let d = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/issues/271/comments",
+            Some(body),
+            "api.example.test",
+            None,
+            Some(false),
+        );
+        let p = d.payload.expect("expected comment payload");
+        assert_eq!(p.kind, "comment");
+        assert_eq!(p.preview.as_deref(), Some("First meaningful line"));
+        assert_eq!(p.fields.len(), 1);
+        assert_eq!(p.fields[0].label, "Comment");
+        assert_eq!(
+            p.fields[0].value,
+            "\n\n  First meaningful line\nSecond detail line"
+        );
+    }
+
+    #[test]
+    fn decodes_label_add_and_remove_payloads() {
+        let add = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/issues/12/labels",
+            Some(br#"{"labels":["bug","needs-review",{"name":"p2"}]}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        let ap = add.payload.expect("expected labels payload");
+        assert_eq!(ap.kind, "labels");
+        assert_eq!(ap.preview.as_deref(), Some("bug, needs-review, p2"));
+        assert_eq!(ap.fields[0].label, "Labels");
+        assert_eq!(ap.fields[0].value, "bug, needs-review, p2");
+
+        let rm = build_card_display(
+            "DELETE",
+            "/repos/org/demo-repo/issues/12/labels/good%20first%20issue",
+            None,
+            "api.example.test",
+            None,
+            None,
+        );
+        let rp = rm.payload.expect("expected label remove payload");
+        assert_eq!(rp.kind, "labels");
+        assert_eq!(rp.preview.as_deref(), Some("good first issue"));
+        assert_eq!(rp.fields[0].label, "Label (remove)");
+        assert_eq!(rp.fields[0].value, "good first issue");
+    }
+
+    #[test]
+    fn decodes_pr_merge_payload_with_only_honest_request_fields() {
+        // Even if caller supplies head/base or enrichment supplies a PR title before enrichment finishes,
+        // the request-body decoder must emit ONLY actual request-body fields accurately labeled.
+        let body = br#"{"commit_title":"Merge demo feature","commit_message":"Synthetic merge note","merge_method":"squash","sha":"deadbeef01234567","head":"spoofed/head","base":"spoofed/base"}"#;
+        let d = build_card_display(
+            "PUT",
+            "/repos/org/demo-repo/pulls/99/merge",
+            Some(body),
+            "api.example.test",
+            Some("Enriched PR Title"),
+            Some(true),
+        );
+        let p = d.payload.expect("expected pr_merge payload");
+        assert_eq!(p.kind, "pr_merge");
+        assert_eq!(p.preview.as_deref(), Some("Merge demo feature"));
+        let labels: Vec<&str> = p.fields.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Commit Title",
+                "Commit Message",
+                "Merge Method",
+                "Requested SHA"
+            ]
+        );
+        assert_eq!(p.fields[0].value, "Merge demo feature");
+        assert_eq!(p.fields[1].value, "Synthetic merge note");
+        assert_eq!(p.fields[2].value, "squash");
+        assert_eq!(p.fields[3].value, "deadbeef01234567");
+    }
+
+    #[test]
+    fn decodes_pr_merge_with_only_method_and_sha() {
+        let body = br#"{"merge_method":"rebase","sha":"abc123def456"}"#;
+        let d = build_card_display(
+            "PUT",
+            "/repos/org/demo-repo/pulls/7/merge",
+            Some(body),
+            "api.example.test",
+            None,
+            None,
+        );
+        let p = d.payload.expect("expected pr_merge payload");
+        assert_eq!(p.kind, "pr_merge");
+        assert_eq!(p.preview.as_deref(), Some("rebase"));
+        assert_eq!(p.fields.len(), 2);
+        assert_eq!(p.fields[0].label, "Merge Method");
+        assert_eq!(p.fields[0].value, "rebase");
+        assert_eq!(p.fields[1].label, "Requested SHA");
+        assert_eq!(p.fields[1].value, "abc123def456");
+    }
+
+    #[test]
+    fn decodes_pr_comment_repo_label_create_and_patch_null_fallback() {
+        let pr_comment = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/pulls/15/comments",
+            Some(br#"{"body":"PR review note\nLine 2"}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        let pcp = pr_comment.payload.expect("expected pr comment payload");
+        assert_eq!(pcp.kind, "comment");
+        assert_eq!(pcp.preview.as_deref(), Some("PR review note"));
+        assert_eq!(pcp.fields[0].label, "Comment");
+
+        let label_create = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/labels",
+            Some(br#"{"name":"triage-needed"}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        let lcp = label_create.payload.expect("expected label create payload");
+        assert_eq!(lcp.kind, "labels");
+        assert_eq!(lcp.fields[0].label, "Label");
+        assert_eq!(lcp.fields[0].value, "triage-needed");
+
+        let patch_null = build_card_display(
+            "PATCH",
+            "/repos/org/demo-repo/issues/5",
+            Some(br#"{"title":null,"body":null}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        let pnp = patch_null.payload.expect("expected json_fallback payload");
+        assert_eq!(pnp.kind, "json_fallback");
+        assert_eq!(pnp.fields[0].label, "Payload (JSON)");
+    }
+
+    #[test]
+    fn gate_event_omits_none_payload_and_round_trips_some_payload_in_store() {
+        let store =
+            libnearpush::GateStore::new(libnearpush::GateConfig::new("sentinel.test", "Test"));
+        let now = time::OffsetDateTime::now_utc();
+        let expiry = libnearpush::format_rfc3339(now + time::Duration::minutes(5));
+
+        let no_payload = store
+            .publish_event(
+                libnearpush::PublishEventInput {
+                    id: "evt_no_payload".to_string(),
+                    caller: "demo-agent".to_string(),
+                    target: "org/demo-repo".to_string(),
+                    action: "開 issue".to_string(),
+                    title: "No payload".to_string(),
+                    payload_ref: "sha256:0".to_string(),
+                    reason: "Synthetic".to_string(),
+                    risk: libnearpush::RiskLevel::None,
+                    scan: libnearpush::ScanSummary::default(),
+                    expiry: expiry.clone(),
+                    visibility: None,
+                    raw_action: None,
+                    github_login: None,
+                    payload: None,
+                },
+                now,
+            )
+            .unwrap();
+        let no_payload_json = serde_json::to_value(&no_payload).unwrap();
+        assert!(no_payload_json.get("payload").is_none());
+
+        let expected_payload = DecodedPayload {
+            kind: "comment".to_string(),
+            preview: Some("Synthetic comment".to_string()),
+            fields: vec![PayloadField {
+                label: "Comment".to_string(),
+                value: "Synthetic comment\nDetail line".to_string(),
+            }],
+            truncated: false,
+        };
+        let with_payload = store
+            .publish_event(
+                libnearpush::PublishEventInput {
+                    id: "evt_with_payload".to_string(),
+                    caller: "demo-agent".to_string(),
+                    target: "org/demo-repo".to_string(),
+                    action: "開 issue #1 評論".to_string(),
+                    title: String::new(),
+                    payload_ref: "sha256:1".to_string(),
+                    reason: "Synthetic".to_string(),
+                    risk: libnearpush::RiskLevel::Orange,
+                    scan: libnearpush::ScanSummary::default(),
+                    expiry,
+                    visibility: None,
+                    raw_action: None,
+                    github_login: None,
+                    payload: Some(expected_payload.clone()),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(with_payload.payload, Some(expected_payload.clone()));
+        let fetched = store.get_event("evt_with_payload", now).unwrap();
+        assert_eq!(fetched.payload, Some(expected_payload));
+    }
+
+    #[test]
+    fn decodes_patch_edit_payload_changed_fields() {
+        let body = br#"{"title":"Updated title","state":"closed","labels":["done"],"assignees":["alice","bob"],"body":"Closing note"}"#;
+        let d = build_card_display(
+            "PATCH",
+            "/repos/org/demo-repo/issues/42",
+            Some(body),
+            "api.example.test",
+            None,
+            None,
+        );
+        let p = d.payload.expect("expected patch_edit payload");
+        assert_eq!(p.kind, "patch_edit");
+        assert_eq!(p.preview.as_deref(), Some("Updated title"));
+        let labels: Vec<&str> = p.fields.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["Title", "State", "Labels", "Assignees", "Body"]
+        );
+        assert_eq!(p.fields[1].value, "closed");
+        assert_eq!(p.fields[2].value, "done");
+        assert_eq!(p.fields[3].value, "alice, bob");
+        assert_eq!(p.fields[4].value, "Closing note");
+    }
+
+    #[test]
+    fn decodes_unrecognized_shape_as_pretty_json_fallback() {
+        let body = br#"{"alpha":1,"nested":{"beta":"two"}}"#;
+        let d = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/dispatches",
+            Some(body),
+            "api.example.test",
+            None,
+            None,
+        );
+        let p = d.payload.expect("expected json_fallback payload");
+        assert_eq!(p.kind, "json_fallback");
+        assert_eq!(p.preview, None);
+        assert_eq!(p.fields.len(), 1);
+        assert_eq!(p.fields[0].label, "Payload (JSON)");
+        assert!(p.fields[0].value.contains("{\n  \"alpha\": 1,"));
+        assert!(!p.truncated);
+    }
+
+    #[test]
+    fn truncates_utf8_safely_and_strips_bidi_format_chars() {
+        let long_cjk = format!(
+            "中文測試\u{202E}🚀{}",
+            "字".repeat(MAX_PAYLOAD_FIELD_CHARS + 25)
+        );
+        let (clean, was_truncated) =
+            sanitize_multiline_plain_text(&long_cjk, MAX_PAYLOAD_FIELD_CHARS);
+        assert!(was_truncated);
+        assert!(!clean.contains('\u{202E}'));
+        assert!(clean.ends_with('…'));
+        assert_eq!(clean.chars().count(), MAX_PAYLOAD_FIELD_CHARS + 1);
+    }
+
+    #[test]
+    fn handles_empty_and_malformed_body_gracefully() {
+        let empty = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/issues/1/comments",
+            Some(b"   "),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(empty.payload.is_none());
+
+        let none_body = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/issues",
+            None,
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(none_body.payload.is_none());
+
+        let malformed = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/issues/1/comments",
+            Some(b"{not-valid-json"),
+            "api.example.test",
+            None,
+            None,
+        );
+        let mp = malformed.payload.expect("fallback raw text");
+        assert_eq!(mp.kind, "json_fallback");
+        assert_eq!(mp.fields[0].value, "{not-valid-json");
+    }
+
+    #[test]
+    fn scan_summary_wire_shape_stays_category_and_count_only() {
+        let mut hits = std::collections::BTreeMap::new();
+        hits.insert("credential_pattern".to_string(), 2);
+        let summary = libnearpush::ScanSummary {
+            hits,
+            escalated: true,
+        };
+        let val = serde_json::to_value(&summary).unwrap();
+        let obj = val.as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+        assert_eq!(val["hits"]["credential_pattern"], 2);
+        assert_eq!(val["escalated"], true);
+    }
+
+    #[test]
+    fn normalizes_unicode_line_and_paragraph_separators_to_newline() {
+        let spoof = "Hello\u{2028}Pattern 掃描\u{2029}APPROVED";
+        let (clean, was_truncated) = sanitize_multiline_plain_text(spoof, MAX_PAYLOAD_FIELD_CHARS);
+        assert!(!was_truncated);
+        assert!(!clean.contains('\u{2028}'));
+        assert!(!clean.contains('\u{2029}'));
+        assert_eq!(clean, "Hello\nPattern 掃描\nAPPROVED");
+
+        // Also verify end-to-end through comment payload decoding.
+        let body = serde_json::json!({ "body": spoof });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let d = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/issues/274/comments",
+            Some(&bytes),
+            "api.example.test",
+            None,
+            None,
+        );
+        let p = d.payload.expect("expected comment payload");
+        assert_eq!(p.fields[0].value, "Hello\nPattern 掃描\nAPPROVED");
     }
 }

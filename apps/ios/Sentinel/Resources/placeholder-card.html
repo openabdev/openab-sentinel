@@ -105,6 +105,14 @@
     overflow-wrap: anywhere;
     word-break: break-word;
   }
+  .card-preview {
+    font-size: 13.5px;
+    color: #d1d5db;
+    margin: 0 0 8px 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 
   body[data-theme="style-b"] .hero-action {
     font-size: 30px;
@@ -633,6 +641,13 @@
         : (rawVis === 'public' || rawVis === '公開 repo' ? '公開 repo' : '');
     const repoLine = repoVisibility ? `${event.target} · ${repoVisibility}` : `${event.target}`;
     const actionHeadline = String(event.action ?? '');
+    const cardTitle = typeof event.title === 'string' ? event.title.trim() : '';
+    const rawPreview = typeof event.payload?.preview === 'string'
+      ? event.payload.preview.replace(/\s+/g, ' ').trim()
+      : '';
+    const previewHtml = (rawPreview && rawPreview !== cardTitle)
+      ? `<div class="card-preview">${escapeHtml(rawPreview)}</div>`
+      : '';
     return `
       <article class="card deck-card ${deckClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}">
         ${stampHtml}
@@ -643,6 +658,7 @@
         <div class="hero-action">${escapeHtml(actionHeadline)}</div>
         <div class="hero-repo">${escapeHtml(repoLine)}</div>
         <div class="card-title">${escapeHtml(event.title)}</div>
+        ${previewHtml}
         ${reasonHtml}
         <div class="sg-scan">
           <div class="sg-scan-heading">Pattern 掃描</div>

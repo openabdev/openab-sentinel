@@ -692,6 +692,48 @@ impl ApnsDaemonState {
         hold_ttl: Duration,
         now: OffsetDateTime,
     ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
+        self.publish_hold_event_with_risk_and_payload(
+            event_id,
+            hold_id,
+            caller,
+            target,
+            action,
+            title,
+            payload_ref,
+            reason,
+            risk,
+            visibility,
+            raw_action,
+            github_login,
+            None,
+            hold_ttl,
+            now,
+        )
+    }
+
+    /// Publishes a hold event with deterministic card display metadata, optional
+    /// caller-self-reported reason (`X-Sentinel-Reason`), an explicit daemon-computed
+    /// `risk` level, and optional server-decoded plain-text payload (`#272`).
+    /// Risk tier and scan output are NEVER influenced by display metadata, reason, or payload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_hold_event_with_risk_and_payload(
+        &self,
+        event_id: String,
+        hold_id: String,
+        caller: String,
+        target: String,
+        action: String,
+        title: String,
+        payload_ref: String,
+        reason: String,
+        risk: RiskLevel,
+        visibility: Option<String>,
+        raw_action: Option<String>,
+        github_login: Option<String>,
+        payload: Option<libnearpush::DecodedPayload>,
+        hold_ttl: Duration,
+        now: OffsetDateTime,
+    ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
         let ttl = time::Duration::try_from(hold_ttl).unwrap_or(time::Duration::MAX);
         let input = PublishEventInput {
             id: event_id.clone(),
@@ -710,6 +752,7 @@ impl ApnsDaemonState {
             visibility,
             raw_action,
             github_login,
+            payload,
         };
         // Register before publishing so a decision arriving immediately after
         // `publish_event_atomic` commits cannot hit `UnknownEvent` (issue #171).
@@ -1155,6 +1198,7 @@ mod tests {
             visibility: None,
             raw_action: None,
             github_login: None,
+            payload: None,
         }
     }
 
@@ -2134,6 +2178,7 @@ decision = "hold"
             visibility: None,
             raw_action: None,
             github_login: None,
+            payload: None,
         };
         let res = state
             .apply_gate_event(&unknown_event, &table, &policy, now)
@@ -2208,6 +2253,7 @@ decision = "hold"
             visibility: None,
             raw_action: None,
             github_login: None,
+            payload: None,
         };
         let mal_res = state
             .apply_gate_event(&malformed_event, &table, &policy, now)

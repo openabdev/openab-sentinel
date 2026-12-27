@@ -86,6 +86,103 @@ data class ScanSummary(
     }
 }
 
+data class PayloadField(
+    val label: String,
+    val value: String
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("label", label)
+        .put("value", value)
+
+    companion object {
+        fun fromJson(obj: JSONObject?): PayloadField? {
+            if (obj == null) return null
+            val label = obj.optString("label", "").trim()
+            val value = obj.optString("value", "")
+            if (label.isEmpty() || value.isEmpty()) return null
+            return PayloadField(label = label, value = value)
+        }
+    }
+}
+
+data class DecodedPayload(
+    val kind: String,
+    val preview: String? = null,
+    val fields: List<PayloadField> = emptyList(),
+    val truncated: Boolean = false
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("kind", kind)
+        .apply {
+            if (!preview.isNullOrBlank()) put("preview", preview)
+            val arr = JSONArray()
+            fields.forEach { arr.put(it.toJson()) }
+            if (arr.length() > 0) put("fields", arr)
+            if (truncated) put("truncated", true)
+        }
+
+    /**
+     * Minimal payload DTO sent to the card-face WebView SPA (`#274` R1 B11 F3).
+     * Intentionally omits `fields` so full caller-supplied body never enters the JS context.
+     */
+    fun toSpaPreviewJson(): JSONObject = JSONObject()
+        .put("kind", kind)
+        .apply {
+            if (!preview.isNullOrBlank()) put("preview", preview)
+            if (truncated) put("truncated", true)
+        }
+
+    /** Returns the single-line preview for the card face when distinct from [existingTitle]. */
+    fun cardPreviewLine(existingTitle: String): String? {
+        val p = preview?.replace(Regex("\\s+"), " ")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (p == existingTitle.trim()) return null
+        return truncatePlainText(p, MAX_PREVIEW_CHARS)
+    }
+
+    companion object {
+        const val UNTRUSTED_SECTION_HEADING = "請求內容（未信任輸入）"
+        const val MAX_PREVIEW_CHARS = 120
+        const val INITIAL_DETAIL_FIELD_CHARS = 600
+
+        /**
+         * Prefixes every line with a quote bar (`│ `) so untrusted caller text cannot visually
+         * spoof system headings, scan rows, truncation notices, or status labels.
+         */
+        fun quoteLinesForDisplay(value: String): String =
+            value.replace("\r\n", "\n")
+                .replace('\r', '\n')
+                .split('\n')
+                .joinToString("\n") { "│ $it" }
+
+        /** UTF-16-safe code-point truncation helper for plain-text rendering. */
+        fun truncatePlainText(value: String, maxChars: Int): String {
+            val cpCount = value.codePointCount(0, value.length)
+            if (cpCount <= maxChars) return value
+            val endIndex = value.offsetByCodePoints(0, maxChars)
+            return value.substring(0, endIndex).trimEnd() + "…"
+        }
+
+        fun fromJson(obj: JSONObject?): DecodedPayload? {
+            if (obj == null) return null
+            val kind = obj.optString("kind", "").trim()
+            if (kind.isEmpty()) return null
+            val preview = if (obj.isNull("preview")) null else obj.optString("preview").takeIf { it.isNotBlank() }
+            val fields = mutableListOf<PayloadField>()
+            obj.optJSONArray("fields")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    PayloadField.fromJson(arr.optJSONObject(i))?.let { fields.add(it) }
+                }
+            }
+            return DecodedPayload(
+                kind = kind,
+                preview = preview,
+                fields = fields,
+                truncated = obj.optBoolean("truncated", false)
+            )
+        }
+    }
+}
+
 data class GateEvent(
     val id: String,
     val cursor: Long = 0L,
@@ -101,7 +198,8 @@ data class GateEvent(
     val status: EventStatus = EventStatus.PENDING,
     val visibility: String? = null,
     val rawAction: String? = null,
-    val githubLogin: String? = null
+    val githubLogin: String? = null,
+    val payload: DecodedPayload? = null
 ) {
     val canSwipeApprove: Boolean
         get() = risk != RiskLevel.RED
@@ -140,6 +238,7 @@ data class GateEvent(
             if (!visibility.isNullOrBlank()) put("visibility", visibility)
             if (!rawAction.isNullOrBlank()) put("raw_action", rawAction)
             if (!githubLogin.isNullOrBlank()) put("github_login", githubLogin)
+            if (payload != null) put("payload", payload.toSpaPreviewJson())
         }
 
     companion object {
@@ -158,7 +257,8 @@ data class GateEvent(
             status = EventStatus.fromWire(obj.optString("status", "pending")),
             visibility = if (obj.isNull("visibility")) null else obj.optString("visibility").takeIf { it.isNotBlank() },
             rawAction = if (obj.isNull("raw_action")) null else obj.optString("raw_action").takeIf { it.isNotBlank() },
-            githubLogin = if (obj.isNull("github_login")) null else obj.optString("github_login").takeIf { it.isNotBlank() }
+            githubLogin = if (obj.isNull("github_login")) null else obj.optString("github_login").takeIf { it.isNotBlank() },
+            payload = if (obj.isNull("payload")) null else DecodedPayload.fromJson(obj.optJSONObject("payload"))
         )
 
         fun listToSpaJson(events: List<GateEvent>): JSONArray {

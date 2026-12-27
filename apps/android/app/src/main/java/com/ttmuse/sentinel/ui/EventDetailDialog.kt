@@ -17,6 +17,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.ttmuse.sentinel.model.DecisionKind
+import com.ttmuse.sentinel.model.DecodedPayload
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
 import com.ttmuse.sentinel.store.ExpiryPolicy
@@ -122,6 +123,85 @@ object EventDetailDialog {
                 setTextColor(Color.parseColor("#FCA5A5"))
                 setPadding(0, smallPad, 0, pad)
             })
+        }
+
+        // Decoded request payload (plain text only, untrusted input quote isolation) (#272)
+        val payload = event.payload
+        if (payload != null && payload.fields.isNotEmpty()) {
+            root.addView(TextView(context).apply {
+                text = DecodedPayload.UNTRUSTED_SECTION_HEADING
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor("#93C5FD"))
+                setPadding(0, smallPad, 0, smallPad / 2)
+            })
+
+            payload.fields.forEach { field ->
+                val isJson = payload.kind == "json_fallback"
+                val box = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#11151C"))
+                        setStroke((1 * context.resources.displayMetrics.density).toInt(), Color.parseColor("#334155"))
+                        cornerRadius = 8f * context.resources.displayMetrics.density
+                    }
+                    setPadding(smallPad, smallPad, smallPad, smallPad)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = smallPad }
+                }
+                box.addView(TextView(context).apply {
+                    text = field.label
+                    textSize = 11f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.parseColor("#9CA3AF"))
+                    setPadding(0, 0, 0, 4)
+                })
+                val isLong = field.value.codePointCount(0, field.value.length) > DecodedPayload.INITIAL_DETAIL_FIELD_CHARS
+                val previewText = if (isLong) {
+                    DecodedPayload.truncatePlainText(field.value, DecodedPayload.INITIAL_DETAIL_FIELD_CHARS)
+                } else {
+                    field.value
+                }
+                val quotedPreview = DecodedPayload.quoteLinesForDisplay(previewText)
+                val quotedFull = DecodedPayload.quoteLinesForDisplay(field.value)
+                val valueView = TextView(context).apply {
+                    text = quotedPreview
+                    textSize = if (isJson) 12f else 13f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(Color.parseColor("#E5E7EB"))
+                    setTextIsSelectable(true)
+                }
+                box.addView(valueView)
+                if (isLong) {
+                    var expanded = false
+                    val toggleBtn = Button(context).apply {
+                        text = "顯示全文"
+                        textSize = 12f
+                        setTextColor(Color.parseColor("#93C5FD"))
+                        setBackgroundColor(Color.TRANSPARENT)
+                        gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                        setPadding(0, 4, 0, 0)
+                        setOnClickListener {
+                            expanded = !expanded
+                            valueView.text = if (expanded) quotedFull else quotedPreview
+                            text = if (expanded) "收合" else "顯示全文"
+                        }
+                    }
+                    box.addView(toggleBtn)
+                }
+                root.addView(box)
+            }
+
+            if (payload.truncated) {
+                root.addView(TextView(context).apply {
+                    text = "（伺服器已截斷超長內容）"
+                    textSize = 11f
+                    setTextColor(Color.parseColor("#FCD34D"))
+                    setPadding(0, 0, 0, smallPad)
+                })
+            }
         }
 
         val scroll = ScrollView(context).apply { addView(root) }

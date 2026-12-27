@@ -552,15 +552,29 @@ private struct EventDetailStubView: View {
                     }
                     .listRowBackground(SentinelShellPalette.surface)
 
-                    Section("全文 / Diff [STUB]") {
-                        Text("引用：\(event.bodyRef ?? "none")")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                        Text("完整 diff / body 內容將於接上 Sentinel API 後由 libnearpush SPA 呈現。此原型不含任何真實內部主機、磁碟或憑證資料。")
-                            .font(.footnote)
-                            .foregroundStyle(.orange)
+                    if let payload = event.payload, !payload.fields.isEmpty {
+                        Section(DecodedPayload.untrustedSectionHeading) {
+                            ForEach(Array(payload.fields.enumerated()), id: \.offset) { _, field in
+                                PayloadFieldRow(field: field)
+                            }
+                            if payload.truncated {
+                                Text("（伺服器已截斷超長內容）")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        .listRowBackground(SentinelShellPalette.surface)
+                    } else {
+                        Section(DecodedPayload.untrustedSectionHeading) {
+                            Text("引用：\(event.bodyRef ?? "none")")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                            Text("此事件未附帶解碼後的請求內容。")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        .listRowBackground(SentinelShellPalette.surface)
                     }
-                    .listRowBackground(SentinelShellPalette.surface)
                 }
                 .scrollContentBackground(.hidden)
                 .background(SentinelShellPalette.background)
@@ -652,6 +666,56 @@ private struct EventDetailStubView: View {
                 }
             }
         }
+    }
+}
+
+private struct PayloadFieldRow: View {
+    let field: PayloadField
+    @State private var expanded = false
+
+    private var isLong: Bool {
+        field.value.count > DecodedPayload.initialDetailFieldChars
+    }
+
+    private var displayedText: String {
+        let raw = (expanded || !isLong)
+            ? field.value
+            : DecodedPayload.truncatePlainText(
+                field.value,
+                maxChars: DecodedPayload.initialDetailFieldChars
+            )
+        return DecodedPayload.quoteLinesForDisplay(raw)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: field.label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(verbatim: displayedText)
+                .font(.footnote.monospaced())
+                .foregroundStyle(SentinelShellPalette.primaryText)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color(red: 0.067, green: 0.082, blue: 0.110))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color(red: 0.20, green: 0.255, blue: 0.333), lineWidth: 1)
+                )
+            if isLong {
+                Button(expanded ? "收合" : "顯示全文") {
+                    expanded.toggle()
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.accentColor)
+            }
+        }
+        .padding(.vertical, 4)
     }
 }
 

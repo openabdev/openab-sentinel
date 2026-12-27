@@ -350,6 +350,7 @@ async fn passkey_register_auth_and_feed_session_lifecycle() {
                 visibility: None,
                 raw_action: None,
                 github_login: None,
+                payload: None,
             },
             OffsetDateTime::now_utc(),
         )
@@ -656,6 +657,7 @@ async fn passkey_session_cannot_cross_device_or_sign_decision() {
                 visibility: None,
                 raw_action: None,
                 github_login: None,
+                payload: None,
             },
             now,
         )

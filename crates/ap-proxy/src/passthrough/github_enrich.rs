@@ -909,6 +909,7 @@ mod tests {
                     visibility: None,
                     raw_action: Some("PUT /repos/org/demo-private/pulls/42/merge".to_string()),
                     github_login: None,
+                    payload: None,
                 },
                 now,
             )

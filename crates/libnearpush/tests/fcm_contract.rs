@@ -152,6 +152,7 @@ fn make_event(id: &str, now: OffsetDateTime) -> PublishEventInput {
         visibility: Some("private".to_string()),
         raw_action: Some("PUT /repos/org/repo/pulls/42/merge".to_string()),
         github_login: Some("octocat".to_string()),
+        payload: None,
     }
 }
 

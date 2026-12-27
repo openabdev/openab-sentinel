@@ -48,11 +48,11 @@ pub use store::{
     PASSKEY_SESSION_TTL_SECS,
 };
 pub use types::{
-    AuditRecord, DecisionKind, DecisionOutcome, DeviceProfile, EventStatus, GateEvent,
-    PairingCompleteRequest, PairingOptionsRequest, PairingOptionsResponse,
+    AuditRecord, DecisionKind, DecisionOutcome, DecodedPayload, DeviceProfile, EventStatus,
+    GateEvent, PairingCompleteRequest, PairingOptionsRequest, PairingOptionsResponse,
     PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest, PasskeyAuthOptionsResponse,
     PasskeyCredentialRecord, PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsRequest,
-    PasskeyRegisterOptionsResponse, PasskeySessionResponse, PublishEventInput,
+    PasskeyRegisterOptionsResponse, PasskeySessionResponse, PayloadField, PublishEventInput,
     RevokeDeviceResponse, RiskLevel, ScanSummary, SignedDecisionRequest, UpdateApnsRequest,
     UpdateFcmRequest, WellKnownConfig,
 };

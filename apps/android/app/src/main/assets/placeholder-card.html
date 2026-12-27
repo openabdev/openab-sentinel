@@ -105,6 +105,14 @@
     overflow-wrap: anywhere;
     word-break: break-word;
   }
+  .card-preview {
+    font-size: 13.5px;
+    color: #d1d5db;
+    margin: 0 0 8px 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 
   body[data-theme="style-b"] .hero-action {
     font-size: 28px;
@@ -672,6 +680,12 @@
     const actionHeadline = String(event.action ?? '');
     const cardTitle = typeof event.title === 'string' ? event.title.trim() : '';
     const titleHtml = cardTitle ? `<div class="card-title">${escapeHtml(cardTitle)}</div>` : '';
+    const rawPreview = typeof event.payload?.preview === 'string'
+      ? event.payload.preview.replace(/\s+/g, ' ').trim()
+      : '';
+    const previewHtml = (rawPreview && rawPreview !== cardTitle)
+      ? `<div class="card-preview">${escapeHtml(rawPreview)}</div>`
+      : '';
     const ghLogin = typeof event.github_login === 'string' ? event.github_login.trim() : '';
     const ghIdentityHtml = ghLogin
       ? `<div class="sg-github-identity">以 GitHub 身分 ${escapeHtml(ghLogin)} 執行</div>`
@@ -688,6 +702,7 @@
         <div class="hero-repo">${escapeHtml(repoLine)}</div>
         ${ghIdentityHtml}
         ${titleHtml}
+        ${previewHtml}
         <div class="sg-scan">
           <div class="sg-scan-heading">Pattern 掃描</div>
           <ul class="sg-scan-list">${renderScanRows(event)}</ul>
