@@ -87,12 +87,13 @@ object ApprovalNotifier {
     ): WakeupExpiryDecision {
         if (expiresAt == null) return WakeupExpiryDecision.Post(timeoutAfterMs = null)
         val expiryMs = parseExpiryEpochMs(expiresAt) ?: return WakeupExpiryDecision.Drop
-        val remainingMs = expiryMs - nowEpochMs
-        return if (remainingMs > 0L) {
-            WakeupExpiryDecision.Post(timeoutAfterMs = remainingMs)
+        if (expiryMs <= nowEpochMs) return WakeupExpiryDecision.Drop
+        val remainingMs = if (expiryMs >= 0L && nowEpochMs < 0L && expiryMs > Long.MAX_VALUE + nowEpochMs) {
+            Long.MAX_VALUE
         } else {
-            WakeupExpiryDecision.Drop
+            expiryMs - nowEpochMs
         }
+        return WakeupExpiryDecision.Post(timeoutAfterMs = remainingMs)
     }
 
     /**
