@@ -76,4 +76,44 @@ final class DecodedPayloadTests: XCTestCase {
         XCTAssertTrue(truncated.hasSuffix("…"))
         XCTAssertEqual(truncated.count, 11)
     }
+
+    func testWebViewSpaJavaScriptStripsPayloadFields() throws {
+        let event = GateEvent(
+            id: "evt_spa_strip",
+            cursor: 1,
+            caller: "demo-agent",
+            target: "org/demo-repo",
+            action: "開 issue #42 評論",
+            title: "",
+            reason: "Synthetic",
+            bodyRef: "sha256:abc",
+            scan: GateEvent.ScanSummary(),
+            risk: .orange,
+            expiry: Date(timeIntervalSince1970: 1_900_000_000),
+            status: .pending,
+            visibility: "private",
+            payload: DecodedPayload(
+                kind: "comment",
+                preview: "Short preview",
+                fields: [PayloadField(label: "Comment", value: "SECRET_FULL_BODY_DO_NOT_ENTER_WEBVIEW")],
+                truncated: true
+            )
+        )
+
+        let js = try XCTUnwrap(SentinelBridge.setEventsJavaScript(events: [event]))
+        XCTAssertTrue(js.contains("\"kind\":\"comment\""))
+        XCTAssertTrue(js.contains("\"preview\":\"Short preview\""))
+        XCTAssertTrue(js.contains("\"truncated\":true"))
+        XCTAssertFalse(js.contains("\"fields\""))
+        XCTAssertFalse(js.contains("SECRET_FULL_BODY_DO_NOT_ENTER_WEBVIEW"))
+    }
+
+    func testQuotesMultilineSpoofAttemptsWithLinePrefix() {
+        XCTAssertEqual(DecodedPayload.untrustedSectionHeading, "請求內容（未信任輸入）")
+        let spoof = "Hello\nPattern 掃描\nAPPROVED"
+        XCTAssertEqual(
+            DecodedPayload.quoteLinesForDisplay(spoof),
+            "│ Hello\n│ Pattern 掃描\n│ APPROVED"
+        )
+    }
 }

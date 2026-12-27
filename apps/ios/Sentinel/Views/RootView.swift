@@ -553,12 +553,9 @@ private struct EventDetailStubView: View {
                     .listRowBackground(SentinelShellPalette.surface)
 
                     if let payload = event.payload, !payload.fields.isEmpty {
-                        Section("請求內容") {
+                        Section(DecodedPayload.untrustedSectionHeading) {
                             ForEach(Array(payload.fields.enumerated()), id: \.offset) { _, field in
-                                PayloadFieldRow(
-                                    field: field,
-                                    monospaced: payload.kind == "json_fallback"
-                                )
+                                PayloadFieldRow(field: field)
                             }
                             if payload.truncated {
                                 Text("（伺服器已截斷超長內容）")
@@ -568,7 +565,7 @@ private struct EventDetailStubView: View {
                         }
                         .listRowBackground(SentinelShellPalette.surface)
                     } else {
-                        Section("請求內容") {
+                        Section(DecodedPayload.untrustedSectionHeading) {
                             Text("引用：\(event.bodyRef ?? "none")")
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
@@ -674,7 +671,6 @@ private struct EventDetailStubView: View {
 
 private struct PayloadFieldRow: View {
     let field: PayloadField
-    let monospaced: Bool
     @State private var expanded = false
 
     private var isLong: Bool {
@@ -682,13 +678,13 @@ private struct PayloadFieldRow: View {
     }
 
     private var displayedText: String {
-        if expanded || !isLong {
-            return field.value
-        }
-        return DecodedPayload.truncatePlainText(
-            field.value,
-            maxChars: DecodedPayload.initialDetailFieldChars
-        )
+        let raw = (expanded || !isLong)
+            ? field.value
+            : DecodedPayload.truncatePlainText(
+                field.value,
+                maxChars: DecodedPayload.initialDetailFieldChars
+            )
+        return DecodedPayload.quoteLinesForDisplay(raw)
     }
 
     var body: some View {
@@ -697,10 +693,19 @@ private struct PayloadFieldRow: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
             Text(verbatim: displayedText)
-                .font(monospaced ? .caption.monospaced() : .subheadline)
+                .font(.footnote.monospaced())
                 .foregroundStyle(SentinelShellPalette.primaryText)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color(red: 0.067, green: 0.082, blue: 0.110))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color(red: 0.20, green: 0.255, blue: 0.333), lineWidth: 1)
+                )
             if isLong {
                 Button(expanded ? "收合" : "顯示全文") {
                     expanded.toggle()

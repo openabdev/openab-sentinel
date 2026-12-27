@@ -121,6 +121,17 @@ data class DecodedPayload(
             if (truncated) put("truncated", true)
         }
 
+    /**
+     * Minimal payload DTO sent to the card-face WebView SPA (`#274` R1 B11 F3).
+     * Intentionally omits `fields` so full caller-supplied body never enters the JS context.
+     */
+    fun toSpaPreviewJson(): JSONObject = JSONObject()
+        .put("kind", kind)
+        .apply {
+            if (!preview.isNullOrBlank()) put("preview", preview)
+            if (truncated) put("truncated", true)
+        }
+
     /** Returns the single-line preview for the card face when distinct from [existingTitle]. */
     fun cardPreviewLine(existingTitle: String): String? {
         val p = preview?.replace(Regex("\\s+"), " ")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
@@ -129,8 +140,19 @@ data class DecodedPayload(
     }
 
     companion object {
+        const val UNTRUSTED_SECTION_HEADING = "請求內容（未信任輸入）"
         const val MAX_PREVIEW_CHARS = 120
         const val INITIAL_DETAIL_FIELD_CHARS = 600
+
+        /**
+         * Prefixes every line with a quote bar (`│ `) so untrusted caller text cannot visually
+         * spoof system headings, scan rows, truncation notices, or status labels.
+         */
+        fun quoteLinesForDisplay(value: String): String =
+            value.replace("\r\n", "\n")
+                .replace('\r', '\n')
+                .split('\n')
+                .joinToString("\n") { "│ $it" }
 
         /** UTF-16-safe code-point truncation helper for plain-text rendering. */
         fun truncatePlainText(value: String, maxChars: Int): String {
@@ -216,7 +238,7 @@ data class GateEvent(
             if (!visibility.isNullOrBlank()) put("visibility", visibility)
             if (!rawAction.isNullOrBlank()) put("raw_action", rawAction)
             if (!githubLogin.isNullOrBlank()) put("github_login", githubLogin)
-            if (payload != null) put("payload", payload.toJson())
+            if (payload != null) put("payload", payload.toSpaPreviewJson())
         }
 
     companion object {

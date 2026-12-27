@@ -953,49 +953,30 @@ pub fn decode_request_payload(
                 }
             }
 
-            // 4. PR merge
+            // 4. PR merge — emit ONLY what the request body actually carries, accurately labeled.
+            // Do NOT label caller-supplied fields as authoritative PR Title or head -> base branch.
             ("PUT", ["pulls", _, "merge"]) => {
                 let obj = json_body.as_ref().and_then(|v| v.as_object());
                 let mut fields = Vec::new();
                 let mut truncated = false;
                 let mut preview = None;
 
-                let pr_title = enriched_title.filter(|s| !s.trim().is_empty()).or_else(|| {
-                    obj.and_then(|o| o.get("commit_title"))
-                        .and_then(|v| v.as_str())
-                });
-                if let Some(t) = pr_title {
+                if let Some(t) = obj
+                    .and_then(|o| o.get("commit_title"))
+                    .and_then(|v| v.as_str())
+                {
                     let s = sanitize_single_line(t, MAX_PAYLOAD_PREVIEW_CHARS);
                     if !s.is_empty() {
                         preview = Some(s);
                     }
-                    push_multiline_field(&mut fields, &mut truncated, "PR Title", t);
+                    push_multiline_field(&mut fields, &mut truncated, "Commit Title", t);
                 }
 
-                let head = obj
-                    .and_then(|o| o.get("head"))
+                if let Some(msg) = obj
+                    .and_then(|o| o.get("commit_message"))
                     .and_then(|v| v.as_str())
-                    .map(|s| sanitize_single_line(s, MAX_REF_CHARS))
-                    .filter(|s| !s.is_empty());
-                let base = obj
-                    .and_then(|o| o.get("base"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| sanitize_single_line(s, MAX_REF_CHARS))
-                    .filter(|s| !s.is_empty());
-                let branch_line = match (head, base) {
-                    (Some(h), Some(b)) => Some(format!("{h} → {b}")),
-                    (Some(h), None) => Some(h),
-                    (None, Some(b)) => Some(format!("→ {b}")),
-                    (None, None) => None,
-                };
-                if let Some(bl) = branch_line {
-                    if preview.is_none() {
-                        preview = Some(sanitize_single_line(&bl, MAX_PAYLOAD_PREVIEW_CHARS));
-                    }
-                    fields.push(PayloadField {
-                        label: "Branch".to_string(),
-                        value: bl,
-                    });
+                {
+                    push_multiline_field(&mut fields, &mut truncated, "Commit Message", msg);
                 }
 
                 if let Some(method) = obj
@@ -1004,6 +985,9 @@ pub fn decode_request_payload(
                 {
                     let m = sanitize_single_line(method, 32);
                     if !m.is_empty() {
+                        if preview.is_none() {
+                            preview = Some(m.clone());
+                        }
                         fields.push(PayloadField {
                             label: "Merge Method".to_string(),
                             value: m,
@@ -1011,11 +995,14 @@ pub fn decode_request_payload(
                     }
                 }
 
-                if let Some(msg) = obj
-                    .and_then(|o| o.get("commit_message"))
-                    .and_then(|v| v.as_str())
-                {
-                    push_multiline_field(&mut fields, &mut truncated, "Commit Message", msg);
+                if let Some(sha) = obj.and_then(|o| o.get("sha")).and_then(|v| v.as_str()) {
+                    let s = sanitize_single_line(sha, 64);
+                    if !s.is_empty() {
+                        fields.push(PayloadField {
+                            label: "Requested SHA".to_string(),
+                            value: s,
+                        });
+                    }
                 }
 
                 if !fields.is_empty() {
@@ -2188,8 +2175,10 @@ mod tests {
     }
 
     #[test]
-    fn decodes_pr_merge_payload_with_branches_and_method() {
-        let body = br#"{"commit_title":"Merge demo feature","head":"feat/demo","base":"main","merge_method":"squash","commit_message":"Synthetic merge note"}"#;
+    fn decodes_pr_merge_payload_with_only_honest_request_fields() {
+        // Even if caller supplies head/base or enrichment supplies a PR title before enrichment finishes,
+        // the request-body decoder must emit ONLY actual request-body fields accurately labeled.
+        let body = br#"{"commit_title":"Merge demo feature","commit_message":"Synthetic merge note","merge_method":"squash","sha":"deadbeef01234567","head":"spoofed/head","base":"spoofed/base"}"#;
         let d = build_card_display(
             "PUT",
             "/repos/org/demo-repo/pulls/99/merge",
@@ -2200,15 +2189,149 @@ mod tests {
         );
         let p = d.payload.expect("expected pr_merge payload");
         assert_eq!(p.kind, "pr_merge");
-        assert_eq!(p.preview.as_deref(), Some("Enriched PR Title"));
-        assert_eq!(p.fields[0].label, "PR Title");
-        assert_eq!(p.fields[0].value, "Enriched PR Title");
-        assert_eq!(p.fields[1].label, "Branch");
-        assert_eq!(p.fields[1].value, "feat/demo → main");
-        assert_eq!(p.fields[2].label, "Merge Method");
+        assert_eq!(p.preview.as_deref(), Some("Merge demo feature"));
+        let labels: Vec<&str> = p.fields.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Commit Title",
+                "Commit Message",
+                "Merge Method",
+                "Requested SHA"
+            ]
+        );
+        assert_eq!(p.fields[0].value, "Merge demo feature");
+        assert_eq!(p.fields[1].value, "Synthetic merge note");
         assert_eq!(p.fields[2].value, "squash");
-        assert_eq!(p.fields[3].label, "Commit Message");
-        assert_eq!(p.fields[3].value, "Synthetic merge note");
+        assert_eq!(p.fields[3].value, "deadbeef01234567");
+    }
+
+    #[test]
+    fn decodes_pr_merge_with_only_method_and_sha() {
+        let body = br#"{"merge_method":"rebase","sha":"abc123def456"}"#;
+        let d = build_card_display(
+            "PUT",
+            "/repos/org/demo-repo/pulls/7/merge",
+            Some(body),
+            "api.example.test",
+            None,
+            None,
+        );
+        let p = d.payload.expect("expected pr_merge payload");
+        assert_eq!(p.kind, "pr_merge");
+        assert_eq!(p.preview.as_deref(), Some("rebase"));
+        assert_eq!(p.fields.len(), 2);
+        assert_eq!(p.fields[0].label, "Merge Method");
+        assert_eq!(p.fields[0].value, "rebase");
+        assert_eq!(p.fields[1].label, "Requested SHA");
+        assert_eq!(p.fields[1].value, "abc123def456");
+    }
+
+    #[test]
+    fn decodes_pr_comment_repo_label_create_and_patch_null_fallback() {
+        let pr_comment = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/pulls/15/comments",
+            Some(br#"{"body":"PR review note\nLine 2"}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        let pcp = pr_comment.payload.expect("expected pr comment payload");
+        assert_eq!(pcp.kind, "comment");
+        assert_eq!(pcp.preview.as_deref(), Some("PR review note"));
+        assert_eq!(pcp.fields[0].label, "Comment");
+
+        let label_create = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/labels",
+            Some(br#"{"name":"triage-needed"}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        let lcp = label_create.payload.expect("expected label create payload");
+        assert_eq!(lcp.kind, "labels");
+        assert_eq!(lcp.fields[0].label, "Label");
+        assert_eq!(lcp.fields[0].value, "triage-needed");
+
+        let patch_null = build_card_display(
+            "PATCH",
+            "/repos/org/demo-repo/issues/5",
+            Some(br#"{"title":null,"body":null}"#),
+            "api.example.test",
+            None,
+            None,
+        );
+        let pnp = patch_null.payload.expect("expected json_fallback payload");
+        assert_eq!(pnp.kind, "json_fallback");
+        assert_eq!(pnp.fields[0].label, "Payload (JSON)");
+    }
+
+    #[test]
+    fn gate_event_omits_none_payload_and_round_trips_some_payload_in_store() {
+        let store =
+            libnearpush::GateStore::new(libnearpush::GateConfig::new("sentinel.test", "Test"));
+        let now = time::OffsetDateTime::now_utc();
+        let expiry = libnearpush::format_rfc3339(now + time::Duration::minutes(5));
+
+        let no_payload = store
+            .publish_event(
+                libnearpush::PublishEventInput {
+                    id: "evt_no_payload".to_string(),
+                    caller: "demo-agent".to_string(),
+                    target: "org/demo-repo".to_string(),
+                    action: "開 issue".to_string(),
+                    title: "No payload".to_string(),
+                    payload_ref: "sha256:0".to_string(),
+                    reason: "Synthetic".to_string(),
+                    risk: libnearpush::RiskLevel::None,
+                    scan: libnearpush::ScanSummary::default(),
+                    expiry: expiry.clone(),
+                    visibility: None,
+                    raw_action: None,
+                    github_login: None,
+                    payload: None,
+                },
+                now,
+            )
+            .unwrap();
+        let no_payload_json = serde_json::to_value(&no_payload).unwrap();
+        assert!(no_payload_json.get("payload").is_none());
+
+        let expected_payload = DecodedPayload {
+            kind: "comment".to_string(),
+            preview: Some("Synthetic comment".to_string()),
+            fields: vec![PayloadField {
+                label: "Comment".to_string(),
+                value: "Synthetic comment\nDetail line".to_string(),
+            }],
+            truncated: false,
+        };
+        let with_payload = store
+            .publish_event(
+                libnearpush::PublishEventInput {
+                    id: "evt_with_payload".to_string(),
+                    caller: "demo-agent".to_string(),
+                    target: "org/demo-repo".to_string(),
+                    action: "開 issue #1 評論".to_string(),
+                    title: String::new(),
+                    payload_ref: "sha256:1".to_string(),
+                    reason: "Synthetic".to_string(),
+                    risk: libnearpush::RiskLevel::Orange,
+                    scan: libnearpush::ScanSummary::default(),
+                    expiry,
+                    visibility: None,
+                    raw_action: None,
+                    github_login: None,
+                    payload: Some(expected_payload.clone()),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(with_payload.payload, Some(expected_payload.clone()));
+        let fetched = store.get_event("evt_with_payload", now).unwrap();
+        assert_eq!(fetched.payload, Some(expected_payload));
     }
 
     #[test]

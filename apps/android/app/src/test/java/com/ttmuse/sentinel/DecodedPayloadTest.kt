@@ -56,6 +56,18 @@ class DecodedPayloadTest {
         assertEquals("comment", spaPayload.getString("kind"))
         assertEquals("First line of comment", spaPayload.getString("preview"))
         assertTrue(spaPayload.getBoolean("truncated"))
+        // WebView SPA DTO must drop `fields` so full caller body never enters JS context (#274 R1 B11 F3).
+        assertFalse(spaPayload.has("fields"))
+    }
+
+    @Test
+    fun quotesMultilineSpoofAttemptsWithLinePrefix() {
+        assertEquals("請求內容（未信任輸入）", DecodedPayload.UNTRUSTED_SECTION_HEADING)
+        val spoof = "Hello\nPattern 掃描\nAPPROVED"
+        assertEquals(
+            "│ Hello\n│ Pattern 掃描\n│ APPROVED",
+            DecodedPayload.quoteLinesForDisplay(spoof)
+        )
     }
 
     @Test

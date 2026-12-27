@@ -140,11 +140,64 @@ final class SentinelBridge: NSObject, WKScriptMessageHandler {
         return "window.SentinelApp && typeof window.SentinelApp.applyTheme === 'function' && window.SentinelApp.applyTheme(\(literal));"
     }
 
+    /// Minimal WebView DTO stripping `payload.fields` so full caller-supplied body never enters JS (`#274` R1 B11 F3).
+    private struct SpaGateEvent: Encodable {
+        let id: String
+        let cursor: Int64
+        let caller: String
+        let target: String
+        let action: String
+        let title: String
+        let reason: String
+        let bodyRef: String?
+        let scan: GateEvent.ScanSummary
+        let risk: GateEvent.RiskLevel
+        let expiry: Date
+        let status: EventStatus
+        let visibility: String?
+        let payload: DecodedPayload.SpaPreview?
+
+        init(_ event: GateEvent) {
+            self.id = event.id
+            self.cursor = event.cursor
+            self.caller = event.caller
+            self.target = event.target
+            self.action = event.action
+            self.title = event.title
+            self.reason = event.reason
+            self.bodyRef = event.bodyRef
+            self.scan = event.scan
+            self.risk = event.risk
+            self.expiry = event.expiry
+            self.status = event.status
+            self.visibility = event.visibility
+            self.payload = event.payload?.spaPreview
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case id
+            case cursor
+            case caller
+            case target
+            case action
+            case title
+            case reason
+            case bodyRef = "payload_ref"
+            case scan
+            case risk
+            case expiry
+            case status
+            case visibility
+            case payload
+        }
+    }
+
     /// Generates the JS snippet used to push Gate events to the SPA safely via JSON encoding.
     static func setEventsJavaScript(events: [GateEvent]) -> String? {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(events),
+        let spaEvents = events.map(SpaGateEvent.init)
+        guard let data = try? encoder.encode(spaEvents),
               let json = String(data: data, encoding: .utf8) else {
             return nil
         }

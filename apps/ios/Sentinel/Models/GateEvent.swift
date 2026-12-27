@@ -10,6 +10,7 @@ struct PayloadField: Codable, Equatable, Hashable {
 /// Server-decoded plain-text request payload attached to a `GateEvent` (`#272`).
 /// Shared source of truth so Android and iOS render the exact same content.
 struct DecodedPayload: Codable, Equatable {
+    static let untrustedSectionHeading = "請求內容（未信任輸入）"
     static let maxPreviewChars = 120
     static let initialDetailFieldChars = 600
 
@@ -17,6 +18,46 @@ struct DecodedPayload: Codable, Equatable {
     let preview: String?
     let fields: [PayloadField]
     let truncated: Bool
+
+    /// Minimal WebView SPA preview DTO (`#274` R1 B11 F3).
+    /// Intentionally omits `fields` so full caller-supplied body never enters the JS context.
+    struct SpaPreview: Encodable, Equatable {
+        let kind: String
+        let preview: String?
+        let truncated: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case kind
+            case preview
+            case truncated
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(kind, forKey: .kind)
+            if let preview, !preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                try container.encode(preview, forKey: .preview)
+            }
+            if truncated {
+                try container.encode(true, forKey: .truncated)
+            }
+        }
+    }
+
+    var spaPreview: SpaPreview {
+        SpaPreview(kind: kind, preview: preview, truncated: truncated)
+    }
+
+    /// Prefixes every line with a quote bar (`│ `) so untrusted caller text cannot visually
+    /// spoof system headings, scan rows, truncation notices, or status labels.
+    static func quoteLinesForDisplay(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+            .map { "│ \($0)" }
+            .joined(separator: "\n")
+    }
 
     init(
         kind: String,

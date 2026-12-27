@@ -125,11 +125,11 @@ object EventDetailDialog {
             })
         }
 
-        // Decoded request payload (plain text only, no HTML/markdown execution) (#272)
+        // Decoded request payload (plain text only, untrusted input quote isolation) (#272)
         val payload = event.payload
         if (payload != null && payload.fields.isNotEmpty()) {
             root.addView(TextView(context).apply {
-                text = "請求內容"
+                text = DecodedPayload.UNTRUSTED_SECTION_HEADING
                 textSize = 13f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.parseColor("#93C5FD"))
@@ -140,7 +140,11 @@ object EventDetailDialog {
                 val isJson = payload.kind == "json_fallback"
                 val box = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
-                    setBackgroundColor(Color.parseColor("#1F2430"))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#11151C"))
+                        setStroke((1 * context.resources.displayMetrics.density).toInt(), Color.parseColor("#334155"))
+                        cornerRadius = 8f * context.resources.displayMetrics.density
+                    }
                     setPadding(smallPad, smallPad, smallPad, smallPad)
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
@@ -160,11 +164,13 @@ object EventDetailDialog {
                 } else {
                     field.value
                 }
+                val quotedPreview = DecodedPayload.quoteLinesForDisplay(previewText)
+                val quotedFull = DecodedPayload.quoteLinesForDisplay(field.value)
                 val valueView = TextView(context).apply {
-                    text = previewText
-                    textSize = if (isJson) 12f else 14f
-                    typeface = if (isJson) Typeface.MONOSPACE else Typeface.DEFAULT
-                    setTextColor(Color.parseColor("#F3F4F6"))
+                    text = quotedPreview
+                    textSize = if (isJson) 12f else 13f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(Color.parseColor("#E5E7EB"))
                     setTextIsSelectable(true)
                 }
                 box.addView(valueView)
@@ -179,7 +185,7 @@ object EventDetailDialog {
                         setPadding(0, 4, 0, 0)
                         setOnClickListener {
                             expanded = !expanded
-                            valueView.text = if (expanded) field.value else previewText
+                            valueView.text = if (expanded) quotedFull else quotedPreview
                             text = if (expanded) "收合" else "顯示全文"
                         }
                     }
