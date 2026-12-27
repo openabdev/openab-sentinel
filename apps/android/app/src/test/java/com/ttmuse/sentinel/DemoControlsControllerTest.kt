@@ -57,6 +57,30 @@ class DemoControlsControllerTest {
     }
 
     @Test
+    fun nonTouchUserInputCommitsImmediatelyWithoutTrackingSequence() {
+        val previews = mutableListOf<Int>()
+        val commits = mutableListOf<Int>()
+        val controller = DemoControlsController(
+            initialEnabled = true,
+            initialRatePerHour = 6,
+            onModeChanged = {},
+            onRatePreview = { previews.add(it) },
+            onRateCommitted = { commits.add(it) }
+        )
+
+        // Keyboard / DPAD / accessibility change with no start/stop touch sequence.
+        controller.onProgressChanged(progress = 9, fromUser = true)
+        assertEquals(listOf(10), previews)
+        assertEquals(listOf(10), commits)
+        assertEquals(10, controller.committedRatePerHour)
+
+        // Must not leave stale tracking state that causes an unrelated stop to commit.
+        controller.onStopTrackingTouch(progress = 14)
+        assertEquals(listOf(10), commits)
+        assertEquals(10, controller.committedRatePerHour)
+    }
+
+    @Test
     fun releasingAtSameRateDoesNotRecommit() {
         val commits = mutableListOf<Int>()
         val controller = DemoControlsController(

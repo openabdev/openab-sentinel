@@ -244,7 +244,7 @@ internal class DemoControlsController(
     var committedRatePerHour: Int = initialRatePerHour.coerceIn(minRate, maxRate)
         private set
 
-    private var userTracking: Boolean = false
+    private var isTrackingTouch: Boolean = false
 
     fun onToggleChanged(checked: Boolean) {
         controlsVisible = checked
@@ -252,23 +252,24 @@ internal class DemoControlsController(
     }
 
     fun onStartTrackingTouch() {
-        userTracking = true
+        isTrackingTouch = true
     }
 
     fun onProgressChanged(progress: Int, fromUser: Boolean) {
         val rate = (progress + minRate).coerceIn(minRate, maxRate)
         previewRatePerHour = rate
-        if (fromUser) {
-            userTracking = true
-        }
         onRatePreview(rate)
+        if (fromUser && !isTrackingTouch && rate != committedRatePerHour) {
+            committedRatePerHour = rate
+            onRateCommitted(rate)
+        }
     }
 
     fun onStopTrackingTouch(progress: Int) {
         val rate = (progress + minRate).coerceIn(minRate, maxRate)
         previewRatePerHour = rate
-        if (userTracking) {
-            userTracking = false
+        if (isTrackingTouch) {
+            isTrackingTouch = false
             if (rate != committedRatePerHour) {
                 committedRatePerHour = rate
                 onRateCommitted(rate)
