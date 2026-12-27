@@ -3232,7 +3232,7 @@ pending_window_secs = 10
         let initial_policy = policy_toml("green", r#"["green"]"#);
         let (mut app, policy_path, _dir) = make_test_app(&initial_policy, buf);
 
-        let store = libnearpush::GateStore::new(libnearpush::GateConfig::new(
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig::new(
             "gate.example.test",
             "Sentinel",
         ));
@@ -3265,7 +3265,7 @@ pending_window_secs = 10
         )
         .expect("green hold must open autopilot window");
         let deadline = deadline_opt.expect("green hold must return a deadline");
-        let deadline_rfc3339 = libnearpush::format_rfc3339(deadline);
+        let deadline_rfc3339 = sentinel_gate_core::format_rfc3339(deadline);
 
         // Publish the pending GateEvent carrying that deadline.
         let now = time::OffsetDateTime::now_utc();
@@ -3275,6 +3275,7 @@ pending_window_secs = 10
             "agent-a".to_string(),
             "o/r".to_string(),
             "留下留言".to_string(),
+            None,
             "Comment #1".to_string(),
             "ref-1".to_string(),
             "test".to_string(),
@@ -3313,7 +3314,7 @@ pending_window_secs = 10
         let after = store
             .get_event(&held_id, time::OffsetDateTime::now_utc())
             .expect("event must remain in store");
-        assert_eq!(after.status, libnearpush::EventStatus::Pending);
+        assert_eq!(after.status, sentinel_gate_core::EventStatus::Pending);
         assert!(
             after.autopilot_deadline_at.is_none(),
             "autopilot_deadline_at must be cleared on cancellation"
@@ -3325,7 +3326,10 @@ pending_window_secs = 10
             .expect("subscriber must receive cleared-deadline broadcast")
             .expect("broadcast channel must stay open");
         assert_eq!(cleared_bcast.id, held_id);
-        assert_eq!(cleared_bcast.status, libnearpush::EventStatus::Pending);
+        assert_eq!(
+            cleared_bcast.status,
+            sentinel_gate_core::EventStatus::Pending
+        );
         assert!(
             cleared_bcast.autopilot_deadline_at.is_none(),
             "broadcast event must carry autopilot_deadline_at = None"

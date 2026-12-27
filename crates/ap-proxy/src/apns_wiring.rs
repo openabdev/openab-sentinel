@@ -5078,6 +5078,7 @@ paths = ["/api/"]
             raw_action: None,
             github_login: None,
             payload: None,
+            autopilot_deadline_at: None,
         };
         let mal_outcome = state
             .apply_gate_event_with_sink(&malformed_evt, &table, &policy, now, |_| {})

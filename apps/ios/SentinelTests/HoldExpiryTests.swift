@@ -1028,6 +1028,53 @@ final class HoldExpiryTests: XCTestCase {
         let absentJS = try XCTUnwrap(SentinelBridge.setEventsJavaScript(events: [absentEvent]))
         XCTAssertFalse(absentJS.contains("autopilot_deadline_at"))
     }
+
+    func testAutopilotCountdownTracksNonDefaultServerDeadlinesAndOmitsOrangeRed() throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let now = ISO8601DateFormatter().date(from: "2030-01-01T00:00:00Z")!
+
+        for seconds in [47, 75] {
+            let deadlineStr = ISO8601DateFormatter().string(from: now.addingTimeInterval(TimeInterval(seconds)))
+            let json = """
+            {
+              "id": "evt-ap-\(seconds)",
+              "cursor": \(seconds),
+              "caller": "agent",
+              "target": "owner/repo",
+              "action": "留下留言",
+              "title": "Comment",
+              "reason": "Note",
+              "risk": "none",
+              "expiry": "2030-01-01T00:10:00Z",
+              "status": "pending",
+              "autopilot_deadline_at": "\(deadlineStr)"
+            }
+            """.data(using: .utf8)!
+            let ev = try decoder.decode(GateEvent.self, from: json)
+            XCTAssertEqual(ev.autopilotRemainingSeconds(at: now), seconds)
+        }
+
+        for risk in ["orange", "red"] {
+            let json = """
+            {
+              "id": "evt-ap-\(risk)",
+              "cursor": 100,
+              "caller": "agent",
+              "target": "owner/repo",
+              "action": "刪除",
+              "title": "Risky",
+              "reason": "Note",
+              "risk": "\(risk)",
+              "expiry": "2030-01-01T00:10:00Z",
+              "status": "pending",
+              "autopilot_deadline_at": "2030-01-01T00:00:47Z"
+            }
+            """.data(using: .utf8)!
+            let ev = try decoder.decode(GateEvent.self, from: json)
+            XCTAssertNil(ev.autopilotRemainingSeconds(at: now))
+        }
+    }
 }
 
 private final class HoldExpiryStubGateClient: GateDiscoveryAndDecisionClientProtocol {

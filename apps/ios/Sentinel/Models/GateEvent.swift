@@ -308,7 +308,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
     /// Remaining Autopilot pending-window seconds anchored strictly to the server-provided
     /// `autopilotDeadlineAt` (never negative), or `nil` when not `pending` or absent/invalid.
     func autopilotRemainingSeconds(at now: Date = Date()) -> Int? {
-        guard status == .pending, let deadline = autopilotDeadlineAt else { return nil }
+        guard status == .pending, risk == .none, let deadline = autopilotDeadlineAt else { return nil }
         let diff = deadline.timeIntervalSince(now)
         if diff <= 0 { return 0 }
         return Int(ceil(diff))

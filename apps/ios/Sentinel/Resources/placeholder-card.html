@@ -695,6 +695,7 @@
   function autopilotRemainingSeconds(event, nowMs = Date.now()) {
     if (!event) return null;
     if (String(event.status ?? '').toLowerCase() !== 'pending') return null;
+    if (String(event.risk ?? '').toLowerCase() !== 'none') return null;
     const deadlineMs = parseRfc3339Ms(event.autopilot_deadline_at);
     if (deadlineMs === null) return null;
     const diffMs = deadlineMs - nowMs;
@@ -1440,7 +1441,9 @@
         if (status === 'expired' || (status === 'pending' && isEventExpired(ev, nowMs))) {
           const prevAt = existingExpiredAt.get(ev.id);
           expired.push({ ...ev, status: 'expired', _expiredAtMs: Number.isFinite(prevAt) ? prevAt : nowMs });
-        } else if (status === 'pending') {
+        } else if (status !== 'pending') {
+          continue;
+        } else {
           pending.push(ev);
         }
       }
