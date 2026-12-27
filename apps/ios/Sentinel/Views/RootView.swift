@@ -150,6 +150,8 @@ struct RootView: View {
                                     }
                                 )
                                 .background(SentinelShellPalette.background)
+                                .allowsHitTesting(appState.selectedEventForDetail == nil)
+                                .accessibilityHidden(appState.selectedEventForDetail != nil)
 
                                 if let expandedEvent = appState.selectedEventForDetail {
                                     InlineExpandedCardView(
@@ -161,6 +163,7 @@ struct RootView: View {
                                             }
                                         }
                                     )
+                                    .id(expandedEvent.id)
                                     .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
                                     .zIndex(5)
                                 }
@@ -482,26 +485,88 @@ struct DemoModeBanner: View {
     }
 }
 
+/// Pure, unit-testable state for `InlineExpandedCardView` (`#329` R1 fixes).
+/// Guarantees `dragOffsetX` resets on every non-completion outcome, guards delayed
+/// swipe callbacks against stale event/generation, and resets cleanly on A→B switches.
+struct InlineExpandedCardState: Equatable {
+    var activeEventId: String
+    var isExpired: Bool
+    var isSigning: Bool = false
+    var dragOffsetX: CGFloat = 0
+    var isDraggingHorizontally: Bool = false
+    var swipeFeedback: String? = nil
+    var swipeGeneration: Int = 0
+
+    init(eventId: String, isExpired: Bool) {
+        self.activeEventId = eventId
+        self.isExpired = isExpired
+    }
+
+    mutating func resetDrag() {
+        dragOffsetX = 0
+        isDraggingHorizontally = false
+        swipeGeneration &+= 1
+    }
+
+    mutating func markExpired() {
+        isExpired = true
+        isSigning = false
+        resetDrag()
+    }
+
+    mutating func resetForEvent(id: String, isExpired: Bool) {
+        activeEventId = id
+        self.isExpired = isExpired
+        isSigning = false
+        swipeFeedback = nil
+        resetDrag()
+    }
+
+    mutating func beginSwipeDecision() -> Int {
+        isDraggingHorizontally = false
+        swipeGeneration &+= 1
+        return swipeGeneration
+    }
+
+    func shouldExecuteDelayedDecision(eventId: String, generation: Int) -> Bool {
+        activeEventId == eventId && swipeGeneration == generation && !isExpired
+    }
+
+    mutating func finishDecision(eventStillPending: Bool, expiredNow: Bool) {
+        isSigning = false
+        if expiredNow {
+            markExpired()
+        } else if eventStillPending {
+            resetDrag()
+        }
+    }
+}
+
 private struct InlineExpandedCardView: View {
     let event: GateEvent
     @ObservedObject var appState: AppState
     let onCollapse: () -> Void
 
-    @State private var isSigning = false
-    @State private var isExpired: Bool
-    @State private var dragOffsetX: CGFloat = 0
-    @State private var isDraggingHorizontally = false
-    @State private var swipeFeedback: String?
+    @State private var cardState: InlineExpandedCardState
 
     init(event: GateEvent, appState: AppState, onCollapse: @escaping () -> Void) {
         self.event = event
         self.appState = appState
         self.onCollapse = onCollapse
-        self._isExpired = State(initialValue: event.isExpired(at: appState.nowProvider()))
+        self._cardState = State(
+            initialValue: InlineExpandedCardState(
+                eventId: event.id,
+                isExpired: event.isExpired(at: appState.nowProvider())
+            )
+        )
     }
 
     private var isLocked: Bool {
         event.risk == .red
+    }
+
+    private var isExpired: Bool {
+        cardState.isExpired
     }
 
     private var cardBackground: Color {
@@ -533,59 +598,99 @@ private struct InlineExpandedCardView: View {
         appState.swapSwipeDirection ? .approve : .deny
     }
 
+    private static let expiryFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        formatter.timeStyle = .medium
+        return formatter
+    }()
+
+    private var expiryDisplayText: String {
+        if isExpired {
+            return L10n.t("detail_expired_label", appState.appLanguage)
+        }
+        return L10n.f(
+            "detail_expiry_label",
+            appState.appLanguage,
+            Self.expiryFormatter.string(from: event.expiry)
+        )
+    }
+
     private func triggerDecision(_ decision: DecisionKind) {
         if isExpired || event.isExpired(at: appState.nowProvider()) {
-            isExpired = true
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
+                cardState.markExpired()
+            }
             appState.discardExpiredEvent(eventId: event.id, showBanner: false)
             return
         }
-        guard !isSigning else { return }
+        guard !cardState.isSigning else { return }
+        let targetId = event.id
         Task {
-            isSigning = true
+            cardState.isSigning = true
             await appState.signDecision(
-                request: SignDecisionRequest(eventId: event.id, decision: decision)
+                request: SignDecisionRequest(eventId: targetId, decision: decision)
             )
-            isSigning = false
-            if event.isExpired(at: appState.nowProvider()) {
-                isExpired = true
-            } else if !appState.events.contains(where: { $0.id == event.id }) {
+            guard cardState.activeEventId == targetId else { return }
+            let expiredNow = event.isExpired(at: appState.nowProvider())
+            let stillPending = appState.events.contains(where: { $0.id == targetId })
+            if expiredNow {
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
+                    cardState.finishDecision(eventStillPending: stillPending, expiredNow: true)
+                }
+            } else if !stillPending {
+                cardState.finishDecision(eventStillPending: false, expiredNow: false)
                 onCollapse()
+            } else {
+                // Failed/cancelled decision: always snap card back on screen (never stranded offscreen)
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
+                    cardState.finishDecision(eventStillPending: true, expiredNow: false)
+                }
             }
         }
     }
 
     private var headerBar: some View {
-        HStack(spacing: 8) {
-            Text("Sentinel Gate")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-
-            if isExpired {
-                Text(L10n.t("detail_expired_banner", appState.appLanguage))
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(Color(red: 0.898, green: 0.906, blue: 0.922))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(Color.gray.opacity(0.28)))
-            } else if appState.isDemoMode || event.id.hasPrefix("evt_demo_") {
-                Text(L10n.t("detail_demo_badge", appState.appLanguage))
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.orange)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(Color.orange.opacity(0.16)))
+        VStack(spacing: 0) {
+            if appState.isDemoMode {
+                DemoModeBanner(language: appState.appLanguage) {
+                    onCollapse()
+                    appState.exitDemoMode()
+                }
             }
 
-            Spacer(minLength: 4)
+            HStack(spacing: 8) {
+                Text("Sentinel Gate")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
 
-            Label(event.caller, systemImage: "person")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(isExpired ? Color.gray : Color(red: 0.576, green: 0.773, blue: 0.992))
-                .lineLimit(1)
+                if isExpired {
+                    Text(L10n.t("detail_expired_label", appState.appLanguage))
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Color(red: 0.898, green: 0.906, blue: 0.922))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.gray.opacity(0.28)))
+                } else if appState.isDemoMode || event.id.hasPrefix("evt_demo_") {
+                    Text(L10n.t("detail_demo_badge", appState.appLanguage))
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.orange.opacity(0.16)))
+                }
+
+                Spacer(minLength: 4)
+
+                Label(event.caller, systemImage: "person")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(isExpired ? Color.gray : Color(red: 0.576, green: 0.773, blue: 0.992))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 12)
-        .padding(.bottom, 8)
     }
 
     private var expiredBanner: some View {
@@ -682,34 +787,15 @@ private struct InlineExpandedCardView: View {
         }
     }
 
-    private var payloadSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(L10n.t("detail_payload_heading", appState.appLanguage))
-                .font(.caption.weight(.bold))
-                .foregroundStyle(.secondary)
-
-            if let payload = event.payload, !payload.fields.isEmpty {
-                ForEach(Array(payload.fields.enumerated()), id: \.offset) { _, field in
-                    PayloadFieldRow(field: field)
-                }
-                if payload.truncated {
-                    Text(L10n.t("detail_payload_truncated", appState.appLanguage))
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-            } else {
-                Text(L10n.f("detail_payload_ref", appState.appLanguage, event.bodyRef ?? "none"))
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                Text(L10n.t("detail_payload_empty", appState.appLanguage))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+    private var payloadHeader: some View {
+        Text(L10n.t("detail_payload_heading", appState.appLanguage))
+            .font(.caption.weight(.bold))
+            .foregroundStyle(.secondary)
+            .padding(.top, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .top) {
+                Rectangle().fill(cardBorderColor).frame(height: 0.5)
             }
-        }
-        .padding(.top, 6)
-        .overlay(alignment: .top) {
-            Rectangle().fill(cardBorderColor).frame(height: 0.5)
-        }
     }
 
     private var metadataSection: some View {
@@ -720,6 +806,10 @@ private struct InlineExpandedCardView: View {
                 .padding(.bottom, 2)
             LabeledContent(L10n.t("detail_label_id", appState.appLanguage), value: event.id)
             LabeledContent(L10n.t("detail_label_risk", appState.appLanguage), value: L10n.riskLabel(event.risk, appState.appLanguage))
+            Text(expiryDisplayText)
+                .font(.caption)
+                .foregroundStyle(isExpired ? Color.gray : Color.secondary)
+                .accessibilityIdentifier("detailExpiryText")
         }
         .font(.caption)
         .foregroundStyle(.secondary)
@@ -731,7 +821,7 @@ private struct InlineExpandedCardView: View {
 
     private var scrollableDetailBody: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            LazyVStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(event.action)
                         .font(.title.weight(.heavy))
@@ -754,11 +844,35 @@ private struct InlineExpandedCardView: View {
                         .foregroundStyle(isExpired ? Color(red: 0.82, green: 0.84, blue: 0.86) : .white)
                         .padding(.top, 4)
                         .fixedSize(horizontal: false, vertical: true)
+
+                    Text(expiryDisplayText)
+                        .font(.caption)
+                        .foregroundStyle(isExpired ? Color.gray : Color.secondary)
+                        .padding(.top, 2)
                 }
 
                 reasonSection
                 scanSection
-                payloadSection
+                payloadHeader
+
+                if let payload = event.payload, !payload.fields.isEmpty {
+                    ForEach(Array(payload.fields.enumerated()), id: \.offset) { _, field in
+                        PayloadFieldRow(field: field)
+                    }
+                    if payload.truncated {
+                        Text(L10n.t("detail_payload_truncated", appState.appLanguage))
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                } else {
+                    Text(L10n.f("detail_payload_ref", appState.appLanguage, event.bodyRef ?? "none"))
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                    Text(L10n.t("detail_payload_empty", appState.appLanguage))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
                 metadataSection
             }
             .padding(.horizontal, 14)
@@ -770,7 +884,7 @@ private struct InlineExpandedCardView: View {
 
     private var stickyActionBar: some View {
         VStack(spacing: 6) {
-            if let feedback = swipeFeedback {
+            if let feedback = cardState.swipeFeedback {
                 Text(feedback)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(Color(red: 0.988, green: 0.647, blue: 0.647))
@@ -782,36 +896,36 @@ private struct InlineExpandedCardView: View {
                 Button {
                     triggerDecision(.approve)
                 } label: {
-                    Text(isSigning ? L10n.t("detail_verifying", appState.appLanguage) : "✓")
+                    Text(cardState.isSigning ? L10n.t("detail_verifying", appState.appLanguage) : "✓")
                         .font(.subheadline.weight(.bold))
-                        .foregroundStyle(isExpired || isSigning ? Color(red: 0.612, green: 0.639, blue: 0.686) : .white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
+                        .foregroundStyle(isExpired || cardState.isSigning ? Color(red: 0.612, green: 0.639, blue: 0.686) : .white)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                         .background(
                             RoundedRectangle(cornerRadius: 10)
-                                .fill(isExpired || isSigning ? Color(red: 0.216, green: 0.255, blue: 0.318) : Color(red: 0.086, green: 0.639, blue: 0.290))
+                                .fill(isExpired || cardState.isSigning ? Color(red: 0.216, green: 0.255, blue: 0.318) : Color(red: 0.086, green: 0.639, blue: 0.290))
                         )
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(L10n.t("decision_approve_short", appState.appLanguage))
                 .accessibilityIdentifier("detailApproveButton")
-                .disabled(isSigning || isExpired)
+                .disabled(cardState.isSigning || isExpired)
 
                 Button {
                     triggerDecision(.deny)
                 } label: {
                     Text("✗")
                         .font(.subheadline.weight(.bold))
-                        .foregroundStyle(isExpired || isSigning ? Color(red: 0.612, green: 0.639, blue: 0.686) : .white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
+                        .foregroundStyle(isExpired || cardState.isSigning ? Color(red: 0.612, green: 0.639, blue: 0.686) : .white)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                         .background(
                             RoundedRectangle(cornerRadius: 10)
-                                .fill(isExpired || isSigning ? Color(red: 0.216, green: 0.255, blue: 0.318) : Color(red: 0.863, green: 0.149, blue: 0.149))
+                                .fill(isExpired || cardState.isSigning ? Color(red: 0.216, green: 0.255, blue: 0.318) : Color(red: 0.863, green: 0.149, blue: 0.149))
                         )
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(L10n.t("decision_deny_short", appState.appLanguage))
                 .accessibilityIdentifier("detailRejectButton")
-                .disabled(isSigning || isExpired)
+                .disabled(cardState.isSigning || isExpired)
 
                 Button {
                     onCollapse()
@@ -819,7 +933,7 @@ private struct InlineExpandedCardView: View {
                     Text(L10n.t("action_collapse", appState.appLanguage))
                         .font(.subheadline.weight(.bold))
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
+                        .frame(minHeight: 44)
                         .foregroundStyle(Color(red: 0.898, green: 0.906, blue: 0.922))
                         .background(
                             RoundedRectangle(cornerRadius: 10)
@@ -831,6 +945,7 @@ private struct InlineExpandedCardView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(L10n.t("action_collapse", appState.appLanguage))
                 .accessibilityIdentifier("detailCloseButton")
             }
         }
@@ -846,9 +961,9 @@ private struct InlineExpandedCardView: View {
     }
 
     private var swipeStampOverlay: some View {
-        let absDx = abs(dragOffsetX)
+        let absDx = abs(cardState.dragOffsetX)
         let alpha = min(1.0, max(0.0, Double((absDx - 16) / 70)))
-        let isRight = dragOffsetX > 0
+        let isRight = cardState.dragOffsetX > 0
         let intendedDecision = isRight ? rightSwipeDecision : leftSwipeDecision
         let lockedAttempt = isLocked && intendedDecision == .approve
 
@@ -896,13 +1011,13 @@ private struct InlineExpandedCardView: View {
     private func cardSwipeGesture(cardWidth: CGFloat, threshold: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 20)
             .onChanged { value in
-                guard !isExpired, !isSigning else { return }
+                guard !isExpired, !cardState.isSigning else { return }
                 let dx = value.translation.width
                 let dy = value.translation.height
-                if !isDraggingHorizontally {
+                if !cardState.isDraggingHorizontally {
                     if abs(dx) > 12 && abs(dx) > abs(dy) * 1.2 {
-                        isDraggingHorizontally = true
-                        swipeFeedback = nil
+                        cardState.isDraggingHorizontally = true
+                        cardState.swipeFeedback = nil
                     } else {
                         return
                     }
@@ -910,33 +1025,53 @@ private struct InlineExpandedCardView: View {
                 let intendedDecision = dx > 0 ? rightSwipeDecision : leftSwipeDecision
                 if isLocked && intendedDecision == .approve {
                     let sign: CGFloat = dx < 0 ? -1 : 1
-                    dragOffsetX = sign * min(abs(dx) * 0.22, 36)
+                    cardState.dragOffsetX = sign * min(abs(dx) * 0.22, 36)
                 } else {
-                    dragOffsetX = dx
+                    cardState.dragOffsetX = dx
                 }
             }
             .onEnded { value in
-                guard isDraggingHorizontally else { return }
-                isDraggingHorizontally = false
+                guard cardState.isDraggingHorizontally else {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
+                        cardState.resetDrag()
+                    }
+                    return
+                }
                 let dx = value.translation.width
                 let intendedDecision = dx > 0 ? rightSwipeDecision : leftSwipeDecision
                 if isLocked && intendedDecision == .approve {
                     withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
-                        dragOffsetX = 0
+                        cardState.resetDrag()
                     }
-                    swipeFeedback = L10n.t("detail_locked_swipe_feedback", appState.appLanguage)
+                    cardState.swipeFeedback = L10n.t("detail_locked_swipe_feedback", appState.appLanguage)
                     return
                 }
-                if abs(dx) >= threshold {
+                if abs(dx) >= threshold && !isExpired && !event.isExpired(at: appState.nowProvider()) {
+                    let targetId = event.id
+                    let generation = cardState.beginSwipeDecision()
                     withAnimation(.easeOut(duration: 0.18)) {
-                        dragOffsetX = (dx > 0 ? 1 : -1) * cardWidth * 1.25
+                        cardState.dragOffsetX = (dx > 0 ? 1 : -1) * cardWidth * 1.25
                     }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                        guard cardState.shouldExecuteDelayedDecision(eventId: targetId, generation: generation),
+                              appState.selectedEventForDetail?.id == targetId else {
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
+                                cardState.resetDrag()
+                            }
+                            return
+                        }
+                        if event.isExpired(at: appState.nowProvider()) {
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
+                                cardState.markExpired()
+                            }
+                            appState.discardExpiredEvent(eventId: targetId, showBanner: false)
+                            return
+                        }
                         triggerDecision(intendedDecision)
                     }
                 } else {
                     withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
-                        dragOffsetX = 0
+                        cardState.resetDrag()
                     }
                 }
             }
@@ -985,15 +1120,23 @@ private struct InlineExpandedCardView: View {
                 .padding(.horizontal, 12)
                 .padding(.top, 6)
                 .padding(.bottom, 8)
-                .offset(x: dragOffsetX)
-                .rotationEffect(.degrees(Double(dragOffsetX) * 0.035))
+                .offset(x: cardState.dragOffsetX)
+                .rotationEffect(.degrees(Double(cardState.dragOffsetX) * 0.035))
                 .simultaneousGesture(cardSwipeGesture(cardWidth: cardWidth, threshold: threshold))
+                .accessibilityAction(.escape) {
+                    onCollapse()
+                }
             }
         }
         .preferredColorScheme(.dark)
+        .onChange(of: event.id) { _, newId in
+            cardState.resetForEvent(id: newId, isExpired: event.isExpired(at: appState.nowProvider()))
+        }
         .task(id: event.id) {
             if event.isExpired(at: appState.nowProvider()) {
-                isExpired = true
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
+                    cardState.markExpired()
+                }
                 appState.discardExpiredEvent(eventId: event.id, showBanner: false)
                 return
             }
@@ -1001,7 +1144,9 @@ private struct InlineExpandedCardView: View {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard !Task.isCancelled else { break }
                 if event.isExpired(at: appState.nowProvider()) {
-                    isExpired = true
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
+                        cardState.markExpired()
+                    }
                     appState.discardExpiredEvent(eventId: event.id, showBanner: false)
                     break
                 }
