@@ -72,10 +72,105 @@ struct DecodedPayload: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.kind = try container.decode(String.self, forKey: .kind)
-        self.preview = try container.decodeIfPresent(String.self, forKey: .preview)
-        self.fields = try container.decodeIfPresent([PayloadField].self, forKey: .fields) ?? []
-        self.truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        guard let rawKind = try? container.decodeIfPresent(String.self, forKey: .kind) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .kind,
+                in: container,
+                debugDescription: "DecodedPayload requires a non-empty kind string"
+            )
+        }
+        let kind = rawKind.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kind.isEmpty else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .kind,
+                in: container,
+                debugDescription: "DecodedPayload requires a non-empty kind string"
+            )
+        }
+        self.kind = kind
+        if let rawPreview = try? container.decodeIfPresent(String.self, forKey: .preview) {
+            let trimmed = rawPreview.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.preview = trimmed.isEmpty ? nil : rawPreview
+        } else {
+            self.preview = nil
+        }
+        if var fieldsContainer = try? container.nestedUnkeyedContainer(forKey: .fields) {
+            var parsed: [PayloadField] = []
+            while !fieldsContainer.isAtEnd {
+                let beforeIndex = fieldsContainer.currentIndex
+                if let entry = try? fieldsContainer.decode(LossyPayloadField.self) {
+                    if let field = entry.field {
+                        parsed.append(field)
+                    }
+                } else if fieldsContainer.currentIndex == beforeIndex {
+                    // Only advance when decode(LossyPayloadField) threw without advancing the index.
+                    _ = try? fieldsContainer.decode(IgnoredJSONValue.self)
+                }
+            }
+            self.fields = parsed
+        } else {
+            self.fields = []
+        }
+        self.truncated = (try? container.decodeIfPresent(Bool.self, forKey: .truncated)) ?? false
+    }
+
+    private struct LossyPayloadField: Decodable {
+        let field: PayloadField?
+
+        enum CodingKeys: String, CodingKey {
+            case label
+            case value
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            guard let rawLabel = try? container.decodeIfPresent(String.self, forKey: .label),
+                  let value = try? container.decodeIfPresent(String.self, forKey: .value) else {
+                self.field = nil
+                return
+            }
+            let label = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !label.isEmpty, !value.isEmpty else {
+                self.field = nil
+                return
+            }
+            self.field = PayloadField(label: label, value: value)
+        }
+    }
+
+    private struct IgnoredJSONValue: Decodable {
+        init(from decoder: Decoder) throws {
+            if var unkeyed = try? decoder.unkeyedContainer() {
+                while !unkeyed.isAtEnd {
+                    _ = try? unkeyed.decode(IgnoredJSONValue.self)
+                }
+            } else if let keyed = try? decoder.container(keyedBy: DynamicCodingKey.self) {
+                for key in keyed.allKeys {
+                    _ = try? keyed.decode(IgnoredJSONValue.self, forKey: key)
+                }
+            } else {
+                let single = try decoder.singleValueContainer()
+                if single.decodeNil() { return }
+                if (try? single.decode(Bool.self)) != nil { return }
+                if (try? single.decode(Double.self)) != nil { return }
+                if (try? single.decode(String.self)) != nil { return }
+            }
+        }
+    }
+
+    private struct DynamicCodingKey: CodingKey {
+        var stringValue: String
+        var intValue: Int?
+
+        init?(stringValue: String) {
+            self.stringValue = stringValue
+            self.intValue = nil
+        }
+
+        init?(intValue: Int) {
+            self.stringValue = "\(intValue)"
+            self.intValue = intValue
+        }
     }
 
     /// Single-line preview for the card face when non-empty and distinct from `existingTitle`.
@@ -217,7 +312,9 @@ struct GateEvent: Codable, Equatable, Identifiable {
             self.status = .pending
         }
         self.visibility = try container.decodeIfPresent(String.self, forKey: .visibility)
-        self.payload = try container.decodeIfPresent(DecodedPayload.self, forKey: .payload)
+        // Lenient decoding matching Android (#283): a malformed payload degrades to nil
+        // instead of failing the entire GateEvent decode.
+        self.payload = try? container.decodeIfPresent(DecodedPayload.self, forKey: .payload)
     }
 
     /// Pattern scan summary matching frozen #135 contract:
