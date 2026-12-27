@@ -18,6 +18,7 @@ import com.ttmuse.sentinel.crypto.DeviceKeySource
 import com.ttmuse.sentinel.crypto.EphemeralSoftwareKeyStore
 import com.ttmuse.sentinel.crypto.KeyStoreProvider
 import com.ttmuse.sentinel.model.DecisionKind
+import com.ttmuse.sentinel.model.EventSource
 import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
@@ -438,7 +439,8 @@ class DemoEventGenerator(
             scan = template.scan,
             risk = template.risk,
             expiry = CanonicalPayloads.formatRfc3339UtcSeconds(now.plus(Duration.ofMinutes(template.ttlMinutes))),
-            status = EventStatus.PENDING
+            status = EventStatus.PENDING,
+            source = EventSource.LOCAL_SIMULATED
         )
     }
 }

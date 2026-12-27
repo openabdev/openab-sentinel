@@ -1,5 +1,7 @@
 package com.ttmuse.sentinel
 
+import com.ttmuse.sentinel.demo.DemoEventGenerator
+import com.ttmuse.sentinel.model.EventSource
 import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
@@ -137,7 +139,8 @@ class DrawerNavigationTest {
             scan = ScanSummary(),
             risk = RiskLevel.ORANGE,
             expiry = "2020-01-01T00:00:00Z",
-            status = EventStatus.PENDING
+            status = EventStatus.PENDING,
+            source = EventSource.LOCAL_SIMULATED
         )
         val liveSimulatedEvents = mutableListOf(simEvent)
 
@@ -169,5 +172,161 @@ class DrawerNavigationTest {
         assertEquals(ExpiredDiscardTarget.LIVE, liveResult)
         assertTrue(liveFeedState.isKnownExpired(realEvent.id))
         assertEquals(listOf(realEvent.id), liveFeedState.retainedExpiredEvents.map { it.id })
+    }
+
+    @Test
+    fun simulatedSourceMarkerIsolatesEvenWhenAbsentFromSimulatedList() {
+        val liveFeedState = LiveFeedState()
+        val epoch = liveFeedState.resetFor("https://gate.example.com", initialInstanceId = "inst-1")
+        liveFeedState.reconcileSnapshotIfActive(
+            endpoint = "https://gate.example.com",
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = emptyList(),
+            latestCursor = 1L,
+            instanceId = "inst-1"
+        )
+
+        val detachedSimEvent = GateEvent(
+            id = "evt_detached_sim",
+            cursor = 202L,
+            caller = "demo-ci",
+            target = "acme-widgets/checkout-api",
+            action = "open",
+            title = "Detached simulated event",
+            reason = "Local simulation",
+            payloadRef = "demo://events/202/body",
+            scan = ScanSummary(),
+            risk = RiskLevel.ORANGE,
+            expiry = "2020-01-01T00:00:00Z",
+            status = EventStatus.PENDING,
+            source = EventSource.LOCAL_SIMULATED
+        )
+        val liveSimulatedEvents = mutableListOf<GateEvent>()
+
+        val result = DrawerNavigationState.discardExpiredEvent(
+            eventId = detachedSimEvent.id,
+            isDemoMode = false,
+            liveSimulatedEvents = liveSimulatedEvents,
+            liveFeedState = liveFeedState,
+            fallbackEvent = detachedSimEvent,
+            nowEpochMs = 1_800_000_000_000L
+        )
+
+        assertEquals(ExpiredDiscardTarget.LOCAL_SIMULATED, result)
+        assertFalse(liveFeedState.isKnownExpired(detachedSimEvent.id))
+        assertTrue(liveFeedState.retainedExpiredEvents.isEmpty())
+    }
+
+    @Test
+    fun simulatedDiscardWithNullFallbackStillMatchesMarkedEventInList() {
+        val liveFeedState = LiveFeedState()
+        val simEvent = GateEvent(
+            id = "evt_sim_no_fallback",
+            cursor = 303L,
+            caller = "demo-ci",
+            target = "acme-widgets/checkout-api",
+            action = "open",
+            title = "Simulated without fallback",
+            reason = "Local simulation",
+            payloadRef = "demo://events/303/body",
+            scan = ScanSummary(),
+            risk = RiskLevel.NONE,
+            expiry = "2020-01-01T00:00:00Z",
+            status = EventStatus.PENDING,
+            source = EventSource.LOCAL_SIMULATED
+        )
+        val liveSimulatedEvents = mutableListOf(simEvent)
+
+        val result = DrawerNavigationState.discardExpiredEvent(
+            eventId = simEvent.id,
+            isDemoMode = false,
+            liveSimulatedEvents = liveSimulatedEvents,
+            liveFeedState = liveFeedState,
+            fallbackEvent = null,
+            nowEpochMs = 1_800_000_000_000L
+        )
+
+        assertEquals(ExpiredDiscardTarget.LOCAL_SIMULATED, result)
+        assertTrue(liveSimulatedEvents.isEmpty())
+        assertFalse(liveFeedState.isKnownExpired(simEvent.id))
+        assertTrue(liveFeedState.retainedExpiredEvents.isEmpty())
+    }
+
+    @Test
+    fun liveEventWithoutSimulatedMarkerAlwaysRoutesToLiveFeedState() {
+        val liveFeedState = LiveFeedState()
+        val realEvent = GateEvent(
+            id = "evt_real_unmarked",
+            cursor = 404L,
+            caller = "ci-bot",
+            target = "org/repo",
+            action = "merge",
+            title = "Merge PR #404",
+            reason = "Approved",
+            payloadRef = "ref://404",
+            scan = ScanSummary(),
+            risk = RiskLevel.NONE,
+            expiry = "2099-01-01T00:00:00Z",
+            status = EventStatus.PENDING
+        )
+        val epoch = liveFeedState.resetFor("https://gate.example.com", initialInstanceId = "inst-1")
+        liveFeedState.reconcileSnapshotIfActive(
+            endpoint = "https://gate.example.com",
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = listOf(realEvent),
+            latestCursor = 404L,
+            instanceId = "inst-1"
+        )
+        assertEquals(EventSource.LIVE, realEvent.source)
+        assertFalse(realEvent.isLocalSimulated)
+
+        // Even if accidentally present in liveSimulatedEvents without LOCAL_SIMULATED marker,
+        // routing must follow the explicit source marker and treat it as LIVE.
+        val liveSimulatedEvents = mutableListOf(realEvent)
+
+        val result = DrawerNavigationState.discardExpiredEvent(
+            eventId = realEvent.id,
+            isDemoMode = false,
+            liveSimulatedEvents = liveSimulatedEvents,
+            liveFeedState = liveFeedState,
+            fallbackEvent = realEvent,
+            nowEpochMs = 1_800_000_000_000L
+        )
+
+        assertEquals(ExpiredDiscardTarget.LIVE, result)
+        assertTrue(liveFeedState.isKnownExpired(realEvent.id))
+        assertEquals(listOf(realEvent.id), liveFeedState.retainedExpiredEvents.map { it.id })
+        assertEquals(listOf(realEvent.id), liveSimulatedEvents.map { it.id })
+    }
+
+    @Test
+    fun demoModeDiscardReturnsDemoWithoutTouchingLiveFeedStateOrSimulatedList() {
+        val liveFeedState = LiveFeedState()
+        val event = DemoEventGenerator().nextEvent()
+        val liveSimulatedEvents = mutableListOf(event)
+
+        val result = DrawerNavigationState.discardExpiredEvent(
+            eventId = event.id,
+            isDemoMode = true,
+            liveSimulatedEvents = liveSimulatedEvents,
+            liveFeedState = liveFeedState,
+            fallbackEvent = event,
+            nowEpochMs = 1_800_000_000_000L
+        )
+
+        assertEquals(ExpiredDiscardTarget.DEMO, result)
+        assertFalse(liveFeedState.isKnownExpired(event.id))
+        assertTrue(liveFeedState.retainedExpiredEvents.isEmpty())
+        assertEquals(1, liveSimulatedEvents.size)
+    }
+
+    @Test
+    fun demoEventGeneratorMarksEventsAsLocalSimulated() {
+        val generator = DemoEventGenerator()
+        val event = generator.nextEvent()
+        assertEquals(EventSource.LOCAL_SIMULATED, event.source)
+        assertTrue(event.isLocalSimulated)
     }
 }

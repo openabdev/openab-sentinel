@@ -125,9 +125,11 @@ class DrawerNavigationState(
             if (current == ThemeID.STYLE_B) ThemeID.STYLE_A else ThemeID.STYLE_B
 
         /**
-         * Routes expired-event discard without letting Live Mode local simulated events
-         * pollute [LiveFeedState] (`decidedIds` / `expiredEventIds` / `retainedExpired`)
-         * or survive in [liveSimulatedEvents] as duplicates (#327 R1 B5).
+         * Single entry point for expired-event discard routing (#327 R1 B5, #339).
+         * Ownership of locally simulated events is decided by the explicit
+         * [GateEvent.isLocalSimulated] source marker rather than ID membership alone,
+         * preventing simulated events from ever leaking into [LiveFeedState]
+         * (`decidedIds` / `expiredEventIds` / `retainedExpired`).
          */
         fun discardExpiredEvent(
             eventId: String,
@@ -138,7 +140,10 @@ class DrawerNavigationState(
             nowEpochMs: Long = System.currentTimeMillis()
         ): ExpiredDiscardTarget {
             if (isDemoMode) return ExpiredDiscardTarget.DEMO
-            if (liveSimulatedEvents.removeAll { it.id == eventId }) {
+            val isMarkedSimulated = fallbackEvent?.isLocalSimulated == true ||
+                liveSimulatedEvents.any { it.id == eventId && it.isLocalSimulated }
+            if (isMarkedSimulated) {
+                liveSimulatedEvents.removeAll { it.id == eventId && it.isLocalSimulated }
                 return ExpiredDiscardTarget.LOCAL_SIMULATED
             }
             liveFeedState.discardExpiredEvent(
