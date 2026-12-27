@@ -604,11 +604,24 @@ a passthrough-only config has no per-UID rules"
             && apns_listen.require_tags.is_empty()
         {
             let policy_src = app.direct_bind_policy_source();
+            let has_tag_nodes = direct_cfg
+                .as_ref()
+                .is_some_and(|d| !d.require_tag_nodes.is_empty());
             if direct_cfg.is_some() && (policy_src)().is_some() {
+                if has_tag_nodes {
+                    eprintln!(
+                        "auth-proxy: warning: direct_bind.require_tag_nodes is enforced on [direct_bind] only and is not inherited by the APNs listener"
+                    );
+                }
                 eprintln!(
                     "auth-proxy: APNs listener inheriting live [direct_bind] allowlist (reloads without restart)"
                 );
                 Some(policy_src)
+            } else if has_tag_nodes {
+                eprintln!(
+                    "auth-proxy: APNs listener does not inherit direct_bind.require_tag_nodes; set SENTINEL_APNS_REQUIRE_USERS or SENTINEL_APNS_REQUIRE_TAGS explicitly"
+                );
+                return 2;
             } else {
                 eprintln!(
                     "auth-proxy: APNs listener requires SENTINEL_APNS_REQUIRE_USERS or SENTINEL_APNS_REQUIRE_TAGS (or non-empty enabled [direct_bind] allowlist)"

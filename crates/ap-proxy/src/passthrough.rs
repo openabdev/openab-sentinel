@@ -253,6 +253,12 @@ impl PtApp {
     /// Returns `None` (fail closed) when the policy cannot be read or validated, `[direct_bind]`
     /// is missing or disabled, or the normalized allowlist (`require_users` and `require_tags`)
     /// is empty (preventing `binding_decision` from treating an empty policy as `no-binding`).
+    ///
+    /// Note: `direct_bind.require_tag_nodes` is enforced on the `[direct_bind]` listener only and
+    /// is **not** inherited here (because [`oab_tailnet_identity::BindingPolicy`] models only
+    /// `require_users` and `require_tags`). Deployments using `require_tag_nodes` without
+    /// `require_users`/`require_tags` must set `SENTINEL_APNS_REQUIRE_USERS` or
+    /// `SENTINEL_APNS_REQUIRE_TAGS` explicitly for the APNs listener.
     pub fn direct_bind_policy_source(self: &Arc<Self>) -> crate::apns_wiring::BindingPolicySource {
         let app = Arc::clone(self);
         Arc::new(move || {

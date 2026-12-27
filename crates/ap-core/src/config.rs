@@ -479,9 +479,9 @@ pub struct DirectBind {
     /// Optional explicit allowlist of tailnet tags.
     #[serde(default)]
     pub require_tags: Vec<String>,
-    /// Optional explicit allowlist of `(tag, node_id[, ip])` dual-condition bindings for tagged
-    /// tailnet nodes. A tagged node matches only when its WhoIs tags contain `tag`, its
-    /// `Node.StableID` equals `node_id`, and (when set) its source IP equals `ip`.
+    /// Optional allowlist of `(tag, node_id[, ip])` bindings for tagged tailnet nodes.
+    /// Tags listed here must not overlap with `require_tags`, and are not inherited by the
+    /// APNs listener's `direct_bind_policy_source()`.
     #[serde(default)]
     pub require_tag_nodes: Vec<TagNodeBinding>,
     /// Optional exact `Host` authority expected on the direct-bind listener (e.g.
@@ -578,11 +578,21 @@ fn validate_direct_bind(
             ));
         }
     }
+    let legacy_tags: std::collections::HashSet<String> = d
+        .require_tags
+        .iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .collect();
     for b in &d.require_tag_nodes {
         let tag = b.tag.trim().to_ascii_lowercase();
         if tag.is_empty() || !tag.starts_with("tag:") || tag == "tag:" {
             return Err(invalid(
                 "direct_bind.require_tag_nodes.tag must be a non-empty tag starting with \"tag:\"",
+            ));
+        }
+        if legacy_tags.contains(&tag) {
+            return Err(invalid(
+                "direct_bind.require_tag_nodes.tag must not overlap with direct_bind.require_tags",
             ));
         }
         if b.node_id.trim().is_empty() {
@@ -4231,5 +4241,60 @@ ip = "{bad_ip}"
             .expect_err("non-tailnet ip must fail");
             assert!(err.to_string().contains("require_tag_nodes.ip"));
         }
+    }
+
+    #[test]
+    fn direct_bind_rejects_overlap_between_require_tags_and_require_tag_nodes() {
+        for (legacy_tag, bound_tag) in [
+            ("tag:example-bot", "tag:example-bot"),
+            ("  TAG:Example-Bot  ", "tag:example-bot"),
+            ("tag:example-bot", "  tag:EXAMPLE-BOT "),
+        ] {
+            let err = load(&pt_with_direct_bind(&format!(
+                r#"[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+require_tags = ["{legacy_tag}"]
+
+[[direct_bind.require_tag_nodes]]
+tag = "{bound_tag}"
+node_id = "nExampleNode123"
+"#
+            )))
+            .expect_err("overlapping tag between require_tags and require_tag_nodes must fail");
+            assert!(err.to_string().contains("must not overlap"));
+        }
+
+        let disjoint = load(&pt_with_direct_bind(
+            r#"[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+require_tags = ["tag:legacy-other"]
+
+[[direct_bind.require_tag_nodes]]
+tag = "tag:example-bot"
+node_id = "nExampleNode123"
+"#,
+        ))
+        .expect("disjoint require_tags and require_tag_nodes must pass");
+        assert_eq!(
+            disjoint.direct_bind.as_ref().unwrap().require_tags,
+            vec!["tag:legacy-other"]
+        );
+        assert_eq!(
+            disjoint
+                .direct_bind
+                .as_ref()
+                .unwrap()
+                .require_tag_nodes
+                .len(),
+            1
+        );
     }
 }

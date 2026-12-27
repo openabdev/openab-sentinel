@@ -325,7 +325,7 @@ fn match_tag_node_binding(
         return None;
     }
     for rule in bindings {
-        let rule_tag = rule.tag.trim().to_lowercase();
+        let rule_tag = rule.tag.trim().to_ascii_lowercase();
         let rule_node_id = rule.node_id.trim();
         if rule_tag.is_empty() || rule_node_id.is_empty() {
             continue;
@@ -341,7 +341,7 @@ fn match_tag_node_binding(
         if peer
             .tags
             .iter()
-            .any(|t| t.trim().to_lowercase() == rule_tag)
+            .any(|t| t.trim().to_ascii_lowercase() == rule_tag)
         {
             return Some(MatchedTagNode {
                 tag: rule_tag,
@@ -498,11 +498,23 @@ async fn handle_accepted_stream_with_permit(
     let (binding_policy, require_tag_nodes) = match app.policy.current() {
         Some(snap) => match snap.cfg.direct_bind.as_ref() {
             Some(d) if d.enabled => {
+                // Defense in depth: even if a config bypassed validation, never let a tag bound
+                // by `require_tag_nodes` be admitted via legacy tag-only `require_tags`.
+                let bound_tags: std::collections::HashSet<String> = d
+                    .require_tag_nodes
+                    .iter()
+                    .map(|b| b.tag.trim().to_ascii_lowercase())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                let effective_tags = d
+                    .require_tags
+                    .iter()
+                    .filter(|t| !bound_tags.contains(&t.trim().to_ascii_lowercase()));
                 let policy = BindingPolicy::new(
                     WhoIsMode::Enforce,
                     true,
                     d.require_users.iter(),
-                    d.require_tags.iter(),
+                    effective_tags,
                 );
                 // R1 F1 (matches #176 direct_bind_policy_source): fail closed when all allowlists
                 // are empty so `binding_decision` cannot treat it as `no-binding`.
