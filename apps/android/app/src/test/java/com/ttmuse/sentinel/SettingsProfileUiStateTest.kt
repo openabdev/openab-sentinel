@@ -2,8 +2,10 @@ package com.ttmuse.sentinel
 
 import com.ttmuse.sentinel.crypto.DeviceKeyInfo
 import com.ttmuse.sentinel.crypto.DeviceKeySource
+import com.ttmuse.sentinel.crypto.DeviceKeyStoring
 import com.ttmuse.sentinel.crypto.EphemeralSoftwareKeyStore
 import com.ttmuse.sentinel.crypto.InMemoryKeyStoreProvider
+import com.ttmuse.sentinel.crypto.KeyStoreProvider
 import com.ttmuse.sentinel.model.EndpointProfile
 import com.ttmuse.sentinel.net.GateHttpException
 import com.ttmuse.sentinel.net.PairingClientProtocol
@@ -579,17 +581,19 @@ class SettingsProfileUiStateTest {
             }
         }
 
-        // First: normal unpair fails with unreachable -> keeps local profile & key, marks endpoint unreachable.
+        // First: normal unpair fails with unreachable -> keeps local profile & key, result.isUnreachable is true.
+        var firstResult: UnpairResult? = null
         runBlocking {
             val started = coordinator.unpair(
                 endpoint = deadProfile.endpoint,
                 isDemoMode = false,
-                runUnpair = { unpairSafely(deadProfile.endpoint, store, pairing, provider) }
+                runUnpair = { unpairSafely(deadProfile.endpoint, store, pairing, provider) },
+                onFinished = { result, _ -> firstResult = result }
             )
             assertTrue(started)
         }
         assertEquals(1, pairing.revokeCalls)
-        assertTrue(coordinator.isUnreachable(deadProfile.endpoint))
+        assertTrue((firstResult as UnpairResult.Failed).isUnreachable)
         assertNotNull("Dead profile must stay until user confirms local-only removal", store.getProfile(deadProfile.endpoint))
         assertNotNull("Local key must stay until user confirms local-only removal", provider.forAlias(aliasA).peekExistingKeyInfo())
 
@@ -603,7 +607,6 @@ class SettingsProfileUiStateTest {
             assertTrue(started)
         }
         assertEquals("Local-only removal must not call revokeDevice", 1, pairing.revokeCalls)
-        assertFalse(coordinator.isUnreachable(deadProfile.endpoint))
         assertFalse(coordinator.isUnpairing(deadProfile.endpoint))
         assertNull(coordinator.errorsByEndpoint[deadProfile.endpoint])
         assertNull("Dead profile must be removed locally", store.getProfile(deadProfile.endpoint))
@@ -632,21 +635,23 @@ class SettingsProfileUiStateTest {
             }
         }
 
+        var result: UnpairResult? = null
         runBlocking {
             coordinator.unpair(
                 endpoint = liveProfile.endpoint,
                 isDemoMode = false,
-                runUnpair = { unpairSafely(liveProfile.endpoint, store, pairing, provider) }
+                runUnpair = { unpairSafely(liveProfile.endpoint, store, pairing, provider) },
+                onFinished = { r, _ -> result = r }
             )
         }
         assertEquals(1, pairing.revokeCalls)
-        assertFalse("HTTP 500 must not mark endpoint unreachable", coordinator.isUnreachable(liveProfile.endpoint))
+        assertFalse("HTTP 500 must not mark failure unreachable", (result as UnpairResult.Failed).isUnreachable)
         assertNotNull(store.getProfile(liveProfile.endpoint))
         assertNotNull(provider.forAlias(aliasA).peekExistingKeyInfo())
     }
 
     @Test
-    fun localOnlyDeleteWorksUnconditionallyWithoutUnreachableState() {
+    fun localOnlyDeleteWorksUnconditionally() {
         val store = ProfileStore(InMemoryPreferencesStore())
         val provider = InMemoryKeyStoreProvider {
             EphemeralSoftwareKeyStore(keySource = DeviceKeySource.STRONGBOX, simulatedInsideHardware = true)
@@ -656,10 +661,7 @@ class SettingsProfileUiStateTest {
         val profile = profileB.copy(keyId = keyInfo.keyId, keyAlias = alias)
         store.saveProfile(profile)
 
-        // Endpoint has never failed unpair and is NOT in unreachableEndpoints.
         val coordinator = UnpairCoordinator()
-        assertFalse(coordinator.isUnreachable(profile.endpoint))
-
         runBlocking {
             val started = coordinator.removeLocalOnly(
                 endpoint = profile.endpoint,
@@ -670,5 +672,153 @@ class SettingsProfileUiStateTest {
         }
         assertNull("Profile must be deleted unconditionally via local-only delete", store.getProfile(profile.endpoint))
         assertNull("Local key must be deleted unconditionally via local-only delete", provider.forAlias(alias).peekExistingKeyInfo())
+    }
+
+    @Test
+    fun localOnlyDeleteFailureKeepsProfileAndKeyAndAllowsRetry() {
+        val store = ProfileStore(InMemoryPreferencesStore())
+        val backingKeyStore = EphemeralSoftwareKeyStore(
+            keySource = DeviceKeySource.STRONGBOX,
+            simulatedInsideHardware = true
+        )
+        var deleteError: Throwable? = RuntimeException("keystore locked")
+        val throwingKeyStore = object : DeviceKeyStoring by backingKeyStore {
+            override fun deleteKey() {
+                deleteError?.let { throw it }
+                backingKeyStore.deleteKey()
+            }
+        }
+        val provider = object : KeyStoreProvider {
+            override fun forAlias(alias: String): DeviceKeyStoring = throwingKeyStore
+        }
+
+        val alias = "com.ttmuse.sentinel.device-signing-key.v2.test.throwdel"
+        val keyInfo = throwingKeyStore.enrollNewKey()
+        val profile = profileA.copy(keyId = keyInfo.keyId, keyAlias = alias)
+        store.saveProfile(profile)
+
+        val coordinator = UnpairCoordinator()
+        var firstResult: UnpairResult? = null
+        var firstErrorMsg: String? = null
+        runBlocking {
+            val started = coordinator.removeLocalOnly(
+                endpoint = profile.endpoint,
+                isDemoMode = false,
+                runRemoveLocal = { removeLocalProfileOnly(profile.endpoint, store, provider) },
+                onFinished = { r, msg ->
+                    firstResult = r
+                    firstErrorMsg = msg
+                }
+            )
+            assertTrue(started)
+        }
+
+        assertTrue("Keystore delete failure must return Failed", firstResult is UnpairResult.Failed)
+        assertEquals(
+            UnpairCoordinator.formatLocalDeleteFailureMessage((firstResult as UnpairResult.Failed).error),
+            firstErrorMsg
+        )
+        assertEquals(firstErrorMsg, coordinator.errorsByEndpoint[profile.endpoint])
+        assertFalse(coordinator.isUnpairing(profile.endpoint))
+        assertNotNull("Profile must remain when key deletion fails", store.getProfile(profile.endpoint))
+        assertNotNull("Key must remain when key deletion fails", throwingKeyStore.peekExistingKeyInfo())
+
+        // Retry after keystore recovers must succeed and remove both profile and key.
+        deleteError = null
+        var secondResult: UnpairResult? = null
+        runBlocking {
+            val started = coordinator.removeLocalOnly(
+                endpoint = profile.endpoint,
+                isDemoMode = false,
+                runRemoveLocal = { removeLocalProfileOnly(profile.endpoint, store, provider) },
+                onFinished = { r, _ -> secondResult = r }
+            )
+            assertTrue(started)
+        }
+        assertTrue(secondResult is UnpairResult.Success)
+        assertNull(coordinator.errorsByEndpoint[profile.endpoint])
+        assertNull(store.getProfile(profile.endpoint))
+        assertNull(throwingKeyStore.peekExistingKeyInfo())
+    }
+
+    @Test
+    fun removeLocalOnlyDemoModeBlocksWithoutRunning() = runBlocking {
+        val coordinator = UnpairCoordinator()
+        var blockedCalls = 0
+        var startedCalls = 0
+        var runCalls = 0
+
+        val started = coordinator.removeLocalOnly(
+            endpoint = profileA.endpoint,
+            isDemoMode = true,
+            onStarted = { startedCalls += 1 },
+            onDemoBlocked = { blockedCalls += 1 },
+            runRemoveLocal = {
+                runCalls += 1
+                UnpairResult.Success(profileA.endpoint)
+            }
+        )
+
+        assertFalse(started)
+        assertEquals(1, blockedCalls)
+        assertEquals(0, startedCalls)
+        assertEquals(0, runCalls)
+        assertFalse(coordinator.isUnpairing(profileA.endpoint))
+        assertEquals(
+            UnpairCoordinator.DEMO_MODE_UNPAIR_MESSAGE,
+            coordinator.errorsByEndpoint[profileA.endpoint]
+        )
+    }
+
+    @Test
+    fun removeLocalOnlyRejectsConcurrentInFlightOnSameEndpoint() = runBlocking {
+        val coordinator = UnpairCoordinator()
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val calls = AtomicInteger(0)
+
+        val firstJob = async {
+            coordinator.removeLocalOnly(
+                endpoint = profileA.endpoint,
+                isDemoMode = false,
+                runRemoveLocal = {
+                    calls.incrementAndGet()
+                    entered.complete(Unit)
+                    gate.await()
+                    UnpairResult.Success(profileA.endpoint)
+                }
+            )
+        }
+        entered.await()
+        assertTrue(coordinator.isUnpairing(profileA.endpoint))
+
+        var duplicateRan = false
+        val duplicateStarted = coordinator.removeLocalOnly(
+            endpoint = profileA.endpoint,
+            isDemoMode = false,
+            runRemoveLocal = {
+                duplicateRan = true
+                UnpairResult.Success(profileA.endpoint)
+            }
+        )
+        assertFalse("Duplicate removeLocalOnly while in flight must be rejected", duplicateStarted)
+        assertFalse(duplicateRan)
+        assertEquals(1, calls.get())
+
+        // Cross-operation guard: unpair on the same endpoint must also be rejected while delete is in flight.
+        val unpairStarted = coordinator.unpair(
+            endpoint = profileA.endpoint,
+            isDemoMode = false,
+            runUnpair = {
+                calls.incrementAndGet()
+                UnpairResult.Success(profileA.endpoint)
+            }
+        )
+        assertFalse("unpair while removeLocalOnly is in flight must be rejected", unpairStarted)
+        assertEquals(1, calls.get())
+
+        gate.complete(Unit)
+        assertTrue(firstJob.await())
+        assertFalse(coordinator.isUnpairing(profileA.endpoint))
     }
 }

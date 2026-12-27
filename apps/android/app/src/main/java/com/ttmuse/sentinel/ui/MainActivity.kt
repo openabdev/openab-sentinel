@@ -853,7 +853,6 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             listener = this,
             initialUnpairingEndpoints = unpairCoordinator.inFlightEndpoints,
             initialUnpairErrors = unpairCoordinator.errorsByEndpoint,
-            initialUnreachableEndpoints = unpairCoordinator.unreachableEndpoints,
             initialAutopilotState = AutopilotUiState(isLoading = !store.demoModeEnabled && store.getActiveProfile()?.isPaired == true),
             onDismiss = { dismissed ->
                 if (settingsDialogHandle === dismissed) {
@@ -1380,10 +1379,19 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 },
                 onFinished = { result, _ ->
                     refreshOpenSettingsDialog()
-                    if (result is UnpairResult.Success) {
-                        ApprovalNotifier.cancelAllNotifications(this@MainActivity)
-                        Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_removed_local_only), Toast.LENGTH_SHORT).show()
-                        refreshMode()
+                    when (result) {
+                        is UnpairResult.Success -> {
+                            ApprovalNotifier.cancelAllNotifications(this@MainActivity)
+                            Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_removed_local_only), Toast.LENGTH_SHORT).show()
+                            refreshMode()
+                        }
+                        is UnpairResult.Failed -> {
+                            Toast.makeText(
+                                this@MainActivity,
+                                lctx().getString(R.string.toast_remove_local_failed, result.error.message ?: ""),
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                     }
                 }
             )

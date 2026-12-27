@@ -498,7 +498,10 @@ fun unpairSafely(
 
 /**
  * Deletes a profile and its local key material WITHOUT contacting the server.
- * Intended only for user-confirmed cleanup of an unreachable/retired endpoint (#317).
+ * Intended only for user-confirmed cleanup of a local profile (#317).
+ *
+ * Key deletion is the only security control on this path, so any keystore
+ * failure aborts removal and preserves the profile so the user can retry.
  */
 fun removeLocalProfileOnly(
     endpoint: String,
@@ -508,7 +511,11 @@ fun removeLocalProfileOnly(
     val profile = store.getProfile(endpoint)
         ?: return UnpairResult.Success(endpoint)
     val alias = profile.keyAlias ?: KeyAliasPolicy.aliasForEndpoint(profile.endpoint)
-    runCatching { keyStoreProvider.forAlias(alias).deleteKey() }
+    try {
+        keyStoreProvider.forAlias(alias).deleteKey()
+    } catch (e: Throwable) {
+        return UnpairResult.Failed(profile.endpoint, e)
+    }
     store.removeProfile(profile.endpoint)
     return UnpairResult.Success(profile.endpoint)
 }

@@ -10,7 +10,6 @@
     <string name="action_unpairing">解除配對中…</string>
     <string name="action_delete">刪除</string>
     <string name="cd_more_profile_actions">更多設定檔操作</string>
-    <string name="action_remove_local_only">只移除本機設定檔</string>
     <string name="action_pair_endpoint">新增配對端點</string>
     <string name="action_reset_demo">重設 4 筆示範事件</string>
 
@@ -114,8 +113,9 @@
     <string name="toast_pairing_failed">配對失敗：%1$s</string>
     <string name="toast_unpaired">已成功解除配對。</string>
     <string name="toast_unpair_failed">解除配對失敗 — 伺服器未撤銷裝置（%1$s）。本機金鑰已保留，請重試。</string>
-    <string name="toast_unpair_unreachable">解除配對失敗 — 無法連線至端點（%1$s）。本機金鑰已保留；您可以重試，或只移除本機設定檔。</string>
+    <string name="toast_unpair_unreachable">解除配對失敗 — 無法連線至端點（%1$s）。本機金鑰已保留；您可以重試，或透過 ▽ → 刪除移除本機設定檔。</string>
     <string name="toast_removed_local_only">已移除本機設定檔。</string>
+    <string name="toast_remove_local_failed">刪除本機裝置金鑰失敗（%1$s）。本機設定檔已保留，請重試。</string>
     <string name="dialog_remove_local_title">刪除本機設定檔？</string>
     <string name="dialog_remove_local_message">這只會刪除 %1$s 的本機設定檔與裝置金鑰，不會連線至伺服器。若伺服器仍在運作，伺服器端的裝置記錄可能會成為孤兒記錄。若此端點已停用，這是無害的。</string>
     <string name="toast_demo_reset">已重設示範事件</string>

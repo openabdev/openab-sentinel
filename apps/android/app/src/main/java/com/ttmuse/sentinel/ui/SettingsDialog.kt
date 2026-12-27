@@ -43,14 +43,11 @@ data class SettingsProfileUiState(
     val activeEndpoint: String?,
     val keyInfo: DeviceKeyInfo?,
     val unpairingEndpoints: Set<String> = emptySet(),
-    val unpairErrorsByEndpoint: Map<String, String> = emptyMap(),
-    val unreachableEndpoints: Set<String> = emptySet()
+    val unpairErrorsByEndpoint: Map<String, String> = emptyMap()
 ) {
     val isEmpty: Boolean get() = profiles.isEmpty()
 
     fun isUnpairing(endpoint: String): Boolean = endpoint in unpairingEndpoints
-
-    fun isUnreachable(endpoint: String): Boolean = endpoint in unreachableEndpoints
 
     fun canSelect(endpoint: String): Boolean =
         endpoint != activeEndpoint && !isUnpairing(endpoint)
@@ -60,8 +57,7 @@ data class SettingsProfileUiState(
     fun withUnpairStarted(endpoint: String): SettingsProfileUiState =
         copy(
             unpairingEndpoints = unpairingEndpoints + endpoint,
-            unpairErrorsByEndpoint = unpairErrorsByEndpoint - endpoint,
-            unreachableEndpoints = unreachableEndpoints - endpoint
+            unpairErrorsByEndpoint = unpairErrorsByEndpoint - endpoint
         )
 
     fun withUnpairSucceeded(
@@ -75,19 +71,16 @@ data class SettingsProfileUiState(
             activeEndpoint = newActiveEndpoint,
             keyInfo = newKeyInfo,
             unpairingEndpoints = unpairingEndpoints - unpairedEndpoint,
-            unpairErrorsByEndpoint = unpairErrorsByEndpoint - unpairedEndpoint,
-            unreachableEndpoints = unreachableEndpoints - unpairedEndpoint
+            unpairErrorsByEndpoint = unpairErrorsByEndpoint - unpairedEndpoint
         )
 
     fun withUnpairFailed(
         endpoint: String,
-        message: String,
-        unreachable: Boolean = false
+        message: String
     ): SettingsProfileUiState =
         copy(
             unpairingEndpoints = unpairingEndpoints - endpoint,
-            unpairErrorsByEndpoint = unpairErrorsByEndpoint + (endpoint to message),
-            unreachableEndpoints = if (unreachable) unreachableEndpoints + endpoint else unreachableEndpoints - endpoint
+            unpairErrorsByEndpoint = unpairErrorsByEndpoint + (endpoint to message)
         )
 
     fun formatKeyDiagnostics(context: Context? = null): String {
@@ -135,7 +128,6 @@ class UnpairSessionRegistry {
 
     private val _inFlightEndpoints = mutableSetOf<String>()
     private val _errorsByEndpoint = mutableMapOf<String, String>()
-    private val _unreachableEndpoints = mutableSetOf<String>()
 
     @get:Synchronized
     val inFlightEndpoints: Set<String>
@@ -145,21 +137,13 @@ class UnpairSessionRegistry {
     val errorsByEndpoint: Map<String, String>
         get() = _errorsByEndpoint.toMap()
 
-    @get:Synchronized
-    val unreachableEndpoints: Set<String>
-        get() = _unreachableEndpoints.toSet()
-
     @Synchronized
     fun isUnpairing(endpoint: String): Boolean = endpoint in _inFlightEndpoints
-
-    @Synchronized
-    fun isUnreachable(endpoint: String): Boolean = endpoint in _unreachableEndpoints
 
     @Synchronized
     fun tryStart(endpoint: String): Boolean {
         if (!_inFlightEndpoints.add(endpoint)) return false
         _errorsByEndpoint.remove(endpoint)
-        _unreachableEndpoints.remove(endpoint)
         return true
     }
 
@@ -172,18 +156,12 @@ class UnpairSessionRegistry {
     fun recordSuccess(endpoint: String) {
         _inFlightEndpoints.remove(endpoint)
         _errorsByEndpoint.remove(endpoint)
-        _unreachableEndpoints.remove(endpoint)
     }
 
     @Synchronized
-    fun recordFailure(endpoint: String, message: String, unreachable: Boolean = false) {
+    fun recordFailure(endpoint: String, message: String) {
         _inFlightEndpoints.remove(endpoint)
         _errorsByEndpoint[endpoint] = message
-        if (unreachable) {
-            _unreachableEndpoints.add(endpoint)
-        } else {
-            _unreachableEndpoints.remove(endpoint)
-        }
     }
 }
 
@@ -196,6 +174,9 @@ class UnpairCoordinator(
 
         fun formatFailureMessage(error: Throwable): String =
             "Unpair failed — server did not revoke device (${error.message}). Local key kept; please retry."
+
+        fun formatLocalDeleteFailureMessage(error: Throwable): String =
+            "Failed to delete local device key (${error.message}). Local profile kept; please retry."
     }
 
     val inFlightEndpoints: Set<String>
@@ -204,19 +185,14 @@ class UnpairCoordinator(
     val errorsByEndpoint: Map<String, String>
         get() = registry.errorsByEndpoint
 
-    val unreachableEndpoints: Set<String>
-        get() = registry.unreachableEndpoints
-
     fun isUnpairing(endpoint: String): Boolean = registry.isUnpairing(endpoint)
-
-    fun isUnreachable(endpoint: String): Boolean = registry.isUnreachable(endpoint)
 
     fun tryStart(endpoint: String): Boolean = registry.tryStart(endpoint)
 
     fun recordSuccess(endpoint: String) = registry.recordSuccess(endpoint)
 
-    fun recordFailure(endpoint: String, message: String, unreachable: Boolean = false) =
-        registry.recordFailure(endpoint, message, unreachable)
+    fun recordFailure(endpoint: String, message: String) =
+        registry.recordFailure(endpoint, message)
 
     fun buildState(
         profiles: List<EndpointProfile>,
@@ -227,9 +203,50 @@ class UnpairCoordinator(
         activeEndpoint = activeEndpoint,
         keyInfo = keyInfo,
         unpairingEndpoints = registry.inFlightEndpoints,
-        unpairErrorsByEndpoint = registry.errorsByEndpoint,
-        unreachableEndpoints = registry.unreachableEndpoints
+        unpairErrorsByEndpoint = registry.errorsByEndpoint
     )
+
+    private suspend fun executeGuarded(
+        endpoint: String,
+        isDemoMode: Boolean,
+        runAction: suspend () -> UnpairResult,
+        formatError: (Throwable) -> String,
+        onStarted: () -> Unit,
+        onFinished: (UnpairResult, String?) -> Unit,
+        onDemoBlocked: (String) -> Unit
+    ): Boolean {
+        if (isDemoMode) {
+            recordFailure(endpoint, DEMO_MODE_UNPAIR_MESSAGE)
+            onDemoBlocked(DEMO_MODE_UNPAIR_MESSAGE)
+            return false
+        }
+        if (!tryStart(endpoint)) {
+            return false
+        }
+        var settled = false
+        return try {
+            onStarted()
+            val result = runAction()
+            val errorMessage = when (result) {
+                is UnpairResult.Success -> {
+                    recordSuccess(endpoint)
+                    null
+                }
+                is UnpairResult.Failed -> {
+                    val msg = formatError(result.error)
+                    recordFailure(endpoint, msg)
+                    msg
+                }
+            }
+            settled = true
+            onFinished(result, errorMessage)
+            true
+        } finally {
+            if (!settled) {
+                registry.clearInFlight(endpoint)
+            }
+        }
+    }
 
     /**
      * Guards and executes an async unpair request.
@@ -245,43 +262,18 @@ class UnpairCoordinator(
         onStarted: () -> Unit = {},
         onFinished: (UnpairResult, String?) -> Unit = { _, _ -> },
         onDemoBlocked: (String) -> Unit = {}
-    ): Boolean {
-        if (isDemoMode) {
-            recordFailure(endpoint, DEMO_MODE_UNPAIR_MESSAGE)
-            onDemoBlocked(DEMO_MODE_UNPAIR_MESSAGE)
-            return false
-        }
-        if (!tryStart(endpoint)) {
-            return false
-        }
-        var settled = false
-        return try {
-            onStarted()
-            val result = runUnpair()
-            val errorMessage = when (result) {
-                is UnpairResult.Success -> {
-                    recordSuccess(endpoint)
-                    null
-                }
-                is UnpairResult.Failed -> {
-                    val msg = formatFailureMessage(result.error)
-                    recordFailure(endpoint, msg, unreachable = result.isUnreachable)
-                    msg
-                }
-            }
-            settled = true
-            onFinished(result, errorMessage)
-            true
-        } finally {
-            if (!settled) {
-                registry.clearInFlight(endpoint)
-            }
-        }
-    }
+    ): Boolean = executeGuarded(
+        endpoint = endpoint,
+        isDemoMode = isDemoMode,
+        runAction = runUnpair,
+        formatError = ::formatFailureMessage,
+        onStarted = onStarted,
+        onFinished = onFinished,
+        onDemoBlocked = onDemoBlocked
+    )
 
     /**
-     * Guards and executes a user-confirmed local-only profile removal for an
-     * unreachable/retired endpoint (#317).
+     * Guards and executes a user-confirmed local-only profile removal (#317).
      */
     suspend fun removeLocalOnly(
         endpoint: String,
@@ -290,10 +282,11 @@ class UnpairCoordinator(
         onStarted: () -> Unit = {},
         onFinished: (UnpairResult, String?) -> Unit = { _, _ -> },
         onDemoBlocked: (String) -> Unit = {}
-    ): Boolean = unpair(
+    ): Boolean = executeGuarded(
         endpoint = endpoint,
         isDemoMode = isDemoMode,
-        runUnpair = runRemoveLocal,
+        runAction = runRemoveLocal,
+        formatError = ::formatLocalDeleteFailureMessage,
         onStarted = onStarted,
         onFinished = onFinished,
         onDemoBlocked = onDemoBlocked
@@ -589,7 +582,6 @@ object SettingsDialog {
         listener: Listener,
         initialUnpairingEndpoints: Set<String> = emptySet(),
         initialUnpairErrors: Map<String, String> = emptyMap(),
-        initialUnreachableEndpoints: Set<String> = emptySet(),
         initialAutopilotState: AutopilotUiState = AutopilotUiState(),
         onDismiss: (Handle) -> Unit = {}
     ): Handle {
@@ -918,8 +910,7 @@ object SettingsDialog {
             activeEndpoint = store.activeEndpoint,
             keyInfo = keyInfo,
             unpairingEndpoints = initialUnpairingEndpoints,
-            unpairErrorsByEndpoint = initialUnpairErrors,
-            unreachableEndpoints = initialUnreachableEndpoints
+            unpairErrorsByEndpoint = initialUnpairErrors
         )
         lateinit var handle: Handle
 
