@@ -943,4 +943,138 @@ final class WebSocketParityTests: XCTestCase {
         XCTAssertNotEqual(switched.tone, .green)
         XCTAssertEqual(switched.lastConnectedText, "Never")
     }
+
+    func testReconnectSuccessResetsRetryBudget() {
+        let transport = FakeFeedTransport()
+        var scheduled: [() -> Void] = []
+        var exhaustedCount = 0
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: "https://gate-a.example.test",
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            maxReconnectAttempts: 2,
+            onReconnectExhausted: { exhaustedCount += 1 },
+            reconnectDelay: { _ in 0 },
+            scheduleWork: { delay, work in
+                if delay == 0 {
+                    scheduled.append(work)
+                }
+                return DispatchWorkItem {}
+            }
+        )
+        socket.connect()
+        XCTAssertEqual(transport.opened.count, 1)
+
+        // Consume retry 1 of 2
+        transport.opened[0].listener.onFailure(URLError(.cannotConnectToHost), nil)
+        XCTAssertEqual(scheduled.count, 1)
+        scheduled.removeFirst()()
+        XCTAssertEqual(transport.opened.count, 2)
+
+        // Succeed on open -> retry budget must reset to full 2 retries
+        transport.opened[1].listener.onOpen(nil)
+        XCTAssertEqual(exhaustedCount, 0)
+
+        // Now 2 more retries must still be scheduled before exhausting on the 3rd failure
+        transport.opened[1].listener.onFailure(URLError(.cannotConnectToHost), nil)
+        XCTAssertEqual(exhaustedCount, 0)
+        XCTAssertEqual(scheduled.count, 1)
+        scheduled.removeFirst()()
+        XCTAssertEqual(transport.opened.count, 3)
+
+        transport.opened[2].listener.onFailure(URLError(.cannotConnectToHost), nil)
+        XCTAssertEqual(exhaustedCount, 0)
+        XCTAssertEqual(scheduled.count, 1)
+        scheduled.removeFirst()()
+        XCTAssertEqual(transport.opened.count, 4)
+
+        transport.opened[3].listener.onFailure(URLError(.cannotConnectToHost), nil)
+        XCTAssertEqual(exhaustedCount, 1)
+        XCTAssertTrue(scheduled.isEmpty)
+
+        socket.disconnect()
+    }
+
+    func testMalformedURLRequestBuildExhaustsAndFiresCallback() {
+        let transport = FakeFeedTransport()
+        var scheduled: [() -> Void] = []
+        var exhaustedCount = 0
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: "ftp://invalid.example.test",
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            maxReconnectAttempts: 2,
+            onReconnectExhausted: { exhaustedCount += 1 },
+            reconnectDelay: { _ in 0 },
+            scheduleWork: { _, work in
+                scheduled.append(work)
+                return DispatchWorkItem {}
+            }
+        )
+        socket.connect()
+        XCTAssertEqual(transport.opened.count, 0)
+        XCTAssertEqual(exhaustedCount, 0)
+        XCTAssertEqual(scheduled.count, 1)
+
+        scheduled.removeFirst()()
+        XCTAssertEqual(exhaustedCount, 0)
+        XCTAssertEqual(scheduled.count, 1)
+
+        scheduled.removeFirst()()
+        XCTAssertEqual(exhaustedCount, 1)
+        XCTAssertTrue(scheduled.isEmpty)
+
+        socket.disconnect()
+    }
+
+    @MainActor
+    func testConnectEventFeedIfNeededRecoversAfterExhaustion() async {
+        let suiteName = "sentinel.ws.recover.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let passkeyStore = InMemoryPasskeySessionStore()
+        passkeyStore.storedCredentialId = "cred-01"
+        passkeyStore.storedSession = PasskeySession(
+            sessionToken: "sess_recover_test",
+            expiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)),
+            ttlSecs: 3600,
+            deviceId: "dev-test-01",
+            rpId: "gate.example.com"
+        )
+
+        let transport = FakeFeedTransport()
+        let appState = AppState(
+            passkeySessionStore: passkeyStore,
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: StubGateClient(),
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+        appState.isAuthenticated = true
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+        let firstSocket = appState.eventSocket
+
+        // Simulate exhausted state on active socket
+        appState.wsReconnectExhausted = true
+        XCTAssertEqual(appState.connectionStatusPresentation.tone, .red)
+
+        // Recovery call must recreate the socket instead of early-returning
+        appState.connectEventFeedIfNeeded()
+        XCTAssertFalse(appState.wsReconnectExhausted)
+        XCTAssertTrue(appState.wsConnecting)
+        XCTAssertEqual(transport.opened.count, 2)
+        XCTAssertFalse(appState.eventSocket === firstSocket)
+
+        appState.disconnectEventFeed()
+    }
 }

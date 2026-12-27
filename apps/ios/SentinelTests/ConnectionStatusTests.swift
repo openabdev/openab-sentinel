@@ -360,4 +360,11 @@ final class ConnectionStatusTests: XCTestCase {
         XCTAssertEqual(foreignFailure.phase, .connecting)
         XCTAssertNil(foreignFailure.lastError)
     }
+
+    func testFormatTimestampFormatsPositiveDate() {
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let formatted = ConnectionStatusFormatter.formatTimestamp(date)
+        XCTAssertNotEqual(formatted, "Never")
+        XCTAssertEqual(formatted.count, 19) // yyyy-MM-dd HH:mm:ss
+    }
 }

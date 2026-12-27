@@ -334,6 +334,7 @@ final class EventFeedSocket {
         if shouldReconnect {
             reconnectWorkItem?.cancel()
             reconnectWorkItem = nil
+            reconnectAttempt = 0
             previous = openSocketLocked()
         }
         lock.unlock()
@@ -398,7 +399,12 @@ final class EventFeedSocket {
             onDisconnectDetail(detail)
             onStateChange(false)
             lock.lock()
-            scheduleReconnectLocked(generation: generation)
+            let exhausted = scheduleReconnectLocked(generation: generation)
+            if exhausted {
+                lock.unlock()
+                onReconnectExhausted()
+                lock.lock()
+            }
             return previous
         }
 

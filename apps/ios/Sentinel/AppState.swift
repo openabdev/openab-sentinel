@@ -96,7 +96,7 @@ final class AppState: ObservableObject {
     @Published private(set) var wsConnected: Bool = false
     @Published private(set) var wsConnecting: Bool = false
     @Published private(set) var wsHasConnectedInSession: Bool = false
-    @Published private(set) var wsReconnectExhausted: Bool = false
+    @Published var wsReconnectExhausted: Bool = false
     @Published private(set) var wsLastConnectedAt: Date?
     @Published private(set) var wsDisconnectDetail: String?
 
@@ -1274,7 +1274,10 @@ final class AppState: ObservableObject {
         guard !trimmedEndpoint.isEmpty else { return }
 
         let bearerToken = passkeySession?.sessionToken
-        if let existing = eventSocket, eventSocketEndpoint == trimmedEndpoint {
+        if let existing = eventSocket, eventSocketEndpoint == trimmedEndpoint, !wsReconnectExhausted {
+            if !wsConnected {
+                wsConnecting = true
+            }
             existing.updateBearerToken(bearerToken, reconnect: true)
             return
         }
