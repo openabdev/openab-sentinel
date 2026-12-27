@@ -228,3 +228,7 @@
 "passkey_err_transport" = "Passkey network request failed: %@";
 "passkey_err_invalid_response" = "Invalid Passkey response format: %@";
 "passkey_err_auth_failed" = "Passkey system authentication failed: %@";
+
+/* Autopilot */
+"settings_section_autopilot" = "7. Autopilot (#296)";
+"settings_autopilot_note" = "In-memory only — server restart reverts to policy.toml value. Orange stays locked off (MVP lock). Red is always type-locked. Every switch requires biometric confirmation and is recorded in the server audit log.";

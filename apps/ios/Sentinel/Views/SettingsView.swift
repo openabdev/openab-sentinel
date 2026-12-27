@@ -353,7 +353,7 @@ struct SettingsView: View {
             }
             .listRowBackground(SentinelShellPalette.surface)
 
-            Section("7. Autopilot（自動核准 #296）") {
+            Section(L10n.t("settings_section_autopilot", appState.appLanguage)) {
                 LabeledContent("目前模式") {
                     if let status = appState.autopilotStatus {
                         let overrideNote = status.overridden
@@ -421,7 +421,7 @@ struct SettingsView: View {
                         .accessibilityIdentifier("autopilotErrorText")
                 }
 
-                Text("此切換僅在記憶體中生效，伺服器重啟後會重啟回 policy.toml 值。Orange 模式於 MVP 階段鎖定關閉；Red 永遠型別鎖定。每次切換都會經過生物辨識並寫入伺服器稽核紀錄。")
+                Text(L10n.t("settings_autopilot_note", appState.appLanguage))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

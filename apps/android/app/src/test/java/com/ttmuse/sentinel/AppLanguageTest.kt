@@ -95,6 +95,18 @@ class AppLanguageTest {
         assertFalse(enMap["action_remove_local_only"]!!.any { it in '\u4e00'..'\u9fff' })
         assertTrue(enMap["dialog_remove_local_message"]!!.contains("orphan"))
         assertTrue(zhMap["dialog_remove_local_message"]!!.contains("孤兒"))
+        assertEquals("Autopilot (#296)", enMap["settings_section_autopilot"])
+        assertEquals("自動允許模式（#296）", zhMap["settings_section_autopilot"])
+        assertFalse(zhMap["settings_section_autopilot"]!!.contains("Autopilot", ignoreCase = true))
+        assertFalse(zhMap["settings_autopilot_note"]!!.contains("Autopilot", ignoreCase = true))
+        assertFalse(
+            "English Autopilot section title must not contain CJK characters",
+            enMap["settings_section_autopilot"]!!.any { it in '\u4e00'..'\u9fff' }
+        )
+        assertFalse(
+            "English Autopilot note must not contain CJK characters (#322)",
+            enMap["settings_autopilot_note"]!!.any { it in '\u4e00'..'\u9fff' }
+        )
     }
 
     @Test

@@ -836,7 +836,7 @@ object SettingsDialog {
         }
 
         root.addView(spacer(context, gap))
-        root.addView(sectionTitle(context, "Autopilot (#296)"))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_autopilot)))
         val autopilotModeText = TextView(context).apply {
             textSize = 13f
             setTextColor(Color.parseColor("#E5E7EB"))
@@ -876,7 +876,7 @@ object SettingsDialog {
         autopilotActions.addView(autopilotRefreshBtn)
         root.addView(autopilotActions)
         root.addView(TextView(context).apply {
-            text = "In-memory only — server restart reverts to policy.toml value (重啟回 policy.toml 值). Orange stays locked off (MVP lock). Red is always type-locked. Switching requires biometric confirmation."
+            text = lctx.getString(R.string.settings_autopilot_note)
             textSize = 11f
             setTextColor(Color.parseColor("#9CA3AF"))
             setPadding(0, 2, 0, 4)

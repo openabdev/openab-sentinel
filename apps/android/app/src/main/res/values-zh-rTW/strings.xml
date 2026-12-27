@@ -42,6 +42,8 @@
     <string name="settings_profile_meta">金鑰：%1$s  裝置：%2$s</string>
     <string name="settings_meta_none">無</string>
     <string name="settings_section_keystore">Keystore 診斷資訊</string>
+    <string name="settings_section_autopilot">自動允許模式（#296）</string>
+    <string name="settings_autopilot_note">僅於記憶體生效 — 伺服器重啟後會恢復為 policy.toml 的設定值。橘燈於 MVP 階段鎖定關閉；紅燈永遠為型別鎖定。切換時需要生物辨識確認。</string>
     <string name="settings_keystore_empty">尚未註冊硬體裝置金鑰。</string>
     <string name="settings_keystore_info">金鑰 ID：%1$s\n來源：%2$s\n硬體保護：%3$s\n安全等級：%4$s</string>
 

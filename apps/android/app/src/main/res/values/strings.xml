@@ -42,6 +42,8 @@
     <string name="settings_profile_meta">key: %1$s  device: %2$s</string>
     <string name="settings_meta_none">none</string>
     <string name="settings_section_keystore">Keystore Diagnostics</string>
+    <string name="settings_section_autopilot">Autopilot (#296)</string>
+    <string name="settings_autopilot_note">In-memory only — server restart reverts to policy.toml value. Orange stays locked off (MVP lock). Red is always type-locked. Switching requires biometric confirmation.</string>
     <string name="settings_keystore_empty">No hardware device key enrolled yet.</string>
     <string name="settings_keystore_info">Key ID: %1$s\nSource: %2$s\nHardware backed: %3$s\nSecurity level: %4$s</string>
 
