@@ -720,7 +720,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     override fun onOpenEvent(request: OpenEventBridgeRequest) {
         runOnUiThread {
             val event = currentEvents().firstOrNull { it.id == request.id }
-                ?: if (!store.demoModeEnabled) liveFeedState.retainedExpiredEvents.firstOrNull { it.id == request.id } else null
+                ?: (if (!store.demoModeEnabled) liveFeedState.retainedExpiredEvents.firstOrNull { it.id == request.id } else null)
                 ?: return@runOnUiThread
             EventDetailDialog.show(
                 context = this,
