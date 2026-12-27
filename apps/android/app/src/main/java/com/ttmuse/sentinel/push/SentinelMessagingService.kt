@@ -54,28 +54,27 @@ class SentinelMessagingService : FirebaseMessagingService() {
             Log.d(TAG, "Firebase not configured; ignoring FCM message")
             return
         }
-        if (!isWakeupMessage(message.data["type"])) {
-            Log.d(TAG, "Ignoring non-wakeup FCM message")
-            return
-        }
-
-        if (AppVisibility.isInForeground) {
-            // Wake-up resync reconciles any new pending card and pulses once if genuinely new.
-            AppVisibility.onForegroundWakeup?.invoke()
-        } else {
-            when (val expiryDecision = ApprovalNotifier.resolveWakeupExpiry(message.data["expires_at"])) {
-                is WakeupExpiryDecision.Drop -> {
-                    Log.d(TAG, "Ignoring expired or invalid wake-up message")
-                }
-                is WakeupExpiryDecision.Post -> {
-                    ApprovalNotifier.showWakeupNotification(
-                        applicationContext,
-                        message.data["event_id"],
-                        timeoutAfterMs = expiryDecision.timeoutAfterMs
-                    )
-                }
+        handleWakeupData(
+            data = message.data,
+            isForeground = AppVisibility.isInForeground,
+            onNotify = { eventId, timeoutAfterMs ->
+                ApprovalNotifier.showWakeupNotification(
+                    applicationContext,
+                    eventId,
+                    timeoutAfterMs = timeoutAfterMs
+                )
+            },
+            onForegroundRefresh = {
+                // Wake-up resync reconciles any new pending card and pulses once if genuinely new.
+                AppVisibility.onForegroundWakeup?.invoke()
+            },
+            onNonWakeup = {
+                Log.d(TAG, "Ignoring non-wakeup FCM message")
+            },
+            onExpiredOrInvalid = {
+                Log.d(TAG, "Ignoring expired or invalid wake-up message")
             }
-        }
+        )
     }
 
     companion object {
@@ -87,5 +86,40 @@ class SentinelMessagingService : FirebaseMessagingService() {
          * Fail-closed wake-up classifier: only exact match `approval_wakeup` is accepted.
          */
         fun isWakeupMessage(type: String?): Boolean = type == WAKEUP_TYPE
+
+        /**
+         * Routes parsed FCM data payload without requiring Android runtime dependencies (#252).
+         *
+         * Preserves exact `onMessageReceived` semantics:
+         * - Missing/unknown `type` fails closed (neither notify nor foreground refresh).
+         * - Foreground state triggers [onForegroundRefresh] and never [onNotify].
+         * - Background state drops expired or malformed/blank `expires_at`, posts live
+         *   wake-ups with `remainingMs`, and posts legacy wake-ups without `expires_at`
+         *   using `timeoutAfterMs = null`.
+         */
+        internal fun handleWakeupData(
+            data: Map<String, String>,
+            isForeground: Boolean,
+            nowEpochMs: Long = System.currentTimeMillis(),
+            onNotify: (eventId: String?, timeoutAfterMs: Long?) -> Unit,
+            onForegroundRefresh: () -> Unit,
+            onNonWakeup: () -> Unit = {},
+            onExpiredOrInvalid: () -> Unit = {}
+        ) {
+            if (!isWakeupMessage(data["type"])) {
+                onNonWakeup()
+                return
+            }
+
+            if (isForeground) {
+                onForegroundRefresh()
+                return
+            }
+
+            when (val expiryDecision = ApprovalNotifier.resolveWakeupExpiry(data["expires_at"], nowEpochMs)) {
+                is WakeupExpiryDecision.Drop -> onExpiredOrInvalid()
+                is WakeupExpiryDecision.Post -> onNotify(data["event_id"], expiryDecision.timeoutAfterMs)
+            }
+        }
     }
 }
