@@ -97,11 +97,13 @@ struct DecodedPayload: Codable, Equatable {
         if var fieldsContainer = try? container.nestedUnkeyedContainer(forKey: .fields) {
             var parsed: [PayloadField] = []
             while !fieldsContainer.isAtEnd {
-                if let entry = try? fieldsContainer.decode(LossyPayloadField.self),
-                   let field = entry.field {
-                    parsed.append(field)
-                } else {
-                    // Advance past malformed element (JSON object, primitive, array, or null)
+                let beforeIndex = fieldsContainer.currentIndex
+                if let entry = try? fieldsContainer.decode(LossyPayloadField.self) {
+                    if let field = entry.field {
+                        parsed.append(field)
+                    }
+                } else if fieldsContainer.currentIndex == beforeIndex {
+                    // Only advance when decode(LossyPayloadField) threw without advancing the index.
                     _ = try? fieldsContainer.decode(IgnoredJSONValue.self)
                 }
             }
