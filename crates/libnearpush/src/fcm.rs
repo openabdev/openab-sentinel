@@ -1,7 +1,7 @@
 //! FCM HTTP v1 wakeup-only push sender (OAuth2 RS256 service-account JWT + Android HIGH priority).
 //!
 //! Design (`openabdev/openab-sentinel#224`):
-//! - FCM is strictly a data-only wake-up signal (`{"type":"approval_wakeup","event_id":"..."}`).
+//! - FCM is strictly a data-only wake-up signal (`{"type":"approval_wakeup","event_id":"...","expires_at":"..."}`).
 //!   No card content, action, target, repo, reason, request bodies, or secrets are ever placed
 //!   in push payloads.
 //! - Credentials are injected via `FcmConfig` (or loaded from `SENTINEL_FCM_SERVICE_ACCOUNT_PATH`
@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::crypto::{format_rfc3339, parse_rfc3339};
 use crate::error::GateError;
 use crate::store::{GateStore, PublishedEvent};
 use crate::types::{EventStatus, PublishEventInput};
@@ -59,6 +60,12 @@ pub const FCM_DEFAULT_BASE_BACKOFF: Duration = Duration::from_millis(200);
 
 /// Default per-request HTTP timeout.
 pub const FCM_DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default Android FCM message TTL (seconds) when expiry is absent or exceeds the cap.
+pub const FCM_DEFAULT_TTL_SECS: i64 = 600;
+
+/// Minimum Android FCM message TTL (seconds) when hold expiry metadata is present.
+pub const FCM_MIN_TTL_SECS: i64 = 1;
 
 static DISABLED_LOG_ONCE: Once = Once::new();
 
@@ -276,6 +283,10 @@ pub struct FcmWakeupData {
     #[serde(rename = "type")]
     pub kind: String,
     pub event_id: String,
+    /// Optional non-sensitive RFC 3339 UTC hold expiry timestamp (`#248`).
+    /// Older clients ignore unknown data fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,10 +303,42 @@ impl FcmWakeupPayload {
                 data: FcmWakeupData {
                     kind: "approval_wakeup".to_string(),
                     event_id: event_id.into(),
+                    expires_at: None,
                 },
                 android: FcmAndroidConfig {
                     priority: "HIGH".to_string(),
-                    ttl: "600s".to_string(),
+                    ttl: format!("{FCM_DEFAULT_TTL_SECS}s"),
+                },
+            },
+        }
+    }
+
+    /// Builds a data-only wake-up payload carrying non-sensitive `expires_at` metadata (RFC 3339
+    /// UTC) and bounding `android.ttl` to the remaining hold TTL in `[FCM_MIN_TTL_SECS, FCM_DEFAULT_TTL_SECS]`.
+    pub fn wakeup_with_expiry(
+        token: impl Into<String>,
+        event_id: impl Into<String>,
+        expires_at: Option<&str>,
+        now: OffsetDateTime,
+    ) -> Self {
+        let parsed_expiry = expires_at.and_then(|raw| parse_rfc3339(raw).ok());
+        let ttl_secs = match parsed_expiry {
+            Some(expiry_dt) => (expiry_dt - now)
+                .whole_seconds()
+                .clamp(FCM_MIN_TTL_SECS, FCM_DEFAULT_TTL_SECS),
+            None => FCM_DEFAULT_TTL_SECS,
+        };
+        Self {
+            message: FcmMessage {
+                token: token.into(),
+                data: FcmWakeupData {
+                    kind: "approval_wakeup".to_string(),
+                    event_id: event_id.into(),
+                    expires_at: parsed_expiry.map(format_rfc3339),
+                },
+                android: FcmAndroidConfig {
+                    priority: "HIGH".to_string(),
+                    ttl: format!("{ttl_secs}s"),
                 },
             },
         }
@@ -694,6 +737,21 @@ impl FcmClient {
     ///
     /// Never logs `fcm_token`, private keys, or OAuth2 access tokens.
     pub async fn send_wakeup(&self, fcm_token: &str, event_id: &str) -> FcmSendOutcome {
+        self.send_wakeup_with_expiry(fcm_token, event_id, None, OffsetDateTime::now_utc())
+            .await
+    }
+
+    /// Sends a data-only wake-up push for `event_id` with optional non-sensitive `expires_at`
+    /// metadata (RFC 3339 UTC) and bounded `android.ttl`.
+    ///
+    /// Never logs `fcm_token`, private keys, or OAuth2 access tokens.
+    pub async fn send_wakeup_with_expiry(
+        &self,
+        fcm_token: &str,
+        event_id: &str,
+        expires_at: Option<&str>,
+        now: OffsetDateTime,
+    ) -> FcmSendOutcome {
         let token = match validate_fcm_token(fcm_token) {
             Ok(t) => t,
             Err(_) => {
@@ -731,7 +789,7 @@ impl FcmClient {
             "{}/v1/projects/{}/messages:send",
             self.endpoint, self.project_id
         );
-        let payload = FcmWakeupPayload::wakeup(token, event_id);
+        let payload = FcmWakeupPayload::wakeup_with_expiry(token, event_id, expires_at, now);
         let body = match serde_json::to_vec(&payload) {
             Ok(b) => b,
             Err(_) => {
@@ -903,7 +961,14 @@ impl FcmDispatcher {
                 continue;
             };
 
-            let outcome = client.send_wakeup(&token, &published.event.id).await;
+            let outcome = client
+                .send_wakeup_with_expiry(
+                    &token,
+                    &published.event.id,
+                    Some(&published.event.expiry),
+                    now,
+                )
+                .await;
             let reason = match &outcome {
                 FcmSendOutcome::InvalidToken { reason, .. } => {
                     self.store.invalidate_fcm_token(device_id, &token, now);
