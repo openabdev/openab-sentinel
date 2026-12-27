@@ -21,6 +21,24 @@ struct DecisionOutcomeResponse: Codable, Equatable {
     }
 }
 
+/// Snapshot payload returned by `GET /api/v1/events?status=pending` along with optional
+/// server-authoritative cursor metadata headers (`#198`, matching Android PR #199).
+struct EventsSnapshot: Equatable {
+    let events: [GateEvent]
+    let latestCursor: Int64?
+    let instanceId: String?
+
+    init(
+        events: [GateEvent],
+        latestCursor: Int64? = nil,
+        instanceId: String? = nil
+    ) {
+        self.events = events
+        self.latestCursor = latestCursor
+        self.instanceId = instanceId
+    }
+}
+
 protocol GateDiscoveryAndDecisionClientProtocol {
     func discoverGate(endpointRaw: String) async throws -> WellKnownConfig
     /// Fetches pending gate events from `GET /api/v1/events?status=pending`.
@@ -31,6 +49,13 @@ protocol GateDiscoveryAndDecisionClientProtocol {
         bearerToken: String?,
         locale: String?
     ) async throws -> [GateEvent]
+    /// Fetches pending gate events together with optional `x-sentinel-latest-cursor` and
+    /// `x-sentinel-instance-id` response headers (`#198`).
+    func fetchPendingEventsSnapshot(
+        endpointRaw: String,
+        bearerToken: String?,
+        locale: String?
+    ) async throws -> EventsSnapshot
     /// Submits a signed decision to `POST /api/v1/decisions`.
     /// Note: The frozen server authenticates this endpoint via trusted-peer identity and the
     /// ECDSA-P256-SHA256 signature on `SignedDecisionRequest`. It does not read an
@@ -50,6 +75,19 @@ protocol GateDiscoveryAndDecisionClientProtocol {
 }
 
 extension GateDiscoveryAndDecisionClientProtocol {
+    func fetchPendingEventsSnapshot(
+        endpointRaw: String,
+        bearerToken: String?,
+        locale: String?
+    ) async throws -> EventsSnapshot {
+        let events = try await fetchPendingEvents(
+            endpointRaw: endpointRaw,
+            bearerToken: bearerToken,
+            locale: locale
+        )
+        return EventsSnapshot(events: events, latestCursor: nil, instanceId: nil)
+    }
+
     func getAutopilotStatus(
         endpointRaw: String,
         bearerToken: String? = nil
@@ -183,6 +221,27 @@ enum AutopilotCanonicalPayload {
 /// (including with injected `URLSession` instances via a per-task delegate), strip query/fragment/
 /// trailing slashes, and avoid leaking raw non-envelope error bodies.
 final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtocol {
+    static let latestCursorHeader = "x-sentinel-latest-cursor"
+    static let instanceIdHeader = "x-sentinel-instance-id"
+
+    static func parseLatestCursorHeader(_ raw: String?) -> Int64? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let value = Int64(trimmed),
+              value >= 0 else {
+            return nil
+        }
+        return value
+    }
+
+    static func parseInstanceIdHeader(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
     private let session: URLSession
     private let redirectDelegate = RejectRedirectsDelegate()
     private let decoder: JSONDecoder
@@ -233,11 +292,11 @@ final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtoc
         return try await perform(req, expectedStatusCodes: 200...200)
     }
 
-    func fetchPendingEvents(
+    func fetchPendingEventsSnapshot(
         endpointRaw: String,
         bearerToken: String? = nil,
         locale: String? = nil
-    ) async throws -> [GateEvent] {
+    ) async throws -> EventsSnapshot {
         let baseURL = try Self.validateBaseURL(endpointRaw)
         var components = URLComponents(
             url: baseURL.appendingPathComponent("api/v1/events"),
@@ -257,7 +316,33 @@ final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtoc
         if let bearerToken, !bearerToken.isEmpty {
             req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
         }
-        return try await perform(req, expectedStatusCodes: 200...200)
+        let (events, http): ([GateEvent], HTTPURLResponse) = try await performWithResponse(
+            req,
+            expectedStatusCodes: 200...200
+        )
+        let latestCursor = Self.parseLatestCursorHeader(
+            http.value(forHTTPHeaderField: Self.latestCursorHeader)
+        )
+        let instanceId = Self.parseInstanceIdHeader(
+            http.value(forHTTPHeaderField: Self.instanceIdHeader)
+        )
+        return EventsSnapshot(
+            events: events,
+            latestCursor: latestCursor,
+            instanceId: instanceId
+        )
+    }
+
+    func fetchPendingEvents(
+        endpointRaw: String,
+        bearerToken: String? = nil,
+        locale: String? = nil
+    ) async throws -> [GateEvent] {
+        try await fetchPendingEventsSnapshot(
+            endpointRaw: endpointRaw,
+            bearerToken: bearerToken,
+            locale: locale
+        ).events
     }
 
     /// Submits a signed decision to `POST /api/v1/decisions`.
@@ -307,11 +392,11 @@ final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtoc
         return try await perform(req, expectedStatusCodes: 200...200)
     }
 
-    private func perform<T: Decodable>(
+    private func performWithResponse<T: Decodable>(
         _ request: URLRequest,
         expectedStatusCodes: ClosedRange<Int>
-    ) async throws -> T {
-        let data = try await SentinelTransport.performRequest(
+    ) async throws -> (T, HTTPURLResponse) {
+        let (data, http) = try await SentinelTransport.performRequestWithResponse(
             request,
             session: session,
             delegate: redirectDelegate,
@@ -319,9 +404,20 @@ final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtoc
             decoder: decoder
         )
         do {
-            return try decoder.decode(T.self, from: data)
+            return (try decoder.decode(T.self, from: data), http)
         } catch {
             throw PairingError.invalidResponse(error.localizedDescription)
         }
+    }
+
+    private func perform<T: Decodable>(
+        _ request: URLRequest,
+        expectedStatusCodes: ClosedRange<Int>
+    ) async throws -> T {
+        let (value, _): (T, HTTPURLResponse) = try await performWithResponse(
+            request,
+            expectedStatusCodes: expectedStatusCodes
+        )
+        return value
     }
 }

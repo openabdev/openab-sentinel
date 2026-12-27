@@ -118,13 +118,13 @@ enum SentinelTransport {
         return .httpError(statusCode: statusCode, code: nil, message: fallback)
     }
 
-    static func performRequest(
+    static func performRequestWithResponse(
         _ request: URLRequest,
         session: URLSession,
         delegate: URLSessionTaskDelegate,
         expectedStatusCodes: ClosedRange<Int>,
         decoder: JSONDecoder = JSONDecoder()
-    ) async throws -> Data {
+    ) async throws -> (Data, HTTPURLResponse) {
         let data: Data
         let response: URLResponse
         do {
@@ -148,6 +148,23 @@ enum SentinelTransport {
             throw makeHTTPError(statusCode: http.statusCode, data: data, decoder: decoder)
         }
 
+        return (data, http)
+    }
+
+    static func performRequest(
+        _ request: URLRequest,
+        session: URLSession,
+        delegate: URLSessionTaskDelegate,
+        expectedStatusCodes: ClosedRange<Int>,
+        decoder: JSONDecoder = JSONDecoder()
+    ) async throws -> Data {
+        let (data, _) = try await performRequestWithResponse(
+            request,
+            session: session,
+            delegate: delegate,
+            expectedStatusCodes: expectedStatusCodes,
+            decoder: decoder
+        )
         return data
     }
 }

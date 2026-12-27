@@ -40,6 +40,19 @@ final class AppState: ObservableObject {
         static let pairedAt = "sentinel.paired_at"
         static let pendingRevoke = "sentinel.pending_revoke"
         static let pendingRevokeReason = "sentinel.pending_revoke_reason"
+        static let cursorState = "sentinel.cursor_state"
+    }
+
+    private struct PersistedCursorState: Codable, Equatable {
+        let endpoint: String
+        let lastCursor: Int64
+        let lastInstanceId: String?
+
+        enum CodingKeys: String, CodingKey {
+            case endpoint
+            case lastCursor = "last_cursor"
+            case lastInstanceId = "last_instance_id"
+        }
     }
 
     private struct RealProfileSnapshot {
@@ -1100,9 +1113,75 @@ final class AppState: ObservableObject {
         userDefaults.set(reason, forKey: DefaultsKeys.pendingRevokeReason)
     }
 
+    private func persistedCursorState(for endpointRaw: String) -> PersistedCursorState? {
+        let normalized = endpointRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty,
+              let data = userDefaults.data(forKey: DefaultsKeys.cursorState),
+              let state = try? JSONDecoder().decode(PersistedCursorState.self, from: data),
+              state.endpoint == normalized else {
+            return nil
+        }
+        return state
+    }
+
+    private func persistLiveCursorAdvance(
+        endpoint endpointRaw: String,
+        cursor: Int64
+    ) {
+        let normalized = endpointRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty, cursor > 0 else { return }
+        let existing = persistedCursorState(for: normalized)
+        guard cursor > (existing?.lastCursor ?? 0) else { return }
+        let updated = PersistedCursorState(
+            endpoint: normalized,
+            lastCursor: cursor,
+            lastInstanceId: existing?.lastInstanceId
+        )
+        if let data = try? JSONEncoder().encode(updated) {
+            userDefaults.set(data, forKey: DefaultsKeys.cursorState)
+        }
+    }
+
+    private func persistSnapshotCursorAndInstanceId(
+        endpoint endpointRaw: String,
+        cursor: Int64,
+        instanceId: String?
+    ) {
+        let normalized = endpointRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return }
+        let existing = persistedCursorState(for: normalized)
+        let normalizedCursor = max(0, cursor)
+        let normalizedInstanceId = LiveFeedState.normalizeInstanceId(instanceId)
+            ?? existing?.lastInstanceId
+        let updated = PersistedCursorState(
+            endpoint: normalized,
+            lastCursor: normalizedCursor,
+            lastInstanceId: normalizedInstanceId
+        )
+        if updated != existing,
+           let data = try? JSONEncoder().encode(updated) {
+            userDefaults.set(data, forKey: DefaultsKeys.cursorState)
+        }
+    }
+
+    private func clearPersistedCursorState() {
+        userDefaults.removeObject(forKey: DefaultsKeys.cursorState)
+    }
+
     private func clearPairingRecord() {
+        profileGeneration &+= 1
         disconnectEventFeed()
         clearPasskeyState()
+        clearPersistedCursorState()
+        liveFeedState.reset(
+            endpoint: "",
+            epoch: profileGeneration,
+            initialCursor: 0,
+            initialInstanceId: nil
+        )
+        events = []
+        retainedExpiredCards = []
+        selectedEventForDetail = nil
         userDefaults.removeObject(forKey: DefaultsKeys.pairedDeviceID)
         userDefaults.removeObject(forKey: DefaultsKeys.pairedRPID)
         userDefaults.removeObject(forKey: DefaultsKeys.pairedKeyID)
@@ -1558,7 +1637,13 @@ final class AppState: ObservableObject {
         disconnectEventFeed(stopMonitor: false)
         let capturedGeneration = profileGeneration
         if liveFeedState.activeEndpoint != trimmedEndpoint || liveFeedState.activeEpoch != capturedGeneration {
-            liveFeedState.reset(endpoint: trimmedEndpoint, epoch: capturedGeneration, initialCursor: 0)
+            let persisted = persistedCursorState(for: trimmedEndpoint)
+            liveFeedState.reset(
+                endpoint: trimmedEndpoint,
+                epoch: capturedGeneration,
+                initialCursor: persisted?.lastCursor ?? 0,
+                initialInstanceId: persisted?.lastInstanceId
+            )
             retainedExpiredCards = []
         }
 
@@ -1738,7 +1823,13 @@ final class AppState: ObservableObject {
     func mergeLiveEvents(_ incoming: [GateEvent], endpoint: String, epoch: UInt64) {
         guard !isDemoMode, epoch == profileGeneration else { return }
         if liveFeedState.activeEndpoint != endpoint || liveFeedState.activeEpoch != epoch {
-            liveFeedState.reset(endpoint: endpoint, epoch: epoch, initialCursor: 0)
+            let persisted = persistedCursorState(for: endpoint)
+            liveFeedState.reset(
+                endpoint: endpoint,
+                epoch: epoch,
+                initialCursor: persisted?.lastCursor ?? 0,
+                initialInstanceId: persisted?.lastInstanceId
+            )
             retainedExpiredCards = []
         }
         let accepted = liveFeedState.mergeEventsIfActive(
@@ -1747,6 +1838,10 @@ final class AppState: ObservableObject {
             isDemoMode: isDemoMode,
             incoming: incoming,
             onCursorAdvanced: { [weak self] cursor in
+                self?.persistLiveCursorAdvance(
+                    endpoint: endpoint,
+                    cursor: cursor
+                )
                 self?.eventSocket?.updateCursor(cursor)
             }
         )
@@ -1769,14 +1864,20 @@ final class AppState: ObservableObject {
 
         let capturedGeneration = profileGeneration
         if liveFeedState.activeEndpoint != trimmedEndpoint || liveFeedState.activeEpoch != capturedGeneration {
-            liveFeedState.reset(endpoint: trimmedEndpoint, epoch: capturedGeneration, initialCursor: 0)
+            let persisted = persistedCursorState(for: trimmedEndpoint)
+            liveFeedState.reset(
+                endpoint: trimmedEndpoint,
+                epoch: capturedGeneration,
+                initialCursor: persisted?.lastCursor ?? 0,
+                initialInstanceId: persisted?.lastInstanceId
+            )
             retainedExpiredCards = []
         }
         let snapshotStartSeq = liveFeedState.markSnapshotStart()
         let previousCursor = liveFeedState.highestCursor
         let bearerToken = passkeySession?.sessionToken
         do {
-            let fetched = try await gateClient.fetchPendingEvents(
+            let snapshot = try await gateClient.fetchPendingEventsSnapshot(
                 endpointRaw: trimmedEndpoint,
                 bearerToken: bearerToken,
                 locale: appLanguage.rawValue
@@ -1787,10 +1888,17 @@ final class AppState: ObservableObject {
                 endpoint: trimmedEndpoint,
                 epoch: capturedGeneration,
                 isDemoMode: isDemoMode,
-                snapshot: fetched,
+                snapshot: snapshot.events,
                 snapshotStartSeq: snapshotStartSeq,
                 previousCursor: previousCursor,
+                latestCursor: snapshot.latestCursor,
+                instanceId: snapshot.instanceId,
                 onCursorReset: { [weak self] cursor in
+                    self?.persistSnapshotCursorAndInstanceId(
+                        endpoint: trimmedEndpoint,
+                        cursor: cursor,
+                        instanceId: snapshot.instanceId
+                    )
                     self?.eventSocket?.setCursor(cursor)
                 },
                 onCursorRegressed: { [weak self] resetCursor in
