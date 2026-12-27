@@ -17,6 +17,13 @@ final class LiveNetworkPathMonitor: NetworkPathMonitoring {
     private var monitor: NWPathMonitor?
     private var lastStatus: NWPath.Status?
 
+    /// Returns `true` only when the network path transitions into `.satisfied`
+    /// from a previously observed non-satisfied status.
+    /// Suppresses the initial delivery (`previous == nil`) and duplicate `.satisfied` callbacks.
+    static func shouldNotifyPathSatisfied(previous: NWPath.Status?, current: NWPath.Status) -> Bool {
+        current == .satisfied && previous != nil && previous != .satisfied
+    }
+
     func start(onPathSatisfied: @escaping () -> Void) {
         cancel()
         let monitor = NWPathMonitor()
@@ -36,7 +43,7 @@ final class LiveNetworkPathMonitor: NetworkPathMonitoring {
             self.lastStatus = path.status
             self.lock.unlock()
 
-            if path.status == .satisfied, let previous, previous != .satisfied {
+            if Self.shouldNotifyPathSatisfied(previous: previous, current: path.status) {
                 onPathSatisfied()
             }
         }

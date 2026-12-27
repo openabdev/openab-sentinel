@@ -305,7 +305,24 @@ final class ConnectionStatusTests: XCTestCase {
             apnsTokenSyncState: .idle
         )
         XCTAssertEqual(exhausted.phase, .disconnected)
-        XCTAssertEqual(exhausted.lastError, "HTTP 502 Bad Gateway")
+        XCTAssertEqual(exhausted.lastError, "HTTP 502 Bad Gateway — Retrying automatically…")
+
+        let exhaustedNoDetail = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode: false,
+            isPaired: true,
+            keyPresent: true,
+            connectionMode: .websocket,
+            transportBoundToActiveEndpoint: true,
+            wsConnected: false,
+            wsConnecting: false,
+            wsHasConnectedInSession: false,
+            wsReconnectExhausted: true,
+            wsDisconnectDetail: nil,
+            apnsRegistrationState: .idle,
+            apnsTokenSyncState: .idle
+        )
+        XCTAssertEqual(exhaustedNoDetail.phase, .disconnected)
+        XCTAssertEqual(exhaustedNoDetail.lastError, "Connection failed — Retrying automatically…")
 
         let firstFailureStopped = ConnectionStatusFormatter.resolvePhase(
             isDemoMode: false,

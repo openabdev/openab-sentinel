@@ -335,6 +335,7 @@ final class EventFeedSocket {
             return
         }
         reconnectAttempt = 0
+        needsResyncOnOpen = true
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
         let previous = openSocketLocked()

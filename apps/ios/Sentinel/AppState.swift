@@ -446,6 +446,7 @@ final class AppState: ObservableObject {
     private let wsTransportFactory: () -> EventFeedTransport
     nonisolated private let networkPathMonitor: NetworkPathMonitoring
     private var isNetworkPathMonitorActive = false
+    private var networkPathMonitorGeneration: UInt64 = 0
 
     /// Profile-scoped pairing client: Demo Mode can ONLY ever obtain `DemoPairingClient`.
     var pairingClient: PairingClientProtocol {
@@ -1487,10 +1488,20 @@ final class AppState: ObservableObject {
 
     /// Connects the dedicated foreground WebSocket feed when paired, not in Demo Mode,
     /// and configured for `ConnectionMode.websocket`.
+    private var isPasskeyBlockedForFeed: Bool {
+        switch passkeyState {
+        case .expired, .credentialLost:
+            return true
+        default:
+            return false
+        }
+    }
+
     func connectEventFeedIfNeeded() {
         guard !isDemoMode,
               connectionMode == .websocket,
-              activePairedDeviceId != nil else {
+              activePairedDeviceId != nil,
+              !isPasskeyBlockedForFeed else {
             return
         }
         let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1634,18 +1645,22 @@ final class AppState: ObservableObject {
         guard !isNetworkPathMonitorActive,
               !isDemoMode,
               connectionMode == .websocket,
-              activePairedDeviceId != nil else {
+              activePairedDeviceId != nil,
+              !isPasskeyBlockedForFeed else {
             return
         }
         isNetworkPathMonitorActive = true
+        networkPathMonitorGeneration &+= 1
+        let capturedGeneration = networkPathMonitorGeneration
         networkPathMonitor.start { [weak self] in
             Task { @MainActor [weak self] in
-                self?.handleNetworkPathSatisfied()
+                self?.handleNetworkPathSatisfied(monitorGeneration: capturedGeneration)
             }
         }
     }
 
     private func stopNetworkPathMonitor() {
+        networkPathMonitorGeneration &+= 1
         guard isNetworkPathMonitorActive else { return }
         isNetworkPathMonitorActive = false
         networkPathMonitor.cancel()
@@ -1654,22 +1669,28 @@ final class AppState: ObservableObject {
     /// Invoked when `NWPathMonitor` transitions into `.satisfied`.
     /// Resets the reconnect budget and triggers an immediate reconnect when the
     /// foreground WebSocket is disconnected or exhausted.
-    func handleNetworkPathSatisfied() {
+    func handleNetworkPathSatisfied(monitorGeneration: UInt64? = nil) {
+        guard isNetworkPathMonitorActive else { return }
+        if let monitorGeneration, monitorGeneration != networkPathMonitorGeneration {
+            return
+        }
         guard !isDemoMode,
               connectionMode == .websocket,
               activePairedDeviceId != nil,
+              !isPasskeyBlockedForFeed,
               !wsConnected else {
             return
         }
         let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedEndpoint.isEmpty else { return }
 
-        if wsReconnectExhausted || eventSocket == nil || eventSocketEndpoint != trimmedEndpoint {
+        guard let existing = eventSocket, eventSocketEndpoint == trimmedEndpoint else {
             connectEventFeedIfNeeded()
             return
         }
+        wsReconnectExhausted = false
         wsConnecting = true
-        eventSocket?.resetReconnectBudgetAndReconnect()
+        existing.resetReconnectBudgetAndReconnect()
     }
 
     deinit {

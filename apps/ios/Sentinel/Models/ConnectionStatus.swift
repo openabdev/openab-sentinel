@@ -167,7 +167,8 @@ enum ConnectionStatusFormatter {
             let detail = wsDisconnectDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
             let cleanDetail = (detail?.isEmpty == false) ? detail : nil
             if wsReconnectExhausted {
-                return (.disconnected, cleanDetail ?? "Connection failed after retries")
+                let detailText = cleanDetail ?? "Connection failed"
+                return (.disconnected, "\(detailText) — Retrying automatically…")
             }
             if wsConnecting && wsHasConnectedInSession {
                 return (.reconnecting, cleanDetail)
