@@ -135,7 +135,6 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
     private lateinit var statusChip: LinearLayout
-    private lateinit var settingsButton: Button
     private lateinit var webView: WebView
 
     private fun currentIsDark(): Boolean =

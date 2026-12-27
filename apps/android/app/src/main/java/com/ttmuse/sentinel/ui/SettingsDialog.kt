@@ -955,6 +955,8 @@ object SettingsDialog {
             options = BiometricPolicy.entries,
             initialSelection = store.biometricPolicy,
             labelOf = { "${AppLocalizer.biometricName(lctx, it)}\n${AppLocalizer.biometricDescription(lctx, it)}" },
+            palette = currentPalette,
+            primaryTextViews = primaryTextViews,
             textSizeSp = 12f
         ) { policy ->
             store.biometricPolicy = policy
@@ -964,7 +966,7 @@ object SettingsDialog {
         root.addView(bioGroup)
 
         root.addView(spacer(context, gap))
-        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_theme)))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_theme), currentPalette).also { sectionTitleViews.add(it) })
         val themeGroup = buildSingleChoiceRadioGroup(
             context = context,
             options = ThemeID.entries,
@@ -1427,10 +1429,9 @@ object SettingsDialog {
                 }
             }
             dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setTextColor(currentPalette.primary)
-            val titleId = context.resources.getIdentifier("alertTitle", "id", "androidx.appcompat")
-            if (titleId != 0) {
-                dialog.findViewById<TextView>(titleId)?.setTextColor(currentPalette.textPrimary)
-            }
+            val titleView = dialog.findViewById<TextView>(androidx.appcompat.R.id.alertTitle)
+                ?: dialog.findViewById<TextView>(android.R.id.title)
+            titleView?.setTextColor(currentPalette.textPrimary)
             renderProfileState(handle.state)
         }
 
