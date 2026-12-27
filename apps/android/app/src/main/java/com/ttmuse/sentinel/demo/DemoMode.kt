@@ -501,6 +501,10 @@ class DemoSession(
         return req
     }
 
+    fun clearHistory() {
+        _decisions.clear()
+    }
+
     fun clear() {
         _events.clear()
         _decisions.clear()

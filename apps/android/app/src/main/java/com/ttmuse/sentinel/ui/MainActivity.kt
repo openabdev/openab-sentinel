@@ -18,9 +18,14 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -128,14 +133,31 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     private lateinit var rootLayout: LinearLayout
     private lateinit var topBarLayout: LinearLayout
-    private lateinit var titleText: TextView
-    private lateinit var settingsButton: Button
     private lateinit var demoBanner: TextView
     private lateinit var keyLostBanner: TextView
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
     private lateinit var statusChip: LinearLayout
+    private lateinit var topBarTitle: TextView
+    private lateinit var hamburgerButton: ImageButton
+    private lateinit var clearHistoryButton: Button
     private lateinit var webView: WebView
+    private lateinit var historyContainer: ScrollView
+    private lateinit var historyList: LinearLayout
+    private lateinit var drawerBackdrop: View
+    private lateinit var drawerPanel: LinearLayout
+    private lateinit var drawerHeaderTitle: TextView
+    private lateinit var drawerHeaderSubtitle: TextView
+    private lateinit var drawerThemeSubtitle: TextView
+    private lateinit var drawerExitDemoDivider: View
+    private lateinit var drawerExitDemoRow: LinearLayout
+    private val drawerRowViews = mutableMapOf<DrawerMenuEntry, LinearLayout>()
+    private val drawerRowIcons = mutableMapOf<DrawerMenuEntry, ImageView>()
+    private val drawerRowLabels = mutableMapOf<DrawerMenuEntry, TextView>()
+    private val drawerRowIndicators = mutableMapOf<DrawerMenuEntry, View>()
+    private val drawerState = DrawerNavigationState()
+    private val liveDecisionHistory = mutableListOf<SignedDecisionRequest>()
+    private val liveSimulatedEvents = mutableListOf<GateEvent>()
 
     private fun currentIsDark(): Boolean =
         store.appearanceMode.isDark(AppearanceMode.isSystemDark(this))
@@ -193,6 +215,21 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         requestNotificationPermissionIfNeeded()
         buildLayout()
         applyActiveTheme()
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                val previousDestination = drawerState.selectedDestination
+                if (drawerState.handleBackPress()) {
+                    applyDrawerUiState(animate = true)
+                    if (drawerState.selectedDestination != previousDestination) {
+                        applyDestinationUiState()
+                    }
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                    isEnabled = true
+                }
+            }
+        })
         configureWebView()
         refreshMode()
     }
@@ -212,7 +249,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         val palette = currentPalette()
         rootLayout.setBackgroundColor(palette.appBackground)
         topBarLayout.setBackgroundColor(palette.surfaceBackground)
-        titleText.setTextColor(palette.titleText)
+        topBarTitle.setTextColor(palette.titleText)
+        hamburgerButton.setColorFilter(palette.titleText)
         statusLabel.setTextColor(palette.textPrimary)
         statusChip.background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
@@ -220,8 +258,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             setColor(palette.appBackground)
             setStroke((1 * density).toInt().coerceAtLeast(1), palette.surfaceBorder)
         }
-        settingsButton.setTextColor(palette.primary)
-        settingsButton.background = GradientDrawable().apply {
+        clearHistoryButton.setTextColor(palette.primary)
+        clearHistoryButton.background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = 10f * density
             setColor(palette.selectedSurface)
@@ -395,10 +433,20 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private fun buildLayout() {
         val density = resources.displayMetrics.density
         val pad = (12 * density).toInt()
+        val touchSize = (44 * density).toInt()
+        val drawerWidth = (260 * density).toInt()
+
+        val outerRoot = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0F1115"))
+        }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(currentPalette().appBackground)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
         }
         rootLayout = root
 
@@ -406,21 +454,41 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(currentPalette().surfaceBackground)
-            setPadding(pad, pad / 2, pad, pad / 2)
+            setPadding((4 * density).toInt(), pad / 2, pad, pad / 2)
         }
         topBarLayout = topBar
+
+        hamburgerButton = ImageButton(this).apply {
+            setImageResource(R.drawable.ic_drawer_menu)
+            setColorFilter(Color.WHITE)
+            background = null
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            val iconPad = (10 * density).toInt()
+            setPadding(iconPad, iconPad, iconPad, iconPad)
+            contentDescription = lctx().getString(R.string.action_menu)
+            layoutParams = LinearLayout.LayoutParams(touchSize, touchSize).apply {
+                marginEnd = (4 * density).toInt()
+            }
+            setOnClickListener {
+                drawerState.openDrawer()
+                applyDrawerUiState(animate = true)
+            }
+        }
+        topBar.addView(hamburgerButton)
 
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        titleText = TextView(this).apply {
-            text = getString(R.string.app_name)
+        topBarTitle = TextView(this).apply {
+            text = lctx().getString(R.string.app_name)
             textSize = 18f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(currentPalette().titleText)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
         }
-        titleCol.addView(titleText)
+        titleCol.addView(topBarTitle)
         val dotSize = (8 * density).toInt()
         statusChip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -470,14 +538,15 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         titleCol.addView(statusChip, chipParams)
         topBar.addView(titleCol)
 
-        settingsButton = Button(this).apply {
-            text = lctx().getString(R.string.settings_title)
+        clearHistoryButton = Button(this).apply {
+            text = lctx().getString(R.string.action_clear)
             textSize = 12f
             isAllCaps = false
             setPadding((14 * density).toInt(), (6 * density).toInt(), (14 * density).toInt(), (6 * density).toInt())
-            setOnClickListener { openSettings() }
+            visibility = View.GONE
+            setOnClickListener { clearDecisionHistory() }
         }
-        topBar.addView(settingsButton)
+        topBar.addView(clearHistoryButton)
         root.addView(topBar)
 
         demoBanner = TextView(this).apply {
@@ -504,25 +573,542 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         }
         root.addView(keyLostBanner)
 
-        webView = WebView(this).apply {
+        val contentContainer = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
                 1f
             )
+        }
+
+        webView = WebView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
             setBackgroundColor(Color.parseColor("#0F1115"))
         }
-        root.addView(webView)
+        contentContainer.addView(webView)
 
-        ViewCompat.setOnApplyWindowInsetsListener(root) { v, windowInsets ->
+        historyList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad * 2)
+        }
+        historyContainer = ScrollView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.parseColor("#0F1115"))
+            visibility = View.GONE
+            addView(historyList)
+        }
+        contentContainer.addView(historyContainer)
+        root.addView(contentContainer)
+        outerRoot.addView(root)
+
+        // Slide-over drawer backdrop & panel matching iOS RootView.swift (#326).
+        drawerBackdrop = View(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.argb(115, 0, 0, 0))
+            visibility = View.GONE
+            alpha = 0f
+            isClickable = true
+            isFocusable = true
+            contentDescription = lctx().getString(R.string.action_close_menu)
+            setOnClickListener {
+                drawerState.closeDrawer()
+                applyDrawerUiState(animate = true)
+            }
+        }
+        outerRoot.addView(drawerBackdrop)
+
+        drawerPanel = buildDrawerPanel(drawerWidth, density)
+        outerRoot.addView(drawerPanel)
+
+        ViewCompat.setOnApplyWindowInsetsListener(outerRoot) { v, windowInsets ->
             val insets = windowInsets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
             v.setPadding(insets.left, insets.top, insets.right, insets.bottom)
             windowInsets
         }
-        setContentView(root)
-        ViewCompat.requestApplyInsets(root)
+        setContentView(outerRoot)
+        ViewCompat.requestApplyInsets(outerRoot)
+        refreshDrawerLabels()
+        applyDestinationUiState()
+        applyDrawerUiState(animate = false)
+    }
+
+    private fun buildDrawerPanel(drawerWidth: Int, density: Float): LinearLayout {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                drawerWidth,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.START
+            )
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#161922"))
+            }
+            elevation = 16f * density
+            visibility = View.GONE
+            translationX = -drawerWidth.toFloat()
+            isClickable = true
+            isFocusable = true
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                (20 * density).toInt(),
+                (20 * density).toInt(),
+                (20 * density).toInt(),
+                (16 * density).toInt()
+            )
+        }
+        drawerHeaderTitle = TextView(this).apply {
+            textSize = 22f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+        }
+        drawerHeaderSubtitle = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#9CA3AF"))
+            setPadding(0, (4 * density).toInt(), 0, 0)
+        }
+        header.addView(drawerHeaderTitle)
+        header.addView(drawerHeaderSubtitle)
+        panel.addView(header)
+
+        panel.addView(makeDrawerDivider(density, horizontalMarginDp = 0))
+
+        // Group 1: Cards / History / Settings (exact iOS order)
+        val navGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val groupPad = (12 * density).toInt()
+            setPadding(groupPad, groupPad, groupPad, groupPad)
+        }
+        navGroup.addView(buildDrawerRow(DrawerMenuEntry.CARDS, R.drawable.ic_drawer_cards, density))
+        navGroup.addView(buildDrawerRow(DrawerMenuEntry.HISTORY, R.drawable.ic_drawer_history, density))
+        navGroup.addView(buildDrawerRow(DrawerMenuEntry.SETTINGS, R.drawable.ic_drawer_settings, density))
+        panel.addView(navGroup)
+
+        panel.addView(makeDrawerDivider(density, horizontalMarginDp = 12))
+
+        // Group 2: Simulate Event / Theme (exact iOS order)
+        val actionGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val groupPad = (12 * density).toInt()
+            setPadding(groupPad, groupPad, groupPad, groupPad)
+        }
+        actionGroup.addView(buildDrawerRow(DrawerMenuEntry.SIMULATE_EVENT, R.drawable.ic_drawer_simulate, density))
+        actionGroup.addView(buildDrawerRow(DrawerMenuEntry.THEME, R.drawable.ic_drawer_theme, density, includeThemeSubtitle = true))
+
+        drawerExitDemoDivider = makeDrawerDivider(density, horizontalMarginDp = 0).apply {
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (1 * density).toInt().coerceAtLeast(1)
+            ).apply {
+                topMargin = (8 * density).toInt()
+                bottomMargin = (8 * density).toInt()
+            }
+            layoutParams = lp
+        }
+        actionGroup.addView(drawerExitDemoDivider)
+
+        drawerExitDemoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val hPad = (14 * density).toInt()
+            val vPad = (12 * density).toInt()
+            setPadding(hPad, vPad, hPad, vPad)
+            isClickable = true
+            isFocusable = true
+            contentDescription = "drawerItem_exitDemo"
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_drawer_exit)
+                setColorFilter(Color.parseColor("#F59E0B"))
+                layoutParams = LinearLayout.LayoutParams((22 * density).toInt(), (22 * density).toInt()).apply {
+                    marginEnd = (12 * density).toInt()
+                }
+            })
+            val label = TextView(this@MainActivity).apply {
+                tag = "drawer_exit_label"
+                textSize = 15f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor("#F59E0B"))
+            }
+            addView(label)
+            setOnClickListener {
+                drawerState.closeDrawer()
+                applyDrawerUiState(animate = true)
+                store.demoModeEnabled = false
+                refreshMode()
+            }
+        }
+        actionGroup.addView(drawerExitDemoRow)
+
+        panel.addView(actionGroup)
+        return panel
+    }
+
+    private fun makeDrawerDivider(density: Float, horizontalMarginDp: Int): View = View(this).apply {
+        setBackgroundColor(Color.parseColor("#2A3140"))
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            (1 * density).toInt().coerceAtLeast(1)
+        ).apply {
+            val h = (horizontalMarginDp * density).toInt()
+            marginStart = h
+            marginEnd = h
+        }
+    }
+
+    private fun buildDrawerRow(
+        entry: DrawerMenuEntry,
+        iconRes: Int,
+        density: Float,
+        includeThemeSubtitle: Boolean = false
+    ): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val hPad = (14 * density).toInt()
+            val vPad = (12 * density).toInt()
+            setPadding(hPad, vPad, hPad, vPad)
+            isClickable = true
+            isFocusable = true
+            contentDescription = entry.accessibilityId
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = (4 * density).toInt()
+            }
+            setOnClickListener { onDrawerEntrySelected(entry) }
+        }
+
+        val icon = ImageView(this).apply {
+            setImageResource(iconRes)
+            setColorFilter(Color.parseColor("#E5E7EB"))
+            layoutParams = LinearLayout.LayoutParams((22 * density).toInt(), (22 * density).toInt()).apply {
+                marginEnd = (12 * density).toInt()
+            }
+        }
+        row.addView(icon)
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val label = TextView(this).apply {
+            textSize = 15f
+            setTextColor(Color.parseColor("#F3F4F6"))
+        }
+        textCol.addView(label)
+
+        if (includeThemeSubtitle) {
+            drawerThemeSubtitle = TextView(this).apply {
+                textSize = 11f
+                setTextColor(Color.parseColor("#9CA3AF"))
+            }
+            textCol.addView(drawerThemeSubtitle)
+        }
+        row.addView(textCol)
+
+        if (includeThemeSubtitle) {
+            val swapIcon = ImageView(this).apply {
+                setImageResource(R.drawable.ic_drawer_swap)
+                setColorFilter(Color.parseColor("#9CA3AF"))
+                layoutParams = LinearLayout.LayoutParams((16 * density).toInt(), (16 * density).toInt())
+            }
+            row.addView(swapIcon)
+        } else if (entry == DrawerMenuEntry.CARDS || entry == DrawerMenuEntry.HISTORY) {
+            val indicator = View(this).apply {
+                val dot = (6 * density).toInt()
+                layoutParams = LinearLayout.LayoutParams(dot, dot)
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#3B82F6"))
+                }
+                visibility = View.INVISIBLE
+            }
+            row.addView(indicator)
+            drawerRowIndicators[entry] = indicator
+        }
+
+        drawerRowViews[entry] = row
+        drawerRowIcons[entry] = icon
+        drawerRowLabels[entry] = label
+        return row
+    }
+
+    private fun onDrawerEntrySelected(entry: DrawerMenuEntry) {
+        val action = drawerState.select(entry)
+        applyDrawerUiState(animate = true)
+        when (action) {
+            DrawerAction.SHOW_CARDS -> applyDestinationUiState()
+            DrawerAction.SHOW_HISTORY -> applyDestinationUiState()
+            DrawerAction.OPEN_SETTINGS -> openSettings()
+            DrawerAction.SIMULATE_EVENT -> {
+                applyDestinationUiState()
+                simulateEventFromDrawer()
+            }
+            DrawerAction.TOGGLE_THEME -> {
+                val nextTheme = DrawerNavigationState.nextDrawerTheme(store.themeId)
+                store.themeId = nextTheme
+                refreshDrawerLabels()
+                pushStateToWebView()
+                Toast.makeText(
+                    this,
+                    lctx().getString(R.string.toast_theme_updated, AppLocalizer.themeLabel(lctx(), nextTheme)),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    private fun simulateEventFromDrawer() {
+        val event = demoEventGenerator.nextEvent()
+        if (store.demoModeEnabled) {
+            demoSession.addEvent(event)
+            DemoNotifier.vibrate(this, event.risk)
+        } else {
+            liveSimulatedEvents.add(0, event)
+        }
+        pushStateToWebView()
+        Toast.makeText(
+            this,
+            lctx().getString(R.string.toast_simulated_event, event.id),
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun applyDrawerUiState(animate: Boolean) {
+        refreshDrawerSelectionStyles()
+        val width = drawerPanel.layoutParams.width.toFloat().takeIf { it > 0f } ?: (260f * resources.displayMetrics.density)
+        if (drawerState.isDrawerOpen) {
+            drawerBackdrop.visibility = View.VISIBLE
+            drawerPanel.visibility = View.VISIBLE
+            if (animate) {
+                drawerBackdrop.animate().alpha(1f).setDuration(180L).start()
+                drawerPanel.animate().translationX(0f).setDuration(200L).start()
+            } else {
+                drawerBackdrop.alpha = 1f
+                drawerPanel.translationX = 0f
+            }
+        } else {
+            if (animate) {
+                drawerBackdrop.animate().alpha(0f).setDuration(160L).withEndAction {
+                    if (!drawerState.isDrawerOpen) drawerBackdrop.visibility = View.GONE
+                }.start()
+                drawerPanel.animate().translationX(-width).setDuration(180L).withEndAction {
+                    if (!drawerState.isDrawerOpen) drawerPanel.visibility = View.GONE
+                }.start()
+            } else {
+                drawerBackdrop.alpha = 0f
+                drawerBackdrop.visibility = View.GONE
+                drawerPanel.translationX = -width
+                drawerPanel.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun refreshDrawerSelectionStyles() {
+        val density = resources.displayMetrics.density
+        val activeColor = Color.parseColor("#60A5FA")
+        val inactiveText = Color.parseColor("#F3F4F6")
+        val inactiveIcon = Color.parseColor("#D1D5DB")
+        for (entry in DrawerMenuEntry.orderedEntries) {
+            val isSelected = when (entry) {
+                DrawerMenuEntry.CARDS -> drawerState.selectedDestination == DrawerDestination.CARDS
+                DrawerMenuEntry.HISTORY -> drawerState.selectedDestination == DrawerDestination.HISTORY
+                else -> false
+            }
+            drawerRowViews[entry]?.background = if (isSelected) {
+                GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 10f * density
+                    setColor(Color.argb(36, 59, 130, 246))
+                }
+            } else {
+                null
+            }
+            drawerRowLabels[entry]?.apply {
+                setTextColor(if (isSelected) activeColor else inactiveText)
+                typeface = if (isSelected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            }
+            drawerRowIcons[entry]?.setColorFilter(if (isSelected) activeColor else inactiveIcon)
+            drawerRowIndicators[entry]?.visibility = if (isSelected) View.VISIBLE else View.INVISIBLE
+        }
+    }
+
+    private fun refreshDrawerLabels() {
+        val ctx = lctx()
+        hamburgerButton.contentDescription = ctx.getString(R.string.action_menu)
+        drawerBackdrop.contentDescription = ctx.getString(R.string.action_close_menu)
+        clearHistoryButton.text = ctx.getString(R.string.action_clear)
+
+        val isDemo = store.demoModeEnabled
+        drawerHeaderTitle.text = if (isDemo) "Demo" else ctx.getString(R.string.app_name)
+        drawerHeaderTitle.setTextColor(if (isDemo) Color.parseColor("#F59E0B") else Color.WHITE)
+        drawerHeaderSubtitle.text = ctx.getString(if (isDemo) R.string.drawer_subtitle_demo else R.string.drawer_subtitle_live)
+        drawerHeaderSubtitle.setTextColor(if (isDemo) Color.parseColor("#FBBF24") else Color.parseColor("#9CA3AF"))
+
+        drawerRowLabels[DrawerMenuEntry.CARDS]?.text = ctx.getString(R.string.nav_cards)
+        drawerRowLabels[DrawerMenuEntry.HISTORY]?.text = ctx.getString(R.string.nav_history)
+        drawerRowLabels[DrawerMenuEntry.SETTINGS]?.text = ctx.getString(R.string.nav_settings)
+        drawerRowLabels[DrawerMenuEntry.SIMULATE_EVENT]?.text = ctx.getString(R.string.drawer_simulate_event)
+        drawerRowLabels[DrawerMenuEntry.THEME]?.text = ctx.getString(R.string.drawer_theme)
+        drawerThemeSubtitle.text = AppLocalizer.themeLabel(ctx, store.themeId)
+
+        drawerExitDemoDivider.visibility = if (isDemo) View.VISIBLE else View.GONE
+        drawerExitDemoRow.visibility = if (isDemo) View.VISIBLE else View.GONE
+        drawerExitDemoRow.findViewWithTag<TextView>("drawer_exit_label")?.text = ctx.getString(R.string.drawer_exit_demo)
+
+        refreshDrawerSelectionStyles()
+    }
+
+    private fun applyDestinationUiState() {
+        val ctx = lctx()
+        val isHistory = drawerState.selectedDestination == DrawerDestination.HISTORY
+        webView.visibility = if (isHistory) View.GONE else View.VISIBLE
+        historyContainer.visibility = if (isHistory) View.VISIBLE else View.GONE
+        topBarTitle.text = if (isHistory) {
+            ctx.getString(if (store.demoModeEnabled) R.string.nav_title_history_demo else R.string.nav_title_history)
+        } else {
+            ctx.getString(R.string.app_name)
+        }
+        if (isHistory) {
+            renderDecisionHistory()
+        } else {
+            clearHistoryButton.visibility = View.GONE
+        }
+        refreshDrawerSelectionStyles()
+    }
+
+    private fun currentHistoryItems(): List<SignedDecisionRequest> =
+        if (store.demoModeEnabled) demoSession.recordedDecisions.reversed() else liveDecisionHistory.toList()
+
+    private fun clearDecisionHistory() {
+        val ctx = lctx()
+        if (store.demoModeEnabled) {
+            demoSession.clearHistory()
+            Toast.makeText(this, ctx.getString(R.string.history_cleared_demo), Toast.LENGTH_SHORT).show()
+        } else {
+            liveDecisionHistory.clear()
+            Toast.makeText(this, ctx.getString(R.string.history_cleared_live), Toast.LENGTH_SHORT).show()
+        }
+        renderDecisionHistory()
+    }
+
+    private fun renderDecisionHistory() {
+        val ctx = lctx()
+        val density = resources.displayMetrics.density
+        val items = currentHistoryItems()
+        clearHistoryButton.visibility = if (items.isNotEmpty()) View.VISIBLE else View.GONE
+        historyList.removeAllViews()
+
+        if (items.isEmpty()) {
+            val emptyBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding((24 * density).toInt(), (48 * density).toInt(), (24 * density).toInt(), (48 * density).toInt())
+                addView(TextView(this@MainActivity).apply {
+                    text = ctx.getString(R.string.history_empty_title)
+                    textSize = 18f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                    gravity = Gravity.CENTER
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = ctx.getString(R.string.history_empty_desc)
+                    textSize = 13f
+                    setTextColor(Color.parseColor("#9CA3AF"))
+                    gravity = Gravity.CENTER
+                    setPadding(0, (8 * density).toInt(), 0, 0)
+                })
+            }
+            historyList.addView(emptyBox)
+            return
+        }
+
+        historyList.addView(TextView(this).apply {
+            text = ctx.getString(if (store.demoModeEnabled) R.string.history_section_demo else R.string.history_section_live)
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(if (store.demoModeEnabled) Color.parseColor("#F59E0B") else Color.parseColor("#9CA3AF"))
+            setPadding((4 * density).toInt(), 0, 0, (10 * density).toInt())
+        })
+
+        for (item in items) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                val p = (14 * density).toInt()
+                setPadding(p, p, p, p)
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 12f * density
+                    setColor(Color.parseColor("#161922"))
+                    setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#2A3140"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = (10 * density).toInt()
+                }
+            }
+            val topRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val isApprove = item.decision == DecisionKind.APPROVE
+            topRow.addView(TextView(this).apply {
+                text = ctx.getString(if (isApprove) R.string.history_approve else R.string.history_deny)
+                textSize = 15f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor(if (isApprove) "#22C55E" else "#EF4444"))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            topRow.addView(TextView(this).apply {
+                text = item.eventId
+                textSize = 11f
+                typeface = Typeface.MONOSPACE
+                setTextColor(Color.parseColor("#9CA3AF"))
+            })
+            card.addView(topRow)
+
+            val authLabel = ctx.getString(
+                if (item.ownerPresenceVerified) R.string.history_auth_biometric else R.string.history_auth_direct
+            )
+            card.addView(TextView(this).apply {
+                text = ctx.getString(R.string.history_auth_method, authLabel)
+                textSize = 12f
+                setTextColor(Color.parseColor("#D1D5DB"))
+                setPadding(0, (6 * density).toInt(), 0, 0)
+            })
+            card.addView(TextView(this).apply {
+                text = ctx.getString(R.string.history_time, item.signedAt)
+                textSize = 12f
+                setTextColor(Color.parseColor("#9CA3AF"))
+                setPadding(0, (2 * density).toInt(), 0, 0)
+            })
+            card.addView(TextView(this).apply {
+                text = ctx.getString(R.string.history_signature, item.signatureDerB64.take(48))
+                textSize = 11f
+                typeface = Typeface.MONOSPACE
+                setTextColor(Color.parseColor("#F59E0B"))
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(0, (4 * density).toInt(), 0, 0)
+            })
+            historyList.addView(card)
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -572,8 +1158,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         webViewReady = false
         currentWebViewUrl = WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL
 
+        refreshDrawerLabels()
+        applyDestinationUiState()
         if (store.demoModeEnabled) {
             liveFeedState.resetFor(null)
+            liveSimulatedEvents.clear()
             if (demoSession.pendingEvents.isEmpty()) {
                 demoSession.reset()
             }
@@ -835,10 +1424,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     private fun currentEvents(): List<GateEvent> =
-        if (store.demoModeEnabled) demoSession.pendingEvents else liveFeedState.currentEvents
+        if (store.demoModeEnabled) demoSession.pendingEvents else (liveSimulatedEvents + liveFeedState.currentEvents)
 
     private fun currentDisplayEvents(): List<GateEvent> =
-        if (store.demoModeEnabled) demoSession.pendingEvents else liveFeedState.displayEvents
+        if (store.demoModeEnabled) demoSession.pendingEvents else (liveSimulatedEvents + liveFeedState.displayEvents)
 
     private fun pruneExpiredEventsIfNeeded(): Boolean {
         if (store.demoModeEnabled) return false
@@ -875,9 +1464,18 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         }
     }
 
+    private fun isLocalSimulatedEvent(eventId: String): Boolean =
+        !store.demoModeEnabled && liveSimulatedEvents.any { it.id == eventId }
+
     private fun discardExpiredLocally(eventId: String, fallbackEvent: GateEvent? = null, showToast: Boolean = true) {
-        if (!store.demoModeEnabled) {
-            liveFeedState.discardExpiredEvent(eventId, fallbackEvent = fallbackEvent)
+        val target = DrawerNavigationState.discardExpiredEvent(
+            eventId = eventId,
+            isDemoMode = store.demoModeEnabled,
+            liveSimulatedEvents = liveSimulatedEvents,
+            liveFeedState = liveFeedState,
+            fallbackEvent = fallbackEvent
+        )
+        if (target == ExpiredDiscardTarget.LIVE) {
             ApprovalNotifier.cancelNotification(this, eventId)
         }
         pushStateToWebView()
@@ -1063,7 +1661,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             if (ExpiryPolicy.checkAuthoritativePending(
                     eventId = event.id,
                     pendingEvents = currentEvents(),
-                    isKnownExpired = !store.demoModeEnabled && liveFeedState.isKnownExpired(event.id)
+                    isKnownExpired = !store.demoModeEnabled && !isLocalSimulatedEvent(event.id) && liveFeedState.isKnownExpired(event.id)
                 ) == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED
             ) {
                 discardExpiredLocally(event.id, fallbackEvent = event)
@@ -1087,7 +1685,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             EventDetailDialog.show(
                 context = this,
                 event = event,
-                isDemo = store.demoModeEnabled,
+                isDemo = store.demoModeEnabled || isLocalSimulatedEvent(event.id),
                 language = store.appLanguage,
                 palette = currentPalette(),
                 isDark = currentIsDark(),
@@ -1142,6 +1740,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                         decision = decision,
                         ownerPresenceVerified = ownerPresenceVerified
                     )
+                    if (drawerState.selectedDestination == DrawerDestination.HISTORY) {
+                        renderDecisionHistory()
+                    }
                     pushStateToWebView()
                     val msgRes = if (decision == DecisionKind.APPROVE) R.string.toast_demo_approved else R.string.toast_demo_denied
                     Toast.makeText(this@MainActivity, lctx().getString(msgRes), Toast.LENGTH_SHORT).show()
@@ -1158,6 +1759,16 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         decision: DecisionKind,
         ownerPresenceVerified: Boolean
     ) {
+        if (!store.demoModeEnabled && isLocalSimulatedEvent(event.id)) {
+            liveSimulatedEvents.removeAll { it.id == event.id }
+            if (drawerState.selectedDestination == DrawerDestination.HISTORY) {
+                renderDecisionHistory()
+            }
+            pushStateToWebView()
+            val msgRes = if (decision == DecisionKind.APPROVE) R.string.toast_demo_approved else R.string.toast_demo_denied
+            Toast.makeText(this@MainActivity, lctx().getString(msgRes), Toast.LENGTH_SHORT).show()
+            return
+        }
         val profile = store.getActiveProfile()
         if (profile == null || !profile.isPaired) {
             pushStateToWebView()
@@ -1199,8 +1810,12 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             withContext(Dispatchers.IO) {
                 activeGate.submitDecision(profile.endpoint, req)
             }
+            liveDecisionHistory.add(0, req)
             liveFeedState.removeEvent(event.id)
             ApprovalNotifier.cancelNotification(this@MainActivity, event.id)
+            if (drawerState.selectedDestination == DrawerDestination.HISTORY) {
+                renderDecisionHistory()
+            }
             pushStateToWebView()
             val decisionLabel = lctx().getString(
                 if (decision == DecisionKind.APPROVE) {
@@ -1225,6 +1840,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             if (ExpiryPolicy.isExpiredHttpError(e)) {
                 liveFeedState.discardExpiredEvent(event.id, fallbackEvent = event)
                 ApprovalNotifier.cancelNotification(this@MainActivity, event.id)
+                if (drawerState.selectedDestination == DrawerDestination.HISTORY) {
+                    renderDecisionHistory()
+                }
                 pushStateToWebView()
                 ensureExpiryTicker()
                 Toast.makeText(this@MainActivity, lctx().getString(R.string.detail_expired_banner), Toast.LENGTH_LONG).show()
@@ -1274,6 +1892,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     override fun onThemeChanged(theme: ThemeID) {
+        refreshDrawerLabels()
         pushStateToWebView()
     }
 
@@ -1310,7 +1929,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     override fun onLanguageChanged(language: AppLanguage) {
         val ctx = AppLocalizer.contextFor(this, language)
-        settingsButton.text = ctx.getString(R.string.settings_title)
+        refreshDrawerLabels()
+        applyDestinationUiState()
         demoBanner.text = ctx.getString(R.string.demo_banner)
         keyLostBanner.text = ctx.getString(R.string.key_lost_banner)
         if (store.demoModeEnabled) {

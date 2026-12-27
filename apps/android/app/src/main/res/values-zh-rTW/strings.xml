@@ -145,4 +145,36 @@
     <string name="autopilot_status_unauthorized">未授權（HTTP 401/403）</string>
     <string name="autopilot_status_not_configured">控制端未設定（HTTP 503）</string>
     <string name="autopilot_status_network_error">網路或伺服器錯誤</string>
+
+    <!-- Drawer navigation (#326) -->
+    <string name="action_menu">選單</string>
+    <string name="action_close_menu">關閉選單</string>
+    <string name="action_clear">清除</string>
+    <string name="nav_cards">卡片</string>
+    <string name="nav_history">紀錄</string>
+    <string name="nav_settings">設定</string>
+    <string name="nav_title_history">決定紀錄</string>
+    <string name="nav_title_history_demo">Demo · 決定紀錄</string>
+    <string name="drawer_subtitle_live">Gate 客戶端</string>
+    <string name="drawer_subtitle_demo">離線 Demo 模式</string>
+    <string name="drawer_simulate_event">模擬事件</string>
+    <string name="drawer_theme">主題</string>
+    <string name="drawer_exit_demo">離開 Demo</string>
+    <string name="toast_simulated_event">已新增模擬事件：%1$s</string>
+    <string name="toast_theme_updated">主題：%1$s</string>
+
+    <!-- Decision history (#326) -->
+    <string name="history_empty_title">尚無決定紀錄</string>
+    <string name="history_empty_desc">在卡片頁核准或駁回的決定會記錄於此。</string>
+    <string name="history_section_demo">DEMO — 本機決定紀錄（絕不傳送）</string>
+    <string name="history_section_live">本機已簽署決定</string>
+    <string name="history_approve">准 (approve)</string>
+    <string name="history_deny">駁 (deny)</string>
+    <string name="history_auth_biometric">已通過生物辨識</string>
+    <string name="history_auth_direct">直接簽署</string>
+    <string name="history_auth_method">驗證方式：%1$s</string>
+    <string name="history_time">時間：%1$s</string>
+    <string name="history_signature">簽章：%1$s</string>
+    <string name="history_cleared_demo">已清除 DEMO 本機決定紀錄</string>
+    <string name="history_cleared_live">已清除本機決定紀錄</string>
 </resources>
