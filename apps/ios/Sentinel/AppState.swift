@@ -90,9 +90,103 @@ final class AppState: ObservableObject {
     @Published private(set) var passkeyState: PasskeyAuthState = .notRegistered
     @Published private(set) var apnsRegistrationState: APNsRegistrationState = .idle
     @Published private(set) var apnsTokenSyncState: APNsTokenSyncState = .idle
+    @Published private(set) var apnsLastSyncRecord: APNsSyncRecord?
+    @Published private(set) var apnsLastSyncFailure: APNsSyncFailureRecord?
+    @Published private(set) var apnsSyncInFlightTarget: APNsSyncTarget?
     @Published private(set) var apnsLastUnregisterError: String?
     @Published private(set) var wsConnected: Bool = false
+    @Published private(set) var wsConnecting: Bool = false
+    @Published private(set) var wsHasConnectedInSession: Bool = false
+    @Published var wsReconnectExhausted: Bool = false
+    @Published private(set) var wsLastConnectedAt: Date?
     @Published private(set) var wsDisconnectDetail: String?
+
+    var hasActiveProfileKey: Bool {
+        guard case .paired(let record) = pairingState,
+              let expectedKeyId = record.keyId,
+              !expectedKeyId.isEmpty,
+              let existing = keyStore.peekExistingKeyInfo() else {
+            return false
+        }
+        return existing.keyID == expectedKeyId
+    }
+
+    var connectionStatusPresentation: ConnectionStatusPresentation {
+        let deviceId = activePairedDeviceId
+        let isPaired = deviceId != nil
+        let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let transportBound = !trimmedEndpoint.isEmpty && eventSocketEndpoint == trimmedEndpoint
+
+        var apnsSyncMatchesTarget = false
+        var apnsLastConnectedAt: Date?
+        if case .registered(let regToken) = apnsRegistrationState,
+           case .synced(let syncToken) = apnsTokenSyncState,
+           let record = apnsLastSyncRecord,
+           let activeDeviceId = deviceId,
+           !trimmedEndpoint.isEmpty,
+           record.endpoint == trimmedEndpoint,
+           record.deviceId == activeDeviceId,
+           record.tokenHex == regToken,
+           syncToken == regToken {
+            apnsSyncMatchesTarget = true
+            apnsLastConnectedAt = record.syncedAt
+        }
+
+        var apnsFailureMatchesTarget = false
+        if let failure = apnsLastSyncFailure,
+           let activeDeviceId = deviceId,
+           !trimmedEndpoint.isEmpty,
+           failure.endpoint == trimmedEndpoint,
+           failure.deviceId == activeDeviceId {
+            apnsFailureMatchesTarget = true
+        }
+
+        var apnsSyncInFlightMatchesTarget = false
+        if case .registered(let regToken) = apnsRegistrationState,
+           let inFlight = apnsSyncInFlightTarget,
+           let activeDeviceId = deviceId,
+           !trimmedEndpoint.isEmpty,
+           inFlight.endpoint == trimmedEndpoint,
+           inFlight.deviceId == activeDeviceId,
+           inFlight.tokenHex == regToken {
+            apnsSyncInFlightMatchesTarget = true
+        }
+
+        let resolved = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode: isDemoMode,
+            isPaired: isPaired,
+            keyPresent: hasActiveProfileKey,
+            connectionMode: connectionMode,
+            transportBoundToActiveEndpoint: transportBound,
+            wsConnected: wsConnected,
+            wsConnecting: wsConnecting,
+            wsHasConnectedInSession: wsHasConnectedInSession,
+            wsReconnectExhausted: wsReconnectExhausted,
+            wsDisconnectDetail: wsDisconnectDetail,
+            apnsRegistrationState: apnsRegistrationState,
+            apnsTokenSyncState: apnsTokenSyncState,
+            apnsSyncMatchesActiveTarget: apnsSyncMatchesTarget,
+            apnsFailureMatchesActiveTarget: apnsFailureMatchesTarget,
+            apnsSyncInFlightMatchesActiveTarget: apnsSyncInFlightMatchesTarget
+        )
+        let transport: ConnectionTransportMode
+        if isDemoMode {
+            transport = .demo
+        } else {
+            transport = (connectionMode == .apns) ? .apns : .websocket
+        }
+        let lastConnected = (connectionMode == .apns) ? apnsLastConnectedAt : wsLastConnectedAt
+        return ConnectionStatusFormatter.present(
+            ConnectionStatusSnapshot(
+                phase: resolved.phase,
+                transportMode: transport,
+                endpointURL: isDemoMode || trimmedEndpoint.isEmpty ? nil : trimmedEndpoint,
+                profileLabel: nil,
+                lastConnectedAt: lastConnected,
+                lastError: resolved.lastError
+            )
+        )
+    }
 
     @Published var endpoint: String {
         didSet {
@@ -102,6 +196,10 @@ final class AppState: ObservableObject {
                 disconnectEventFeed()
                 if !isDemoMode, isAuthenticated, connectionMode == .websocket {
                     connectEventFeedIfNeeded()
+                } else if !isDemoMode, connectionMode == .apns, activePairedDeviceId != nil {
+                    Task { @MainActor [weak self] in
+                        await self?.syncAPNsTokenIfAvailable()
+                    }
                 }
             }
         }
@@ -122,6 +220,11 @@ final class AppState: ObservableObject {
                 connectEventFeedIfNeeded()
             } else {
                 disconnectEventFeed()
+                if !isDemoMode, activePairedDeviceId != nil {
+                    Task { @MainActor [weak self] in
+                        await self?.syncAPNsTokenIfAvailable()
+                    }
+                }
             }
         }
     }
@@ -419,6 +522,8 @@ final class AppState: ObservableObject {
 
         self.apnsRegistrationState = self.apnsService.registrationState
         self.apnsTokenSyncState = self.apnsService.tokenSyncState
+        self.apnsLastSyncRecord = self.apnsService.lastSyncRecord
+        self.apnsLastSyncFailure = self.apnsService.lastSyncFailure
         self.apnsLastUnregisterError = self.apnsService.lastUnregisterError
         self.apnsService.onRegistrationStateChanged = { [weak self] newState in
             Task { @MainActor in
@@ -518,6 +623,7 @@ final class AppState: ObservableObject {
         profileGeneration &+= 1
         bannerDismissTask?.cancel()
         bannerDismissTask = nil
+        apnsSyncInFlightTarget = nil
         isSwitchingProfile = true
         defer { isSwitchingProfile = false }
         stopDemoGenerator()
@@ -1138,9 +1244,23 @@ final class AppState: ObservableObject {
               let deviceId = activePairedDeviceId else { return }
         let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedEndpoint.isEmpty else { return }
+        let activeToken = apnsService.currentTokenHex?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target: APNsSyncTarget? = (activeToken?.isEmpty == false)
+            ? APNsSyncTarget(endpoint: trimmedEndpoint, deviceId: deviceId, tokenHex: activeToken!)
+            : nil
+        if let target {
+            apnsSyncInFlightTarget = target
+        }
+        defer {
+            if let target, apnsSyncInFlightTarget == target {
+                apnsSyncInFlightTarget = nil
+            }
+        }
         await apnsService.syncToken(endpointRaw: trimmedEndpoint, deviceId: deviceId)
         apnsRegistrationState = apnsService.registrationState
         apnsTokenSyncState = apnsService.tokenSyncState
+        apnsLastSyncRecord = apnsService.lastSyncRecord
+        apnsLastSyncFailure = apnsService.lastSyncFailure
     }
 
     /// Handles SwiftUI `ScenePhase` transitions aligned with Android foreground/background rules.
@@ -1189,7 +1309,10 @@ final class AppState: ObservableObject {
         guard !trimmedEndpoint.isEmpty else { return }
 
         let bearerToken = passkeySession?.sessionToken
-        if let existing = eventSocket, eventSocketEndpoint == trimmedEndpoint {
+        if let existing = eventSocket, eventSocketEndpoint == trimmedEndpoint, !wsReconnectExhausted {
+            if !wsConnected {
+                wsConnecting = true
+            }
             existing.updateBearerToken(bearerToken, reconnect: true)
             return
         }
@@ -1244,7 +1367,13 @@ final class AppState: ObservableObject {
                     }
                     self.wsConnected = connected
                     if connected {
+                        self.wsConnecting = false
+                        self.wsHasConnectedInSession = true
+                        self.wsReconnectExhausted = false
+                        self.wsLastConnectedAt = Date()
                         self.wsDisconnectDetail = nil
+                    } else {
+                        self.wsConnecting = !self.wsReconnectExhausted
                     }
                 }
             },
@@ -1271,11 +1400,27 @@ final class AppState: ObservableObject {
                     }
                     self.handleFeedSessionExpired()
                 }
+            },
+            onReconnectExhausted: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          !self.isDemoMode,
+                          self.profileGeneration == capturedGeneration,
+                          let createdSocket = weakSocket,
+                          self.eventSocket === createdSocket else {
+                        return
+                    }
+                    self.wsConnected = false
+                    self.wsConnecting = false
+                    self.wsReconnectExhausted = true
+                }
             }
         )
         weakSocket = socket
         eventSocket = socket
         eventSocketEndpoint = trimmedEndpoint
+        wsConnecting = true
+        wsReconnectExhausted = false
         socket.connect()
     }
 
@@ -1284,6 +1429,11 @@ final class AppState: ObservableObject {
         eventSocket = nil
         eventSocketEndpoint = nil
         wsConnected = false
+        wsConnecting = false
+        wsHasConnectedInSession = false
+        wsReconnectExhausted = false
+        wsLastConnectedAt = nil
+        wsDisconnectDetail = nil
     }
 
     func mergeLiveEvents(_ incoming: [GateEvent], endpoint: String, epoch: UInt64) {

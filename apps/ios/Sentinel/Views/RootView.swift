@@ -82,6 +82,7 @@ struct RootView: View {
     @ObservedObject var appState: AppState
     @State private var selectedDestination: AppDestination = .cards
     @State private var isDrawerOpen = false
+    @State private var isConnectionDetailPresented = false
 
     var body: some View {
         ZStack(alignment: .leading) {
@@ -105,7 +106,14 @@ struct RootView: View {
                                 ShellTopBar(
                                     title: appState.isDemoMode ? "Demo · Gate 卡片" : "Gate 卡片",
                                     onOpenDrawer: openDrawer
-                                )
+                                ) {
+                                    ConnectionStatusPill(
+                                        presentation: appState.connectionStatusPresentation
+                                    ) {
+                                        isConnectionDetailPresented = true
+                                    }
+                                    .padding(.trailing, 8)
+                                }
                             } else {
                                 Color.clear
                                     .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
@@ -196,6 +204,11 @@ struct RootView: View {
         .preferredColorScheme(.dark)
         .sheet(item: $appState.selectedEventForDetail) { event in
             EventDetailStubView(event: event, appState: appState)
+                .preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $isConnectionDetailPresented) {
+            ConnectionStatusDetailSheet(presentation: appState.connectionStatusPresentation)
+                .presentationDetents([.height(290), .medium])
                 .preferredColorScheme(.dark)
         }
     }
@@ -824,6 +837,106 @@ struct SentinelWebView: UIViewRepresentable {
             DispatchQueue.main.async {
                 self.onRejectMessage(error, method)
             }
+        }
+    }
+}
+
+
+private struct ConnectionStatusPill: View {
+    let presentation: ConnectionStatusPresentation
+    let onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 8, height: 8)
+                Text(presentation.endpointShortLabel)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(SentinelShellPalette.primaryText)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color(white: 0.14))
+            .overlay(
+                Capsule()
+                    .stroke(Color(white: 0.24), lineWidth: 1)
+            )
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Connection status: \(presentation.chipText)")
+        .accessibilityIdentifier("connectionStatusPill")
+    }
+
+    private var dotColor: Color {
+        switch presentation.tone {
+        case .green: return Color(red: 0x22/255, green: 0xC5/255, blue: 0x5E/255)
+        case .amber: return Color(red: 0xF5/255, green: 0x9E/255, blue: 0x0B/255)
+        case .red:   return Color(red: 0xEF/255, green: 0x44/255, blue: 0x44/255)
+        case .grey:  return Color(red: 0x9C/255, green: 0xA3/255, blue: 0xAF/255)
+        }
+    }
+}
+
+private struct ConnectionStatusDetailSheet: View {
+    let presentation: ConnectionStatusPresentation
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 10, height: 10)
+                    Text(presentation.statusLabel)
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                }
+
+                detailRow(label: "Endpoint", value: presentation.endpointDisplayURL)
+                detailRow(label: "Transport", value: presentation.transportLabel)
+                detailRow(label: "Last connected", value: presentation.lastConnectedText)
+                if let error = presentation.lastErrorText {
+                    detailRow(label: "Last error", value: error, valueColor: Color(red: 0xFC/255, green: 0xA5/255, blue: 0xA5/255))
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(SentinelShellPalette.background)
+            .navigationTitle("Connection Status")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func detailRow(label: String, value: String, valueColor: Color = .primary) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.subheadline)
+                .foregroundStyle(valueColor)
+                .textSelection(.enabled)
+        }
+    }
+
+    private var dotColor: Color {
+        switch presentation.tone {
+        case .green: return Color(red: 0x22/255, green: 0xC5/255, blue: 0x5E/255)
+        case .amber: return Color(red: 0xF5/255, green: 0x9E/255, blue: 0x0B/255)
+        case .red:   return Color(red: 0xEF/255, green: 0x44/255, blue: 0x44/255)
+        case .grey:  return Color(red: 0x9C/255, green: 0xA3/255, blue: 0xAF/255)
         }
     }
 }

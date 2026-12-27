@@ -163,8 +163,12 @@ final class EventFeedSocket {
     private let onStateChange: (_ connected: Bool) -> Void
     private let onTransportError: (_ error: Error) -> Void
     private let onDisconnectDetail: (_ detail: String) -> Void
+    static let defaultMaxReconnectAttempts = 5
+
     private let onSessionExpired: () -> Void
     private let onProtocolWarning: (_ warning: String) -> Void
+    private let onReconnectExhausted: () -> Void
+    private let maxReconnectAttempts: Int
     private let pingInterval: TimeInterval
     private let reconnectDelay: (_ attempt: Int) -> TimeInterval
     private let decoder: JSONDecoder
@@ -207,6 +211,8 @@ final class EventFeedSocket {
         onDisconnectDetail: @escaping (_ detail: String) -> Void = { _ in },
         onSessionExpired: @escaping () -> Void = {},
         onProtocolWarning: @escaping (_ warning: String) -> Void = { _ in },
+        maxReconnectAttempts: Int = EventFeedSocket.defaultMaxReconnectAttempts,
+        onReconnectExhausted: @escaping () -> Void = {},
         reconnectDelay: @escaping (_ attempt: Int) -> TimeInterval = EventFeedSocket.defaultReconnectDelay,
         decoder: JSONDecoder = GateDiscoveryAndDecisionClient.makeDecoder(),
         scheduleWork: @escaping (_ delay: TimeInterval, _ work: @escaping () -> Void) -> DispatchWorkItem = EventFeedSocket.defaultScheduler
@@ -225,6 +231,8 @@ final class EventFeedSocket {
         self.onDisconnectDetail = onDisconnectDetail
         self.onSessionExpired = onSessionExpired
         self.onProtocolWarning = onProtocolWarning
+        self.maxReconnectAttempts = max(0, maxReconnectAttempts)
+        self.onReconnectExhausted = onReconnectExhausted
         self.reconnectDelay = reconnectDelay
         self.decoder = decoder
         self.scheduleWork = scheduleWork
@@ -291,6 +299,7 @@ final class EventFeedSocket {
     func connect() {
         lock.lock()
         stopped = false
+        reconnectAttempt = 0
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
         let previous = openSocketLocked()
@@ -325,6 +334,7 @@ final class EventFeedSocket {
         if shouldReconnect {
             reconnectWorkItem?.cancel()
             reconnectWorkItem = nil
+            reconnectAttempt = 0
             previous = openSocketLocked()
         }
         lock.unlock()
@@ -389,7 +399,12 @@ final class EventFeedSocket {
             onDisconnectDetail(detail)
             onStateChange(false)
             lock.lock()
-            scheduleReconnectLocked(generation: generation)
+            let exhausted = scheduleReconnectLocked(generation: generation)
+            if exhausted {
+                lock.unlock()
+                onReconnectExhausted()
+                lock.lock()
+            }
             return previous
         }
 
@@ -562,6 +577,7 @@ final class EventFeedSocket {
         activeHandle = nil
         let detail = Self.formatCloseDetail(code: code, reason: reason)
         let expired = Self.isSessionExpiredClose(code: code, reason: reason)
+        var exhausted = false
         if expired {
             stopped = true
             socketGeneration &+= 1
@@ -569,13 +585,16 @@ final class EventFeedSocket {
             reconnectWorkItem = nil
         } else {
             needsResyncOnOpen = true
-            scheduleReconnectLocked(generation: generation)
+            exhausted = scheduleReconnectLocked(generation: generation)
         }
         lock.unlock()
 
         Self.logger.warning("Event feed disconnected: \(detail, privacy: .public)")
         onDisconnectDetail(detail)
         onStateChange(false)
+        if exhausted {
+            onReconnectExhausted()
+        }
         if expired {
             onSessionExpired()
         }
@@ -592,6 +611,7 @@ final class EventFeedSocket {
         activeHandle = nil
         let detail = Self.formatFailureDetail(error: error, httpStatusCode: httpStatusCode)
         let expired = (httpStatusCode == 401)
+        var exhausted = false
         if expired {
             stopped = true
             socketGeneration &+= 1
@@ -599,7 +619,7 @@ final class EventFeedSocket {
             reconnectWorkItem = nil
         } else {
             needsResyncOnOpen = true
-            scheduleReconnectLocked(generation: generation)
+            exhausted = scheduleReconnectLocked(generation: generation)
         }
         lock.unlock()
 
@@ -607,13 +627,22 @@ final class EventFeedSocket {
         onTransportError(error)
         onDisconnectDetail(detail)
         onStateChange(false)
+        if exhausted {
+            onReconnectExhausted()
+        }
         if expired {
             onSessionExpired()
         }
     }
 
-    private func scheduleReconnectLocked(generation: UInt64) {
-        guard !stopped, socketGeneration == generation else { return }
+    @discardableResult
+    private func scheduleReconnectLocked(generation: UInt64) -> Bool {
+        guard !stopped, socketGeneration == generation else { return false }
+        guard reconnectAttempt < maxReconnectAttempts else {
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+            return true
+        }
         reconnectWorkItem?.cancel()
         let delay = reconnectDelay(reconnectAttempt)
         reconnectAttempt += 1
@@ -628,5 +657,6 @@ final class EventFeedSocket {
             self.lock.unlock()
             previous?.cancel(with: .normalClosure, reason: nil)
         }
+        return false
     }
 }
