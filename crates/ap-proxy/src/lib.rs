@@ -600,39 +600,32 @@ a passthrough-only config has no per-UID rules"
         // NOTE (#175): When inheriting from [direct_bind], the APNs listener tracks live policy
         // reloads via `app.direct_bind_policy_source()`. Explicit SENTINEL_APNS_REQUIRE_USERS /
         // SENTINEL_APNS_REQUIRE_TAGS env overrides stay static for the process lifetime.
-        let enforce_policy_source = if apns_listen.require_users.is_empty()
-            && apns_listen.require_tags.is_empty()
-        {
-            let policy_src = app.direct_bind_policy_source();
-            let has_tag_nodes = direct_cfg
-                .as_ref()
-                .is_some_and(|d| !d.require_tag_nodes.is_empty());
-            if direct_cfg.is_some() && (policy_src)().is_some() {
-                if has_tag_nodes {
-                    eprintln!(
-                        "auth-proxy: warning: direct_bind.require_tag_nodes is enforced on [direct_bind] only and is not inherited by the APNs listener"
-                    );
+        let enforce_policy_source = {
+            let has_explicit_env =
+                !apns_listen.require_users.is_empty() || !apns_listen.require_tags.is_empty();
+            let policy_src = (!has_explicit_env).then(|| app.direct_bind_policy_source());
+            let has_inheritable_policy = policy_src.as_ref().is_some_and(|src| (src)().is_some());
+            match resolve_apns_policy_mode(
+                &apns_listen,
+                direct_cfg.as_ref(),
+                has_inheritable_policy,
+            ) {
+                ApnsPolicyResolution::InheritLive { warning, message } => {
+                    if let Some(w) = warning {
+                        eprintln!("{w}");
+                    }
+                    eprintln!("{message}");
+                    policy_src
                 }
-                eprintln!(
-                    "auth-proxy: APNs listener inheriting live [direct_bind] allowlist (reloads without restart)"
-                );
-                Some(policy_src)
-            } else if has_tag_nodes {
-                eprintln!(
-                    "auth-proxy: APNs listener does not inherit direct_bind.require_tag_nodes; set SENTINEL_APNS_REQUIRE_USERS or SENTINEL_APNS_REQUIRE_TAGS explicitly"
-                );
-                return 2;
-            } else {
-                eprintln!(
-                    "auth-proxy: APNs listener requires SENTINEL_APNS_REQUIRE_USERS or SENTINEL_APNS_REQUIRE_TAGS (or non-empty enabled [direct_bind] allowlist)"
-                );
-                return 2;
+                ApnsPolicyResolution::StaticOverride { message } => {
+                    eprintln!("{message}");
+                    None
+                }
+                ApnsPolicyResolution::Reject { error, exit_code } => {
+                    eprintln!("{error}");
+                    return exit_code;
+                }
             }
-        } else {
-            eprintln!(
-                "auth-proxy: APNs listener using static SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS allowlist snapshot (restart required after allowlist changes)"
-            );
-            None
         };
         let (whois, self_id) = match direct_setup.as_ref() {
             Some((_, dcfg)) => (Arc::clone(&dcfg.whois), Some(dcfg.self_id.clone())),
@@ -847,4 +840,51 @@ a passthrough-only config has no per-UID rules"
         }
     }
     0
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ApnsPolicyResolution {
+    InheritLive {
+        warning: Option<&'static str>,
+        message: &'static str,
+    },
+    StaticOverride {
+        message: &'static str,
+    },
+    Reject {
+        error: &'static str,
+        exit_code: i32,
+    },
+}
+
+fn resolve_apns_policy_mode(
+    apns_listen: &apns_wiring::ApnsListenEnv,
+    direct_cfg: Option<&ap_core::config::DirectBind>,
+    has_inheritable_policy: bool,
+) -> ApnsPolicyResolution {
+    if !apns_listen.require_users.is_empty() || !apns_listen.require_tags.is_empty() {
+        return ApnsPolicyResolution::StaticOverride {
+            message: "auth-proxy: APNs listener using static SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS allowlist snapshot (restart required after allowlist changes)",
+        };
+    }
+    let has_tag_nodes = direct_cfg.is_some_and(|d| !d.require_tag_nodes.is_empty());
+    if direct_cfg.is_some() && has_inheritable_policy {
+        let warning = has_tag_nodes.then_some(
+            "auth-proxy: warning: direct_bind.require_tag_nodes is enforced on [direct_bind] only and is not inherited by the APNs listener",
+        );
+        ApnsPolicyResolution::InheritLive {
+            warning,
+            message: "auth-proxy: APNs listener inheriting live [direct_bind] allowlist (reloads without restart)",
+        }
+    } else if has_tag_nodes {
+        ApnsPolicyResolution::Reject {
+            error: "auth-proxy: APNs listener does not inherit direct_bind.require_tag_nodes; set SENTINEL_APNS_REQUIRE_USERS or SENTINEL_APNS_REQUIRE_TAGS explicitly",
+            exit_code: 2,
+        }
+    } else {
+        ApnsPolicyResolution::Reject {
+            error: "auth-proxy: APNs listener requires SENTINEL_APNS_REQUIRE_USERS or SENTINEL_APNS_REQUIRE_TAGS (or non-empty enabled [direct_bind] allowlist)",
+            exit_code: 2,
+        }
+    }
 }
