@@ -196,9 +196,14 @@ final class LiveAPNsTokenClient: APNsTokenClientProtocol {
     }
 }
 
-/// Abstracts `UNUserNotificationCenter.requestAuthorization` for unit testing.
+/// Abstracts `UNUserNotificationCenter.requestAuthorization` and category registration for unit testing.
 protocol NotificationCenterAuthorizing {
     func requestAuthorization(options: UNAuthorizationOptions) async -> Bool
+    func registerNotificationCategories(language: AppLanguage) async
+}
+
+extension NotificationCenterAuthorizing {
+    func registerNotificationCategories(language: AppLanguage) async {}
 }
 
 struct SystemNotificationCenterAuthorizer: NotificationCenterAuthorizing {
@@ -208,6 +213,13 @@ struct SystemNotificationCenterAuthorizer: NotificationCenterAuthorizing {
         } catch {
             return false
         }
+    }
+
+    func registerNotificationCategories(language: AppLanguage) async {
+        let center = UNUserNotificationCenter.current()
+        let existing = await center.notificationCategories()
+        let merged = WakeupNotificationBuilder.mergingCategory(into: existing, language: language)
+        center.setNotificationCategories(merged)
     }
 }
 
@@ -285,6 +297,7 @@ final class APNsService: APNsServiceProtocol {
     private let registrar: RemoteNotificationRegistering
     private let tokenClient: APNsTokenClientProtocol
     private let environment: APNsEnvironment
+    private let languageProvider: () -> AppLanguage
     private let activeCredentialsProvider: (() -> (endpoint: String, deviceId: String)?)?
 
     init(
@@ -292,16 +305,19 @@ final class APNsService: APNsServiceProtocol {
         registrar: RemoteNotificationRegistering? = nil,
         tokenClient: APNsTokenClientProtocol = LiveAPNsTokenClient(),
         environment: APNsEnvironment = .current,
+        languageProvider: @escaping () -> AppLanguage = { .default },
         activeCredentialsProvider: (() -> (endpoint: String, deviceId: String)?)? = nil
     ) {
         self.authorizer = authorizer
         self.registrar = registrar ?? UIApplicationRemoteNotificationRegistrar()
         self.tokenClient = tokenClient
         self.environment = environment
+        self.languageProvider = languageProvider
         self.activeCredentialsProvider = activeCredentialsProvider
     }
 
     func registerForRemoteNotifications() async -> String? {
+        await authorizer.registerNotificationCategories(language: languageProvider())
         let granted = await authorizer.requestAuthorization(options: [.alert, .badge, .sound])
         guard granted else {
             registrationState = .denied

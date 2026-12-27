@@ -429,6 +429,30 @@ final class AppState: ObservableObject {
     private var expiredEventIds: Set<String> = []
     var nowProvider: () -> Date = { Date() }
     let liveFeedState = LiveFeedState()
+    let newCardTracker = NewCardTracker()
+    var hapticPlayer: CardHapticsPlaying = SystemCardHapticsPlayer()
+    var callStateChecker: CallStateChecking = SystemCallStateChecker()
+    var wakeupNotificationScheduler: WakeupNotificationScheduling = SystemWakeupNotificationScheduler()
+    private(set) var isAppInForeground: Bool = true
+
+    func triggerNewCardHapticsIfNeeded(for newlyArrived: [GateEvent]) {
+        guard !newlyArrived.isEmpty else { return }
+        guard HapticPolicy.shouldVibrate(
+            isInCall: callStateChecker.isInCall,
+            isForeground: isAppInForeground
+        ) else { return }
+        guard let risk = NewCardHaptics.highestRisk(in: newlyArrived) else { return }
+        hapticPlayer.play(for: risk)
+    }
+
+    private func scheduleGenericWakeupNotifications(for newlyArrived: [GateEvent]) {
+        guard !newlyArrived.isEmpty else { return }
+        for evt in newlyArrived {
+            let identifier = WakeupNotificationBuilder.notificationIdentifier(for: evt.id)
+            let content = WakeupNotificationBuilder.makeContent(language: appLanguage)
+            wakeupNotificationScheduler.schedule(identifier: identifier, content: content)
+        }
+    }
 
     func isEventKnownExpired(id: String) -> Bool {
         expiredEventIds.contains(id) || liveFeedState.isKnownExpired(eventId: id)
@@ -618,7 +642,9 @@ final class AppState: ObservableObject {
             keyStore: resolvedKeyStore
         )
         self.gateClient = gateClient
-        self.apnsService = apnsService ?? APNsService()
+        self.apnsService = apnsService ?? APNsService(
+            languageProvider: { AppLanguage.fromWire(userDefaults.string(forKey: DefaultsKeys.appLanguage)) }
+        )
         self.decisionQueue = decisionQueue
         self.userDefaults = userDefaults
         self.wsTransportFactory = wsTransportFactory ?? { URLSessionWebSocketTransport() }
@@ -769,7 +795,7 @@ final class AppState: ObservableObject {
         }
         self.apnsService.onSilentPushWakeup = { [weak self] in
             guard let self else { return .noData }
-            return await self.refreshPendingEvents()
+            return await self.refreshPendingEvents(scheduleWakeupNotifications: true)
         }
         self.apnsService.onOpenEvent = { [weak self] eventId in
             Task { @MainActor in
@@ -786,6 +812,7 @@ final class AppState: ObservableObject {
         }
         profileGeneration &+= 1
         disconnectEventFeed()
+        newCardTracker.reset()
         realProfileSnapshot = RealProfileSnapshot(
             isAuthenticated: isAuthenticated,
             lastAuthMethod: lastAuthMethod,
@@ -860,6 +887,7 @@ final class AppState: ObservableObject {
         isSwitchingProfile = true
         defer { isSwitchingProfile = false }
         stopDemoGenerator()
+        newCardTracker.reset()
         events.removeAll { $0.id.hasPrefix("evt_demo_") }
         isDemoMode = false
         if let snapshot = realProfileSnapshot {
@@ -1594,14 +1622,16 @@ final class AppState: ObservableObject {
     func handleScenePhaseChanged(_ phase: ScenePhase) {
         switch phase {
         case .active:
+            isAppInForeground = true
             _ = pruneExpiredEvents()
             ensureExpiryTicker()
             handleSceneDidBecomeActive()
         case .background:
+            isAppInForeground = false
             stopExpiryTicker()
             disconnectEventFeed()
         case .inactive:
-            break
+            isAppInForeground = false
         @unknown default:
             break
         }
@@ -1664,6 +1694,7 @@ final class AppState: ObservableObject {
                 initialCursor: persisted?.lastCursor ?? 0,
                 initialInstanceId: persisted?.lastInstanceId
             )
+            newCardTracker.reset()
             retainedExpiredCards = []
         }
 
@@ -1850,26 +1881,33 @@ final class AppState: ObservableObject {
                 initialCursor: persisted?.lastCursor ?? 0,
                 initialInstanceId: persisted?.lastInstanceId
             )
+            newCardTracker.reset()
             retainedExpiredCards = []
         }
+        let now = nowProvider()
+        var acceptedPending: [GateEvent] = []
         let accepted = liveFeedState.mergeEventsIfActive(
             endpoint: endpoint,
             epoch: epoch,
             isDemoMode: isDemoMode,
             incoming: incoming,
+            now: now,
             onCursorAdvanced: { [weak self] cursor in
                 self?.persistLiveCursorAdvance(
                     endpoint: endpoint,
                     cursor: cursor
                 )
                 self?.eventSocket?.updateCursor(cursor)
-            }
+            },
+            onAcceptedPending: { acceptedPending = $0 }
         )
         if accepted {
             events = liveFeedState.currentEvents
             syncRetainedExpiredFromLiveFeed()
             reconcileSelectedEventForDetail(removedNotice: false)
             ensureExpiryTicker()
+            let newlyArrived = newCardTracker.onLiveEvents(acceptedPending, now: now)
+            triggerNewCardHapticsIfNeeded(for: newlyArrived)
         }
     }
 
@@ -1878,7 +1916,7 @@ final class AppState: ObservableObject {
     /// Android PR #190 (ghost pruning, E13 non-resurrection, post-snapshot live WS
     /// preservation, and daemon cursor reset with WS reconnect).
     @discardableResult
-    func refreshPendingEvents() async -> UIBackgroundFetchResult {
+    func refreshPendingEvents(scheduleWakeupNotifications: Bool = false) async -> UIBackgroundFetchResult {
         guard !isDemoMode else { return .noData }
         let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedEndpoint.isEmpty else { return .noData }
@@ -1892,6 +1930,7 @@ final class AppState: ObservableObject {
                 initialCursor: persisted?.lastCursor ?? 0,
                 initialInstanceId: persisted?.lastInstanceId
             )
+            newCardTracker.reset()
             retainedExpiredCards = []
         }
         let snapshotStartSeq = liveFeedState.markSnapshotStart()
@@ -1905,6 +1944,7 @@ final class AppState: ObservableObject {
             )
             guard profileGeneration == capturedGeneration else { return .noData }
             let previousIds = Set(events.map(\.id))
+            let now = nowProvider()
             let accepted = liveFeedState.reconcileSnapshotIfActive(
                 endpoint: trimmedEndpoint,
                 epoch: capturedGeneration,
@@ -1914,6 +1954,7 @@ final class AppState: ObservableObject {
                 previousCursor: previousCursor,
                 latestCursor: snapshot.latestCursor,
                 instanceId: snapshot.instanceId,
+                now: now,
                 onCursorReset: { [weak self] cursor in
                     self?.persistSnapshotCursorAndInstanceId(
                         endpoint: trimmedEndpoint,
@@ -1931,6 +1972,11 @@ final class AppState: ObservableObject {
             syncRetainedExpiredFromLiveFeed()
             reconcileSelectedEventForDetail(removedNotice: true)
             ensureExpiryTicker()
+            let newlyArrived = newCardTracker.reconcileWakeupSnapshot(events, now: now)
+            if scheduleWakeupNotifications && !isAppInForeground {
+                scheduleGenericWakeupNotifications(for: newlyArrived)
+            }
+            triggerNewCardHapticsIfNeeded(for: newlyArrived)
             let fetchedIds = Set(events.map(\.id))
             let hasNewData = fetchedIds != previousIds
             return hasNewData ? .newData : .noData

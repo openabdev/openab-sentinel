@@ -256,30 +256,14 @@ struct DemoVibrationPattern: Equatable {
 
 enum DemoHaptics {
     static func pattern(for risk: GateEvent.RiskLevel) -> DemoVibrationPattern {
-        switch risk {
-        case .none:
-            return DemoVibrationPattern(tier: 1, pulseCount: 1)
-        case .orange:
-            return DemoVibrationPattern(tier: 2, pulseCount: 2)
-        case .red:
-            return DemoVibrationPattern(tier: 3, pulseCount: 3)
-        }
+        let p = NewCardHaptics.pattern(for: risk)
+        return DemoVibrationPattern(tier: p.tier, pulseCount: p.pulseCount)
     }
 
     #if canImport(UIKit)
     @MainActor
     static func play(for risk: GateEvent.RiskLevel) {
-        let count = pattern(for: risk).pulseCount
-        let generator = UIImpactFeedbackGenerator(style: risk == .red ? .heavy : (risk == .orange ? .medium : .light))
-        generator.prepare()
-        Task { @MainActor in
-            for i in 0..<count {
-                generator.impactOccurred()
-                if i + 1 < count {
-                    try? await Task.sleep(nanoseconds: 180_000_000)
-                }
-            }
-        }
+        NewCardHaptics.play(for: risk)
     }
     #endif
 }

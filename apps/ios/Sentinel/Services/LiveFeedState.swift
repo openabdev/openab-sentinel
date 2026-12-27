@@ -153,11 +153,13 @@ final class LiveFeedState {
         isDemoMode: Bool,
         incoming: [GateEvent],
         now: Date = Date(),
-        onCursorAdvanced: (Int64) -> Void = { _ in }
+        onCursorAdvanced: (Int64) -> Void = { _ in },
+        onAcceptedPending: (([GateEvent]) -> Void)? = nil
     ) -> Bool {
         guard !isDemoMode, epoch == activeEpoch, activeEndpoint == endpoint else {
             return false
         }
+        var acceptedPending: [GateEvent] = []
         for evt in incoming {
             if evt.cursor > 0 {
                 if evt.cursor > highestCursor {
@@ -176,6 +178,7 @@ final class LiveFeedState {
                 liveSeq += 1
                 eventLiveSeq[evt.id] = liveSeq
                 currentEvents.append(evt)
+                acceptedPending.append(evt)
             } else {
                 eventLiveSeq.removeValue(forKey: evt.id)
                 if evt.status == .expired || evt.isExpired(at: now) {
@@ -188,6 +191,7 @@ final class LiveFeedState {
             }
         }
         pruneRetainedExpired(now: now)
+        onAcceptedPending?(acceptedPending)
         return true
     }
 
