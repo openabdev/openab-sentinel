@@ -108,7 +108,7 @@ impl PolicyStore {
                             tailnet_identity: "policy-reload".into(),
                             device_id: "disk".into(),
                             change_id: format!("reload-gen-{}", next.generation),
-                            signed_at: String::new(),
+                            signed_at: libnearpush::format_rfc3339(time::OffsetDateTime::now_utc()),
                             from_mode: tier_str(prev.snap.autopilot_max_tier()),
                             to_mode: tier_str(next.snap.autopilot_max_tier()),
                             policy_generation: next.generation,
@@ -277,6 +277,15 @@ mod tests {
         assert_eq!(recs[0].from_mode, "green");
         assert_eq!(recs[0].to_mode, "off");
         assert_eq!(recs[0].policy_generation, reloaded.generation);
+        assert!(
+            !recs[0].signed_at.is_empty(),
+            "reload record should carry an RFC3339 server timestamp"
+        );
+        assert!(
+            libnearpush::parse_rfc3339(&recs[0].signed_at).is_ok(),
+            "signed_at should parse as RFC3339: {}",
+            recs[0].signed_at
+        );
         let _ = std::fs::remove_file(&path);
     }
 }
