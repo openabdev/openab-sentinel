@@ -215,10 +215,52 @@ impl Table {
         }
     }
 
+    /// Read-only cap check used by `reserve` / `reserve_async` (and pre-persist `admit`):
+    /// returns `Ok(())` when within caps OR when a strictly lower-tier pending hold exists
+    /// to evict at commit time. **Never evicts a victim.**
+    fn check_caps_can_admit(
+        &self,
+        g: &Inner,
+        identity: &str,
+        incoming: RiskLevel,
+        check_per_identity: bool,
+    ) -> Result<(), Code> {
+        let incoming_rank = Self::risk_rank(incoming);
+        if check_per_identity {
+            let own = g
+                .pending
+                .values()
+                .filter(|e| e.identity == identity)
+                .count()
+                + g.reserved.values().filter(|i| *i == identity).count();
+            if own >= self.limits.max_per_identity {
+                let can_evict = incoming_rank >= 1
+                    && g.pending.values().any(|e| {
+                        e.identity == identity && Self::risk_rank(e.req.risk) < incoming_rank
+                    });
+                if !can_evict {
+                    return Err(Code::IdentityCap);
+                }
+            }
+        }
+        if g.pending.len() + g.reserved.len() >= self.limits.max_total {
+            let can_evict = incoming_rank >= 1
+                && g.pending
+                    .values()
+                    .any(|e| Self::risk_rank(e.req.risk) < incoming_rank);
+            if !can_evict {
+                return Err(Code::TableFull);
+            }
+        }
+        Ok(())
+    }
+
     /// Enforce per-identity and total hold caps. When a cap is reached and `incoming` is
     /// `Orange` or `Red`, evict (early-expire) the oldest strictly lower-tier pending hold
     /// (preferring the same identity first, then any identity if needed for `max_total`).
     ///
+    /// Residual risk: under `max_total` (`table_full`), a higher-tier request from an identity
+    /// below its own per-identity cap may evict another identity's oldest lower-tier hold.
     /// Preemption does **not** start cooldown for the evicted identity.
     fn enforce_caps_with_preemption(
         &self,
@@ -322,31 +364,8 @@ impl Table {
             .find(|(_, e)| e.identity == identity && e.fingerprint == fingerprint)
             .map(|(id, _)| id.clone());
         if duplicate.is_none() {
-            let incoming_rank = Self::risk_rank(req.risk);
-            let own = g
-                .pending
-                .values()
-                .filter(|e| e.identity == identity)
-                .count();
-            let own_full = own >= self.limits.max_per_identity;
-            let total_full = g.pending.len() >= self.limits.max_total;
-            if own_full {
-                let can_evict = incoming_rank >= 1
-                    && g.pending.values().any(|e| {
-                        e.identity == identity && Self::risk_rank(e.req.risk) < incoming_rank
-                    });
-                if !can_evict {
-                    return Admission::Refused(Code::IdentityCap);
-                }
-            }
-            if total_full {
-                let can_evict = incoming_rank >= 1
-                    && g.pending
-                        .values()
-                        .any(|e| Self::risk_rank(e.req.risk) < incoming_rank);
-                if !can_evict {
-                    return Admission::Refused(Code::TableFull);
-                }
+            if let Err(code) = self.check_caps_can_admit(&g, identity, req.risk, true) {
+                return Admission::Refused(code);
             }
         }
         let id = digest::random_hex(16);

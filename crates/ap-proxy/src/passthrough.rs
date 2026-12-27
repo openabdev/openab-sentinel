@@ -94,8 +94,58 @@ pub struct PtApp {
     /// duplicate requests for the same PR.
     pub(crate) enrichment_inflight:
         Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
+    /// Bounded per-identity coalescer for `identity_cap` owner notifications. Audit records
+    /// remain per-event; only owner notifications are throttled.
+    pub(crate) cap_notify_limiter: Arc<std::sync::Mutex<CapNotifyLimiter>>,
     #[cfg(any(test, feature = "matrix-upstream"))]
     pub(crate) pause: pause::Pause,
+}
+
+const CAP_NOTIFY_COOLDOWN: Duration = Duration::from_secs(60);
+const CAP_NOTIFY_MAX_IDENTITIES: usize = 256;
+
+/// Bounded per-identity coalescing window for `identity_cap` owner notifications.
+pub(crate) struct CapNotifyLimiter {
+    last_sent: std::collections::HashMap<String, Instant>,
+    window: Duration,
+    max_identities: usize,
+}
+
+impl CapNotifyLimiter {
+    pub(crate) fn new(window: Duration, max_identities: usize) -> Self {
+        Self {
+            last_sent: std::collections::HashMap::new(),
+            window,
+            max_identities,
+        }
+    }
+
+    /// Returns `true` if a notification should be sent for `identity` at `now`, recording `now`.
+    /// Returns `false` if one was already sent within `window`.
+    pub(crate) fn should_notify(&mut self, identity: &str, now: Instant) -> bool {
+        if let Some(&prev) = self.last_sent.get(identity) {
+            if now.saturating_duration_since(prev) < self.window {
+                return false;
+            }
+        }
+        if self.last_sent.len() >= self.max_identities && !self.last_sent.contains_key(identity) {
+            let window = self.window;
+            self.last_sent
+                .retain(|_, &mut ts| now.saturating_duration_since(ts) < window);
+            if self.last_sent.len() >= self.max_identities {
+                if let Some(oldest) = self
+                    .last_sent
+                    .iter()
+                    .min_by_key(|(_, &ts)| ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.last_sent.remove(&oldest);
+                }
+            }
+        }
+        self.last_sent.insert(identity.to_string(), now);
+        true
+    }
 }
 
 impl PtApp {
@@ -318,6 +368,10 @@ impl PtApp {
             enrichment_tokens: std::collections::HashMap::new(),
             enrichment_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENRICHMENTS)),
             enrichment_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            cap_notify_limiter: Arc::new(std::sync::Mutex::new(CapNotifyLimiter::new(
+                CAP_NOTIFY_COOLDOWN,
+                CAP_NOTIFY_MAX_IDENTITIES,
+            ))),
             #[cfg(any(test, feature = "matrix-upstream"))]
             pause: pause::Pause::new(),
         })
@@ -440,12 +494,33 @@ impl std::fmt::Debug for Trail {
 }
 
 /// A gate refusal: audit line, evidence line, status, `X-AP-Decision` and JSON body.
+pub(crate) fn format_identity_cap_log(
+    identity: &str,
+    route: &str,
+    method: &str,
+    path: &str,
+) -> String {
+    format!(
+        "auth-proxy: identity_cap_denied identity={identity} route={route} method={method} path={path}"
+    )
+}
+
 fn notify_identity_cap(app: &PtApp, trail: &Trail) {
     let route = trail.route.as_deref().unwrap_or("-");
+    // Always emit a concise, non-sensitive stderr log line (no request body/headers/secrets).
+    // Audit records are emitted per-event by the caller before invoking this helper.
     eprintln!(
-        "auth-proxy: identity_cap_denied identity={} route={} method={} path={}",
-        trail.identity, route, trail.method, trail.path
+        "{}",
+        format_identity_cap_log(&trail.identity, route, &trail.method, &trail.path)
     );
+    let allowed = app
+        .cap_notify_limiter
+        .lock()
+        .map(|mut l| l.should_notify(&trail.identity, Instant::now()))
+        .unwrap_or(false);
+    if !allowed {
+        return;
+    }
     let Some(notifier) = app.notifier.clone() else {
         return;
     };

@@ -150,7 +150,9 @@ impl Table {
         if g.cooldown.contains_key(identity) {
             return Err(Code::Cooldown);
         }
-        self.enforce_caps_with_preemption(&mut g, identity, req.risk, true)?;
+        // Do NOT evict a lower-tier victim until commit succeeds: a failed durable sink append
+        // or dropped reservation must leave existing pending holds untouched.
+        self.check_caps_can_admit(&g, identity, req.risk, true)?;
         Ok(self.take(&mut g, identity, req, digest, fingerprint, Mode::Blocking))
     }
 
@@ -172,7 +174,9 @@ impl Table {
         if g.cooldown.contains_key(identity) {
             return Err(Code::Cooldown);
         }
-        self.enforce_caps_with_preemption(&mut g, identity, req.risk, true)?;
+        // Do NOT evict a lower-tier victim until commit succeeds: a failed durable sink append
+        // or dropped reservation must leave existing pending holds untouched.
+        self.check_caps_can_admit(&g, identity, req.risk, true)?;
         Ok(self.take(&mut g, identity, req, digest, fingerprint, Mode::Async))
     }
 
@@ -231,10 +235,10 @@ impl Table {
         } else {
             None
         };
-        if duplicate.is_none() && r.mode == Mode::Blocking {
-            // The caps were checked at reserve time against the table as it was then. Another
-            // commit may have taken the slot since (a reservation that skipped the caps because
-            // it duplicated an entry that has since gone), so check once more.
+        if duplicate.is_none() {
+            // Enforce caps and perform any priority preemption atomically with the `pending`
+            // insert below (for both blocking and async modes), after `closed` and `still_held`
+            // checks have passed.
             self.enforce_caps_with_preemption(&mut g, &r.identity, r.req.risk, true)?;
         }
         let id = r.id.clone();

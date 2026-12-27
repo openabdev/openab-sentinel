@@ -5507,11 +5507,10 @@ async fn identity_cap_refusal_emits_audit_and_notifies_owner() {
     let _a1 = t.spawn(t.post("/discord/hold/ok", r#"{"n":1}"#));
     t.held(1).await;
     let calls_before = n.calls.lock().unwrap().len();
+    let secret = "SUPER_SECRET_CAP_PAYLOAD_XYZ";
+    let body = format!(r#"{{"secret":"{secret}"}}"#);
 
-    let (p, b) = t
-        .send(t.post("/discord/hold/ok", r#"{"n":2}"#))
-        .await
-        .unwrap();
+    let (p, b) = t.send(t.post("/discord/hold/ok", &body)).await.unwrap();
     assert_eq!(
         (p.status.as_u16(), decision(&p), code(&b)),
         (503, "unavailable".into(), "identity_cap".into())
@@ -5522,8 +5521,14 @@ async fn identity_cap_refusal_emits_audit_and_notifies_owner() {
     for _ in 0..50 {
         let calls = n.calls.lock().unwrap();
         if calls.len() > calls_before {
-            let (_, text, _) = calls.last().unwrap();
+            let (req_id, text, url) = calls.last().unwrap();
             assert!(text.contains("identity_cap"), "unexpected text: {text}");
+            assert!(!text.contains(secret), "secret leaked in notifier text");
+            assert!(!req_id.contains(secret), "secret leaked in notifier id");
+            assert!(!url.contains(secret), "secret leaked in notifier url");
+            let summaries = n.summaries.lock().unwrap();
+            let (method, host, path) = summaries.last().unwrap();
+            assert!(!method.contains(secret) && !host.contains(secret) && !path.contains(secret));
             let with_buttons = n.with_buttons.lock().unwrap();
             assert_eq!(with_buttons.last(), Some(&false));
             notified = true;
@@ -5537,12 +5542,78 @@ async fn identity_cap_refusal_emits_audit_and_notifies_owner() {
         "expected owner-visible notification on identity_cap refusal"
     );
 
-    // Audit record must contain a deny entry with code = "identity_cap" and status = 503.
+    // Verify stderr log helper contains no payload/secret.
+    let log_line =
+        crate::passthrough::format_identity_cap_log("muse-pilot", "discord", "POST", "/hold/ok");
+    assert!(log_line.contains("identity_cap_denied"));
+    assert!(!log_line.contains(secret));
+    assert!(!log_line.contains(SENTINEL));
+
+    // A second rapid cap denial from the same identity must still audit, but coalesce the notification.
+    let (p2, b2) = t.send(t.post("/discord/hold/ok", &body)).await.unwrap();
+    assert_eq!(
+        (p2.status.as_u16(), decision(&p2), code(&b2)),
+        (503, "unavailable".into(), "identity_cap".into())
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        n.calls.lock().unwrap().len(),
+        calls_before + 1,
+        "rapid duplicate identity_cap notifications must be coalesced"
+    );
+
+    // Audit log must contain a deny/identity_cap/503 record for BOTH rejected requests.
+    let lines = t.lines();
+    let cap_denies = lines
+        .iter()
+        .filter(|v| v["decision"] == "deny" && v["code"] == "identity_cap" && v["status"] == 503)
+        .count();
+    assert_eq!(
+        cap_denies, 2,
+        "expected 2 deny/identity_cap audit records in: {lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn preemption_emits_410_preempted_audit_for_evicted_victim() {
+    let mock = Mock::start().await;
+    let mut o = Opts::default();
+    o.limits.max_per_identity = 1;
+    o.limits.max_total = 4;
+    o.tail = r#"
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["PUT"]
+decision = "hold"
+path_patterns = ["/repos/*/*/pulls/*/merge"]
+"#
+    .into();
+    let t = Ht::with("preempt-audit", &mock.up, o).await;
+    // Lower-tier (Orange) pending hold occupies the single slot for muse-pilot.
+    let victim_task = t.spawn(t.post("/discord/hold/ok", r#"{"n":1}"#));
+    t.held(1).await;
+
+    // Higher-tier (Red) PR merge request preempts the older Orange hold.
+    let merge_body = r#"{"commit_title":"merge"}"#;
+    let merge_req = t
+        .builder(&t.key, "PUT", "/discord/repos/org/repo/pulls/42/merge")
+        .header("content-type", "application/json")
+        .header("content-length", merge_body.len())
+        .body(Body::from(merge_body))
+        .unwrap();
+    let red_task = t.spawn(merge_req);
+
+    // Victim must complete with 410 expired and emit transition=expired, code=preempted, status=410.
+    let (vp, vb) = victim_task.await.unwrap().unwrap();
+    assert_eq!((vp.status.as_u16(), code(&vb)), (410, "expired".into()));
     let lines = t.lines();
     assert!(
         lines.iter().any(|v| {
-            v["decision"] == "deny" && v["code"] == "identity_cap" && v["status"] == 503
+            v["transition"] == "expired" && v["code"] == "preempted" && v["status"] == 410
         }),
-        "expected deny/identity_cap audit record in: {lines:?}"
+        "expected expired/preempted/410 audit record in: {lines:?}"
     );
+    let _ = t.app.hold.drop_all();
+    let _ = red_task.await;
 }
