@@ -25,7 +25,7 @@ Debug APK output: `app/build/outputs/apk/debug/app-debug.apk`.
 Both `placeholder-card.html` and the daemon-served SPA share the same WebView bridge contract enforced by `SentinelBridge`:
 
 - **Native → Web**: `window.SentinelApp.applyTheme(themeId)`, `window.SentinelApp.setSwipeConfig({swapSwipeDirection})`, `window.SentinelApp.setEvents(events)`
-- **Web → Native** (strict 2-method allowlist via `SentinelNative` and the `window.webkit.messageHandlers` shim): `signDecision({eventId, decision})` and `openEvent({id})`
+- **Web → Native** (strict 3-method allowlist via `SentinelNative` and the `window.webkit.messageHandlers` shim): `signDecision({eventId, decision})`, `openEvent({id})`, and local-only `dismissExpired({eventId})`
 
 `WebViewOriginAllowlist` restricts navigation and JS bridge dispatch strictly to `file:///android_asset/placeholder-card.html` or the actively paired daemon origin.
 

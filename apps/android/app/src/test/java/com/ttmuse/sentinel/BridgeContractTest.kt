@@ -2,6 +2,7 @@ package com.ttmuse.sentinel
 
 import com.ttmuse.sentinel.bridge.BridgeAction
 import com.ttmuse.sentinel.bridge.BridgeError
+import com.ttmuse.sentinel.bridge.DismissExpiredBridgeRequest
 import com.ttmuse.sentinel.bridge.OpenEventBridgeRequest
 import com.ttmuse.sentinel.bridge.SentinelBridge
 import com.ttmuse.sentinel.bridge.SentinelBridgeDelegate
@@ -17,8 +18,8 @@ import org.junit.Test
 class BridgeContractTest {
 
     @Test
-    fun allowlistContainsStrictlyTwoMethods() {
-        assertEquals(setOf("signDecision", "openEvent"), SentinelBridge.ALLOWED_METHODS)
+    fun allowlistContainsStrictlyThreeMethods() {
+        assertEquals(setOf("signDecision", "openEvent", "dismissExpired"), SentinelBridge.ALLOWED_METHODS)
     }
 
     @Test
@@ -30,6 +31,20 @@ class BridgeContractTest {
         val open = SentinelBridge.parse("openEvent", """{"id":"evt_2"}""")
         assertTrue(open is BridgeAction.OpenEvent)
         assertEquals("evt_2", (open as BridgeAction.OpenEvent).request.id)
+
+        val dismiss = SentinelBridge.parse("dismissExpired", """{"eventId":"evt_exp_1"}""")
+        assertTrue(dismiss is BridgeAction.DismissExpired)
+        assertEquals("evt_exp_1", (dismiss as BridgeAction.DismissExpired).request.eventId)
+    }
+
+    @Test(expected = BridgeError.UnexpectedFields::class)
+    fun rejectsExtraFieldsOnDismissExpired() {
+        SentinelBridge.parse("dismissExpired", """{"eventId":"evt_exp_1","decision":"deny"}""")
+    }
+
+    @Test(expected = BridgeError.EmptyIdentifier::class)
+    fun rejectsBlankEventIdOnDismissExpired() {
+        SentinelBridge.parse("dismissExpired", """{"eventId":"   "}""")
     }
 
     @Test(expected = BridgeError.UnknownMethod::class)
@@ -80,12 +95,37 @@ class BridgeContractTest {
         val delegate = object : SentinelBridgeDelegate {
             override fun onSignDecision(request: SignDecisionBridgeRequest) { signed = true }
             override fun onOpenEvent(request: OpenEventBridgeRequest) {}
+            override fun onDismissExpired(request: DismissExpiredBridgeRequest) {}
             override fun onRejected(error: BridgeError, method: String) { rejectedError = error }
         }
         val bridge = SentinelBridge(delegate = delegate, isOriginAllowed = { false })
         bridge.jsInterface.signDecision("""{"eventId":"evt_1","decision":"approve"}""")
         assertFalse(signed)
         assertTrue(rejectedError is BridgeError.DisallowedOrigin)
+
+        rejectedError = null
+        bridge.jsInterface.dismissExpired("""{"eventId":"evt_exp_1"}""")
+        assertTrue(rejectedError is BridgeError.DisallowedOrigin)
+    }
+
+    @Test
+    fun dismissExpiredDispatchesOnlyToDismissDelegateWithoutSigning() {
+        var signed = false
+        var opened = false
+        var dismissedId: String? = null
+        var rejected: BridgeError? = null
+        val delegate = object : SentinelBridgeDelegate {
+            override fun onSignDecision(request: SignDecisionBridgeRequest) { signed = true }
+            override fun onOpenEvent(request: OpenEventBridgeRequest) { opened = true }
+            override fun onDismissExpired(request: DismissExpiredBridgeRequest) { dismissedId = request.eventId }
+            override fun onRejected(error: BridgeError, method: String) { rejected = error }
+        }
+        val bridge = SentinelBridge(delegate = delegate, isOriginAllowed = { true })
+        bridge.jsInterface.dismissExpired("""{"eventId":"evt_exp_42"}""")
+        assertEquals("evt_exp_42", dismissedId)
+        assertFalse(signed)
+        assertFalse(opened)
+        assertEquals(null, rejected)
     }
 
     @Test

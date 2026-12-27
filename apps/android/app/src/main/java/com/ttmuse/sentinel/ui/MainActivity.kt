@@ -33,6 +33,7 @@ import com.ttmuse.sentinel.auth.AndroidBiometricAuthenticator
 import com.ttmuse.sentinel.auth.BiometricGateResult
 import com.ttmuse.sentinel.auth.BiometricPolicyGate
 import com.ttmuse.sentinel.bridge.BridgeError
+import com.ttmuse.sentinel.bridge.DismissExpiredBridgeRequest
 import com.ttmuse.sentinel.bridge.OpenEventBridgeRequest
 import com.ttmuse.sentinel.bridge.SentinelBridge
 import com.ttmuse.sentinel.bridge.SentinelBridgeDelegate
@@ -1015,6 +1016,17 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 onDecision = { decision -> handleDecision(event, decision) },
                 onExpired = { discardExpiredLocally(event.id, fallbackEvent = event, showToast = false) }
             )
+        }
+    }
+
+    override fun onDismissExpired(request: DismissExpiredBridgeRequest) {
+        runOnUiThread {
+            if (store.demoModeEnabled) return@runOnUiThread
+            if (liveFeedState.dismissExpiredEvent(request.eventId)) {
+                ApprovalNotifier.cancelNotification(this, request.eventId)
+                pushStateToWebView()
+                ensureExpiryTicker()
+            }
         }
     }
 
