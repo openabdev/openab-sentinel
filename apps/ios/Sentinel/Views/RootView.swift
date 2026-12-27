@@ -151,12 +151,28 @@ struct RootView: View {
                                 )
                                 .background(SentinelShellPalette.background)
 
+                                if let expandedEvent = appState.selectedEventForDetail {
+                                    InlineExpandedCardView(
+                                        event: expandedEvent,
+                                        appState: appState,
+                                        onCollapse: {
+                                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                                appState.selectedEventForDetail = nil
+                                            }
+                                        }
+                                    )
+                                    .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+                                    .zIndex(5)
+                                }
+
                                 if let banner = appState.statusBanner {
                                     statusBannerOverlay(banner, isError: appState.statusBannerIsError)
                                         .transition(.move(edge: .top).combined(with: .opacity))
+                                        .zIndex(6)
                                 }
                             }
                             .animation(.easeInOut(duration: 0.2), value: appState.statusBanner)
+                            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: appState.selectedEventForDetail?.id)
                         }
                     }
                     .toolbar(.hidden, for: .navigationBar)
@@ -211,10 +227,6 @@ struct RootView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .sheet(item: $appState.selectedEventForDetail) { event in
-            EventDetailStubView(event: event, appState: appState)
-                .preferredColorScheme(.dark)
-        }
         .sheet(isPresented: $isConnectionDetailPresented) {
             ConnectionStatusDetailSheet(presentation: appState.connectionStatusPresentation)
                 .presentationDetents([.height(290), .medium])
@@ -470,209 +482,512 @@ struct DemoModeBanner: View {
     }
 }
 
-private struct EventDetailStubView: View {
+private struct InlineExpandedCardView: View {
     let event: GateEvent
     @ObservedObject var appState: AppState
-    @Environment(\.dismiss) private var dismiss
+    let onCollapse: () -> Void
+
     @State private var isSigning = false
     @State private var isExpired: Bool
+    @State private var dragOffsetX: CGFloat = 0
+    @State private var isDraggingHorizontally = false
+    @State private var swipeFeedback: String?
 
-    init(event: GateEvent, appState: AppState) {
+    init(event: GateEvent, appState: AppState, onCollapse: @escaping () -> Void) {
         self.event = event
         self.appState = appState
+        self.onCollapse = onCollapse
         self._isExpired = State(initialValue: event.isExpired(at: appState.nowProvider()))
     }
 
-    var body: some View {
-        ZStack {
-            SentinelShellPalette.background
-                .ignoresSafeArea()
+    private var isLocked: Bool {
+        event.risk == .red
+    }
 
-            VStack(spacing: 0) {
-                if appState.isDemoMode {
-                    DemoModeBanner(language: appState.appLanguage) {
-                        dismiss()
-                        appState.exitDemoMode()
-                    }
-                }
+    private var cardBackground: Color {
+        isExpired
+            ? Color(red: 0.102, green: 0.114, blue: 0.137)
+            : SentinelShellPalette.surface
+    }
 
-                ShellTopBar(title: L10n.t(appState.isDemoMode ? "nav_title_detail_demo" : "nav_title_detail", appState.appLanguage)) {
-                    Button(L10n.t("action_close", appState.appLanguage)) { dismiss() }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(SentinelShellPalette.primaryText)
-                        .padding(.horizontal, 12)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                        .accessibilityIdentifier("detailCloseButton")
-                }
+    private var cardBorderColor: Color {
+        isExpired
+            ? Color(red: 0.216, green: 0.255, blue: 0.318)
+            : Color(red: 0.165, green: 0.192, blue: 0.251)
+    }
 
-                if isExpired {
-                    HStack(spacing: 8) {
-                        Image(systemName: "clock.badge.exclamationmark")
-                            .foregroundStyle(.red)
-                        Text(L10n.t("detail_expired_banner", appState.appLanguage))
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.red)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity)
-                    .background(Color.red.opacity(0.14))
-                    .accessibilityIdentifier("detailExpiredBanner")
-                }
+    private var accentBarColor: Color {
+        if isExpired { return Color(red: 0.420, green: 0.447, blue: 0.502) }
+        switch event.risk {
+        case .red: return Color(red: 0.937, green: 0.267, blue: 0.267)
+        case .orange: return Color(red: 0.961, green: 0.620, blue: 0.043)
+        case .none: return Color(red: 0.133, green: 0.773, blue: 0.369)
+        }
+    }
 
-                List {
-                    Section(L10n.t("detail_section_summary", appState.appLanguage)) {
-                        if appState.isDemoMode || event.id.hasPrefix("evt_demo_") {
-                            LabeledContent(L10n.t("detail_label_mode", appState.appLanguage)) {
-                                Text(L10n.t("detail_demo_badge", appState.appLanguage))
-                                    .font(.caption.bold())
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                        LabeledContent(L10n.t("detail_label_id", appState.appLanguage), value: event.id)
-                        LabeledContent(L10n.t("detail_label_action", appState.appLanguage), value: event.action)
-                        LabeledContent(L10n.t("detail_label_target", appState.appLanguage), value: event.target)
-                        if let visibilityLabel = L10n.visibilityLabel(event.visibility, appState.appLanguage) {
-                            LabeledContent(L10n.t("detail_label_visibility", appState.appLanguage), value: visibilityLabel)
-                        }
-                        LabeledContent(L10n.t("detail_label_caller", appState.appLanguage), value: event.caller)
-                        LabeledContent(L10n.t("detail_label_risk", appState.appLanguage), value: L10n.riskLabel(event.risk, appState.appLanguage))
-                    }
-                    .listRowBackground(SentinelShellPalette.surface)
+    private var leftSwipeDecision: DecisionKind {
+        appState.swapSwipeDirection ? .deny : .approve
+    }
 
-                    Section(L10n.t("detail_section_title_reason", appState.appLanguage)) {
-                        Text(event.title).font(.headline)
-                        if event.isReasonMissing {
-                            Text(L10n.t("detail_reason_missing", appState.appLanguage))
-                                .font(.subheadline.bold())
-                                .foregroundStyle(.orange)
-                        } else {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(L10n.t("detail_reason_label", appState.appLanguage))
-                                    .font(.caption.bold())
-                                    .foregroundStyle(.secondary)
-                                Text(verbatim: "「\(event.reason.trimmingCharacters(in: .whitespacesAndNewlines))」")
-                                    .font(.subheadline)
-                            }
-                        }
-                    }
-                    .listRowBackground(SentinelShellPalette.surface)
+    private var rightSwipeDecision: DecisionKind {
+        appState.swapSwipeDirection ? .approve : .deny
+    }
 
-                    Section(L10n.t("detail_section_scan", appState.appLanguage)) {
-                        if event.scan.isEmpty {
-                            Text(L10n.t("detail_scan_none", appState.appLanguage)).foregroundStyle(.green)
-                        } else {
-                            ForEach(event.scan.sortedHits, id: \.category) { hit in
-                                LabeledContent(hit.category, value: "× \(hit.count)")
-                            }
-                            if event.scan.escalated {
-                                LabeledContent(
-                                    L10n.t("detail_scan_escalated_label", appState.appLanguage),
-                                    value: L10n.t("detail_scan_escalated_value", appState.appLanguage)
-                                )
-                                    .foregroundStyle(.red)
-                            }
-                        }
-                    }
-                    .listRowBackground(SentinelShellPalette.surface)
-
-                    if let payload = event.payload, !payload.fields.isEmpty {
-                        Section(L10n.t("detail_payload_heading", appState.appLanguage)) {
-                            ForEach(Array(payload.fields.enumerated()), id: \.offset) { _, field in
-                                PayloadFieldRow(field: field)
-                            }
-                            if payload.truncated {
-                                Text(L10n.t("detail_payload_truncated", appState.appLanguage))
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                        .listRowBackground(SentinelShellPalette.surface)
-                    } else {
-                        Section(L10n.t("detail_payload_heading", appState.appLanguage)) {
-                            Text(L10n.f("detail_payload_ref", appState.appLanguage, event.bodyRef ?? "none"))
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                            Text(L10n.t("detail_payload_empty", appState.appLanguage))
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                        .listRowBackground(SentinelShellPalette.surface)
-                    }
-                }
-                .scrollContentBackground(.hidden)
-                .background(SentinelShellPalette.background)
+    private func triggerDecision(_ decision: DecisionKind) {
+        if isExpired || event.isExpired(at: appState.nowProvider()) {
+            isExpired = true
+            appState.discardExpiredEvent(eventId: event.id, showBanner: false)
+            return
+        }
+        guard !isSigning else { return }
+        Task {
+            isSigning = true
+            await appState.signDecision(
+                request: SignDecisionRequest(eventId: event.id, decision: decision)
+            )
+            isSigning = false
+            if event.isExpired(at: appState.nowProvider()) {
+                isExpired = true
+            } else if !appState.events.contains(where: { $0.id == event.id }) {
+                onCollapse()
             }
-            .safeAreaInset(edge: .bottom) {
-                HStack(spacing: 12) {
-                    Button {
-                        if isExpired || event.isExpired(at: appState.nowProvider()) {
-                            isExpired = true
-                            appState.discardExpiredEvent(eventId: event.id, showBanner: false)
-                            return
-                        }
-                        Task {
-                            isSigning = true
-                            await appState.signDecision(
-                                request: SignDecisionRequest(eventId: event.id, decision: .approve)
-                            )
-                            isSigning = false
-                            if event.isExpired(at: appState.nowProvider()) {
-                                isExpired = true
-                            } else if !appState.events.contains(where: { $0.id == event.id }) {
-                                dismiss()
-                            }
-                        }
-                    } label: {
-                        Text(isSigning ? L10n.t("detail_verifying", appState.appLanguage) : "✓")
-                            .fontWeight(.bold)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
-                    .accessibilityIdentifier("detailApproveButton")
-                    .disabled(isSigning || isExpired)
+        }
+    }
 
-                    Button {
-                        if isExpired || event.isExpired(at: appState.nowProvider()) {
-                            isExpired = true
-                            appState.discardExpiredEvent(eventId: event.id, showBanner: false)
-                            return
-                        }
-                        Task {
-                            isSigning = true
-                            await appState.signDecision(
-                                request: SignDecisionRequest(eventId: event.id, decision: .deny)
-                            )
-                            isSigning = false
-                            if event.isExpired(at: appState.nowProvider()) {
-                                isExpired = true
-                            } else if !appState.events.contains(where: { $0.id == event.id }) {
-                                dismiss()
-                            }
-                        }
-                    } label: {
-                        Text("✗")
-                            .fontWeight(.bold)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
+    private var headerBar: some View {
+        HStack(spacing: 8) {
+            Text("Sentinel Gate")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            if isExpired {
+                Text(L10n.t("detail_expired_banner", appState.appLanguage))
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Color(red: 0.898, green: 0.906, blue: 0.922))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.gray.opacity(0.28)))
+            } else if appState.isDemoMode || event.id.hasPrefix("evt_demo_") {
+                Text(L10n.t("detail_demo_badge", appState.appLanguage))
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.orange.opacity(0.16)))
+            }
+
+            Spacer(minLength: 4)
+
+            Label(event.caller, systemImage: "person")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(isExpired ? Color.gray : Color(red: 0.576, green: 0.773, blue: 0.992))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 8)
+    }
+
+    private var expiredBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "clock.badge.exclamationmark")
+                .foregroundStyle(.red)
+            Text(L10n.t("detail_expired_banner", appState.appLanguage))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.red)
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
+        .background(Color.red.opacity(0.14))
+        .accessibilityIdentifier("detailExpiredBanner")
+    }
+
+    private var reasonSection: some View {
+        Group {
+            if event.isReasonMissing {
+                Text(L10n.t("detail_reason_missing", appState.appLanguage))
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(Color(red: 0.988, green: 0.827, blue: 0.302))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.12))
+                    .overlay(alignment: .leading) {
+                        Rectangle().fill(Color.orange).frame(width: 3)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .accessibilityIdentifier("detailRejectButton")
-                    .disabled(isSigning || isExpired)
+            } else {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L10n.t("detail_reason_label", appState.appLanguage))
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    Text(verbatim: "「\(event.reason.trimmingCharacters(in: .whitespacesAndNewlines))」")
+                        .font(.subheadline)
+                        .italic()
+                        .foregroundStyle(SentinelShellPalette.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(SentinelShellPalette.background)
-                .overlay(alignment: .top) {
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.gray.opacity(0.10))
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(Color.gray.opacity(0.55)).frame(width: 3)
+                }
+            }
+        }
+    }
+
+    private var scanSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(L10n.t("detail_section_scan", appState.appLanguage))
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.secondary)
+
+            if event.scan.hits.isEmpty {
+                HStack {
+                    Text(L10n.t("detail_scan_none", appState.appLanguage))
+                    Spacer()
+                    Text("×0").monospacedDigit().foregroundStyle(.secondary)
+                }
+                .font(.subheadline)
+            } else {
+                ForEach(event.scan.hits.keys.sorted(), id: \.self) { category in
+                    HStack {
+                        Text(category.replacingOccurrences(of: "_", with: " "))
+                        Spacer()
+                        Text("×\(event.scan.hits[category] ?? 0)")
+                            .monospacedDigit()
+                            .fontWeight(.semibold)
+                    }
+                    .font(.subheadline)
+                }
+            }
+
+            if event.scan.escalated {
+                HStack {
+                    Text(L10n.t("detail_scan_escalated_label", appState.appLanguage))
+                    Spacer()
+                    Text(L10n.t("detail_scan_escalated_value", appState.appLanguage))
+                        .fontWeight(.bold)
+                }
+                .font(.caption)
+                .foregroundStyle(.red)
+            }
+        }
+        .padding(.top, 6)
+        .overlay(alignment: .top) {
+            Rectangle().fill(cardBorderColor).frame(height: 0.5)
+        }
+    }
+
+    private var payloadSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L10n.t("detail_payload_heading", appState.appLanguage))
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.secondary)
+
+            if let payload = event.payload, !payload.fields.isEmpty {
+                ForEach(Array(payload.fields.enumerated()), id: \.offset) { _, field in
+                    PayloadFieldRow(field: field)
+                }
+                if payload.truncated {
+                    Text(L10n.t("detail_payload_truncated", appState.appLanguage))
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            } else {
+                Text(L10n.f("detail_payload_ref", appState.appLanguage, event.bodyRef ?? "none"))
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                Text(L10n.t("detail_payload_empty", appState.appLanguage))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.top, 6)
+        .overlay(alignment: .top) {
+            Rectangle().fill(cardBorderColor).frame(height: 0.5)
+        }
+    }
+
+    private var metadataSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(L10n.t("detail_section_summary", appState.appLanguage))
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.secondary)
+                .padding(.bottom, 2)
+            LabeledContent(L10n.t("detail_label_id", appState.appLanguage), value: event.id)
+            LabeledContent(L10n.t("detail_label_risk", appState.appLanguage), value: L10n.riskLabel(event.risk, appState.appLanguage))
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.top, 6)
+        .overlay(alignment: .top) {
+            Rectangle().fill(cardBorderColor).frame(height: 0.5)
+        }
+    }
+
+    private var scrollableDetailBody: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(event.action)
+                        .font(.title.weight(.heavy))
+                        .foregroundStyle(isExpired ? Color(red: 0.82, green: 0.84, blue: 0.86) : .white)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 6) {
+                        Text(event.target)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        if let visibilityLabel = L10n.visibilityLabel(event.visibility, appState.appLanguage) {
+                            Text("· \(visibilityLabel)")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Text(event.title)
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(isExpired ? Color(red: 0.82, green: 0.84, blue: 0.86) : .white)
+                        .padding(.top, 4)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                reasonSection
+                scanSection
+                payloadSection
+                metadataSection
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("expandedCardScrollView")
+    }
+
+    private var stickyActionBar: some View {
+        VStack(spacing: 6) {
+            if let feedback = swipeFeedback {
+                Text(feedback)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Color(red: 0.988, green: 0.647, blue: 0.647))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 4)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    triggerDecision(.approve)
+                } label: {
+                    Text(isSigning ? L10n.t("detail_verifying", appState.appLanguage) : "✓")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(isExpired || isSigning ? Color(red: 0.612, green: 0.639, blue: 0.686) : .white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10)
+                                .fill(isExpired || isSigning ? Color(red: 0.216, green: 0.255, blue: 0.318) : Color(red: 0.086, green: 0.639, blue: 0.290))
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("detailApproveButton")
+                .disabled(isSigning || isExpired)
+
+                Button {
+                    triggerDecision(.deny)
+                } label: {
+                    Text("✗")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(isExpired || isSigning ? Color(red: 0.612, green: 0.639, blue: 0.686) : .white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10)
+                                .fill(isExpired || isSigning ? Color(red: 0.216, green: 0.255, blue: 0.318) : Color(red: 0.863, green: 0.149, blue: 0.149))
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("detailRejectButton")
+                .disabled(isSigning || isExpired)
+
+                Button {
+                    onCollapse()
+                } label: {
+                    Text(L10n.t("action_collapse", appState.appLanguage))
+                        .font(.subheadline.weight(.bold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .foregroundStyle(Color(red: 0.898, green: 0.906, blue: 0.922))
+                        .background(
+                            RoundedRectangle(cornerRadius: 10)
+                                .fill(Color(red: 0.122, green: 0.141, blue: 0.188))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(cardBorderColor, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("detailCloseButton")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+        .background(cardBackground)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(cardBorderColor)
+                .frame(height: 0.5)
+        }
+    }
+
+    private var swipeStampOverlay: some View {
+        let absDx = abs(dragOffsetX)
+        let alpha = min(1.0, max(0.0, Double((absDx - 16) / 70)))
+        let isRight = dragOffsetX > 0
+        let intendedDecision = isRight ? rightSwipeDecision : leftSwipeDecision
+        let lockedAttempt = isLocked && intendedDecision == .approve
+
+        return Group {
+            if !isExpired && absDx > 16 {
+                Text(
+                    lockedAttempt
+                        ? L10n.t("risk_red", appState.appLanguage)
+                        : (intendedDecision == .approve ? "✓" : "✗")
+                )
+                .font(.headline.weight(.heavy))
+                .foregroundStyle(
+                    lockedAttempt
+                        ? Color(red: 0.988, green: 0.827, blue: 0.302)
+                        : (intendedDecision == .approve
+                            ? Color(red: 0.525, green: 0.937, blue: 0.675)
+                            : Color(red: 0.988, green: 0.647, blue: 0.647))
+                )
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(
+                            (lockedAttempt ? Color.orange : (intendedDecision == .approve ? Color.green : Color.red))
+                                .opacity(0.22)
+                        )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(
+                            lockedAttempt ? Color.orange : (intendedDecision == .approve ? Color.green : Color.red),
+                            lineWidth: 2
+                        )
+                )
+                .rotationEffect(.degrees(isRight ? 8 : -8))
+                .opacity(alpha)
+                .padding(.top, 20)
+                .padding(.horizontal, 18)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isRight ? .topTrailing : .topLeading)
+                .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private func cardSwipeGesture(cardWidth: CGFloat, threshold: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 20)
+            .onChanged { value in
+                guard !isExpired, !isSigning else { return }
+                let dx = value.translation.width
+                let dy = value.translation.height
+                if !isDraggingHorizontally {
+                    if abs(dx) > 12 && abs(dx) > abs(dy) * 1.2 {
+                        isDraggingHorizontally = true
+                        swipeFeedback = nil
+                    } else {
+                        return
+                    }
+                }
+                let intendedDecision = dx > 0 ? rightSwipeDecision : leftSwipeDecision
+                if isLocked && intendedDecision == .approve {
+                    let sign: CGFloat = dx < 0 ? -1 : 1
+                    dragOffsetX = sign * min(abs(dx) * 0.22, 36)
+                } else {
+                    dragOffsetX = dx
+                }
+            }
+            .onEnded { value in
+                guard isDraggingHorizontally else { return }
+                isDraggingHorizontally = false
+                let dx = value.translation.width
+                let intendedDecision = dx > 0 ? rightSwipeDecision : leftSwipeDecision
+                if isLocked && intendedDecision == .approve {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
+                        dragOffsetX = 0
+                    }
+                    swipeFeedback = L10n.t("detail_locked_swipe_feedback", appState.appLanguage)
+                    return
+                }
+                if abs(dx) >= threshold {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        dragOffsetX = (dx > 0 ? 1 : -1) * cardWidth * 1.25
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                        triggerDecision(intendedDecision)
+                    }
+                } else {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
+                        dragOffsetX = 0
+                    }
+                }
+            }
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let cardWidth = max(proxy.size.width - 24, 1)
+            let threshold = max(85, cardWidth * 0.26)
+
+            ZStack {
+                SentinelShellPalette.background.opacity(0.92)
+                    .ignoresSafeArea(edges: .bottom)
+
+                VStack(spacing: 0) {
+                    headerBar
+                    if isExpired {
+                        expiredBanner
+                    }
+                    scrollableDetailBody
+                    stickyActionBar
+                }
+                .background(cardBackground)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .overlay(alignment: .leading) {
                     Rectangle()
-                        .fill(SentinelShellPalette.hairline)
-                        .frame(height: 0.5)
+                        .fill(accentBarColor)
+                        .frame(width: 4)
+                        .clipShape(
+                            UnevenRoundedRectangle(
+                                topLeadingRadius: 16,
+                                bottomLeadingRadius: 16
+                            )
+                        )
                 }
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16)
+                        .stroke(cardBorderColor, lineWidth: 1)
+                )
+                .overlay {
+                    swipeStampOverlay
+                }
+                .saturation(isExpired ? 0 : 1)
+                .opacity(isExpired ? 0.82 : 1)
+                .shadow(color: .black.opacity(isExpired ? 0 : 0.32), radius: 16, x: 0, y: 8)
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+                .padding(.bottom, 8)
+                .offset(x: dragOffsetX)
+                .rotationEffect(.degrees(Double(dragOffsetX) * 0.035))
+                .simultaneousGesture(cardSwipeGesture(cardWidth: cardWidth, threshold: threshold))
             }
         }
         .preferredColorScheme(.dark)

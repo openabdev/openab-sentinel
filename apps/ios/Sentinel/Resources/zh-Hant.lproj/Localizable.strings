@@ -3,6 +3,7 @@
 /* General */
 "app_name" = "Sentinel";
 "action_close" = "關閉";
+"action_collapse" = "收起";
 "action_exit" = "離開";
 "action_clear" = "清除";
 "action_menu" = "選單";
@@ -153,6 +154,7 @@
 "detail_payload_empty" = "此事件未附帶解碼後的請求內容。";
 "detail_expired_banner" = "此請求已過期";
 "detail_verifying" = "驗證中…";
+"detail_locked_swipe_feedback" = "高風險卡片已鎖定，禁止滑動核准，請檢視詳情後點「✓」。";
 
 /* Decision History */
 "history_empty_title" = "尚無決定紀錄";

@@ -472,6 +472,56 @@
     color: #9ca3af;
     cursor: not-allowed;
   }
+  /* In-place card expansion (#329 / #328 shared spec) */
+  .card-deck.has-expanded {
+    padding-bottom: 0;
+  }
+  .card-deck .deck-card.is-expanded {
+    display: flex;
+    flex-direction: column;
+    height: calc(100vh - 38px);
+    max-height: calc(100vh - 38px);
+    overflow: hidden;
+    padding-bottom: 12px;
+  }
+  .card-deck .deck-card.is-expanded .card-detail-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    padding-right: 2px;
+  }
+  .card-deck .deck-card.is-expanded .sg-reason-text {
+    display: block;
+    -webkit-line-clamp: unset;
+    overflow: visible;
+  }
+  .card-deck .deck-card.is-expanded .card-preview {
+    white-space: pre-wrap;
+    overflow: visible;
+    text-overflow: unset;
+  }
+  .card-actions-sticky {
+    flex: 0 0 auto;
+    position: sticky;
+    bottom: 0;
+    background: var(--surface);
+    padding-top: 8px;
+    margin-top: 6px;
+    border-top: 1px solid rgba(42, 49, 64, 0.7);
+    z-index: 4;
+  }
+  .card.is-expired .card-actions-sticky {
+    background: #1a1d23;
+    border-top-color: #374151;
+  }
+  .card-detail-scroll {
+    min-height: 0;
+  }
+  .card-deck .deck-card.is-hidden-by-expand {
+    display: none;
+  }
 </style>
 </head>
 <body data-theme="style-b">
@@ -486,7 +536,8 @@
     locale: 'zh-Hant',
     events: [],
     expiredCards: [],
-    swapSwipeDirection: false // false (default): Left=approve (Go), Right=reject (No Go)
+    swapSwipeDirection: false, // false (default): Left=approve (Go), Right=reject (No Go)
+    expandedEventId: null
   };
   let expiryTimerId = null;
 
@@ -502,6 +553,7 @@
       lockNote: '開啟詳情檢視後可於詳情內核准',
       viewDetails: '看詳情',
       viewDetail: '看詳情',
+      collapseDetails: '收起',
       reasonMissing: '未提供理由',
       reasonLabel: '理由（agent 自述）',
       styleAPrefix: '標題領銜',
@@ -540,6 +592,7 @@
       lockNote: 'Open detail view to review before approving',
       viewDetails: 'Details',
       viewDetail: 'Details',
+      collapseDetails: 'Collapse',
       reasonMissing: 'No reason provided',
       reasonLabel: 'Reason (agent self-reported)',
       styleAPrefix: 'Title-first',
@@ -749,18 +802,26 @@
       <div class="swipe-stamp ${leftClass}" data-stamp="left">${leftText}</div>
       <div class="swipe-stamp ${rightClass}" data-stamp="right">${rightText}</div>
     `;
+    const isExpanded = state.expandedEventId === event.id;
+    const toggleLabel = isExpanded ? t.collapseDetails : (expired ? t.viewDetails : t.viewDetail);
+    const expandedClass = isExpanded ? 'is-expanded' : '';
+    const expandedDataAttr = isExpanded ? 'data-expanded-card="true"' : '';
     const actionsHtml = expired ? `
-      <div class="actions">
-        <button class="btn-approve" disabled aria-disabled="true" data-action="approve">✓</button>
-        <button class="btn-reject" disabled aria-disabled="true" data-action="deny">✗</button>
-        <button class="btn-view" data-action="view">${escapeHtml(t.viewDetails)}</button>
+      <div class="${isExpanded ? 'card-actions-sticky' : ''}">
+        <div class="actions">
+          <button class="btn-approve" disabled aria-disabled="true" data-action="approve">✓</button>
+          <button class="btn-reject" disabled aria-disabled="true" data-action="deny">✗</button>
+          <button class="btn-view" data-action="view" aria-expanded="${isExpanded ? 'true' : 'false'}">${escapeHtml(toggleLabel)}</button>
+        </div>
       </div>
     ` : `
-      ${locked ? `<div class="lock-note">${escapeHtml(t.lockNote)}</div>` : ''}
-      <div class="actions">
-        <button class="btn-approve" ${locked ? 'disabled' : ''} data-action="approve">✓</button>
-        <button class="btn-reject" data-action="deny">✗</button>
-        <button class="btn-view" data-action="view">${escapeHtml(t.viewDetail)}</button>
+      <div class="${isExpanded ? 'card-actions-sticky' : ''}">
+        ${locked ? `<div class="lock-note">${escapeHtml(t.lockNote)}</div>` : ''}
+        <div class="actions">
+          <button class="btn-approve" ${locked ? 'disabled' : ''} data-action="approve">✓</button>
+          <button class="btn-reject" data-action="deny">✗</button>
+          <button class="btn-view" data-action="view" aria-expanded="${isExpanded ? 'true' : 'false'}">${escapeHtml(toggleLabel)}</button>
+        </div>
       </div>
     `;
     const expiredClass = expired ? 'is-expired' : '';
@@ -775,21 +836,23 @@
     if (state.theme === 'style-a') {
       // Style A: Title-first layout
       return `
-        <article class="card deck-card ${deckClass} ${expiredClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}" ${expiredAttr}>
+        <article class="card deck-card ${deckClass} ${expandedClass} ${expiredClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}" ${expiredAttr} ${expandedDataAttr}>
           ${stampHtml}
-          <div class="header-row">
-            <span class="meta-line" style="margin:0;">${escapeHtml(t.styleAPrefix)} · ${escapeHtml(event.id)}</span>
-            ${expired ? expiredBadgeHtml : `<span class="risk-badge ${escapeHtml(event.risk)}">${riskLabel(event.risk)}</span>`}
+          <div class="card-detail-scroll">
+            <div class="header-row">
+              <span class="meta-line" style="margin:0;">${escapeHtml(t.styleAPrefix)} · ${escapeHtml(event.id)}</span>
+              ${expired ? expiredBadgeHtml : `<span class="risk-badge ${escapeHtml(event.risk)}">${riskLabel(event.risk)}</span>`}
+            </div>
+            <div class="card-title">${escapeHtml(event.title)}</div>
+            <div class="meta-strip">
+              <span class="meta-chip">${escapeHtml(t.actionLabel)}<strong>${escapeHtml(event.action)}</strong></span>
+              <span class="meta-chip">${escapeHtml(t.targetLabel)}<strong>${escapeHtml(event.target)}</strong></span>
+              <span class="meta-chip">${escapeHtml(t.callerLabel)}<strong>${escapeHtml(event.caller)}</strong></span>
+            </div>
+            ${reasonHtml}
+            <div class="scan-row">${renderScanBadges(event)}</div>
+            <div class="expiry">${expired ? escapeHtml(t.expiredLabel) : `${escapeHtml(t.expiryLabel)}${escapeHtml(event.expiryLabel || event.expiry)}`}</div>
           </div>
-          <div class="card-title">${escapeHtml(event.title)}</div>
-          <div class="meta-strip">
-            <span class="meta-chip">${escapeHtml(t.actionLabel)}<strong>${escapeHtml(event.action)}</strong></span>
-            <span class="meta-chip">${escapeHtml(t.targetLabel)}<strong>${escapeHtml(event.target)}</strong></span>
-            <span class="meta-chip">${escapeHtml(t.callerLabel)}<strong>${escapeHtml(event.caller)}</strong></span>
-          </div>
-          ${reasonHtml}
-          <div class="scan-row">${renderScanBadges(event)}</div>
-          <div class="expiry">${expired ? escapeHtml(t.expiredLabel) : `${escapeHtml(t.expiryLabel)}${escapeHtml(event.expiryLabel || event.expiry)}`}</div>
           ${actionsHtml}
         </article>
       `;
@@ -812,25 +875,27 @@
       ? `<div class="card-preview">${escapeHtml(rawPreview)}</div>`
       : '';
     return `
-      <article class="card deck-card ${deckClass} ${expiredClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}" ${expiredAttr}>
+      <article class="card deck-card ${deckClass} ${expandedClass} ${expiredClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}" ${expiredAttr} ${expandedDataAttr}>
         ${stampHtml}
-        <div class="sg-topbar">
-          <span class="sg-brand">Sentinel Gate</span>
-          ${expired ? expiredBadgeHtml : ''}
-          <span class="caller-row">${callerSvg}<span>${escapeHtml(event.caller)}</span></span>
-        </div>
-        <div class="hero-action">${escapeHtml(actionHeadline)}</div>
-        <div class="hero-repo">${escapeHtml(repoLine)}</div>
-        <div class="card-title">${escapeHtml(event.title)}</div>
-        ${previewHtml}
-        ${reasonHtml}
-        <div class="sg-scan">
-          <div class="sg-scan-heading">${escapeHtml(t.scanHeading)}</div>
-          <ul class="sg-scan-list">${renderScanRows(event)}</ul>
-        </div>
-        <div class="sg-status ${escapeHtml(event.risk)}">
-          <span class="sg-status-dot" aria-hidden="true"></span>
-          <span>${escapeHtml(expired ? t.expiredLabel : riskStatusSentence(event.risk))}</span>
+        <div class="card-detail-scroll">
+          <div class="sg-topbar">
+            <span class="sg-brand">Sentinel Gate</span>
+            ${expired ? expiredBadgeHtml : ''}
+            <span class="caller-row">${callerSvg}<span>${escapeHtml(event.caller)}</span></span>
+          </div>
+          <div class="hero-action">${escapeHtml(actionHeadline)}</div>
+          <div class="hero-repo">${escapeHtml(repoLine)}</div>
+          <div class="card-title">${escapeHtml(event.title)}</div>
+          ${previewHtml}
+          ${reasonHtml}
+          <div class="sg-scan">
+            <div class="sg-scan-heading">${escapeHtml(t.scanHeading)}</div>
+            <ul class="sg-scan-list">${renderScanRows(event)}</ul>
+          </div>
+          <div class="sg-status ${escapeHtml(event.risk)}">
+            <span class="sg-status-dot" aria-hidden="true"></span>
+            <span>${escapeHtml(expired ? t.expiredLabel : riskStatusSentence(event.risk))}</span>
+          </div>
         </div>
         ${actionsHtml}
       </article>
@@ -1021,8 +1086,10 @@
     let html = '';
     if (state.events.length) {
       const visible = state.events.slice(0, 3);
+      const topExpanded = state.expandedEventId && visible[0]?.id === state.expandedEventId;
       const cardsHtml = visible.map((ev, idx) => {
-        const cls = idx === 0 ? 'is-top' : (idx === 1 ? 'is-next' : 'is-back');
+        let cls = idx === 0 ? 'is-top' : (idx === 1 ? 'is-next' : 'is-back');
+        if (topExpanded && idx > 0) cls += ' is-hidden-by-expand';
         return renderCard(ev, cls, false);
       }).join('');
       const hintText = state.swapSwipeDirection ? t.hintSwapped : t.hintDefault;
@@ -1031,7 +1098,7 @@
           <span>${escapeHtml(t.remaining(state.events.length))}</span>
           <span>${escapeHtml(hintText)}</span>
         </div>
-        <div class="card-deck">${cardsHtml}</div>
+        <div class="card-deck ${topExpanded ? 'has-expanded' : ''}">${cardsHtml}</div>
       `;
     } else {
       html += `<div class="card"><div class="meta-line">${escapeHtml(t.emptyDeck)}</div></div>`;
@@ -1109,6 +1176,14 @@
     setLocale(locale) {
       const normalized = String(locale ?? '').trim().toLowerCase();
       state.locale = normalized === 'en' ? 'en' : 'zh-Hant';
+      render();
+    },
+    setExpanded(eventId) {
+      state.expandedEventId = eventId || null;
+      render();
+    },
+    collapseCard() {
+      state.expandedEventId = null;
       render();
     }
   };
