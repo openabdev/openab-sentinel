@@ -124,6 +124,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     private var activeProfileKeyPresent: Boolean = false
     private var activeTransportEndpoint: String? = null
+    @Volatile
     private var wsConnected: Boolean = false
     private var wsConnecting: Boolean = false
     private var wsHasConnectedInSession: Boolean = false
@@ -301,9 +302,14 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     private fun updateConnectionIndicator() {
         val presentation = currentConnectionPresentation()
+        val chipText = if (store.demoModeEnabled) {
+            "${presentation.chipText} · ${store.demoRatePerHour}/hr"
+        } else {
+            presentation.chipText
+        }
         (statusDot.background as? GradientDrawable)?.setColor(Color.parseColor(presentation.colorHex))
-        statusLabel.text = presentation.chipText
-        statusChip.contentDescription = "Connection status: ${presentation.chipText}"
+        statusLabel.text = chipText
+        statusChip.contentDescription = "Connection status: $chipText"
     }
 
     private fun activePairedOrigin(): String? =
@@ -609,7 +615,6 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             onStateChange = { connected ->
                 runOnUiThread {
                     if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
-                        wsConnected = connected
                         if (connected) {
                             if (initialCatchUpFailed) {
                                 newCardTracker.markSeededIfUnseeded()
@@ -1006,7 +1011,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     override fun onDemoRateChanged(ratePerHour: Int) {
         if (store.demoModeEnabled) {
-            statusLabel.text = "DEMO (Offline · ${store.demoRatePerHour}/hr)"
+            updateConnectionIndicator()
             startDemoGenerator()
         }
     }
