@@ -3561,22 +3561,26 @@ impl GateStore {
             return Ok((device_id, Some(token_hash)));
         }
 
-        // Legacy session-less fallback is permitted only when exactly one active device
-        // exists for this tailnet_identity (and passkey sessions are not required).
-        let active_device_ids: Vec<String> = guard
-            .devices
-            .values()
-            .filter(|d| !d.revoked && d.tailnet_identity == norm_id)
-            .map(|d| d.device_id.clone())
-            .collect();
+        // Legacy session-less fallback is permitted only when this tailnet_identity has
+        // exactly one device record total, it is active (never had a second or revoked record),
+        // and passkey sessions are not required.
+        let mut total_records = 0usize;
+        let mut has_revoked = false;
+        let mut active_device_ids: Vec<String> = Vec::new();
+        for d in guard.devices.values() {
+            if d.tailnet_identity == norm_id {
+                total_records += 1;
+                if d.revoked {
+                    has_revoked = true;
+                } else {
+                    active_device_ids.push(d.device_id.clone());
+                }
+            }
+        }
 
         match active_device_ids.as_slice() {
             [] => {
-                if guard
-                    .devices
-                    .values()
-                    .any(|d| d.revoked && d.tailnet_identity == norm_id)
-                {
+                if has_revoked {
                     return Err(GateError::device_revoked(
                         "enrolled device for this peer has been revoked",
                     ));
@@ -3586,6 +3590,22 @@ impl GateStore {
                 ))
             }
             [device_id] => {
+                if total_records > 1 || has_revoked {
+                    Self::push_audit(
+                        &mut guard,
+                        now,
+                        "session_rejected",
+                        Some(&norm_id),
+                        None,
+                        None,
+                        None,
+                        "rejected",
+                        Some("session_required"),
+                    );
+                    return Err(GateError::session_required(
+                        "multiple or revoked device records exist for this peer; passkey session bearer is required to disambiguate device",
+                    ));
+                }
                 let has_passkey = guard
                     .passkey_credentials
                     .values()

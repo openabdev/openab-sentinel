@@ -1363,3 +1363,83 @@ fn dual_device_first_response_wins_audit_and_online_offline_fanout() {
         "audit must record second device_id for rejected already_resolved decision"
     );
 }
+
+#[test]
+fn sessionless_fallback_is_history_aware_after_sibling_revocation() {
+    let tmp = TempDir::new("multidev_history");
+    let store_path = tmp.path.join("devices.json");
+    let now = OffsetDateTime::now_utc();
+    let bob = "bob@example.com";
+    let store = GateStore::open(gate_config(), &store_path).expect("open store");
+
+    let key_a = TestKey::generate();
+    let key_b = TestKey::generate();
+    let key_bob = TestKey::generate();
+
+    // Enroll A on ALICE -> single clean record, legacy session-less access allowed.
+    enroll(
+        &store,
+        &key_a,
+        EnrollParams {
+            tailnet_id: ALICE,
+            device_id: "dev_hist_a",
+            key_id: "key_hist_a",
+            apns_token: None,
+            apns_env: None,
+            fcm_token: None,
+        },
+        now,
+    );
+    let (resolved, sess) = store
+        .check_peer_feed_access_with_session(ALICE, None, now)
+        .expect("single-device identity allows legacy session-less access");
+    assert_eq!(resolved, "dev_hist_a");
+    assert!(sess.is_none());
+
+    // Enroll B on ALICE, then revoke B so active count returns to 1 (A active, B revoked).
+    enroll(
+        &store,
+        &key_b,
+        EnrollParams {
+            tailnet_id: ALICE,
+            device_id: "dev_hist_b",
+            key_id: "key_hist_b",
+            apns_token: None,
+            apns_env: None,
+            fcm_token: None,
+        },
+        now,
+    );
+    store
+        .revoke_device("dev_hist_b", ALICE, now)
+        .expect("revoke sibling B");
+    assert!(store.is_device_active("dev_hist_a"));
+    assert!(!store.is_device_active("dev_hist_b"));
+
+    // Session-less access must now fail closed with session_required (history-aware).
+    let err = store
+        .check_peer_feed_access_with_session(ALICE, None, now)
+        .unwrap_err();
+    assert_eq!(err.code, "session_required");
+
+    // Mirror assertion: a separate single-device identity with no second/revoked record
+    // still permits legacy session-less access.
+    enroll(
+        &store,
+        &key_bob,
+        EnrollParams {
+            tailnet_id: bob,
+            device_id: "dev_bob_only",
+            key_id: "key_bob_only",
+            apns_token: None,
+            apns_env: None,
+            fcm_token: None,
+        },
+        now,
+    );
+    let (bob_dev, bob_sess) = store
+        .check_peer_feed_access_with_session(bob, None, now)
+        .expect("clean single-device identity allows legacy session-less access");
+    assert_eq!(bob_dev, "dev_bob_only");
+    assert!(bob_sess.is_none());
+}
