@@ -56,7 +56,7 @@ data class ProfileSplitMenuItem(
 
 /**
  * Pure presentation-layer snapshot for the read-only endpoint info rows at the top
- * of Settings, mirroring iOS Settings section 1 (#360).
+ * of Settings, mirroring the iOS endpoint section (#360).
  *
  * Endpoint URL, pairing status, Device ID, and RP ID are displayed unmasked;
  * masking applies strictly to key material.
@@ -698,7 +698,9 @@ object SettingsDialog {
             setPadding(pad, pad, pad, pad)
         }
 
-        // Read-only current endpoint info card mirroring iOS Settings section 1 (#360).
+        // Read-only current endpoint info card mirroring the iOS endpoint section (#360).
+        // Palette colors are dark-surface inspired-by tones (not exact SentinelShellPalette values).
+        // Version row is an Android-only addition per owner direction.
         root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_current_endpoint)))
         val infoCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -1387,8 +1389,10 @@ object SettingsDialog {
     }
 
     /**
-     * Renders a single Material 3-inspired split button:
-     * `[ primary "Use" | ▽ ]` sharing one rounded pill outline and vertical divider (#360).
+     * Renders a single Android-original Material 3-inspired split button per #360 owner
+     * direction (iOS has no split button; it uses separate Form buttons):
+     * `[ primary "Use" | ▽ ]` sharing one rounded pill outline and vertical divider.
+     * Uses `content = null` with an opaque mask so each segment ripples cleanly on press.
      */
     private fun createProfileSplitButton(
         context: Context,
@@ -1407,15 +1411,15 @@ object SettingsDialog {
             setColor(Color.parseColor("#262D3B"))
             setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#3B4559"))
         }
-        val leftRippleShape = GradientDrawable().apply {
+        val leftRippleMask = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadii = floatArrayOf(radius, radius, 0f, 0f, 0f, 0f, radius, radius)
-            setColor(Color.TRANSPARENT)
+            setColor(Color.WHITE)
         }
-        val rightRippleShape = GradientDrawable().apply {
+        val rightRippleMask = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadii = floatArrayOf(0f, 0f, radius, radius, radius, radius, 0f, 0f)
-            setColor(Color.TRANSPARENT)
+            setColor(Color.WHITE)
         }
         val rippleColor = ColorStateList.valueOf(Color.parseColor("#3093C5FD"))
 
@@ -1441,7 +1445,7 @@ object SettingsDialog {
             isClickable = canSelect
             isFocusable = canSelect
             alpha = if (canSelect) 1.0f else 0.45f
-            background = RippleDrawable(rippleColor, leftRippleShape, leftRippleShape)
+            background = RippleDrawable(rippleColor, null, leftRippleMask)
             setPadding((16 * density).toInt(), 0, (14 * density).toInt(), 0)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -1469,7 +1473,7 @@ object SettingsDialog {
             contentDescription = chevronContentDescription
             isClickable = true
             isFocusable = true
-            background = RippleDrawable(rippleColor, rightRippleShape, rightRippleShape)
+            background = RippleDrawable(rippleColor, null, rightRippleMask)
             minWidth = (40 * density).toInt()
             setPadding((10 * density).toInt(), 0, (12 * density).toInt(), 0)
             layoutParams = LinearLayout.LayoutParams(
