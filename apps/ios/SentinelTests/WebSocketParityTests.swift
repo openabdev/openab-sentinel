@@ -818,4 +818,129 @@ final class WebSocketParityTests: XCTestCase {
         XCTAssertTrue(appState.eventSocket === activeSocket)
         XCTAssertFalse(transport.opened[1].handle.cancelled)
     }
+
+    func testBoundedReconnectStopsAndCallsOnReconnectExhausted() {
+        let transport = FakeFeedTransport()
+        var scheduled: [() -> Void] = []
+        var exhaustedCount = 0
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: "https://gate-a.example.test",
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            maxReconnectAttempts: 2,
+            onReconnectExhausted: { exhaustedCount += 1 },
+            reconnectDelay: { _ in 0 },
+            scheduleWork: { _, work in
+                scheduled.append(work)
+                return DispatchWorkItem {}
+            }
+        )
+        socket.connect()
+        XCTAssertEqual(transport.opened.count, 1)
+
+        // Failure 1 -> schedules retry 1
+        transport.opened[0].listener.onFailure(URLError(.cannotConnectToHost), nil)
+        XCTAssertEqual(exhaustedCount, 0)
+        XCTAssertEqual(scheduled.count, 1)
+        scheduled.removeFirst()()
+        XCTAssertEqual(transport.opened.count, 2)
+
+        // Failure 2 -> schedules retry 2
+        transport.opened[1].listener.onFailure(URLError(.cannotConnectToHost), nil)
+        XCTAssertEqual(exhaustedCount, 0)
+        XCTAssertEqual(scheduled.count, 1)
+        scheduled.removeFirst()()
+        XCTAssertEqual(transport.opened.count, 3)
+
+        // Failure 3 -> exhausted, no further retries scheduled
+        transport.opened[2].listener.onFailure(URLError(.cannotConnectToHost), nil)
+        XCTAssertEqual(exhaustedCount, 1)
+        XCTAssertTrue(scheduled.isEmpty)
+
+        socket.disconnect()
+    }
+
+    @MainActor
+    func testDisconnectEventFeedClearsDisconnectDetailAndExhaustedState() async {
+        let suiteName = "sentinel.ws.disconnectclear.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let passkeyStore = InMemoryPasskeySessionStore()
+        passkeyStore.storedCredentialId = "cred-01"
+        passkeyStore.storedSession = PasskeySession(
+            sessionToken: "sess_test_clear",
+            expiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)),
+            ttlSecs: 3600,
+            deviceId: "dev-test-01",
+            rpId: "gate.example.com"
+        )
+
+        let transport = FakeFeedTransport()
+        let appState = AppState(
+            passkeySessionStore: passkeyStore,
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: StubGateClient(),
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+        appState.isAuthenticated = true
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+
+        transport.opened[0].listener.onFailure(URLError(.timedOut), 502)
+        await Task.yield()
+        await Task.yield()
+        XCTAssertNotNil(appState.wsDisconnectDetail)
+
+        appState.disconnectEventFeed()
+        XCTAssertNil(appState.wsDisconnectDetail)
+        XCTAssertFalse(appState.wsConnected)
+        XCTAssertFalse(appState.wsConnecting)
+        XCTAssertFalse(appState.wsReconnectExhausted)
+        XCTAssertEqual(appState.connectionStatusPresentation.tone, .red)
+        XCTAssertNil(appState.connectionStatusPresentation.lastErrorText)
+    }
+
+    @MainActor
+    func testAPNsSyncRecordScopesLastConnectedAtAndBlocksStaleGreen() async {
+        let suiteName = "sentinel.apns.scope.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set("https://gate-a.example.test", forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.apns.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate-a.example.test", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let mockAPNs = MockAPNsService()
+        _ = await mockAPNs.registerForRemoteNotifications()
+        await mockAPNs.syncToken(endpointRaw: "https://gate-a.example.test", deviceId: "dev-test-01")
+
+        let appState = AppState(
+            passkeySessionStore: InMemoryPasskeySessionStore(),
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: StubGateClient(),
+            apnsService: mockAPNs,
+            userDefaults: defaults
+        )
+        // Synced for gate-a -> green and truthful non-Never timestamp
+        let connected = appState.connectionStatusPresentation
+        XCTAssertEqual(connected.tone, .green)
+        XCTAssertNotEqual(connected.lastConnectedText, "Never")
+
+        // Switch endpoint to gate-b -> must NOT show stale green or gate-a timestamp
+        appState.endpoint = "https://gate-b.example.test"
+        let switched = appState.connectionStatusPresentation
+        XCTAssertNotEqual(switched.tone, .green)
+        XCTAssertEqual(switched.lastConnectedText, "Never")
+    }
 }

@@ -47,9 +47,13 @@ class EventFeedSocket(
     private val onDisconnectDetail: (detail: String) -> Unit = {},
     private val onProtocolWarning: (warning: String) -> Unit = {},
     private val reconnectDelayMillis: (attempt: Int) -> Long = ::defaultReconnectDelayMillis,
+    private val maxReconnectAttempts: Int = DEFAULT_MAX_RECONNECT_ATTEMPTS,
+    private val onReconnectExhausted: () -> Unit = {},
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
 ) {
     companion object {
+        const val DEFAULT_MAX_RECONNECT_ATTEMPTS = 5
+
         /**
          * Client WebSocket ping interval (seconds). Must stay shorter than the server
          * `WS_PING_INTERVAL` (30s) and `WS_IDLE_TIMEOUT` (90s) so idle links stay fresh
@@ -105,6 +109,7 @@ class EventFeedSocket(
     fun connect() {
         synchronized(lock) {
             stopped = false
+            reconnectAttempt = 0
             reconnectFuture?.cancel(false)
             reconnectFuture = null
             openSocketLocked()
@@ -276,22 +281,33 @@ class EventFeedSocket(
     }
 
     private fun scheduleReconnect(expectedGen: Long) {
+        var exhausted = false
         synchronized(lock) {
             if (stopped || expectedGen != socketGeneration) return
-            val delayMs = reconnectDelayMillis(reconnectAttempt).coerceAtLeast(0L)
-            reconnectAttempt += 1
-            reconnectFuture?.cancel(false)
-            reconnectFuture = scheduler.schedule(
-                {
-                    synchronized(lock) {
-                        if (!stopped && expectedGen == socketGeneration) {
-                            openSocketLocked()
+            val limit = maxReconnectAttempts.coerceAtLeast(0)
+            if (reconnectAttempt >= limit) {
+                reconnectFuture?.cancel(false)
+                reconnectFuture = null
+                exhausted = true
+            } else {
+                val delayMs = reconnectDelayMillis(reconnectAttempt).coerceAtLeast(0L)
+                reconnectAttempt += 1
+                reconnectFuture?.cancel(false)
+                reconnectFuture = scheduler.schedule(
+                    {
+                        synchronized(lock) {
+                            if (!stopped && expectedGen == socketGeneration) {
+                                openSocketLocked()
+                            }
                         }
-                    }
-                },
-                delayMs,
-                TimeUnit.MILLISECONDS
-            )
+                    },
+                    delayMs,
+                    TimeUnit.MILLISECONDS
+                )
+            }
+        }
+        if (exhausted) {
+            onReconnectExhausted()
         }
     }
 }

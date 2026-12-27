@@ -132,13 +132,18 @@ enum ConnectionStatusFormatter {
     static func resolvePhase(
         isDemoMode: Bool,
         isPaired: Bool,
+        keyPresent: Bool = true,
         connectionMode: ConnectionMode,
+        transportBoundToActiveEndpoint: Bool = true,
         wsConnected: Bool,
         wsConnecting: Bool,
         wsHasConnectedInSession: Bool,
+        wsReconnectExhausted: Bool = false,
         wsDisconnectDetail: String?,
         apnsRegistrationState: APNsRegistrationState,
-        apnsTokenSyncState: APNsTokenSyncState
+        apnsTokenSyncState: APNsTokenSyncState,
+        apnsSyncMatchesActiveTarget: Bool = true,
+        apnsFailureMatchesActiveTarget: Bool = true
     ) -> (phase: ConnectionPhase, lastError: String?) {
         if isDemoMode {
             return (.demo, nil)
@@ -146,32 +151,47 @@ enum ConnectionStatusFormatter {
         guard isPaired else {
             return (.noProfile, nil)
         }
+        guard keyPresent else {
+            return (.disconnected, "Device key missing — re-pair required")
+        }
 
         switch connectionMode {
         case .websocket:
             if wsConnected {
-                return (.connected, nil)
+                if transportBoundToActiveEndpoint {
+                    return (.connected, nil)
+                }
+                return (.disconnected, "Transport endpoint mismatch")
             }
             let detail = wsDisconnectDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
             let cleanDetail = (detail?.isEmpty == false) ? detail : nil
-            if wsHasConnectedInSession || cleanDetail != nil {
+            if wsReconnectExhausted {
+                return (.disconnected, cleanDetail ?? "Connection failed after retries")
+            }
+            if wsConnecting && wsHasConnectedInSession {
                 return (.reconnecting, cleanDetail)
             }
             if wsConnecting {
-                return (.connecting, nil)
+                return (cleanDetail != nil ? .reconnecting : .connecting, cleanDetail)
             }
-            return (.disconnected, nil)
+            return (.disconnected, cleanDetail)
 
         case .apns:
             switch apnsRegistrationState {
-            case .registered:
+            case .registered(let registeredToken):
                 switch apnsTokenSyncState {
-                case .synced:
-                    return (.connected, nil)
+                case .synced(let syncedToken):
+                    if apnsSyncMatchesActiveTarget && syncedToken == registeredToken {
+                        return (.connected, nil)
+                    }
+                    return (.connecting, nil)
                 case .idle:
                     return (.connecting, nil)
                 case .failed(let message):
-                    return (.disconnected, message)
+                    if apnsFailureMatchesActiveTarget {
+                        return (.disconnected, message)
+                    }
+                    return (.connecting, nil)
                 }
             case .idle:
                 return (.connecting, nil)

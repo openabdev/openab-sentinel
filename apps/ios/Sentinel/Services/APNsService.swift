@@ -63,6 +63,22 @@ enum APNsTokenSyncState: Equatable {
     case failed(String)
 }
 
+/// Per-target APNs token sync success metadata scoped to `(endpoint, deviceId, tokenHex)`.
+struct APNsSyncRecord: Equatable {
+    let endpoint: String
+    let deviceId: String
+    let tokenHex: String
+    let syncedAt: Date
+}
+
+/// Per-target APNs token sync failure metadata scoped to `(endpoint, deviceId, tokenHex)`.
+struct APNsSyncFailureRecord: Equatable {
+    let endpoint: String
+    let deviceId: String
+    let tokenHex: String?
+    let message: String
+}
+
 /// Mockable client for registering/clearing the device APNs token with the paired daemon.
 protocol APNsTokenClientProtocol: AnyObject {
     func uploadToken(
@@ -208,6 +224,8 @@ protocol APNsServiceProtocol: AnyObject {
     var currentTokenHex: String? { get }
     var registrationState: APNsRegistrationState { get }
     var tokenSyncState: APNsTokenSyncState { get }
+    var lastSyncRecord: APNsSyncRecord? { get }
+    var lastSyncFailure: APNsSyncFailureRecord? { get }
     var lastUnregisterError: String? { get }
     var onOpenEvent: ((String) -> Void)? { get set }
     var onSilentPushWakeup: (() async -> UIBackgroundFetchResult)? { get set }
@@ -223,6 +241,11 @@ protocol APNsServiceProtocol: AnyObject {
     )
     func syncToken(endpointRaw: String, deviceId: String) async
     func unregisterToken(endpointRaw: String, deviceId: String) async throws
+}
+
+extension APNsServiceProtocol {
+    var lastSyncRecord: APNsSyncRecord? { nil }
+    var lastSyncFailure: APNsSyncFailureRecord? { nil }
 }
 
 /// Default hex encoder for APNs device token `Data`.
@@ -243,6 +266,8 @@ final class APNsService: APNsServiceProtocol {
         }
     }
     private(set) var tokenSyncState: APNsTokenSyncState = .idle
+    private(set) var lastSyncRecord: APNsSyncRecord?
+    private(set) var lastSyncFailure: APNsSyncFailureRecord?
     private(set) var lastUnregisterError: String?
 
     var onOpenEvent: ((String) -> Void)?
@@ -330,9 +355,27 @@ final class APNsService: APNsServiceProtocol {
                 endpointRaw: trimmedEndpoint,
                 deviceId: trimmedDeviceId
             )
+            lastSyncRecord = APNsSyncRecord(
+                endpoint: trimmedEndpoint,
+                deviceId: trimmedDeviceId,
+                tokenHex: tokenHex,
+                syncedAt: Date()
+            )
+            lastSyncFailure = nil
             tokenSyncState = .synced(tokenHex: tokenHex)
         } catch {
             // Best-effort sync: record upload error separately without clobbering OS registrationState.
+            if let existing = lastSyncRecord,
+               existing.endpoint == trimmedEndpoint,
+               existing.deviceId == trimmedDeviceId {
+                lastSyncRecord = nil
+            }
+            lastSyncFailure = APNsSyncFailureRecord(
+                endpoint: trimmedEndpoint,
+                deviceId: trimmedDeviceId,
+                tokenHex: tokenHex,
+                message: error.localizedDescription
+            )
             tokenSyncState = .failed(error.localizedDescription)
             apnsLogger.error("APNs token sync failed for device \(trimmedDeviceId, privacy: .public): \(error.localizedDescription, privacy: .public)")
         }
@@ -366,6 +409,8 @@ final class MockAPNsService: APNsServiceProtocol {
         }
     }
     private(set) var tokenSyncState: APNsTokenSyncState = .idle
+    private(set) var lastSyncRecord: APNsSyncRecord?
+    private(set) var lastSyncFailure: APNsSyncFailureRecord?
     private(set) var lastUnregisterError: String?
 
     var onOpenEvent: ((String) -> Void)?
@@ -412,7 +457,16 @@ final class MockAPNsService: APNsServiceProtocol {
 
     func syncToken(endpointRaw: String, deviceId: String) async {
         guard let tokenHex = currentTokenHex, !tokenHex.isEmpty else { return }
+        let trimmedEndpoint = endpointRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDeviceId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         syncedTokens.append((endpoint: endpointRaw, deviceId: deviceId, tokenHex: tokenHex))
+        lastSyncRecord = APNsSyncRecord(
+            endpoint: trimmedEndpoint,
+            deviceId: trimmedDeviceId,
+            tokenHex: tokenHex,
+            syncedAt: Date()
+        )
+        lastSyncFailure = nil
         tokenSyncState = .synced(tokenHex: tokenHex)
     }
 

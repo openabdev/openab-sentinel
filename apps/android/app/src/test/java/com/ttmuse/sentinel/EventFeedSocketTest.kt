@@ -490,4 +490,44 @@ class EventFeedSocketTest {
 
         feed.shutdown()
     }
+
+    @Test
+    fun boundedReconnectStopsAndCallsOnReconnectExhausted() {
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        var exhaustedCount = 0
+        val feed = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate-a.example.test",
+            onEvent = {},
+            onResyncRequested = {},
+            reconnectDelayMillis = { 0L },
+            maxReconnectAttempts = 2,
+            onReconnectExhausted = { exhaustedCount += 1 },
+            scheduler = scheduler
+        )
+        feed.connect()
+        assertEquals(1, transport.openedSockets.size)
+
+        val (ws1, listener1) = transport.openedSockets[0]
+        listener1.onFailure(ws1, IOException("fail-1"), null)
+        assertEquals(0, exhaustedCount)
+        assertTrue(scheduler.runNext())
+        assertEquals(2, transport.openedSockets.size)
+
+        val (ws2, listener2) = transport.openedSockets[1]
+        listener2.onFailure(ws2, IOException("fail-2"), null)
+        assertEquals(0, exhaustedCount)
+        assertTrue(scheduler.runNext())
+        assertEquals(3, transport.openedSockets.size)
+
+        val (ws3, listener3) = transport.openedSockets[2]
+        listener3.onFailure(ws3, IOException("fail-3"), null)
+        assertEquals(1, exhaustedCount)
+        assertEquals(0, scheduler.pendingCount())
+        assertFalse(scheduler.runNext())
+        assertEquals(3, transport.openedSockets.size)
+
+        feed.shutdown()
+    }
 }

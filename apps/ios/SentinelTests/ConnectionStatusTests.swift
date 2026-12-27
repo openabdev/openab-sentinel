@@ -236,4 +236,128 @@ final class ConnectionStatusTests: XCTestCase {
     func testFormatTimestampReturnsNeverWhenNil() {
         XCTAssertEqual(ConnectionStatusFormatter.formatTimestamp(nil), "Never")
     }
+
+    func testResolvePhaseBlocksGreenWhenKeyMissing() {
+        let resolved = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode: false,
+            isPaired: true,
+            keyPresent: false,
+            connectionMode: .websocket,
+            transportBoundToActiveEndpoint: true,
+            wsConnected: true,
+            wsConnecting: false,
+            wsHasConnectedInSession: true,
+            wsDisconnectDetail: nil,
+            apnsRegistrationState: .idle,
+            apnsTokenSyncState: .idle
+        )
+        XCTAssertEqual(resolved.phase, .disconnected)
+        XCTAssertEqual(resolved.lastError, "Device key missing — re-pair required")
+    }
+
+    func testResolvePhaseBlocksGreenWhenTransportEndpointMismatch() {
+        let resolved = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode: false,
+            isPaired: true,
+            keyPresent: true,
+            connectionMode: .websocket,
+            transportBoundToActiveEndpoint: false,
+            wsConnected: true,
+            wsConnecting: false,
+            wsHasConnectedInSession: true,
+            wsDisconnectDetail: nil,
+            apnsRegistrationState: .idle,
+            apnsTokenSyncState: .idle
+        )
+        XCTAssertEqual(resolved.phase, .disconnected)
+        XCTAssertEqual(resolved.lastError, "Transport endpoint mismatch")
+    }
+
+    func testResolvePhaseTerminatesInDisconnectedWhenRetriesExhaustedOrNotRetrying() {
+        let exhausted = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode: false,
+            isPaired: true,
+            keyPresent: true,
+            connectionMode: .websocket,
+            transportBoundToActiveEndpoint: true,
+            wsConnected: false,
+            wsConnecting: false,
+            wsHasConnectedInSession: false,
+            wsReconnectExhausted: true,
+            wsDisconnectDetail: "HTTP 502 Bad Gateway",
+            apnsRegistrationState: .idle,
+            apnsTokenSyncState: .idle
+        )
+        XCTAssertEqual(exhausted.phase, .disconnected)
+        XCTAssertEqual(exhausted.lastError, "HTTP 502 Bad Gateway")
+
+        let firstFailureStopped = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode: false,
+            isPaired: true,
+            keyPresent: true,
+            connectionMode: .websocket,
+            transportBoundToActiveEndpoint: true,
+            wsConnected: false,
+            wsConnecting: false,
+            wsHasConnectedInSession: false,
+            wsReconnectExhausted: false,
+            wsDisconnectDetail: "Connection refused",
+            apnsRegistrationState: .idle,
+            apnsTokenSyncState: .idle
+        )
+        XCTAssertEqual(firstFailureStopped.phase, .disconnected)
+        XCTAssertEqual(firstFailureStopped.lastError, "Connection refused")
+    }
+
+    func testResolvePhaseAPNsRequiresMatchingTargetAndToken() {
+        let wrongTarget = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode: false,
+            isPaired: true,
+            keyPresent: true,
+            connectionMode: .apns,
+            transportBoundToActiveEndpoint: false,
+            wsConnected: false,
+            wsConnecting: false,
+            wsHasConnectedInSession: false,
+            wsDisconnectDetail: nil,
+            apnsRegistrationState: .registered(tokenHex: "tok-a"),
+            apnsTokenSyncState: .synced(tokenHex: "tok-a"),
+            apnsSyncMatchesActiveTarget: false
+        )
+        XCTAssertEqual(wrongTarget.phase, .connecting)
+
+        let wrongToken = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode: false,
+            isPaired: true,
+            keyPresent: true,
+            connectionMode: .apns,
+            transportBoundToActiveEndpoint: false,
+            wsConnected: false,
+            wsConnecting: false,
+            wsHasConnectedInSession: false,
+            wsDisconnectDetail: nil,
+            apnsRegistrationState: .registered(tokenHex: "tok-new"),
+            apnsTokenSyncState: .synced(tokenHex: "tok-old"),
+            apnsSyncMatchesActiveTarget: true
+        )
+        XCTAssertEqual(wrongToken.phase, .connecting)
+
+        let foreignFailure = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode: false,
+            isPaired: true,
+            keyPresent: true,
+            connectionMode: .apns,
+            transportBoundToActiveEndpoint: false,
+            wsConnected: false,
+            wsConnecting: false,
+            wsHasConnectedInSession: false,
+            wsDisconnectDetail: nil,
+            apnsRegistrationState: .registered(tokenHex: "tok-a"),
+            apnsTokenSyncState: .failed("HTTP 502"),
+            apnsSyncMatchesActiveTarget: false,
+            apnsFailureMatchesActiveTarget: false
+        )
+        XCTAssertEqual(foreignFailure.phase, .connecting)
+        XCTAssertNil(foreignFailure.lastError)
+    }
 }

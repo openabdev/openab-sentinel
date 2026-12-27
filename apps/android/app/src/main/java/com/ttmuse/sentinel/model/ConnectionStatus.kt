@@ -36,6 +36,11 @@ data class ConnectionStatusSnapshot(
     val lastError: String? = null
 )
 
+data class ResolvedConnectionPhase(
+    val phase: ConnectionPhase,
+    val lastError: String? = null
+)
+
 data class ConnectionStatusPresentation(
     val tone: ConnectionIndicatorTone,
     val colorHex: String,
@@ -88,6 +93,61 @@ object ConnectionStatusFormatter {
         if (epochMillis == null || epochMillis <= 0L) return "Never"
         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
         return fmt.format(Date(epochMillis))
+    }
+
+    fun resolvePhase(
+        isDemoMode: Boolean,
+        isPaired: Boolean,
+        keyPresent: Boolean,
+        transportMode: ConnectionTransportMode = ConnectionTransportMode.WEBSOCKET,
+        transportBoundToActiveEndpoint: Boolean = false,
+        wsConnected: Boolean = false,
+        wsConnecting: Boolean = false,
+        wsHasConnectedInSession: Boolean = false,
+        wsReconnectExhausted: Boolean = false,
+        wsDisconnectDetail: String? = null
+    ): ResolvedConnectionPhase {
+        if (isDemoMode || transportMode == ConnectionTransportMode.DEMO) {
+            return ResolvedConnectionPhase(ConnectionPhase.DEMO, null)
+        }
+        if (!isPaired) {
+            return ResolvedConnectionPhase(ConnectionPhase.NO_PROFILE, null)
+        }
+        if (!keyPresent) {
+            return ResolvedConnectionPhase(
+                ConnectionPhase.DISCONNECTED,
+                "Device key missing — re-pair required"
+            )
+        }
+
+        val cleanDetail = wsDisconnectDetail?.trim()?.takeIf { it.isNotEmpty() }
+        return when (transportMode) {
+            ConnectionTransportMode.DEMO -> ResolvedConnectionPhase(ConnectionPhase.DEMO, null)
+            ConnectionTransportMode.APNS -> ResolvedConnectionPhase(
+                ConnectionPhase.DISCONNECTED,
+                "APNs unavailable on this platform"
+            )
+            ConnectionTransportMode.WEBSOCKET -> when {
+                wsConnected && transportBoundToActiveEndpoint ->
+                    ResolvedConnectionPhase(ConnectionPhase.CONNECTED, null)
+                wsConnected ->
+                    ResolvedConnectionPhase(ConnectionPhase.DISCONNECTED, "Transport endpoint mismatch")
+                wsReconnectExhausted ->
+                    ResolvedConnectionPhase(
+                        ConnectionPhase.DISCONNECTED,
+                        cleanDetail ?: "Connection failed after retries"
+                    )
+                wsConnecting && wsHasConnectedInSession ->
+                    ResolvedConnectionPhase(ConnectionPhase.RECONNECTING, cleanDetail)
+                wsConnecting ->
+                    ResolvedConnectionPhase(
+                        if (cleanDetail != null) ConnectionPhase.RECONNECTING else ConnectionPhase.CONNECTING,
+                        cleanDetail
+                    )
+                else ->
+                    ResolvedConnectionPhase(ConnectionPhase.DISCONNECTED, cleanDetail)
+            }
+        }
     }
 
     fun present(snapshot: ConnectionStatusSnapshot): ConnectionStatusPresentation {

@@ -104,7 +104,6 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     @Volatile
     private var initialCatchUpFailed = false
     @Volatile
-    private var wsConnected = false
     private var catchUpJob: Job? = null
     private var resyncJob: Job? = null
     private var expiryTickerJob: Job? = null
@@ -123,7 +122,12 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private lateinit var statusChip: LinearLayout
     private lateinit var webView: WebView
 
-    private var connectionPhase: ConnectionPhase = ConnectionPhase.NO_PROFILE
+    private var activeProfileKeyPresent: Boolean = false
+    private var activeTransportEndpoint: String? = null
+    private var wsConnected: Boolean = false
+    private var wsConnecting: Boolean = false
+    private var wsHasConnectedInSession: Boolean = false
+    private var wsReconnectExhausted: Boolean = false
     private var wsLastConnectedAtMillis: Long? = null
     private var wsLastError: String? = null
 
@@ -249,16 +253,51 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         super.onDestroy()
     }
 
-    private fun currentConnectionPresentation() = ConnectionStatusFormatter.present(
-        ConnectionStatusSnapshot(
-            phase = connectionPhase,
-            transportMode = if (store.demoModeEnabled) ConnectionTransportMode.DEMO else ConnectionTransportMode.WEBSOCKET,
-            endpointUrl = if (store.demoModeEnabled) null else store.getActiveProfile()?.endpoint,
-            profileLabel = if (store.demoModeEnabled) null else store.getActiveProfile()?.rpName,
-            lastConnectedAtMillis = wsLastConnectedAtMillis,
-            lastError = wsLastError
+    private fun disconnectEventFeed() {
+        eventSocket?.shutdown()
+        eventSocket = null
+        activeTransportEndpoint = null
+        wsConnected = false
+        wsConnecting = false
+        wsHasConnectedInSession = false
+        wsReconnectExhausted = false
+        wsLastConnectedAtMillis = null
+        wsLastError = null
+    }
+
+    private fun currentConnectionPresentation(): com.ttmuse.sentinel.model.ConnectionStatusPresentation {
+        val profile = if (store.demoModeEnabled) null else store.getActiveProfile()
+        val isPaired = profile != null && profile.isPaired
+        val activeEndpoint = profile?.endpoint?.trim()?.takeIf { it.isNotEmpty() }
+        val transportBound = activeEndpoint != null && activeTransportEndpoint == activeEndpoint
+        val transportMode = if (store.demoModeEnabled) {
+            ConnectionTransportMode.DEMO
+        } else {
+            ConnectionTransportMode.WEBSOCKET
+        }
+        val resolved = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode = store.demoModeEnabled,
+            isPaired = isPaired,
+            keyPresent = activeProfileKeyPresent,
+            transportMode = transportMode,
+            transportBoundToActiveEndpoint = transportBound,
+            wsConnected = wsConnected,
+            wsConnecting = wsConnecting,
+            wsHasConnectedInSession = wsHasConnectedInSession,
+            wsReconnectExhausted = wsReconnectExhausted,
+            wsDisconnectDetail = wsLastError
         )
-    )
+        return ConnectionStatusFormatter.present(
+            ConnectionStatusSnapshot(
+                phase = resolved.phase,
+                transportMode = transportMode,
+                endpointUrl = activeEndpoint,
+                profileLabel = profile?.rpName,
+                lastConnectedAtMillis = wsLastConnectedAtMillis,
+                lastError = resolved.lastError
+            )
+        )
+    }
 
     private fun updateConnectionIndicator() {
         val presentation = currentConnectionPresentation()
@@ -440,22 +479,18 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         catchUpJob = null
         resyncJob?.cancel()
         resyncJob = null
-        eventSocket?.shutdown()
-        eventSocket = null
+        disconnectEventFeed()
         webViewReady = false
         currentWebViewUrl = WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL
-
-        wsLastConnectedAtMillis = null
-        wsLastError = null
 
         if (store.demoModeEnabled) {
             liveFeedState.resetFor(null)
             if (demoSession.pendingEvents.isEmpty()) {
                 demoSession.reset()
             }
+            activeProfileKeyPresent = false
             demoBanner.visibility = View.VISIBLE
             keyLostBanner.visibility = View.GONE
-            connectionPhase = ConnectionPhase.DEMO
             updateConnectionIndicator()
             webView.loadUrl(WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL)
             startDemoGenerator()
@@ -467,8 +502,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         val profile = store.getActiveProfile()
         if (profile == null || !profile.isPaired) {
             liveFeedState.resetFor(null)
+            activeProfileKeyPresent = false
             keyLostBanner.visibility = View.GONE
-            connectionPhase = ConnectionPhase.NO_PROFILE
             updateConnectionIndicator()
             webView.loadUrl(WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL)
             return
@@ -480,17 +515,16 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         val sessionEpoch = liveFeedState.resetFor(profile.endpoint, profile.lastInstanceId)
         val existingKey = keyStoreForProfile(profile).peekExistingKeyInfo()
         val keyMissing = existingKey == null || existingKey.keyId != profile.keyId
+        activeProfileKeyPresent = !keyMissing
         keyLostBanner.visibility = if (keyMissing) View.VISIBLE else View.GONE
+        webView.loadUrl(WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL)
         if (keyMissing) {
-            connectionPhase = ConnectionPhase.DISCONNECTED
-            wsLastError = "Device key missing — re-pair required"
-        } else {
-            connectionPhase = ConnectionPhase.CONNECTING
+            updateConnectionIndicator()
+            return
         }
         updateConnectionIndicator()
 
         // Load card UI shell and start WebSocket + catch-up REST sync.
-        webView.loadUrl(WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL)
         startLiveFeed(profile, sessionEpoch)
     }
 
@@ -534,6 +568,14 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             }
         }
 
+        activeTransportEndpoint = profile.endpoint.trim()
+        wsConnected = false
+        wsConnecting = true
+        wsHasConnectedInSession = false
+        wsReconnectExhausted = false
+        wsLastError = null
+        updateConnectionIndicator()
+
         eventSocket = EventFeedSocket(
             feedTransport = activeFeed,
             baseUrl = profile.endpoint,
@@ -572,11 +614,15 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                             if (initialCatchUpFailed) {
                                 newCardTracker.markSeededIfUnseeded()
                             }
-                            connectionPhase = ConnectionPhase.CONNECTED
+                            wsConnected = true
+                            wsConnecting = false
+                            wsHasConnectedInSession = true
+                            wsReconnectExhausted = false
                             wsLastConnectedAtMillis = System.currentTimeMillis()
                             wsLastError = null
                         } else {
-                            connectionPhase = ConnectionPhase.RECONNECTING
+                            wsConnected = false
+                            wsConnecting = !wsReconnectExhausted
                         }
                         updateConnectionIndicator()
                     }
@@ -590,8 +636,18 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 val brief = detail.take(64)
                 runOnUiThread {
                     if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
-                        connectionPhase = ConnectionPhase.RECONNECTING
                         wsLastError = brief.ifBlank { null }
+                        updateConnectionIndicator()
+                    }
+                }
+            },
+            onReconnectExhausted = {
+                Log.w("SentinelWS", "Event feed reconnect attempts exhausted")
+                runOnUiThread {
+                    if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
+                        wsConnected = false
+                        wsConnecting = false
+                        wsReconnectExhausted = true
                         updateConnectionIndicator()
                     }
                 }
@@ -898,8 +954,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 ).show()
             } catch (e: KeyStoreError) {
                 keyLostBanner.visibility = View.VISIBLE
-                connectionPhase = ConnectionPhase.DISCONNECTED
-                wsLastError = "Device key missing — re-pair required"
+                activeProfileKeyPresent = false
+                disconnectEventFeed()
                 updateConnectionIndicator()
                 pushStateToWebView()
                 Toast.makeText(this@MainActivity, e.message, Toast.LENGTH_LONG).show()

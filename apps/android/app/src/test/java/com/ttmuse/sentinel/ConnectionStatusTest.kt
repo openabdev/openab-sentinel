@@ -126,4 +126,95 @@ class ConnectionStatusTest {
         assertEquals("Never", ConnectionStatusFormatter.formatTimestamp(0L))
         assertEquals("Never", ConnectionStatusFormatter.formatTimestamp(-10L))
     }
+
+    @Test
+    fun `resolvePhase blocks green WS when device key is missing`() {
+        val resolved = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode = false,
+            isPaired = true,
+            keyPresent = false,
+            transportMode = ConnectionTransportMode.WEBSOCKET,
+            transportBoundToActiveEndpoint = true,
+            wsConnected = true,
+            wsConnecting = false,
+            wsHasConnectedInSession = true
+        )
+        assertEquals(ConnectionPhase.DISCONNECTED, resolved.phase)
+        assertEquals("Device key missing — re-pair required", resolved.lastError)
+        val presented = ConnectionStatusFormatter.present(
+            ConnectionStatusSnapshot(
+                phase = resolved.phase,
+                transportMode = ConnectionTransportMode.WEBSOCKET,
+                endpointUrl = "https://gate-a.example.test",
+                lastError = resolved.lastError
+            )
+        )
+        assertEquals(ConnectionIndicatorTone.RED, presented.tone)
+    }
+
+    @Test
+    fun `resolvePhase blocks green WS when transport is not bound to active endpoint`() {
+        val resolved = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode = false,
+            isPaired = true,
+            keyPresent = true,
+            transportMode = ConnectionTransportMode.WEBSOCKET,
+            transportBoundToActiveEndpoint = false,
+            wsConnected = true,
+            wsConnecting = false,
+            wsHasConnectedInSession = true
+        )
+        assertEquals(ConnectionPhase.DISCONNECTED, resolved.phase)
+        assertEquals("Transport endpoint mismatch", resolved.lastError)
+    }
+
+    @Test
+    fun `resolvePhase returns disconnected when WS retries are exhausted`() {
+        val resolved = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode = false,
+            isPaired = true,
+            keyPresent = true,
+            transportMode = ConnectionTransportMode.WEBSOCKET,
+            transportBoundToActiveEndpoint = true,
+            wsConnected = false,
+            wsConnecting = false,
+            wsHasConnectedInSession = false,
+            wsReconnectExhausted = true,
+            wsDisconnectDetail = "HTTP 502 Bad Gateway"
+        )
+        assertEquals(ConnectionPhase.DISCONNECTED, resolved.phase)
+        assertEquals("HTTP 502 Bad Gateway", resolved.lastError)
+    }
+
+    @Test
+    fun `resolvePhase returns disconnected on first-connection failure when not retrying`() {
+        val resolved = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode = false,
+            isPaired = true,
+            keyPresent = true,
+            transportMode = ConnectionTransportMode.WEBSOCKET,
+            transportBoundToActiveEndpoint = true,
+            wsConnected = false,
+            wsConnecting = false,
+            wsHasConnectedInSession = false,
+            wsReconnectExhausted = false,
+            wsDisconnectDetail = "ConnectException"
+        )
+        assertEquals(ConnectionPhase.DISCONNECTED, resolved.phase)
+        assertEquals("ConnectException", resolved.lastError)
+    }
+
+    @Test
+    fun `resolvePhase reports APNs unavailable on Android instead of fabricated green`() {
+        val resolved = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode = false,
+            isPaired = true,
+            keyPresent = true,
+            transportMode = ConnectionTransportMode.APNS,
+            transportBoundToActiveEndpoint = true,
+            wsConnected = true
+        )
+        assertEquals(ConnectionPhase.DISCONNECTED, resolved.phase)
+        assertEquals("APNs unavailable on this platform", resolved.lastError)
+    }
 }
