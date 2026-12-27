@@ -78,6 +78,12 @@ class AppLanguageTest {
         assertEquals("核准", zhMap["toast_decision_approve"])
         assertEquals("Deny", enMap["toast_decision_deny"])
         assertEquals("駁回", zhMap["toast_decision_deny"])
+        assertEquals("Pu-Shou K (Default)", enMap["icon_pushou_name"])
+        assertEquals("鋪首獸面 K（預設）", zhMap["icon_pushou_name"])
+        assertEquals("Classic Shaobing", enMap["icon_shaobing_name"])
+        assertEquals("原版燒餅", zhMap["icon_shaobing_name"])
+        assertFalse(enMap["icon_pushou_name"]!!.any { it in '\u4e00'..'\u9fff' })
+        assertFalse(enMap["icon_shaobing_name"]!!.any { it in '\u4e00'..'\u9fff' })
     }
 
     @Test

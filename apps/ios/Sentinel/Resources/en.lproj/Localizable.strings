@@ -79,11 +79,11 @@
 "settings_identity_faceid_real" = "REAL LocalAuthentication";
 "settings_identity_apns" = "APNs Push Token";
 "settings_section_icon" = "6. App Icon";
-"settings_icon_pushou_title" = "Pushou (Style K)";
+"settings_icon_pushou_title" = "Pu-Shou K";
 "settings_icon_pushou_subtitle" = "Default";
-"settings_icon_shaobing_title" = "Shaobing";
+"settings_icon_shaobing_title" = "Classic Shaobing";
 "settings_icon_shaobing_subtitle" = "Alternate";
-"settings_icon_hint" = "Default is Pushou (Style K). You can switch to Shaobing at any time. iOS shows a system confirmation alert.";
+"settings_icon_hint" = "Default is Pu-Shou K. You can switch to Classic Shaobing at any time. iOS shows a system confirmation alert.";
 "settings_icon_unsupported" = "This device does not support alternate app icons";
 "settings_icon_failed" = "Failed to switch app icon: %@";
 "settings_icon_switched" = "Switched app icon to \"%@\"";

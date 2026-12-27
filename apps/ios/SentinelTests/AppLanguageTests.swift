@@ -70,6 +70,13 @@ final class AppLanguageTests: XCTestCase {
 
         XCTAssertEqual(L10n.t("history_empty_title", .zhHant), "尚無決定紀錄")
         XCTAssertEqual(L10n.t("history_empty_title", .en), "No decisions yet")
+
+        XCTAssertEqual(L10n.t("settings_icon_pushou_title", .zhHant), "鋪首獸面 K")
+        XCTAssertEqual(L10n.t("settings_icon_pushou_title", .en), "Pu-Shou K")
+        XCTAssertEqual(L10n.t("settings_icon_shaobing_title", .zhHant), "原版燒餅")
+        XCTAssertEqual(L10n.t("settings_icon_shaobing_title", .en), "Classic Shaobing")
+        XCTAssertNil(L10n.t("settings_icon_pushou_title", .en).range(of: "[\\u4e00-\\u9fff]", options: .regularExpression))
+        XCTAssertNil(L10n.t("settings_icon_shaobing_title", .en).range(of: "[\\u4e00-\\u9fff]", options: .regularExpression))
     }
 
     func testBridgeSetLocaleJavaScriptEncodesWireValue() {

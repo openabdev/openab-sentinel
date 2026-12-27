@@ -65,8 +65,8 @@
     <string name="bio_high_only_desc">Require biometrics for red approves only; orange/low approve directly; deny never prompts.</string>
 
     <!-- App icon -->
-    <string name="icon_pushou_name">Pushou Mask K (Default)</string>
-    <string name="icon_shaobing_name">Original Shaobing</string>
+    <string name="icon_pushou_name">Pu-Shou K (Default)</string>
+    <string name="icon_shaobing_name">Classic Shaobing</string>
 
     <!-- Event detail -->
     <string name="detail_demo_badge">DEMO EVENT — Local only</string>

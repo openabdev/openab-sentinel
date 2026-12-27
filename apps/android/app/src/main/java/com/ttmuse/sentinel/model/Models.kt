@@ -346,9 +346,9 @@ enum class AppLanguage(val wireValue: String, val displayName: String) {
 /**
  * Dual launcher icon choice matching iOS #141.
  */
-enum class AppIconChoice(val wireValue: String, val displayName: String, val aliasClassName: String) {
-    PUSHOU("pushou", "鋪首獸面 K (Default)", "com.ttmuse.sentinel.LauncherPushou"),
-    SHAOBING("shaobing", "原版燒餅", "com.ttmuse.sentinel.LauncherShaobing");
+enum class AppIconChoice(val wireValue: String, val aliasClassName: String) {
+    PUSHOU("pushou", "com.ttmuse.sentinel.LauncherPushou"),
+    SHAOBING("shaobing", "com.ttmuse.sentinel.LauncherShaobing");
 
     companion object {
         val DEFAULT = PUSHOU

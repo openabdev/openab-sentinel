@@ -79,11 +79,11 @@
 "settings_identity_faceid_real" = "REAL LocalAuthentication";
 "settings_identity_apns" = "APNs Push Token";
 "settings_section_icon" = "6. App 圖示";
-"settings_icon_pushou_title" = "鋪首（Style K）";
+"settings_icon_pushou_title" = "鋪首獸面 K";
 "settings_icon_pushou_subtitle" = "預設";
-"settings_icon_shaobing_title" = "燒餅";
+"settings_icon_shaobing_title" = "原版燒餅";
 "settings_icon_shaobing_subtitle" = "試行選項";
-"settings_icon_hint" = "預設為鋪首獸面（Style K）圖示，可隨時切換為燒餅試行圖示。iOS 切換圖示時會顯示系統確認提示。";
+"settings_icon_hint" = "預設為鋪首獸面 K 圖示，可隨時切換為原版燒餅圖示。iOS 切換圖示時會顯示系統確認提示。";
 "settings_icon_unsupported" = "目前裝置不支援切換 App 圖示";
 "settings_icon_failed" = "切換 App 圖示失敗：%@";
 "settings_icon_switched" = "已切換 App 圖示為「%@」";
