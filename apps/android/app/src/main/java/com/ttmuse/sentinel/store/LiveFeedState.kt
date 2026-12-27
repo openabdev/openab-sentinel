@@ -291,7 +291,7 @@ class LiveFeedState {
         // Preserve grey-card visibility for omitted existing events whose TTL already expired
         // before the 1s prune tick ran (B11 F3).
         val snapshotIds = snapshot.mapTo(mutableSetOf()) { it.id }
-        events.forEach { existing ->
+        events.toList().forEach { existing ->
             if (existing.id !in snapshotIds && existing.id !in decidedIds && existing.isExpired(nowEpochMs)) {
                 decidedIds.add(existing.id)
                 expiredEventIds.add(existing.id)
