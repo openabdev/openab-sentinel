@@ -723,12 +723,15 @@ fn sanitize_single_line(input: &str, max_chars: usize) -> String {
 
 /// Sanitize untrusted multi-line plain text for approval detail display (`#272`).
 ///
-/// Strips Unicode format/bidi (`Cf`) characters, normalizes line endings to `\n`, replaces
-/// non-whitespace control characters with spaces (preserving `\n` and `\t`), and truncates
-/// on Unicode scalar boundaries at `max_chars` with `…`.
+/// Strips Unicode format/bidi (`Cf`) characters, normalizes line endings (`\r\n`, `\r`,
+/// `U+2028` LINE SEPARATOR, `U+2029` PARAGRAPH SEPARATOR) to `\n`, replaces non-whitespace
+/// control characters with spaces (preserving `\n` and `\t`), and truncates on Unicode scalar
+/// boundaries at `max_chars` with `…`.
 /// Returns `(text, was_truncated)`.
 fn sanitize_multiline_plain_text(input: &str, max_chars: usize) -> (String, bool) {
-    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = input
+        .replace("\r\n", "\n")
+        .replace(['\r', '\u{2028}', '\u{2029}'], "\n");
     let cleaned = normalized
         .chars()
         .filter(|&c| !is_unicode_format_char(c))
@@ -2441,5 +2444,29 @@ mod tests {
         assert_eq!(obj.len(), 2);
         assert_eq!(val["hits"]["credential_pattern"], 2);
         assert_eq!(val["escalated"], true);
+    }
+
+    #[test]
+    fn normalizes_unicode_line_and_paragraph_separators_to_newline() {
+        let spoof = "Hello\u{2028}Pattern 掃描\u{2029}APPROVED";
+        let (clean, was_truncated) = sanitize_multiline_plain_text(spoof, MAX_PAYLOAD_FIELD_CHARS);
+        assert!(!was_truncated);
+        assert!(!clean.contains('\u{2028}'));
+        assert!(!clean.contains('\u{2029}'));
+        assert_eq!(clean, "Hello\nPattern 掃描\nAPPROVED");
+
+        // Also verify end-to-end through comment payload decoding.
+        let body = serde_json::json!({ "body": spoof });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let d = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/issues/274/comments",
+            Some(&bytes),
+            "api.example.test",
+            None,
+            None,
+        );
+        let p = d.payload.expect("expected comment payload");
+        assert_eq!(p.fields[0].value, "Hello\nPattern 掃描\nAPPROVED");
     }
 }
