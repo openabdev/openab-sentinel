@@ -593,6 +593,7 @@ final class DemoModeRound1IsolationTests: XCTestCase {
             demoDecisionQueue: demoQueue,
             demoUserDefaults: demoDefaults
         )
+        state.endpoint = "https://sentinel.example.test"
 
         let task = Task {
             await state.signDecision(request: SignDecisionRequest(eventId: "evt_proto_1730", decision: .approve))

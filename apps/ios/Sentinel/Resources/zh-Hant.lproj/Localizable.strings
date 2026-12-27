@@ -202,6 +202,12 @@
 "banner_auth_failed" = "驗證失敗：%@";
 "banner_sign_failed" = "簽署取消或失敗：%@";
 "banner_decision_recorded" = "已記錄「%@」%@（%@ · %@）";
+"banner_decision_submitted" = "已送出「%@」%@（%@ · %@）";
+"banner_submit_endpoint_missing" = "尚未設定 Sentinel endpoint，決策未送出。請先完成配對。";
+"banner_submit_failed" = "決策送出失敗：%@";
+"banner_submit_conflict" = "此請求狀態已變更或已有決策（HTTP 409），請重新整理確認。";
+"banner_submit_not_found" = "找不到此請求或已過期（HTTP 404），請重新整理確認。";
+"banner_submit_http_error" = "伺服器拒絕決策（HTTP %d）：%@";
 "decision_approve_short" = "准";
 "decision_deny_short" = "駁";
 
