@@ -258,21 +258,44 @@ fn hash_token_hex(token: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Look up a previously resolved GitHub login in the in-memory `sha256(token)` cache without
-/// performing any network I/O. Returns `None` on empty token, miss, or expired entry.
-pub(super) fn cached_github_login(outbound_auth: &[u8]) -> Option<String> {
+/// Scope login cache entries by upstream origin (`scheme://host:effective_port`) and
+/// `sha256(token)` so presenting the same credential to two GitHub-compatible upstreams can
+/// never serve one upstream's login on the other.
+fn login_cache_key(url: &str, outbound_auth: &[u8]) -> String {
+    let origin = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            let host = u.host_str()?.to_ascii_lowercase();
+            let port = u.port_or_known_default()?;
+            Some(format!(
+                "{}://{host}:{port}",
+                u.scheme().to_ascii_lowercase()
+            ))
+        })
+        .unwrap_or_else(|| url.to_string());
+    format!("{origin}|{}", hash_token_hex(outbound_auth))
+}
+
+fn cached_github_login_for_url(url: &str, outbound_auth: &[u8]) -> Option<String> {
     if outbound_auth.is_empty() {
         return None;
     }
-    let cache_key = hash_token_hex(outbound_auth);
+    let cache_key = login_cache_key(url, outbound_auth);
     let now = std::time::Instant::now();
     let mut guard = github_login_cache().lock().ok()?;
     get_cached_login(&mut guard, &cache_key, now, GITHUB_LOGIN_CACHE_TTL)
 }
 
+/// Look up a previously resolved GitHub login in the in-memory `(origin, sha256(token))` cache
+/// without performing any network I/O. Returns `None` on empty token, miss, or expired entry.
+pub(super) fn cached_github_login(route: &Route, outbound_auth: &[u8]) -> Option<String> {
+    let url = forward::upstream_url(route, "/user");
+    cached_github_login_for_url(&url, outbound_auth)
+}
+
 /// Resolve the acting GitHub login for the actual outbound `Authorization` credential via
-/// `GET /user`. Cached in-memory strictly by `sha256(token)` with a short TTL (never stores or
-/// logs raw tokens). Sanitizes strictly via [`crate::card_display::sanitize_github_login`].
+/// `GET /user`. Cached in-memory strictly by `(origin, sha256(token))` with a short TTL (never
+/// stores or logs raw tokens). Sanitizes strictly via [`crate::card_display::sanitize_github_login`].
 pub(super) async fn resolve_github_login(
     client: &reqwest::Client,
     route: &Route,
@@ -290,10 +313,10 @@ async fn resolve_github_login_url(
     if outbound_auth.is_empty() {
         return None;
     }
-    if let Some(cached) = cached_github_login(outbound_auth) {
+    if let Some(cached) = cached_github_login_for_url(url, outbound_auth) {
         return Some(cached);
     }
-    let cache_key = hash_token_hex(outbound_auth);
+    let cache_key = login_cache_key(url, outbound_auth);
     let auth_value = http::HeaderValue::from_bytes(outbound_auth).ok()?;
     let req = enrichment_request(client, reqwest::Method::GET, url, &auth_value);
     let resp = tokio::time::timeout(ENRICH_TIMEOUT, req.send())
@@ -756,6 +779,54 @@ mod tests {
         assert_eq!(
             resolve_github_login_url(&client, &url, b"Bearer tok-missing-r2").await,
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn github_login_cache_is_scoped_by_upstream_origin() {
+        let app_a = Router::new().route(
+            "/user",
+            get(|| async move { Json(serde_json::json!({ "login": "login-from-a" })) }),
+        );
+        let app_b = Router::new().route(
+            "/user",
+            get(|| async move { Json(serde_json::json!({ "login": "login-from-b" })) }),
+        );
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_a = listener_a.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_a, app_a).await;
+        });
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_b = listener_b.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_b, app_b).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url_a = format!("http://127.0.0.1:{port_a}/user");
+        let url_b = format!("http://127.0.0.1:{port_b}/user");
+        let shared_token = b"Bearer tok-shared-two-origins-244";
+
+        assert_eq!(
+            resolve_github_login_url(&client, &url_a, shared_token)
+                .await
+                .as_deref(),
+            Some("login-from-a")
+        );
+        assert_eq!(
+            resolve_github_login_url(&client, &url_b, shared_token)
+                .await
+                .as_deref(),
+            Some("login-from-b")
+        );
+        assert_eq!(
+            cached_github_login_for_url(&url_a, shared_token).as_deref(),
+            Some("login-from-a")
+        );
+        assert_eq!(
+            cached_github_login_for_url(&url_b, shared_token).as_deref(),
+            Some("login-from-b")
         );
     }
 

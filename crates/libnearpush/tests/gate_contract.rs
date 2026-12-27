@@ -860,6 +860,80 @@ async fn ws_atomic_catchup_no_duplicates_and_revoke_terminates_stream() {
         Some("demo-actor-login")
     );
 
+    // Negative 1: identical display metadata must NOT be re-forwarded over WS.
+    assert!(!store.update_event_display_metadata(
+        "evt_3",
+        Some("Updated PR title".to_string()),
+        Some("private".to_string()),
+        Some("demo-actor-login".to_string()),
+    ));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(120), ws.next())
+            .await
+            .is_err(),
+        "identical display metadata must not be re-sent over WS"
+    );
+
+    // Negative 2: an already-expired event must NOT emit a display-metadata update over WS.
+    let exp_now = OffsetDateTime::now_utc();
+    let p_exp = store
+        .publish_event_atomic(
+            sample_event_input(
+                "evt_expired_meta",
+                exp_now - Duration::seconds(5),
+                RiskLevel::Orange,
+            ),
+            exp_now,
+        )
+        .unwrap();
+    let msg_exp = ws.next().await.unwrap().unwrap();
+    let evt_exp: GateEvent = serde_json::from_str(&msg_exp.into_text().unwrap()).unwrap();
+    assert_eq!(evt_exp.id, "evt_expired_meta");
+    assert_eq!(evt_exp.cursor, p_exp.event.cursor);
+    assert!(!store.update_event_display_metadata(
+        "evt_expired_meta",
+        Some("Should not broadcast".to_string()),
+        Some("private".to_string()),
+        Some("late-actor-login".to_string()),
+    ));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(120), ws.next())
+            .await
+            .is_err(),
+        "expired event must not re-send display metadata over WS"
+    );
+
+    // Negative 3: an already-decided event must NOT emit a display-metadata update over WS.
+    let decide_now = OffsetDateTime::now_utc();
+    let signed_at = format_rfc3339(decide_now);
+    let decision = sign_decision(
+        &key,
+        DEVICE_ID,
+        KEY_ID,
+        "dec_ws_neg",
+        "evt_3",
+        DecisionKind::Approve,
+        &signed_at,
+        true,
+    );
+    store.submit_decision(&decision, ALICE, decide_now).unwrap();
+    assert_eq!(
+        store.get_event("evt_3", decide_now).unwrap().status,
+        EventStatus::Approved
+    );
+    assert!(!store.update_event_display_metadata(
+        "evt_3",
+        Some("After decision".to_string()),
+        Some("public".to_string()),
+        Some("after-decision-login".to_string()),
+    ));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(120), ws.next())
+            .await
+            .is_err(),
+        "decided event must not re-send display metadata over WS"
+    );
+
     // Revoke device while WS is open -> server immediately sends Close frame and closes socket!
     store
         .revoke_device(DEVICE_ID, ALICE, OffsetDateTime::now_utc())

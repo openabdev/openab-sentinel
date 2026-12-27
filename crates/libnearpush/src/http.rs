@@ -511,6 +511,9 @@ async fn handle_ws(
                                 break;
                             }
                         }
+                        if event.status != EventStatus::Pending {
+                            sent_display_meta.remove(&event.cursor);
+                        }
                         let meta = (
                             event.title.clone(),
                             event.visibility.clone(),

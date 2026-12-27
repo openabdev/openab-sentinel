@@ -172,7 +172,7 @@ fn announce(
         let initial_github_login = if github_route {
             outbound_auth
                 .as_deref()
-                .and_then(super::github_enrich::cached_github_login)
+                .and_then(|auth| super::github_enrich::cached_github_login(route, auth))
         } else {
             None
         };

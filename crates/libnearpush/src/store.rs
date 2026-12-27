@@ -1040,6 +1040,7 @@ impl GateStore {
         let Some(event) = guard.events.get_mut(&cursor) else {
             return false;
         };
+        Self::refresh_expiry(event, OffsetDateTime::now_utc());
         if event.status != EventStatus::Pending {
             return false;
         }
