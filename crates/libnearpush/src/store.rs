@@ -3279,6 +3279,7 @@ mod tests {
             visibility: None,
             raw_action: None,
             github_login: None,
+            payload: None,
         }
     }
 
