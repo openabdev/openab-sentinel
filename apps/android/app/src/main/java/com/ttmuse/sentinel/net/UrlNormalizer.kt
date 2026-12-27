@@ -1,6 +1,8 @@
 package com.ttmuse.sentinel.net
 
 import java.net.URI
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 
 sealed class UrlValidationError(message: String) : Exception(message) {
     class InvalidEndpoint(raw: String) : UrlValidationError("Invalid endpoint URL: $raw")
@@ -53,6 +55,9 @@ object UrlNormalizer {
         return if (query.isNullOrBlank()) "$cleanBase$cleanPath" else "$cleanBase$cleanPath?$query"
     }
 
+    internal fun encodeQueryValue(value: String): String =
+        URLEncoder.encode(value, StandardCharsets.UTF_8.name()).replace("+", "%20")
+
     fun buildEventsStreamUrl(
         baseUrl: String,
         sinceCursor: Long?,
@@ -65,7 +70,7 @@ object UrlNormalizer {
         }
         val query = buildList {
             sinceCursor?.takeIf { it > 0L }?.let { add("since=$it") }
-            locale?.trim()?.takeIf { it.isNotEmpty() }?.let { add("locale=$it") }
+            locale?.trim()?.takeIf { it.isNotEmpty() }?.let { add("locale=${encodeQueryValue(it)}") }
         }.joinToString("&").ifBlank { null }
         return buildUrl(wsBase, "/api/v1/events/stream", query)
     }

@@ -1024,130 +1024,122 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     private fun handleDecision(event: GateEvent, decision: DecisionKind) {
-        // Authoritative pre-biometric pending-only check (mirrors iOS B11 F1).
-        if (ExpiryPolicy.checkAuthoritativePending(
-                eventId = event.id,
-                pendingEvents = currentEvents(),
-                isKnownExpired = !store.demoModeEnabled && liveFeedState.isKnownExpired(event.id)
-            ) == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED
-        ) {
-            discardExpiredLocally(event.id, fallbackEvent = event)
-            return
-        }
         scope.launch {
-            val authResult = biometricGate.authorize(
-                policy = store.biometricPolicy,
+            executeDecisionFlow(
+                event = event,
                 decision = decision,
-                risk = event.risk,
-                eventId = event.id
-            )
-            val allowed = when (authResult) {
-                is BiometricGateResult.Allowed -> authResult
-                is BiometricGateResult.Denied -> {
+                isDemoMode = store.demoModeEnabled,
+                pendingEvents = { currentEvents() },
+                isKnownExpired = { id -> liveFeedState.isKnownExpired(id) },
+                discardExpiredLocally = { id, fallback -> discardExpiredLocally(id, fallbackEvent = fallback) },
+                authorize = {
+                    biometricGate.authorize(
+                        policy = store.biometricPolicy,
+                        decision = decision,
+                        risk = event.risk,
+                        eventId = event.id
+                    )
+                },
+                onBiometricDenied = { reason ->
                     // Restore swiped card on biometric cancel / unavailable / fail-closed (B5 F1).
                     pushStateToWebView()
-                    Toast.makeText(this@MainActivity, authResult.reason, Toast.LENGTH_LONG).show()
-                    return@launch
+                    Toast.makeText(this@MainActivity, reason, Toast.LENGTH_LONG).show()
+                },
+                onDemoDecision = { ownerPresenceVerified ->
+                    demoSession.recordDecision(
+                        eventId = event.id,
+                        decision = decision,
+                        ownerPresenceVerified = ownerPresenceVerified
+                    )
+                    pushStateToWebView()
+                    val msgRes = if (decision == DecisionKind.APPROVE) R.string.toast_demo_approved else R.string.toast_demo_denied
+                    Toast.makeText(this@MainActivity, lctx().getString(msgRes), Toast.LENGTH_SHORT).show()
+                },
+                submitLiveDecision = { ownerPresenceVerified ->
+                    submitSignedDecision(event, decision, ownerPresenceVerified)
                 }
-            }
-            // Re-check pending membership & expiry after biometric prompt completes so an expired
-            // or snapshot-omitted hold is never submitted (#220, #304 B11 F1).
-            if (ExpiryPolicy.checkAuthoritativePending(
-                    eventId = event.id,
-                    pendingEvents = currentEvents(),
-                    isKnownExpired = !store.demoModeEnabled && liveFeedState.isKnownExpired(event.id)
-                ) == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED
-            ) {
-                discardExpiredLocally(event.id, fallbackEvent = event)
-                return@launch
-            }
+            )
+        }
+    }
 
-            if (store.demoModeEnabled) {
-                demoSession.recordDecision(
-                    eventId = event.id,
-                    decision = decision,
-                    ownerPresenceVerified = allowed.verified
-                )
-                pushStateToWebView()
-                val msgRes = if (decision == DecisionKind.APPROVE) R.string.toast_demo_approved else R.string.toast_demo_denied
-                Toast.makeText(this@MainActivity, lctx().getString(msgRes), Toast.LENGTH_SHORT).show()
-                return@launch
-            }
+    private suspend fun submitSignedDecision(
+        event: GateEvent,
+        decision: DecisionKind,
+        ownerPresenceVerified: Boolean
+    ) {
+        val profile = store.getActiveProfile()
+        if (profile == null || !profile.isPaired) {
+            pushStateToWebView()
+            Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_not_paired), Toast.LENGTH_SHORT).show()
+            return
+        }
 
-            val profile = store.getActiveProfile()
-            if (profile == null || !profile.isPaired) {
-                pushStateToWebView()
-                Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_not_paired), Toast.LENGTH_SHORT).show()
-                return@launch
+        val profileKeyStore = keyStoreForProfile(profile)
+        try {
+            val keyInfo = profileKeyStore.loadExistingKeyInfo()
+            if (keyInfo.keyId != profile.keyId) {
+                throw KeyStoreError.KeyIdMismatch(profile.keyId.orEmpty(), keyInfo.keyId)
             }
-
-            val profileKeyStore = keyStoreForProfile(profile)
-            try {
-                val keyInfo = profileKeyStore.loadExistingKeyInfo()
-                if (keyInfo.keyId != profile.keyId) {
-                    throw KeyStoreError.KeyIdMismatch(profile.keyId.orEmpty(), keyInfo.keyId)
+            val decisionId = UUID.randomUUID().toString().lowercase()
+            val signedAt = CanonicalPayloads.formatRfc3339UtcSeconds()
+            val preimage = CanonicalPayloads.buildDecisionPreimage(
+                rpId = profile.rpId!!,
+                deviceId = profile.deviceId!!,
+                keyId = keyInfo.keyId,
+                decisionId = decisionId,
+                eventId = event.id,
+                decision = decision,
+                signedAt = signedAt
+            )
+            val sigB64 = Base64.getEncoder().encodeToString(profileKeyStore.sign(preimage))
+            val req = SignedDecisionRequest(
+                rpId = profile.rpId,
+                deviceId = profile.deviceId,
+                keyId = keyInfo.keyId,
+                decisionId = decisionId,
+                eventId = event.id,
+                decision = decision,
+                signedAt = signedAt,
+                signatureDerB64 = sigB64,
+                ownerPresenceVerified = ownerPresenceVerified,
+                simulated = false
+            )
+            val activeGate = sessionRouter.activeGateClient()
+            withContext(Dispatchers.IO) {
+                activeGate.submitDecision(profile.endpoint, req)
+            }
+            liveFeedState.removeEvent(event.id)
+            ApprovalNotifier.cancelNotification(this@MainActivity, event.id)
+            pushStateToWebView()
+            val decisionLabel = lctx().getString(
+                if (decision == DecisionKind.APPROVE) {
+                    R.string.toast_decision_approve
+                } else {
+                    R.string.toast_decision_deny
                 }
-                val decisionId = UUID.randomUUID().toString().lowercase()
-                val signedAt = CanonicalPayloads.formatRfc3339UtcSeconds()
-                val preimage = CanonicalPayloads.buildDecisionPreimage(
-                    rpId = profile.rpId!!,
-                    deviceId = profile.deviceId!!,
-                    keyId = keyInfo.keyId,
-                    decisionId = decisionId,
-                    eventId = event.id,
-                    decision = decision,
-                    signedAt = signedAt
-                )
-                val sigB64 = Base64.getEncoder().encodeToString(profileKeyStore.sign(preimage))
-                val req = SignedDecisionRequest(
-                    rpId = profile.rpId,
-                    deviceId = profile.deviceId,
-                    keyId = keyInfo.keyId,
-                    decisionId = decisionId,
-                    eventId = event.id,
-                    decision = decision,
-                    signedAt = signedAt,
-                    signatureDerB64 = sigB64,
-                    ownerPresenceVerified = allowed.verified,
-                    simulated = false
-                )
-                val activeGate = sessionRouter.activeGateClient()
-                withContext(Dispatchers.IO) {
-                    activeGate.submitDecision(profile.endpoint, req)
-                }
-                liveFeedState.removeEvent(event.id)
+            )
+            Toast.makeText(
+                this@MainActivity,
+                lctx().getString(R.string.toast_decision_submitted, decisionLabel),
+                Toast.LENGTH_SHORT
+            ).show()
+        } catch (e: KeyStoreError) {
+            keyLostBanner.visibility = View.VISIBLE
+            activeProfileKeyPresent = false
+            disconnectEventFeed()
+            updateConnectionIndicator()
+            pushStateToWebView()
+            Toast.makeText(this@MainActivity, e.message, Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            if (ExpiryPolicy.isExpiredHttpError(e)) {
+                liveFeedState.discardExpiredEvent(event.id, fallbackEvent = event)
                 ApprovalNotifier.cancelNotification(this@MainActivity, event.id)
                 pushStateToWebView()
-                val decisionLabel = lctx().getString(
-                    if (decision == DecisionKind.APPROVE) {
-                        R.string.toast_decision_approve
-                    } else {
-                        R.string.toast_decision_deny
-                    }
-                )
-                Toast.makeText(
-                    this@MainActivity,
-                    lctx().getString(R.string.toast_decision_submitted, decisionLabel),
-                    Toast.LENGTH_SHORT
-                ).show()
-            } catch (e: KeyStoreError) {
-                keyLostBanner.visibility = View.VISIBLE
-                activeProfileKeyPresent = false
-                disconnectEventFeed()
-                updateConnectionIndicator()
+                ensureExpiryTicker()
+                Toast.makeText(this@MainActivity, lctx().getString(R.string.detail_expired_banner), Toast.LENGTH_LONG).show()
+            } else {
                 pushStateToWebView()
-                Toast.makeText(this@MainActivity, e.message, Toast.LENGTH_LONG).show()
-            } catch (e: Exception) {
-                if (ExpiryPolicy.isExpiredHttpError(e)) {
-                    liveFeedState.discardExpiredEvent(event.id, fallbackEvent = event)
-                    ApprovalNotifier.cancelNotification(this@MainActivity, event.id)
-                    pushStateToWebView()
-                    ensureExpiryTicker()
-                    Toast.makeText(this@MainActivity, lctx().getString(R.string.detail_expired_banner), Toast.LENGTH_LONG).show()
-                } else {
-                    pushStateToWebView()
-                    Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_submit_failed, e.message ?: ""), Toast.LENGTH_LONG).show()
-                }
+                Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_submit_failed, e.message ?: ""), Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -1346,4 +1338,62 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     companion object {
         private const val REQ_POST_NOTIFICATIONS = 2240
     }
+}
+
+internal enum class DecisionExecutionOutcome {
+    DISCARDED_PRE_BIOMETRIC,
+    BIOMETRIC_DENIED,
+    DISCARDED_POST_BIOMETRIC,
+    DEMO_RECORDED,
+    SUBMITTED
+}
+
+internal suspend fun executeDecisionFlow(
+    event: GateEvent,
+    decision: DecisionKind,
+    isDemoMode: Boolean,
+    pendingEvents: () -> List<GateEvent>,
+    isKnownExpired: (String) -> Boolean,
+    discardExpiredLocally: (String, GateEvent) -> Unit,
+    authorize: suspend () -> BiometricGateResult,
+    onBiometricDenied: (String) -> Unit,
+    onDemoDecision: (ownerPresenceVerified: Boolean) -> Unit,
+    submitLiveDecision: suspend (ownerPresenceVerified: Boolean) -> Unit
+): DecisionExecutionOutcome {
+    // Authoritative pre-biometric pending-only check (mirrors iOS B11 F1).
+    if (ExpiryPolicy.checkAuthoritativePending(
+            eventId = event.id,
+            pendingEvents = pendingEvents(),
+            isKnownExpired = !isDemoMode && isKnownExpired(event.id)
+        ) == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED
+    ) {
+        discardExpiredLocally(event.id, event)
+        return DecisionExecutionOutcome.DISCARDED_PRE_BIOMETRIC
+    }
+    val allowed = when (val authResult = authorize()) {
+        is BiometricGateResult.Allowed -> authResult
+        is BiometricGateResult.Denied -> {
+            onBiometricDenied(authResult.reason)
+            return DecisionExecutionOutcome.BIOMETRIC_DENIED
+        }
+    }
+    // Re-check pending membership & expiry after biometric prompt completes so an expired
+    // or snapshot-omitted hold is never submitted (#220, #304 B11 F1).
+    if (ExpiryPolicy.checkAuthoritativePending(
+            eventId = event.id,
+            pendingEvents = pendingEvents(),
+            isKnownExpired = !isDemoMode && isKnownExpired(event.id)
+        ) == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED
+    ) {
+        discardExpiredLocally(event.id, event)
+        return DecisionExecutionOutcome.DISCARDED_POST_BIOMETRIC
+    }
+
+    if (isDemoMode) {
+        onDemoDecision(allowed.verified)
+        return DecisionExecutionOutcome.DEMO_RECORDED
+    }
+
+    submitLiveDecision(allowed.verified)
+    return DecisionExecutionOutcome.SUBMITTED
 }
