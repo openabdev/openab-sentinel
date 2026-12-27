@@ -18,6 +18,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.ttmuse.sentinel.crypto.DeviceKeyInfo
+import com.ttmuse.sentinel.demo.DemoEventGenerator
 import com.ttmuse.sentinel.model.AppIconChoice
 import com.ttmuse.sentinel.model.BiometricPolicy
 import com.ttmuse.sentinel.model.EndpointProfile
@@ -341,7 +342,7 @@ object SettingsDialog {
         root.addView(sectionTitle(context, "Demo Mode (#149)"))
         val rateLabel = TextView(context).apply {
             val r = store.demoRatePerHour
-            text = "Fake request rate: $r / hour (~${(60.0 / r).toInt().coerceAtLeast(1)} min avg)"
+            text = "Fake request rate: $r / hour (~${DemoEventGenerator.avgMinutesPerRequest(r)} min avg)"
             textSize = 12f
             setTextColor(Color.parseColor("#E5E7EB"))
             setPadding(0, 6, 0, 2)
@@ -359,7 +360,7 @@ object SettingsDialog {
                 listener.onDemoModeChanged(checked)
             },
             onRatePreview = { rate ->
-                rateLabel.text = "Fake request rate: $rate / hour (~${(60.0 / rate).toInt().coerceAtLeast(1)} min avg)"
+                rateLabel.text = "Fake request rate: $rate / hour (~${DemoEventGenerator.avgMinutesPerRequest(rate)} min avg)"
             },
             onRateCommitted = { rate ->
                 store.demoRatePerHour = rate

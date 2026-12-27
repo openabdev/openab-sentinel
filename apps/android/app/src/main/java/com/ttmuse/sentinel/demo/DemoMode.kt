@@ -38,6 +38,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.random.Random
 
@@ -302,6 +303,11 @@ class DemoEventGenerator(
 
         fun clampRatePerHour(rate: Int): Int =
             rate.coerceIn(MIN_RATE_PER_HOUR, MAX_RATE_PER_HOUR)
+
+        fun avgMinutesPerRequest(ratePerHour: Int): Int {
+            val clamped = clampRatePerHour(ratePerHour)
+            return (60.0 / clamped.toDouble()).roundToInt().coerceAtLeast(1)
+        }
 
         fun nextIntervalSeconds(ratePerHour: Int, randomUnit: Double): Long {
             val clamped = clampRatePerHour(ratePerHour)
