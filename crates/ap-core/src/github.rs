@@ -370,34 +370,39 @@ fn operation_name_of_owned<'a>(op: &'a OperationDefinition<'_, String>) -> Optio
     }
 }
 
-fn classify_graphql_request(body: Option<&[u8]>) -> GitHubAction {
-    let Some(bytes) = body else {
-        return err_action();
+fn parse_graphql_envelope(body: &[u8]) -> Option<(serde_json::Value, Option<String>)> {
+    let val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if !val.get("query").is_some_and(|q| q.is_string()) {
+        return None;
+    }
+    let op_name = match val.get("operationName") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(_) => return None,
     };
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return err_action();
-    };
-    let Some(query_str) = val.get("query").and_then(|q| q.as_str()) else {
-        return err_action();
-    };
-    let op_name = val.get("operationName").and_then(|v| v.as_str());
-    let variables = val.get("variables").and_then(|v| v.as_object());
+    Some((val, op_name))
+}
 
-    let Ok(doc) = parse_query::<&str>(query_str) else {
-        return err_action();
-    };
+type FragmentMap<'a> = HashMap<&'a str, &'a FragmentDefinition<'a, &'a str>>;
+
+fn select_graphql_operation<'a>(
+    doc: &'a graphql_parser::query::Document<'a, &'a str>,
+    op_name: Option<&str>,
+) -> Option<(&'a OperationDefinition<'a, &'a str>, FragmentMap<'a>)> {
     let mut ops = Vec::new();
     let mut fragments = HashMap::new();
     for def in &doc.definitions {
         match def {
             Definition::Operation(op) => ops.push(op),
             Definition::Fragment(frag) => {
-                fragments.insert(frag.name, frag);
+                if fragments.insert(frag.name, frag).is_some() {
+                    return None;
+                }
             }
         }
     }
     if ops.is_empty() {
-        return err_action();
+        return None;
     }
 
     let op = if ops.len() == 1 {
@@ -405,25 +410,43 @@ fn classify_graphql_request(body: Option<&[u8]>) -> GitHubAction {
         if let Some(requested) = op_name {
             if let Some(actual) = operation_name_of(single) {
                 if actual != requested {
-                    return err_action();
+                    return None;
                 }
             }
         }
         single
     } else {
-        let Some(requested) = op_name else {
-            return err_action();
-        };
+        let requested = op_name?;
         let mut matched = ops
             .into_iter()
             .filter(|o| operation_name_of(o) == Some(requested));
-        let Some(first) = matched.next() else {
-            return err_action();
-        };
+        let first = matched.next()?;
         if matched.next().is_some() {
-            return err_action();
+            return None;
         }
         first
+    };
+
+    Some((op, fragments))
+}
+
+fn classify_graphql_request(body: Option<&[u8]>) -> GitHubAction {
+    let Some(bytes) = body else {
+        return err_action();
+    };
+    let Some((val, op_name)) = parse_graphql_envelope(bytes) else {
+        return err_action();
+    };
+    let Some(query_str) = val.get("query").and_then(|q| q.as_str()) else {
+        return err_action();
+    };
+    let variables = val.get("variables").and_then(|v| v.as_object());
+
+    let Ok(doc) = parse_query::<&str>(query_str) else {
+        return err_action();
+    };
+    let Some((op, fragments)) = select_graphql_operation(&doc, op_name.as_deref()) else {
+        return err_action();
     };
 
     match op {
@@ -463,8 +486,8 @@ fn classify_graphql_request(body: Option<&[u8]>) -> GitHubAction {
 }
 
 /// Inspect a GraphQL HTTP JSON body using the AST parser and return the top-level
-/// field names of the selected mutation operation (using the same selection rules as
-/// `classify_graphql`).
+/// field names of the selected mutation operation (sharing `parse_graphql_envelope` and
+/// `select_graphql_operation` with `classify_graphql_request`).
 ///
 /// Returns `None` if the body is not valid JSON, lacks a parseable `query`, has a
 /// non-string/non-null, ambiguous, or mismatched `operationName`, defines duplicate
@@ -472,52 +495,11 @@ fn classify_graphql_request(body: Option<&[u8]>) -> GitHubAction {
 /// treat a returned `Vec` with `len() != 1` as a multi-operation (batched) mutation and
 /// avoid summarizing it as just one field.
 pub fn extract_graphql_mutation_fields(body: &[u8]) -> Option<Vec<String>> {
-    let val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let (val, op_name) = parse_graphql_envelope(body)?;
     let query_str = val.get("query").and_then(|q| q.as_str())?;
-    let op_name = match val.get("operationName") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(s)) => Some(s.as_str()),
-        Some(_) => return None,
-    };
 
     let doc = parse_query::<&str>(query_str).ok()?;
-    let mut ops = Vec::new();
-    let mut fragments = HashMap::new();
-    for def in &doc.definitions {
-        match def {
-            Definition::Operation(op) => ops.push(op),
-            Definition::Fragment(frag) => {
-                if fragments.insert(frag.name, frag).is_some() {
-                    return None;
-                }
-            }
-        }
-    }
-    if ops.is_empty() {
-        return None;
-    }
-
-    let op = if ops.len() == 1 {
-        let single = ops[0];
-        if let Some(requested) = op_name {
-            if let Some(actual) = operation_name_of(single) {
-                if actual != requested {
-                    return None;
-                }
-            }
-        }
-        single
-    } else {
-        let requested = op_name?;
-        let mut matched = ops
-            .into_iter()
-            .filter(|o| operation_name_of(o) == Some(requested));
-        let first = matched.next()?;
-        if matched.next().is_some() {
-            return None;
-        }
-        first
-    };
+    let (op, fragments) = select_graphql_operation(&doc, op_name.as_deref())?;
 
     match op {
         OperationDefinition::Mutation(m) => {
@@ -1362,6 +1344,135 @@ mod tests {
         assert_eq!(
             classify_request("POST", "/graphql", Some(broken)).action_class,
             "github.classification_error"
+        );
+    }
+
+    #[test]
+    fn graphql_legacy_classifier_and_extractor_share_strict_fail_closed_rules() {
+        let cases: &[(&str, Vec<u8>)] = &[
+            ("malformed JSON", b"{not json".to_vec()),
+            ("empty body bytes", b"".to_vec()),
+            ("non-object JSON root", b"[]".to_vec()),
+            ("non-string query", br#"{"query":123}"#.to_vec()),
+            (
+                "operationName is number",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
+                    "operationName": 123
+                }))
+                .unwrap(),
+            ),
+            (
+                "operationName is boolean",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
+                    "operationName": true
+                }))
+                .unwrap(),
+            ),
+            (
+                "operationName is object",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
+                    "operationName": { "name": "Op" }
+                }))
+                .unwrap(),
+            ),
+            (
+                "operationName is array",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
+                    "operationName": ["Op"]
+                }))
+                .unwrap(),
+            ),
+            (
+                "duplicate fragment names",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation { ...F } fragment F on Mutation { addComment(input:{subjectId:"id",body:"a"}) { clientMutationId } } fragment F on Mutation { mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#
+                }))
+                .unwrap(),
+            ),
+            (
+                "mismatched operationName (single op)",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation Actual { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
+                    "operationName": "Other"
+                }))
+                .unwrap(),
+            ),
+            (
+                "mismatched operationName (multi op)",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation A { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } } mutation B { addReaction(input:{subjectId:"id",content:THUMBS_UP}) { clientMutationId } }"#,
+                    "operationName": "Missing"
+                }))
+                .unwrap(),
+            ),
+            (
+                "duplicate operation names",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation Dup { addComment(input:{subjectId:"id",body:"a"}) { clientMutationId } } mutation Dup { addComment(input:{subjectId:"id",body:"b"}) { clientMutationId } }"#,
+                    "operationName": "Dup"
+                }))
+                .unwrap(),
+            ),
+            (
+                "missing fragment definition",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation { ...MissingFrag }"#
+                }))
+                .unwrap(),
+            ),
+            (
+                "cyclic fragment (self)",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation { ...SelfFrag } fragment SelfFrag on Mutation { ...SelfFrag }"#
+                }))
+                .unwrap(),
+            ),
+            (
+                "cyclic fragment (mutual)",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation { ...A } fragment A on Mutation { ...B } fragment B on Mutation { ...A }"#
+                }))
+                .unwrap(),
+            ),
+            (
+                "empty mutation selection set",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation {}"#
+                }))
+                .unwrap(),
+            ),
+        ];
+
+        for (label, body) in cases {
+            assert_eq!(
+                classify_request("POST", "/graphql", Some(body)).action_class,
+                "github.classification_error",
+                "legacy classifier must fail closed for {label}"
+            );
+            assert_eq!(
+                extract_graphql_mutation_fields(body),
+                None,
+                "mutation field extractor must fail closed for {label}"
+            );
+        }
+
+        // Null operationName remains valid on a single mutation in both paths.
+        let null_op = serde_json::to_vec(&serde_json::json!({
+            "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
+            "operationName": null
+        }))
+        .unwrap();
+        assert_eq!(
+            classify_request("POST", "/graphql", Some(&null_op)).action_class,
+            "github.graphql.mutation"
+        );
+        assert_eq!(
+            extract_graphql_mutation_fields(&null_op),
+            Some(vec!["addComment".to_string()])
         );
     }
 
