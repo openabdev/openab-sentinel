@@ -346,6 +346,30 @@ final class EventFeedSocket {
         previous?.cancel(with: .normalClosure, reason: nil)
     }
 
+    /// Retires the active WebSocket handle immediately on network path loss
+    /// without marking the socket permanently stopped, and arms the low-frequency
+    /// reconnect fallback so a missed `.satisfied` transition cannot strand the feed.
+    func suspendForNetworkLoss() {
+        lock.lock()
+        guard !stopped else {
+            lock.unlock()
+            return
+        }
+        socketGeneration &+= 1
+        let generation = socketGeneration
+        pingWorkItem?.cancel()
+        pingWorkItem = nil
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        let handle = activeHandle
+        activeHandle = nil
+        needsResyncOnOpen = true
+        reconnectAttempt = maxReconnectAttempts
+        scheduleLowFrequencyRetryLocked(generation: generation)
+        lock.unlock()
+        handle?.cancel(with: .normalClosure, reason: nil)
+    }
+
     func disconnect() {
         lock.lock()
         stopped = true
@@ -675,26 +699,30 @@ final class EventFeedSocket {
         }
     }
 
+    private func scheduleLowFrequencyRetryLocked(generation: UInt64) {
+        if let lowFreq = lowFrequencyRetryInterval, lowFreq > 0 {
+            reconnectWorkItem = scheduleWork(lowFreq) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                guard !self.stopped, self.socketGeneration == generation else {
+                    self.lock.unlock()
+                    return
+                }
+                let previous = self.openSocketLocked()
+                self.lock.unlock()
+                previous?.cancel(with: .normalClosure, reason: nil)
+            }
+        } else {
+            reconnectWorkItem = nil
+        }
+    }
+
     @discardableResult
     private func scheduleReconnectLocked(generation: UInt64) -> Bool {
         guard !stopped, socketGeneration == generation else { return false }
         guard reconnectAttempt < maxReconnectAttempts else {
             reconnectWorkItem?.cancel()
-            if let lowFreq = lowFrequencyRetryInterval, lowFreq > 0 {
-                reconnectWorkItem = scheduleWork(lowFreq) { [weak self] in
-                    guard let self else { return }
-                    self.lock.lock()
-                    guard !self.stopped, self.socketGeneration == generation else {
-                        self.lock.unlock()
-                        return
-                    }
-                    let previous = self.openSocketLocked()
-                    self.lock.unlock()
-                    previous?.cancel(with: .normalClosure, reason: nil)
-                }
-            } else {
-                reconnectWorkItem = nil
-            }
+            scheduleLowFrequencyRetryLocked(generation: generation)
             return true
         }
         reconnectWorkItem?.cancel()
