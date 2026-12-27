@@ -143,6 +143,70 @@ final class AppState: ObservableObject {
     }
 
     @Published var events: [GateEvent] = []
+    @Published private(set) var retainedExpiredCards: [RetainedExpiredCard] = []
+
+    var retainedExpiredEvents: [GateEvent] {
+        retainedExpiredCards.map(\.event)
+    }
+
+    var displayEvents: [GateEvent] {
+        events + retainedExpiredEvents
+    }
+
+    private func syncRetainedExpiredFromLiveFeed() {
+        if !isDemoMode {
+            retainedExpiredCards = liveFeedState.retainedExpiredCards
+        }
+    }
+
+    private func retainExpiredCard(_ event: GateEvent, now: Date) {
+        if !isDemoMode {
+            liveFeedState.discardExpiredEvent(eventId: event.id, fallbackEvent: event, now: now)
+            retainedExpiredCards = liveFeedState.retainedExpiredCards
+            return
+        }
+        if retainedExpiredCards.contains(where: { $0.event.id == event.id }) {
+            pruneRetainedExpiredCards(now: now)
+            return
+        }
+        retainedExpiredCards.insert(
+            RetainedExpiredCard(event: event.markedExpired(), expiredAt: now),
+            at: 0
+        )
+        pruneRetainedExpiredCards(now: now)
+    }
+
+    @discardableResult
+    func pruneRetainedExpiredCards(now: Date? = nil) -> Int {
+        let effectiveNow = now ?? nowProvider()
+        if !isDemoMode {
+            let evicted = liveFeedState.pruneRetainedExpired(now: effectiveNow)
+            retainedExpiredCards = liveFeedState.retainedExpiredCards
+            if evicted > 0 {
+                cardRenderRevision &+= 1
+            }
+            return evicted
+        }
+        let before = retainedExpiredCards.count
+        retainedExpiredCards.removeAll { effectiveNow.timeIntervalSince($0.expiredAt) >= GateEvent.expiredRetentionInterval }
+        if retainedExpiredCards.count > GateEvent.maxRetainedExpiredCards {
+            retainedExpiredCards = Array(retainedExpiredCards.prefix(GateEvent.maxRetainedExpiredCards))
+        }
+        let evicted = before - retainedExpiredCards.count
+        if evicted > 0 {
+            cardRenderRevision &+= 1
+        }
+        return evicted
+    }
+
+    /// Clears all retained expired grey cards (e.g. cold launch / session reset).
+    func clearRetainedExpiredCards() {
+        if !isDemoMode {
+            liveFeedState.clearRetainedExpired()
+        }
+        retainedExpiredCards.removeAll()
+        cardRenderRevision &+= 1
+    }
     /// Monotonically incremented when signing fails or is canceled so `SentinelWebView`
     /// forces a re-push and restores any swiped-off card back into view for retry.
     @Published private(set) var cardRenderRevision: Int = 0
@@ -1047,11 +1111,19 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Locally discards an expired card without recording a deny decision or hitting the network.
+    /// Locally transitions an expired card to the inert grey `"已過期"` retained list without
+    /// recording a deny decision or hitting the network (#304).
     func discardExpiredEvent(eventId: String, showBanner: Bool = true) {
+        let effectiveNow = nowProvider()
+        let fallback = events.first(where: { $0.id == eventId })
         expiredEventIds.insert(eventId)
         if !isDemoMode {
-            liveFeedState.discardExpiredEvent(eventId: eventId)
+            liveFeedState.discardExpiredEvent(eventId: eventId, fallbackEvent: fallback, now: effectiveNow)
+            retainedExpiredCards = liveFeedState.retainedExpiredCards
+        } else if let fallback {
+            retainExpiredCard(fallback, now: effectiveNow)
+        } else {
+            pruneRetainedExpiredCards(now: effectiveNow)
         }
         events.removeAll { $0.id == eventId }
         cardRenderRevision &+= 1
@@ -1062,8 +1134,8 @@ final class AppState: ObservableObject {
     }
 
     /// Handles errors thrown during decision signing or submission.
-    /// When the server responds `410` / `event_expired`, retires the card locally and displays
-    /// the explicit expired message instead of a generic failure banner (#220).
+    /// When the server responds `410` / `event_expired`, retires the card locally to an inert grey
+    /// `"已過期"` card and displays the explicit expired message instead of a generic failure banner (#220, #304).
     func handleDecisionSubmissionError(_ error: Error, eventId: String) {
         if let pairingError = error as? PairingError, pairingError.isEventExpiredError {
             discardExpiredEvent(eventId: eventId, showBanner: true)
@@ -1073,7 +1145,8 @@ final class AppState: ObservableObject {
         setStatusBanner("簽署取消或失敗：\(error.localizedDescription)", isError: true)
     }
 
-    /// Proactively prunes any expired hold cards from `liveFeedState` and `events`.
+    /// Proactively transitions any expired hold cards from `liveFeedState` and `events` into the
+    /// inert grey `"已過期"` retained list (#304), and prunes retained cards past 24h / 20-card cap.
     /// Never writes a deny record to `decisionHistory`.
     @discardableResult
     func pruneExpiredEvents(now: Date? = nil) -> [GateEvent] {
@@ -1086,9 +1159,11 @@ final class AppState: ObservableObject {
         if !expiredInDeck.isEmpty {
             let expiredIds = Set(expiredInDeck.map(\.id))
             expiredEventIds.formUnion(expiredIds)
-            if !isDemoMode {
-                for id in expiredIds {
-                    liveFeedState.discardExpiredEvent(eventId: id)
+            for evt in expiredInDeck {
+                if !isDemoMode {
+                    liveFeedState.discardExpiredEvent(eventId: evt.id, fallbackEvent: evt, now: effectiveNow)
+                } else {
+                    retainExpiredCard(evt, now: effectiveNow)
                 }
             }
             events.removeAll { expiredIds.contains($0.id) }
@@ -1096,20 +1171,30 @@ final class AppState: ObservableObject {
             pruned.append(contentsOf: expiredInDeck.filter { !existingIds.contains($0.id) })
             cardRenderRevision &+= 1
         }
+        if !isDemoMode {
+            _ = liveFeedState.pruneRetainedExpired(now: effectiveNow)
+            let updatedRetained = liveFeedState.retainedExpiredCards
+            if updatedRetained != retainedExpiredCards {
+                retainedExpiredCards = updatedRetained
+                cardRenderRevision &+= 1
+            }
+        } else {
+            _ = pruneRetainedExpiredCards(now: effectiveNow)
+        }
         expiredEventIds.formUnion(pruned.map(\.id))
         ensureExpiryTicker()
         return pruned
     }
 
     func ensureExpiryTicker() {
-        guard !events.isEmpty else {
+        guard !events.isEmpty || !retainedExpiredCards.isEmpty else {
             expiryTickerTask?.cancel()
             expiryTickerTask = nil
             return
         }
         guard expiryTickerTask == nil else { return }
         expiryTickerTask = Task { @MainActor [weak self] in
-            while let self, !Task.isCancelled, !self.events.isEmpty {
+            while let self, !Task.isCancelled, (!self.events.isEmpty || !self.retainedExpiredCards.isEmpty) {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard !Task.isCancelled else { break }
                 _ = self.pruneExpiredEvents()
@@ -1198,6 +1283,7 @@ final class AppState: ObservableObject {
         let capturedGeneration = profileGeneration
         if liveFeedState.activeEndpoint != trimmedEndpoint || liveFeedState.activeEpoch != capturedGeneration {
             liveFeedState.reset(endpoint: trimmedEndpoint, epoch: capturedGeneration, initialCursor: 0)
+            retainedExpiredCards = []
         }
 
         weak var weakSocket: EventFeedSocket?
@@ -1290,6 +1376,7 @@ final class AppState: ObservableObject {
         guard !isDemoMode, epoch == profileGeneration else { return }
         if liveFeedState.activeEndpoint != endpoint || liveFeedState.activeEpoch != epoch {
             liveFeedState.reset(endpoint: endpoint, epoch: epoch, initialCursor: 0)
+            retainedExpiredCards = []
         }
         let accepted = liveFeedState.mergeEventsIfActive(
             endpoint: endpoint,
@@ -1302,6 +1389,7 @@ final class AppState: ObservableObject {
         )
         if accepted {
             events = liveFeedState.currentEvents
+            syncRetainedExpiredFromLiveFeed()
             ensureExpiryTicker()
         }
     }
@@ -1319,6 +1407,7 @@ final class AppState: ObservableObject {
         let capturedGeneration = profileGeneration
         if liveFeedState.activeEndpoint != trimmedEndpoint || liveFeedState.activeEpoch != capturedGeneration {
             liveFeedState.reset(endpoint: trimmedEndpoint, epoch: capturedGeneration, initialCursor: 0)
+            retainedExpiredCards = []
         }
         let snapshotStartSeq = liveFeedState.markSnapshotStart()
         let previousCursor = liveFeedState.highestCursor
@@ -1346,6 +1435,7 @@ final class AppState: ObservableObject {
             )
             guard accepted else { return .noData }
             events = liveFeedState.currentEvents
+            syncRetainedExpiredFromLiveFeed()
             if let detail = selectedEventForDetail,
                !events.contains(where: { $0.id == detail.id }) {
                 selectedEventForDetail = nil
@@ -1366,6 +1456,11 @@ final class AppState: ObservableObject {
     }
 
     func openEvent(id: String) {
+        if let retained = retainedExpiredCards.first(where: { $0.event.id == id }) {
+            // Read-only detail sheet: existing expired banner shows and controls are disabled (#304).
+            selectedEventForDetail = retained.event
+            return
+        }
         if isEventKnownExpired(id: id) {
             discardExpiredEvent(eventId: id, showBanner: true)
             return

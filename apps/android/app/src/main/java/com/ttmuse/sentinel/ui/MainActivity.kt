@@ -604,10 +604,14 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private fun currentEvents(): List<GateEvent> =
         if (store.demoModeEnabled) demoSession.pendingEvents else liveFeedState.currentEvents
 
+    private fun currentDisplayEvents(): List<GateEvent> =
+        if (store.demoModeEnabled) demoSession.pendingEvents else liveFeedState.displayEvents
+
     private fun pruneExpiredEventsIfNeeded(): Boolean {
         if (store.demoModeEnabled) return false
         val pruned = liveFeedState.pruneExpired()
-        if (pruned.isNotEmpty()) {
+        val evictedRetained = liveFeedState.pruneRetainedExpired()
+        if (pruned.isNotEmpty() || evictedRetained > 0) {
             pruned.forEach { expired ->
                 ApprovalNotifier.cancelNotification(this, expired.id)
             }
@@ -618,14 +622,19 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     private fun ensureExpiryTicker() {
-        if (store.demoModeEnabled || liveFeedState.currentEvents.isEmpty()) {
+        val hasTrackedEvents = liveFeedState.currentEvents.isNotEmpty() || liveFeedState.retainedExpiredEvents.isNotEmpty()
+        if (store.demoModeEnabled || !hasTrackedEvents) {
             expiryTickerJob?.cancel()
             expiryTickerJob = null
             return
         }
         if (expiryTickerJob?.isActive == true) return
         expiryTickerJob = scope.launch {
-            while (isActive && !store.demoModeEnabled && liveFeedState.currentEvents.isNotEmpty()) {
+            while (
+                isActive &&
+                !store.demoModeEnabled &&
+                (liveFeedState.currentEvents.isNotEmpty() || liveFeedState.retainedExpiredEvents.isNotEmpty())
+            ) {
                 delay(1000L)
                 pruneExpiredEventsIfNeeded()
             }
@@ -633,12 +642,13 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         }
     }
 
-    private fun discardExpiredLocally(eventId: String, showToast: Boolean = true) {
+    private fun discardExpiredLocally(eventId: String, fallbackEvent: GateEvent? = null, showToast: Boolean = true) {
         if (!store.demoModeEnabled) {
-            liveFeedState.discardExpiredEvent(eventId)
+            liveFeedState.discardExpiredEvent(eventId, fallbackEvent = fallbackEvent)
             ApprovalNotifier.cancelNotification(this, eventId)
         }
         pushStateToWebView()
+        ensureExpiryTicker()
         if (showToast) {
             Toast.makeText(this, ExpiryPolicy.MESSAGE_EXPIRED, Toast.LENGTH_SHORT).show()
         }
@@ -648,7 +658,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         if (!webViewReady) return
         webView.evaluateJavascript(SentinelBridge.applyThemeJavaScript(store.themeId), null)
         webView.evaluateJavascript(SentinelBridge.setSwipeConfigJavaScript(store.swapSwipeDirection), null)
-        webView.evaluateJavascript(SentinelBridge.setEventsJavaScript(currentEvents()), null)
+        webView.evaluateJavascript(SentinelBridge.setEventsJavaScript(currentDisplayEvents()), null)
     }
 
     private fun currentActiveKeyInfo() =
@@ -709,13 +719,15 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     override fun onOpenEvent(request: OpenEventBridgeRequest) {
         runOnUiThread {
-            val event = currentEvents().firstOrNull { it.id == request.id } ?: return@runOnUiThread
+            val event = currentEvents().firstOrNull { it.id == request.id }
+                ?: if (!store.demoModeEnabled) liveFeedState.retainedExpiredEvents.firstOrNull { it.id == request.id } else null
+                ?: return@runOnUiThread
             EventDetailDialog.show(
                 context = this,
                 event = event,
                 isDemo = store.demoModeEnabled,
                 onDecision = { decision -> handleDecision(event, decision) },
-                onExpired = { discardExpiredLocally(event.id, showToast = false) }
+                onExpired = { discardExpiredLocally(event.id, fallbackEvent = event, showToast = false) }
             )
         }
     }
@@ -821,9 +833,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 Toast.makeText(this@MainActivity, e.message, Toast.LENGTH_LONG).show()
             } catch (e: Exception) {
                 if (ExpiryPolicy.isExpiredHttpError(e)) {
-                    liveFeedState.discardExpiredEvent(event.id)
+                    liveFeedState.discardExpiredEvent(event.id, fallbackEvent = event)
                     ApprovalNotifier.cancelNotification(this@MainActivity, event.id)
                     pushStateToWebView()
+                    ensureExpiryTicker()
                     Toast.makeText(this@MainActivity, ExpiryPolicy.MESSAGE_EXPIRED, Toast.LENGTH_LONG).show()
                 } else {
                     pushStateToWebView()

@@ -113,7 +113,7 @@ struct RootView: View {
 
                             ZStack(alignment: .top) {
                                 SentinelWebView(
-                                    events: appState.events,
+                                    events: appState.displayEvents,
                                     themeID: appState.themeID,
                                     swapSwipeDirection: appState.swapSwipeDirection,
                                     cardRenderRevision: appState.cardRenderRevision,

@@ -438,15 +438,64 @@
     color: #fca5a5;
     margin-bottom: 6px;
   }
+  .card.is-expired {
+    background: #1a1d23;
+    border: 1px solid #374151;
+    border-left: 4px solid #6b7280;
+    opacity: 0.76;
+    filter: grayscale(1);
+    box-shadow: none;
+    cursor: default;
+    user-select: none;
+    -webkit-user-select: none;
+    margin-bottom: 10px;
+  }
+  .card.is-expired .hero-action,
+  .card.is-expired .card-title {
+    color: #d1d5db;
+  }
+  .expired-badge {
+    display: inline-flex;
+    align-items: center;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(156, 163, 175, 0.22);
+    color: #e5e7eb;
+    border: 1px solid rgba(156, 163, 175, 0.35);
+    flex-shrink: 0;
+  }
+  .expired-section {
+    margin-top: 10px;
+  }
+  .expired-section-heading {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    color: #9ca3af;
+    margin: 0 2px 6px 2px;
+  }
+  .btn-reject:disabled {
+    background: #374151;
+    color: #9ca3af;
+    cursor: not-allowed;
+  }
 </style>
 </head>
 <body data-theme="style-b">
   <div id="cards"></div>
 
 <script>
+  const EXPIRED_LABEL = '已過期';
+  const EXPIRED_RETENTION_MS = 24 * 60 * 60 * 1000;
+  const MAX_RETAINED_EXPIRED = 20;
+
   let state = {
     theme: 'style-b',
     events: [],
+    expiredCards: [],
     swapSwipeDirection: false // false (default): Left=approve (Go), Right=reject (No Go)
   };
   let expiryTimerId = null;
@@ -470,9 +519,26 @@
     if (feedback) feedback.textContent = '此請求已過期';
   }
 
-  function pruneExpiredCards(showFeedback = false) {
-    const before = state.events.length;
-    if (!before) {
+  function retainExpiredCard(event, nowMs = Date.now()) {
+    if (!event || !event.id) return;
+    if (state.expiredCards.some((ev) => ev.id === event.id)) return;
+    state.expiredCards.unshift({ ...event, status: 'expired', _expiredAtMs: nowMs });
+  }
+
+  function pruneRetainedExpiredCards(nowMs = Date.now()) {
+    const before = state.expiredCards.length;
+    state.expiredCards = state.expiredCards.filter((ev) => {
+      const expiredAt = Number.isFinite(ev._expiredAtMs) ? ev._expiredAtMs : nowMs;
+      return (nowMs - expiredAt) < EXPIRED_RETENTION_MS;
+    });
+    if (state.expiredCards.length > MAX_RETAINED_EXPIRED) {
+      state.expiredCards = state.expiredCards.slice(0, MAX_RETAINED_EXPIRED);
+    }
+    return state.expiredCards.length !== before;
+  }
+
+  function transitionExpiredCards(showFeedback = false) {
+    if (!state.events.length && !state.expiredCards.length) {
       if (expiryTimerId !== null) {
         clearInterval(expiryTimerId);
         expiryTimerId = null;
@@ -480,21 +546,31 @@
       return false;
     }
     const nowMs = Date.now();
-    state.events = state.events.filter((ev) => !isEventExpired(ev, nowMs));
-    const pruned = state.events.length !== before;
-    if (!state.events.length && expiryTimerId !== null) {
+    const stillPending = [];
+    let transitioned = false;
+    for (const ev of state.events) {
+      if (isEventExpired(ev, nowMs)) {
+        retainExpiredCard(ev, nowMs);
+        transitioned = true;
+      } else {
+        stillPending.push(ev);
+      }
+    }
+    state.events = stillPending;
+    const evicted = pruneRetainedExpiredCards(nowMs);
+    if (!state.events.length && !state.expiredCards.length && expiryTimerId !== null) {
       clearInterval(expiryTimerId);
       expiryTimerId = null;
     }
-    if (pruned) {
+    if (transitioned || evicted) {
       render();
-      if (showFeedback) showExpiredFeedback();
+      if (showFeedback && transitioned) showExpiredFeedback();
     }
-    return pruned;
+    return transitioned || evicted;
   }
 
   function ensureExpiryTimer() {
-    if (!state.events.length) {
+    if (!state.events.length && !state.expiredCards.length) {
       if (expiryTimerId !== null) {
         clearInterval(expiryTimerId);
         expiryTimerId = null;
@@ -502,7 +578,7 @@
       return;
     }
     if (expiryTimerId === null) {
-      expiryTimerId = setInterval(() => pruneExpiredCards(false), 1000);
+      expiryTimerId = setInterval(() => transitionExpiredCards(false), 1000);
     }
   }
 
@@ -619,8 +695,9 @@
       : { left: 'approve', right: 'deny' };
   }
 
-  function renderCard(event, deckClass = 'is-top') {
+  function renderCard(event, deckClass = 'is-top', isExpiredCard = false) {
     const locked = event.risk === 'red';
+    const expired = isExpiredCard || String(event.status ?? '').toLowerCase() === 'expired';
     const dirMap = swipeDirectionMap();
     const leftIsLocked = locked && dirMap.left === 'approve';
     const rightIsLocked = locked && dirMap.right === 'approve';
@@ -628,11 +705,17 @@
     const rightClass = rightIsLocked ? 'locked' : dirMap.right;
     const leftText = leftIsLocked ? '高風險鎖定' : (dirMap.left === 'approve' ? '✓' : '✗');
     const rightText = rightIsLocked ? '高風險鎖定' : (dirMap.right === 'approve' ? '✓' : '✗');
-    const stampHtml = `
+    const stampHtml = expired ? '' : `
       <div class="swipe-stamp ${leftClass}" data-stamp="left">${leftText}</div>
       <div class="swipe-stamp ${rightClass}" data-stamp="right">${rightText}</div>
     `;
-    const actionsHtml = `
+    const actionsHtml = expired ? `
+      <div class="actions">
+        <button class="btn-approve" disabled aria-disabled="true" data-action="approve">✓</button>
+        <button class="btn-reject" disabled aria-disabled="true" data-action="deny">✗</button>
+        <button class="btn-view" data-action="view">看詳情</button>
+      </div>
+    ` : `
       ${locked ? '<div class="lock-note">開啟詳情檢視後可於詳情內核准</div>' : ''}
       <div class="actions">
         <button class="btn-approve" ${locked ? 'disabled' : ''} data-action="approve">✓</button>
@@ -640,6 +723,9 @@
         <button class="btn-view" data-action="view">看詳情</button>
       </div>
     `;
+    const expiredClass = expired ? 'is-expired' : '';
+    const expiredAttr = expired ? 'data-expired="true"' : '';
+    const expiredBadgeHtml = expired ? `<span class="expired-badge">${EXPIRED_LABEL}</span>` : '';
 
     const reasonText = typeof event.reason === 'string' ? event.reason.trim() : '';
     const reasonHtml = (!reasonText || reasonText === '未提供理由')
@@ -649,11 +735,11 @@
     if (state.theme === 'style-a') {
       // Style A: Title-first layout
       return `
-        <article class="card deck-card ${deckClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}">
+        <article class="card deck-card ${deckClass} ${expiredClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}" ${expiredAttr}>
           ${stampHtml}
           <div class="header-row">
             <span class="meta-line" style="margin:0;">標題領銜 · ${escapeHtml(event.id)}</span>
-            <span class="risk-badge ${escapeHtml(event.risk)}">${riskLabel(event.risk)}</span>
+            ${expired ? expiredBadgeHtml : `<span class="risk-badge ${escapeHtml(event.risk)}">${riskLabel(event.risk)}</span>`}
           </div>
           <div class="card-title">${escapeHtml(event.title)}</div>
           <div class="meta-strip">
@@ -663,7 +749,7 @@
           </div>
           ${reasonHtml}
           <div class="scan-row">${renderScanBadges(event)}</div>
-          <div class="expiry">逾時自動拒絕：${escapeHtml(event.expiryLabel || event.expiry)}</div>
+          <div class="expiry">${expired ? EXPIRED_LABEL : `逾時自動拒絕：${escapeHtml(event.expiryLabel || event.expiry)}`}</div>
           ${actionsHtml}
         </article>
       `;
@@ -691,10 +777,11 @@
       ? `<div class="sg-github-identity">以 GitHub 身分 ${escapeHtml(ghLogin)} 執行</div>`
       : '<div class="sg-github-identity unknown">GitHub 身分未知</div>';
     return `
-      <article class="card deck-card ${deckClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}">
+      <article class="card deck-card ${deckClass} ${expiredClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}" ${expiredAttr}>
         ${stampHtml}
         <div class="sg-topbar">
           <span class="sg-brand">Sentinel Gate</span>
+          ${expired ? expiredBadgeHtml : ''}
           <span class="caller-row">${callerSvg}<span>${escapeHtml(event.caller)}</span></span>
         </div>
         <div class="hero-action">${escapeHtml(actionHeadline)}</div>
@@ -709,7 +796,7 @@
         </div>
         <div class="sg-status ${escapeHtml(event.risk)}">
           <span class="sg-status-dot" aria-hidden="true"></span>
-          <span>${escapeHtml(riskStatusSentence(event))}</span>
+          <span>${escapeHtml(expired ? EXPIRED_LABEL : riskStatusSentence(event))}</span>
         </div>
         ${actionsHtml}
       </article>
@@ -831,7 +918,7 @@
         const currentEv = state.events.find((ev) => ev.id === eventId);
         if (!currentEv || isEventExpired(currentEv)) {
           resetVisuals();
-          pruneExpiredCards(true);
+          transitionExpiredCards(true);
           return;
         }
         cardEl.classList.remove('dragging');
@@ -840,7 +927,7 @@
         setTimeout(() => {
           const evAtSend = state.events.find((ev) => ev.id === eventId);
           if (!evAtSend || isEventExpired(evAtSend)) {
-            pruneExpiredCards(true);
+            transitionExpiredCards(true);
             return;
           }
           sendSignDecision(eventId, dirMap.right);
@@ -852,7 +939,7 @@
         const currentEv = state.events.find((ev) => ev.id === eventId);
         if (!currentEv || isEventExpired(currentEv)) {
           resetVisuals();
-          pruneExpiredCards(true);
+          transitionExpiredCards(true);
           return;
         }
         cardEl.classList.remove('dragging');
@@ -861,7 +948,7 @@
         setTimeout(() => {
           const evAtSend = state.events.find((ev) => ev.id === eventId);
           if (!evAtSend || isEventExpired(evAtSend)) {
-            pruneExpiredCards(true);
+            transitionExpiredCards(true);
             return;
           }
           sendSignDecision(eventId, dirMap.left);
@@ -891,27 +978,42 @@
     document.body.setAttribute('data-theme', state.theme);
     const container = document.getElementById('cards');
     if (!container) return;
-    if (!state.events.length) {
+    if (!state.events.length && !state.expiredCards.length) {
       container.innerHTML = '<div class="card"><div class="meta-line">目前沒有待決 Gate 事件。可從左上角選單點「模擬事件」測試。</div></div>';
       return;
     }
-    const visible = state.events.slice(0, 3);
-    const cardsHtml = visible.map((ev, idx) => {
-      const cls = idx === 0 ? 'is-top' : (idx === 1 ? 'is-next' : 'is-back');
-      return renderCard(ev, cls);
-    }).join('');
-    const hintText = state.swapSwipeDirection
-      ? '← 左滑駁回 · 右滑核准 →'
-      : '← 左滑核准 · 右滑駁回 →';
-    container.innerHTML = `
-      <div class="deck-meta">
-        <span>剩餘 ${state.events.length} 張待決</span>
-        <span>${hintText}</span>
-      </div>
-      <div class="card-deck">${cardsHtml}</div>
-      <div class="swipe-feedback" id="swipeFeedback" role="status" aria-live="polite"></div>
-    `;
-    const topCard = container.querySelector('.deck-card.is-top');
+    let html = '';
+    if (state.events.length) {
+      const visible = state.events.slice(0, 3);
+      const cardsHtml = visible.map((ev, idx) => {
+        const cls = idx === 0 ? 'is-top' : (idx === 1 ? 'is-next' : 'is-back');
+        return renderCard(ev, cls, false);
+      }).join('');
+      const hintText = state.swapSwipeDirection
+        ? '← 左滑駁回 · 右滑核准 →'
+        : '← 左滑核准 · 右滑駁回 →';
+      html += `
+        <div class="deck-meta">
+          <span>剩餘 ${state.events.length} 張待決</span>
+          <span>${hintText}</span>
+        </div>
+        <div class="card-deck">${cardsHtml}</div>
+      `;
+    } else {
+      html += '<div class="card"><div class="meta-line">目前沒有待決 Gate 事件。</div></div>';
+    }
+    html += '<div class="swipe-feedback" id="swipeFeedback" role="status" aria-live="polite"></div>';
+    if (state.expiredCards.length) {
+      const expiredHtml = state.expiredCards.map((ev) => renderCard(ev, '', true)).join('');
+      html += `
+        <section class="expired-section" aria-label="${EXPIRED_LABEL}">
+          <div class="expired-section-heading">${EXPIRED_LABEL}（${state.expiredCards.length}）</div>
+          ${expiredHtml}
+        </section>
+      `;
+    }
+    container.innerHTML = html;
+    const topCard = container.querySelector('.deck-card.is-top:not(.is-expired)');
     attachActionHandlers(container);
     attachSwipeHandlers(topCard);
   }
@@ -925,9 +1027,12 @@
         if (!eventId) return;
         const action = btn.getAttribute('data-action');
         if (action === 'approve' || action === 'deny') {
+          if (card.getAttribute('data-expired') === 'true' || btn.disabled) {
+            return;
+          }
           const currentEv = state.events.find((ev) => ev.id === eventId);
           if (!currentEv || isEventExpired(currentEv)) {
-            pruneExpiredCards(true);
+            transitionExpiredCards(true);
             return;
           }
           sendSignDecision(eventId, action);
@@ -945,7 +1050,21 @@
     },
     setEvents(events) {
       const nowMs = Date.now();
-      state.events = (Array.isArray(events) ? events : []).filter((ev) => !isEventExpired(ev, nowMs));
+      const existingExpiredAt = new Map(state.expiredCards.map((ev) => [ev.id, ev._expiredAtMs]));
+      const incoming = Array.isArray(events) ? events : [];
+      const pending = [];
+      const expired = [];
+      for (const ev of incoming) {
+        if (isEventExpired(ev, nowMs)) {
+          const prevAt = existingExpiredAt.get(ev.id);
+          expired.push({ ...ev, status: 'expired', _expiredAtMs: Number.isFinite(prevAt) ? prevAt : nowMs });
+        } else {
+          pending.push(ev);
+        }
+      }
+      state.events = pending;
+      state.expiredCards = expired;
+      pruneRetainedExpiredCards(nowMs);
       render();
       ensureExpiryTimer();
     },
