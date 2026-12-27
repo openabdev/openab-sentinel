@@ -3,6 +3,7 @@
 /* General */
 "app_name" = "Sentinel";
 "action_close" = "Close";
+"action_collapse" = "Collapse";
 "action_exit" = "Exit";
 "action_clear" = "Clear";
 "action_menu" = "Menu";
@@ -152,7 +153,10 @@
 "detail_payload_ref" = "Ref: %@";
 "detail_payload_empty" = "No decoded request payload attached to this event.";
 "detail_expired_banner" = "This request has expired";
+"detail_expired_label" = "Expired";
+"detail_expiry_label" = "Auto-deny at: %@";
 "detail_verifying" = "Verifying…";
+"detail_locked_swipe_feedback" = "High-risk card is locked. Swipe to approve is disabled; review details and tap ✓.";
 
 /* Decision History */
 "history_empty_title" = "No decisions yet";
