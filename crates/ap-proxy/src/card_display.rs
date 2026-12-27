@@ -947,8 +947,12 @@ fn map_graphql_display_localized(
             "GraphQL updatePullRequest".to_string(),
         )),
         "closePullRequest" => Some((
-            if is_en { "Update PR" } else { "改 PR" }.to_string(),
+            if is_en { "Close PR" } else { "關閉 PR" }.to_string(),
             "GraphQL closePullRequest".to_string(),
+        )),
+        "reopenPullRequest" => Some((
+            if is_en { "Reopen PR" } else { "重開 PR" }.to_string(),
+            "GraphQL reopenPullRequest".to_string(),
         )),
         "createIssue" => Some((
             if is_en { "Open issue" } else { "開 issue" }.to_string(),
@@ -959,8 +963,17 @@ fn map_graphql_display_localized(
             "GraphQL updateIssue".to_string(),
         )),
         "closeIssue" => Some((
-            if is_en { "Update issue" } else { "改 issue" }.to_string(),
+            if is_en { "Close issue" } else { "關閉 issue" }.to_string(),
             "GraphQL closeIssue".to_string(),
+        )),
+        "reopenIssue" => Some((
+            if is_en {
+                "Reopen issue"
+            } else {
+                "重開 issue"
+            }
+            .to_string(),
+            "GraphQL reopenIssue".to_string(),
         )),
         "addComment" => Some((
             if is_en { "Post comment" } else { "開 評論" }.to_string(),
@@ -2378,7 +2391,8 @@ mod tests {
         assert!(!b.mapped);
         assert_eq!(b.action, "POST graphql");
 
-        // closePullRequest / closeIssue preserve concrete operation name in title.
+        // closePullRequest / closeIssue / reopenPullRequest / reopenIssue use the
+        // closed state-transition verbs (#293) and preserve the concrete operation name in title.
         let close_pr = br#"{"query":"mutation { closePullRequest(input:{pullRequestId:\"PR_1\"}) { clientMutationId } }"}"#;
         let cp = build_card_display(
             "POST",
@@ -2389,8 +2403,19 @@ mod tests {
             None,
         );
         assert!(cp.mapped);
-        assert_eq!(cp.action, "改 PR");
+        assert_eq!(cp.action, "關閉 PR");
         assert_eq!(cp.title, "GraphQL closePullRequest");
+        let cp_en = build_card_display_localized(
+            "POST",
+            "/graphql",
+            Some(close_pr),
+            "api.example.test",
+            None,
+            None,
+            DisplayLocale::En,
+        );
+        assert_eq!(cp_en.action, "Close PR");
+        assert_eq!(cp_en.title, "GraphQL closePullRequest");
 
         let close_issue =
             br#"{"query":"mutation { closeIssue(input:{issueId:\"I_1\"}) { clientMutationId } }"}"#;
@@ -2403,8 +2428,68 @@ mod tests {
             None,
         );
         assert!(ci.mapped);
-        assert_eq!(ci.action, "改 issue");
+        assert_eq!(ci.action, "關閉 issue");
         assert_eq!(ci.title, "GraphQL closeIssue");
+        let ci_en = build_card_display_localized(
+            "POST",
+            "/graphql",
+            Some(close_issue),
+            "api.example.test",
+            None,
+            None,
+            DisplayLocale::En,
+        );
+        assert_eq!(ci_en.action, "Close issue");
+        assert_eq!(ci_en.title, "GraphQL closeIssue");
+
+        let reopen_pr = br#"{"query":"mutation { reopenPullRequest(input:{pullRequestId:\"PR_1\"}) { clientMutationId } }"}"#;
+        let rp = build_card_display(
+            "POST",
+            "/graphql",
+            Some(reopen_pr),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(rp.mapped);
+        assert_eq!(rp.action, "重開 PR");
+        assert_eq!(rp.title, "GraphQL reopenPullRequest");
+        let rp_en = build_card_display_localized(
+            "POST",
+            "/graphql",
+            Some(reopen_pr),
+            "api.example.test",
+            None,
+            None,
+            DisplayLocale::En,
+        );
+        assert_eq!(rp_en.action, "Reopen PR");
+        assert_eq!(rp_en.title, "GraphQL reopenPullRequest");
+
+        let reopen_issue =
+            br#"{"query":"mutation { reopenIssue(input:{issueId:\"I_1\"}) { clientMutationId } }"}"#;
+        let ri = build_card_display(
+            "POST",
+            "/graphql",
+            Some(reopen_issue),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(ri.mapped);
+        assert_eq!(ri.action, "重開 issue");
+        assert_eq!(ri.title, "GraphQL reopenIssue");
+        let ri_en = build_card_display_localized(
+            "POST",
+            "/graphql",
+            Some(reopen_issue),
+            "api.example.test",
+            None,
+            None,
+            DisplayLocale::En,
+        );
+        assert_eq!(ri_en.action, "Reopen issue");
+        assert_eq!(ri_en.title, "GraphQL reopenIssue");
 
         // updateIssueComment must NOT be shadowed by updateIssue.
         let upd_comment = br#"{"query":"mutation { updateIssueComment(input:{id:\"IC_1\",body:\"x\"}) { clientMutationId } }"}"#;
