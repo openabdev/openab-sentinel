@@ -9,6 +9,7 @@ import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
@@ -223,6 +224,7 @@ class UnpairCoordinator(
 object SettingsDialog {
     interface Listener {
         fun onDemoModeChanged(enabled: Boolean)
+        fun onDemoRateChanged(ratePerHour: Int) {}
         fun onThemeChanged(theme: ThemeID)
         fun onSwapSwipeChanged(swapped: Boolean)
         fun onBiometricPolicyChanged(policy: BiometricPolicy)
@@ -292,6 +294,31 @@ object SettingsDialog {
         root.addView(demoSwitch)
 
         if (store.demoModeEnabled) {
+            val rateLabel = TextView(context).apply {
+                val r = store.demoRatePerHour
+                text = "Fake request rate: $r / hour (~${(60.0 / r).toInt().coerceAtLeast(1)} min avg)"
+                textSize = 12f
+                setTextColor(Color.parseColor("#E5E7EB"))
+                setPadding(0, 6, 0, 2)
+            }
+            root.addView(rateLabel)
+            root.addView(SeekBar(context).apply {
+                max = ProfileStore.DEMO_RATE_MAX_PER_HOUR - ProfileStore.DEMO_RATE_MIN_PER_HOUR
+                progress = (store.demoRatePerHour - ProfileStore.DEMO_RATE_MIN_PER_HOUR)
+                    .coerceIn(0, max)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(seekBar: SeekBar?, value: Int, fromUser: Boolean) {
+                        val rate = value + ProfileStore.DEMO_RATE_MIN_PER_HOUR
+                        rateLabel.text = "Fake request rate: $rate / hour (~${(60.0 / rate).toInt().coerceAtLeast(1)} min avg)"
+                        if (fromUser) {
+                            store.demoRatePerHour = rate
+                            listener.onDemoRateChanged(rate)
+                        }
+                    }
+                    override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                    override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                })
+            })
             root.addView(Button(context).apply {
                 text = "Reset 4 Demo Events"
                 setOnClickListener { listener.onResetDemo() }

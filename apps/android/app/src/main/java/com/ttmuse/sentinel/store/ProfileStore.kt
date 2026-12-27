@@ -12,13 +12,16 @@ import org.json.JSONObject
 interface PreferencesStore {
     fun getString(key: String): String?
     fun getBoolean(key: String, default: Boolean): Boolean
+    fun getInt(key: String, default: Int): Int = default
     fun putString(key: String, value: String?)
     fun putBoolean(key: String, value: Boolean)
+    fun putInt(key: String, value: Int) {}
 }
 
 class SharedPreferencesStore(private val prefs: SharedPreferences) : PreferencesStore {
     override fun getString(key: String): String? = prefs.getString(key, null)
     override fun getBoolean(key: String, default: Boolean): Boolean = prefs.getBoolean(key, default)
+    override fun getInt(key: String, default: Int): Int = prefs.getInt(key, default)
     override fun putString(key: String, value: String?) {
         prefs.edit().apply {
             if (value == null) remove(key) else putString(key, value)
@@ -27,19 +30,27 @@ class SharedPreferencesStore(private val prefs: SharedPreferences) : Preferences
     override fun putBoolean(key: String, value: Boolean) {
         prefs.edit().putBoolean(key, value).apply()
     }
+    override fun putInt(key: String, value: Int) {
+        prefs.edit().putInt(key, value).apply()
+    }
 }
 
 class InMemoryPreferencesStore : PreferencesStore {
     private val strings = mutableMapOf<String, String>()
     private val booleans = mutableMapOf<String, Boolean>()
+    private val ints = mutableMapOf<String, Int>()
 
     override fun getString(key: String): String? = strings[key]
     override fun getBoolean(key: String, default: Boolean): Boolean = booleans[key] ?: default
+    override fun getInt(key: String, default: Int): Int = ints[key] ?: default
     override fun putString(key: String, value: String?) {
         if (value == null) strings.remove(key) else strings[key] = value
     }
     override fun putBoolean(key: String, value: Boolean) {
         booleans[key] = value
+    }
+    override fun putInt(key: String, value: Int) {
+        ints[key] = value
     }
 }
 
@@ -64,6 +75,10 @@ class ProfileStore(
         private const val KEY_BIOMETRIC_POLICY = "biometric_policy"
         private const val KEY_APP_ICON = "app_icon_choice"
         private const val KEY_DEMO_MODE = "demo_mode_enabled"
+        private const val KEY_DEMO_RATE_PER_HOUR = "demo_rate_per_hour"
+        const val DEMO_RATE_MIN_PER_HOUR = 1
+        const val DEMO_RATE_MAX_PER_HOUR = 20
+        const val DEMO_RATE_DEFAULT_PER_HOUR = 6
 
         fun fromContext(context: Context): ProfileStore = ProfileStore(
             prefs = SharedPreferencesStore(context.getSharedPreferences(PREFS_REAL, Context.MODE_PRIVATE)),
@@ -74,6 +89,14 @@ class ProfileStore(
     var demoModeEnabled: Boolean
         get() = demoPrefs.getBoolean(KEY_DEMO_MODE, false)
         set(value) = demoPrefs.putBoolean(KEY_DEMO_MODE, value)
+
+    var demoRatePerHour: Int
+        get() = demoPrefs.getInt(KEY_DEMO_RATE_PER_HOUR, DEMO_RATE_DEFAULT_PER_HOUR)
+            .coerceIn(DEMO_RATE_MIN_PER_HOUR, DEMO_RATE_MAX_PER_HOUR)
+        set(value) = demoPrefs.putInt(
+            KEY_DEMO_RATE_PER_HOUR,
+            value.coerceIn(DEMO_RATE_MIN_PER_HOUR, DEMO_RATE_MAX_PER_HOUR)
+        )
 
     var themeId: ThemeID
         get() = ThemeID.fromWire(prefs.getString(KEY_THEME))

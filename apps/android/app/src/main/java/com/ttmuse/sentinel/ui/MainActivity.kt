@@ -43,6 +43,8 @@ import com.ttmuse.sentinel.crypto.DeviceKeyStoring
 import com.ttmuse.sentinel.crypto.KeyAliasPolicy
 import com.ttmuse.sentinel.crypto.KeyStoreError
 import com.ttmuse.sentinel.crypto.KeyStoreProvider
+import com.ttmuse.sentinel.demo.DemoEventGenerator
+import com.ttmuse.sentinel.demo.DemoNotifier
 import com.ttmuse.sentinel.demo.DemoSession
 import com.ttmuse.sentinel.demo.SentinelSessionRouter
 import com.ttmuse.sentinel.model.AppIconChoice
@@ -89,6 +91,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var demoSession = DemoSession()
+    private val demoEventGenerator = DemoEventGenerator()
+    private var demoGeneratorJob: Job? = null
+    private var isForeground: Boolean = false
     private val liveFeedState = LiveFeedState()
     private val newCardTracker = NewCardTracker()
     @Volatile
@@ -153,6 +158,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     override fun onStart() {
         super.onStart()
+        isForeground = true
         AppVisibility.enterForeground(this) { runOnUiThread { requestGentleRefresh() } }
         FcmRegistration.syncTokenIfAvailable(this, store, sessionRouter.activePairingClient(), scope)
         pruneExpiredEventsIfNeeded()
@@ -160,6 +166,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     override fun onStop() {
+        isForeground = false
         AppVisibility.exitForeground(this)
         expiryTickerJob?.cancel()
         expiryTickerJob = null
@@ -221,6 +228,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         resyncJob = null
         expiryTickerJob?.cancel()
         expiryTickerJob = null
+        demoGeneratorJob?.cancel()
+        demoGeneratorJob = null
         eventSocket?.shutdown()
         eventSocket = null
         scope.cancel()
@@ -373,13 +382,18 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
         if (store.demoModeEnabled) {
             liveFeedState.resetFor(null)
+            if (demoSession.pendingEvents.isEmpty()) {
+                demoSession.reset()
+            }
             demoBanner.visibility = View.VISIBLE
             keyLostBanner.visibility = View.GONE
-            statusLabel.text = "DEMO (Offline)"
+            statusLabel.text = "DEMO (Offline · ${store.demoRatePerHour}/hr)"
             webView.loadUrl(WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL)
+            startDemoGenerator()
             return
         }
 
+        stopDemoGeneratorAndClear()
         demoBanner.visibility = View.GONE
         val profile = store.getActiveProfile()
         if (profile == null || !profile.isPaired) {
@@ -821,8 +835,40 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     // MARK: - SettingsDialog.Listener
 
+    private fun startDemoGenerator() {
+        demoGeneratorJob?.cancel()
+        val rate = store.demoRatePerHour
+        demoGeneratorJob = scope.launch {
+            while (isActive && store.demoModeEnabled) {
+                val delaySeconds = demoEventGenerator.nextDelaySeconds(rate)
+                delay(delaySeconds * 1000L)
+                if (!isActive || !store.demoModeEnabled) break
+                val event = demoEventGenerator.nextEvent()
+                demoSession.addEvent(event)
+                pushStateToWebView()
+                DemoNotifier.vibrate(this@MainActivity, event.risk)
+                if (!isForeground) {
+                    DemoNotifier.postGenericNotification(this@MainActivity)
+                }
+            }
+        }
+    }
+
+    private fun stopDemoGeneratorAndClear() {
+        demoGeneratorJob?.cancel()
+        demoGeneratorJob = null
+        demoSession.clear()
+    }
+
     override fun onDemoModeChanged(enabled: Boolean) {
         refreshMode()
+    }
+
+    override fun onDemoRateChanged(ratePerHour: Int) {
+        if (store.demoModeEnabled) {
+            statusLabel.text = "DEMO (Offline · ${store.demoRatePerHour}/hr)"
+            startDemoGenerator()
+        }
     }
 
     override fun onThemeChanged(theme: ThemeID) {

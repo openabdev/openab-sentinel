@@ -1,3 +1,6 @@
+#if canImport(UIKit)
+import UIKit
+#endif
 import CryptoKit
 import Foundation
 
@@ -6,6 +9,7 @@ import Foundation
 protocol PreferencesStoring: AnyObject {
     func string(forKey defaultName: String) -> String?
     func bool(forKey defaultName: String) -> Bool
+    func integer(forKey defaultName: String) -> Int
     func set(_ value: Any?, forKey defaultName: String)
 }
 
@@ -21,6 +25,10 @@ final class InMemoryPreferencesStore: PreferencesStoring {
 
     func bool(forKey defaultName: String) -> Bool {
         storage[defaultName] as? Bool ?? false
+    }
+
+    func integer(forKey defaultName: String) -> Int {
+        storage[defaultName] as? Int ?? 0
     }
 
     func set(_ value: Any?, forKey defaultName: String) {
@@ -68,6 +76,16 @@ enum DemoFixtures {
     static let demoRPID = "demo.local"
     static let demoDeviceID = "demo-device-local"
     static let demoRepository = "demo-org/demo-repo"
+    static let fictionalRepositories = [
+        "acme-widgets/checkout-api",
+        "northwind-labs/billing-worker",
+        "contoso-docs/handbook",
+        "fabrikam-tools/cli-runner"
+    ]
+    /// Closed 4-verb grammar enforced by #229.
+    static let allowedVerbs: Set<String> = ["開", "改", "刪", "合併"]
+    /// Zero-information titles banned by #229.
+    static let bannedVagueTitles = ["調整設定", "更新資源", "變更設定", "處理請求"]
 
     static let identityStatus = IdentityLayerStatus(
         deviceLayerTailnetConnected: false,
@@ -123,7 +141,7 @@ enum DemoFixtures {
                 caller: "demo-ci",
                 target: demoRepository,
                 action: "開 PR",
-                title: "Rotate placeholder token fixture (locked)",
+                title: "開 PR #42",
                 reason: "Simulated credential hit in sample diff for 198.51.100.42. Swipe approval is locked; open detail view to decide.",
                 bodyRef: "demo://events/evt_demo_003/body",
                 scan: .init(hits: [
@@ -137,7 +155,7 @@ enum DemoFixtures {
                 caller: "demo-planner",
                 target: demoRepository,
                 action: "開 issue",
-                title: "Track quarterly demo checklist",
+                title: "開 issue #19",
                 reason: "Fictional non-merge issue referencing documentation gateway 203.0.113.7 (no real secrets or hosts).",
                 bodyRef: "demo://events/evt_demo_004/body",
                 scan: .init(),
@@ -225,6 +243,209 @@ final class DemoSigningService: SigningServiceProtocol {
             ownerPresenceVerified: auth.verified,
             authMethodLabel: "\(auth.method) · DEMO",
             simulated: true
+        )
+    }
+}
+
+
+/// 3-tier vibration pattern metadata matching L1/L2/L3 risk tiers (#228).
+struct DemoVibrationPattern: Equatable {
+    let tier: Int
+    let pulseCount: Int
+}
+
+enum DemoHaptics {
+    static func pattern(for risk: GateEvent.RiskLevel) -> DemoVibrationPattern {
+        switch risk {
+        case .none:
+            return DemoVibrationPattern(tier: 1, pulseCount: 1)
+        case .orange:
+            return DemoVibrationPattern(tier: 2, pulseCount: 2)
+        case .red:
+            return DemoVibrationPattern(tier: 3, pulseCount: 3)
+        }
+    }
+
+    #if canImport(UIKit)
+    @MainActor
+    static func play(for risk: GateEvent.RiskLevel) {
+        let count = pattern(for: risk).pulseCount
+        let generator = UIImpactFeedbackGenerator(style: risk == .red ? .heavy : (risk == .orange ? .medium : .light))
+        generator.prepare()
+        Task { @MainActor in
+            for i in 0..<count {
+                generator.impactOccurred()
+                if i + 1 < count {
+                    try? await Task.sleep(nanoseconds: 180_000_000)
+                }
+            }
+        }
+    }
+    #endif
+}
+
+/// Generates strictly local, fictional fake approval requests at a user-configured rate
+/// of 1..=20 per hour with randomized arrival intervals (#228).
+/// Uses injectable RNG and clock for deterministic unit tests.
+final class DemoEventGenerator {
+    struct Template {
+        let caller: String
+        let target: String
+        let action: String
+        let title: String
+        let reason: String
+        let scan: GateEvent.ScanSummary
+        let risk: GateEvent.RiskLevel
+        let ttlSeconds: TimeInterval
+    }
+
+    static let minRatePerHour = 1
+    static let maxRatePerHour = 20
+    static let defaultRatePerHour = 6
+    static let minIntervalSeconds: TimeInterval = 15
+
+    static func clampRatePerHour(_ rate: Int) -> Int {
+        min(max(rate, minRatePerHour), maxRatePerHour)
+    }
+
+    static func nextIntervalSeconds(ratePerHour: Int, randomUnit: Double) -> TimeInterval {
+        let clamped = clampRatePerHour(ratePerHour)
+        let mean = 3600.0 / Double(clamped)
+        let u = min(max(randomUnit, 0.0), 1.0)
+        let jitterFactor = 0.5 + u // 0.5x .. 1.5x
+        return max(minIntervalSeconds, (mean * jitterFactor).rounded())
+    }
+
+    private static let templates: [Template] = [
+        // L1 (none) - 1 short pulse
+        Template(
+            caller: "demo-reviewer",
+            target: "contoso-docs/handbook",
+            action: "開 評論",
+            title: "開 issue #14 評論",
+            reason: "Fictional documentation comment with zero scan hits (L1 demo request).",
+            scan: .init(),
+            risk: .none,
+            ttlSeconds: 3600
+        ),
+        Template(
+            caller: "demo-planner",
+            target: "acme-widgets/checkout-api",
+            action: "開 issue",
+            title: "開 issue #29",
+            reason: "Fictional bug triage issue referencing RFC 5737 host 203.0.113.12 (L1 demo request).",
+            scan: .init(),
+            risk: .none,
+            ttlSeconds: 5400
+        ),
+        Template(
+            caller: "demo-bot",
+            target: "fabrikam-tools/cli-runner",
+            action: "開 PR",
+            title: "開 PR #18",
+            reason: "Fictional CLI formatting pull request with zero scan hits (L1 demo request).",
+            scan: .init(),
+            risk: .none,
+            ttlSeconds: 3600
+        ),
+        // L2 (orange) - 2 pulses
+        Template(
+            caller: "demo-ops",
+            target: "northwind-labs/billing-worker",
+            action: "刪 label",
+            title: "刪 issue #27 label triage",
+            reason: "Fictional label removal touching workflow rule on 192.0.2.24 (L2 demo request).",
+            scan: .init(hits: ["infra": 1], escalated: false),
+            risk: .orange,
+            ttlSeconds: 2700
+        ),
+        Template(
+            caller: "demo-ops",
+            target: "acme-widgets/checkout-api",
+            action: "改 檔案",
+            title: "改 檔案 config/staging.toml",
+            reason: "Fictional staging config change referencing RFC 5737 IP 192.0.2.15 (L2 demo request).",
+            scan: .init(hits: ["infra": 2, "node_name": 1], escalated: false),
+            risk: .orange,
+            ttlSeconds: 3600
+        ),
+        Template(
+            caller: "demo-ci",
+            target: "fabrikam-tools/cli-runner",
+            action: "改 label",
+            title: "改 issue #33 label staging",
+            reason: "Fictional release label update for demo-node-02 (L2 demo request).",
+            scan: .init(hits: ["node_name": 1], escalated: false),
+            risk: .orange,
+            ttlSeconds: 2700
+        ),
+        // L3 (red) - 3 pulses, locked on deck
+        Template(
+            caller: "demo-release",
+            target: "acme-widgets/checkout-api",
+            action: "合併 PR",
+            title: "合併 PR #42",
+            reason: "Fictional high-risk merge with simulated credential hit on 198.51.100.42 (L3 demo request).",
+            scan: .init(hits: ["credential": 1], escalated: true),
+            risk: .red,
+            ttlSeconds: 1800
+        ),
+        Template(
+            caller: "demo-ci",
+            target: "northwind-labs/billing-worker",
+            action: "改 檔案",
+            title: "改 檔案 config/secrets.example",
+            reason: "Fictional secret template edit with simulated credential hit on 198.51.100.77 (L3 demo request).",
+            scan: .init(hits: ["credential": 1], escalated: true),
+            risk: .red,
+            ttlSeconds: 1800
+        ),
+        Template(
+            caller: "demo-release",
+            target: "northwind-labs/billing-worker",
+            action: "合併 PR",
+            title: "合併 PR #58",
+            reason: "Fictional production worker merge requiring detail-view biometric approval (L3 demo request).",
+            scan: .init(hits: ["credential": 1, "infra": 1], escalated: true),
+            risk: .red,
+            ttlSeconds: 1800
+        )
+    ]
+
+    private let nextUnitDouble: () -> Double
+    private let clock: () -> Date
+    private var seq: Int = 100
+    private var templateCursor: Int = 0
+
+    init(
+        nextUnitDouble: @escaping () -> Double = { Double.random(in: 0.0...1.0) },
+        clock: @escaping () -> Date = { Date() }
+    ) {
+        self.nextUnitDouble = nextUnitDouble
+        self.clock = clock
+    }
+
+    func nextDelaySeconds(ratePerHour: Int) -> TimeInterval {
+        Self.nextIntervalSeconds(ratePerHour: ratePerHour, randomUnit: nextUnitDouble())
+    }
+
+    func nextEvent(now: Date? = nil) -> GateEvent {
+        let timestamp = now ?? clock()
+        let template = Self.templates[templateCursor % Self.templates.count]
+        templateCursor += 1
+        seq += 1
+        let id = "evt_demo_gen_\(seq)"
+        return GateEvent(
+            id: id,
+            caller: template.caller,
+            target: template.target,
+            action: template.action,
+            title: template.title,
+            reason: template.reason,
+            bodyRef: "demo://events/\(id)/body",
+            scan: template.scan,
+            risk: template.risk,
+            expiry: timestamp.addingTimeInterval(template.ttlSeconds)
         )
     }
 }

@@ -56,7 +56,7 @@ final class DemoModeUITests: XCTestCase {
         start.press(forDuration: 0.05, thenDragTo: endLeft)
 
         // Card 3: credential red hit (locked on card list — deny inside detail)
-        XCTAssertTrue(webView.staticTexts["Rotate placeholder token fixture (locked)"].firstMatch.waitForExistence(timeout: 6), "Red locked credential card should promote to top")
+        XCTAssertTrue(webView.staticTexts["開 PR #42"].firstMatch.waitForExistence(timeout: 6), "Red locked credential card should promote to top")
         start.press(forDuration: 0.05, thenDragTo: endLeft)
         XCTAssertTrue(webView.staticTexts["高風險卡片已鎖定，禁止滑動核准，請先點「看詳情」。"].firstMatch.waitForExistence(timeout: 5), "Red card must remain swipe-locked in Demo Mode")
 
@@ -102,7 +102,7 @@ final class DemoModeUITests: XCTestCase {
         start.press(forDuration: 0.05, thenDragTo: endLeft)
         XCTAssertTrue(webView.staticTexts["改 檔案 config/staging.toml"].firstMatch.waitForExistence(timeout: 6))
         start.press(forDuration: 0.05, thenDragTo: endLeft)
-        XCTAssertTrue(webView.staticTexts["Rotate placeholder token fixture (locked)"].firstMatch.waitForExistence(timeout: 6))
+        XCTAssertTrue(webView.staticTexts["開 PR #42"].firstMatch.waitForExistence(timeout: 6))
 
         // Open detail view and APPROVE the red card (the exact App Store reviewer path)
         let detailBtn = webView.buttons.matching(NSPredicate(format: "label CONTAINS '詳情'")).firstMatch

@@ -1,7 +1,9 @@
 package com.ttmuse.sentinel
 
 import com.ttmuse.sentinel.crypto.InMemoryKeyStoreProvider
+import com.ttmuse.sentinel.demo.DemoEventGenerator
 import com.ttmuse.sentinel.demo.DemoFixtures
+import com.ttmuse.sentinel.demo.DemoNotifier
 import com.ttmuse.sentinel.demo.DemoNetworkDisabledException
 import com.ttmuse.sentinel.demo.DemoSession
 import com.ttmuse.sentinel.demo.DemoTransport
@@ -168,5 +170,97 @@ class DemoModeTest {
         assertEquals(5, demoTransport.attemptCount)
         assertEquals(1, liveHttp.calls)
         assertEquals(1, liveFeed.wsCalls)
+    }
+
+    @Test
+    fun demoRateClampingAndRandomizedIntervalBounds() {
+        assertEquals(1, DemoEventGenerator.clampRatePerHour(0))
+        assertEquals(1, DemoEventGenerator.clampRatePerHour(-5))
+        assertEquals(20, DemoEventGenerator.clampRatePerHour(21))
+        assertEquals(20, DemoEventGenerator.clampRatePerHour(999))
+        assertEquals(6, DemoEventGenerator.clampRatePerHour(6))
+
+        // At 1/hr: mean = 3600s, range = 1800s..5400s
+        assertEquals(1800L, DemoEventGenerator.nextIntervalSeconds(1, 0.0))
+        assertEquals(3600L, DemoEventGenerator.nextIntervalSeconds(1, 0.5))
+        assertEquals(5400L, DemoEventGenerator.nextIntervalSeconds(1, 1.0))
+
+        // At 20/hr: mean = 180s, range = 90s..270s
+        assertEquals(90L, DemoEventGenerator.nextIntervalSeconds(20, 0.0))
+        assertEquals(180L, DemoEventGenerator.nextIntervalSeconds(20, 0.5))
+        assertEquals(270L, DemoEventGenerator.nextIntervalSeconds(20, 1.0))
+
+        // ProfileStore persists and clamps demoRatePerHour in demoPrefs only
+        val realPrefs = InMemoryPreferencesStore()
+        val demoPrefs = InMemoryPreferencesStore()
+        val store = ProfileStore(prefs = realPrefs, demoPrefs = demoPrefs)
+        assertEquals(6, store.demoRatePerHour)
+        store.demoRatePerHour = 99
+        assertEquals(20, store.demoRatePerHour)
+        store.demoRatePerHour = 0
+        assertEquals(1, store.demoRatePerHour)
+        assertEquals(1, demoPrefs.getInt("demo_rate_per_hour", -1))
+        assertEquals(-1, realPrefs.getInt("demo_rate_per_hour", -1))
+    }
+
+    @Test
+    fun generatedDemoEventsCoverAllThreeTiersWithFictionalReposAndClosedGrammar() {
+        val generator = DemoEventGenerator(nextUnitDouble = { 0.5 })
+        val generated = (1..9).map { generator.nextEvent() }
+
+        val risks = generated.map { it.risk }.toSet()
+        assertEquals(setOf(RiskLevel.NONE, RiskLevel.ORANGE, RiskLevel.RED), risks)
+
+        val allEvents = DemoFixtures.events() + generated
+        for (evt in allEvents) {
+            assertTrue("Event ID must start with evt_demo_: ${evt.id}", evt.id.startsWith("evt_demo_"))
+            assertTrue(
+                "Target must be fictional repo: ${evt.target}",
+                evt.target == DemoFixtures.DEMO_REPOSITORY || evt.target in DemoFixtures.FICTIONAL_REPOS
+            )
+            val actionVerb = evt.action.split(" ").first()
+            assertTrue("Action must use closed 4-verb grammar: ${evt.action}", actionVerb in DemoFixtures.ALLOWED_VERBS)
+            for (banned in DemoFixtures.BANNED_VAGUE_TITLES) {
+                assertFalse("Banned vague action found: ${evt.action}", evt.action.contains(banned))
+                assertFalse("Banned vague title found: ${evt.title}", evt.title.contains(banned))
+            }
+            if (evt.risk == RiskLevel.RED) {
+                assertFalse("Red card must lock swipe approve: ${evt.id}", evt.canSwipeApprove)
+            }
+        }
+    }
+
+    @Test
+    fun clearingDemoSessionRemovesAllCardsAndUsesZeroNetworkCalls() {
+        val transport = DemoTransport()
+        val session = DemoSession(transport = transport)
+        val generator = DemoEventGenerator(nextUnitDouble = { 0.25 })
+        session.addEvent(generator.nextEvent())
+        assertEquals(5, session.pendingEvents.size)
+
+        session.clear()
+        assertTrue("Disabling Demo mode must remove all demo cards", session.pendingEvents.isEmpty())
+        assertTrue(session.recordedDecisions.isEmpty())
+        assertEquals(0, transport.attemptCount)
+    }
+
+    @Test
+    fun vibrationTierMappingProducesOneTwoThreePulsesAndRespectsSilent() {
+        val l1 = DemoNotifier.patternFor(RiskLevel.NONE)
+        val l2 = DemoNotifier.patternFor(RiskLevel.ORANGE)
+        val l3 = DemoNotifier.patternFor(RiskLevel.RED)
+
+        assertEquals(1, l1.tier)
+        assertEquals(1, l1.pulseCount)
+        assertEquals(2, l2.tier)
+        assertEquals(2, l2.pulseCount)
+        assertEquals(3, l3.tier)
+        assertEquals(3, l3.pulseCount)
+
+        assertTrue(DemoNotifier.shouldVibrate(android.media.AudioManager.RINGER_MODE_NORMAL, android.media.AudioManager.MODE_NORMAL))
+        assertTrue(DemoNotifier.shouldVibrate(android.media.AudioManager.RINGER_MODE_VIBRATE, android.media.AudioManager.MODE_NORMAL))
+        assertFalse(DemoNotifier.shouldVibrate(android.media.AudioManager.RINGER_MODE_SILENT, android.media.AudioManager.MODE_NORMAL))
+        assertFalse(DemoNotifier.shouldVibrate(android.media.AudioManager.RINGER_MODE_NORMAL, android.media.AudioManager.MODE_IN_CALL))
+        assertFalse(DemoNotifier.shouldVibrate(android.media.AudioManager.RINGER_MODE_NORMAL, android.media.AudioManager.MODE_IN_COMMUNICATION))
     }
 }
