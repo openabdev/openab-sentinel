@@ -46,6 +46,32 @@ pub enum EventStatus {
     Expired,
 }
 
+/// A single labeled plain-text field in a decoded request payload (`#272`).
+/// Strictly display-only; never enters policy, risk, or pattern-scan decisions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PayloadField {
+    pub label: String,
+    pub value: String,
+}
+
+/// Server-decoded, plain-text request payload attached to a `GateEvent` (`#272`).
+/// Shared source of truth so Android and iOS render the exact same content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecodedPayload {
+    /// Operation shape: `"issue_create"`, `"comment"`, `"labels"`, `"pr_merge"`,
+    /// `"patch_edit"`, or `"json_fallback"`.
+    pub kind: String,
+    /// Optional single-line content preview for the card face (issue title, first line of comment, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    /// Ordered labeled fields for the approval detail view (plain text only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<PayloadField>,
+    /// `true` when the server truncated any field value at the server-side storage cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
 /// Structured gate event per the frozen v1 API contract.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateEvent {
@@ -73,6 +99,10 @@ pub struct GateEvent {
     /// Optional acting GitHub login when known (never fabricated; omits tokens/emails).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_login: Option<String>,
+    /// Optional server-decoded plain-text request payload for card preview & detail view (`#272`).
+    /// Display-only: never enters allow/hold/deny decisions or pattern-scan output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<DecodedPayload>,
 }
 
 /// Input used by Sentinel internals to publish a new gate event.
@@ -94,6 +124,8 @@ pub struct PublishEventInput {
     pub raw_action: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_login: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<DecodedPayload>,
 }
 
 /// Enrolled device profile keyed by `device_id` and bound to a `tailnet_identity`.

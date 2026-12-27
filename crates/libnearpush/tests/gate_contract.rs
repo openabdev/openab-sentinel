@@ -130,6 +130,7 @@ fn sample_event_input(id: &str, expiry: OffsetDateTime, risk: RiskLevel) -> Publ
         visibility: None,
         raw_action: None,
         github_login: None,
+        payload: None,
     }
 }
 

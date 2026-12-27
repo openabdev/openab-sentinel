@@ -1,5 +1,73 @@
 import Foundation
 
+/// A single labeled plain-text field in a server-decoded request payload (`#272`).
+/// Strictly display-only; never enters policy, risk, or pattern-scan decisions.
+struct PayloadField: Codable, Equatable, Hashable {
+    let label: String
+    let value: String
+}
+
+/// Server-decoded plain-text request payload attached to a `GateEvent` (`#272`).
+/// Shared source of truth so Android and iOS render the exact same content.
+struct DecodedPayload: Codable, Equatable {
+    static let maxPreviewChars = 120
+    static let initialDetailFieldChars = 600
+
+    let kind: String
+    let preview: String?
+    let fields: [PayloadField]
+    let truncated: Bool
+
+    init(
+        kind: String,
+        preview: String? = nil,
+        fields: [PayloadField] = [],
+        truncated: Bool = false
+    ) {
+        self.kind = kind
+        self.preview = preview
+        self.fields = fields
+        self.truncated = truncated
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.kind = try container.decode(String.self, forKey: .kind)
+        self.preview = try container.decodeIfPresent(String.self, forKey: .preview)
+        self.fields = try container.decodeIfPresent([PayloadField].self, forKey: .fields) ?? []
+        self.truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+    }
+
+    /// Single-line preview for the card face when non-empty and distinct from `existingTitle`.
+    func cardPreviewLine(existingTitle: String) -> String? {
+        guard let raw = preview else { return nil }
+        let collapsed = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+        guard collapsed != existingTitle.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return nil
+        }
+        return Self.truncatePlainText(collapsed, maxChars: Self.maxPreviewChars)
+    }
+
+    /// Truncate on Unicode grapheme/character boundaries with `…`.
+    static func truncatePlainText(_ value: String, maxChars: Int) -> String {
+        guard value.count > maxChars else { return value }
+        let prefix = String(value.prefix(maxChars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return prefix + "…"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case preview
+        case fields
+        case truncated
+    }
+}
+
 /// Structured Gate Event schema matching openabdev/openab-sentinel#126 and frozen #135 contract.
 /// Policy engine and pattern scanner operate strictly on this structured model;
 /// presentation (SPA via `libnearpush`) only renders it according to `ThemeID`.
@@ -17,6 +85,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
     let expiry: Date
     let status: EventStatus
     let visibility: String?
+    let payload: DecodedPayload?
 
     init(
         id: String,
@@ -31,7 +100,8 @@ struct GateEvent: Codable, Equatable, Identifiable {
         risk: RiskLevel,
         expiry: Date,
         status: EventStatus = .pending,
-        visibility: String? = nil
+        visibility: String? = nil,
+        payload: DecodedPayload? = nil
     ) {
         self.id = id
         self.cursor = cursor
@@ -46,6 +116,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         self.expiry = expiry
         self.status = status
         self.visibility = visibility
+        self.payload = payload
     }
 
     /// Display label for repo visibility, returning `nil` when unknown (never defaults to public).
@@ -106,6 +177,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
             self.status = .pending
         }
         self.visibility = try container.decodeIfPresent(String.self, forKey: .visibility)
+        self.payload = try container.decodeIfPresent(DecodedPayload.self, forKey: .payload)
     }
 
     /// Pattern scan summary matching frozen #135 contract:
@@ -160,6 +232,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         case expiry
         case status
         case visibility
+        case payload
     }
 }
 

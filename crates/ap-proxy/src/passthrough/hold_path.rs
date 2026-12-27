@@ -171,7 +171,7 @@ fn announce(
         } else {
             None
         };
-        if let Err(err) = apns.publish_hold_event_with_risk(
+        if let Err(err) = apns.publish_hold_event_with_risk_and_payload(
             held.id.clone(),
             held.id.clone(),
             caller,
@@ -184,6 +184,7 @@ fn announce(
             display.visibility,
             Some(display.raw_action),
             initial_github_login,
+            display.payload,
             hold_ttl,
             now,
         ) {
