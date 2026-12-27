@@ -610,6 +610,9 @@ a passthrough-only config has no per-UID rules"
             return 2;
         }
     };
+    let payload_sweep_task = apns_state
+        .store()
+        .spawn_expiry_sweep(libnearpush::DEFAULT_EXPIRY_SWEEP_INTERVAL);
     let gate_bridge_task =
         Some(apns_state.spawn_decision_bridge(Arc::clone(&app.hold), app.policy_source()));
     let apns_listen_env = match apns_wiring::ApnsListenEnv::from_env() {
@@ -830,6 +833,7 @@ a passthrough-only config has no per-UID rules"
     if let Some(task) = &gate_bridge_task {
         task.abort();
     }
+    payload_sweep_task.abort();
     // The approval future is not polled again, so it accepts nothing more; an approval already
     // accepted meets the closed table at `claim_start`.
     let _ = shutdown.send(true);
