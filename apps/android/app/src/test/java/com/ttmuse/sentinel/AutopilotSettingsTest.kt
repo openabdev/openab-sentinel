@@ -5,9 +5,12 @@ import com.ttmuse.sentinel.model.AutopilotMode
 import com.ttmuse.sentinel.model.AutopilotStatusResponse
 import com.ttmuse.sentinel.model.SignedAutopilotToggleRequest
 import com.ttmuse.sentinel.net.GateClient
+import com.ttmuse.sentinel.net.GateHttpException
 import com.ttmuse.sentinel.net.HttpResponse
 import com.ttmuse.sentinel.net.HttpTransport
+import com.ttmuse.sentinel.ui.AutopilotErrorClass
 import com.ttmuse.sentinel.ui.AutopilotUiState
+import java.io.IOException
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -123,5 +126,73 @@ class AutopilotSettingsTest {
             assertTrue(err.message.orEmpty().contains("locked"))
             assertEquals("https://sentinel.example.ts.net/api/v1/autopilot", transport.lastPostUrl)
         }
+    }
+
+    @Test
+    fun errorClassMapsFailuresAndFormatsDistinctSummaries() {
+        assertEquals(
+            AutopilotErrorClass.UNAUTHORIZED,
+            AutopilotErrorClass.fromThrowable(GateHttpException(401, "unauthorized", "unauth"))
+        )
+        assertEquals(
+            AutopilotErrorClass.UNAUTHORIZED,
+            AutopilotErrorClass.fromThrowable(GateHttpException(403, "forbidden", "forbidden"))
+        )
+        assertEquals(
+            AutopilotErrorClass.NOT_CONFIGURED,
+            AutopilotErrorClass.fromThrowable(GateHttpException(503, "service_unavailable", "not configured"))
+        )
+        assertEquals(
+            AutopilotErrorClass.NETWORK_OR_OTHER,
+            AutopilotErrorClass.fromThrowable(GateHttpException(500, "internal", "boom"))
+        )
+        assertEquals(
+            AutopilotErrorClass.NETWORK_OR_OTHER,
+            AutopilotErrorClass.fromThrowable(IOException("timeout"))
+        )
+        assertEquals(
+            AutopilotErrorClass.NETWORK_OR_OTHER,
+            AutopilotErrorClass.fromThrowable(null)
+        )
+
+        val enTable = mapOf(
+            R.string.autopilot_status_loading to "Loading…",
+            R.string.autopilot_status_unavailable to "Unavailable",
+            R.string.autopilot_status_unauthorized to "Unauthorized (HTTP 401/403)",
+            R.string.autopilot_status_not_configured to "Control not configured (HTTP 503)",
+            R.string.autopilot_status_network_error to "Network or server error"
+        )
+        val zhTable = mapOf(
+            R.string.autopilot_status_loading to "載入中…",
+            R.string.autopilot_status_unavailable to "無法使用",
+            R.string.autopilot_status_unauthorized to "未授權（HTTP 401/403）",
+            R.string.autopilot_status_not_configured to "控制端未設定（HTTP 503）",
+            R.string.autopilot_status_network_error to "網路或伺服器錯誤"
+        )
+
+        val states = listOf(
+            AutopilotUiState(),
+            AutopilotUiState(errorClass = AutopilotErrorClass.UNAUTHORIZED),
+            AutopilotUiState(errorClass = AutopilotErrorClass.NOT_CONFIGURED),
+            AutopilotUiState(errorClass = AutopilotErrorClass.NETWORK_OR_OTHER)
+        )
+
+        val enSummaries = states.map { it.formatModeSummary { id -> enTable.getValue(id) } }
+        val zhSummaries = states.map { it.formatModeSummary { id -> zhTable.getValue(id) } }
+        assertEquals(4, enSummaries.toSet().size)
+        assertEquals(4, zhSummaries.toSet().size)
+        assertEquals("Unavailable", enSummaries[0])
+        assertEquals("Unauthorized (HTTP 401/403)", enSummaries[1])
+        assertEquals("Control not configured (HTTP 503)", enSummaries[2])
+        assertEquals("Network or server error", enSummaries[3])
+        assertEquals("無法使用", zhSummaries[0])
+        assertEquals("未授權（HTTP 401/403）", zhSummaries[1])
+        assertEquals("控制端未設定（HTTP 503）", zhSummaries[2])
+        assertEquals("網路或伺服器錯誤", zhSummaries[3])
+
+        // Zero-arg fallback also distinguishes all error classes.
+        assertEquals("Unauthorized (HTTP 401/403)", states[1].formatModeSummary())
+        assertEquals("Control not configured (HTTP 503)", states[2].formatModeSummary())
+        assertEquals("Network or server error", states[3].formatModeSummary())
     }
 }

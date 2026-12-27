@@ -301,6 +301,26 @@ internal class DemoControlsController(
 }
 
 /**
+ * Failure class for Autopilot status loads so the Settings summary line distinguishes
+ * routing/auth failures, unconfigured control endpoints, and generic network/server errors (#321).
+ */
+enum class AutopilotErrorClass {
+    UNAUTHORIZED,
+    NOT_CONFIGURED,
+    NETWORK_OR_OTHER;
+
+    companion object {
+        fun fromThrowable(err: Throwable?): AutopilotErrorClass = when {
+            err is com.ttmuse.sentinel.net.GateHttpException && (err.statusCode == 401 || err.statusCode == 403) ->
+                UNAUTHORIZED
+            err is com.ttmuse.sentinel.net.GateHttpException && err.statusCode == 503 ->
+                NOT_CONFIGURED
+            else -> NETWORK_OR_OTHER
+        }
+    }
+}
+
+/**
  * Immutable UI snapshot for the Autopilot section of [SettingsDialog] (#296).
  * Pure Kotlin so JVM unit tests can verify formatting and state transitions.
  */
@@ -308,16 +328,32 @@ data class AutopilotUiState(
     val status: AutopilotStatusResponse? = null,
     val isLoading: Boolean = false,
     val isUpdating: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val errorClass: AutopilotErrorClass? = null
 ) {
     val isGreen: Boolean get() = status?.mode == AutopilotMode.GREEN
 
-    fun formatModeSummary(): String = when {
+    fun errorSummaryRes(): Int = when (errorClass) {
+        AutopilotErrorClass.UNAUTHORIZED -> R.string.autopilot_status_unauthorized
+        AutopilotErrorClass.NOT_CONFIGURED -> R.string.autopilot_status_not_configured
+        AutopilotErrorClass.NETWORK_OR_OTHER -> R.string.autopilot_status_network_error
+        null -> R.string.autopilot_status_unavailable
+    }
+
+    fun formatModeSummary(resolveString: ((Int) -> String)? = null): String = when {
         status != null && status.overridden ->
             "${status.mode.displayLabel} (gen ${status.policyGeneration} · in-memory override; disk: ${status.diskMode.displayLabel})"
         status != null -> "${status.mode.displayLabel} (gen ${status.policyGeneration})"
-        isLoading -> "Loading…"
-        else -> "Unavailable"
+        isLoading -> resolveString?.invoke(R.string.autopilot_status_loading) ?: "Loading…"
+        else -> {
+            val res = errorSummaryRes()
+            resolveString?.invoke(res) ?: when (res) {
+                R.string.autopilot_status_unauthorized -> "Unauthorized (HTTP 401/403)"
+                R.string.autopilot_status_not_configured -> "Control not configured (HTTP 503)"
+                R.string.autopilot_status_network_error -> "Network or server error"
+                else -> "Unavailable"
+            }
+        }
     }
 
     fun formatScopeSummary(): String {
@@ -732,7 +768,7 @@ object SettingsDialog {
         })
 
         val renderAutopilotState: (AutopilotUiState) -> Unit = { ap ->
-            autopilotModeText.text = "Mode: ${ap.formatModeSummary()}"
+            autopilotModeText.text = "Mode: ${ap.formatModeSummary(lctx::getString)}"
             autopilotModeText.tag = ap.status?.mode
             autopilotScopeText.text = ap.formatScopeSummary()
             autopilotToggleBtn.text = when {
