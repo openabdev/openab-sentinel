@@ -581,10 +581,10 @@ fn validate_direct_bind(
     let legacy_tags: std::collections::HashSet<String> = d
         .require_tags
         .iter()
-        .map(|t| t.trim().to_ascii_lowercase())
+        .map(|t| oab_tailnet_identity::normalize_tag(t))
         .collect();
     for b in &d.require_tag_nodes {
-        let tag = b.tag.trim().to_ascii_lowercase();
+        let tag = oab_tailnet_identity::normalize_tag(&b.tag);
         if tag.is_empty() || !tag.starts_with("tag:") || tag == "tag:" {
             return Err(invalid(
                 "direct_bind.require_tag_nodes.tag must be a non-empty tag starting with \"tag:\"",
@@ -4249,6 +4249,8 @@ ip = "{bad_ip}"
             ("tag:example-bot", "tag:example-bot"),
             ("  TAG:Example-Bot  ", "tag:example-bot"),
             ("tag:example-bot", "  tag:EXAMPLE-BOT "),
+            ("  TAG:CAFÉ  ", "tag:café"),
+            ("tag:café", "  TAG:CAFÉ "),
         ] {
             let err = load(&pt_with_direct_bind(&format!(
                 r#"[direct_bind]
