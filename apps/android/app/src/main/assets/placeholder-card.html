@@ -488,7 +488,6 @@
   <div id="cards"></div>
 
 <script>
-  const EXPIRED_LABEL = '已過期';
   const EXPIRED_RETENTION_MS = 24 * 60 * 60 * 1000;
   const MAX_RETAINED_EXPIRED = 20;
 
@@ -504,6 +503,7 @@
   const I18N = {
     'zh-Hant': {
       expired: '此請求已過期',
+      expiredLabel: '已過期',
       riskRed: '🔴 紅色鎖定',
       riskOrange: '🟠 橘色警示',
       riskNone: '🟢 無命中',
@@ -549,6 +549,7 @@
     },
     'en': {
       expired: 'This request has expired',
+      expiredLabel: 'Expired',
       riskRed: '🔴 Locked (Red)',
       riskOrange: '🟠 Infra Warning',
       riskNone: '🟢 No Hits',
@@ -811,7 +812,7 @@
     `;
     const expiredClass = expired ? 'is-expired' : '';
     const expiredAttr = expired ? 'data-expired="true"' : '';
-    const expiredBadgeHtml = expired ? `<span class="expired-badge">${EXPIRED_LABEL}</span>` : '';
+    const expiredBadgeHtml = expired ? `<span class="expired-badge">${escapeHtml(t.expiredLabel)}</span>` : '';
 
     const reasonText = typeof event.reason === 'string' ? event.reason.trim() : '';
     const reasonHtml = (!reasonText || reasonText === '未提供理由')
@@ -835,7 +836,7 @@
           </div>
           ${reasonHtml}
           <div class="scan-row">${renderScanBadges(event)}</div>
-          <div class="expiry">${expired ? EXPIRED_LABEL : `${escapeHtml(t.expiryLabel)}${escapeHtml(event.expiryLabel || event.expiry)}`}</div>
+          <div class="expiry">${expired ? escapeHtml(t.expiredLabel) : `${escapeHtml(t.expiryLabel)}${escapeHtml(event.expiryLabel || event.expiry)}`}</div>
           ${actionsHtml}
         </article>
       `;
@@ -882,7 +883,7 @@
         </div>
         <div class="sg-status ${escapeHtml(event.risk)}">
           <span class="sg-status-dot" aria-hidden="true"></span>
-          <span>${escapeHtml(expired ? EXPIRED_LABEL : riskStatusSentence(event))}</span>
+          <span>${escapeHtml(expired ? t.expiredLabel : riskStatusSentence(event))}</span>
         </div>
         ${actionsHtml}
       </article>
@@ -1092,8 +1093,8 @@
     if (state.expiredCards.length) {
       const expiredHtml = state.expiredCards.map((ev) => renderCard(ev, '', true)).join('');
       html += `
-        <section class="expired-section" aria-label="${EXPIRED_LABEL}">
-          <div class="expired-section-heading">${EXPIRED_LABEL}（${state.expiredCards.length}）</div>
+        <section class="expired-section" aria-label="${escapeHtml(t.expiredLabel)}">
+          <div class="expired-section-heading">${escapeHtml(t.expiredLabel)} (${state.expiredCards.length})</div>
           ${expiredHtml}
         </section>
       `;

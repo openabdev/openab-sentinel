@@ -115,6 +115,9 @@ class AppLanguageTest {
         assertFalse("must not use startsWith('en')", html.contains(".startsWith('en')"))
         assertTrue(html.contains(".trim().toLowerCase()"))
         assertTrue(html.contains("normalized === 'en' ? 'en' : 'zh-Hant'"))
+        assertFalse("EXPIRED_LABEL must not remain hardcoded outside i18n table", html.contains("EXPIRED_LABEL"))
+        assertTrue(html.contains("expiredLabel: '已過期'"))
+        assertTrue(html.contains("expiredLabel: 'Expired'"))
     }
 
     private fun loadStringXml(relativePath: String): Map<String, String> {

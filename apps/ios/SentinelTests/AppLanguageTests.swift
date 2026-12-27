@@ -131,5 +131,8 @@ final class AppLanguageTests: XCTestCase {
         XCTAssertFalse(html.contains(".startsWith('en')"), "setLocale must not prefix-match 'en'")
         XCTAssertTrue(html.contains(".trim().toLowerCase()"))
         XCTAssertTrue(html.contains("normalized === 'en' ? 'en' : 'zh-Hant'"))
+        XCTAssertFalse(html.contains("EXPIRED_LABEL"), "EXPIRED_LABEL must not remain hardcoded outside i18n table")
+        XCTAssertTrue(html.contains("expiredLabel: '已過期'"))
+        XCTAssertTrue(html.contains("expiredLabel: 'Expired'"))
     }
 }
