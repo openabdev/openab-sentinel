@@ -279,9 +279,10 @@ fn write_autopilot_revert_failed(
 ) {
     let line = rec.to_json_line();
     if let Err(revert_err) = audit.try_write_line(&line) {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
         let _ = writeln!(
             fallback,
-            "autopilot: revert_failed audit sink write failed ({revert_err}); fallback record: {line}"
+            "autopilot: revert_failed audit sink write failed ({revert_err}); fallback record: {trimmed}"
         );
         let _ = fallback.flush();
     }
@@ -4671,6 +4672,23 @@ paths = ["/api/"]
         );
     }
 
+    #[derive(Default)]
+    struct CountingWriter {
+        buf: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl std::io::Write for CountingWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
     #[test]
     fn autopilot_revert_failed_writes_fallback_record_when_sink_fails() {
         struct FailingWriter;
@@ -4695,12 +4713,55 @@ paths = ["/api/"]
             policy_generation: 2,
             owner_presence_verified: true,
         };
-        let mut fallback = Vec::new();
+        let mut fallback = CountingWriter::default();
         super::write_autopilot_revert_failed(&sink, &rec, &mut fallback);
-        let out = String::from_utf8(fallback).expect("utf8 fallback");
+        let out = String::from_utf8(fallback.buf).expect("utf8 fallback");
         assert!(out.contains("autopilot_revert_failed"));
         assert!(out.contains("sink down"));
-        assert!(out.contains(&rec.to_json_line()));
+        assert!(out.contains(rec.to_json_line().trim_end_matches(['\r', '\n'])));
+        assert_eq!(out.lines().count(), 1, "fallback must emit a single line");
+        assert!(out.ends_with('\n') && !out.ends_with("\n\n"));
+        assert_eq!(fallback.flushes, 1);
         assert_eq!(sink.failures(), 1);
+    }
+
+    #[test]
+    fn autopilot_revert_failed_writes_once_to_primary_sink_on_success() {
+        use std::sync::{Arc, Mutex};
+
+        struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let primary_buf = Arc::new(Mutex::new(Vec::new()));
+        let sink =
+            crate::audit_sink::AuditSink::new(Box::new(SharedWriter(Arc::clone(&primary_buf))));
+        let rec = ap_core::audit::AutopilotModeChangeRec {
+            event: "autopilot_revert_failed",
+            tailnet_identity: "alice@example.ts.net".into(),
+            device_id: "dev-1".into(),
+            change_id: "chg-ok".into(),
+            signed_at: "2026-12-27T00:00:00Z".into(),
+            from_mode: "green",
+            to_mode: "off",
+            policy_generation: 3,
+            owner_presence_verified: true,
+        };
+        let mut fallback = CountingWriter::default();
+        super::write_autopilot_revert_failed(&sink, &rec, &mut fallback);
+
+        let primary_out = String::from_utf8(primary_buf.lock().unwrap().clone()).expect("utf8");
+        assert_eq!(primary_out.lines().count(), 1);
+        assert_eq!(primary_out, rec.to_json_line());
+        assert!(fallback.buf.is_empty());
+        assert_eq!(fallback.flushes, 0);
+        assert_eq!(sink.failures(), 0);
     }
 }
