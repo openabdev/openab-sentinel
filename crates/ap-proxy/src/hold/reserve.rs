@@ -60,7 +60,9 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         if self.armed {
-            self.table.lock().reserved.remove(&self.id);
+            let mut g = self.table.lock();
+            g.reserved.remove(&self.id);
+            g.reserved_victims.remove(&self.id);
         }
     }
 }
@@ -150,10 +152,18 @@ impl Table {
         if g.cooldown.contains_key(identity) {
             return Err(Code::Cooldown);
         }
-        // Do NOT evict a lower-tier victim until commit succeeds: a failed durable sink append
-        // or dropped reservation must leave existing pending holds untouched.
-        self.check_caps_can_admit(&g, identity, req.risk, true)?;
-        Ok(self.take(&mut g, identity, req, digest, fingerprint, Mode::Blocking))
+        // Compute the full eviction plan without mutating `pending`, and pledge its victims to
+        // this reservation so concurrent reserves cannot over-commit the same lower-tier hold.
+        let victims = self.plan_evictions(&g, identity, req.risk, true)?;
+        Ok(self.take(
+            &mut g,
+            identity,
+            req,
+            digest,
+            fingerprint,
+            Mode::Blocking,
+            victims,
+        ))
     }
 
     /// Step 1 of admission on the async path: closed, cooldown and caps, in that order, before the
@@ -174,14 +184,23 @@ impl Table {
         if g.cooldown.contains_key(identity) {
             return Err(Code::Cooldown);
         }
-        // Do NOT evict a lower-tier victim until commit succeeds: a failed durable sink append
-        // or dropped reservation must leave existing pending holds untouched.
-        self.check_caps_can_admit(&g, identity, req.risk, true)?;
-        Ok(self.take(&mut g, identity, req, digest, fingerprint, Mode::Async))
+        // Compute the full eviction plan without mutating `pending`, and pledge its victims to
+        // this reservation so concurrent reserves cannot over-commit the same lower-tier hold.
+        let victims = self.plan_evictions(&g, identity, req.risk, true)?;
+        Ok(self.take(
+            &mut g,
+            identity,
+            req,
+            digest,
+            fingerprint,
+            Mode::Async,
+            victims,
+        ))
     }
 
     // Cap enforcement with tiered preemption lives on `Table::enforce_caps_with_preemption`.
 
+    #[allow(clippy::too_many_arguments)]
     fn take(
         self: &Arc<Self>,
         g: &mut Inner,
@@ -190,9 +209,13 @@ impl Table {
         digest: String,
         fingerprint: digest::Fingerprint,
         mode: Mode,
+        victims: Vec<String>,
     ) -> Reservation {
         let id = digest::random_hex(16);
         g.reserved.insert(id.clone(), identity.to_string());
+        if !victims.is_empty() {
+            g.reserved_victims.insert(id.clone(), victims);
+        }
         Reservation {
             table: Arc::clone(self),
             id,
@@ -218,8 +241,9 @@ impl Table {
     ) -> Result<Held, Code> {
         let now = Instant::now();
         let mut g = self.lock();
-        // The reservation leaves the counters either way.
+        // The reservation (and any victim pledge) leaves the counters either way.
         g.reserved.remove(&r.id);
+        g.reserved_victims.remove(&r.id);
         r.armed = false;
         if g.closed {
             return Err(Code::Shutdown);

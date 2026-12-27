@@ -146,6 +146,14 @@ impl CapNotifyLimiter {
         self.last_sent.insert(identity.to_string(), now);
         true
     }
+
+    /// Roll back the coalescing window entry if delivery failed or timed out, **only** if the
+    /// stored timestamp still matches `attempt` (so a newer successful notify is never clobbered).
+    pub(crate) fn rollback(&mut self, identity: &str, attempt: Instant) {
+        if self.last_sent.get(identity).copied() == Some(attempt) {
+            self.last_sent.remove(identity);
+        }
+    }
 }
 
 impl PtApp {
@@ -513,17 +521,20 @@ fn notify_identity_cap(app: &PtApp, trail: &Trail) {
         "{}",
         format_identity_cap_log(&trail.identity, route, &trail.method, &trail.path)
     );
+    let Some(notifier) = app.notifier.clone() else {
+        return;
+    };
+    let attempt = Instant::now();
     let allowed = app
         .cap_notify_limiter
         .lock()
-        .map(|mut l| l.should_notify(&trail.identity, Instant::now()))
+        .map(|mut l| l.should_notify(&trail.identity, attempt))
         .unwrap_or(false);
     if !allowed {
         return;
     }
-    let Some(notifier) = app.notifier.clone() else {
-        return;
-    };
+    let limiter = Arc::clone(&app.cap_notify_limiter);
+    let identity = trail.identity.clone();
     let approval_url = app.approval_base.clone().unwrap_or_default();
     let method = trail.method.clone();
     let host = route.to_string();
@@ -542,6 +553,9 @@ fn notify_identity_cap(app: &PtApp, trail: &Trail) {
         )
         .await;
         if !matches!(res, Ok(Ok(()))) {
+            if let Ok(mut l) = limiter.lock() {
+                l.rollback(&identity, attempt);
+            }
             eprintln!("auth-proxy: identity_cap_notify_failed request_id={request_id}");
         }
     });

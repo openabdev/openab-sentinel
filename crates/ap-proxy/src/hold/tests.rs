@@ -1259,3 +1259,88 @@ async fn callback_deny_still_starts_cooldown() {
     tokio::time::advance(Duration::from_secs(2)).await;
     let _ok = held(&t, "muse", req(SECRET_AUTH, "4"));
 }
+
+#[tokio::test]
+async fn dual_cap_plan_never_double_counts_or_evicts_on_unsatisfiable_total() {
+    // B4 counterexample: max_total = 2, max_per_identity = 1.
+    // Pending: alice=Orange, bob=Red. Reserved: carol (so total=3 >= max_total=2).
+    // Incoming alice=Red needs own_need=1 (alice=Orange) AND total_need=2 (1 more distinct
+    // lower-tier victim). bob=Red is NOT lower-tier, so no complete plan exists.
+    // alice=Orange MUST NOT be double-counted or evicted.
+    let t = table(2, 1, 60);
+    let alice_orange = held(
+        &t,
+        "alice",
+        req_with_risk("a", "1", libnearpush::RiskLevel::Orange),
+    );
+    let bob_red = held(
+        &t,
+        "bob",
+        req_with_risk("b", "2", libnearpush::RiskLevel::Red),
+    );
+    // Reserve a slot for carol (pushing total to 3 while carol's sink append is in flight).
+    // Manually insert into reserved+reserved_victims to model the dual-cap full state.
+    {
+        let mut g = t.lock();
+        g.reserved.insert("carol-res".into(), "carol".into());
+    }
+    let res = t.admit(
+        "alice",
+        req_with_risk("a", "3", libnearpush::RiskLevel::Red),
+        |_, _| panic!("persist must not be called when dual-cap plan is unsatisfiable"),
+    );
+    assert_eq!(refused(res), Code::TableFull);
+    // Both existing pending holds survive untouched (no partial eviction, no orphan audit).
+    assert_eq!(t.state(&alice_orange.id), Some(State::Pending));
+    assert_eq!(t.state(&bob_red.id), Some(State::Pending));
+}
+
+#[tokio::test]
+async fn concurrent_red_reserves_cannot_overcommit_single_lower_tier_victim() {
+    // B5 counterexample: 1 Orange pending vs 2 concurrent Red reserves (max_total=1, max_per_identity=1).
+    let t = table(1, 1, 60);
+    let victim = held(
+        &t,
+        "bob",
+        req_with_risk("b", "1", libnearpush::RiskLevel::Orange),
+    );
+    let r1 = t
+        .reserve(
+            "alice",
+            req_with_risk("a", "2", libnearpush::RiskLevel::Red),
+        )
+        .expect("first Red reserve pledges the single Orange victim");
+    // Second concurrent Red reserve sees the victim already pledged and is rejected cleanly.
+    let err = t
+        .reserve(
+            "carol",
+            req_with_risk("c", "3", libnearpush::RiskLevel::Red),
+        )
+        .unwrap_err();
+    assert_eq!(err, Code::TableFull);
+    assert_eq!(t.state(&victim.id), Some(State::Pending));
+
+    // If the first reserve commits, the victim is evicted atomically.
+    let red1 = t
+        .commit(r1, |_, _| true)
+        .expect("first Red commit succeeds");
+    assert_eq!(t.state(&victim.id), Some(State::Expired));
+    assert_eq!(t.state(&red1.id), Some(State::Pending));
+}
+
+#[tokio::test]
+async fn cap_notify_limiter_rolls_back_on_failure_and_preserves_newer_window() {
+    let mut lim = crate::passthrough::CapNotifyLimiter::new(Duration::from_secs(60), 4);
+    let t0 = std::time::Instant::now();
+    assert!(lim.should_notify("alice", t0));
+    // While in flight, duplicate alerts are coalesced.
+    assert!(!lim.should_notify("alice", t0 + Duration::from_secs(1)));
+    // Failure/timeout rolls back the window so the next alert retries immediately.
+    lim.rollback("alice", t0);
+    assert!(lim.should_notify("alice", t0 + Duration::from_secs(2)));
+    // A stale rollback does NOT clobber a newer timestamp.
+    let t1 = t0 + Duration::from_secs(120);
+    assert!(lim.should_notify("alice", t1));
+    lim.rollback("alice", t0);
+    assert!(!lim.should_notify("alice", t1 + Duration::from_secs(1)));
+}
