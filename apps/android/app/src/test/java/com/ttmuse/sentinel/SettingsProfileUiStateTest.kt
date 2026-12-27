@@ -11,6 +11,8 @@ import com.ttmuse.sentinel.net.PairingResult
 import com.ttmuse.sentinel.store.InMemoryPreferencesStore
 import com.ttmuse.sentinel.store.ProfileStore
 import com.ttmuse.sentinel.store.UnpairResult
+import com.ttmuse.sentinel.store.isServerUnreachable
+import com.ttmuse.sentinel.store.removeLocalProfileOnly
 import com.ttmuse.sentinel.store.unpairSafely
 import androidx.core.view.WindowInsetsCompat
 import com.ttmuse.sentinel.ui.SettingsDialog
@@ -528,5 +530,118 @@ class SettingsProfileUiStateTest {
             152,
             SettingsDialog.computeOverlapPaddingTop(viewTopOnScreen = 0, systemTopInset = 152)
         )
+    }
+
+    @Test
+    fun canSelectDisablesActiveAndUnpairingProfilesOnly() {
+        val state = SettingsProfileUiState(
+            profiles = listOf(profileA, profileB),
+            activeEndpoint = profileA.endpoint,
+            keyInfo = keyInfoA,
+            unpairingEndpoints = emptySet()
+        )
+        assertFalse("Active profile's Use button must be disabled", state.canSelect(profileA.endpoint))
+        assertTrue("Non-active idle profile's Use button must be enabled", state.canSelect(profileB.endpoint))
+
+        val unpairingB = state.withUnpairStarted(profileB.endpoint)
+        assertFalse("Unpairing profile's Use button must be disabled", unpairingB.canSelect(profileB.endpoint))
+    }
+
+    @Test
+    fun unreachableEndpointMarksFailureUnreachableAndAllowsLocalOnlyRemovalWithoutRevoke() {
+        val store = ProfileStore(InMemoryPreferencesStore())
+        val provider = InMemoryKeyStoreProvider {
+            EphemeralSoftwareKeyStore(keySource = DeviceKeySource.STRONGBOX, simulatedInsideHardware = true)
+        }
+        val aliasA = "com.ttmuse.sentinel.device-signing-key.v2.test.dead01"
+        val keyInfo = provider.forAlias(aliasA).enrollNewKey()
+        val deadProfile = profileA.copy(keyId = keyInfo.keyId, keyAlias = aliasA)
+        store.saveProfile(deadProfile)
+        store.activeEndpoint = deadProfile.endpoint
+
+        // Reachable server HTTP 500 is NOT unreachable.
+        val httpError = GateHttpException(500, "internal_error", "Revocation failed")
+        assertFalse(isServerUnreachable(httpError))
+
+        // Network IOException (e.g. ConnectException / UnknownHostException) IS unreachable.
+        val connectError = java.net.ConnectException("Failed to connect to gate-a.example.com")
+        assertTrue(isServerUnreachable(connectError))
+        assertTrue(isServerUnreachable(RuntimeException("wrapped", java.net.UnknownHostException("gate-a.example.com"))))
+
+        val coordinator = UnpairCoordinator()
+        val pairing = object : PairingClientProtocol {
+            var revokeCalls = 0
+            override fun pair(endpointRaw: String, deviceName: String?, simulated: Boolean): PairingResult =
+                throw UnsupportedOperationException()
+            override fun revokeDevice(endpointRaw: String, deviceId: String) {
+                revokeCalls += 1
+                throw connectError
+            }
+        }
+
+        // First: normal unpair fails with unreachable -> keeps local profile & key, marks endpoint unreachable.
+        runBlocking {
+            val started = coordinator.unpair(
+                endpoint = deadProfile.endpoint,
+                isDemoMode = false,
+                runUnpair = { unpairSafely(deadProfile.endpoint, store, pairing, provider) }
+            )
+            assertTrue(started)
+        }
+        assertEquals(1, pairing.revokeCalls)
+        assertTrue(coordinator.isUnreachable(deadProfile.endpoint))
+        assertNotNull("Dead profile must stay until user confirms local-only removal", store.getProfile(deadProfile.endpoint))
+        assertNotNull("Local key must stay until user confirms local-only removal", provider.forAlias(aliasA).peekExistingKeyInfo())
+
+        // Second: user confirms local-only removal -> deletes profile & local key without calling server.
+        runBlocking {
+            val started = coordinator.removeLocalOnly(
+                endpoint = deadProfile.endpoint,
+                isDemoMode = false,
+                runRemoveLocal = { removeLocalProfileOnly(deadProfile.endpoint, store, provider) }
+            )
+            assertTrue(started)
+        }
+        assertEquals("Local-only removal must not call revokeDevice", 1, pairing.revokeCalls)
+        assertFalse(coordinator.isUnreachable(deadProfile.endpoint))
+        assertFalse(coordinator.isUnpairing(deadProfile.endpoint))
+        assertNull(coordinator.errorsByEndpoint[deadProfile.endpoint])
+        assertNull("Dead profile must be removed locally", store.getProfile(deadProfile.endpoint))
+        assertNull("Dead profile's local key must be deleted", provider.forAlias(aliasA).peekExistingKeyInfo())
+    }
+
+    @Test
+    fun reachableHttpFailureDoesNotMarkEndpointUnreachable() {
+        val store = ProfileStore(InMemoryPreferencesStore())
+        val provider = InMemoryKeyStoreProvider {
+            EphemeralSoftwareKeyStore(keySource = DeviceKeySource.STRONGBOX, simulatedInsideHardware = true)
+        }
+        val aliasA = "com.ttmuse.sentinel.device-signing-key.v2.test.http500"
+        val keyInfo = provider.forAlias(aliasA).enrollNewKey()
+        val liveProfile = profileA.copy(keyId = keyInfo.keyId, keyAlias = aliasA)
+        store.saveProfile(liveProfile)
+
+        val coordinator = UnpairCoordinator()
+        val pairing = object : PairingClientProtocol {
+            var revokeCalls = 0
+            override fun pair(endpointRaw: String, deviceName: String?, simulated: Boolean): PairingResult =
+                throw UnsupportedOperationException()
+            override fun revokeDevice(endpointRaw: String, deviceId: String) {
+                revokeCalls += 1
+                throw GateHttpException(500, "internal_error", "Revocation failed")
+            }
+        }
+
+        runBlocking {
+            coordinator.unpair(
+                endpoint = liveProfile.endpoint,
+                isDemoMode = false,
+                runUnpair = { unpairSafely(liveProfile.endpoint, store, pairing, provider) }
+            )
+        }
+        assertEquals(1, pairing.revokeCalls)
+        assertFalse("HTTP 500 must not mark endpoint unreachable", coordinator.isUnreachable(liveProfile.endpoint))
+        assertNotNull(store.getProfile(liveProfile.endpoint))
+        assertNotNull(provider.forAlias(aliasA).peekExistingKeyInfo())
     }
 }

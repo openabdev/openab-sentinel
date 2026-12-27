@@ -78,6 +78,7 @@ import com.ttmuse.sentinel.store.ExpiryPolicy
 import com.ttmuse.sentinel.store.LiveFeedState
 import com.ttmuse.sentinel.store.ProfileStore
 import com.ttmuse.sentinel.store.UnpairResult
+import com.ttmuse.sentinel.store.removeLocalProfileOnly
 import com.ttmuse.sentinel.store.unpairSafely
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CoroutineScope
@@ -852,6 +853,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             listener = this,
             initialUnpairingEndpoints = unpairCoordinator.inFlightEndpoints,
             initialUnpairErrors = unpairCoordinator.errorsByEndpoint,
+            initialUnreachableEndpoints = unpairCoordinator.unreachableEndpoints,
             initialAutopilotState = AutopilotUiState(isLoading = !store.demoModeEnabled && store.getActiveProfile()?.isPaired == true),
             onDismiss = { dismissed ->
                 if (settingsDialogHandle === dismissed) {
@@ -1338,12 +1340,50 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                             refreshMode()
                         }
                         is UnpairResult.Failed -> {
+                            val resId = if (result.isUnreachable) {
+                                R.string.toast_unpair_unreachable
+                            } else {
+                                R.string.toast_unpair_failed
+                            }
                             Toast.makeText(
                                 this@MainActivity,
-                                lctx().getString(R.string.toast_unpair_failed, result.error.message ?: ""),
+                                lctx().getString(resId, result.error.message ?: ""),
                                 Toast.LENGTH_LONG
                             ).show()
                         }
+                    }
+                }
+            )
+        }
+    }
+
+    override fun onRemoveLocalProfileOnly(endpoint: String) {
+        scope.launch(Dispatchers.Main.immediate) {
+            unpairCoordinator.removeLocalOnly(
+                endpoint = endpoint,
+                isDemoMode = store.demoModeEnabled,
+                onDemoBlocked = { _ ->
+                    refreshOpenSettingsDialog()
+                    Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_demo_unpair_blocked), Toast.LENGTH_SHORT).show()
+                },
+                onStarted = {
+                    refreshOpenSettingsDialog()
+                },
+                runRemoveLocal = {
+                    withContext(Dispatchers.IO) {
+                        removeLocalProfileOnly(
+                            endpoint = endpoint,
+                            store = store,
+                            keyStoreProvider = keyStoreProvider
+                        )
+                    }
+                },
+                onFinished = { result, _ ->
+                    refreshOpenSettingsDialog()
+                    if (result is UnpairResult.Success) {
+                        ApprovalNotifier.cancelAllNotifications(this@MainActivity)
+                        Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_removed_local_only), Toast.LENGTH_SHORT).show()
+                        refreshMode()
                     }
                 }
             )

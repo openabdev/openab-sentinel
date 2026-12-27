@@ -42,18 +42,25 @@ data class SettingsProfileUiState(
     val activeEndpoint: String?,
     val keyInfo: DeviceKeyInfo?,
     val unpairingEndpoints: Set<String> = emptySet(),
-    val unpairErrorsByEndpoint: Map<String, String> = emptyMap()
+    val unpairErrorsByEndpoint: Map<String, String> = emptyMap(),
+    val unreachableEndpoints: Set<String> = emptySet()
 ) {
     val isEmpty: Boolean get() = profiles.isEmpty()
 
     fun isUnpairing(endpoint: String): Boolean = endpoint in unpairingEndpoints
+
+    fun isUnreachable(endpoint: String): Boolean = endpoint in unreachableEndpoints
+
+    fun canSelect(endpoint: String): Boolean =
+        endpoint != activeEndpoint && !isUnpairing(endpoint)
 
     fun errorFor(endpoint: String): String? = unpairErrorsByEndpoint[endpoint]
 
     fun withUnpairStarted(endpoint: String): SettingsProfileUiState =
         copy(
             unpairingEndpoints = unpairingEndpoints + endpoint,
-            unpairErrorsByEndpoint = unpairErrorsByEndpoint - endpoint
+            unpairErrorsByEndpoint = unpairErrorsByEndpoint - endpoint,
+            unreachableEndpoints = unreachableEndpoints - endpoint
         )
 
     fun withUnpairSucceeded(
@@ -67,13 +74,19 @@ data class SettingsProfileUiState(
             activeEndpoint = newActiveEndpoint,
             keyInfo = newKeyInfo,
             unpairingEndpoints = unpairingEndpoints - unpairedEndpoint,
-            unpairErrorsByEndpoint = unpairErrorsByEndpoint - unpairedEndpoint
+            unpairErrorsByEndpoint = unpairErrorsByEndpoint - unpairedEndpoint,
+            unreachableEndpoints = unreachableEndpoints - unpairedEndpoint
         )
 
-    fun withUnpairFailed(endpoint: String, message: String): SettingsProfileUiState =
+    fun withUnpairFailed(
+        endpoint: String,
+        message: String,
+        unreachable: Boolean = false
+    ): SettingsProfileUiState =
         copy(
             unpairingEndpoints = unpairingEndpoints - endpoint,
-            unpairErrorsByEndpoint = unpairErrorsByEndpoint + (endpoint to message)
+            unpairErrorsByEndpoint = unpairErrorsByEndpoint + (endpoint to message),
+            unreachableEndpoints = if (unreachable) unreachableEndpoints + endpoint else unreachableEndpoints - endpoint
         )
 
     fun formatKeyDiagnostics(context: Context? = null): String {
@@ -121,6 +134,7 @@ class UnpairSessionRegistry {
 
     private val _inFlightEndpoints = mutableSetOf<String>()
     private val _errorsByEndpoint = mutableMapOf<String, String>()
+    private val _unreachableEndpoints = mutableSetOf<String>()
 
     @get:Synchronized
     val inFlightEndpoints: Set<String>
@@ -130,13 +144,21 @@ class UnpairSessionRegistry {
     val errorsByEndpoint: Map<String, String>
         get() = _errorsByEndpoint.toMap()
 
+    @get:Synchronized
+    val unreachableEndpoints: Set<String>
+        get() = _unreachableEndpoints.toSet()
+
     @Synchronized
     fun isUnpairing(endpoint: String): Boolean = endpoint in _inFlightEndpoints
+
+    @Synchronized
+    fun isUnreachable(endpoint: String): Boolean = endpoint in _unreachableEndpoints
 
     @Synchronized
     fun tryStart(endpoint: String): Boolean {
         if (!_inFlightEndpoints.add(endpoint)) return false
         _errorsByEndpoint.remove(endpoint)
+        _unreachableEndpoints.remove(endpoint)
         return true
     }
 
@@ -149,12 +171,18 @@ class UnpairSessionRegistry {
     fun recordSuccess(endpoint: String) {
         _inFlightEndpoints.remove(endpoint)
         _errorsByEndpoint.remove(endpoint)
+        _unreachableEndpoints.remove(endpoint)
     }
 
     @Synchronized
-    fun recordFailure(endpoint: String, message: String) {
+    fun recordFailure(endpoint: String, message: String, unreachable: Boolean = false) {
         _inFlightEndpoints.remove(endpoint)
         _errorsByEndpoint[endpoint] = message
+        if (unreachable) {
+            _unreachableEndpoints.add(endpoint)
+        } else {
+            _unreachableEndpoints.remove(endpoint)
+        }
     }
 }
 
@@ -175,13 +203,19 @@ class UnpairCoordinator(
     val errorsByEndpoint: Map<String, String>
         get() = registry.errorsByEndpoint
 
+    val unreachableEndpoints: Set<String>
+        get() = registry.unreachableEndpoints
+
     fun isUnpairing(endpoint: String): Boolean = registry.isUnpairing(endpoint)
+
+    fun isUnreachable(endpoint: String): Boolean = registry.isUnreachable(endpoint)
 
     fun tryStart(endpoint: String): Boolean = registry.tryStart(endpoint)
 
     fun recordSuccess(endpoint: String) = registry.recordSuccess(endpoint)
 
-    fun recordFailure(endpoint: String, message: String) = registry.recordFailure(endpoint, message)
+    fun recordFailure(endpoint: String, message: String, unreachable: Boolean = false) =
+        registry.recordFailure(endpoint, message, unreachable)
 
     fun buildState(
         profiles: List<EndpointProfile>,
@@ -192,7 +226,8 @@ class UnpairCoordinator(
         activeEndpoint = activeEndpoint,
         keyInfo = keyInfo,
         unpairingEndpoints = registry.inFlightEndpoints,
-        unpairErrorsByEndpoint = registry.errorsByEndpoint
+        unpairErrorsByEndpoint = registry.errorsByEndpoint,
+        unreachableEndpoints = registry.unreachableEndpoints
     )
 
     /**
@@ -229,7 +264,7 @@ class UnpairCoordinator(
                 }
                 is UnpairResult.Failed -> {
                     val msg = formatFailureMessage(result.error)
-                    recordFailure(endpoint, msg)
+                    recordFailure(endpoint, msg, unreachable = result.isUnreachable)
                     msg
                 }
             }
@@ -242,6 +277,26 @@ class UnpairCoordinator(
             }
         }
     }
+
+    /**
+     * Guards and executes a user-confirmed local-only profile removal for an
+     * unreachable/retired endpoint (#317).
+     */
+    suspend fun removeLocalOnly(
+        endpoint: String,
+        isDemoMode: Boolean,
+        runRemoveLocal: suspend () -> UnpairResult,
+        onStarted: () -> Unit = {},
+        onFinished: (UnpairResult, String?) -> Unit = { _, _ -> },
+        onDemoBlocked: (String) -> Unit = {}
+    ): Boolean = unpair(
+        endpoint = endpoint,
+        isDemoMode = isDemoMode,
+        runUnpair = runRemoveLocal,
+        onStarted = onStarted,
+        onFinished = onFinished,
+        onDemoBlocked = onDemoBlocked
+    )
 }
 
 /**
@@ -481,6 +536,7 @@ object SettingsDialog {
         fun onPairEndpoint(endpoint: String)
         fun onSelectProfile(endpoint: String)
         fun onUnpairProfile(endpoint: String)
+        fun onRemoveLocalProfileOnly(endpoint: String) {}
         fun onResetDemo()
         fun onRefreshAutopilot() {}
         fun onToggleAutopilot(targetMode: AutopilotMode) {}
@@ -532,6 +588,7 @@ object SettingsDialog {
         listener: Listener,
         initialUnpairingEndpoints: Set<String> = emptySet(),
         initialUnpairErrors: Map<String, String> = emptyMap(),
+        initialUnreachableEndpoints: Set<String> = emptySet(),
         initialAutopilotState: AutopilotUiState = AutopilotUiState(),
         onDismiss: (Handle) -> Unit = {}
     ): Handle {
@@ -860,7 +917,8 @@ object SettingsDialog {
             activeEndpoint = store.activeEndpoint,
             keyInfo = keyInfo,
             unpairingEndpoints = initialUnpairingEndpoints,
-            unpairErrorsByEndpoint = initialUnpairErrors
+            unpairErrorsByEndpoint = initialUnpairErrors,
+            unreachableEndpoints = initialUnreachableEndpoints
         )
         lateinit var handle: Handle
 
@@ -895,10 +953,12 @@ object SettingsDialog {
                         setTextColor(Color.parseColor("#E5E7EB"))
                         setPadding(0, 6, 0, 2)
                     })
+                    val canSelect = state.canSelect(p.endpoint)
                     val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
                     row.addView(Button(context).apply {
                         text = lctx.getString(R.string.action_use)
-                        isEnabled = !unpairing
+                        isEnabled = canSelect
+                        alpha = if (canSelect) 1.0f else 0.45f
                         setOnClickListener { listener.onSelectProfile(p.endpoint) }
                     })
                     row.addView(Button(context).apply {
@@ -917,6 +977,26 @@ object SettingsDialog {
                             textSize = 12f
                             setTextColor(Color.parseColor("#FCA5A5"))
                             setPadding(0, 2, 0, 6)
+                        })
+                    }
+                    if (state.isUnreachable(p.endpoint) && !unpairing) {
+                        profilesContainer.addView(Button(context).apply {
+                            text = lctx.getString(R.string.action_remove_local_only)
+                            setOnClickListener {
+                                AlertDialog.Builder(context)
+                                    .setTitle(lctx.getString(R.string.dialog_remove_local_title))
+                                    .setMessage(
+                                        lctx.getString(
+                                            R.string.dialog_remove_local_message,
+                                            p.endpoint
+                                        )
+                                    )
+                                    .setNegativeButton(lctx.getString(R.string.action_cancel), null)
+                                    .setPositiveButton(lctx.getString(R.string.action_remove_local_only)) { _, _ ->
+                                        listener.onRemoveLocalProfileOnly(p.endpoint)
+                                    }
+                                    .show()
+                            }
                         })
                     }
                 }

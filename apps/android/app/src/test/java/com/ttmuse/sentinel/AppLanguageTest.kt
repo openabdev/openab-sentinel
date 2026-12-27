@@ -82,11 +82,19 @@ class AppLanguageTest {
         assertEquals("鋪首獸面 K（預設）", zhMap["icon_pushou_name"])
         assertEquals("Classic Shaobing", enMap["icon_shaobing_name"])
         assertEquals("原版燒餅", zhMap["icon_shaobing_name"])
+        assertEquals("Add Pairing Endpoint", enMap["action_pair_endpoint"])
+        assertEquals("新增配對端點", zhMap["action_pair_endpoint"])
+        assertEquals("Remove local profile only", enMap["action_remove_local_only"])
+        assertEquals("只移除本機設定檔", zhMap["action_remove_local_only"])
         assertFalse(enMap["icon_pushou_name"]!!.any { it in '\u4e00'..'\u9fff' })
         assertFalse(enMap["icon_shaobing_name"]!!.any { it in '\u4e00'..'\u9fff' })
         assertEquals("Mode: %1\$s", enMap["autopilot_mode_prefix"])
         assertEquals("模式：%1\$s", zhMap["autopilot_mode_prefix"])
         assertFalse(enMap["autopilot_mode_prefix"]!!.any { it in '\u4e00'..'\u9fff' })
+        assertFalse(enMap["action_pair_endpoint"]!!.any { it in '\u4e00'..'\u9fff' })
+        assertFalse(enMap["action_remove_local_only"]!!.any { it in '\u4e00'..'\u9fff' })
+        assertTrue(enMap["dialog_remove_local_message"]!!.contains("orphan"))
+        assertTrue(zhMap["dialog_remove_local_message"]!!.contains("孤兒"))
     }
 
     @Test
