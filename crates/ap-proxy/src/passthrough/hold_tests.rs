@@ -5323,7 +5323,7 @@ decision = "hold"
         .await;
 
         let patch_ev = store.get_event(&patch_pr_id, now).unwrap();
-        assert_eq!(patch_ev.action, "修改 PR #42");
+        assert_eq!(patch_ev.action, "改 PR #42");
         assert_eq!(patch_ev.visibility.as_deref(), Some("private"));
         assert_eq!(patch_ev.github_login.as_deref(), Some("demo-actor-login"));
         assert_eq!(
@@ -5332,7 +5332,7 @@ decision = "hold"
         );
 
         let post_ev = store.get_event(&post_id, now).unwrap();
-        assert_eq!(post_ev.action, "在 issue/PR #7 留言");
+        assert_eq!(post_ev.action, "開 issue #7 評論");
         assert_eq!(post_ev.github_login.as_deref(), Some("demo-actor-login"));
         assert_eq!(
             post_ev.raw_action.as_deref(),
@@ -5362,7 +5362,7 @@ decision = "hold"
             Some("demo-actor-login"),
             "warm-cache PATCH must carry github_login on initial publish"
         );
-        assert_eq!(immediate.action, "修改 Issue #7");
+        assert_eq!(immediate.action, "關閉 issue #7");
     }
 
     #[tokio::test]

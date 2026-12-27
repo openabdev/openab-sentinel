@@ -44,7 +44,7 @@ class GateClient(
         val params = buildList {
             if (since != null && since > 0L) add("since=$since")
             if (status != null) add("status=${status.wireValue}")
-            locale?.trim()?.takeIf { it.isNotEmpty() }?.let { add("locale=$it") }
+            locale?.trim()?.takeIf { it.isNotEmpty() }?.let { add("locale=${UrlNormalizer.encodeQueryValue(it)}") }
         }.joinToString("&")
         val url = UrlNormalizer.buildUrl(baseUrl, "/api/v1/events", params.ifBlank { null })
         val resp = transport.get(url)
@@ -85,7 +85,7 @@ class GateClient(
         locale: String? = null
     ): GateEvent {
         val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
-        val query = locale?.trim()?.takeIf { it.isNotEmpty() }?.let { "locale=$it" }
+        val query = locale?.trim()?.takeIf { it.isNotEmpty() }?.let { "locale=${UrlNormalizer.encodeQueryValue(it)}" }
         val url = UrlNormalizer.buildUrl(baseUrl, "/api/v1/events/$eventId", query)
         val resp = transport.get(url)
         if (resp.code != 200) {
