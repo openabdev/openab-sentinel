@@ -867,6 +867,7 @@ fn resolve_apns_policy_mode(
             message: "auth-proxy: APNs listener using static SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS allowlist snapshot (restart required after allowlist changes)",
         };
     }
+    let direct_cfg = direct_cfg.filter(|d| d.enabled);
     let has_tag_nodes = direct_cfg.is_some_and(|d| !d.require_tag_nodes.is_empty());
     if direct_cfg.is_some() && has_inheritable_policy {
         let warning = has_tag_nodes.then_some(

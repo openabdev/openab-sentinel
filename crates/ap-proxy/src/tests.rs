@@ -338,3 +338,160 @@ fn apns_policy_rejects_missing_allowlist_with_exit_code_2() {
         }
     );
 }
+
+#[test]
+fn apns_policy_static_override_when_only_require_tags_env_set() {
+    let apns_listen = apns_listen_env(vec![], vec!["tag:example-apns"]);
+    let direct_cfg = direct_bind_with_tag_nodes(
+        vec![],
+        vec![],
+        vec![("tag:example-device", "node-example-1")],
+    );
+
+    let decision = resolve_apns_policy_mode(&apns_listen, Some(&direct_cfg), false);
+    assert_eq!(
+        decision,
+        ApnsPolicyResolution::StaticOverride {
+            message: "auth-proxy: APNs listener using static SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS allowlist snapshot (restart required after allowlist changes)",
+        }
+    );
+}
+
+#[test]
+fn apns_policy_override_suppresses_warning_with_legacy_allowlist_and_tag_nodes() {
+    let apns_listen = apns_listen_env(vec!["user@example.test"], vec![]);
+    let direct_cfg = direct_bind_with_tag_nodes(
+        vec!["user@example.test"],
+        vec![],
+        vec![("tag:example-device", "node-example-1")],
+    );
+
+    let decision = resolve_apns_policy_mode(&apns_listen, Some(&direct_cfg), true);
+    assert_eq!(
+        decision,
+        ApnsPolicyResolution::StaticOverride {
+            message: "auth-proxy: APNs listener using static SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS allowlist snapshot (restart required after allowlist changes)",
+        }
+    );
+}
+
+#[test]
+fn apns_policy_override_without_direct_bind_does_not_reject() {
+    let apns_listen = apns_listen_env(vec![], vec!["tag:example-apns"]);
+
+    let decision = resolve_apns_policy_mode(&apns_listen, None, false);
+    assert_eq!(
+        decision,
+        ApnsPolicyResolution::StaticOverride {
+            message: "auth-proxy: APNs listener using static SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS allowlist snapshot (restart required after allowlist changes)",
+        }
+    );
+}
+
+#[test]
+fn apns_policy_rejects_empty_direct_bind_as_missing_allowlist() {
+    let apns_listen = apns_listen_env(vec![], vec![]);
+    let direct_cfg = direct_bind_with_tag_nodes(vec![], vec![], vec![]);
+
+    let decision = resolve_apns_policy_mode(&apns_listen, Some(&direct_cfg), false);
+    assert_eq!(
+        decision,
+        ApnsPolicyResolution::Reject {
+            error: "auth-proxy: APNs listener requires SENTINEL_APNS_REQUIRE_USERS or SENTINEL_APNS_REQUIRE_TAGS (or non-empty enabled [direct_bind] allowlist)",
+            exit_code: 2,
+        }
+    );
+}
+
+#[test]
+fn apns_policy_ignores_disabled_direct_bind_with_tag_nodes() {
+    let apns_listen = apns_listen_env(vec![], vec![]);
+    let mut direct_cfg = direct_bind_with_tag_nodes(
+        vec![],
+        vec![],
+        vec![("tag:example-device", "node-example-1")],
+    );
+    direct_cfg.enabled = false;
+
+    let decision = resolve_apns_policy_mode(&apns_listen, Some(&direct_cfg), true);
+    assert_eq!(
+        decision,
+        ApnsPolicyResolution::Reject {
+            error: "auth-proxy: APNs listener requires SENTINEL_APNS_REQUIRE_USERS or SENTINEL_APNS_REQUIRE_TAGS (or non-empty enabled [direct_bind] allowlist)",
+            exit_code: 2,
+        }
+    );
+}
+
+#[tokio::test]
+async fn apns_policy_composition_rejects_tag_nodes_only_policy_with_exit_code_2() {
+    let scratch = Scratch::new("apns-tag-nodes-only");
+    let policy_path = scratch.path().join("policy.toml");
+    let key = "0".repeat(64);
+    let policy_text = format!(
+        r#"version = 1
+
+[listen]
+proxy = "127.0.0.1:8443"
+
+[passthrough]
+public_authority = "gate.example.test"
+body_read_secs = 1
+
+[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.1:8444"
+cert_dir = "/nonexistent/certs"
+whois_mode = "enforce"
+require_users = []
+require_tags = []
+
+[[direct_bind.require_tag_nodes]]
+tag = "tag:example-device"
+node_id = "node-example-1"
+
+[[identity]]
+name = "muse-pilot"
+caller_key_sha256 = "{key}"
+
+[[route]]
+name = "discord"
+host = "discord.example.test"
+port = 443
+mode = "passthrough"
+
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["GET"]
+paths = ["/api/"]
+"#
+    );
+    std::fs::write(&policy_path, &policy_text).expect("write policy");
+    let cfg = ap_core::config::load(&policy_text).expect("load policy");
+    let direct_cfg = cfg.direct_bind.clone();
+    let app = crate::passthrough::PtApp::new(
+        policy_path,
+        cfg,
+        &policy_text,
+        crate::audit_sink::AuditSink::new(Box::new(std::io::sink())),
+        reqwest::Client::new(),
+    );
+    let policy_src = app.direct_bind_policy_source();
+    let inherited = policy_src();
+    assert!(
+        inherited.is_none(),
+        "tag-nodes-only [direct_bind] must not produce an inheritable APNs policy"
+    );
+
+    let apns_listen = apns_listen_env(vec![], vec![]);
+    let decision = resolve_apns_policy_mode(&apns_listen, direct_cfg.as_ref(), inherited.is_some());
+    assert_eq!(
+        decision,
+        ApnsPolicyResolution::Reject {
+            error: "auth-proxy: APNs listener does not inherit direct_bind.require_tag_nodes; set SENTINEL_APNS_REQUIRE_USERS or SENTINEL_APNS_REQUIRE_TAGS explicitly",
+            exit_code: 2,
+        }
+    );
+}
