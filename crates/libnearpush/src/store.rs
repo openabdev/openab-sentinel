@@ -2220,6 +2220,8 @@ impl GateStore {
         event.resolved_decision = Some(req.decision);
         event.resolved_decision_id = Some(req.decision_id.clone());
         event.resolved_at = Some(resolved_at.clone());
+        // Hold-only retention (#274): clear decoded payload immediately once decided.
+        event.payload = None;
         let updated_event = event.clone();
 
         // Echoed unauthenticated client claim (not cryptographically verified in v1).
@@ -3189,7 +3191,11 @@ impl GateStore {
         if event.status == EventStatus::Pending {
             match parse_rfc3339(&event.expiry) {
                 Ok(exp) if now <= exp => {}
-                Ok(_) | Err(_) => event.status = EventStatus::Expired,
+                Ok(_) | Err(_) => {
+                    event.status = EventStatus::Expired;
+                    // Hold-only retention (#274): clear decoded payload immediately on expiry.
+                    event.payload = None;
+                }
             }
         }
     }

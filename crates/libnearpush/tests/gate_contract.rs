@@ -1165,3 +1165,85 @@ async fn new_gate_store_instance_rotates_instance_id_and_resets_latest_cursor() 
     assert_ne!(store1.instance_id(), store2.instance_id());
     assert_eq!(store2.latest_cursor(), 0);
 }
+
+#[test]
+fn payload_is_cleared_after_approve_or_deny_decision() {
+    let store = make_store();
+    let now = OffsetDateTime::now_utc();
+    let key = TestKey::generate();
+    enroll_alice(&store, &key);
+
+    for (evt_id, dec_id, decision) in [
+        ("evt_ret_approve", "dec_ret_approve", DecisionKind::Approve),
+        ("evt_ret_deny", "dec_ret_deny", DecisionKind::Deny),
+    ] {
+        let mut input = sample_event_input(evt_id, now + Duration::minutes(5), RiskLevel::None);
+        input.payload = Some(libnearpush::DecodedPayload {
+            kind: "comment".to_string(),
+            preview: Some("Synthetic preview".to_string()),
+            fields: vec![libnearpush::PayloadField {
+                label: "Comment".to_string(),
+                value: "Synthetic secret comment body".to_string(),
+            }],
+            truncated: false,
+        });
+        let published = store.publish_event(input, now).unwrap();
+        assert!(published.payload.is_some());
+
+        let req = sign_decision(
+            &key,
+            DEVICE_ID,
+            KEY_ID,
+            dec_id,
+            evt_id,
+            decision,
+            &format_rfc3339(now),
+            false,
+        );
+        store.submit_decision(&req, ALICE, now).unwrap();
+
+        let after = store.get_event(evt_id, now).unwrap();
+        assert_eq!(after.payload, None);
+        assert!(serde_json::to_value(&after)
+            .unwrap()
+            .get("payload")
+            .is_none());
+    }
+}
+
+#[test]
+fn payload_is_cleared_after_expiry_and_omitted_from_get_and_list() {
+    let store = make_store();
+    let now = OffsetDateTime::now_utc();
+    let mut input = sample_event_input(
+        "evt_ret_expire",
+        now + Duration::seconds(30),
+        RiskLevel::None,
+    );
+    input.payload = Some(libnearpush::DecodedPayload {
+        kind: "issue_create".to_string(),
+        preview: Some("Expiring issue".to_string()),
+        fields: vec![libnearpush::PayloadField {
+            label: "Body".to_string(),
+            value: "Expiring synthetic body".to_string(),
+        }],
+        truncated: false,
+    });
+    let published = store.publish_event(input, now).unwrap();
+    assert!(published.payload.is_some());
+
+    // Advance past expiry so refresh_expiry transitions Pending -> Expired.
+    let later = now + Duration::seconds(60);
+    let after_get = store.get_event("evt_ret_expire", later).unwrap();
+    assert_eq!(after_get.status, EventStatus::Expired);
+    assert_eq!(after_get.payload, None);
+    assert!(serde_json::to_value(&after_get)
+        .unwrap()
+        .get("payload")
+        .is_none());
+
+    let listed = store.list_events(None, Some(EventStatus::Expired), later);
+    let item = listed.iter().find(|e| e.id == "evt_ret_expire").unwrap();
+    assert_eq!(item.payload, None);
+    assert!(serde_json::to_value(item).unwrap().get("payload").is_none());
+}
