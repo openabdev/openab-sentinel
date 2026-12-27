@@ -433,6 +433,22 @@ fn default_tls_handshake_secs() -> u64 {
     5
 }
 
+/// Dual-condition allowlist binding for a tagged tailnet peer on `[direct_bind]`.
+///
+/// A peer matches only when its WhoIs tags contain `tag`, its `Node.StableID` equals `node_id`,
+/// and (when configured) its source IP equals `ip`.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TagNodeBinding {
+    /// Required tailnet tag (must be non-blank and start with `"tag:"`).
+    pub tag: String,
+    /// Required Tailscale `Node.StableID` (must be non-blank).
+    pub node_id: String,
+    /// Optional tailnet IPv4 address in `100.64.0.0/10`.
+    #[serde(default)]
+    pub ip: Option<std::net::Ipv4Addr>,
+}
+
 /// Optional tailnet direct-bind TLS listener configuration (passthrough profile only).
 ///
 /// When `enabled = false` (the default), the table is completely inert: all other fields may be
@@ -463,6 +479,11 @@ pub struct DirectBind {
     /// Optional explicit allowlist of tailnet tags.
     #[serde(default)]
     pub require_tags: Vec<String>,
+    /// Optional allowlist of `(tag, node_id[, ip])` bindings for tagged tailnet nodes.
+    /// Tags listed here must not overlap with `require_tags`, and are not inherited by the
+    /// APNs listener's `direct_bind_policy_source()`.
+    #[serde(default)]
+    pub require_tag_nodes: Vec<TagNodeBinding>,
     /// Optional exact `Host` authority expected on the direct-bind listener (e.g.
     /// `"gate.example.test:8444"`). When omitted, falls back to `passthrough.public_authority`.
     /// Checked with byte-exact equality (never hostname-only).
@@ -555,6 +576,36 @@ fn validate_direct_bind(
             return Err(invalid(
                 "direct_bind.require_tags entries must not be blank",
             ));
+        }
+    }
+    let legacy_tags: std::collections::HashSet<String> = d
+        .require_tags
+        .iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .collect();
+    for b in &d.require_tag_nodes {
+        let tag = b.tag.trim().to_ascii_lowercase();
+        if tag.is_empty() || !tag.starts_with("tag:") || tag == "tag:" {
+            return Err(invalid(
+                "direct_bind.require_tag_nodes.tag must be a non-empty tag starting with \"tag:\"",
+            ));
+        }
+        if legacy_tags.contains(&tag) {
+            return Err(invalid(
+                "direct_bind.require_tag_nodes.tag must not overlap with direct_bind.require_tags",
+            ));
+        }
+        if b.node_id.trim().is_empty() {
+            return Err(invalid(
+                "direct_bind.require_tag_nodes.node_id must not be blank",
+            ));
+        }
+        if let Some(ip) = b.ip {
+            if !is_tailnet_ipv4(ip) {
+                return Err(invalid(
+                    "direct_bind.require_tag_nodes.ip must be a tailnet IPv4 address in 100.64.0.0/10",
+                ));
+            }
         }
     }
     Ok(())
@@ -4091,5 +4142,159 @@ public_authority = "https://gate.example.test:8444"
         ))
         .expect_err("scheme in public_authority must fail");
         assert!(bad.to_string().contains("direct_bind.public_authority"));
+    }
+
+    #[test]
+    fn direct_bind_validates_require_tag_nodes() {
+        let ok = load(&pt_with_direct_bind(
+            r#"[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+
+[[direct_bind.require_tag_nodes]]
+tag = "tag:example-bot"
+node_id = "nExampleNode123"
+ip = "100.64.0.42"
+"#,
+        ))
+        .expect("valid require_tag_nodes entry must pass");
+        let bindings = &ok.direct_bind.as_ref().unwrap().require_tag_nodes;
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].tag, "tag:example-bot");
+        assert_eq!(bindings[0].node_id, "nExampleNode123");
+        assert_eq!(
+            bindings[0].ip,
+            Some(std::net::Ipv4Addr::new(100, 64, 0, 42))
+        );
+
+        let ok_no_ip = load(&pt_with_direct_bind(
+            r#"[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+
+[[direct_bind.require_tag_nodes]]
+tag = "tag:example-bot"
+node_id = "nExampleNode123"
+"#,
+        ))
+        .expect("require_tag_nodes entry without ip must pass");
+        assert_eq!(
+            ok_no_ip.direct_bind.as_ref().unwrap().require_tag_nodes[0].ip,
+            None
+        );
+
+        for bad_tag in ["", "   ", "example-bot", "tag:"] {
+            let err = load(&pt_with_direct_bind(&format!(
+                r#"[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+
+[[direct_bind.require_tag_nodes]]
+tag = "{bad_tag}"
+node_id = "nExampleNode123"
+"#
+            )))
+            .expect_err("invalid tag must fail");
+            assert!(err.to_string().contains("require_tag_nodes.tag"));
+        }
+
+        let blank_node = load(&pt_with_direct_bind(
+            r#"[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+
+[[direct_bind.require_tag_nodes]]
+tag = "tag:example-bot"
+node_id = "   "
+"#,
+        ))
+        .expect_err("blank node_id must fail");
+        assert!(blank_node.to_string().contains("require_tag_nodes.node_id"));
+
+        for bad_ip in ["127.0.0.1", "192.168.1.1", "10.0.0.1"] {
+            let err = load(&pt_with_direct_bind(&format!(
+                r#"[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+
+[[direct_bind.require_tag_nodes]]
+tag = "tag:example-bot"
+node_id = "nExampleNode123"
+ip = "{bad_ip}"
+"#
+            )))
+            .expect_err("non-tailnet ip must fail");
+            assert!(err.to_string().contains("require_tag_nodes.ip"));
+        }
+    }
+
+    #[test]
+    fn direct_bind_rejects_overlap_between_require_tags_and_require_tag_nodes() {
+        for (legacy_tag, bound_tag) in [
+            ("tag:example-bot", "tag:example-bot"),
+            ("  TAG:Example-Bot  ", "tag:example-bot"),
+            ("tag:example-bot", "  tag:EXAMPLE-BOT "),
+        ] {
+            let err = load(&pt_with_direct_bind(&format!(
+                r#"[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+require_tags = ["{legacy_tag}"]
+
+[[direct_bind.require_tag_nodes]]
+tag = "{bound_tag}"
+node_id = "nExampleNode123"
+"#
+            )))
+            .expect_err("overlapping tag between require_tags and require_tag_nodes must fail");
+            assert!(err.to_string().contains("must not overlap"));
+        }
+
+        let disjoint = load(&pt_with_direct_bind(
+            r#"[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.10:8444"
+cert_dir = "/var/lib/auth-proxy/certs"
+whois_mode = "enforce"
+require_tags = ["tag:legacy-other"]
+
+[[direct_bind.require_tag_nodes]]
+tag = "tag:example-bot"
+node_id = "nExampleNode123"
+"#,
+        ))
+        .expect("disjoint require_tags and require_tag_nodes must pass");
+        assert_eq!(
+            disjoint.direct_bind.as_ref().unwrap().require_tags,
+            vec!["tag:legacy-other"]
+        );
+        assert_eq!(
+            disjoint
+                .direct_bind
+                .as_ref()
+                .unwrap()
+                .require_tag_nodes
+                .len(),
+            1
+        );
     }
 }
