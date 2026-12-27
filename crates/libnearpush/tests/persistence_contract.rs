@@ -1094,3 +1094,99 @@ fn open_cleans_only_matching_stale_tmp_files() {
         "unrelated regular file must remain intact"
     );
 }
+
+#[test]
+fn multiple_devices_per_identity_enroll_push_fanout_and_persist_across_restart() {
+    let tmp = TempDir::new("multidev");
+    let store_path = tmp.path.join("devices.json");
+    let now = OffsetDateTime::now_utc();
+    let android_id = "dev_android_1";
+    let ios_id = "dev_ios_1";
+    let android_key = TestKey::generate();
+    let ios_key = TestKey::generate();
+
+    let store = GateStore::open(gate_config(), &store_path).expect("open store");
+    // Enroll Android device (FCM) for ALICE.
+    enroll(
+        &store,
+        &android_key,
+        EnrollParams {
+            tailnet_id: ALICE,
+            device_id: android_id,
+            key_id: "key_android_1",
+            apns_token: None,
+            apns_env: None,
+            fcm_token: Some(FCM_TOKEN_A),
+        },
+        now,
+    );
+    // Enroll iOS device (APNs) for the SAME tailnet identity without 409 conflict.
+    enroll(
+        &store,
+        &ios_key,
+        EnrollParams {
+            tailnet_id: ALICE,
+            device_id: ios_id,
+            key_id: "key_ios_1",
+            apns_token: Some(APNS_TOKEN_A),
+            apns_env: Some("production"),
+            fcm_token: None,
+        },
+        now,
+    );
+
+    // Duplicate device_id must still be rejected with 409 device_already_enrolled.
+    let dup_opts = store
+        .issue_pairing_challenge(ALICE, now)
+        .expect("issue dup challenge");
+    let dup_key = TestKey::generate();
+    let dup_preimage =
+        canonical_pairing_preimage(RP_ID, ALICE, android_id, "key_dup_1", &dup_opts.challenge)
+            .expect("dup preimage");
+    let dup_req = PairingCompleteRequest {
+        device_id: android_id.to_string(),
+        key_id: "key_dup_1".to_string(),
+        public_key_x963_b64: dup_key.pub_x963_b64.clone(),
+        challenge: dup_opts.challenge,
+        challenge_signature_der_b64: dup_key.sign_der_b64(dup_preimage.as_bytes()),
+        apns_token: None,
+        apns_environment: None,
+        fcm_token: None,
+        passkey_credential_id: None,
+        locale: None,
+        simulated: false,
+    };
+    let dup_err = store
+        .enroll_device(&dup_req, ALICE, now)
+        .expect_err("duplicate device_id must be rejected");
+    assert_eq!(dup_err.code, "device_already_enrolled");
+
+    // Reopen persisted store and confirm both devices stay active with their respective push tokens.
+    drop(store);
+    let reopened = GateStore::open(gate_config(), &store_path).expect("reopen store");
+    assert!(reopened.is_device_active(android_id));
+    assert!(reopened.is_device_active(ios_id));
+    let android = reopened.get_device(android_id).expect("android device");
+    let ios = reopened.get_device(ios_id).expect("ios device");
+    assert_eq!(android.tailnet_identity, ALICE);
+    assert_eq!(ios.tailnet_identity, ALICE);
+    assert_eq!(android.fcm_token.as_deref(), Some(FCM_TOKEN_A));
+    assert_eq!(ios.apns_token.as_deref(), Some(APNS_TOKEN_A));
+
+    // Publishing an event must mark both offline devices eligible for push fanout.
+    let published = reopened
+        .publish_event_atomic(sample_event("evt_multidev_1", now), now)
+        .expect("publish event");
+    assert_eq!(published.should_send_fcm.get(android_id), Some(&true));
+    assert_eq!(published.should_send_apns.get(ios_id), Some(&true));
+    assert_eq!(published.should_send_fcm.get(ios_id), Some(&true));
+    assert_eq!(published.should_send_apns.get(android_id), Some(&true));
+
+    // Cross-device revocation of one device leaves the sibling device active.
+    reopened
+        .revoke_device(ios_id, ALICE, now)
+        .expect("revoke ios device");
+    assert!(!reopened.is_device_active(ios_id));
+    assert!(reopened.is_device_active(android_id));
+    assert!(reopened.check_peer_feed_access(ALICE).is_ok());
+}

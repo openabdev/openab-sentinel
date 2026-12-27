@@ -1031,7 +1031,8 @@ impl GateStore {
     /// - On-curve uncompressed X9.63 NIST P-256 public key (`400 invalid_public_key`)
     /// - Single-use, unexpired challenge bound to `tailnet_identity` (`401 invalid_challenge`)
     /// - ECDSA-P256-SHA256 ASN.1 DER signature over `canonical_pairing_preimage` (`401 invalid_signature`)
-    /// - No silent key overwrite (`409 device_already_enrolled`)
+    /// - No silent `device_id` overwrite (`409 device_already_enrolled`); multiple distinct active
+    ///   `device_id`s may share the same `tailnet_identity`
     pub fn enroll_device(
         &self,
         req: &PairingCompleteRequest,
@@ -1163,29 +1164,6 @@ impl GateStore {
             );
             return Err(GateError::device_already_enrolled(format!(
                 "device '{existing_id}' is already enrolled (revoked={existing_revoked}); silent key overwrite is forbidden"
-            )));
-        }
-
-        // Refuse silent key overwrite for an active device bound to the same tailnet identity.
-        if let Some(existing) = guard
-            .devices
-            .values()
-            .find(|d| !d.revoked && d.tailnet_identity == norm_id)
-        {
-            let existing_id = existing.device_id.clone();
-            Self::push_audit(
-                &mut guard,
-                now,
-                "pairing_complete",
-                Some(&norm_id),
-                Some(&req.device_id),
-                None,
-                None,
-                "rejected",
-                Some("device_already_enrolled"),
-            );
-            return Err(GateError::device_already_enrolled(format!(
-                "tailnet identity '{norm_id}' already has active device '{existing_id}'"
             )));
         }
 
