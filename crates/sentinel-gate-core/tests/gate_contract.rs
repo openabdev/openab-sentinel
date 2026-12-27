@@ -1838,3 +1838,65 @@ async fn autopilot_status_and_signed_toggle_contract() {
     assert_eq!(errc["error"]["code"], "replay_conflict");
     assert_eq!(ctrl.changes.lock().unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn websocket_same_cursor_autopilot_deadline_clear_is_forwarded() {
+    let store = make_store();
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+    enroll_alice(&store, &key);
+
+    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let url = format!("ws://{addr}/api/v1/events/stream");
+    let (mut ws, _) = connect_async(&url).await.expect("ws connect");
+
+    let deadline = format_rfc3339(now + Duration::seconds(15));
+    let mut input = sample_event_input(
+        "evt_ws_ap_clear",
+        now + Duration::minutes(10),
+        RiskLevel::None,
+    );
+    input.title = String::new();
+    input.autopilot_deadline_at = Some(deadline.clone());
+    let published = store.publish_event_atomic(input, now).unwrap();
+
+    // First WS frame carries autopilot_deadline_at.
+    let first_msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("ws should deliver initial pending event")
+        .unwrap()
+        .unwrap();
+    let first_json: serde_json::Value =
+        serde_json::from_str(&first_msg.into_text().unwrap()).unwrap();
+    assert_eq!(first_json["id"], "evt_ws_ap_clear");
+    assert_eq!(first_json["cursor"], published.event.cursor);
+    assert_eq!(first_json["status"], "pending");
+    assert_eq!(first_json["autopilot_deadline_at"], deadline);
+
+    // Clearing the deadline on the same cursor must forward a second WS frame even when
+    // title/visibility/github_login are all empty/None.
+    assert!(store.clear_autopilot_deadline("evt_ws_ap_clear"));
+    let second_msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("ws should forward same-cursor autopilot_deadline_at clear frame")
+        .unwrap()
+        .unwrap();
+    let second_json: serde_json::Value =
+        serde_json::from_str(&second_msg.into_text().unwrap()).unwrap();
+    assert_eq!(second_json["id"], "evt_ws_ap_clear");
+    assert_eq!(second_json["cursor"], published.event.cursor);
+    assert_eq!(second_json["status"], "pending");
+    assert!(
+        second_json.get("autopilot_deadline_at").is_none()
+            || second_json["autopilot_deadline_at"].is_null(),
+        "expected cleared autopilot_deadline_at in WS frame, got: {second_json}"
+    );
+
+    server.abort();
+}

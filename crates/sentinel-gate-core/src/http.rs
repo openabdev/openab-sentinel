@@ -560,8 +560,10 @@ async fn handle_ws(
     let (mut rx, backlog, _snapshot_max) =
         store.subscribe_and_snapshot(since, None, OffsetDateTime::now_utc());
     let mut last_sent_cursor = since.unwrap_or(0);
-    let mut sent_display_meta: HashMap<u64, (String, Option<String>, Option<String>)> =
-        HashMap::new();
+    let mut sent_display_meta: HashMap<
+        u64,
+        (String, Option<String>, Option<String>, Option<String>),
+    > = HashMap::new();
 
     for event in backlog {
         let localized = store.localize_event(event, locale);
@@ -579,6 +581,7 @@ async fn handle_ws(
                         localized.title.clone(),
                         localized.visibility.clone(),
                         localized.github_login.clone(),
+                        localized.autopilot_deadline_at.clone(),
                     ),
                 );
             }
@@ -667,11 +670,13 @@ async fn handle_ws(
                             event.title.clone(),
                             event.visibility.clone(),
                             event.github_login.clone(),
+                            event.autopilot_deadline_at.clone(),
                         );
                         let is_display_update = event.cursor <= last_sent_cursor
                             && event.status == EventStatus::Pending
-                            && (!meta.0.is_empty() || meta.1.is_some() || meta.2.is_some())
-                            && sent_display_meta.get(&event.cursor) != Some(&meta);
+                            && sent_display_meta
+                                .get(&event.cursor)
+                                .is_some_and(|prev| prev != &meta);
                         let is_status_transition = event.cursor <= last_sent_cursor
                             && event.status != EventStatus::Pending
                             && was_sent_pending;
