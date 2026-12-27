@@ -217,9 +217,12 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         applyActiveTheme()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                val previousDestination = drawerState.selectedDestination
                 if (drawerState.handleBackPress()) {
                     applyDrawerUiState(animate = true)
-                    applyDestinationUiState()
+                    if (drawerState.selectedDestination != previousDestination) {
+                        applyDestinationUiState()
+                    }
                 } else {
                     isEnabled = false
                     onBackPressedDispatcher.onBackPressed()
@@ -1461,9 +1464,18 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         }
     }
 
+    private fun isLocalSimulatedEvent(eventId: String): Boolean =
+        !store.demoModeEnabled && liveSimulatedEvents.any { it.id == eventId }
+
     private fun discardExpiredLocally(eventId: String, fallbackEvent: GateEvent? = null, showToast: Boolean = true) {
-        if (!store.demoModeEnabled) {
-            liveFeedState.discardExpiredEvent(eventId, fallbackEvent = fallbackEvent)
+        val target = DrawerNavigationState.discardExpiredEvent(
+            eventId = eventId,
+            isDemoMode = store.demoModeEnabled,
+            liveSimulatedEvents = liveSimulatedEvents,
+            liveFeedState = liveFeedState,
+            fallbackEvent = fallbackEvent
+        )
+        if (target == ExpiredDiscardTarget.LIVE) {
             ApprovalNotifier.cancelNotification(this, eventId)
         }
         pushStateToWebView()
@@ -1649,7 +1661,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             if (ExpiryPolicy.checkAuthoritativePending(
                     eventId = event.id,
                     pendingEvents = currentEvents(),
-                    isKnownExpired = !store.demoModeEnabled && liveFeedState.isKnownExpired(event.id)
+                    isKnownExpired = !store.demoModeEnabled && !isLocalSimulatedEvent(event.id) && liveFeedState.isKnownExpired(event.id)
                 ) == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED
             ) {
                 discardExpiredLocally(event.id, fallbackEvent = event)
@@ -1673,7 +1685,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             EventDetailDialog.show(
                 context = this,
                 event = event,
-                isDemo = store.demoModeEnabled,
+                isDemo = store.demoModeEnabled || isLocalSimulatedEvent(event.id),
                 language = store.appLanguage,
                 palette = currentPalette(),
                 isDark = currentIsDark(),
@@ -1705,7 +1717,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             executeDecisionFlow(
                 event = event,
                 decision = decision,
-                isDemoMode = { store.demoModeEnabled || liveSimulatedEvents.any { it.id == event.id } },
+                isDemoMode = { store.demoModeEnabled },
                 pendingEvents = { currentEvents() },
                 isKnownExpired = { id -> liveFeedState.isKnownExpired(id) },
                 discardExpiredLocally = { id, fallback -> discardExpiredLocally(id, fallbackEvent = fallback) },
@@ -1723,16 +1735,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     Toast.makeText(this@MainActivity, reason, Toast.LENGTH_LONG).show()
                 },
                 onDemoDecision = { ownerPresenceVerified ->
-                    val isLocalSimulated = !store.demoModeEnabled && liveSimulatedEvents.any { it.id == event.id }
-                    if (isLocalSimulated) {
-                        liveSimulatedEvents.removeAll { it.id == event.id }
-                    } else {
-                        demoSession.recordDecision(
-                            eventId = event.id,
-                            decision = decision,
-                            ownerPresenceVerified = ownerPresenceVerified
-                        )
-                    }
+                    demoSession.recordDecision(
+                        eventId = event.id,
+                        decision = decision,
+                        ownerPresenceVerified = ownerPresenceVerified
+                    )
                     if (drawerState.selectedDestination == DrawerDestination.HISTORY) {
                         renderDecisionHistory()
                     }
@@ -1752,6 +1759,16 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         decision: DecisionKind,
         ownerPresenceVerified: Boolean
     ) {
+        if (!store.demoModeEnabled && isLocalSimulatedEvent(event.id)) {
+            liveSimulatedEvents.removeAll { it.id == event.id }
+            if (drawerState.selectedDestination == DrawerDestination.HISTORY) {
+                renderDecisionHistory()
+            }
+            pushStateToWebView()
+            val msgRes = if (decision == DecisionKind.APPROVE) R.string.toast_demo_approved else R.string.toast_demo_denied
+            Toast.makeText(this@MainActivity, lctx().getString(msgRes), Toast.LENGTH_SHORT).show()
+            return
+        }
         val profile = store.getActiveProfile()
         if (profile == null || !profile.isPaired) {
             pushStateToWebView()

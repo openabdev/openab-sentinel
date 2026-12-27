@@ -1,6 +1,8 @@
 package com.ttmuse.sentinel.ui
 
+import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.ThemeID
+import com.ttmuse.sentinel.store.LiveFeedState
 
 /**
  * Main screen destinations switched inside the primary shell (#326).
@@ -121,5 +123,36 @@ class DrawerNavigationState(
          */
         fun nextDrawerTheme(current: ThemeID): ThemeID =
             if (current == ThemeID.STYLE_B) ThemeID.STYLE_A else ThemeID.STYLE_B
+
+        /**
+         * Routes expired-event discard without letting Live Mode local simulated events
+         * pollute [LiveFeedState] (`decidedIds` / `expiredEventIds` / `retainedExpired`)
+         * or survive in [liveSimulatedEvents] as duplicates (#327 R1 B5).
+         */
+        fun discardExpiredEvent(
+            eventId: String,
+            isDemoMode: Boolean,
+            liveSimulatedEvents: MutableList<GateEvent>,
+            liveFeedState: LiveFeedState,
+            fallbackEvent: GateEvent? = null,
+            nowEpochMs: Long = System.currentTimeMillis()
+        ): ExpiredDiscardTarget {
+            if (isDemoMode) return ExpiredDiscardTarget.DEMO
+            if (liveSimulatedEvents.removeAll { it.id == eventId }) {
+                return ExpiredDiscardTarget.LOCAL_SIMULATED
+            }
+            liveFeedState.discardExpiredEvent(
+                eventId = eventId,
+                fallbackEvent = fallbackEvent,
+                nowEpochMs = nowEpochMs
+            )
+            return ExpiredDiscardTarget.LIVE
+        }
     }
+}
+
+enum class ExpiredDiscardTarget {
+    DEMO,
+    LOCAL_SIMULATED,
+    LIVE
 }
