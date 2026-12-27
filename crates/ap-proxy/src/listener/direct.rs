@@ -776,7 +776,9 @@ pub(crate) fn is_gate_route(method: &Method, path: &str) -> bool {
         | (&Method::POST, "/api/v1/passkey/auth/complete")
         | (&Method::GET, "/api/v1/events/stream")
         | (&Method::GET, "/api/v1/events")
-        | (&Method::POST, "/api/v1/decisions") => true,
+        | (&Method::POST, "/api/v1/decisions")
+        | (&Method::GET, "/api/v1/autopilot")
+        | (&Method::POST, "/api/v1/autopilot") => true,
         (&Method::GET, p) => p.strip_prefix("/api/v1/events/").is_some_and(|event_id| {
             !event_id.contains('/') && event_id != "stream" && is_safe_gate_segment(event_id)
         }),
@@ -1984,6 +1986,8 @@ decision = "hold"
             (Method::GET, "/api/v1/events"),
             (Method::GET, "/api/v1/events/evt-123"),
             (Method::POST, "/api/v1/decisions"),
+            (Method::GET, "/api/v1/autopilot"),
+            (Method::POST, "/api/v1/autopilot"),
         ];
         for (method, path) in allowed {
             assert!(
@@ -2001,6 +2005,7 @@ decision = "hold"
             (Method::GET, "/api/v1/pairing/options"),
             (Method::POST, "/api/v1/events"),
             (Method::GET, "/api/v1/decisions"),
+            (Method::DELETE, "/api/v1/autopilot"),
             (Method::GET, "/api/v1/pairing-evil"),
             (Method::POST, "/api/v1/pairing/../github/repos/o/r"),
             (Method::GET, "/api/v1/events/.."),
