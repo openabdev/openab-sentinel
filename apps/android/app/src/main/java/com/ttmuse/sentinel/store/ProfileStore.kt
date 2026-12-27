@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.ttmuse.sentinel.model.AppIconChoice
 import com.ttmuse.sentinel.model.AppLanguage
+import com.ttmuse.sentinel.model.AppTheme
+import com.ttmuse.sentinel.model.AppearanceMode
 import com.ttmuse.sentinel.model.BiometricPolicy
 import com.ttmuse.sentinel.model.EndpointProfile
 import com.ttmuse.sentinel.model.ThemeID
@@ -103,6 +105,14 @@ class ProfileStore(
     var themeId: ThemeID
         get() = ThemeID.fromWire(prefs.getString(KEY_THEME))
         set(value) = prefs.putString(KEY_THEME, value.wireValue)
+
+    var appTheme: AppTheme
+        get() = AppTheme.fromStorageKey(prefs.getString(AppTheme.PREF_KEY))
+        set(value) = prefs.putString(AppTheme.PREF_KEY, value.storageKey)
+
+    var appearanceMode: AppearanceMode
+        get() = AppearanceMode.fromStorageKey(prefs.getString(AppearanceMode.PREF_KEY))
+        set(value) = prefs.putString(AppearanceMode.PREF_KEY, value.storageKey)
 
     var swapSwipeDirection: Boolean
         get() = prefs.getBoolean(KEY_SWAP_SWIPE, false)

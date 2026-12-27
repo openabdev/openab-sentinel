@@ -2,11 +2,12 @@ import SwiftUI
 
 struct LoginView: View {
     @ObservedObject var appState: AppState
+    @Environment(\.sentinelPalette) private var palette
     @State private var isAuthenticating = false
 
     var body: some View {
         ZStack {
-            SentinelShellPalette.background
+            palette.appBackground
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
@@ -124,7 +125,7 @@ struct LoginView: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(appState.appearanceMode.colorScheme)
     }
 
     private var passkeyButtonTitle: String {

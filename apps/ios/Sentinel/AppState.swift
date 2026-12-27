@@ -226,6 +226,24 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Shared 6-theme palette persisted device-wide (`AppTheme.prefKey = "app_theme"`, default `.warmSun`).
+    @Published var appTheme: AppTheme {
+        didSet {
+            userDefaults.set(appTheme.rawValue, forKey: AppTheme.prefKey)
+        }
+    }
+
+    /// 3-way appearance toggle persisted device-wide (`AppearanceMode.prefKey = "app_appearance"`, default `.system`).
+    @Published var appearanceMode: AppearanceMode {
+        didSet {
+            userDefaults.set(appearanceMode.rawValue, forKey: AppearanceMode.prefKey)
+        }
+    }
+
+    func resolvedPalette(systemIsDark: Bool) -> CanonicalPalette {
+        appTheme.palette(isDark: appearanceMode.isDark(systemIsDark: systemIsDark))
+    }
+
     @Published var connectionMode: ConnectionMode {
         didSet {
             guard !isSwitchingProfile else { return }
@@ -626,6 +644,8 @@ final class AppState: ObservableObject {
         } else {
             self.themeID = .default
         }
+        self.appTheme = AppTheme.from(storageKey: userDefaults.string(forKey: AppTheme.prefKey))
+        self.appearanceMode = AppearanceMode.from(storageKey: userDefaults.string(forKey: AppearanceMode.prefKey))
         if let rawMode = userDefaults.string(forKey: DefaultsKeys.connectionMode),
            let parsedMode = ConnectionMode(rawValue: rawMode) {
             self.connectionMode = parsedMode

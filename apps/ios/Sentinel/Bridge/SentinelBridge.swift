@@ -165,6 +165,24 @@ final class SentinelBridge: NSObject, WKScriptMessageHandler {
         return "window.SentinelApp && typeof window.SentinelApp.applyTheme === 'function' && window.SentinelApp.applyTheme(\(literal));"
     }
 
+    /// Generates the JS snippet used to apply the canonical color palette and light/dark mode to the SPA.
+    static func applyColorPaletteJavaScript(
+        theme: AppTheme,
+        appearance: AppearanceMode,
+        isDark: Bool
+    ) -> String {
+        let payload = theme.palette(isDark: isDark).webViewPayload(
+            theme: theme,
+            appearance: appearance,
+            isDark: isDark
+        )
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else {
+            return "window.SentinelApp && typeof window.SentinelApp.applyColorPalette === 'function' && window.SentinelApp.applyColorPalette({});"
+        }
+        return "window.SentinelApp && typeof window.SentinelApp.applyColorPalette === 'function' && window.SentinelApp.applyColorPalette(\(sanitizeForScriptContext(json)));"
+    }
+
     /// Minimal WebView DTO stripping `payload.fields` so full caller-supplied body never enters JS (`#274` R1 B11 F3).
     private struct SpaGateEvent: Encodable {
         let id: String

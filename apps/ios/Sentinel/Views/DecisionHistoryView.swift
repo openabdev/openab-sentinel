@@ -2,6 +2,7 @@ import SwiftUI
 
 struct DecisionHistoryView: View {
     @ObservedObject var appState: AppState
+    @Environment(\.sentinelPalette) private var palette
     var onOpenDrawer: (() -> Void)? = nil
     var isTopBarActive: Bool = true
 
@@ -14,7 +15,7 @@ struct DecisionHistoryView: View {
 
     var body: some View {
         ZStack {
-            SentinelShellPalette.background
+            palette.appBackground
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
@@ -55,7 +56,7 @@ struct DecisionHistoryView: View {
                         description: Text(L10n.t("history_empty_desc", appState.appLanguage))
                     )
                 }
-                .listRowBackground(SentinelShellPalette.surface)
+                .listRowBackground(palette.surfaceBackground)
             } else {
                 Section(L10n.t(appState.isDemoMode ? "history_section_demo" : "history_section_live", appState.appLanguage)) {
                     ForEach(appState.decisionHistory) { item in
@@ -82,12 +83,12 @@ struct DecisionHistoryView: View {
                         }
                         .padding(.vertical, 4)
                     }
-                    .listRowBackground(SentinelShellPalette.surface)
+                    .listRowBackground(palette.surfaceBackground)
                 }
             }
         }
                 .scrollContentBackground(.hidden)
-                .background(SentinelShellPalette.background)
+                .background(palette.appBackground)
             }
         }
         .toolbar(.hidden, for: .navigationBar)

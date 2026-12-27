@@ -2,6 +2,8 @@ package com.ttmuse.sentinel.bridge
 
 import android.webkit.JavascriptInterface
 import com.ttmuse.sentinel.model.AppLanguage
+import com.ttmuse.sentinel.model.AppTheme
+import com.ttmuse.sentinel.model.AppearanceMode
 import com.ttmuse.sentinel.model.DecisionKind
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.ThemeID
@@ -156,6 +158,17 @@ class SentinelBridge(
         fun applyThemeJavaScript(themeId: ThemeID): String {
             val literal = sanitizeForScriptContext(JSONObject.quote(themeId.wireValue))
             return "window.SentinelApp && typeof window.SentinelApp.applyTheme === 'function' && window.SentinelApp.applyTheme($literal);"
+        }
+
+        fun applyColorPaletteJavaScript(
+            theme: AppTheme,
+            appearance: AppearanceMode,
+            isDark: Boolean
+        ): String {
+            val json = sanitizeForScriptContext(
+                theme.palette(isDark).toWebViewJson(theme, appearance, isDark).toString()
+            )
+            return "window.SentinelApp && typeof window.SentinelApp.applyColorPalette === 'function' && window.SentinelApp.applyColorPalette($json);"
         }
 
         fun setEventsJavaScript(events: List<GateEvent>): String {

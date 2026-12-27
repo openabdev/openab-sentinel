@@ -3,6 +3,7 @@ package com.ttmuse.sentinel.ui
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.os.Build
 import android.graphics.Color
@@ -51,8 +52,11 @@ import com.ttmuse.sentinel.demo.DemoSession
 import com.ttmuse.sentinel.demo.SentinelSessionRouter
 import com.ttmuse.sentinel.model.AppIconChoice
 import com.ttmuse.sentinel.model.AppLanguage
+import com.ttmuse.sentinel.model.AppTheme
+import com.ttmuse.sentinel.model.AppearanceMode
 import com.ttmuse.sentinel.model.AutopilotMode
 import com.ttmuse.sentinel.model.BiometricPolicy
+import com.ttmuse.sentinel.model.CanonicalPalette
 import com.ttmuse.sentinel.model.ConnectionPhase
 import com.ttmuse.sentinel.model.ConnectionStatusFormatter
 import com.ttmuse.sentinel.model.ConnectionStatusSnapshot
@@ -62,6 +66,7 @@ import com.ttmuse.sentinel.model.EndpointProfile
 import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
+import com.ttmuse.sentinel.model.SemanticColors
 import com.ttmuse.sentinel.model.SignedAutopilotToggleRequest
 import com.ttmuse.sentinel.model.SignedDecisionRequest
 import com.ttmuse.sentinel.model.ThemeID
@@ -121,13 +126,22 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     @Volatile
     private var currentWebViewUrl: String? = null
 
+    private lateinit var rootLayout: LinearLayout
+    private lateinit var topBarLayout: LinearLayout
+    private lateinit var titleText: TextView
+    private lateinit var settingsButton: Button
     private lateinit var demoBanner: TextView
     private lateinit var keyLostBanner: TextView
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
     private lateinit var statusChip: LinearLayout
-    private lateinit var settingsButton: Button
     private lateinit var webView: WebView
+
+    private fun currentIsDark(): Boolean =
+        store.appearanceMode.isDark(AppearanceMode.isSystemDark(this))
+
+    private fun currentPalette(): CanonicalPalette =
+        store.appTheme.palette(currentIsDark())
 
     private var activeProfileKeyPresent: Boolean = false
     private var activeTransportEndpoint: String? = null
@@ -178,8 +192,49 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         ApprovalNotifier.ensureChannel(this)
         requestNotificationPermissionIfNeeded()
         buildLayout()
+        applyActiveTheme()
         configureWebView()
         refreshMode()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (store.appearanceMode == AppearanceMode.SYSTEM) {
+            applyActiveTheme()
+            pushStateToWebView()
+            settingsDialogHandle?.refreshTheme()
+        }
+    }
+
+    private fun applyActiveTheme() {
+        val density = resources.displayMetrics.density
+        val isDark = currentIsDark()
+        val palette = currentPalette()
+        rootLayout.setBackgroundColor(palette.appBackground)
+        topBarLayout.setBackgroundColor(palette.surfaceBackground)
+        titleText.setTextColor(palette.titleText)
+        statusLabel.setTextColor(palette.textPrimary)
+        statusChip.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * density
+            setColor(palette.appBackground)
+            setStroke((1 * density).toInt().coerceAtLeast(1), palette.surfaceBorder)
+        }
+        settingsButton.setTextColor(palette.primary)
+        settingsButton.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 10f * density
+            setColor(palette.selectedSurface)
+            setStroke((1 * density).toInt().coerceAtLeast(1), palette.surfaceBorder)
+        }
+        webView.setBackgroundColor(palette.appBackground)
+        window.statusBarColor = palette.surfaceBackground
+        window.navigationBarColor = palette.appBackground
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !isDark
+            isAppearanceLightNavigationBars = !isDark
+        }
+        updateConnectionIndicator()
     }
 
     override fun onStart() {
@@ -322,7 +377,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         } else {
             presentation.chipText
         }
-        (statusDot.background as? GradientDrawable)?.setColor(Color.parseColor(presentation.colorHex))
+        (statusDot.background as? GradientDrawable)?.setColor(
+            Color.parseColor(SemanticColors.connectionToneHex(presentation.tone, currentIsDark()))
+        )
         statusLabel.text = chipText
         statusChip.contentDescription = "Connection status: $chipText"
     }
@@ -341,26 +398,29 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0F1115"))
+            setBackgroundColor(currentPalette().appBackground)
         }
+        rootLayout = root
 
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#111318"))
+            setBackgroundColor(currentPalette().surfaceBackground)
             setPadding(pad, pad / 2, pad, pad / 2)
         }
+        topBarLayout = topBar
 
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        titleCol.addView(TextView(this).apply {
+        titleText = TextView(this).apply {
             text = getString(R.string.app_name)
             textSize = 18f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-        })
+            setTextColor(currentPalette().titleText)
+        }
+        titleCol.addView(titleText)
         val dotSize = (8 * density).toInt()
         statusChip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -369,13 +429,18 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = 999f * density
-                setColor(Color.parseColor("#1D222D"))
-                setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#2A3140"))
+                setColor(currentPalette().appBackground)
+                setStroke((1 * density).toInt().coerceAtLeast(1), currentPalette().surfaceBorder)
             }
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                ConnectionStatusDialog.show(this@MainActivity, currentConnectionPresentation())
+                ConnectionStatusDialog.show(
+                    this@MainActivity,
+                    currentConnectionPresentation(),
+                    currentPalette(),
+                    currentIsDark()
+                )
             }
         }
         statusDot = View(this).apply {
@@ -392,7 +457,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             textSize = 11f
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
-            setTextColor(Color.parseColor("#E5E7EB"))
+            setTextColor(currentPalette().textPrimary)
         }
         statusChip.addView(statusDot)
         statusChip.addView(statusLabel)
@@ -408,6 +473,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         settingsButton = Button(this).apply {
             text = lctx().getString(R.string.settings_title)
             textSize = 12f
+            isAllCaps = false
+            setPadding((14 * density).toInt(), (6 * density).toInt(), (14 * density).toInt(), (6 * density).toInt())
             setOnClickListener { openSettings() }
         }
         topBar.addView(settingsButton)
@@ -823,6 +890,14 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private fun pushStateToWebView() {
         if (!webViewReady) return
         webView.evaluateJavascript(SentinelBridge.setLocaleJavaScript(store.appLanguage), null)
+        webView.evaluateJavascript(
+            SentinelBridge.applyColorPaletteJavaScript(
+                theme = store.appTheme,
+                appearance = store.appearanceMode,
+                isDark = currentIsDark()
+            ),
+            null
+        )
         webView.evaluateJavascript(SentinelBridge.applyThemeJavaScript(store.themeId), null)
         webView.evaluateJavascript(SentinelBridge.setSwipeConfigJavaScript(store.swapSwipeDirection), null)
         webView.evaluateJavascript(SentinelBridge.setEventsJavaScript(currentDisplayEvents()), null)
@@ -1014,6 +1089,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 event = event,
                 isDemo = store.demoModeEnabled,
                 language = store.appLanguage,
+                palette = currentPalette(),
+                isDark = currentIsDark(),
                 onDecision = { decision -> handleDecision(event, decision) },
                 onExpired = { discardExpiredLocally(event.id, fallbackEvent = event, showToast = false) }
             )
@@ -1197,6 +1274,16 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     override fun onThemeChanged(theme: ThemeID) {
+        pushStateToWebView()
+    }
+
+    override fun onAppThemeChanged(theme: AppTheme) {
+        applyActiveTheme()
+        pushStateToWebView()
+    }
+
+    override fun onAppearanceModeChanged(mode: AppearanceMode) {
+        applyActiveTheme()
         pushStateToWebView()
     }
 

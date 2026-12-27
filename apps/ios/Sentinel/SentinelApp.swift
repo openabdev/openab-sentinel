@@ -2,12 +2,33 @@ import SwiftUI
 import UIKit
 
 enum SentinelShellPalette {
-    static let background = Color(red: 15/255, green: 17/255, blue: 21/255)
-    static let surface = Color(red: 22/255, green: 25/255, blue: 32/255)
-    static let uiBackground = UIColor(red: 15/255, green: 17/255, blue: 21/255, alpha: 1)
-    static let hairline = Color.white.opacity(0.08)
-    static let primaryText = Color.white.opacity(0.92)
-    static let secondaryText = Color.white.opacity(0.62)
+    static let defaultDark = AppTheme.defaultTheme.darkPalette
+    static let background = defaultDark.appBackground
+    static let surface = defaultDark.surfaceBackground
+    static let uiBackground = defaultDark.uiAppBackground
+    static let hairline = defaultDark.divider
+    static let primaryText = defaultDark.textPrimary
+    static let secondaryText = defaultDark.textSecondary
+}
+
+private struct SentinelPaletteKey: EnvironmentKey {
+    static let defaultValue: CanonicalPalette = AppTheme.defaultTheme.darkPalette
+}
+
+private struct SentinelIsDarkKey: EnvironmentKey {
+    static let defaultValue: Bool = true
+}
+
+extension EnvironmentValues {
+    var sentinelPalette: CanonicalPalette {
+        get { self[SentinelPaletteKey.self] }
+        set { self[SentinelPaletteKey.self] = newValue }
+    }
+
+    var sentinelIsDark: Bool {
+        get { self[SentinelIsDarkKey.self] }
+        set { self[SentinelIsDarkKey.self] = newValue }
+    }
 }
 
 /// Forwards UIKit APNs callbacks into `APNsServiceProtocol` without performing any
@@ -49,10 +70,10 @@ final class SentinelAppDelegate: NSObject, UIApplicationDelegate {
 struct SentinelApp: App {
     @UIApplicationDelegateAdaptor(SentinelAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var systemColorScheme
     @StateObject private var appState: AppState
 
     init() {
-        Self.configureDarkShellAppearance()
         let sharedKeyStore = DeviceKeyStore.defaultStore()
         let sharedPairingClient = PairingClient(keyStore: sharedKeyStore)
         let resolvedAppState: AppState
@@ -80,6 +101,14 @@ struct SentinelApp: App {
         appDelegate.apnsService = resolvedAppState.apnsService
     }
 
+    private var effectiveIsDark: Bool {
+        appState.appearanceMode.isDark(systemIsDark: systemColorScheme == .dark)
+    }
+
+    private var effectivePalette: CanonicalPalette {
+        appState.appTheme.palette(isDark: effectiveIsDark)
+    }
+
     var body: some Scene {
         WindowGroup {
             Group {
@@ -89,8 +118,23 @@ struct SentinelApp: App {
                     LoginView(appState: appState)
                 }
             }
-            .background(SentinelShellPalette.background.ignoresSafeArea())
-            .preferredColorScheme(.dark)
+            .environment(\.sentinelPalette, effectivePalette)
+            .environment(\.sentinelIsDark, effectiveIsDark)
+            .background(effectivePalette.appBackground.ignoresSafeArea())
+            .tint(effectivePalette.primary)
+            .preferredColorScheme(appState.appearanceMode.colorScheme)
+            .onAppear {
+                Self.configureShellAppearance(palette: effectivePalette, appearance: appState.appearanceMode)
+            }
+            .onChange(of: appState.appTheme) { _, _ in
+                Self.configureShellAppearance(palette: effectivePalette, appearance: appState.appearanceMode)
+            }
+            .onChange(of: appState.appearanceMode) { _, _ in
+                Self.configureShellAppearance(palette: effectivePalette, appearance: appState.appearanceMode)
+            }
+            .onChange(of: systemColorScheme) { _, _ in
+                Self.configureShellAppearance(palette: effectivePalette, appearance: appState.appearanceMode)
+            }
             .task {
                 appDelegate.apnsService = appState.apnsService
                 await appState.registerForPushIfNeeded()
@@ -101,23 +145,23 @@ struct SentinelApp: App {
         }
     }
 
-    private static func configureDarkShellAppearance() {
+    private static func configureShellAppearance(palette: CanonicalPalette, appearance: AppearanceMode) {
         let navAppearance = UINavigationBarAppearance()
         navAppearance.configureWithOpaqueBackground()
-        navAppearance.backgroundColor = SentinelShellPalette.uiBackground
+        navAppearance.backgroundColor = palette.uiSurfaceBackground
         navAppearance.shadowColor = .clear
         navAppearance.titleTextAttributes = [
-            .foregroundColor: UIColor.white.withAlphaComponent(0.92)
+            .foregroundColor: palette.uiTextPrimary
         ]
         navAppearance.largeTitleTextAttributes = [
-            .foregroundColor: UIColor.white.withAlphaComponent(0.92)
+            .foregroundColor: palette.uiTextPrimary
         ]
 
         let navBar = UINavigationBar.appearance()
         navBar.standardAppearance = navAppearance
         navBar.scrollEdgeAppearance = navAppearance
         navBar.compactAppearance = navAppearance
-        navBar.tintColor = UIColor.white.withAlphaComponent(0.92)
-        navBar.overrideUserInterfaceStyle = .dark
+        navBar.tintColor = palette.uiPrimary
+        navBar.overrideUserInterfaceStyle = appearance.uiUserInterfaceStyle
     }
 }
