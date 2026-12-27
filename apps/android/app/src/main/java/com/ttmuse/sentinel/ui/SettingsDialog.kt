@@ -2,8 +2,11 @@ package com.ttmuse.sentinel.ui
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
+import android.os.Build
 import android.view.View
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -280,6 +283,36 @@ internal class DemoControlsController(
 }
 
 object SettingsDialog {
+    internal fun contentInsetTypes(): Int =
+        WindowInsetsCompat.Type.systemBars() or
+            WindowInsetsCompat.Type.displayCutout() or
+            WindowInsetsCompat.Type.ime()
+
+    internal fun shouldRevealPairButton(imeBottom: Int, endpointInputFocused: Boolean): Boolean =
+        imeBottom > 0 && endpointInputFocused
+
+    /**
+     * Computes the exact bottom padding to apply to the Settings [ScrollView] so that
+     * neither the system navigation bar nor the IME overlaps the scrollable content,
+     * WITHOUT double-shrinking when the dialog window has already been resized above
+     * the keyboard (e.g. `SOFT_INPUT_ADJUST_RESIZE` on Android 16 / `targetSdk = 36`).
+     */
+    internal fun computeOverlapPaddingBottom(
+        viewBottomOnScreen: Int,
+        windowHeight: Int,
+        systemBottomInset: Int,
+        imeBottomInset: Int
+    ): Int {
+        val effectiveBottomInset = maxOf(systemBottomInset, imeBottomInset).coerceAtLeast(0)
+        val occludedTopOnScreen = windowHeight - effectiveBottomInset
+        return (viewBottomOnScreen - occludedTopOnScreen).coerceAtLeast(0)
+    }
+
+    internal fun computeOverlapPaddingTop(
+        viewTopOnScreen: Int,
+        systemTopInset: Int
+    ): Int = (systemTopInset - viewTopOnScreen).coerceAtLeast(0)
+
     interface Listener {
         fun onDemoModeChanged(enabled: Boolean)
         fun onDemoRateChanged(ratePerHour: Int) {}
@@ -481,20 +514,13 @@ object SettingsDialog {
         root.addView(endpointInput)
 
         val scroll = ScrollView(context).apply { addView(root) }
-        ViewCompat.setOnApplyWindowInsetsListener(scroll) { v, windowInsets ->
-            val insets = windowInsets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
-            )
-            v.setPadding(insets.left, insets.top, insets.right, insets.bottom)
-            windowInsets
-        }
         val dialog = AlertDialog.Builder(context)
             .setTitle("Settings")
             .setView(scroll)
             .setPositiveButton("Close", null)
             .create()
 
-        root.addView(Button(context).apply {
+        val pairButton = Button(context).apply {
             text = "Pair Endpoint"
             setOnClickListener {
                 val url = endpointInput.text.toString().trim()
@@ -503,7 +529,59 @@ object SettingsDialog {
                     listener.onPairEndpoint(url)
                 }
             }
-        })
+        }
+        root.addView(pairButton)
+
+        val scrollLocation = IntArray(2)
+        var lastInsets: WindowInsetsCompat? = null
+        var lastImeBottom = 0
+
+        fun currentWindowHeight(): Int {
+            val win = dialog.window
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && win != null) {
+                win.windowManager.currentWindowMetrics.bounds.height()
+            } else {
+                context.resources.displayMetrics.heightPixels
+            }
+        }
+
+        fun applyOverlapPadding(windowInsets: WindowInsetsCompat) {
+            val sysInsets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val imeBottom = windowInsets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            scroll.getLocationOnScreen(scrollLocation)
+            val topOnScreen = scrollLocation[1]
+            val bottomOnScreen = topOnScreen + scroll.height
+            val winHeight = currentWindowHeight()
+            val padTop = computeOverlapPaddingTop(topOnScreen, sysInsets.top)
+            val padBottom = computeOverlapPaddingBottom(
+                viewBottomOnScreen = bottomOnScreen,
+                windowHeight = winHeight,
+                systemBottomInset = sysInsets.bottom,
+                imeBottomInset = imeBottom
+            )
+            if (scroll.paddingTop != padTop || scroll.paddingBottom != padBottom) {
+                scroll.setPadding(0, padTop, 0, padBottom)
+            }
+            val imeJustOpened = imeBottom > 0 && lastImeBottom == 0
+            lastImeBottom = imeBottom
+            if (imeJustOpened && shouldRevealPairButton(imeBottom, endpointInput.hasFocus())) {
+                scroll.post {
+                    val rect = Rect(0, 0, pairButton.width, pairButton.height)
+                    pairButton.requestRectangleOnScreen(rect, false)
+                }
+            }
+        }
+
+        ViewCompat.setOnApplyWindowInsetsListener(scroll) { _, windowInsets ->
+            lastInsets = windowInsets
+            applyOverlapPadding(windowInsets)
+            windowInsets
+        }
+        scroll.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            lastInsets?.let { applyOverlapPadding(it) }
+        }
 
         root.addView(spacer(context, gap))
         root.addView(sectionTitle(context, "Keystore Diagnostics"))
@@ -577,6 +655,8 @@ object SettingsDialog {
         dialog.setOnDismissListener { onDismiss(handle) }
         dialog.show()
         dialog.window?.let { win ->
+            @Suppress("DEPRECATION")
+            win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             WindowInsetsControllerCompat(win, win.decorView).apply {
                 isAppearanceLightStatusBars = false
                 isAppearanceLightNavigationBars = false
