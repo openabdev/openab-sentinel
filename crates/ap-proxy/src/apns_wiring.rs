@@ -544,6 +544,21 @@ fn emit_enforce_reject(
     }
 }
 
+/// Write an APNs enforce audit record to `sink`, returning the cumulative `AuditSink::failures()`
+/// count when the write fails so callers can surface failures instead of dropping them silently.
+pub(crate) fn write_apns_audit_line(
+    sink: &crate::audit_sink::AuditSink,
+    line: &str,
+) -> Option<u64> {
+    sink.try_write_line(line).err().map(|_| sink.failures())
+}
+
+/// Rate-limit stderr warnings for repeated audit write failures: report immediately on the first
+/// failure and then every 100 failures so operators see persistent breakage without flooding.
+pub(crate) fn should_warn_audit_failure(total_failures: u64) -> bool {
+    total_failures == 1 || (total_failures > 0 && total_failures % 100 == 0)
+}
+
 /// Map a `verify_whois_enforce` error message to a bounded, secret-free `snake_case` reason
 /// category (normalizing the kebab-case strings from `oab_tailnet_identity::binding_decision`).
 ///
@@ -4812,5 +4827,37 @@ paths = ["/api/"]
                 "reason must be snake_case: {actual}"
             );
         }
+    }
+
+    #[test]
+    fn apns_audit_write_failure_surfaces_cumulative_counter() {
+        struct FailingWriter;
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "audit pipe closed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let ok_sink = crate::audit_sink::AuditSink::new(Box::new(std::io::sink()));
+        assert_eq!(super::write_apns_audit_line(&ok_sink, "{}"), None);
+        assert_eq!(ok_sink.failures(), 0);
+
+        let fail_sink = crate::audit_sink::AuditSink::new(Box::new(FailingWriter));
+        assert_eq!(super::write_apns_audit_line(&fail_sink, "{}"), Some(1));
+        assert_eq!(super::write_apns_audit_line(&fail_sink, "{}"), Some(2));
+        assert_eq!(fail_sink.failures(), 2);
+
+        assert!(super::should_warn_audit_failure(1));
+        assert!(!super::should_warn_audit_failure(2));
+        assert!(!super::should_warn_audit_failure(99));
+        assert!(super::should_warn_audit_failure(100));
+        assert!(!super::should_warn_audit_failure(101));
+        assert!(super::should_warn_audit_failure(200));
     }
 }
