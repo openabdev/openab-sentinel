@@ -198,3 +198,28 @@
 "banner_decision_recorded" = "已記錄「%@」%@（%@ · %@）";
 "decision_approve_short" = "准";
 "decision_deny_short" = "駁";
+
+/* Auth Method Labels */
+"auth_method_fallback" = "無生物辨識（模擬／測試 fallback）";
+"auth_method_policy_bypass" = "免驗證（依使用者政策）";
+"auth_method_reject_bypass" = "免驗證（駁回操作）";
+
+/* Passkey Status & Errors */
+"passkey_endpoint_required" = "請先設定 Sentinel endpoint";
+"passkey_registered" = "Passkey 已註冊，可透過 Face ID 取得短效 Feed Session。";
+"passkey_register_failed" = "Passkey 註冊失敗：%@";
+"passkey_auth_success" = "已透過 Passkey 驗證機主在場（短效 Session 已啟用）";
+"passkey_auth_failed" = "Passkey 驗證失敗：%@";
+"passkey_err_not_paired" = "裝置尚未配對，請先完成裝置配對後再註冊 Passkey。";
+"passkey_err_invalid_endpoint" = "無效的 Sentinel endpoint：%@";
+"passkey_err_canceled" = "已取消 Passkey 驗證。";
+"passkey_err_credential_lost" = "Passkey 憑證遺失或已失效（%@），請重新配對裝置（不會自動重建金鑰）。";
+"passkey_err_session_expired" = "Feed Session 已過期，請重新以 Passkey + Face ID 驗證。";
+"passkey_err_session_required" = "需要 Passkey Session 才能連線事件 Feed。";
+"passkey_err_counter_regression" = "偵測到 Passkey 簽章計數器回退，伺服器已拒絕。";
+"passkey_err_rp_id_mismatch" = "Relying Party ID 不符：%@";
+"passkey_err_rate_limited" = "Passkey 請求過於頻繁，請稍後再試。";
+"passkey_err_redirect_rejected" = "拒絕 HTTP 重新導向（%d）。";
+"passkey_err_transport" = "Passkey 網路請求失敗：%@";
+"passkey_err_invalid_response" = "Passkey 回應格式無效：%@";
+"passkey_err_auth_failed" = "Passkey 系統驗證失敗：%@";

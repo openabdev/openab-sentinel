@@ -96,6 +96,8 @@
     <string name="toast_demo_approved">DEMO：已核准（僅本機）</string>
     <string name="toast_demo_denied">DEMO：已駁回（僅本機）</string>
     <string name="toast_not_paired">尚未配對任何 Gate 端點。</string>
+    <string name="toast_decision_approve">核准</string>
+    <string name="toast_decision_deny">駁回</string>
     <string name="toast_decision_submitted">已送出：%1$s</string>
     <string name="toast_submit_failed">送出失敗：%1$s</string>
     <string name="toast_biometric_updated">生物辨識政策：%1$s</string>

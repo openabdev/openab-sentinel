@@ -96,6 +96,8 @@
     <string name="toast_demo_approved">DEMO: Approved (local only)</string>
     <string name="toast_demo_denied">DEMO: Denied (local only)</string>
     <string name="toast_not_paired">Not paired with any gate endpoint.</string>
+    <string name="toast_decision_approve">Approve</string>
+    <string name="toast_decision_deny">Deny</string>
     <string name="toast_decision_submitted">%1$s submitted</string>
     <string name="toast_submit_failed">Submit failed: %1$s</string>
     <string name="toast_biometric_updated">Biometric policy: %1$s</string>

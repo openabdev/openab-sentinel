@@ -189,9 +189,15 @@ final class LocalAuthSigningService: SigningServiceProtocol {
         )
     }
 
-    static let fallbackAuthMethodLabel = "無生物辨識（模擬／測試 fallback）"
-    static let policyBypassAuthMethodLabel = "免驗證（依使用者政策）"
-    static let rejectBypassAuthMethodLabel = "免驗證（駁回操作）"
+    static var fallbackAuthMethodLabel: String {
+        L10n.t("auth_method_fallback", .default)
+    }
+    static var policyBypassAuthMethodLabel: String {
+        L10n.t("auth_method_policy_bypass", .default)
+    }
+    static var rejectBypassAuthMethodLabel: String {
+        L10n.t("auth_method_reject_bypass", .default)
+    }
 
     func authenticateOwnerPresenceWithVerification(reason: String) async throws -> (method: String, verified: Bool, isFallback: Bool) {
         if let override = biometricsAvailabilityOverride {

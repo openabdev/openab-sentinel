@@ -15,8 +15,35 @@ import java.util.Locale
 /**
  * Deterministic locale resolver for immediate, restart-free switching between
  * Traditional Chinese (`zh-Hant`, default) and English (`en`).
+ *
+ * String-table governance (B2 F1): Android and iOS intentionally maintain separate
+ * platform-native string tables (`values/strings.xml` + `values-zh-rTW/strings.xml`
+ * on Android; `en.lproj` + `zh-Hant.lproj` `Localizable.strings` on iOS). Per-platform
+ * key parity tests are the gate keeping both languages complete.
+ *
+ * Missing-key fallback policy (B2 F2, aligned with iOS `L10n`):
+ * selected locale -> `en` (`values/strings.xml`) -> raw key name (+ debug `assert`).
  */
 object AppLocalizer {
+    /**
+     * Resolves a key from a locale-keyed map using the shared fallback policy:
+     * selected locale -> `en` -> raw key string (+ debug assert).
+     * Pure Kotlin so JVM unit tests verify exact fallback behavior deterministically.
+     */
+    internal fun resolveWithFallback(
+        key: String,
+        selected: Map<String, String>,
+        english: Map<String, String>,
+        onMissingDebug: (String) -> Unit = { missing -> assert(false) { "Missing localized string key: $missing" } }
+    ): String {
+        val primary = selected[key]
+        if (!primary.isNullOrEmpty()) return primary
+        val fallback = english[key]
+        if (!fallback.isNullOrEmpty()) return fallback
+        onMissingDebug(key)
+        return key
+    }
+
     fun contextFor(base: Context, language: AppLanguage): Context {
         val locale = when (language) {
             AppLanguage.ZH_HANT -> Locale.TRADITIONAL_CHINESE

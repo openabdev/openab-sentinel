@@ -39,33 +39,69 @@ enum AppLanguage: String, Codable, Equatable, CaseIterable, Identifiable {
 
 /// Deterministic bundle-backed localization lookup so switching language updates
 /// all SwiftUI views and status banners immediately without requiring an app restart.
+///
+/// String-table governance (B2 F1): Android and iOS intentionally maintain separate
+/// platform-native string tables (`values/strings.xml` + `values-zh-rTW/strings.xml`
+/// on Android; `en.lproj` + `zh-Hant.lproj` `Localizable.strings` on iOS). Per-platform
+/// key parity tests are the gate keeping both languages complete.
+///
+/// Missing-key fallback policy (B2 F2, aligned with Android `AppLocalizer`):
+/// selected locale -> `en` -> raw key string (+ `#if DEBUG` `assertionFailure`).
 enum L10n {
+    private static let sentinel = "__SENTINEL_MISSING_KEY__"
+
     private static func bundle(for language: AppLanguage) -> Bundle {
         if let path = Bundle.main.path(forResource: language.rawValue, ofType: "lproj"),
-           let bundle = Bundle(path: path) {
-            return bundle
-        }
-        if language == .zhHant,
-           let path = Bundle.main.path(forResource: "zh-Hant", ofType: "lproj"),
            let bundle = Bundle(path: path) {
             return bundle
         }
         return .main
     }
 
-    static func t(_ key: String, _ language: AppLanguage) -> String {
+    static func t(
+        _ key: String,
+        _ language: AppLanguage,
+        assertOnMissing: Bool = true
+    ) -> String {
         let targetBundle = bundle(for: language)
-        let localized = targetBundle.localizedString(forKey: key, value: nil, table: nil)
-        if localized != key {
+        let localized = targetBundle.localizedString(forKey: key, value: sentinel, table: nil)
+        if localized != sentinel && !localized.isEmpty {
             return localized
         }
-        // Fallback to English bundle if a key is missing in the selected bundle.
         if language != .en,
            let enPath = Bundle.main.path(forResource: "en", ofType: "lproj"),
            let enBundle = Bundle(path: enPath) {
-            return enBundle.localizedString(forKey: key, value: key, table: nil)
+            let fallback = enBundle.localizedString(forKey: key, value: sentinel, table: nil)
+            if fallback != sentinel && !fallback.isEmpty {
+                return fallback
+            }
         }
-        return localized
+        if assertOnMissing {
+            #if DEBUG
+            assertionFailure("Missing localized string key: \(key)")
+            #endif
+        }
+        return key
+    }
+
+    /// Maps stored auth-method labels into the currently selected UI language.
+    static func authMethodLabel(_ raw: String, _ language: AppLanguage) -> String {
+        switch raw {
+        case LocalAuthSigningService.fallbackAuthMethodLabel,
+             t("auth_method_fallback", .zhHant),
+             t("auth_method_fallback", .en):
+            return t("auth_method_fallback", language)
+        case LocalAuthSigningService.policyBypassAuthMethodLabel,
+             t("auth_method_policy_bypass", .zhHant),
+             t("auth_method_policy_bypass", .en):
+            return t("auth_method_policy_bypass", language)
+        case LocalAuthSigningService.rejectBypassAuthMethodLabel,
+             t("auth_method_reject_bypass", .zhHant),
+             t("auth_method_reject_bypass", .en):
+            return t("auth_method_reject_bypass", language)
+        default:
+            return raw
+        }
     }
 
     static func f(_ key: String, _ language: AppLanguage, _ args: CVarArg...) -> String {

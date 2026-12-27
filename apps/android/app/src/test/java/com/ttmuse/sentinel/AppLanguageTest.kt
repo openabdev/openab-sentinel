@@ -4,7 +4,9 @@ import com.ttmuse.sentinel.bridge.SentinelBridge
 import com.ttmuse.sentinel.model.AppLanguage
 import com.ttmuse.sentinel.store.InMemoryPreferencesStore
 import com.ttmuse.sentinel.store.ProfileStore
+import com.ttmuse.sentinel.ui.AppLocalizer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -72,6 +74,41 @@ class AppLanguageTest {
         assertEquals("此請求已過期", zhMap["detail_expired_banner"])
         assertEquals("No reason provided", enMap["detail_reason_missing"])
         assertEquals("未提供理由", zhMap["detail_reason_missing"])
+        assertEquals("Approve", enMap["toast_decision_approve"])
+        assertEquals("核准", zhMap["toast_decision_approve"])
+        assertEquals("Deny", enMap["toast_decision_deny"])
+        assertEquals("駁回", zhMap["toast_decision_deny"])
+    }
+
+    @Test
+    fun missingKeyFallbackFollowsSelectedThenEnglishThenRawKeyWithDebugAssert() {
+        val selected = mapOf("k_zh" to "中文")
+        val english = mapOf("k_zh" to "EN", "k_en_only" to "Fallback EN")
+        val asserted = mutableListOf<String>()
+
+        assertEquals(
+            "中文",
+            AppLocalizer.resolveWithFallback("k_zh", selected, english) { asserted.add(it) }
+        )
+        assertEquals(
+            "Fallback EN",
+            AppLocalizer.resolveWithFallback("k_en_only", selected, english) { asserted.add(it) }
+        )
+        assertTrue(asserted.isEmpty())
+
+        assertEquals(
+            "k_missing",
+            AppLocalizer.resolveWithFallback("k_missing", selected, english) { asserted.add(it) }
+        )
+        assertEquals(listOf("k_missing"), asserted)
+    }
+
+    @Test
+    fun htmlSetLocaleUsesStrictTrimmedEquality() {
+        val html = File("src/main/assets/placeholder-card.html").readText()
+        assertFalse("must not use startsWith('en')", html.contains(".startsWith('en')"))
+        assertTrue(html.contains(".trim().toLowerCase()"))
+        assertTrue(html.contains("normalized === 'en' ? 'en' : 'zh-Hant'"))
     }
 
     private fun loadStringXml(relativePath: String): Map<String, String> {

@@ -1146,13 +1146,14 @@ final class AppState: ObservableObject {
 
     func registerPasskey() async {
         guard let deviceId = activePairedDeviceId else {
-            passkeyState = .failed(PasskeyError.notPaired.localizedDescription)
-            setStatusBanner(PasskeyError.notPaired.localizedDescription, isError: true)
+            let msg = PasskeyError.notPaired.localizedDescription(for: appLanguage)
+            passkeyState = .failed(msg)
+            setStatusBanner(msg, isError: true)
             return
         }
         let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            let msg = PasskeyError.invalidEndpoint("請先設定 Sentinel endpoint").localizedDescription
+            let msg = PasskeyError.invalidEndpoint(L10n.t("passkey_endpoint_required", appLanguage)).localizedDescription(for: appLanguage)
             passkeyState = .failed(msg)
             setStatusBanner(msg, isError: true)
             return
@@ -1161,26 +1162,26 @@ final class AppState: ObservableObject {
             let record = try await passkeyClient.registerPasskey(endpoint: trimmed, deviceId: deviceId)
             passkeyState = .ready(credentialId: record.credentialId)
             identityStatus.ownerPresencePasskeyEnrolled = true
-            setStatusBanner("Passkey 已註冊，可透過 Face ID 取得短效 Feed Session。", isError: false)
+            setStatusBanner(L10n.t("passkey_registered", appLanguage), isError: false)
         } catch let error as PasskeyError {
             handlePasskeyError(error)
         } catch {
             let msg = error.localizedDescription
             passkeyState = .failed(msg)
-            setStatusBanner("Passkey 註冊失敗：\(msg)", isError: true)
+            setStatusBanner(L10n.f("passkey_register_failed", appLanguage, msg), isError: true)
         }
     }
 
     func authenticateWithPasskey() async {
         guard let deviceId = activePairedDeviceId else {
-            let msg = PasskeyError.notPaired.localizedDescription
+            let msg = PasskeyError.notPaired.localizedDescription(for: appLanguage)
             passkeyState = .failed(msg)
             setStatusBanner(msg, isError: true)
             return
         }
         let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            let msg = PasskeyError.invalidEndpoint("請先設定 Sentinel endpoint").localizedDescription
+            let msg = PasskeyError.invalidEndpoint(L10n.t("passkey_endpoint_required", appLanguage)).localizedDescription(for: appLanguage)
             passkeyState = .failed(msg)
             setStatusBanner(msg, isError: true)
             return
@@ -1194,13 +1195,13 @@ final class AppState: ObservableObject {
             lastAuthMethod = "Passkey + Face ID"
             isAuthenticated = true
             bootstrapForegroundFeedIfNeeded()
-            setStatusBanner("已透過 Passkey 驗證機主在場（短效 Session 已啟用）", isError: false)
+            setStatusBanner(L10n.t("passkey_auth_success", appLanguage), isError: false)
         } catch let error as PasskeyError {
             handlePasskeyError(error)
         } catch {
             let msg = error.localizedDescription
             passkeyState = .failed(msg)
-            setStatusBanner("Passkey 驗證失敗：\(msg)", isError: true)
+            setStatusBanner(L10n.f("passkey_auth_failed", appLanguage, msg), isError: true)
         }
     }
 
@@ -1210,7 +1211,7 @@ final class AppState: ObservableObject {
         passkeySession = nil
         passkeyState = .expired
         isAuthenticated = false
-        setStatusBanner(PasskeyError.sessionExpired.localizedDescription, isError: true)
+        setStatusBanner(PasskeyError.sessionExpired.localizedDescription(for: appLanguage), isError: true)
     }
 
     func handlePasskeyCredentialLost(_ reason: String) {
@@ -1221,7 +1222,7 @@ final class AppState: ObservableObject {
         identityStatus.ownerPresencePasskeyEnrolled = false
         passkeyState = .credentialLost(reason)
         isAuthenticated = false
-        setStatusBanner(PasskeyError.credentialLost(reason).localizedDescription, isError: true)
+        setStatusBanner(PasskeyError.credentialLost(reason).localizedDescription(for: appLanguage), isError: true)
     }
 
     func clearPasskeyState() {
@@ -1240,7 +1241,7 @@ final class AppState: ObservableObject {
         case .sessionExpired:
             handleFeedSessionExpired()
         default:
-            let msg = error.localizedDescription
+            let msg = error.localizedDescription(for: appLanguage)
             passkeyState = .failed(msg)
             setStatusBanner(msg, isError: true)
         }
@@ -1333,7 +1334,7 @@ final class AppState: ObservableObject {
         cardRenderRevision &+= 1
         ensureExpiryTicker()
         if showBanner {
-            setStatusBanner(GateEvent.expiredMessage, isError: true)
+            setStatusBanner(L10n.t("detail_expired_banner", appLanguage), isError: true)
         }
     }
 
@@ -1724,7 +1725,7 @@ final class AppState: ObservableObject {
         // Never synthesize an actionable placeholder card for missing or retired event IDs (#220).
         // Matches Android MainActivity.onOpenEvent: do not present an actionable sheet.
         selectedEventForDetail = nil
-        setStatusBanner(GateEvent.expiredMessage, isError: true)
+        setStatusBanner(L10n.t("detail_expired_banner", appLanguage), isError: true)
     }
 
     func clearHistory() {

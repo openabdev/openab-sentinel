@@ -770,6 +770,7 @@ object SettingsDialog {
         )
         lateinit var handle: Handle
 
+        val demoUnpairMessage = lctx.getString(R.string.toast_demo_unpair_blocked)
         val renderProfileState: (SettingsProfileUiState) -> Unit = { state ->
             profilesContainer.removeAllViews()
             if (state.isEmpty) {
@@ -786,7 +787,9 @@ object SettingsDialog {
                         ""
                     }
                     val unpairing = state.isUnpairing(p.endpoint)
-                    val rowError = state.errorFor(p.endpoint)
+                    val rowError = state.errorFor(p.endpoint)?.let { raw ->
+                        if (raw == UnpairCoordinator.DEMO_MODE_UNPAIR_MESSAGE) demoUnpairMessage else raw
+                    }
                     val noneLabel = lctx.getString(R.string.settings_meta_none)
                     profilesContainer.addView(TextView(context).apply {
                         text = "${p.endpoint}$activeMark\n" + lctx.getString(

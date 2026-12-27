@@ -1106,7 +1106,8 @@
       render();
     },
     setLocale(locale) {
-      state.locale = String(locale || '').toLowerCase().startsWith('en') ? 'en' : 'zh-Hant';
+      const normalized = String(locale ?? '').trim().toLowerCase();
+      state.locale = normalized === 'en' ? 'en' : 'zh-Hant';
       render();
     }
   };

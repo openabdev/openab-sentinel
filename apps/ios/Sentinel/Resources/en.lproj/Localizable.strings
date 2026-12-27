@@ -198,3 +198,28 @@
 "banner_decision_recorded" = "Recorded \"%@\" %@ (%@ · %@)";
 "decision_approve_short" = "Approve";
 "decision_deny_short" = "Deny";
+
+/* Auth Method Labels */
+"auth_method_fallback" = "No biometrics (simulated/test fallback)";
+"auth_method_policy_bypass" = "No auth (per user policy)";
+"auth_method_reject_bypass" = "No auth (deny action)";
+
+/* Passkey Status & Errors */
+"passkey_endpoint_required" = "Please configure a Sentinel endpoint first";
+"passkey_registered" = "Passkey registered. Use Face ID to obtain a short-lived Feed session.";
+"passkey_register_failed" = "Passkey registration failed: %@";
+"passkey_auth_success" = "Owner presence verified via Passkey (short-lived session active)";
+"passkey_auth_failed" = "Passkey verification failed: %@";
+"passkey_err_not_paired" = "Device is not paired yet. Complete device pairing before registering a Passkey.";
+"passkey_err_invalid_endpoint" = "Invalid Sentinel endpoint: %@";
+"passkey_err_canceled" = "Passkey verification canceled.";
+"passkey_err_credential_lost" = "Passkey credential lost or invalid (%@). Re-pair device (keys are never silently regenerated).";
+"passkey_err_session_expired" = "Feed session expired. Re-verify with Passkey + Face ID.";
+"passkey_err_session_required" = "A Passkey session is required to connect to the event feed.";
+"passkey_err_counter_regression" = "Passkey signature counter regression detected; server rejected the request.";
+"passkey_err_rp_id_mismatch" = "Relying Party ID mismatch: %@";
+"passkey_err_rate_limited" = "Too many Passkey requests. Please try again later.";
+"passkey_err_redirect_rejected" = "HTTP redirect rejected (%d).";
+"passkey_err_transport" = "Passkey network request failed: %@";
+"passkey_err_invalid_response" = "Invalid Passkey response format: %@";
+"passkey_err_auth_failed" = "Passkey system authentication failed: %@";

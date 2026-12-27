@@ -69,7 +69,7 @@ struct DecisionHistoryView: View {
                                     .font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
                             }
-                            Text(L10n.f("history_auth_method", appState.appLanguage, item.authMethodLabel))
+                            Text(L10n.f("history_auth_method", appState.appLanguage, L10n.authMethodLabel(item.authMethodLabel, appState.appLanguage)))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Text(L10n.f("history_time", appState.appLanguage, Self.dateFormatter.string(from: item.signedAt)))

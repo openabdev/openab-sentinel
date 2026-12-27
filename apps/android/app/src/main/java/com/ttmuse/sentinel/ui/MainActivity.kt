@@ -1106,9 +1106,16 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 liveFeedState.removeEvent(event.id)
                 ApprovalNotifier.cancelNotification(this@MainActivity, event.id)
                 pushStateToWebView()
+                val decisionLabel = lctx().getString(
+                    if (decision == DecisionKind.APPROVE) {
+                        R.string.toast_decision_approve
+                    } else {
+                        R.string.toast_decision_deny
+                    }
+                )
                 Toast.makeText(
                     this@MainActivity,
-                    lctx().getString(R.string.toast_decision_submitted, decision.wireValue.uppercase()),
+                    lctx().getString(R.string.toast_decision_submitted, decisionLabel),
                     Toast.LENGTH_SHORT
                 ).show()
             } catch (e: KeyStoreError) {

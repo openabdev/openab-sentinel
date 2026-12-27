@@ -76,4 +76,53 @@ final class AppLanguageTests: XCTestCase {
         XCTAssertTrue(SentinelBridge.setLocaleJavaScript(language: .zhHant).contains("setLocale(\"zh-Hant\")"))
         XCTAssertTrue(SentinelBridge.setLocaleJavaScript(language: .en).contains("setLocale(\"en\")"))
     }
+
+    func testLocalizedPasskeyAndAuthMethodLabels() {
+        XCTAssertEqual(
+            PasskeyError.notPaired.localizedDescription(for: .en),
+            L10n.t("passkey_err_not_paired", .en)
+        )
+        XCTAssertEqual(
+            PasskeyError.notPaired.localizedDescription(for: .zhHant),
+            L10n.t("passkey_err_not_paired", .zhHant)
+        )
+        XCTAssertNotEqual(
+            PasskeyError.sessionExpired.localizedDescription(for: .en),
+            PasskeyError.sessionExpired.localizedDescription(for: .zhHant)
+        )
+
+        XCTAssertEqual(
+            L10n.authMethodLabel(LocalAuthSigningService.fallbackAuthMethodLabel, .en),
+            L10n.t("auth_method_fallback", .en)
+        )
+        XCTAssertEqual(
+            L10n.authMethodLabel(LocalAuthSigningService.policyBypassAuthMethodLabel, .zhHant),
+            L10n.t("auth_method_policy_bypass", .zhHant)
+        )
+        XCTAssertEqual(
+            L10n.authMethodLabel(LocalAuthSigningService.rejectBypassAuthMethodLabel, .en),
+            L10n.t("auth_method_reject_bypass", .en)
+        )
+    }
+
+    func testMissingKeyFallsBackToRawKeyWithoutCrashingWhenAssertDisabled() {
+        XCTAssertEqual(L10n.t("nonexistent_key_xyz", .zhHant, assertOnMissing: false), "nonexistent_key_xyz")
+        XCTAssertEqual(L10n.t("nonexistent_key_xyz", .en, assertOnMissing: false), "nonexistent_key_xyz")
+    }
+
+    func testLocalizableStringsKeyParityBetweenZhHantAndEn() throws {
+        let zhURL = try XCTUnwrap(Bundle.main.url(forResource: "Localizable", withExtension: "strings", subdirectory: nil, localization: "zh-Hant"))
+        let enURL = try XCTUnwrap(Bundle.main.url(forResource: "Localizable", withExtension: "strings", subdirectory: nil, localization: "en"))
+        let zhDict = try XCTUnwrap(NSDictionary(contentsOf: zhURL) as? [String: String])
+        let enDict = try XCTUnwrap(NSDictionary(contentsOf: enURL) as? [String: String])
+        XCTAssertEqual(Set(zhDict.keys), Set(enDict.keys), "zh-Hant and en Localizable.strings must have exact key parity")
+    }
+
+    func testHtmlSetLocaleUsesStrictNormalization() throws {
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "placeholder-card", withExtension: "html"))
+        let html = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertFalse(html.contains(".startsWith('en')"), "setLocale must not prefix-match 'en'")
+        XCTAssertTrue(html.contains(".trim().toLowerCase()"))
+        XCTAssertTrue(html.contains("normalized === 'en' ? 'en' : 'zh-Hant'"))
+    }
 }
