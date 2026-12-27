@@ -1396,6 +1396,7 @@ final class AppState: ObservableObject {
 
     func handlePairingRejected(detail: String) {
         disconnectEventFeed()
+        let existingKeyId = keyStore.peekExistingKeyInfo()?.keyID ?? activePairedDeviceId ?? "unknown"
         // Clear stale pairing credentials while preserving `endpoint` so the user can
         // immediately re-pair with one tap without re-entering the URL.
         clearPairingRecord()
@@ -1410,10 +1411,21 @@ final class AppState: ObservableObject {
         }
         identityStatus.deviceLayerEnrolledKey = false
         identityStatus.deviceLayerTailnetConnected = false
-        pairingState = .unpaired
         isAuthenticated = false
         wsDisconnectDetail = detail
-        setStatusBanner("配對已失效（HTTP 403），請點擊「重新配對」。", isError: true)
+
+        // Delete the dead local device key so the real `PairingClient.pair(...)` one-tap
+        // re-pair path does not fail with `keyAlreadyEnrolled`. If deletion fails, surface
+        // explicit recoverable cleanup state instead of swallowing the error.
+        do {
+            try keyStore.deleteKey()
+            pairingState = .unpaired
+            setStatusBanner("配對已失效（HTTP 403），請點擊「重新配對」。", isError: true)
+        } catch {
+            let reason = "配對已失效（HTTP 403），但本機金鑰清除失敗：\(error.localizedDescription)。請先清除本機金鑰後再重新配對。"
+            pairingState = .pendingLocalCleanup(keyId: existingKeyId, reason: reason)
+            setStatusBanner(reason, isError: true)
+        }
     }
 
     func handlePasskeyCredentialLost(_ reason: String) {

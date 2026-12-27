@@ -1637,7 +1637,8 @@ async fn ws_handshake_recognizes_persisted_device_after_restart_and_rejects_unkn
     alice_task.abort();
 
     // 2. Unknown peer gets HTTP 403 on WebSocket handshake.
-    let (unknown_addr, unknown_task) = spawn_with_peer(reopened.clone(), "stranger@example.com").await;
+    let (unknown_addr, unknown_task) =
+        spawn_with_peer(reopened.clone(), "stranger@example.com").await;
     let unknown_url = format!("ws://{unknown_addr}/api/v1/events/stream?since=0");
     let err = connect_async(&unknown_url)
         .await
@@ -1664,4 +1665,178 @@ async fn ws_handshake_recognizes_persisted_device_after_restart_and_rejects_unkn
         other => panic!("expected HTTP 403 handshake rejection, got: {other:?}"),
     }
     revoked_task.abort();
+}
+
+#[tokio::test]
+async fn passkey_ws_requires_fresh_session_after_restart_no_downgrade() {
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Error as WsError;
+
+    let tmp = TempDir::new("passkey-ws-restart");
+    let store_path = tmp.path.join("devices.json");
+    let dev_key = TestKey::generate();
+    let passkey = TestKey::generate();
+    let passkey_x963: [u8; 65] = passkey.pair.public_key().as_ref().try_into().unwrap();
+    let cred_id_raw = b"test-ws-passkey-cred-1";
+    let cred_id_b64 = URL_SAFE_NO_PAD.encode(cred_id_raw);
+    let origin = format!("https://{RP_ID}");
+    let now = OffsetDateTime::now_utc();
+
+    let passkey_config = || {
+        let mut cfg = gate_config();
+        cfg.require_passkey_session = true;
+        cfg
+    };
+
+    let make_assertion = |store: &GateStore, sign_count: u32| {
+        let auth_opts = store
+            .issue_passkey_auth_options(DEVICE_ID, ALICE, now)
+            .expect("auth options");
+        let (client_data_b64, client_data_raw) =
+            build_client_data_b64("webauthn.get", &auth_opts.challenge, &origin);
+        let mut auth_data = Vec::with_capacity(37);
+        auth_data.extend_from_slice(&rp_id_sha256(RP_ID));
+        auth_data.push(0x05); // UP | UV
+        auth_data.extend_from_slice(&sign_count.to_be_bytes());
+        let cd_hash = digest(&SHA256, &client_data_raw);
+        let mut sig_msg = Vec::with_capacity(auth_data.len() + 32);
+        sig_msg.extend_from_slice(&auth_data);
+        sig_msg.extend_from_slice(cd_hash.as_ref());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(passkey.pair.sign(&passkey.rng, &sig_msg).unwrap());
+        PasskeyAuthCompleteRequest {
+            device_id: DEVICE_ID.to_string(),
+            challenge: auth_opts.challenge,
+            credential_id: cred_id_b64.clone(),
+            client_data_json_b64: client_data_b64,
+            authenticator_data_b64: URL_SAFE_NO_PAD.encode(&auth_data),
+            signature_b64: sig_b64,
+        }
+    };
+
+    async fn spawn_with_peer(
+        store: GateStore,
+        peer_id: &str,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let peer = PeerIdentity::new(peer_id.to_string(), None);
+        let app = build_router(store).layer(Extension(peer));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, task)
+    }
+
+    let ws_request = |url: &str, bearer: Option<&str>| {
+        let mut req = url.into_client_request().expect("ws request");
+        if let Some(tok) = bearer {
+            req.headers_mut().insert(
+                "Authorization",
+                format!("Bearer {tok}").parse().expect("auth header"),
+            );
+        }
+        req
+    };
+
+    // Process 1: enroll, register passkey, authenticate to get pre-restart bearer session.
+    let pre_restart_token = {
+        let store = GateStore::open(passkey_config(), &store_path).expect("open store");
+        enroll(
+            &store,
+            &dev_key,
+            EnrollParams {
+                tailnet_id: ALICE,
+                device_id: DEVICE_ID,
+                key_id: KEY_ID,
+                apns_token: None,
+                apns_env: None,
+                fcm_token: None,
+            },
+            now,
+        );
+        let reg_opts = store
+            .issue_passkey_register_options(DEVICE_ID, ALICE, now)
+            .expect("reg options");
+        let (client_data_b64, _) =
+            build_client_data_b64("webauthn.create", &reg_opts.challenge, &origin);
+        let att_b64 = build_attestation_object_b64(RP_ID, 1, cred_id_raw, &passkey_x963);
+        let att_bytes = URL_SAFE_NO_PAD.decode(&att_b64).unwrap();
+        let att_sha = sha256_hex(&att_bytes);
+        let pop_preimage = canonical_passkey_register_preimage(
+            RP_ID,
+            ALICE,
+            DEVICE_ID,
+            KEY_ID,
+            &reg_opts.challenge,
+            &att_sha,
+        )
+        .unwrap();
+        let reg_req = PasskeyRegisterCompleteRequest {
+            device_id: DEVICE_ID.to_string(),
+            key_id: KEY_ID.to_string(),
+            challenge: reg_opts.challenge,
+            client_data_json_b64: client_data_b64,
+            attestation_object_b64: att_b64,
+            device_signature_der_b64: dev_key.sign_der_b64(pop_preimage.as_bytes()),
+        };
+        store
+            .complete_passkey_registration(&reg_req, ALICE, now)
+            .expect("complete passkey registration");
+
+        let auth_req = make_assertion(&store, 2);
+        let session = store
+            .complete_passkey_auth(&auth_req, ALICE, now)
+            .expect("pre-restart passkey auth");
+
+        // Confirm pre-restart WS connects with session bearer.
+        let (addr, task) = spawn_with_peer(store, ALICE).await;
+        let url = format!("ws://{addr}/api/v1/events/stream?since=0");
+        let (mut ws, resp) = connect_async(ws_request(&url, Some(&session.session_token)))
+            .await
+            .expect("pre-restart ws must succeed");
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let _ = ws.close(None).await;
+        task.abort();
+
+        session.session_token
+    };
+
+    // Process 2: reopen from disk (simulated restart).
+    let reopened = GateStore::open(passkey_config(), &store_path).expect("reopen store");
+    let (addr, task) = spawn_with_peer(reopened.clone(), ALICE).await;
+    let url = format!("ws://{addr}/api/v1/events/stream?since=0");
+
+    // 1. Pre-restart bearer token must be rejected with HTTP 401 (invalid_session).
+    let err = connect_async(ws_request(&url, Some(&pre_restart_token)))
+        .await
+        .expect_err("pre-restart bearer token must be rejected after restart");
+    match err {
+        WsError::Http(resp) => assert_eq!(resp.status(), StatusCode::UNAUTHORIZED),
+        other => panic!("expected HTTP 401 for stale session bearer, got: {other:?}"),
+    }
+
+    // 2. Omitting bearer token must also be rejected with HTTP 401 (no downgrade).
+    let err = connect_async(ws_request(&url, None))
+        .await
+        .expect_err("missing bearer must be rejected (no downgrade)");
+    match err {
+        WsError::Http(resp) => assert_eq!(resp.status(), StatusCode::UNAUTHORIZED),
+        other => panic!("expected HTTP 401 for missing session bearer, got: {other:?}"),
+    }
+
+    // 3. Fresh Passkey assertion after restart succeeds and yields WS 101.
+    let fresh_auth_req = make_assertion(&reopened, 3);
+    let fresh_session = reopened
+        .complete_passkey_auth(&fresh_auth_req, ALICE, now)
+        .expect("fresh passkey auth after restart");
+    assert_ne!(fresh_session.session_token, pre_restart_token);
+
+    let (mut ws, resp) = connect_async(ws_request(&url, Some(&fresh_session.session_token)))
+        .await
+        .expect("fresh passkey session must upgrade WS after restart");
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let _ = ws.close(None).await;
+    task.abort();
 }

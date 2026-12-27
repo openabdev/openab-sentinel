@@ -905,6 +905,66 @@ class EventFeedSocketTest {
         assertEquals(null, saved.tailnetIdentity)
         assertEquals(0L, saved.lastCursor)
         assertEquals(null, saved.lastInstanceId)
+        assertEquals(listOf("alias-stale-1"), store.getPendingCleanupAliases(original.endpoint))
+
+        // Simulate re-pair completing with a brand-new alias: pending orphan alias must be deleted,
+        // and the new active alias must NOT be deleted.
+        val deletedAliases = mutableListOf<String>()
+        val recordingProvider = object : com.ttmuse.sentinel.crypto.KeyStoreProvider {
+            override fun forAlias(alias: String): com.ttmuse.sentinel.crypto.DeviceKeyStoring =
+                object : com.ttmuse.sentinel.crypto.DeviceKeyStoring {
+                    override fun peekExistingKeyInfo() = null
+                    override fun loadExistingKeyInfo() = throw UnsupportedOperationException()
+                    override fun enrollNewKey() = throw UnsupportedOperationException()
+                    override fun sign(preimage: ByteArray) = throw UnsupportedOperationException()
+                    override fun deleteKey() { deletedAliases.add(alias) }
+                }
+        }
+        val cleaned = com.ttmuse.sentinel.store.cleanupPendingKeyAliases(
+            endpoint = original.endpoint,
+            activeAlias = "alias-new-2",
+            previousAlias = null,
+            store = store,
+            keyStoreProvider = recordingProvider
+        )
+        assertEquals(listOf("alias-stale-1"), cleaned)
+        assertEquals(listOf("alias-stale-1"), deletedAliases)
+        assertTrue(store.getPendingCleanupAliases(original.endpoint).isEmpty())
+    }
+
+    @Test
+    fun pairingRejectedInvalidatesLiveFeedEpochSoLateCallbacksAreIgnored() {
+        val state = com.ttmuse.sentinel.store.LiveFeedState()
+        val sessionEpoch = state.resetFor("https://gate.example.com")
+        val snapSeq = state.markSnapshotStart()
+
+        // HTTP 403 handler calls resetFor(null) before updating UI to "Pairing invalid — re-pair required".
+        state.resetFor(null)
+        assertTrue(state.currentEpoch != sessionEpoch)
+
+        // Late snapshot reconcile carrying the pre-403 epoch must be ignored.
+        val lateEvent = GateEvent(
+            id = "evt-late",
+            caller = "agent",
+            target = "repo",
+            action = "open_pr",
+            title = "Late",
+            payloadRef = "sha256:0",
+            reason = "r",
+            risk = com.ttmuse.sentinel.model.RiskLevel.ORANGE,
+            expiry = "2026-12-31T00:00:00Z",
+            cursor = 10L
+        )
+        val applied = state.reconcileSnapshotIfActive(
+            endpoint = "https://gate.example.com",
+            epoch = sessionEpoch,
+            isDemoMode = false,
+            snapshot = listOf(lateEvent),
+            snapshotStartSeq = snapSeq,
+            latestCursor = 10L
+        )
+        assertFalse(applied)
+        assertTrue(state.currentEvents.isEmpty())
     }
 
     @Test

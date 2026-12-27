@@ -522,6 +522,17 @@ struct StreamQuery {
     locale: Option<String>,
 }
 
+/// Maps a `GateError` code on WebSocket handshake rejection to a static, secret-free reason.
+fn ws_rejection_log_reason(code: &str) -> &'static str {
+    match code {
+        "untrusted_peer" => "peer is not permitted by allowlist",
+        "unenrolled_device" => "peer is not enrolled in any active device profile",
+        "device_revoked" => "enrolled device for this peer has been revoked",
+        "simulated_rejected" => "simulated request rejected",
+        _ => "forbidden",
+    }
+}
+
 async fn events_stream(
     State(store): State<GateStore>,
     peer: Option<Extension<PeerIdentity>>,
@@ -535,7 +546,7 @@ async fn events_stream(
                 "libnearpush: ws handshake rejected status={} code={} reason={}",
                 err.status.as_u16(),
                 err.code,
-                err.message
+                ws_rejection_log_reason(err.code)
             );
         }
     })?;
@@ -551,7 +562,7 @@ async fn events_stream(
                     "libnearpush: ws handshake rejected status={} code={} reason={}",
                     err.status.as_u16(),
                     err.code,
-                    err.message
+                    ws_rejection_log_reason(err.code)
                 );
             }
         })?;

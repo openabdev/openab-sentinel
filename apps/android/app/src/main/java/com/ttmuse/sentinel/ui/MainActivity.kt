@@ -93,6 +93,7 @@ import com.ttmuse.sentinel.store.LiveFeedState
 import com.ttmuse.sentinel.store.applyDecisionSubmitErrorToFeed
 import com.ttmuse.sentinel.store.ProfileStore
 import com.ttmuse.sentinel.store.UnpairResult
+import com.ttmuse.sentinel.store.cleanupPendingKeyAliases
 import com.ttmuse.sentinel.store.removeLocalProfileOnly
 import com.ttmuse.sentinel.store.unpairSafely
 import kotlinx.coroutines.Job
@@ -1456,6 +1457,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 Log.w("SentinelWS", "Event feed pairing rejected: $detail")
                 runOnUiThread {
                     if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
+                        // Invalidate the live-feed epoch FIRST so any in-flight catch-up or
+                        // snapshot callback captured under `sessionEpoch` cannot overwrite UI.
+                        liveFeedState.resetFor(null)
                         resyncJob?.cancel()
                         catchUpJob?.cancel()
                         eventSocket?.disconnect()
@@ -2188,10 +2192,15 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     store.saveProfile(profile)
                     store.activeEndpoint = profile.endpoint
                     store.demoModeEnabled = false
-                    // Delete previous working key ONLY after the new enrollment is saved.
-                    if (!previousAlias.isNullOrBlank() && previousAlias != result.keyAlias) {
-                        runCatching { keyStoreProvider.forAlias(previousAlias).deleteKey() }
-                    }
+                    // Delete previous working key + any pending orphaned aliases ONLY after
+                    // the new enrollment is durably saved.
+                    cleanupPendingKeyAliases(
+                        endpoint = profile.endpoint,
+                        activeAlias = result.keyAlias,
+                        previousAlias = previousAlias,
+                        store = store,
+                        keyStoreProvider = keyStoreProvider
+                    )
                     Toast.makeText(
                         this@MainActivity,
                         lctx().getString(R.string.toast_paired, result.keyInfo.securityLevelLabel),

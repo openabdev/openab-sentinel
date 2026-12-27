@@ -1946,46 +1946,78 @@ final class WebSocketParityTests: XCTestCase {
 
     @MainActor
     func testAppState403ClearsStalePairingKeepsEndpointAndAllowsOneTapRepair() async {
-        final class RecordingPairingClient: PairingClientProtocol {
-            var lastEndpoint: String?
-            func pair(
-                endpoint: String,
-                deviceName: String?,
-                passkeyCredentialId: String?,
-                apnsToken: String?,
-                apnsEnvironment: String?
-            ) async throws -> PairingResult {
-                lastEndpoint = endpoint
-                return PairingResult(
-                    profile: EnrolledDeviceProfile(
-                        deviceId: "dev-repaired-01",
-                        tailnetIdentity: "alice@example.com",
-                        keyId: "key-test-01",
-                        publicKeyX963B64: "BAECAwQ=",
-                        passkeyCredentialId: passkeyCredentialId,
-                        apnsToken: apnsToken,
-                        apnsEnvironment: apnsEnvironment,
-                        enrolledAt: "2026-12-27T00:00:00Z",
-                        revoked: false
-                    ),
-                    rpId: "gate.example.com",
-                    rpName: "Sentinel Test",
-                    keySource: .simulatorSoftwareKey,
-                    pairedAt: Date()
-                )
+        final class MockPairingURLProtocol: URLProtocol {
+            static var pairedRequests: [String] = []
+            static var nextDeviceCounter = 0
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                guard let url = request.url else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                    return
+                }
+                let bodyData: Data = {
+                    if let body = request.httpBody { return body }
+                    guard let stream = request.httpBodyStream else { return Data() }
+                    stream.open()
+                    defer { stream.close() }
+                    var buffer = [UInt8](repeating: 0, count: 4096)
+                    var out = Data()
+                    while stream.hasBytesAvailable {
+                        let read = stream.read(&buffer, maxLength: buffer.count)
+                        if read <= 0 { break }
+                        out.append(buffer, count: read)
+                    }
+                    return out
+                }()
+
+                let statusCode: Int
+                let payload: [String: Any]
+                if url.path.hasSuffix("/api/v1/pairing/options") {
+                    statusCode = 200
+                    payload = [
+                        "rp_id": "gate.example.com",
+                        "rp_name": "Sentinel Test",
+                        "challenge": "Y2hhbGxlbmdl",
+                        "tailnet_identity": "alice@example.com",
+                        "expires_at": "2026-12-31T00:00:00Z"
+                    ]
+                } else if url.path.hasSuffix("/api/v1/pairing/complete") {
+                    let reqObj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+                    let deviceId = (reqObj["device_id"] as? String) ?? "dev-unknown"
+                    let keyId = (reqObj["key_id"] as? String) ?? "key-unknown"
+                    let pubKey = (reqObj["public_key_x963_b64"] as? String) ?? ""
+                    Self.pairedRequests.append("\(url.scheme!)://\(url.host!)|\(keyId)")
+                    statusCode = 201
+                    payload = [
+                        "device_id": deviceId,
+                        "tailnet_identity": "alice@example.com",
+                        "key_id": keyId,
+                        "public_key_x963_b64": pubKey,
+                        "enrolled_at": "2026-12-27T00:00:00Z",
+                        "revoked": false
+                    ]
+                } else {
+                    statusCode = 404
+                    payload = ["error": ["code": "not_found", "message": "not found"]]
+                }
+
+                let respData = try! JSONSerialization.data(withJSONObject: payload)
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: statusCode,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: respData)
+                client?.urlProtocolDidFinishLoading(self)
             }
-            func revokeDevice(endpoint: String, deviceId: String) async throws {}
+
+            override func stopLoading() {}
         }
-
-        let suiteName = "sentinel.ws.403.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
-        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
-        defaults.set("dev-stale-01", forKey: "sentinel.paired_device_id")
-        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
-        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
 
         final class NoopAPNsService: APNsServiceProtocol {
             var currentTokenHex: String? = nil
@@ -2006,21 +2038,50 @@ final class WebSocketParityTests: XCTestCase {
             func unregisterToken(endpointRaw: String, deviceId: String) async throws {}
         }
 
+        MockPairingURLProtocol.pairedRequests = []
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockPairingURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+
+        let suiteName = "sentinel.ws.403.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+
+        // Use the REAL PairingClient + SoftwareDeviceKeyStore so `keyAlreadyEnrolled` is exercised.
+        let realKeyStore = SoftwareDeviceKeyStore()
+        var seq = 0
+        let realPairingClient = PairingClient(
+            session: mockSession,
+            keyStore: realKeyStore,
+            deviceIdGenerator: {
+                seq += 1
+                return "dev-real-\(seq)"
+            }
+        )
         let transport = FakeFeedTransport()
-        let pairingClient = RecordingPairingClient()
         let appState = AppState(
-            pairingClient: pairingClient,
+            pairingClient: realPairingClient,
             passkeySessionStore: InMemoryPasskeySessionStore(),
-            keyStore: StubKeyStore(keyID: "key-test-01"),
+            keyStore: realKeyStore,
             gateClient: StubGateClient(),
             apnsService: NoopAPNsService(),
             userDefaults: defaults,
             wsTransportFactory: { transport }
         )
+
+        // 1. Initial pairing succeeds with real PairingClient + SoftwareDeviceKeyStore.
+        await appState.pairDevice()
+        XCTAssertNotNil(appState.activePairedDeviceId)
+        let firstKeyId = realKeyStore.peekExistingKeyInfo()?.keyID
+        XCTAssertNotNil(firstKeyId)
+        XCTAssertEqual(MockPairingURLProtocol.pairedRequests.count, 1)
+
+        // 2. Connect WS and simulate server HTTP 403 rejection.
         appState.isAuthenticated = true
         appState.connectEventFeedIfNeeded()
         XCTAssertEqual(transport.opened.count, 1)
-
         let err = NSError(
             domain: NSURLErrorDomain,
             code: NSURLErrorBadServerResponse,
@@ -2030,16 +2091,22 @@ final class WebSocketParityTests: XCTestCase {
         await Task.yield()
         await Task.yield()
 
+        // Stale pairing AND dead local key cleared; endpoint preserved.
         XCTAssertNil(appState.activePairedDeviceId)
         XCTAssertEqual(appState.pairingState, .unpaired)
+        XCTAssertNil(realKeyStore.peekExistingKeyInfo())
         XCTAssertFalse(appState.isAuthenticated)
         XCTAssertEqual(appState.endpoint, sampleEndpoint)
         XCTAssertTrue(appState.hasSavedEndpoint)
         XCTAssertNil(appState.eventSocket)
 
-        // One-tap re-pair uses the saved endpoint without requiring re-entry.
+        // 3. One-tap re-pair with the REAL PairingClient succeeds without hitting keyAlreadyEnrolled.
         await appState.pairDevice()
-        XCTAssertEqual(pairingClient.lastEndpoint, sampleEndpoint)
+        XCTAssertEqual(MockPairingURLProtocol.pairedRequests.count, 2)
+        XCTAssertTrue(MockPairingURLProtocol.pairedRequests[1].hasPrefix("\(sampleEndpoint)|"))
         XCTAssertNotNil(appState.activePairedDeviceId)
+        let secondKeyId = realKeyStore.peekExistingKeyInfo()?.keyID
+        XCTAssertNotNil(secondKeyId)
+        XCTAssertNotEqual(secondKeyId, firstKeyId)
     }
 }
