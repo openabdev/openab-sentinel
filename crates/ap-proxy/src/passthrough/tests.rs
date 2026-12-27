@@ -1960,3 +1960,172 @@ paths = ["/api/"]
         );
     }
 }
+
+#[tokio::test]
+async fn ghes_alias_rewrites_when_github_route_present() {
+    let up = start_upstream().await;
+    let s = Scratch::new("ghes_alias");
+    let key = caller_key();
+    let text = format!(
+        r#"
+version = 1
+
+[listen]
+proxy = "127.0.0.1:8443"
+
+[passthrough]
+public_authority = "{AUTH}"
+body_read_secs = 1
+
+[[identity]]
+name = "muse-pilot"
+caller_key_sha256 = "{sha}"
+
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+
+[[route]]
+name = "discord"
+host = "discord.example.test"
+port = 443
+mode = "passthrough"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["GET"]
+paths = ["/repos/"]
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["POST"]
+paths = ["/graphql"]
+
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["GET"]
+paths = ["/api/"]
+"#,
+        sha = sha256_hex(&key),
+        port = up.addr.port(),
+    );
+    let path = s.path().join("policy.toml");
+    std::fs::write(&path, &text).unwrap();
+    let cfg = ap_core::config::load(&text).expect("valid");
+    let (sink, audit) = buffer_sink();
+    let app = PtApp::new(path, cfg, &text, sink, client_for(&up));
+
+    let send = |method: &str, uri: &str, body: Body| {
+        let app = Arc::clone(&app);
+        let key = key.clone();
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", AUTH)
+            .header("x-ap-caller-key", key)
+            .body(body)
+            .unwrap();
+        async move {
+            let resp = handle(app, req).await.unwrap();
+            let (p, b) = resp.into_parts();
+            let bytes = http_body_util::BodyExt::collect(b)
+                .await
+                .unwrap()
+                .to_bytes();
+            (p, bytes)
+        }
+    };
+
+    // 1. /api/v3/repos/... rewrites to /github/repos/... preserving query string
+    let (p, b) = send(
+        "GET",
+        "/api/v3/repos/org/repo/issues/echo2?state=open",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(p.status, 200, "{}", String::from_utf8_lossy(&b));
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(
+        v["path"].as_str(),
+        Some("/repos/org/repo/issues/echo2?state=open"),
+        "{v}"
+    );
+
+    // 2. Canonical REST path & POST /api/graphql rewrite to /github/graphql
+    let (p, b) = send("GET", "/api/v3/repos/org/repo/issues", Body::empty()).await;
+    assert_eq!(p.status, 200, "{}", String::from_utf8_lossy(&b));
+    let (p, b) = send("POST", "/api/graphql", Body::empty()).await;
+    assert_eq!(p.status, 200, "{}", String::from_utf8_lossy(&b));
+
+    // 3. Exact existing /github/... route stays unchanged
+    let (p, b) = send("GET", "/github/repos/org/repo/issues", Body::empty()).await;
+    assert_eq!(p.status, 200, "{}", String::from_utf8_lossy(&b));
+
+    // Non-github /discord/... still resolves to route "discord" (not rewritten)
+    let (p, b) = send("GET", "/discord/api/echo", Body::empty()).await;
+    assert_ne!(code(&b), "route_unknown", "status={}", p.status);
+    assert_ne!(code(&b), "no_grant", "status={}", p.status);
+
+    let hits_after_ok = up.hits.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(hits_after_ok >= 1);
+
+    // 4. Non-POST /api/graphql and unrelated /api/v4/... fail closed with route_unknown
+    for (method, uri) in [
+        ("GET", "/api/graphql"),
+        ("GET", "/api/v4/projects"),
+        ("GET", "/api/v3foo/bar"),
+    ] {
+        let (p, b) = send(method, uri, Body::empty()).await;
+        assert_refusal(uri, &p, &b, 423, "denied", "route_unknown");
+    }
+
+    // 5. Ambiguous paths fail closed with path_ambiguous
+    for uri in [
+        "//api/v3/repos/org/repo/issues",
+        "/api/v3//repos/org/repo/issues",
+        "/api/v3/repos/../admin",
+        "/api/v3/repos/org%2frepo",
+    ] {
+        let (p, b) = send("GET", uri, Body::empty()).await;
+        assert_refusal(uri, &p, &b, 400, "denied", "path_ambiguous");
+    }
+
+    // No extra upstream connections for any rejected request
+    assert_eq!(
+        up.hits.load(std::sync::atomic::Ordering::SeqCst),
+        hits_after_ok
+    );
+
+    // Audit log sees canonical route and route-relative paths
+    let text = String::from_utf8(audit.lock().unwrap().clone()).unwrap();
+    assert!(
+        text.contains("\"route\":\"github\"")
+            && text.contains("\"path\":\"/repos/org/repo/issues\""),
+        "audit missing canonical REST path: {text}"
+    );
+    assert!(
+        text.contains("\"path\":\"/graphql\""),
+        "audit missing canonical GraphQL path: {text}"
+    );
+}
+
+#[tokio::test]
+async fn ghes_alias_fails_closed_without_github_route() {
+    let t = Pt::new("ghes_no_gh").await;
+    for (method, path) in [
+        ("GET", "/api/v3/repos/org/repo/issues"),
+        ("POST", "/api/graphql"),
+    ] {
+        let (p, b) = t
+            .send(t.req(method, path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_refusal(path, &p, &b, 423, "denied", "route_unknown");
+    }
+    assert_eq!(t.hits(), 0);
+}

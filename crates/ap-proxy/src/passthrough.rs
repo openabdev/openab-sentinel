@@ -856,6 +856,16 @@ fn token_echoed(headers: &http::HeaderMap, path: &str, query: Option<&str>) -> b
         || query.is_some_and(|q| canon::echoes_caller_key(q, token))
 }
 
+/// Rewrite GHES paths (`/api/v3/...`, `POST /api/graphql`) to `/github/...` only when the
+/// policy defines a `github` route and does not explicitly define an `api` route.
+fn maybe_rewrite_ghes_path(snap: &Snapshot, method: &Method, path: &str) -> Option<String> {
+    if snap.route("github").is_some() && snap.route("api").is_none() {
+        canon::rewrite_ghes_alias(method.as_str(), path)
+    } else {
+        None
+    }
+}
+
 /// Option B (design 4.5): the token identity that a request with no caller key presents. The
 /// `Authorization` value must be the single one and hash to the token bound to this route, the
 /// day must be inside the pilot window, and the policy must give `hold` for that identity on this
@@ -1097,17 +1107,24 @@ pub(crate) async fn handle_inner(
                 false,
             )
         } else {
+            let pilot_path = maybe_rewrite_ghes_path(&policy.snap, &parts.method, parts.uri.path());
+            let pilot_path_ref = pilot_path.as_deref().unwrap_or(parts.uri.path());
             match pilot_identity(
                 &policy.cfg,
                 &policy.snap,
-                parts.uri.path(),
+                pilot_path_ref,
                 &parts.method,
                 &parts.headers,
                 app.clock.now(),
             ) {
                 Ok(name) => {
                     let echoed = token_echoed(&parts.headers, parts.uri.path(), parts.uri.query());
-                    (name, parts.uri.path().to_string(), echoed, true)
+                    (
+                        name,
+                        pilot_path.unwrap_or_else(|| parts.uri.path().to_string()),
+                        echoed,
+                        true,
+                    )
                 }
                 Err(code) => return Ok(refuse(&app, &trail, code)),
             }
@@ -1184,6 +1201,13 @@ pub(crate) async fn handle_inner(
     }
 
     // 6. Route name in the path, mapped by policy to a fixed host.
+    // Normalize GHES API aliases (`/api/v3/...`, `POST /api/graphql`) before route parsing,
+    // grant evaluation, classification, and audit logging.
+    let eff_path = if !token_admitted {
+        maybe_rewrite_ghes_path(&policy.snap, &parts.method, &eff_path).unwrap_or(eff_path)
+    } else {
+        eff_path
+    };
     let (route_name, rel) = match canon::parse_route_path(&eff_path) {
         Ok(r) => r,
         Err(code) => return Ok(refuse_unread(&app, &trail, code, body, &drain).await),
