@@ -40,6 +40,8 @@ class AutopilotSettingsTest {
     private val sampleStatusJson = """
         {
           "mode": "green",
+          "disk_mode": "off",
+          "overridden": true,
           "pending_window_secs": 15,
           "policy_generation": 4,
           "orange_locked": true,
@@ -60,6 +62,8 @@ class AutopilotSettingsTest {
     fun parsesStatusAndFormatsUiState() {
         val status = AutopilotStatusResponse.fromJson(JSONObject(sampleStatusJson))
         assertEquals(AutopilotMode.GREEN, status.mode)
+        assertEquals(AutopilotMode.OFF, status.diskMode)
+        assertTrue(status.overridden)
         assertEquals(15L, status.pendingWindowSecs)
         assertEquals(4L, status.policyGeneration)
         assertTrue(status.orangeLocked)
@@ -68,7 +72,7 @@ class AutopilotSettingsTest {
 
         val ui = AutopilotUiState(status = status)
         assertTrue(ui.isGreen)
-        assertEquals("Green (gen 4)", ui.formatModeSummary())
+        assertEquals("Green (gen 4 · in-memory override; disk: Off)", ui.formatModeSummary())
         assertTrue(ui.formatScopeSummary().contains("muse → discord [POST]"))
     }
 

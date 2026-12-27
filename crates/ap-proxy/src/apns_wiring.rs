@@ -242,8 +242,11 @@ fn autopilot_tier_str(tier: ap_core::config::AutopilotMaxTier) -> &'static str {
     }
 }
 
-fn build_autopilot_status(loaded: &crate::policy_store::Loaded) -> libnearpush::AutopilotStatusResponse {
+fn build_autopilot_status(
+    loaded: &crate::policy_store::Loaded,
+) -> libnearpush::AutopilotStatusResponse {
     let ap = loaded.snap.autopilot();
+    let disk_tier = loaded.cfg.autopilot.max_tier;
     let active_scope = loaded
         .snap
         .autopilot_scope()
@@ -259,6 +262,8 @@ fn build_autopilot_status(loaded: &crate::policy_store::Loaded) -> libnearpush::
         .collect();
     libnearpush::AutopilotStatusResponse {
         mode: autopilot_tier_to_mode(ap.max_tier),
+        disk_mode: autopilot_tier_to_mode(disk_tier),
+        overridden: ap.max_tier != disk_tier,
         pending_window_secs: ap.pending_window_secs,
         policy_generation: loaded.generation,
         orange_locked: true,
@@ -315,7 +320,23 @@ impl libnearpush::AutopilotControl for PtAppAutopilotControl {
         };
         if let Err(err) = app.audit.try_write_autopilot_mode_change(&rec) {
             // Fail closed: revert in-memory change if audit record did not reach the sink.
-            let _ = app.policy.set_autopilot_max_tier(from_tier);
+            if app.policy.set_autopilot_max_tier(from_tier).is_none() {
+                let revert_failed = ap_core::audit::AutopilotModeChangeRec {
+                    event: "autopilot_revert_failed",
+                    tailnet_identity: actor_tailnet_identity.to_string(),
+                    device_id: device_id.to_string(),
+                    change_id: change_id.to_string(),
+                    signed_at: signed_at.to_string(),
+                    from_mode: autopilot_tier_str(to_tier),
+                    to_mode: autopilot_tier_str(from_tier),
+                    policy_generation: new_gen,
+                    owner_presence_verified,
+                };
+                app.audit.write_line(&revert_failed.to_json_line());
+                eprintln!(
+                    "autopilot: revert failed after audit write error (change_id={change_id}, gen={new_gen})"
+                );
+            }
             return Err(GateError::service_unavailable(format!(
                 "audit sink write failed: {err}"
             )));
@@ -695,6 +716,12 @@ impl ApnsDaemonState {
     ) -> Result<Arc<Self>, GateError> {
         let state = Arc::new(Self::from_env(store.clone())?);
         crate::passthrough::PtApp::set_apns(app, Arc::clone(&state));
+        let weak_app = Arc::downgrade(app);
+        app.policy.set_override_replaced_hook(Arc::new(move |rec| {
+            if let Some(a) = weak_app.upgrade() {
+                let _ = a.audit.try_write_autopilot_mode_change(&rec);
+            }
+        }));
         store.set_autopilot_control(Arc::new(PtAppAutopilotControl {
             app: Arc::downgrade(app),
         }));
@@ -3864,5 +3891,68 @@ paths = ["/api/"]
             super::parse_device_store_path(Some("  /var/lib/sentinel/devices.json  ")),
             Some(std::path::PathBuf::from("/var/lib/sentinel/devices.json"))
         );
+    }
+
+    #[test]
+    fn autopilot_set_mode_reverts_fail_closed_when_audit_write_fails() {
+        use libnearpush::AutopilotControl;
+        use std::io;
+
+        struct FailingWriter;
+        impl io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("injected audit write failure"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("injected audit flush failure"))
+            }
+        }
+
+        let text = "version = 1\n[listen]\nproxy = \"127.0.0.1:8443\"\n[passthrough]\npublic_authority = \"gate.example.test\"\n[autopilot]\nmax_tier = \"off\"\n[[identity]]\nname = \"muse\"\ncaller_key_sha256 = \"1111111111111111111111111111111111111111111111111111111111111111\"\n[[route]]\nname = \"discord\"\nhost = \"discord.com\"\nmode = \"passthrough\"\n[[grant]]\nidentity = \"muse\"\nroute = \"discord\"\ndecision = \"hold\"\nmethods = [\"POST\"]\npath_patterns = [\"/api/v10/channels/*/messages\"]\nautopilot_tiers = [\"green\"]\n";
+        let cfg = ap_core::config::load(text).expect("valid policy");
+        let path = std::env::temp_dir().join(format!(
+            "ap-autopilot-audit-fail-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, text).expect("write policy");
+
+        let app = crate::passthrough::PtApp::build(
+            path.clone(),
+            cfg,
+            text,
+            crate::audit_sink::AuditSink::new(Box::new(FailingWriter)),
+            reqwest::Client::new(),
+            reqwest::Client::new(),
+            crate::hold::Limits {
+                max_total: 16,
+                max_per_identity: 8,
+                hold: Duration::from_secs(60),
+                cooldown: Duration::from_secs(60),
+            },
+        );
+
+        let ctrl = super::PtAppAutopilotControl {
+            app: Arc::downgrade(&app),
+        };
+        let err = ctrl
+            .set_mode(
+                libnearpush::AutopilotMode::Green,
+                "owner@example.com",
+                "dev-1",
+                "chg-fault-1",
+                "2026-12-27T00:00:00Z",
+                true,
+            )
+            .expect_err("audit failure must reject mode switch");
+        assert_eq!(err.code, "service_unavailable");
+
+        // Fail-closed: live policy MUST have reverted to Off.
+        let status = ctrl.status().expect("status");
+        assert_eq!(status.mode, libnearpush::AutopilotMode::Off);
+        assert_eq!(status.disk_mode, libnearpush::AutopilotMode::Off);
+        assert!(!status.overridden);
+        assert!(app.audit.failures() >= 1);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

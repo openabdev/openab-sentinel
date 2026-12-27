@@ -66,6 +66,24 @@ class BiometricPolicyGate(
             subtitle = "Verify owner presence to approve $eventId (${risk.displayLabel})"
         )
     }
+
+    /**
+     * Dedicated biometric prompt for switching the live Autopilot mode (`#296`).
+     * Always fails closed when biometrics are unavailable.
+     */
+    suspend fun authorizeAutopilot(targetLabel: String): BiometricGateResult {
+        val (available, reason) = authenticator.isAvailable()
+        if (!available) {
+            return BiometricGateResult.Denied(
+                reason = reason ?: "Biometrics unavailable — Autopilot switch blocked (fail-closed).",
+                unavailable = true
+            )
+        }
+        return authenticator.prompt(
+            title = "Switch Autopilot to $targetLabel",
+            subtitle = "Confirm owner presence (in-memory only; reverts on restart)"
+        )
+    }
 }
 
 /**

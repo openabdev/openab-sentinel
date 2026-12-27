@@ -306,7 +306,10 @@ struct SettingsView: View {
             Section("7. Autopilot（自動核准 #296）") {
                 LabeledContent("目前模式") {
                     if let status = appState.autopilotStatus {
-                        Text("\(status.mode.displayLabel) (gen \(status.policyGeneration))")
+                        let overrideNote = status.overridden
+                            ? " · 記憶體覆寫，磁碟：\(status.diskMode.displayLabel)"
+                            : ""
+                        Text("\(status.mode.displayLabel) (gen \(status.policyGeneration)\(overrideNote))")
                             .foregroundStyle(status.mode == .green ? .green : SentinelShellPalette.secondaryText)
                             .accessibilityIdentifier("autopilotModeText")
                     } else if appState.autopilotIsLoading {
@@ -368,7 +371,7 @@ struct SettingsView: View {
                         .accessibilityIdentifier("autopilotErrorText")
                 }
 
-                Text("Orange 模式於 MVP 階段鎖定關閉；Red 永遠型別鎖定。每次切換都會經過生物辨識並寫入伺服器稽核紀錄。")
+                Text("此切換僅在記憶體中生效，伺服器重啟後會重啟回 policy.toml 值。Orange 模式於 MVP 階段鎖定關閉；Red 永遠型別鎖定。每次切換都會經過生物辨識並寫入伺服器稽核紀錄。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

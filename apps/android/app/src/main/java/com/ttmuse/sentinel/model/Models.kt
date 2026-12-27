@@ -556,6 +556,8 @@ data class AutopilotGrantScope(
 
 data class AutopilotStatusResponse(
     val mode: AutopilotMode,
+    val diskMode: AutopilotMode = mode,
+    val overridden: Boolean = false,
     val pendingWindowSecs: Long,
     val policyGeneration: Long,
     val orangeLocked: Boolean,
@@ -563,6 +565,12 @@ data class AutopilotStatusResponse(
 ) {
     companion object {
         fun fromJson(obj: JSONObject): AutopilotStatusResponse {
+            val mode = AutopilotMode.fromWire(obj.getString("mode"))
+            val diskMode = if (obj.has("disk_mode") && !obj.isNull("disk_mode")) {
+                AutopilotMode.fromWire(obj.getString("disk_mode"))
+            } else {
+                mode
+            }
             val scopeArr = obj.optJSONArray("active_scope")
             val scope = if (scopeArr == null) {
                 emptyList()
@@ -574,7 +582,9 @@ data class AutopilotStatusResponse(
                 }
             }
             return AutopilotStatusResponse(
-                mode = AutopilotMode.fromWire(obj.getString("mode")),
+                mode = mode,
+                diskMode = diskMode,
+                overridden = obj.optBoolean("overridden", mode != diskMode),
                 pendingWindowSecs = obj.optLong("pending_window_secs", 15L),
                 policyGeneration = obj.optLong("policy_generation", 0L),
                 orangeLocked = obj.optBoolean("orange_locked", true),

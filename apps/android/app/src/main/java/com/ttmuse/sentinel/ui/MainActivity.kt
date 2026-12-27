@@ -108,6 +108,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private var eventSocket: EventFeedSocket? = null
     private val unpairCoordinator = UnpairCoordinator(UnpairSessionRegistry.shared)
     private var settingsDialogHandle: SettingsDialog.Handle? = null
+    private var autopilotToggleInFlight: Boolean = false
     private var webViewReady = false
 
     @Volatile
@@ -722,7 +723,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     override fun onToggleAutopilot(targetMode: AutopilotMode) {
-        if (store.demoModeEnabled) return
+        if (store.demoModeEnabled || autopilotToggleInFlight) return
         if (targetMode == AutopilotMode.ORANGE) {
             settingsDialogHandle?.updateAutopilotState(
                 (settingsDialogHandle?.autopilotState ?: AutopilotUiState())
@@ -738,61 +739,64 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             return
         }
         val prev = settingsDialogHandle?.autopilotState ?: AutopilotUiState()
+        autopilotToggleInFlight = true
         settingsDialogHandle?.updateAutopilotState(prev.copy(isUpdating = true, errorMessage = null))
         scope.launch {
-            val auth = biometricGate.authorize(
-                policy = BiometricPolicy.ALL,
-                decision = DecisionKind.APPROVE,
-                risk = RiskLevel.ORANGE,
-                eventId = "Autopilot -> ${targetMode.displayLabel}"
-            )
-            if (auth !is BiometricGateResult.Allowed) {
-                val msg = if (auth is BiometricGateResult.Denied) auth.reason else "Biometric verification cancelled."
-                settingsDialogHandle?.updateAutopilotState(
-                    prev.copy(isUpdating = false, errorMessage = msg)
-                )
-                return@launch
-            }
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val changeId = UUID.randomUUID().toString().lowercase()
-                    val signedAt = CanonicalPayloads.formatRfc3339UtcSeconds()
-                    val preimage = CanonicalPayloads.buildAutopilotPreimage(
-                        rpId = profile.rpId,
-                        deviceId = profile.deviceId,
-                        keyId = profile.keyId,
-                        changeId = changeId,
-                        mode = targetMode,
-                        signedAt = signedAt
+            try {
+                val auth = biometricGate.authorizeAutopilot(targetMode.displayLabel)
+                if (auth !is BiometricGateResult.Allowed || !auth.verified) {
+                    val msg = when {
+                        auth is BiometricGateResult.Denied -> auth.reason
+                        else -> "Biometric verification required to switch Autopilot."
+                    }
+                    settingsDialogHandle?.updateAutopilotState(
+                        prev.copy(isUpdating = false, errorMessage = msg)
                     )
-                    val sigB64 = Base64.getEncoder().encodeToString(keyStoreForProfile(profile).sign(preimage))
-                    val req = SignedAutopilotToggleRequest(
-                        rpId = profile.rpId,
-                        deviceId = profile.deviceId,
-                        keyId = profile.keyId,
-                        changeId = changeId,
-                        mode = targetMode,
-                        signedAt = signedAt,
-                        signatureDerB64 = sigB64,
-                        ownerPresenceVerified = true
-                    )
-                    val activeGate = sessionRouter.activeGateClient()
-                    activeGate.setAutopilotMode(profile.endpoint, req)
-                    activeGate.getAutopilotStatus(profile.endpoint)
+                    return@launch
                 }
-            }
-            result.onSuccess { refreshed ->
-                settingsDialogHandle?.updateAutopilotState(
-                    AutopilotUiState(status = refreshed, isLoading = false, isUpdating = false)
-                )
-            }.onFailure { err ->
-                settingsDialogHandle?.updateAutopilotState(
-                    prev.copy(
-                        isLoading = false,
-                        isUpdating = false,
-                        errorMessage = "Autopilot switch failed: ${err.message}"
+                val result = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val changeId = UUID.randomUUID().toString().lowercase()
+                        val signedAt = CanonicalPayloads.formatRfc3339UtcSeconds()
+                        val preimage = CanonicalPayloads.buildAutopilotPreimage(
+                            rpId = profile.rpId,
+                            deviceId = profile.deviceId,
+                            keyId = profile.keyId,
+                            changeId = changeId,
+                            mode = targetMode,
+                            signedAt = signedAt
+                        )
+                        val sigB64 = Base64.getEncoder().encodeToString(keyStoreForProfile(profile).sign(preimage))
+                        val req = SignedAutopilotToggleRequest(
+                            rpId = profile.rpId,
+                            deviceId = profile.deviceId,
+                            keyId = profile.keyId,
+                            changeId = changeId,
+                            mode = targetMode,
+                            signedAt = signedAt,
+                            signatureDerB64 = sigB64,
+                            ownerPresenceVerified = auth.verified
+                        )
+                        val activeGate = sessionRouter.activeGateClient()
+                        activeGate.setAutopilotMode(profile.endpoint, req)
+                        activeGate.getAutopilotStatus(profile.endpoint)
+                    }
+                }
+                result.onSuccess { refreshed ->
+                    settingsDialogHandle?.updateAutopilotState(
+                        AutopilotUiState(status = refreshed, isLoading = false, isUpdating = false)
                     )
-                )
+                }.onFailure { err ->
+                    settingsDialogHandle?.updateAutopilotState(
+                        prev.copy(
+                            isLoading = false,
+                            isUpdating = false,
+                            errorMessage = "Autopilot switch failed: ${err.message}"
+                        )
+                    )
+                }
+            } finally {
+                autopilotToggleInFlight = false
             }
         }
     }

@@ -198,7 +198,10 @@ final class AppState: ObservableObject {
         autopilotErrorMessage = nil
         defer { autopilotIsLoading = false }
         do {
-            let status = try await gateClient.getAutopilotStatus(endpointRaw: trimmed)
+            let status = try await gateClient.getAutopilotStatus(
+                endpointRaw: trimmed,
+                bearerToken: passkeySession?.sessionToken
+            )
             autopilotStatus = status
         } catch {
             autopilotErrorMessage = "無法取得 Autopilot 狀態：\(error.localizedDescription)"
@@ -251,7 +254,10 @@ final class AppState: ObservableObject {
                 ownerPresenceVerified: true
             )
             _ = try await gateClient.setAutopilotMode(req, endpointRaw: trimmed)
-            let refreshed = try await gateClient.getAutopilotStatus(endpointRaw: trimmed)
+            let refreshed = try await gateClient.getAutopilotStatus(
+                endpointRaw: trimmed,
+                bearerToken: passkeySession?.sessionToken
+            )
             autopilotStatus = refreshed
         } catch {
             autopilotErrorMessage = "切換 Autopilot 失敗：\(error.localizedDescription)"

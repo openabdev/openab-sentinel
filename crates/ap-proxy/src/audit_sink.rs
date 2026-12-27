@@ -8,7 +8,9 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use ap_core::audit::{AuditRec, AutopilotDecisionRec, AutopilotModeChangeRec, HoldRec, WouldHoldRec};
+use ap_core::audit::{
+    AuditRec, AutopilotDecisionRec, AutopilotModeChangeRec, HoldRec, WouldHoldRec,
+};
 
 /// Standard output, locked for each write.
 struct Stdout;

@@ -38,7 +38,10 @@ protocol GateDiscoveryAndDecisionClientProtocol {
         _ request: SignedDecisionRequest,
         endpointRaw: String
     ) async throws -> DecisionOutcomeResponse
-    func getAutopilotStatus(endpointRaw: String) async throws -> AutopilotStatusResponse
+    func getAutopilotStatus(
+        endpointRaw: String,
+        bearerToken: String?
+    ) async throws -> AutopilotStatusResponse
     func setAutopilotMode(
         _ request: SignedAutopilotToggleRequest,
         endpointRaw: String
@@ -46,7 +49,10 @@ protocol GateDiscoveryAndDecisionClientProtocol {
 }
 
 extension GateDiscoveryAndDecisionClientProtocol {
-    func getAutopilotStatus(endpointRaw: String) async throws -> AutopilotStatusResponse {
+    func getAutopilotStatus(
+        endpointRaw: String,
+        bearerToken: String? = nil
+    ) async throws -> AutopilotStatusResponse {
         throw PairingError.invalidResponse("autopilot not implemented")
     }
 
@@ -97,6 +103,8 @@ struct AutopilotGrantScope: Codable, Equatable, Identifiable {
 /// Response for `GET /api/v1/autopilot` and `POST /api/v1/autopilot` (`#296`).
 struct AutopilotStatusResponse: Codable, Equatable {
     let mode: AutopilotMode
+    let diskMode: AutopilotMode
+    let overridden: Bool
     let pendingWindowSecs: UInt64
     let policyGeneration: UInt64
     let orangeLocked: Bool
@@ -104,6 +112,8 @@ struct AutopilotStatusResponse: Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case mode
+        case diskMode = "disk_mode"
+        case overridden
         case pendingWindowSecs = "pending_window_secs"
         case policyGeneration = "policy_generation"
         case orangeLocked = "orange_locked"
@@ -262,12 +272,18 @@ final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtoc
         return try await perform(req, expectedStatusCodes: 200...201)
     }
 
-    func getAutopilotStatus(endpointRaw: String) async throws -> AutopilotStatusResponse {
+    func getAutopilotStatus(
+        endpointRaw: String,
+        bearerToken: String? = nil
+    ) async throws -> AutopilotStatusResponse {
         let baseURL = try Self.validateBaseURL(endpointRaw)
         let url = baseURL.appendingPathComponent("api/v1/autopilot")
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let bearerToken, !bearerToken.isEmpty {
+            req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
         return try await perform(req, expectedStatusCodes: 200...200)
     }
 

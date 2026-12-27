@@ -1264,8 +1264,11 @@ async fn autopilot_status_and_signed_toggle_contract() {
 
     impl AutopilotControl for FakeAutopilot {
         fn status(&self) -> Result<AutopilotStatusResponse, GateError> {
+            let mode = *self.mode.lock().unwrap();
             Ok(AutopilotStatusResponse {
-                mode: *self.mode.lock().unwrap(),
+                mode,
+                disk_mode: AutopilotMode::Off,
+                overridden: mode != AutopilotMode::Off,
                 pending_window_secs: 15,
                 policy_generation: *self.generation.lock().unwrap(),
                 orange_locked: true,
@@ -1361,6 +1364,8 @@ async fn autopilot_status_and_signed_toggle_contract() {
     let (st, body) = send_raw(&app, "GET", "/api/v1/autopilot", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body["mode"], "off");
+    assert_eq!(body["disk_mode"], "off");
+    assert_eq!(body["overridden"], false);
     assert_eq!(body["orange_locked"], true);
     assert_eq!(body["policy_generation"], 1);
     assert_eq!(body["active_scope"][0]["route"], "discord");
@@ -1447,4 +1452,37 @@ async fn autopilot_status_and_signed_toggle_contract() {
     assert_eq!(recorded.len(), 2);
     assert_eq!(recorded[0].3, "off->green");
     assert_eq!(recorded[1].3, "green->off");
+
+    // Concurrent identical change_id requests apply exactly once (atomic replay guard).
+    let req_concurrent = sign_toggle("chg-concurrent", AutopilotMode::Green, true);
+    let r1 = tokio::spawn({
+        let app = app.clone();
+        let body = serde_json::to_value(&req_concurrent).unwrap();
+        async move { send_json(&app, "POST", "/api/v1/autopilot", Some(body)).await }
+    });
+    let r2 = tokio::spawn({
+        let app = app.clone();
+        let body = serde_json::to_value(&req_concurrent).unwrap();
+        async move { send_json(&app, "POST", "/api/v1/autopilot", Some(body)).await }
+    });
+    let ((s1, b1), (s2, b2)) = (r1.await.unwrap(), r2.await.unwrap());
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(b1["policy_generation"], 4);
+    assert_eq!(b2["policy_generation"], 4);
+    assert_eq!(b1["overridden"], true);
+    assert_eq!(ctrl.changes.lock().unwrap().len(), 3);
+
+    // Reusing the same change_id with a different mode fails closed with 409 replay_conflict.
+    let req_conflict = sign_toggle("chg-concurrent", AutopilotMode::Off, true);
+    let (sc, errc) = send_json(
+        &app,
+        "POST",
+        "/api/v1/autopilot",
+        Some(serde_json::to_value(&req_conflict).unwrap()),
+    )
+    .await;
+    assert_eq!(sc, StatusCode::CONFLICT);
+    assert_eq!(errc["error"]["code"], "replay_conflict");
+    assert_eq!(ctrl.changes.lock().unwrap().len(), 3);
 }

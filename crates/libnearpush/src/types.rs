@@ -442,6 +442,10 @@ pub struct AutopilotGrantScope {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutopilotStatusResponse {
     pub mode: AutopilotMode,
+    /// Value loaded from `policy.toml` on disk (in-memory overrides revert to this on restart).
+    pub disk_mode: AutopilotMode,
+    /// `true` when the live in-memory mode differs from `disk_mode`.
+    pub overridden: bool,
     pub pending_window_secs: u64,
     pub policy_generation: u64,
     /// `true` while Orange remains locked off per MVP lock.

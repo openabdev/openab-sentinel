@@ -784,6 +784,9 @@ struct StoreInner {
 #[derive(Clone)]
 pub struct GateStore {
     inner: Arc<RwLock<StoreInner>>,
+    /// Serializes `set_autopilot_mode` across replay-cache check, controller mutation, and
+    /// cache insertion so concurrent identical/conflicting `change_id`s are handled atomically.
+    autopilot_mutation_lock: Arc<std::sync::Mutex<()>>,
     tx: broadcast::Sender<GateEvent>,
     config: GateConfig,
     instance_id: String,
@@ -918,6 +921,7 @@ impl GateStore {
         };
         Self {
             inner: Arc::new(RwLock::new(inner)),
+            autopilot_mutation_lock: Arc::new(std::sync::Mutex::new(())),
             tx,
             config,
             instance_id,
@@ -2426,6 +2430,12 @@ impl GateStore {
         )?;
         validate_signed_at(&req.signed_at, now)?;
 
+        // Serialize check-mutate-record atomically without holding `self.inner` across `ctrl.set_mode`.
+        let _mutation_guard = self
+            .autopilot_mutation_lock
+            .lock()
+            .expect("autopilot mutation lock poisoned");
+
         let ctrl = {
             let mut guard = self.inner.write().expect("store lock poisoned");
 
@@ -2573,7 +2583,9 @@ impl GateStore {
                 break;
             }
         }
-        guard.autopilot_change_order.push_back(req.change_id.clone());
+        guard
+            .autopilot_change_order
+            .push_back(req.change_id.clone());
         guard.autopilot_changes.insert(
             req.change_id.clone(),
             RecordedAutopilotChange {

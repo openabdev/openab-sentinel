@@ -294,6 +294,8 @@ data class AutopilotUiState(
     val isGreen: Boolean get() = status?.mode == AutopilotMode.GREEN
 
     fun formatModeSummary(): String = when {
+        status != null && status.overridden ->
+            "${status.mode.displayLabel} (gen ${status.policyGeneration} · in-memory override; disk: ${status.diskMode.displayLabel})"
         status != null -> "${status.mode.displayLabel} (gen ${status.policyGeneration})"
         isLoading -> "Loading…"
         else -> "Unavailable"
@@ -594,7 +596,7 @@ object SettingsDialog {
         autopilotActions.addView(autopilotRefreshBtn)
         root.addView(autopilotActions)
         root.addView(TextView(context).apply {
-            text = "Orange stays locked off (MVP lock). Red is always type-locked. Switching requires biometric confirmation."
+            text = "In-memory only — server restart reverts to policy.toml value (重啟回 policy.toml 值). Orange stays locked off (MVP lock). Red is always type-locked. Switching requires biometric confirmation."
             textSize = 11f
             setTextColor(Color.parseColor("#9CA3AF"))
             setPadding(0, 2, 0, 4)
