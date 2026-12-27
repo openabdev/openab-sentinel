@@ -702,9 +702,14 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 pushStateToWebView()
                 return@runOnUiThread
             }
-            // Expired cards are void and inert: discard locally with zero network effect (#220).
-            if (ExpiryPolicy.checkBeforeDecision(event) == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED) {
-                discardExpiredLocally(event.id)
+            // Expired / retired cards are void and inert: discard locally with zero network effect (#220, #304).
+            if (ExpiryPolicy.checkAuthoritativePending(
+                    eventId = event.id,
+                    pendingEvents = currentEvents(),
+                    isKnownExpired = !store.demoModeEnabled && liveFeedState.isKnownExpired(event.id)
+                ) == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED
+            ) {
+                discardExpiredLocally(event.id, fallbackEvent = event)
                 return@runOnUiThread
             }
             // Red-card rule: credential-hit cards cannot be swipe-approved from the deck.
@@ -739,8 +744,14 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     private fun handleDecision(event: GateEvent, decision: DecisionKind) {
-        if (ExpiryPolicy.checkBeforeDecision(event) == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED) {
-            discardExpiredLocally(event.id)
+        // Authoritative pre-biometric pending-only check (mirrors iOS B11 F1).
+        if (ExpiryPolicy.checkAuthoritativePending(
+                eventId = event.id,
+                pendingEvents = currentEvents(),
+                isKnownExpired = !store.demoModeEnabled && liveFeedState.isKnownExpired(event.id)
+            ) == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED
+        ) {
+            discardExpiredLocally(event.id, fallbackEvent = event)
             return
         }
         scope.launch {
@@ -759,9 +770,15 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     return@launch
                 }
             }
-            // Re-check expiry after biometric prompt completes so an expired hold is never submitted (#220).
-            if (ExpiryPolicy.checkBeforeDecision(event) == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED) {
-                discardExpiredLocally(event.id)
+            // Re-check pending membership & expiry after biometric prompt completes so an expired
+            // or snapshot-omitted hold is never submitted (#220, #304 B11 F1).
+            if (ExpiryPolicy.checkAuthoritativePending(
+                    eventId = event.id,
+                    pendingEvents = currentEvents(),
+                    isKnownExpired = !store.demoModeEnabled && liveFeedState.isKnownExpired(event.id)
+                ) == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED
+            ) {
+                discardExpiredLocally(event.id, fallbackEvent = event)
                 return@launch
             }
 

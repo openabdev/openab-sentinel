@@ -228,10 +228,11 @@ class ExpiryPolicyTest {
     fun retainedExpiredPrunesAfter24HoursAndClearsOnColdLaunch() {
         val endpoint = "https://gate.example.com"
         val t0 = Instant.parse("2026-12-26T12:00:00Z").toEpochMilli()
+        val tServerExpiryA = Instant.parse("2026-12-26T12:00:30Z").toEpochMilli()
         val tExpireA = t0 + 60_000L
         val tExpireB = tExpireA + 60L * 60L * 1000L // 1 hour later
-        val tAlmost24hAfterA = tExpireA + ExpiryPolicy.RETENTION_MS - 1_000L
-        val t24hAfterA = tExpireA + ExpiryPolicy.RETENTION_MS
+        val tAlmost24hAfterA = tServerExpiryA + ExpiryPolicy.RETENTION_MS - 1_000L
+        val t24hAfterA = tServerExpiryA + ExpiryPolicy.RETENTION_MS
 
         val state = LiveFeedState()
         val epoch = state.resetFor(endpoint)
@@ -245,11 +246,11 @@ class ExpiryPolicyTest {
         state.pruneExpired(tExpireB)
         assertEquals(listOf("evt-b", "evt-a"), state.retainedExpiredEvents.map { it.id })
 
-        // Just before 24h after A's expiry: both retained.
+        // Just before 24h after A's server expiry: both retained.
         assertEquals(0, state.pruneRetainedExpired(tAlmost24hAfterA))
         assertEquals(listOf("evt-b", "evt-a"), state.retainedExpiredEvents.map { it.id })
 
-        // Exactly 24h after A's expiry: A evicted, B still retained.
+        // Exactly 24h after A's server expiry: A evicted, B still retained.
         assertEquals(1, state.pruneRetainedExpired(t24hAfterA))
         assertEquals(listOf("evt-b"), state.retainedExpiredEvents.map { it.id })
 
@@ -271,16 +272,18 @@ class ExpiryPolicyTest {
         val epoch = state.resetFor(endpoint)
 
         for (i in 1..25) {
-            val evt = makeEvent("evt-$i", "2026-12-26T11:59:00Z", cursor = i.toLong())
+            val expiryIso = Instant.ofEpochMilli(t0 - 60_000L + i * 1_000L).toString()
+            val evt = makeEvent("evt-$i", expiryIso, cursor = i.toLong())
             state.discardExpiredEvent(evt.id, fallbackEvent = evt, nowEpochMs = t0 + i * 1_000L)
         }
 
         assertEquals(ExpiryPolicy.MAX_RETAINED_EXPIRED, state.retainedExpiredEvents.size)
         val retainedIds = state.retainedExpiredEvents.map { it.id }
-        // Most recent 20 (evt-25 down to evt-6) retained; oldest 5 (evt-1..evt-5) evicted.
+        // Most recent 20 (evt-25 down to evt-6) retained; oldest 5 (evt-1..evt-5) evicted from display list.
         assertEquals((25 downTo 6).map { "evt-$it" }, retainedIds)
-        assertFalse(state.isKnownExpired("evt-1"))
-        assertFalse(state.isKnownExpired("evt-5"))
+        // B5 F2: expiredEventIds tombstone remains true even after eviction from the 20-card display cap.
+        assertTrue(state.isKnownExpired("evt-1"))
+        assertTrue(state.isKnownExpired("evt-5"))
         assertTrue(state.isKnownExpired("evt-6"))
         assertTrue(state.isKnownExpired("evt-25"))
         assertEquals(epoch, state.currentEpoch)
@@ -307,5 +310,118 @@ class ExpiryPolicyTest {
         assertTrue(state.currentEvents.isEmpty())
         assertEquals(listOf("evt-ws"), state.retainedExpiredEvents.map { it.id })
         assertEquals(EventStatus.EXPIRED, state.retainedExpiredEvents.first().status)
+    }
+
+    @Test
+    fun authoritativePendingGuardBlocksStaleDetailCopyAfterExpireOrOmit() {
+        val endpoint = "https://gate.example.com"
+        val nowMs = Instant.parse("2026-12-26T12:00:00Z").toEpochMilli()
+        val state = LiveFeedState()
+        val epoch = state.resetFor(endpoint)
+
+        val detailCopy = makeEvent("evt-detail", "2026-12-26T12:30:00Z", cursor = 1L, risk = RiskLevel.RED)
+        state.mergeIfActive(endpoint, epoch, isDemoMode = false, incoming = listOf(detailCopy), nowEpochMs = nowMs)
+        assertEquals(
+            ExpiryPolicy.DecisionDispatchResult.PROCEED,
+            ExpiryPolicy.checkAuthoritativePending(detailCopy.id, state.currentEvents, state.isKnownExpired(detailCopy.id), nowMs)
+        )
+
+        // Omitted by authoritative snapshot while detail sheet still holds stale unexpired copy.
+        state.reconcileSnapshotIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = emptyList(),
+            nowEpochMs = nowMs
+        )
+        assertEquals(
+            ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED,
+            ExpiryPolicy.checkAuthoritativePending(detailCopy.id, state.currentEvents, state.isKnownExpired(detailCopy.id), nowMs)
+        )
+
+        // Explicit expiry also blocks even if a stale list still had the event.
+        state.discardExpiredEvent(detailCopy.id, fallbackEvent = detailCopy, nowEpochMs = nowMs)
+        assertEquals(
+            ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED,
+            ExpiryPolicy.checkAuthoritativePending(detailCopy.id, listOf(detailCopy), state.isKnownExpired(detailCopy.id), nowMs)
+        )
+    }
+
+    @Test
+    fun omittedExpiredEventBeforePruneTickTransitionsToGreyCard() {
+        val endpoint = "https://gate.example.com"
+        val t0 = Instant.parse("2026-12-26T12:00:00Z").toEpochMilli()
+        val tAfterExpiry = Instant.parse("2026-12-26T12:02:00Z").toEpochMilli()
+        val state = LiveFeedState()
+        val epoch = state.resetFor(endpoint)
+
+        val expiringSoon = makeEvent("evt-race-omit", "2026-12-26T12:01:00Z", cursor = 1L)
+        state.mergeIfActive(endpoint, epoch, isDemoMode = false, incoming = listOf(expiringSoon), nowEpochMs = t0)
+        assertEquals(listOf("evt-race-omit"), state.currentEvents.map { it.id })
+
+        // Snapshot arrives before pruneExpired() tick and omits the newly expired card.
+        state.reconcileSnapshotIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = emptyList(),
+            nowEpochMs = tAfterExpiry
+        )
+        assertTrue(state.currentEvents.isEmpty())
+        assertEquals(listOf("evt-race-omit"), state.retainedExpiredEvents.map { it.id })
+        assertEquals(EventStatus.EXPIRED, state.retainedExpiredEvents.first().status)
+    }
+
+    @Test
+    fun retentionAnchorsToServerExpiryWhenObservedAlreadyExpired() {
+        val endpoint = "https://gate.example.com"
+        val twelveHoursMs = 12L * 60L * 60L * 1000L
+        val tServerExpiry = Instant.parse("2026-12-26T00:00:00Z").toEpochMilli()
+        val tObserved = tServerExpiry + twelveHoursMs // already expired 12h ago
+        val state = LiveFeedState()
+        state.resetFor(endpoint)
+
+        val staleEvt = makeEvent("evt-12h-old", "2026-12-26T00:00:00Z", cursor = 1L)
+        state.discardExpiredEvent(staleEvt.id, fallbackEvent = staleEvt, nowEpochMs = tObserved)
+        assertEquals(listOf("evt-12h-old"), state.retainedExpiredEvents.map { it.id })
+
+        // 11h59m after observation (~23h59m after server expiry): still retained.
+        assertEquals(0, state.pruneRetainedExpired(tObserved + twelveHoursMs - 60_000L))
+        assertEquals(listOf("evt-12h-old"), state.retainedExpiredEvents.map { it.id })
+
+        // 12h after observation (24h after server expiry): evicted.
+        assertEquals(1, state.pruneRetainedExpired(tObserved + twelveHoursMs))
+        assertTrue(state.retainedExpiredEvents.isEmpty())
+    }
+
+    @Test
+    fun cursorRegressionDoesNotCoexistLiveAndGreyForSameId() {
+        val endpoint = "https://gate.example.com"
+        val t0 = Instant.parse("2026-12-26T12:00:00Z").toEpochMilli()
+        val state = LiveFeedState()
+        val epoch = state.resetFor(endpoint, initialInstanceId = "boot-1")
+
+        val evt = makeEvent("evt-dup", "2026-12-26T12:01:00Z", cursor = 10L)
+        state.mergeIfActive(endpoint, epoch, isDemoMode = false, incoming = listOf(evt), nowEpochMs = t0)
+        state.pruneExpired(t0 + 120_000L)
+        assertTrue(state.currentEvents.isEmpty())
+        assertEquals(listOf("evt-dup"), state.retainedExpiredEvents.map { it.id })
+
+        // Cursor regression / daemon restart clears decidedIds; grey card MUST win and never coexist.
+        var regressed = false
+        state.reconcileSnapshotIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = listOf(evt.copy(expiry = "2026-12-26T13:00:00Z", cursor = 1L, status = EventStatus.PENDING)),
+            previousCursor = 10L,
+            latestCursor = 1L,
+            instanceId = "boot-2",
+            nowEpochMs = t0 + 120_000L,
+            onCursorRegressed = { regressed = true }
+        )
+        assertTrue(regressed)
+        assertTrue("Grey card must win; event must not resurrect into currentEvents", state.currentEvents.isEmpty())
+        assertEquals(listOf("evt-dup"), state.retainedExpiredEvents.map { it.id })
     }
 }

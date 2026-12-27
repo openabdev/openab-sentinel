@@ -35,15 +35,29 @@ final class LiveFeedState {
         expiredEventIds.contains(eventId)
     }
 
+    private func isRetainedExpired(eventId: String) -> Bool {
+        retainedExpiredCards.contains(where: { $0.event.id == eventId })
+    }
+
+    /// Anchors the 24h retention clock to `min(serverExpiry, now)` (B2 F1 + B11 F2).
+    static func effectiveExpiredAt(for event: GateEvent, now: Date) -> Date {
+        min(event.expiry, now)
+    }
+
     private func retainExpired(_ event: GateEvent, now: Date) {
-        if retainedExpiredCards.contains(where: { $0.event.id == event.id }) {
+        // Strict invariant: an event cannot coexist in both active pending and retained grey lists (B5 F1).
+        currentEvents.removeAll { $0.id == event.id }
+        expiredEventIds.insert(event.id)
+        if isRetainedExpired(eventId: event.id) {
             pruneRetainedExpired(now: now)
             return
         }
+        let anchor = Self.effectiveExpiredAt(for: event, now: now)
         retainedExpiredCards.insert(
-            RetainedExpiredCard(event: event.markedExpired(), expiredAt: now),
+            RetainedExpiredCard(event: event.markedExpired(), expiredAt: anchor),
             at: 0
         )
+        retainedExpiredCards.sort { $0.expiredAt > $1.expiredAt }
         pruneRetainedExpired(now: now)
     }
 
@@ -107,7 +121,7 @@ final class LiveFeedState {
                 }
                 onCursorAdvanced(evt.cursor)
             }
-            if decidedIds.contains(evt.id) {
+            if decidedIds.contains(evt.id) || isRetainedExpired(eventId: evt.id) {
                 currentEvents.removeAll { $0.id == evt.id }
                 eventLiveSeq.removeValue(forKey: evt.id)
                 continue
@@ -166,7 +180,7 @@ final class LiveFeedState {
             if evt.cursor > snapshotMax {
                 snapshotMax = evt.cursor
             }
-            if decidedIds.contains(evt.id) {
+            if decidedIds.contains(evt.id) || isRetainedExpired(eventId: evt.id) {
                 continue
             }
             guard evt.status == .pending && !evt.isExpired(at: now) else {
@@ -185,12 +199,28 @@ final class LiveFeedState {
             reconciledById[evt.id] = evt
         }
 
+        // Preserve grey-card visibility for omitted existing events whose TTL already expired
+        // before the 1s prune tick ran (B11 F3).
+        let snapshotIds = Set(snapshot.map(\.id))
+        for existing in currentEvents {
+            if !snapshotIds.contains(existing.id),
+               !decidedIds.contains(existing.id),
+               existing.isExpired(at: now) {
+                decidedIds.insert(existing.id)
+                expiredEventIds.insert(existing.id)
+                retainExpired(existing, now: now)
+            }
+        }
+
         // Preserve any undecided, unexpired live WS events that arrived after snapshotStartSeq.
         var postSnapshotLiveMax: Int64 = 0
         var preservedLiveIds: Set<String> = []
         for existing in currentEvents {
             let seq = eventLiveSeq[existing.id] ?? -1
-            if !decidedIds.contains(existing.id), seq > startSeq, !existing.isExpired(at: now) {
+            if !decidedIds.contains(existing.id),
+               !isRetainedExpired(eventId: existing.id),
+               seq > startSeq,
+               !existing.isExpired(at: now) {
                 if reconciledById[existing.id] == nil {
                     orderedIds.append(existing.id)
                 }

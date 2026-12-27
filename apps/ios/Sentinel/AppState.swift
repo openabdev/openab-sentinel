@@ -169,10 +169,12 @@ final class AppState: ObservableObject {
             pruneRetainedExpiredCards(now: now)
             return
         }
+        let anchor = LiveFeedState.effectiveExpiredAt(for: event, now: now)
         retainedExpiredCards.insert(
-            RetainedExpiredCard(event: event.markedExpired(), expiredAt: now),
+            RetainedExpiredCard(event: event.markedExpired(), expiredAt: anchor),
             at: 0
         )
+        retainedExpiredCards.sort { $0.expiredAt > $1.expiredAt }
         pruneRetainedExpiredCards(now: now)
     }
 

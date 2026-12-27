@@ -343,14 +343,15 @@ final class HoldExpiryTests: XCTestCase {
     func testRetainedExpiredPrunesAfter24HoursAndClearsOnColdLaunch() {
         let endpoint = "https://gate.example.com"
         let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let tServerExpiryA = t0.addingTimeInterval(30)
         let tExpireA = t0.addingTimeInterval(60)
         let tExpireB = tExpireA.addingTimeInterval(3600)
-        let tAlmost24hAfterA = tExpireA.addingTimeInterval(GateEvent.expiredRetentionInterval - 1)
-        let t24hAfterA = tExpireA.addingTimeInterval(GateEvent.expiredRetentionInterval)
+        let tAlmost24hAfterA = tServerExpiryA.addingTimeInterval(GateEvent.expiredRetentionInterval - 1)
+        let t24hAfterA = tServerExpiryA.addingTimeInterval(GateEvent.expiredRetentionInterval)
 
         let feed = LiveFeedState()
         feed.reset(endpoint: endpoint, epoch: 1, initialCursor: 0)
-        let evtA = makeEvent(id: "evt-a", expiry: t0.addingTimeInterval(30), cursor: 1)
+        let evtA = makeEvent(id: "evt-a", expiry: tServerExpiryA, cursor: 1)
         let evtB = makeEvent(id: "evt-b", expiry: t0.addingTimeInterval(1800), cursor: 2)
 
         feed.mergeEventsIfActive(endpoint: endpoint, epoch: 1, isDemoMode: false, incoming: [evtA, evtB], now: t0)
@@ -360,11 +361,11 @@ final class HoldExpiryTests: XCTestCase {
         feed.pruneExpired(now: tExpireB)
         XCTAssertEqual(feed.retainedExpiredEvents.map(\.id), ["evt-b", "evt-a"])
 
-        // Just before 24h after A's expiry: both retained.
+        // Just before 24h after A's server expiry: both retained.
         XCTAssertEqual(feed.pruneRetainedExpired(now: tAlmost24hAfterA), 0)
         XCTAssertEqual(feed.retainedExpiredEvents.map(\.id), ["evt-b", "evt-a"])
 
-        // Exactly 24h after A's expiry: A evicted, B still retained.
+        // Exactly 24h after A's server expiry: A evicted, B still retained.
         XCTAssertEqual(feed.pruneRetainedExpired(now: t24hAfterA), 1)
         XCTAssertEqual(feed.retainedExpiredEvents.map(\.id), ["evt-b"])
 
@@ -385,13 +386,15 @@ final class HoldExpiryTests: XCTestCase {
         feed.reset(endpoint: endpoint, epoch: 1, initialCursor: 0)
 
         for i in 1...25 {
-            let evt = makeEvent(id: "evt-\(i)", expiry: t0.addingTimeInterval(-60), cursor: Int64(i))
+            let evt = makeEvent(id: "evt-\(i)", expiry: t0.addingTimeInterval(-60 + TimeInterval(i)), cursor: Int64(i))
             feed.discardExpiredEvent(eventId: evt.id, fallbackEvent: evt, now: t0.addingTimeInterval(TimeInterval(i)))
         }
 
         XCTAssertEqual(feed.retainedExpiredEvents.count, GateEvent.maxRetainedExpiredCards)
         let expectedIds = (1...25).reversed().prefix(20).map { "evt-\($0)" }
         XCTAssertEqual(feed.retainedExpiredEvents.map(\.id), expectedIds)
+        XCTAssertTrue(feed.isKnownExpired(eventId: "evt-1"))
+        XCTAssertTrue(feed.isKnownExpired(eventId: "evt-25"))
     }
 
     func testServerExpiredWsFrameTransitionsPendingCardToRetainedGreyCard() {
@@ -409,5 +412,76 @@ final class HoldExpiryTests: XCTestCase {
         XCTAssertTrue(feed.currentEvents.isEmpty)
         XCTAssertEqual(feed.retainedExpiredEvents.map(\.id), ["evt-ws"])
         XCTAssertEqual(feed.retainedExpiredEvents[0].status, .expired)
+    }
+
+    func testOmittedExpiredEventBeforePruneTickTransitionsToGreyCard() {
+        let endpoint = "https://gate.example.com"
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let tAfterExpiry = t0.addingTimeInterval(120)
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialCursor: 0)
+
+        let expiringSoon = makeEvent(id: "evt-race-omit", expiry: t0.addingTimeInterval(60), cursor: 1)
+        feed.mergeEventsIfActive(endpoint: endpoint, epoch: 1, isDemoMode: false, incoming: [expiringSoon], now: t0)
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-race-omit"])
+
+        // Snapshot arrives before pruneExpired() tick and omits the newly expired card.
+        feed.reconcileSnapshotIfActive(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: [],
+            now: tAfterExpiry
+        )
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+        XCTAssertEqual(feed.retainedExpiredEvents.map(\.id), ["evt-race-omit"])
+        XCTAssertEqual(feed.retainedExpiredEvents[0].status, .expired)
+    }
+
+    func testRetentionAnchorsToServerExpiryWhenObservedAlreadyExpired() {
+        let endpoint = "https://gate.example.com"
+        let twelveHours: TimeInterval = 12 * 60 * 60
+        let tServerExpiry = Date(timeIntervalSince1970: 1_800_000_000)
+        let tObserved = tServerExpiry.addingTimeInterval(twelveHours)
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialCursor: 0)
+
+        let staleEvt = makeEvent(id: "evt-12h-old", expiry: tServerExpiry, cursor: 1)
+        feed.discardExpiredEvent(eventId: staleEvt.id, fallbackEvent: staleEvt, now: tObserved)
+        XCTAssertEqual(feed.retainedExpiredEvents.map(\.id), ["evt-12h-old"])
+
+        // 11h59m after observation (~23h59m after server expiry): still retained.
+        XCTAssertEqual(feed.pruneRetainedExpired(now: tObserved.addingTimeInterval(twelveHours - 60)), 0)
+        XCTAssertEqual(feed.retainedExpiredEvents.map(\.id), ["evt-12h-old"])
+
+        // 12h after observation (24h after server expiry): evicted.
+        XCTAssertEqual(feed.pruneRetainedExpired(now: tObserved.addingTimeInterval(twelveHours)), 1)
+        XCTAssertTrue(feed.retainedExpiredEvents.isEmpty)
+    }
+
+    func testRetainedGreyCardCannotCoexistWithPendingCardOfSameId() {
+        let endpoint = "https://gate.example.com"
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialCursor: 0)
+
+        let evt = makeEvent(id: "evt-dup", expiry: t0.addingTimeInterval(60), cursor: 10)
+        feed.mergeEventsIfActive(endpoint: endpoint, epoch: 1, isDemoMode: false, incoming: [evt], now: t0)
+        feed.pruneExpired(now: t0.addingTimeInterval(120))
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+        XCTAssertEqual(feed.retainedExpiredEvents.map(\.id), ["evt-dup"])
+
+        // Reconcile/merge with same ID must not allow coexistence (grey wins).
+        let revived = makeEvent(id: "evt-dup", expiry: t0.addingTimeInterval(3600), cursor: 1, status: .pending)
+        feed.reconcileSnapshotIfActive(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: [revived],
+            previousCursor: 10,
+            now: t0.addingTimeInterval(120)
+        )
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+        XCTAssertEqual(feed.retainedExpiredEvents.map(\.id), ["evt-dup"])
     }
 }
