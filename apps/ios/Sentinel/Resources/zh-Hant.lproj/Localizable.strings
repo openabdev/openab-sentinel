@@ -154,6 +154,7 @@
 "detail_payload_ref" = "引用：%@";
 "detail_payload_empty" = "此事件未附帶解碼後的請求內容。";
 "detail_expired_banner" = "此請求已過期";
+"detail_removed_remotely_banner" = "此請求已不在待審核清單中";
 "detail_expired_label" = "已過期";
 "detail_expiry_label" = "逾時自動拒絕：%@";
 "detail_verifying" = "驗證中…";

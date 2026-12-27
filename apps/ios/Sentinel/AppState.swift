@@ -1848,6 +1848,7 @@ final class AppState: ObservableObject {
         if accepted {
             events = liveFeedState.currentEvents
             syncRetainedExpiredFromLiveFeed()
+            reconcileSelectedEventForDetail(removedNotice: false)
             ensureExpiryTicker()
         }
     }
@@ -1908,10 +1909,7 @@ final class AppState: ObservableObject {
             guard accepted else { return .noData }
             events = liveFeedState.currentEvents
             syncRetainedExpiredFromLiveFeed()
-            if let detail = selectedEventForDetail,
-               !events.contains(where: { $0.id == detail.id }) {
-                selectedEventForDetail = nil
-            }
+            reconcileSelectedEventForDetail(removedNotice: true)
             ensureExpiryTicker()
             let fetchedIds = Set(events.map(\.id))
             let hasNewData = fetchedIds != previousIds
@@ -1924,6 +1922,39 @@ final class AppState: ObservableObject {
             return .failed
         } catch {
             return .failed
+        }
+    }
+
+    /// Reconciles the currently expanded card overlay against authoritative `events` and
+    /// `retainedExpiredCards` (#333).
+    /// - Same-ID match in `events`: refreshes `selectedEventForDetail` so the overlay stays
+    ///   in sync with live updates (risk, title, reason, expiry, payload).
+    /// - Match in `retainedExpiredCards`: keeps the read-only expired card open and refreshes
+    ///   its copy if needed.
+    /// - Omitted non-retained card when `removedNotice` is `true` (authoritative snapshot):
+    ///   dismisses the overlay and shows a localized notice banner.
+    @MainActor
+    func reconcileSelectedEventForDetail(removedNotice: Bool) {
+        guard let detail = selectedEventForDetail else { return }
+        if let updated = events.first(where: { $0.id == detail.id }) {
+            if detail != updated {
+                selectedEventForDetail = updated
+            }
+            return
+        }
+        if let retained = retainedExpiredCards.first(where: { $0.event.id == detail.id }) {
+            if detail != retained.event {
+                selectedEventForDetail = retained.event
+            }
+            return
+        }
+        if removedNotice {
+            selectedEventForDetail = nil
+            if isEventKnownExpired(id: detail.id) {
+                setStatusBanner(L10n.t("detail_expired_banner", appLanguage), isError: true)
+            } else {
+                setStatusBanner(L10n.t("detail_removed_remotely_banner", appLanguage), isError: false)
+            }
         }
     }
 

@@ -525,6 +525,16 @@ struct InlineExpandedCardState: Equatable {
         resetDrag()
     }
 
+    mutating func applySameEventUpdate(risk: GateEvent.RiskLevel, isExpired: Bool) {
+        if isExpired {
+            markExpired()
+            return
+        }
+        if risk == .red && (isDraggingHorizontally || dragOffsetX != 0) {
+            resetDrag()
+        }
+    }
+
     mutating func beginSwipeDecision() -> Int {
         isDraggingHorizontally = false
         swipeGeneration &+= 1
@@ -1135,7 +1145,30 @@ private struct InlineExpandedCardView: View {
         .onChange(of: event.id) { _, newId in
             cardState.resetForEvent(id: newId, isExpired: event.isExpired(at: appState.nowProvider()))
         }
-        .task(id: event.id) {
+        .onChange(of: event.risk) { _, newRisk in
+            let expiredNow = event.isExpired(at: appState.nowProvider())
+            if expiredNow || (newRisk == .red && (cardState.isDraggingHorizontally || cardState.dragOffsetX != 0)) {
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
+                    cardState.applySameEventUpdate(risk: newRisk, isExpired: expiredNow)
+                }
+            }
+        }
+        .onChange(of: event.status) { _, _ in
+            if event.isExpired(at: appState.nowProvider()) {
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
+                    cardState.markExpired()
+                }
+            }
+        }
+        .onChange(of: event.expiry) { _, _ in
+            if event.isExpired(at: appState.nowProvider()) {
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
+                    cardState.markExpired()
+                }
+                appState.discardExpiredEvent(eventId: event.id, showBanner: false)
+            }
+        }
+        .task(id: "\(event.id)|\(event.expiry.timeIntervalSince1970)") {
             if event.isExpired(at: appState.nowProvider()) {
                 withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
                     cardState.markExpired()

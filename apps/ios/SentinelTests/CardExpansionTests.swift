@@ -73,6 +73,47 @@ final class CardExpansionTests: XCTestCase {
         XCTAssertEqual(state.dragOffsetX, 0)
     }
 
+    func testSameEventRiskEscalationToRedResetsActiveDragAndRejectsStaleCallback() {
+        var state = InlineExpandedCardState(eventId: "evt_esc", isExpired: false)
+        state.isDraggingHorizontally = true
+        state.dragOffsetX = 180
+        let gen = state.beginSwipeDecision()
+
+        state.applySameEventUpdate(risk: .red, isExpired: false)
+
+        XCTAssertFalse(state.isExpired)
+        XCTAssertEqual(state.dragOffsetX, 0)
+        XCTAssertFalse(state.isDraggingHorizontally)
+        XCTAssertFalse(state.shouldExecuteDelayedDecision(eventId: "evt_esc", generation: gen))
+    }
+
+    func testSameEventUpdateWhenExpiredMarksInertAndResetsDrag() {
+        var state = InlineExpandedCardState(eventId: "evt_same_exp", isExpired: false)
+        state.isDraggingHorizontally = true
+        state.dragOffsetX = -150
+        let gen = state.beginSwipeDecision()
+
+        state.applySameEventUpdate(risk: .orange, isExpired: true)
+
+        XCTAssertTrue(state.isExpired)
+        XCTAssertFalse(state.isSigning)
+        XCTAssertEqual(state.dragOffsetX, 0)
+        XCTAssertFalse(state.isDraggingHorizontally)
+        XCTAssertFalse(state.shouldExecuteDelayedDecision(eventId: "evt_same_exp", generation: gen))
+    }
+
+    func testSameEventNonRedUpdatePreservesActiveDrag() {
+        var state = InlineExpandedCardState(eventId: "evt_nonred", isExpired: false)
+        state.isDraggingHorizontally = true
+        state.dragOffsetX = 95
+
+        state.applySameEventUpdate(risk: .orange, isExpired: false)
+
+        XCTAssertFalse(state.isExpired)
+        XCTAssertTrue(state.isDraggingHorizontally)
+        XCTAssertEqual(state.dragOffsetX, 95)
+    }
+
     // MARK: - Localization & HTML cleanup checks
 
     func testNativeExpandedCardStringsExistInBothLocales() {
@@ -88,6 +129,8 @@ final class CardExpansionTests: XCTestCase {
         XCTAssertFalse(L10n.t("decision_deny_short", .en).isEmpty)
         XCTAssertFalse(L10n.t("detail_locked_swipe_feedback", .zhHant).isEmpty)
         XCTAssertFalse(L10n.t("detail_locked_swipe_feedback", .en).isEmpty)
+        XCTAssertFalse(L10n.t("detail_removed_remotely_banner", .zhHant).isEmpty)
+        XCTAssertFalse(L10n.t("detail_removed_remotely_banner", .en).isEmpty)
     }
 
     func testPlaceholderHTMLHasNoDeadExpansionCodeAndPreservesBilingualAndExpiredContracts() throws {

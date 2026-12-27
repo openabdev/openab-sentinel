@@ -664,4 +664,135 @@ final class HoldExpiryTests: XCTestCase {
         XCTAssertGreaterThan(state.cardRenderRevision, revBefore)
         XCTAssertTrue(state.decisionHistory.isEmpty)
     }
+
+    // MARK: - Expanded card snapshot semantics (#333)
+
+    func testMergeLiveEventsSyncsSameIdUpdateToSelectedEventForDetail() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let endpoint = "https://gate.example.com"
+        let appState = makeTestAppState(now: now)
+        let epoch: UInt64 = 0
+
+        let initial = GateEvent(
+            id: "evt-sync",
+            cursor: 1,
+            caller: "agent-alpha",
+            target: "org/repo",
+            action: "write",
+            title: "Initial title",
+            reason: "Initial reason",
+            bodyRef: nil,
+            scan: .init(),
+            risk: .orange,
+            expiry: now.addingTimeInterval(300),
+            status: .pending
+        )
+        appState.mergeLiveEvents([initial], endpoint: endpoint, epoch: epoch)
+        appState.openEvent(id: "evt-sync")
+        XCTAssertEqual(appState.selectedEventForDetail?.title, "Initial title")
+        XCTAssertEqual(appState.selectedEventForDetail?.risk, .orange)
+
+        let updated = GateEvent(
+            id: "evt-sync",
+            cursor: 2,
+            caller: "agent-alpha",
+            target: "org/repo",
+            action: "write",
+            title: "Updated title",
+            reason: "Escalated reason",
+            bodyRef: nil,
+            scan: .init(),
+            risk: .red,
+            expiry: now.addingTimeInterval(120),
+            status: .pending
+        )
+        appState.mergeLiveEvents([updated], endpoint: endpoint, epoch: epoch)
+
+        XCTAssertEqual(appState.selectedEventForDetail?.id, "evt-sync")
+        XCTAssertEqual(appState.selectedEventForDetail?.title, "Updated title")
+        XCTAssertEqual(appState.selectedEventForDetail?.reason, "Escalated reason")
+        XCTAssertEqual(appState.selectedEventForDetail?.risk, .red)
+        XCTAssertEqual(appState.selectedEventForDetail?.expiry, now.addingTimeInterval(120))
+    }
+
+    func testReconcileSelectedEventForDetailSyncsSameIdUpdateAndPreservesRetainedExpired() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let appState = makeTestAppState(now: now)
+
+        let oldPending = makeEvent(id: "evt-snap-sync", expiry: now.addingTimeInterval(300), cursor: 1, risk: .orange)
+        let newPending = GateEvent(
+            id: "evt-snap-sync",
+            cursor: 2,
+            caller: oldPending.caller,
+            target: oldPending.target,
+            action: oldPending.action,
+            title: "Snapshot updated title",
+            reason: "Updated reason",
+            bodyRef: nil,
+            scan: .init(),
+            risk: .red,
+            expiry: now.addingTimeInterval(90),
+            status: .pending
+        )
+        appState.events = [newPending]
+        appState.selectedEventForDetail = oldPending
+        appState.reconcileSelectedEventForDetail(removedNotice: true)
+        XCTAssertEqual(appState.selectedEventForDetail, newPending)
+        XCTAssertNil(appState.statusBanner)
+
+        // Retained expired card stays open across authoritative refresh even when absent from `events`.
+        let endpoint = "https://gate.example.com"
+        appState.liveFeedState.reset(endpoint: endpoint, epoch: 0, initialCursor: 0)
+        let expiredEvt = makeEvent(id: "evt-retained-open", expiry: now.addingTimeInterval(-60), cursor: 3, risk: .orange)
+        appState.liveFeedState.mergeEventsIfActive(
+            endpoint: endpoint,
+            epoch: 0,
+            isDemoMode: false,
+            incoming: [expiredEvt],
+            now: now.addingTimeInterval(-120)
+        )
+        appState.pruneExpiredEvents(now: now)
+        appState.events = []
+        appState.openEvent(id: "evt-retained-open")
+        XCTAssertEqual(appState.selectedEventForDetail?.id, "evt-retained-open")
+        XCTAssertEqual(appState.selectedEventForDetail?.status, .expired)
+
+        appState.reconcileSelectedEventForDetail(removedNotice: true)
+        XCTAssertEqual(appState.selectedEventForDetail?.id, "evt-retained-open")
+        XCTAssertEqual(appState.selectedEventForDetail?.status, .expired)
+        XCTAssertNil(appState.statusBanner)
+    }
+
+    func testReconcileSelectedEventForDetailShowsRemovedNoticeOnExternalRemoval() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let appState = makeTestAppState(now: now)
+        let pending = makeEvent(id: "evt-removed-remotely", expiry: now.addingTimeInterval(600), cursor: 1, risk: .orange)
+        appState.events = []
+        appState.selectedEventForDetail = pending
+
+        // Incremental merge (removedNotice: false) does not dismiss.
+        appState.reconcileSelectedEventForDetail(removedNotice: false)
+        XCTAssertEqual(appState.selectedEventForDetail?.id, "evt-removed-remotely")
+        XCTAssertNil(appState.statusBanner)
+
+        // Authoritative snapshot (removedNotice: true) dismisses and posts localized notice.
+        appState.reconcileSelectedEventForDetail(removedNotice: true)
+        XCTAssertNil(appState.selectedEventForDetail)
+        XCTAssertEqual(appState.statusBanner, L10n.t("detail_removed_remotely_banner", appState.appLanguage))
+        XCTAssertFalse(appState.statusBannerIsError)
+    }
+
+    func testReconcileSelectedEventForDetailShowsExpiredBannerWhenTombstonedExpired() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let appState = makeTestAppState(now: now)
+        let tombstoned = makeEvent(id: "evt-tombstoned", expiry: now.addingTimeInterval(-30), cursor: 1, risk: .orange)
+        appState.events = []
+        appState.discardExpiredEvent(eventId: "evt-tombstoned", showBanner: false)
+        appState.selectedEventForDetail = tombstoned
+
+        appState.reconcileSelectedEventForDetail(removedNotice: true)
+        XCTAssertNil(appState.selectedEventForDetail)
+        XCTAssertEqual(appState.statusBanner, L10n.t("detail_expired_banner", appState.appLanguage))
+        XCTAssertTrue(appState.statusBannerIsError)
+    }
 }

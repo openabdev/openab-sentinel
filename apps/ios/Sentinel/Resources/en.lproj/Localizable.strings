@@ -154,6 +154,7 @@
 "detail_payload_ref" = "Ref: %@";
 "detail_payload_empty" = "No decoded request payload attached to this event.";
 "detail_expired_banner" = "This request has expired";
+"detail_removed_remotely_banner" = "This request is no longer pending";
 "detail_expired_label" = "Expired";
 "detail_expiry_label" = "Auto-deny at: %@";
 "detail_verifying" = "Verifying…";
