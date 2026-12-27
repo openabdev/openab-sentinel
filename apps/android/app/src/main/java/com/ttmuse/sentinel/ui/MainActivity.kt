@@ -1024,11 +1024,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     private fun handleDecision(event: GateEvent, decision: DecisionKind) {
-        scope.launch {
+        scope.launch(Dispatchers.Main.immediate) {
             executeDecisionFlow(
                 event = event,
                 decision = decision,
-                isDemoMode = store.demoModeEnabled,
+                isDemoMode = { store.demoModeEnabled },
                 pendingEvents = { currentEvents() },
                 isKnownExpired = { id -> liveFeedState.isKnownExpired(id) },
                 discardExpiredLocally = { id, fallback -> discardExpiredLocally(id, fallbackEvent = fallback) },
@@ -1351,7 +1351,7 @@ internal enum class DecisionExecutionOutcome {
 internal suspend fun executeDecisionFlow(
     event: GateEvent,
     decision: DecisionKind,
-    isDemoMode: Boolean,
+    isDemoMode: () -> Boolean,
     pendingEvents: () -> List<GateEvent>,
     isKnownExpired: (String) -> Boolean,
     discardExpiredLocally: (String, GateEvent) -> Unit,
@@ -1364,7 +1364,7 @@ internal suspend fun executeDecisionFlow(
     if (ExpiryPolicy.checkAuthoritativePending(
             eventId = event.id,
             pendingEvents = pendingEvents(),
-            isKnownExpired = !isDemoMode && isKnownExpired(event.id)
+            isKnownExpired = !isDemoMode() && isKnownExpired(event.id)
         ) == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED
     ) {
         discardExpiredLocally(event.id, event)
@@ -1382,14 +1382,14 @@ internal suspend fun executeDecisionFlow(
     if (ExpiryPolicy.checkAuthoritativePending(
             eventId = event.id,
             pendingEvents = pendingEvents(),
-            isKnownExpired = !isDemoMode && isKnownExpired(event.id)
+            isKnownExpired = !isDemoMode() && isKnownExpired(event.id)
         ) == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED
     ) {
         discardExpiredLocally(event.id, event)
         return DecisionExecutionOutcome.DISCARDED_POST_BIOMETRIC
     }
 
-    if (isDemoMode) {
+    if (isDemoMode()) {
         onDemoDecision(allowed.verified)
         return DecisionExecutionOutcome.DEMO_RECORDED
     }
