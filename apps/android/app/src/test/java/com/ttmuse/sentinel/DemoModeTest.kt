@@ -66,6 +66,13 @@ class DemoModeTest {
         assertEquals(RiskLevel.RED, events[2].risk)
         assertFalse("Red demo card must not allow swipe approve", events[2].canSwipeApprove)
         assertEquals(RiskLevel.NONE, events[3].risk)
+        val banned = listOf("調整設定", "更新資源", "執行操作", "修改設定", "一般操作", "其他操作", "未知操作")
+        val allowedVerbs = listOf("開", "改", "刪", "合併")
+        for (event in events) {
+            assertFalse("Action '${event.action}' must not be vague", banned.any { event.action.contains(it) })
+            val firstWord = event.action.trim().split(" ").firstOrNull() ?: ""
+            assertTrue("Action '${event.action}' must start with allowed verb", allowedVerbs.contains(firstWord))
+        }
     }
 
     @Test

@@ -721,8 +721,16 @@ impl ApnsDaemonState {
         visibility: Option<String>,
         github_login: Option<String>,
     ) -> bool {
-        self.store
-            .update_event_display_metadata(event_id, title, visibility, github_login)
+        let sanitized_title = title
+            .as_deref()
+            .map(crate::card_display::sanitize_card_title)
+            .filter(|s| !s.is_empty());
+        self.store.update_event_display_metadata(
+            event_id,
+            sanitized_title,
+            visibility,
+            github_login,
+        )
     }
 
     /// Records an `event_id -> hold_id` correlation entry for the decision bridge.

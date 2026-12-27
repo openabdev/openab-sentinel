@@ -113,7 +113,6 @@
     line-height: 1.15;
     margin: 0 0 4px 0;
     color: #fff;
-    text-transform: uppercase;
   }
   body[data-theme="style-b"] .hero-repo {
     font-size: 13px;
@@ -633,7 +632,7 @@
         ? '私人 repo'
         : (rawVis === 'public' || rawVis === '公開 repo' ? '公開 repo' : '');
     const repoLine = repoVisibility ? `${event.target} · ${repoVisibility}` : `${event.target}`;
-    const actionHeadline = String(event.action ?? '').toUpperCase();
+    const actionHeadline = String(event.action ?? '');
     return `
       <article class="card deck-card ${deckClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}">
         ${stampHtml}

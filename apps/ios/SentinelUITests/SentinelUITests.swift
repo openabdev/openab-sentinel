@@ -76,9 +76,9 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(webView.staticTexts["Sentinel Gate"].firstMatch.waitForExistence(timeout: 5), "Top bar should show 'Sentinel Gate'")
         XCTAssertTrue(webView.staticTexts["ttmuse"].firstMatch.exists, "Caller username should be visible in top bar")
 
-        // 2. Oversized action headline (uppercased, appears once)
-        let headline = webView.staticTexts["開 ISSUE"].firstMatch
-        XCTAssertTrue(headline.exists, "Oversized action headline '開 ISSUE' should be visible")
+        // 2. Oversized action headline (preserves exact case, appears once)
+        let headline = webView.staticTexts["開 issue"].firstMatch
+        XCTAssertTrue(headline.exists, "Oversized action headline '開 issue' should be visible")
 
         // 3. Target repo + visibility line
         let repoPredicate = NSPredicate(format: "label CONTAINS 'openab' AND label CONTAINS '公開 repo'")
@@ -180,7 +180,7 @@ final class SentinelUITests: XCTestCase {
 
         let webView = app.webViews.firstMatch
         XCTAssertTrue(webView.waitForExistence(timeout: 10), "Gate cards WKWebView should be visible")
-        XCTAssertTrue(webView.staticTexts["開 ISSUE"].firstMatch.waitForExistence(timeout: 5), "Orange card should be on top of stack")
+        XCTAssertTrue(webView.staticTexts["開 issue"].firstMatch.waitForExistence(timeout: 5), "Orange card should be on top of stack")
         XCTAssertTrue(
             webView.staticTexts.matching(NSPredicate(format: "label CONTAINS '左滑核准'")).firstMatch.exists,
             "Default deck hint should indicate Left = approve"
@@ -290,7 +290,7 @@ final class SentinelUITests: XCTestCase {
 
         let webView = app.webViews.firstMatch
         XCTAssertTrue(webView.waitForExistence(timeout: 10))
-        XCTAssertTrue(webView.staticTexts["開 ISSUE"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(webView.staticTexts["開 issue"].firstMatch.waitForExistence(timeout: 5))
 
         // Dismiss the top Orange card via default left swipe so Red card is on top.
         let start = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.80, dy: 0.35))
@@ -488,7 +488,7 @@ final class SentinelUITests: XCTestCase {
 
         let webView = app.webViews.firstMatch
         XCTAssertTrue(webView.waitForExistence(timeout: 10), "Gate cards WKWebView should be visible")
-        XCTAssertTrue(webView.staticTexts["開 ISSUE"].firstMatch.waitForExistence(timeout: 5), "Orange card should be on top of stack")
+        XCTAssertTrue(webView.staticTexts["開 issue"].firstMatch.waitForExistence(timeout: 5), "Orange card should be on top of stack")
 
         // Swipe LEFT on Orange card to promote the Red locked card.
         let start = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.80, dy: 0.35))
