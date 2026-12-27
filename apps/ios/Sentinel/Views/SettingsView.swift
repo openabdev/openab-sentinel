@@ -303,6 +303,80 @@ struct SettingsView: View {
             }
             .listRowBackground(SentinelShellPalette.surface)
 
+            Section("7. Autopilot（自動核准 #296）") {
+                LabeledContent("目前模式") {
+                    if let status = appState.autopilotStatus {
+                        let overrideNote = status.overridden
+                            ? " · 記憶體覆寫，磁碟：\(status.diskMode.displayLabel)"
+                            : ""
+                        Text("\(status.mode.displayLabel) (gen \(status.policyGeneration)\(overrideNote))")
+                            .foregroundStyle(status.mode == .green ? .green : SentinelShellPalette.secondaryText)
+                            .accessibilityIdentifier("autopilotModeText")
+                    } else if appState.autopilotIsLoading {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text("尚未載入")
+                            .foregroundStyle(SentinelShellPalette.secondaryText)
+                    }
+                }
+
+                if let status = appState.autopilotStatus {
+                    if status.activeScope.isEmpty {
+                        Text("目前沒有啟用 autopilot_tiers 的授權規則。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(status.activeScope) { scope in
+                            Text("• \(scope.identity) → \(scope.route) [\(scope.methods.joined(separator: ","))] \(scope.paths.joined(separator: ", "))")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(SentinelShellPalette.secondaryText)
+                        }
+                    }
+
+                    Button {
+                        let target: AutopilotMode = status.mode == .green ? .off : .green
+                        Task {
+                            await appState.toggleAutopilotMode(to: target)
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if appState.autopilotIsUpdating {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: status.mode == .green ? "pause.circle" : "play.circle")
+                            }
+                            Text(status.mode == .green ? "切換為 Off（需 Face ID）" : "切換為 Green（需 Face ID）")
+                        }
+                    }
+                    .disabled(appState.isDemoMode || appState.autopilotIsUpdating || appState.autopilotIsLoading)
+                    .accessibilityIdentifier("autopilotToggleButton")
+                }
+
+                Button {
+                    Task {
+                        await appState.refreshAutopilotStatus()
+                    }
+                } label: {
+                    Label("重新整理狀態", systemImage: "arrow.clockwise")
+                }
+                .disabled(appState.isDemoMode || appState.autopilotIsLoading || appState.autopilotIsUpdating)
+                .accessibilityIdentifier("autopilotRefreshButton")
+
+                if let err = appState.autopilotErrorMessage {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .accessibilityIdentifier("autopilotErrorText")
+                }
+
+                Text("此切換僅在記憶體中生效，伺服器重啟後會重啟回 policy.toml 值。Orange 模式於 MVP 階段鎖定關閉；Red 永遠型別鎖定。每次切換都會經過生物辨識並寫入伺服器稽核紀錄。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .listRowBackground(SentinelShellPalette.surface)
+
             Section("原況標示（Real vs Follow-up）") {
                 Text("REAL：Bundle 設定、UserDefaults 持久化、WKWebView 2-method bridge、Style A/B 即時切換、Face ID LocalAuthentication、Secure Enclave P-256 金鑰與 ECDSA-DER 簽章、live /api/v1/pairing/* PoP 配對客戶端、本機決定紀錄。")
                     .font(.caption)
@@ -321,6 +395,11 @@ struct SettingsView: View {
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
             activeAlternateIconName = UIApplication.shared.alternateIconName
+            if !appState.isDemoMode && appState.activeEnrollmentRecord != nil {
+                Task {
+                    await appState.refreshAutopilotStatus()
+                }
+            }
         }
     }
 

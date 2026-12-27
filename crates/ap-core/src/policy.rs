@@ -30,6 +30,17 @@ pub struct MatchedHoldGrant {
     pub allows_orange: bool,
 }
 
+/// Non-secret summary of a grant with `autopilot_tiers` enabled (`#296`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutopilotGrantScope {
+    pub grant_id: String,
+    pub identity: String,
+    pub route: String,
+    pub methods: Vec<String>,
+    pub paths: Vec<String>,
+    pub tiers: Vec<String>,
+}
+
 /// Compute a deterministic, position-independent `grant:<16-hex-sha256>` identifier
 /// from a grant's identity, route, decision, normalized sorted methods, normalized sorted
 /// path patterns, normalized sorted `body_predicates`, and normalized sorted
@@ -290,6 +301,61 @@ impl Snapshot {
     /// Convenience accessor for the global Autopilot maximum tier.
     pub fn autopilot_max_tier(&self) -> AutopilotMaxTier {
         self.autopilot.max_tier
+    }
+
+    /// Return a cloned snapshot with `autopilot.max_tier` overridden in memory.
+    ///
+    /// All routes, grants, channel labels, and `pending_window_secs` remain unchanged.
+    pub fn with_autopilot_max_tier(&self, max_tier: AutopilotMaxTier) -> Snapshot {
+        let mut next = self.clone();
+        next.autopilot.max_tier = max_tier;
+        next
+    }
+
+    /// Summary of grants with non-empty `autopilot_tiers` enabled in this snapshot.
+    ///
+    /// Contains no secrets, credentials, caller keys, or body values. Sorted deterministically
+    /// by `(identity, route, grant_id)`.
+    pub fn autopilot_scope(&self) -> Vec<AutopilotGrantScope> {
+        let mut scope = Vec::new();
+        for (identity, grants) in &self.grants {
+            let ids = self.grant_ids.get(identity);
+            for (idx, g) in grants.iter().enumerate() {
+                if g.autopilot_tiers.is_empty() {
+                    continue;
+                }
+                let grant_id = ids
+                    .and_then(|v| v.get(idx))
+                    .cloned()
+                    .unwrap_or_else(|| stable_grant_id(g));
+                let mut paths = Vec::with_capacity(g.paths.len() + g.path_patterns.len());
+                paths.extend(g.paths.iter().cloned());
+                paths.extend(g.path_patterns.iter().cloned());
+                let tiers = g
+                    .autopilot_tiers
+                    .iter()
+                    .map(|t| match t {
+                        AutopilotGrantTier::Green => "green".to_string(),
+                        AutopilotGrantTier::Orange => "orange".to_string(),
+                    })
+                    .collect();
+                scope.push(AutopilotGrantScope {
+                    grant_id,
+                    identity: g.identity.clone(),
+                    route: g.route.clone(),
+                    methods: g.methods.clone(),
+                    paths,
+                    tiers,
+                });
+            }
+        }
+        scope.sort_by(|a, b| {
+            a.identity
+                .cmp(&b.identity)
+                .then_with(|| a.route.cmp(&b.route))
+                .then_with(|| a.grant_id.cmp(&b.grant_id))
+        });
+        scope
     }
 
     /// True when any grant for `(identity, route, method, path)` requires body inspection

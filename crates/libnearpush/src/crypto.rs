@@ -20,6 +20,9 @@ pub const CANONICAL_PAIRING_DOMAIN: &str = "sentinel-gate-pairing-v1";
 /// Domain separation prefix for Passkey registration device-key PoP preimage.
 pub const CANONICAL_PASSKEY_REGISTER_DOMAIN: &str = "sentinel-gate-passkey-register-v1";
 
+/// Domain separation prefix for signed Autopilot mode toggle requests (`#296`).
+pub const CANONICAL_AUTOPILOT_DOMAIN: &str = "sentinel-gate-autopilot-v1";
+
 /// Maximum allowed clock skew into the future for `signed_at` (seconds).
 pub const MAX_CLOCK_SKEW_FUTURE_SECS: i64 = 60;
 
@@ -72,6 +75,37 @@ pub fn canonical_decision_preimage(
     let decision_str = decision.as_str();
     Ok(format!(
         "{CANONICAL_PREIMAGE_DOMAIN}\n{rp_id}\n{device_id}\n{key_id}\n{decision_id}\n{event_id}\n{decision_str}\n{signed_at}\n"
+    ))
+}
+
+/// Builds the domain-separated UTF-8 canonical preimage for an Autopilot mode toggle (`#296`):
+///
+/// ```text
+/// sentinel-gate-autopilot-v1\n
+/// {rp_id}\n
+/// {device_id}\n
+/// {key_id}\n
+/// {change_id}\n
+/// {mode}\n
+/// {signed_at}\n
+/// ```
+pub fn canonical_autopilot_preimage(
+    rp_id: &str,
+    device_id: &str,
+    key_id: &str,
+    change_id: &str,
+    mode: crate::types::AutopilotMode,
+    signed_at: &str,
+) -> Result<String, GateError> {
+    validate_preimage_field("rp_id", rp_id)?;
+    validate_preimage_field("device_id", device_id)?;
+    validate_preimage_field("key_id", key_id)?;
+    validate_preimage_field("change_id", change_id)?;
+    validate_preimage_field("signed_at", signed_at)?;
+
+    let mode_str = mode.as_str();
+    Ok(format!(
+        "{CANONICAL_AUTOPILOT_DOMAIN}\n{rp_id}\n{device_id}\n{key_id}\n{change_id}\n{mode_str}\n{signed_at}\n"
     ))
 }
 

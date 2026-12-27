@@ -220,6 +220,134 @@ impl ApnsListenEnv {
 /// disabled or the policy file cannot be read or validated on reload).
 pub type BindingPolicySource = Arc<dyn Fn() -> Option<BindingPolicy> + Send + Sync>;
 
+/// Bridge implementing `libnearpush::AutopilotControl` against `PtApp`'s live `PolicyStore`
+/// and `AuditSink` (`#296`). Holds a `Weak<PtApp>` to avoid a reference cycle.
+struct PtAppAutopilotControl {
+    app: std::sync::Weak<crate::passthrough::PtApp>,
+}
+
+fn autopilot_tier_to_mode(tier: ap_core::config::AutopilotMaxTier) -> libnearpush::AutopilotMode {
+    match tier {
+        ap_core::config::AutopilotMaxTier::Off => libnearpush::AutopilotMode::Off,
+        ap_core::config::AutopilotMaxTier::Green => libnearpush::AutopilotMode::Green,
+        ap_core::config::AutopilotMaxTier::Orange => libnearpush::AutopilotMode::Orange,
+    }
+}
+
+fn autopilot_tier_str(tier: ap_core::config::AutopilotMaxTier) -> &'static str {
+    match tier {
+        ap_core::config::AutopilotMaxTier::Off => "off",
+        ap_core::config::AutopilotMaxTier::Green => "green",
+        ap_core::config::AutopilotMaxTier::Orange => "orange",
+    }
+}
+
+fn build_autopilot_status(
+    loaded: &crate::policy_store::Loaded,
+) -> libnearpush::AutopilotStatusResponse {
+    let ap = loaded.snap.autopilot();
+    let disk_tier = loaded.cfg.autopilot.max_tier;
+    let active_scope = loaded
+        .snap
+        .autopilot_scope()
+        .into_iter()
+        .map(|s| libnearpush::AutopilotGrantScope {
+            grant_id: s.grant_id,
+            identity: s.identity,
+            route: s.route,
+            methods: s.methods,
+            paths: s.paths,
+            tiers: s.tiers,
+        })
+        .collect();
+    libnearpush::AutopilotStatusResponse {
+        mode: autopilot_tier_to_mode(ap.max_tier),
+        disk_mode: autopilot_tier_to_mode(disk_tier),
+        overridden: ap.max_tier != disk_tier,
+        pending_window_secs: ap.pending_window_secs,
+        policy_generation: loaded.generation,
+        orange_locked: true,
+        active_scope,
+    }
+}
+
+impl libnearpush::AutopilotControl for PtAppAutopilotControl {
+    fn status(&self) -> Result<libnearpush::AutopilotStatusResponse, GateError> {
+        let Some(app) = self.app.upgrade() else {
+            return Err(GateError::service_unavailable("proxy app unavailable"));
+        };
+        let Some(loaded) = app.policy.current() else {
+            return Err(GateError::service_unavailable("policy unavailable"));
+        };
+        Ok(build_autopilot_status(&loaded))
+    }
+
+    fn set_mode(
+        &self,
+        mode: libnearpush::AutopilotMode,
+        actor_tailnet_identity: &str,
+        device_id: &str,
+        change_id: &str,
+        signed_at: &str,
+        owner_presence_verified: bool,
+    ) -> Result<libnearpush::AutopilotStatusResponse, GateError> {
+        let target_tier = match mode {
+            libnearpush::AutopilotMode::Off => ap_core::config::AutopilotMaxTier::Off,
+            libnearpush::AutopilotMode::Green => ap_core::config::AutopilotMaxTier::Green,
+            libnearpush::AutopilotMode::Orange => {
+                return Err(GateError::autopilot_tier_locked(
+                    "orange autopilot mode is locked off (MVP lock)",
+                ));
+            }
+        };
+        let Some(app) = self.app.upgrade() else {
+            return Err(GateError::service_unavailable("proxy app unavailable"));
+        };
+        let Some((from_tier, to_tier, new_gen)) = app.policy.set_autopilot_max_tier(target_tier)
+        else {
+            return Err(GateError::service_unavailable("policy unavailable"));
+        };
+        let rec = ap_core::audit::AutopilotModeChangeRec {
+            event: "autopilot_mode_changed",
+            tailnet_identity: actor_tailnet_identity.to_string(),
+            device_id: device_id.to_string(),
+            change_id: change_id.to_string(),
+            signed_at: signed_at.to_string(),
+            from_mode: autopilot_tier_str(from_tier),
+            to_mode: autopilot_tier_str(to_tier),
+            policy_generation: new_gen,
+            owner_presence_verified,
+        };
+        if let Err(err) = app.audit.try_write_autopilot_mode_change(&rec) {
+            // Fail closed: revert in-memory change if audit record did not reach the sink.
+            if app.policy.set_autopilot_max_tier(from_tier).is_none() {
+                let revert_failed = ap_core::audit::AutopilotModeChangeRec {
+                    event: "autopilot_revert_failed",
+                    tailnet_identity: actor_tailnet_identity.to_string(),
+                    device_id: device_id.to_string(),
+                    change_id: change_id.to_string(),
+                    signed_at: signed_at.to_string(),
+                    from_mode: autopilot_tier_str(to_tier),
+                    to_mode: autopilot_tier_str(from_tier),
+                    policy_generation: new_gen,
+                    owner_presence_verified,
+                };
+                app.audit.write_line(&revert_failed.to_json_line());
+                eprintln!(
+                    "autopilot: revert failed after audit write error (change_id={change_id}, gen={new_gen})"
+                );
+            }
+            return Err(GateError::service_unavailable(format!(
+                "audit sink write failed: {err}"
+            )));
+        }
+        let Some(loaded) = app.policy.current() else {
+            return Err(GateError::service_unavailable("policy unavailable"));
+        };
+        Ok(build_autopilot_status(&loaded))
+    }
+}
+
 /// Dependencies for the `oab-tailnet-identity` `WhoIs` `Enforce` middleware wrapping the mounted
 /// `ApnsDaemonState::router()`.
 #[derive(Clone)]
@@ -577,14 +705,26 @@ impl ApnsDaemonState {
     /// and ALWAYS attaches the resulting `ApnsDaemonState` to `app` (enabled or disabled) so
     /// events are still persisted to `GateStore` with no APNs task spawned when unconfigured.
     ///
+    /// Also attaches [`PtAppAutopilotControl`] to `store` so `GET /api/v1/autopilot` and
+    /// `POST /api/v1/autopilot` inspect and update the live in-memory policy (`#296`).
+    ///
     /// Returns the attached `Arc<ApnsDaemonState>` so the optional tailnet `WhoIs` `Enforce`
     /// listener mounts the router backed by the exact same `GateStore` instance.
     pub(crate) fn wire_from_env(
         app: &mut Arc<crate::passthrough::PtApp>,
         store: GateStore,
     ) -> Result<Arc<Self>, GateError> {
-        let state = Arc::new(Self::from_env(store)?);
+        let state = Arc::new(Self::from_env(store.clone())?);
         crate::passthrough::PtApp::set_apns(app, Arc::clone(&state));
+        let weak_app = Arc::downgrade(app);
+        app.policy.set_override_replaced_hook(Arc::new(move |rec| {
+            if let Some(a) = weak_app.upgrade() {
+                let _ = a.audit.try_write_autopilot_mode_change(&rec);
+            }
+        }));
+        store.set_autopilot_control(Arc::new(PtAppAutopilotControl {
+            app: Arc::downgrade(app),
+        }));
         Ok(state)
     }
 
@@ -3751,5 +3891,68 @@ paths = ["/api/"]
             super::parse_device_store_path(Some("  /var/lib/sentinel/devices.json  ")),
             Some(std::path::PathBuf::from("/var/lib/sentinel/devices.json"))
         );
+    }
+
+    #[test]
+    fn autopilot_set_mode_reverts_fail_closed_when_audit_write_fails() {
+        use libnearpush::AutopilotControl;
+        use std::io;
+
+        struct FailingWriter;
+        impl io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("injected audit write failure"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("injected audit flush failure"))
+            }
+        }
+
+        let text = "version = 1\n[listen]\nproxy = \"127.0.0.1:8443\"\n[passthrough]\npublic_authority = \"gate.example.test\"\n[autopilot]\nmax_tier = \"off\"\n[[identity]]\nname = \"muse\"\ncaller_key_sha256 = \"1111111111111111111111111111111111111111111111111111111111111111\"\n[[route]]\nname = \"discord\"\nhost = \"discord.com\"\nmode = \"passthrough\"\n[[grant]]\nidentity = \"muse\"\nroute = \"discord\"\ndecision = \"hold\"\nmethods = [\"POST\"]\npath_patterns = [\"/api/v10/channels/*/messages\"]\nautopilot_tiers = [\"green\"]\n";
+        let cfg = ap_core::config::load(text).expect("valid policy");
+        let path = std::env::temp_dir().join(format!(
+            "ap-autopilot-audit-fail-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, text).expect("write policy");
+
+        let app = crate::passthrough::PtApp::build(
+            path.clone(),
+            cfg,
+            text,
+            crate::audit_sink::AuditSink::new(Box::new(FailingWriter)),
+            reqwest::Client::new(),
+            reqwest::Client::new(),
+            crate::hold::Limits {
+                max_total: 16,
+                max_per_identity: 8,
+                hold: Duration::from_secs(60),
+                cooldown: Duration::from_secs(60),
+            },
+        );
+
+        let ctrl = super::PtAppAutopilotControl {
+            app: Arc::downgrade(&app),
+        };
+        let err = ctrl
+            .set_mode(
+                libnearpush::AutopilotMode::Green,
+                "owner@example.com",
+                "dev-1",
+                "chg-fault-1",
+                "2026-12-27T00:00:00Z",
+                true,
+            )
+            .expect_err("audit failure must reject mode switch");
+        assert_eq!(err.code, "service_unavailable");
+
+        // Fail-closed: live policy MUST have reverted to Off.
+        let status = ctrl.status().expect("status");
+        assert_eq!(status.mode, libnearpush::AutopilotMode::Off);
+        assert_eq!(status.disk_mode, libnearpush::AutopilotMode::Off);
+        assert!(!status.overridden);
+        assert!(app.audit.failures() >= 1);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

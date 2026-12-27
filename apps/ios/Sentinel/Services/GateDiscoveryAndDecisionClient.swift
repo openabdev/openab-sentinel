@@ -38,6 +38,141 @@ protocol GateDiscoveryAndDecisionClientProtocol {
         _ request: SignedDecisionRequest,
         endpointRaw: String
     ) async throws -> DecisionOutcomeResponse
+    func getAutopilotStatus(
+        endpointRaw: String,
+        bearerToken: String?
+    ) async throws -> AutopilotStatusResponse
+    func setAutopilotMode(
+        _ request: SignedAutopilotToggleRequest,
+        endpointRaw: String
+    ) async throws -> AutopilotStatusResponse
+}
+
+extension GateDiscoveryAndDecisionClientProtocol {
+    func getAutopilotStatus(
+        endpointRaw: String,
+        bearerToken: String? = nil
+    ) async throws -> AutopilotStatusResponse {
+        throw PairingError.invalidResponse("autopilot not implemented")
+    }
+
+    func setAutopilotMode(
+        _ request: SignedAutopilotToggleRequest,
+        endpointRaw: String
+    ) async throws -> AutopilotStatusResponse {
+        throw PairingError.invalidResponse("autopilot not implemented")
+    }
+}
+
+/// Global Autopilot mode exposed to paired Settings clients (`#296`).
+enum AutopilotMode: String, Codable, Equatable {
+    case off
+    case green
+    case orange
+
+    var displayLabel: String {
+        switch self {
+        case .off: return "Off"
+        case .green: return "Green"
+        case .orange: return "Orange (Locked)"
+        }
+    }
+}
+
+/// Non-secret summary of a grant with `autopilot_tiers` enabled (`#296`).
+struct AutopilotGrantScope: Codable, Equatable, Identifiable {
+    let grantId: String
+    let identity: String
+    let route: String
+    let methods: [String]
+    let paths: [String]
+    let tiers: [String]
+
+    var id: String { grantId }
+
+    enum CodingKeys: String, CodingKey {
+        case grantId = "grant_id"
+        case identity
+        case route
+        case methods
+        case paths
+        case tiers
+    }
+}
+
+/// Response for `GET /api/v1/autopilot` and `POST /api/v1/autopilot` (`#296`).
+struct AutopilotStatusResponse: Codable, Equatable {
+    let mode: AutopilotMode
+    let diskMode: AutopilotMode
+    let overridden: Bool
+    let pendingWindowSecs: UInt64
+    let policyGeneration: UInt64
+    let orangeLocked: Bool
+    let activeScope: [AutopilotGrantScope]
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case diskMode = "disk_mode"
+        case overridden
+        case pendingWindowSecs = "pending_window_secs"
+        case policyGeneration = "policy_generation"
+        case orangeLocked = "orange_locked"
+        case activeScope = "active_scope"
+    }
+}
+
+/// Signed request body for `POST /api/v1/autopilot` (`#296`).
+struct SignedAutopilotToggleRequest: Codable, Equatable {
+    let rpId: String
+    let deviceId: String
+    let keyId: String
+    let changeId: String
+    let mode: AutopilotMode
+    let signedAt: String
+    let signatureDerB64: String
+    let ownerPresenceVerified: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case rpId = "rp_id"
+        case deviceId = "device_id"
+        case keyId = "key_id"
+        case changeId = "change_id"
+        case mode
+        case signedAt = "signed_at"
+        case signatureDerB64 = "signature_der_b64"
+        case ownerPresenceVerified = "owner_presence_verified"
+    }
+}
+
+/// Canonical preimage builder matching `crates/libnearpush/src/crypto.rs` (`sentinel-gate-autopilot-v1`).
+enum AutopilotCanonicalPayload {
+    static let domain = "sentinel-gate-autopilot-v1"
+
+    static func buildPreimage(
+        rpId: String,
+        deviceId: String,
+        keyId: String,
+        changeId: String,
+        mode: AutopilotMode,
+        signedAt: String
+    ) throws -> Data {
+        let fields = [
+            ("rp_id", rpId),
+            ("device_id", deviceId),
+            ("key_id", keyId),
+            ("change_id", changeId),
+            ("signed_at", signedAt),
+        ]
+        for (name, value) in fields {
+            guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !value.contains("\n"),
+                  !value.contains("\r") else {
+                throw SigningError.invalidPreimageField(name)
+            }
+        }
+        let text = "\(domain)\n\(rpId)\n\(deviceId)\n\(keyId)\n\(changeId)\n\(mode.rawValue)\n\(signedAt)\n"
+        return Data(text.utf8)
+    }
 }
 
 /// Live HTTPS client for `#143` discovery (`GET /.well-known/sentinel-gate`),
@@ -135,6 +270,35 @@ final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtoc
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.httpBody = try encoder.encode(payload)
         return try await perform(req, expectedStatusCodes: 200...201)
+    }
+
+    func getAutopilotStatus(
+        endpointRaw: String,
+        bearerToken: String? = nil
+    ) async throws -> AutopilotStatusResponse {
+        let baseURL = try Self.validateBaseURL(endpointRaw)
+        let url = baseURL.appendingPathComponent("api/v1/autopilot")
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let bearerToken, !bearerToken.isEmpty {
+            req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
+        return try await perform(req, expectedStatusCodes: 200...200)
+    }
+
+    func setAutopilotMode(
+        _ payload: SignedAutopilotToggleRequest,
+        endpointRaw: String
+    ) async throws -> AutopilotStatusResponse {
+        let baseURL = try Self.validateBaseURL(endpointRaw)
+        let url = baseURL.appendingPathComponent("api/v1/autopilot")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.httpBody = try encoder.encode(payload)
+        return try await perform(req, expectedStatusCodes: 200...200)
     }
 
     private func perform<T: Decodable>(
