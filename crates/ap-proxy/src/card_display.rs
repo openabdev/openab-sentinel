@@ -322,7 +322,7 @@ pub fn build_card_display_localized(
         }
         return CardDisplay {
             action: "POST graphql".to_string(),
-            title: String::new(),
+            title: graphql_batch_title(body).unwrap_or_default(),
             target: fallback_target.to_string(),
             raw_action,
             visibility,
@@ -1016,8 +1016,57 @@ fn map_graphql_display_localized(
             if is_en { "Create review" } else { "開 review" }.to_string(),
             "GraphQL addPullRequestReview".to_string(),
         )),
+        "addPullRequestReviewComment" => Some((
+            if is_en {
+                "Post PR comment"
+            } else {
+                "開 PR 評論"
+            }
+            .to_string(),
+            "GraphQL addPullRequestReviewComment".to_string(),
+        )),
+        "updatePullRequestReviewComment" => Some((
+            if is_en {
+                "Edit PR comment"
+            } else {
+                "改 PR 評論"
+            }
+            .to_string(),
+            "GraphQL updatePullRequestReviewComment".to_string(),
+        )),
+        "requestReviews" => Some((
+            if is_en {
+                "Add reviewer"
+            } else {
+                "開 reviewer"
+            }
+            .to_string(),
+            "GraphQL requestReviews".to_string(),
+        )),
+        "addReaction" => Some((
+            if is_en {
+                "Add reaction"
+            } else {
+                "開 reaction"
+            }
+            .to_string(),
+            "GraphQL addReaction".to_string(),
+        )),
         _ => None,
     }
+}
+
+/// Build a sanitized fallback title listing all extracted mutation field names for a batched
+/// (multi-mutation) GraphQL request (`#358`).
+///
+/// Returns `None` for non-mutation, single-field, or unparseable documents.
+fn graphql_batch_title(body: Option<&[u8]>) -> Option<String> {
+    let fields = ap_core::github::extract_graphql_mutation_fields(body?)?;
+    if fields.len() <= 1 {
+        return None;
+    }
+    let title = sanitize_card_title(&format!("GraphQL batch: {}", fields.join(", ")));
+    (!title.is_empty()).then_some(title)
 }
 
 /// Extract label names from a GitHub REST issue-labels JSON body (`["bug","docs"]` or `{"labels":["bug"]}`).
@@ -2390,6 +2439,8 @@ mod tests {
         );
         assert!(!b.mapped);
         assert_eq!(b.action, "POST graphql");
+        assert_eq!(b.title, "GraphQL batch: createIssue, mergePullRequest");
+        assert_eq!(q.title, "");
 
         // closePullRequest / closeIssue / reopenPullRequest / reopenIssue use the
         // closed state-transition verbs (#293) and preserve the concrete operation name in title.
@@ -2504,6 +2555,58 @@ mod tests {
         assert!(uc.mapped);
         assert_eq!(uc.action, "改 評論");
         assert_eq!(uc.title, "GraphQL updateIssueComment");
+
+        // All four #358 GraphQL mutation mappings work in both ZhHant and En.
+        for (mutation, expected_zh, expected_en) in [
+            ("addReaction", "開 reaction", "Add reaction"),
+            (
+                "addPullRequestReviewComment",
+                "開 PR 評論",
+                "Post PR comment",
+            ),
+            ("requestReviews", "開 reviewer", "Add reviewer"),
+            (
+                "updatePullRequestReviewComment",
+                "改 PR 評論",
+                "Edit PR comment",
+            ),
+        ] {
+            let body = format!(
+                r#"{{"query":"mutation {{ {mutation}(input:{{}}) {{ clientMutationId }} }}"}}"#
+            );
+            let zh = build_card_display(
+                "POST",
+                "/graphql",
+                Some(body.as_bytes()),
+                "api.example.test",
+                None,
+                None,
+            );
+            assert!(zh.mapped, "{mutation} should map (zh)");
+            assert_eq!(zh.action, expected_zh, "{mutation} zh action");
+            assert_eq!(
+                zh.title,
+                format!("GraphQL {mutation}"),
+                "{mutation} zh title"
+            );
+
+            let en = build_card_display_localized(
+                "POST",
+                "/graphql",
+                Some(body.as_bytes()),
+                "api.example.test",
+                None,
+                None,
+                DisplayLocale::En,
+            );
+            assert!(en.mapped, "{mutation} should map (en)");
+            assert_eq!(en.action, expected_en, "{mutation} en action");
+            assert_eq!(
+                en.title,
+                format!("GraphQL {mutation}"),
+                "{mutation} en title"
+            );
+        }
     }
 
     #[test]
