@@ -1094,3 +1094,352 @@ fn open_cleans_only_matching_stale_tmp_files() {
         "unrelated regular file must remain intact"
     );
 }
+
+#[test]
+fn multiple_devices_per_identity_enroll_push_fanout_and_persist_across_restart() {
+    let tmp = TempDir::new("multidev");
+    let store_path = tmp.path.join("devices.json");
+    let now = OffsetDateTime::now_utc();
+    let android_id = "dev_android_1";
+    let ios_id = "dev_ios_1";
+    let android_key = TestKey::generate();
+    let ios_key = TestKey::generate();
+
+    let store = GateStore::open(gate_config(), &store_path).expect("open store");
+    // Enroll Android device (FCM) for ALICE.
+    enroll(
+        &store,
+        &android_key,
+        EnrollParams {
+            tailnet_id: ALICE,
+            device_id: android_id,
+            key_id: "key_android_1",
+            apns_token: None,
+            apns_env: None,
+            fcm_token: Some(FCM_TOKEN_A),
+        },
+        now,
+    );
+    // Enroll iOS device (APNs) for the SAME tailnet identity without 409 conflict.
+    enroll(
+        &store,
+        &ios_key,
+        EnrollParams {
+            tailnet_id: ALICE,
+            device_id: ios_id,
+            key_id: "key_ios_1",
+            apns_token: Some(APNS_TOKEN_A),
+            apns_env: Some("production"),
+            fcm_token: None,
+        },
+        now,
+    );
+
+    // Duplicate device_id must still be rejected with 409 device_already_enrolled.
+    let dup_opts = store
+        .issue_pairing_challenge(ALICE, now)
+        .expect("issue dup challenge");
+    let dup_key = TestKey::generate();
+    let dup_preimage =
+        canonical_pairing_preimage(RP_ID, ALICE, android_id, "key_dup_1", &dup_opts.challenge)
+            .expect("dup preimage");
+    let dup_req = PairingCompleteRequest {
+        device_id: android_id.to_string(),
+        key_id: "key_dup_1".to_string(),
+        public_key_x963_b64: dup_key.pub_x963_b64.clone(),
+        challenge: dup_opts.challenge,
+        challenge_signature_der_b64: dup_key.sign_der_b64(dup_preimage.as_bytes()),
+        apns_token: None,
+        apns_environment: None,
+        fcm_token: None,
+        passkey_credential_id: None,
+        locale: None,
+        simulated: false,
+    };
+    let dup_err = store
+        .enroll_device(&dup_req, ALICE, now)
+        .expect_err("duplicate device_id must be rejected");
+    assert_eq!(dup_err.code, "device_already_enrolled");
+
+    // Reopen persisted store and confirm both devices stay active with their respective push tokens.
+    drop(store);
+    let reopened = GateStore::open(gate_config(), &store_path).expect("reopen store");
+    assert!(reopened.is_device_active(android_id));
+    assert!(reopened.is_device_active(ios_id));
+    let android = reopened.get_device(android_id).expect("android device");
+    let ios = reopened.get_device(ios_id).expect("ios device");
+    assert_eq!(android.tailnet_identity, ALICE);
+    assert_eq!(ios.tailnet_identity, ALICE);
+    assert_eq!(android.fcm_token.as_deref(), Some(FCM_TOKEN_A));
+    assert_eq!(ios.apns_token.as_deref(), Some(APNS_TOKEN_A));
+
+    // Publishing an event must mark both offline devices eligible for push fanout.
+    let published = reopened
+        .publish_event_atomic(sample_event("evt_multidev_1", now), now)
+        .expect("publish event");
+    assert_eq!(published.should_send_fcm.get(android_id), Some(&true));
+    assert_eq!(published.should_send_apns.get(ios_id), Some(&true));
+    assert_eq!(published.should_send_fcm.get(ios_id), Some(&true));
+    assert_eq!(published.should_send_apns.get(android_id), Some(&true));
+
+    // Cross-device revocation of one device leaves the sibling device active.
+    reopened
+        .revoke_device(ios_id, ALICE, now)
+        .expect("revoke ios device");
+    assert!(!reopened.is_device_active(ios_id));
+    assert!(reopened.is_device_active(android_id));
+    assert!(reopened.check_peer_feed_access(ALICE).is_ok());
+}
+
+#[test]
+fn dual_device_first_response_wins_audit_and_online_offline_fanout() {
+    let tmp = TempDir::new("multidev_decisions");
+    let store_path = tmp.path.join("devices.json");
+    let now = OffsetDateTime::now_utc();
+    let android_id = "dev_android_dec";
+    let ios_id = "dev_ios_dec";
+    let android_key = TestKey::generate();
+    let ios_key = TestKey::generate();
+
+    let store = GateStore::open(gate_config(), &store_path).expect("open store");
+    enroll(
+        &store,
+        &android_key,
+        EnrollParams {
+            tailnet_id: ALICE,
+            device_id: android_id,
+            key_id: "key_android_dec",
+            apns_token: None,
+            apns_env: None,
+            fcm_token: Some(FCM_TOKEN_A),
+        },
+        now,
+    );
+    enroll(
+        &store,
+        &ios_key,
+        EnrollParams {
+            tailnet_id: ALICE,
+            device_id: ios_id,
+            key_id: "key_ios_dec",
+            apns_token: Some(APNS_TOKEN_A),
+            apns_env: Some("production"),
+            fcm_token: None,
+        },
+        now,
+    );
+
+    // Legacy no-session fallback fails closed when both devices are active.
+    let ambig = store
+        .check_peer_feed_access_with_session(ALICE, None, now)
+        .unwrap_err();
+    assert_eq!(ambig.code, "session_required");
+
+    // 1-online (Android WS connected) / 1-offline (iOS disconnected) fan-out.
+    let mut ws_rx = store.subscribe();
+    let _android_ws = store
+        .ws_connected_device(android_id)
+        .expect("connect android ws");
+    let published = store
+        .publish_event_atomic(sample_event("evt_fanout_1", now), now)
+        .expect("publish event");
+    assert_eq!(
+        published.should_send_fcm.get(android_id),
+        Some(&false),
+        "online android must suppress push wakeup"
+    );
+    assert_eq!(
+        published.should_send_apns.get(ios_id),
+        Some(&true),
+        "offline ios must receive APNs wakeup"
+    );
+    assert_eq!(
+        published.should_send_fcm.get(ios_id),
+        Some(&true),
+        "offline ios marked eligible for push map"
+    );
+    assert_eq!(
+        published.should_send_apns.get(android_id),
+        Some(&false),
+        "online android must suppress APNs wakeup"
+    );
+    let ws_ev = ws_rx.try_recv().expect("online ws receives pending event");
+    assert_eq!(ws_ev.id, "evt_fanout_1");
+    assert_eq!(ws_ev.status, libnearpush::EventStatus::Pending);
+
+    // Device A (Android) approves first -> succeeds, clears payload, broadcasts Approved.
+    let signed_at = format_rfc3339(now);
+    let preimage_a = canonical_decision_preimage(
+        RP_ID,
+        android_id,
+        "key_android_dec",
+        "dec_android_1",
+        "evt_fanout_1",
+        DecisionKind::Approve,
+        &signed_at,
+    )
+    .expect("android decision preimage");
+    let req_a = SignedDecisionRequest {
+        rp_id: RP_ID.to_string(),
+        device_id: android_id.to_string(),
+        key_id: "key_android_dec".to_string(),
+        decision_id: "dec_android_1".to_string(),
+        event_id: "evt_fanout_1".to_string(),
+        decision: DecisionKind::Approve,
+        signed_at: signed_at.clone(),
+        signature_der_b64: android_key.sign_der_b64(preimage_a.as_bytes()),
+        owner_presence_verified: true,
+        simulated: false,
+    };
+    let outcome_a = store
+        .submit_decision(&req_a, ALICE, now)
+        .expect("android approve succeeds");
+    assert_eq!(outcome_a.status, libnearpush::EventStatus::Approved);
+
+    let ws_resolved = ws_rx
+        .try_recv()
+        .expect("ws receives resolved event broadcast");
+    assert_eq!(ws_resolved.id, "evt_fanout_1");
+    assert_eq!(ws_resolved.status, libnearpush::EventStatus::Approved);
+    assert!(ws_resolved.payload.is_none());
+
+    // Persisted/stored event payload is cleared immediately after finalization.
+    let stored = store.get_event("evt_fanout_1", now).expect("get event");
+    assert_eq!(stored.status, libnearpush::EventStatus::Approved);
+    assert!(stored.payload.is_none());
+
+    // Device B (iOS) tries to deny -> 409 already_resolved, state unchanged.
+    let preimage_b = canonical_decision_preimage(
+        RP_ID,
+        ios_id,
+        "key_ios_dec",
+        "dec_ios_1",
+        "evt_fanout_1",
+        DecisionKind::Deny,
+        &signed_at,
+    )
+    .expect("ios decision preimage");
+    let req_b = SignedDecisionRequest {
+        rp_id: RP_ID.to_string(),
+        device_id: ios_id.to_string(),
+        key_id: "key_ios_dec".to_string(),
+        decision_id: "dec_ios_1".to_string(),
+        event_id: "evt_fanout_1".to_string(),
+        decision: DecisionKind::Deny,
+        signed_at,
+        signature_der_b64: ios_key.sign_der_b64(preimage_b.as_bytes()),
+        owner_presence_verified: true,
+        simulated: false,
+    };
+    let err_b = store
+        .submit_decision(&req_b, ALICE, now)
+        .expect_err("second device decision must fail with already_resolved");
+    assert_eq!(err_b.code, "already_resolved");
+    assert_eq!(err_b.status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(
+        store.get_event("evt_fanout_1", now).unwrap().status,
+        libnearpush::EventStatus::Approved
+    );
+
+    // Audit records actual deciding device_id (Android approved, iOS rejected already_resolved).
+    let audit = store.audit_log();
+    assert!(
+        audit.iter().any(|e| {
+            e.kind == "decision"
+                && e.event_id.as_deref() == Some("evt_fanout_1")
+                && e.device_id.as_deref() == Some(android_id)
+                && e.outcome == "approve"
+        }),
+        "audit must record deciding device_id for approved decision"
+    );
+    assert!(
+        audit.iter().any(|e| {
+            e.kind == "decision"
+                && e.event_id.as_deref() == Some("evt_fanout_1")
+                && e.device_id.as_deref() == Some(ios_id)
+                && e.outcome == "rejected"
+                && e.reason.as_deref() == Some("already_resolved")
+        }),
+        "audit must record second device_id for rejected already_resolved decision"
+    );
+}
+
+#[test]
+fn sessionless_fallback_is_history_aware_after_sibling_revocation() {
+    let tmp = TempDir::new("multidev_history");
+    let store_path = tmp.path.join("devices.json");
+    let now = OffsetDateTime::now_utc();
+    let bob = "bob@example.com";
+    let store = GateStore::open(gate_config(), &store_path).expect("open store");
+
+    let key_a = TestKey::generate();
+    let key_b = TestKey::generate();
+    let key_bob = TestKey::generate();
+
+    // Enroll A on ALICE -> single clean record, legacy session-less access allowed.
+    enroll(
+        &store,
+        &key_a,
+        EnrollParams {
+            tailnet_id: ALICE,
+            device_id: "dev_hist_a",
+            key_id: "key_hist_a",
+            apns_token: None,
+            apns_env: None,
+            fcm_token: None,
+        },
+        now,
+    );
+    let (resolved, sess) = store
+        .check_peer_feed_access_with_session(ALICE, None, now)
+        .expect("single-device identity allows legacy session-less access");
+    assert_eq!(resolved, "dev_hist_a");
+    assert!(sess.is_none());
+
+    // Enroll B on ALICE, then revoke B so active count returns to 1 (A active, B revoked).
+    enroll(
+        &store,
+        &key_b,
+        EnrollParams {
+            tailnet_id: ALICE,
+            device_id: "dev_hist_b",
+            key_id: "key_hist_b",
+            apns_token: None,
+            apns_env: None,
+            fcm_token: None,
+        },
+        now,
+    );
+    store
+        .revoke_device("dev_hist_b", ALICE, now)
+        .expect("revoke sibling B");
+    assert!(store.is_device_active("dev_hist_a"));
+    assert!(!store.is_device_active("dev_hist_b"));
+
+    // Session-less access must now fail closed with session_required (history-aware).
+    let err = store
+        .check_peer_feed_access_with_session(ALICE, None, now)
+        .unwrap_err();
+    assert_eq!(err.code, "session_required");
+
+    // Mirror assertion: a separate single-device identity with no second/revoked record
+    // still permits legacy session-less access.
+    enroll(
+        &store,
+        &key_bob,
+        EnrollParams {
+            tailnet_id: bob,
+            device_id: "dev_bob_only",
+            key_id: "key_bob_only",
+            apns_token: None,
+            apns_env: None,
+            fcm_token: None,
+        },
+        now,
+    );
+    let (bob_dev, bob_sess) = store
+        .check_peer_feed_access_with_session(bob, None, now)
+        .expect("clean single-device identity allows legacy session-less access");
+    assert_eq!(bob_dev, "dev_bob_only");
+    assert!(bob_sess.is_none());
+}

@@ -1034,7 +1034,8 @@ impl GateStore {
     /// - On-curve uncompressed X9.63 NIST P-256 public key (`400 invalid_public_key`)
     /// - Single-use, unexpired challenge bound to `tailnet_identity` (`401 invalid_challenge`)
     /// - ECDSA-P256-SHA256 ASN.1 DER signature over `canonical_pairing_preimage` (`401 invalid_signature`)
-    /// - No silent key overwrite (`409 device_already_enrolled`)
+    /// - No silent `device_id` overwrite (`409 device_already_enrolled`); multiple distinct active
+    ///   `device_id`s may share the same `tailnet_identity`
     pub fn enroll_device(
         &self,
         req: &PairingCompleteRequest,
@@ -1166,29 +1167,6 @@ impl GateStore {
             );
             return Err(GateError::device_already_enrolled(format!(
                 "device '{existing_id}' is already enrolled (revoked={existing_revoked}); silent key overwrite is forbidden"
-            )));
-        }
-
-        // Refuse silent key overwrite for an active device bound to the same tailnet identity.
-        if let Some(existing) = guard
-            .devices
-            .values()
-            .find(|d| !d.revoked && d.tailnet_identity == norm_id)
-        {
-            let existing_id = existing.device_id.clone();
-            Self::push_audit(
-                &mut guard,
-                now,
-                "pairing_complete",
-                Some(&norm_id),
-                Some(&req.device_id),
-                None,
-                None,
-                "rejected",
-                Some("device_already_enrolled"),
-            );
-            return Err(GateError::device_already_enrolled(format!(
-                "tailnet identity '{norm_id}' already has active device '{existing_id}'"
             )));
         }
 
@@ -1788,8 +1766,8 @@ impl GateStore {
         Ok(updated)
     }
 
-    /// Checks whether `tailnet_identity` can access the event feed / WebSocket.
-    /// Returns the active `device_id`, or distinguishes `403 device_revoked` from `403 unenrolled_device`.
+    /// Checks whether `tailnet_identity` has at least one active enrolled device.
+    /// For device-scoped feed/WS/session resolution, use [`Self::check_peer_feed_access_with_session`].
     pub fn check_peer_feed_access(&self, tailnet_identity: &str) -> Result<String, GateError> {
         let norm_id = tailnet_identity.trim().to_ascii_lowercase();
         let guard = self.inner.read().expect("store lock poisoned");
@@ -3464,91 +3442,214 @@ impl GateStore {
         session_token: Option<&str>,
         now: OffsetDateTime,
     ) -> Result<(String, Option<String>), GateError> {
-        let device_id = self.check_peer_feed_access(tailnet_identity)?;
         let norm_id = tailnet_identity.trim().to_ascii_lowercase();
         let mut guard = self.inner.write().expect("store lock poisoned");
 
-        let has_passkey = guard
-            .passkey_credentials
-            .values()
-            .any(|c| c.device_id == device_id && c.tailnet_identity == norm_id);
+        // Resolve device_id from the presented session bearer first so multi-device
+        // identities never bind a request or socket to an arbitrary sibling device.
+        if let Some(raw_token) = session_token.map(str::trim).filter(|t| !t.is_empty()) {
+            let token_hash = sha256_hex(raw_token.as_bytes());
+            let Some(session) = guard.sessions.get(&token_hash).cloned() else {
+                let has_active = guard
+                    .devices
+                    .values()
+                    .any(|d| !d.revoked && d.tailnet_identity == norm_id);
+                let has_revoked = guard
+                    .devices
+                    .values()
+                    .any(|d| d.revoked && d.tailnet_identity == norm_id);
+                if !has_active && has_revoked {
+                    Self::push_audit(
+                        &mut guard,
+                        now,
+                        "session_rejected",
+                        Some(&norm_id),
+                        None,
+                        None,
+                        None,
+                        "rejected",
+                        Some("device_revoked"),
+                    );
+                    return Err(GateError::device_revoked(
+                        "enrolled device for this peer has been revoked",
+                    ));
+                }
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "session_rejected",
+                    Some(&norm_id),
+                    None,
+                    None,
+                    None,
+                    "rejected",
+                    Some("invalid_session"),
+                );
+                return Err(GateError::invalid_session(
+                    "invalid or unknown session bearer",
+                ));
+            };
 
-        if !self.config.require_passkey_session && !has_passkey && session_token.is_none() {
-            return Ok((device_id, None));
+            if session.tailnet_identity != norm_id {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "session_rejected",
+                    Some(&norm_id),
+                    Some(&session.device_id),
+                    None,
+                    None,
+                    "rejected",
+                    Some("invalid_session"),
+                );
+                return Err(GateError::invalid_session(
+                    "session bearer does not match enrolled device/peer",
+                ));
+            }
+
+            let device_id = session.device_id;
+            match guard.devices.get(&device_id) {
+                Some(device) if device.tailnet_identity == norm_id && !device.revoked => {}
+                Some(device) if device.tailnet_identity == norm_id && device.revoked => {
+                    Self::push_audit(
+                        &mut guard,
+                        now,
+                        "session_rejected",
+                        Some(&norm_id),
+                        Some(&device_id),
+                        None,
+                        None,
+                        "rejected",
+                        Some("device_revoked"),
+                    );
+                    return Err(GateError::device_revoked(
+                        "enrolled device for this peer has been revoked",
+                    ));
+                }
+                _ => {
+                    Self::push_audit(
+                        &mut guard,
+                        now,
+                        "session_rejected",
+                        Some(&norm_id),
+                        Some(&device_id),
+                        None,
+                        None,
+                        "rejected",
+                        Some("invalid_session"),
+                    );
+                    return Err(GateError::invalid_session(
+                        "session bearer does not match enrolled device/peer",
+                    ));
+                }
+            }
+
+            if now > session.expires_at {
+                guard.sessions.remove(&token_hash);
+                guard.session_order.retain(|k| k != &token_hash);
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "session_expired",
+                    Some(&norm_id),
+                    Some(&device_id),
+                    None,
+                    None,
+                    "rejected",
+                    Some("session_expired"),
+                );
+                return Err(GateError::session_expired(
+                    "passkey session bearer has expired",
+                ));
+            }
+
+            return Ok((device_id, Some(token_hash)));
         }
 
-        let Some(raw_token) = session_token.map(str::trim).filter(|t| !t.is_empty()) else {
-            Self::push_audit(
-                &mut guard,
-                now,
-                "session_rejected",
-                Some(&norm_id),
-                Some(&device_id),
-                None,
-                None,
-                "rejected",
-                Some("session_required"),
-            );
-            return Err(GateError::session_required(
-                "passkey session bearer is required for feed access",
-            ));
-        };
-
-        let token_hash = sha256_hex(raw_token.as_bytes());
-        let Some(session) = guard.sessions.get(&token_hash).cloned() else {
-            Self::push_audit(
-                &mut guard,
-                now,
-                "session_rejected",
-                Some(&norm_id),
-                Some(&device_id),
-                None,
-                None,
-                "rejected",
-                Some("invalid_session"),
-            );
-            return Err(GateError::invalid_session(
-                "invalid or unknown session bearer",
-            ));
-        };
-
-        if session.device_id != device_id || session.tailnet_identity != norm_id {
-            Self::push_audit(
-                &mut guard,
-                now,
-                "session_rejected",
-                Some(&norm_id),
-                Some(&device_id),
-                None,
-                None,
-                "rejected",
-                Some("invalid_session"),
-            );
-            return Err(GateError::invalid_session(
-                "session bearer does not match enrolled device/peer",
-            ));
+        // Legacy session-less fallback is permitted only when this tailnet_identity has
+        // exactly one device record total, it is active (never had a second or revoked record),
+        // and passkey sessions are not required.
+        let mut total_records = 0usize;
+        let mut has_revoked = false;
+        let mut active_device_ids: Vec<String> = Vec::new();
+        for d in guard.devices.values() {
+            if d.tailnet_identity == norm_id {
+                total_records += 1;
+                if d.revoked {
+                    has_revoked = true;
+                } else {
+                    active_device_ids.push(d.device_id.clone());
+                }
+            }
         }
 
-        if now > session.expires_at {
-            guard.sessions.remove(&token_hash);
-            guard.session_order.retain(|k| k != &token_hash);
-            Self::push_audit(
-                &mut guard,
-                now,
-                "session_expired",
-                Some(&norm_id),
-                Some(&device_id),
-                None,
-                None,
-                "rejected",
-                Some("session_expired"),
-            );
-            return Err(GateError::session_expired(
-                "passkey session bearer has expired",
-            ));
+        match active_device_ids.as_slice() {
+            [] => {
+                if has_revoked {
+                    return Err(GateError::device_revoked(
+                        "enrolled device for this peer has been revoked",
+                    ));
+                }
+                Err(GateError::unenrolled_device(
+                    "peer is not enrolled in any active device profile",
+                ))
+            }
+            [device_id] => {
+                if total_records > 1 || has_revoked {
+                    Self::push_audit(
+                        &mut guard,
+                        now,
+                        "session_rejected",
+                        Some(&norm_id),
+                        None,
+                        None,
+                        None,
+                        "rejected",
+                        Some("session_required"),
+                    );
+                    return Err(GateError::session_required(
+                        "multiple or revoked device records exist for this peer; passkey session bearer is required to disambiguate device",
+                    ));
+                }
+                let has_passkey = guard
+                    .passkey_credentials
+                    .values()
+                    .any(|c| c.device_id == *device_id && c.tailnet_identity == norm_id);
+                if !self.config.require_passkey_session && !has_passkey {
+                    return Ok((device_id.clone(), None));
+                }
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "session_rejected",
+                    Some(&norm_id),
+                    Some(device_id),
+                    None,
+                    None,
+                    "rejected",
+                    Some("session_required"),
+                );
+                Err(GateError::session_required(
+                    "passkey session bearer is required for feed access",
+                ))
+            }
+            _ => {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "session_rejected",
+                    Some(&norm_id),
+                    None,
+                    None,
+                    None,
+                    "rejected",
+                    Some("session_required"),
+                );
+                Err(GateError::session_required(
+                    "multiple active devices exist for this peer; passkey session bearer is required to disambiguate device",
+                ))
+            }
         }
-
-        Ok((device_id, Some(token_hash)))
     }
 
     /// Returns `true` if `session_token_hash` is still present, matches `device_id`, and is unexpired.
