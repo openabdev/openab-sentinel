@@ -895,4 +895,82 @@ final class DemoModeRound1IsolationTests: XCTestCase {
         await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_003", decision: .deny))
         XCTAssertEqual(authCalls, 1, "Deny must never require Face ID even under .all")
     }
+
+    func testDemoRateClampingAndRandomizedIntervalBounds() {
+        XCTAssertEqual(DemoEventGenerator.clampRatePerHour(0), 1)
+        XCTAssertEqual(DemoEventGenerator.clampRatePerHour(-5), 1)
+        XCTAssertEqual(DemoEventGenerator.clampRatePerHour(21), 20)
+        XCTAssertEqual(DemoEventGenerator.clampRatePerHour(999), 20)
+        XCTAssertEqual(DemoEventGenerator.clampRatePerHour(6), 6)
+
+        // At 1/hr: mean = 3600s, range = 1800s..5400s
+        XCTAssertEqual(DemoEventGenerator.nextIntervalSeconds(ratePerHour: 1, randomUnit: 0.0), 1800)
+        XCTAssertEqual(DemoEventGenerator.nextIntervalSeconds(ratePerHour: 1, randomUnit: 0.5), 3600)
+        XCTAssertEqual(DemoEventGenerator.nextIntervalSeconds(ratePerHour: 1, randomUnit: 1.0), 5400)
+
+        // At 20/hr: mean = 180s, range = 90s..270s
+        XCTAssertEqual(DemoEventGenerator.nextIntervalSeconds(ratePerHour: 20, randomUnit: 0.0), 90)
+        XCTAssertEqual(DemoEventGenerator.nextIntervalSeconds(ratePerHour: 20, randomUnit: 0.5), 180)
+        XCTAssertEqual(DemoEventGenerator.nextIntervalSeconds(ratePerHour: 20, randomUnit: 1.0), 270)
+    }
+
+    func testGeneratedDemoEventsCoverAllThreeTiersWithFictionalReposAndClosedGrammar() {
+        let generator = DemoEventGenerator(nextUnitDouble: { 0.5 })
+        let generated = (0..<9).map { _ in generator.nextEvent() }
+
+        let risks = Set(generated.map(\.risk))
+        XCTAssertEqual(risks, [.none, .orange, .red])
+
+        let allEvents = DemoFixtures.events() + generated
+        for evt in allEvents {
+            XCTAssertTrue(evt.id.hasPrefix("evt_demo_"), "Expected evt_demo_ prefix for \(evt.id)")
+            XCTAssertTrue(
+                evt.target == DemoFixtures.demoRepository || DemoFixtures.fictionalRepositories.contains(evt.target),
+                "Expected fictional repo for \(evt.target)"
+            )
+            let verb = evt.action.split(separator: " ").first.map(String.init) ?? ""
+            XCTAssertTrue(DemoFixtures.allowedVerbs.contains(verb), "Action must use closed 4-verb grammar: \(evt.action)")
+            for banned in DemoFixtures.bannedVagueTitles {
+                XCTAssertFalse(evt.action.contains(banned), "Banned vague action found: \(evt.action)")
+                XCTAssertFalse(evt.title.contains(banned), "Banned vague title found: \(evt.title)")
+            }
+            if evt.risk == .red {
+                XCTAssertTrue(evt.scan.escalated, "Red card must be escalated: \(evt.id)")
+                XCTAssertFalse(evt.scan.isEmpty, "Red card must carry scan hits: \(evt.id)")
+            }
+        }
+    }
+
+    func testVibrationTierMappingProducesOneTwoThreePulses() {
+        XCTAssertEqual(DemoHaptics.pattern(for: .none).pulseCount, 1)
+        XCTAssertEqual(DemoHaptics.pattern(for: .orange).pulseCount, 2)
+        XCTAssertEqual(DemoHaptics.pattern(for: .red).pulseCount, 3)
+    }
+
+    @MainActor
+    func testExitingDemoModeClearsAllDemoCardsAndPersistsRateInDemoPrefsOnly() throws {
+        let realSuite = "com.ttmuse.sentinel.tests.demo-rate-\(UUID().uuidString)"
+        let realDefaults = try XCTUnwrap(UserDefaults(suiteName: realSuite))
+        defer { realDefaults.removePersistentDomain(forName: realSuite) }
+
+        let demoPrefs = InMemoryPreferencesStore()
+        let tempQueue = FileManager.default.temporaryDirectory.appendingPathComponent("demo-rate-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempQueue) }
+
+        let state = AppState(
+            decisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+            userDefaults: realDefaults,
+            demoDecisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+            demoPreferences: demoPrefs
+        )
+
+        state.enterDemoMode()
+        state.demoRequestsPerHour = 99
+        XCTAssertEqual(state.demoRequestsPerHour, 20)
+        XCTAssertEqual(demoPrefs.integer(forKey: "sentinel.demo_rate_per_hour"), 20)
+        XCTAssertEqual(realDefaults.integer(forKey: "sentinel.demo_rate_per_hour"), 0)
+
+        state.exitDemoMode()
+        XCTAssertFalse(state.events.contains(where: { $0.id.hasPrefix("evt_demo_") }), "No demo cards may survive exitDemoMode")
+    }
 }

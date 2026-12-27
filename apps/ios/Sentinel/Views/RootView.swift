@@ -501,6 +501,13 @@ private struct EventDetailStubView: View {
 
                 List {
                     Section("事件摘要") {
+                        if appState.isDemoMode || event.id.hasPrefix("evt_demo_") {
+                            LabeledContent("模式") {
+                                Text("DEMO · Local only")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.orange)
+                            }
+                        }
                         LabeledContent("ID", value: event.id)
                         LabeledContent("動作 (action)", value: event.action)
                         LabeledContent("目標 (target)", value: event.target)

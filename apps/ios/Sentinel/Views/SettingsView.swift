@@ -30,6 +30,15 @@ struct SettingsView: View {
             Section("0. Demo Mode（離線預覽）") {
                 if appState.isDemoMode {
                     LabeledContent("目前設定檔", value: DemoFixtures.profileName)
+                    Stepper(
+                        value: $appState.demoRequestsPerHour,
+                        in: DemoEventGenerator.minRatePerHour...DemoEventGenerator.maxRatePerHour
+                    ) {
+                        let avgMin = max(1, Int((60.0 / Double(appState.demoRequestsPerHour)).rounded()))
+                        Text("假請求頻率：\(appState.demoRequestsPerHour) 次／小時（約 \(avgMin) 分鐘）")
+                            .font(.subheadline)
+                    }
+                    .accessibilityIdentifier("settingsDemoRateStepper")
                     Text("您目前位於離線 Demo 模式。所有決定僅儲存在本機 DEMO 空間，絕不會連線或影響真實配對金鑰與資料。")
                         .font(.caption)
                         .foregroundStyle(.orange)

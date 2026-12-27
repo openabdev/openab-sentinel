@@ -32,6 +32,7 @@ final class AppState: ObservableObject {
         static let connectionMode = "sentinel.connection_mode"
         static let swapSwipeDirection = "sentinel.swap_swipe_direction"
         static let faceIDPolicy = "sentinel.faceid_policy"
+        static let demoRatePerHour = "sentinel.demo_rate_per_hour"
         static let pairedDeviceID = "sentinel.paired_device_id"
         static let pairedRPID = "sentinel.paired_rp_id"
         static let pairedKeyID = "sentinel.paired_key_id"
@@ -59,6 +60,21 @@ final class AppState: ObservableObject {
     }
 
     @Published private(set) var isDemoMode: Bool = false
+    @Published var demoRequestsPerHour: Int = DemoEventGenerator.defaultRatePerHour {
+        didSet {
+            let clamped = DemoEventGenerator.clampRatePerHour(demoRequestsPerHour)
+            if clamped != demoRequestsPerHour {
+                demoRequestsPerHour = clamped
+                return
+            }
+            if !isSwitchingProfile {
+                demoPreferences.set(clamped, forKey: DefaultsKeys.demoRatePerHour)
+                if isDemoMode {
+                    startDemoGenerator()
+                }
+            }
+        }
+    }
     @Published private(set) var activePairingMutationCount: Int = 0
 
     var isPairingMutationInFlight: Bool {
@@ -156,6 +172,8 @@ final class AppState: ObservableObject {
     private var profileGeneration: UInt64 = 0
     private var simulatedCounter = 1
     private var bannerDismissTask: Task<Void, Never>?
+    private var demoGeneratorTask: Task<Void, Never>?
+    private let demoEventGenerator = DemoEventGenerator()
     private var expiryTickerTask: Task<Void, Never>?
     private var expiredEventIds: Set<String> = []
     var nowProvider: () -> Date = { Date() }
@@ -458,6 +476,8 @@ final class AppState: ObservableObject {
         connectionMode = demoPreferences.string(forKey: DefaultsKeys.connectionMode).flatMap(ConnectionMode.init(rawValue:)) ?? .default
         swapSwipeDirection = demoPreferences.bool(forKey: DefaultsKeys.swapSwipeDirection)
         faceIDPolicy = demoPreferences.string(forKey: DefaultsKeys.faceIDPolicy).flatMap(FaceIDPolicy.init(rawValue:)) ?? .default
+        let storedRate = demoPreferences.integer(forKey: DefaultsKeys.demoRatePerHour)
+        demoRequestsPerHour = storedRate == 0 ? DemoEventGenerator.defaultRatePerHour : DemoEventGenerator.clampRatePerHour(storedRate)
         pairingState = .unpaired
         identityStatus = DemoFixtures.identityStatus
         events = DemoFixtures.events()
@@ -467,7 +487,30 @@ final class AppState: ObservableObject {
         lastAuthMethod = "Demo (Offline)"
         simulatedCounter = 1
         cardRenderRevision &+= 1
+        startDemoGenerator()
         setStatusBanner("已進入 DEMO 離線模式（僅使用本機範例資料，不會連線或修改真實配對）", isError: false)
+    }
+
+    private func startDemoGenerator() {
+        demoGeneratorTask?.cancel()
+        let rate = demoRequestsPerHour
+        demoGeneratorTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled && self.isDemoMode {
+                let delay = self.demoEventGenerator.nextDelaySeconds(ratePerHour: rate)
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard !Task.isCancelled && self.isDemoMode else { break }
+                let event = self.demoEventGenerator.nextEvent()
+                self.events.insert(event, at: 0)
+                self.cardRenderRevision &+= 1
+                DemoHaptics.play(for: event.risk)
+            }
+        }
+    }
+
+    private func stopDemoGenerator() {
+        demoGeneratorTask?.cancel()
+        demoGeneratorTask = nil
     }
 
     func exitDemoMode() {
@@ -477,6 +520,8 @@ final class AppState: ObservableObject {
         bannerDismissTask = nil
         isSwitchingProfile = true
         defer { isSwitchingProfile = false }
+        stopDemoGenerator()
+        events.removeAll { $0.id.hasPrefix("evt_demo_") }
         isDemoMode = false
         if let snapshot = realProfileSnapshot {
             isAuthenticated = snapshot.isAuthenticated
