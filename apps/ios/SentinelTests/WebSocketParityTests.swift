@@ -1,3 +1,4 @@
+import Network
 import UserNotifications
 import XCTest
 @testable import Sentinel
@@ -838,6 +839,7 @@ final class WebSocketParityTests: XCTestCase {
             onEvent: { _ in },
             onResyncRequested: { _ in },
             maxReconnectAttempts: 2,
+            lowFrequencyRetryInterval: nil,
             onReconnectExhausted: { exhaustedCount += 1 },
             reconnectDelay: { _ in 0 },
             scheduleWork: { _, work in
@@ -963,6 +965,7 @@ final class WebSocketParityTests: XCTestCase {
             onEvent: { _ in },
             onResyncRequested: { _ in },
             maxReconnectAttempts: 2,
+            lowFrequencyRetryInterval: nil,
             onReconnectExhausted: { exhaustedCount += 1 },
             reconnectDelay: { _ in 0 },
             scheduleWork: { delay, work in
@@ -1015,6 +1018,7 @@ final class WebSocketParityTests: XCTestCase {
             onEvent: { _ in },
             onResyncRequested: { _ in },
             maxReconnectAttempts: 2,
+            lowFrequencyRetryInterval: nil,
             onReconnectExhausted: { exhaustedCount += 1 },
             reconnectDelay: { _ in 0 },
             scheduleWork: { _, work in
@@ -1218,5 +1222,516 @@ final class WebSocketParityTests: XCTestCase {
         XCTAssertEqual(failed.tone, .red)
         XCTAssertEqual(failed.lastErrorText, "HTTP 502 Bad Gateway")
         XCTAssertEqual(failed.lastConnectedText, "Never")
+    }
+
+    // MARK: - Network Path Monitor & Post-Exhaustion Low-Frequency Retry (#335)
+
+    private final class FakeNetworkPathMonitor: NetworkPathMonitoring {
+        private(set) var startCount = 0
+        private(set) var cancelCount = 0
+        private(set) var isStarted = false
+        private var handler: (() -> Void)?
+
+        func start(onPathSatisfied: @escaping () -> Void) {
+            startCount += 1
+            isStarted = true
+            handler = onPathSatisfied
+        }
+
+        func cancel() {
+            cancelCount += 1
+            isStarted = false
+            handler = nil
+        }
+
+        func emitSatisfied() {
+            handler?()
+        }
+    }
+
+    func testLowFrequencyRetryContinuesAfterExhaustionAndStopsOnConnect() {
+        XCTAssertGreaterThanOrEqual(EventFeedSocket.defaultLowFrequencyRetryInterval, 30)
+        XCTAssertLessThanOrEqual(EventFeedSocket.defaultLowFrequencyRetryInterval, 60)
+
+        let transport = FakeFeedTransport()
+        var scheduled: [(delay: TimeInterval, item: DispatchWorkItem, work: () -> Void)] = []
+        var exhaustedCount = 0
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: "https://gate-a.example.test",
+            pingInterval: 0,
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            maxReconnectAttempts: 2,
+            onReconnectExhausted: { exhaustedCount += 1 },
+            reconnectDelay: { attempt in TimeInterval(1 << attempt) },
+            scheduleWork: { delay, work in
+                let item = DispatchWorkItem(block: work)
+                scheduled.append((delay: delay, item: item, work: work))
+                return item
+            }
+        )
+        socket.connect()
+        XCTAssertEqual(transport.opened.count, 1)
+
+        // Exhaust the 2 exponential backoff retries (1s, 2s)
+        transport.opened[0].listener.onFailure(URLError(.cannotConnectToHost), nil)
+        XCTAssertEqual(exhaustedCount, 0)
+        XCTAssertEqual(scheduled.last?.delay, 1)
+        scheduled.removeFirst().work()
+
+        transport.opened[1].listener.onFailure(URLError(.cannotConnectToHost), nil)
+        XCTAssertEqual(exhaustedCount, 0)
+        XCTAssertEqual(scheduled.last?.delay, 2)
+        scheduled.removeFirst().work()
+
+        // Third failure exhausts backoff, triggers onReconnectExhausted, AND schedules low-frequency retry
+        transport.opened[2].listener.onFailure(URLError(.cannotConnectToHost), nil)
+        XCTAssertEqual(exhaustedCount, 1)
+        XCTAssertEqual(scheduled.count, 1)
+        XCTAssertEqual(scheduled[0].delay, EventFeedSocket.defaultLowFrequencyRetryInterval)
+
+        // Low-frequency retry fails -> keeps scheduling low-frequency retry (never stalls permanently)
+        scheduled.removeFirst().work()
+        XCTAssertEqual(transport.opened.count, 4)
+        transport.opened[3].listener.onFailure(URLError(.cannotConnectToHost), nil)
+        XCTAssertEqual(exhaustedCount, 2)
+        XCTAssertEqual(scheduled.count, 1)
+        XCTAssertEqual(scheduled[0].delay, EventFeedSocket.defaultLowFrequencyRetryInterval)
+
+        // Next low-frequency retry connects -> no further retry is scheduled
+        scheduled.removeFirst().work()
+        XCTAssertEqual(transport.opened.count, 5)
+        transport.opened[4].listener.onOpen(nil)
+        XCTAssertTrue(scheduled.isEmpty)
+
+        socket.disconnect()
+    }
+
+    func testLowFrequencyRetryStopsOnDisconnect() {
+        let transport = FakeFeedTransport()
+        var scheduled: [(delay: TimeInterval, item: DispatchWorkItem, work: () -> Void)] = []
+        var exhaustedCount = 0
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: "https://gate-a.example.test",
+            pingInterval: 0,
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            maxReconnectAttempts: 0,
+            onReconnectExhausted: { exhaustedCount += 1 },
+            reconnectDelay: { _ in 0 },
+            scheduleWork: { delay, work in
+                let item = DispatchWorkItem(block: work)
+                scheduled.append((delay: delay, item: item, work: work))
+                return item
+            }
+        )
+        socket.connect()
+        transport.opened[0].listener.onFailure(URLError(.notConnectedToInternet), nil)
+        XCTAssertEqual(exhaustedCount, 1)
+        XCTAssertEqual(scheduled.count, 1)
+
+        // Disconnect (e.g., app backgrounded / unpair) cancels the pending low-frequency retry
+        let pendingRetry = scheduled.removeFirst()
+        socket.disconnect()
+        XCTAssertTrue(pendingRetry.item.isCancelled)
+
+        // Even if the cancelled closure were invoked directly, no new socket opens
+        pendingRetry.work()
+        XCTAssertEqual(transport.opened.count, 1)
+    }
+
+    @MainActor
+    func testNetworkPathSatisfiedAfterExhaustionResetsBudgetAndReconnects() async {
+        let suiteName = "sentinel.ws.pathmonitor.exhausted.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let passkeyStore = InMemoryPasskeySessionStore()
+        passkeyStore.storedCredentialId = "cred-01"
+        passkeyStore.storedSession = PasskeySession(
+            sessionToken: "sess_path_recover",
+            expiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)),
+            ttlSecs: 3600,
+            deviceId: "dev-test-01",
+            rpId: "gate.example.com"
+        )
+
+        let transport = FakeFeedTransport()
+        let pathMonitor = FakeNetworkPathMonitor()
+        let gateClient = StubGateClient()
+        var resyncCalls = 0
+        gateClient.onFetchPending = {
+            resyncCalls += 1
+            return []
+        }
+        let appState = AppState(
+            passkeySessionStore: passkeyStore,
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: gateClient,
+            userDefaults: defaults,
+            wsTransportFactory: { transport },
+            networkPathMonitor: pathMonitor
+        )
+        appState.isAuthenticated = true
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+        XCTAssertEqual(pathMonitor.startCount, 1)
+        XCTAssertTrue(pathMonitor.isStarted)
+        let firstSocket = appState.eventSocket
+
+        // First socket connects so Last connected / session history are established
+        transport.opened[0].listener.onOpen(nil)
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        XCTAssertTrue(appState.wsConnected)
+        XCTAssertTrue(appState.wsHasConnectedInSession)
+        let initialLastConnectedAt = appState.wsLastConnectedAt
+        XCTAssertNotNil(initialLastConnectedAt)
+
+        // Simulate disconnect past backoff window (exhausted)
+        transport.opened[0].listener.onFailure(URLError(.networkConnectionLost), nil)
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        appState.wsReconnectExhausted = true
+        let exhaustedPresentation = appState.connectionStatusPresentation
+        XCTAssertEqual(exhaustedPresentation.tone, .red)
+        XCTAssertTrue(
+            exhaustedPresentation.lastErrorText?.contains("Retrying automatically…") == true,
+            "Exhausted detail should surface retrying state, got: \(String(describing: exhaustedPresentation.lastErrorText))"
+        )
+
+        // Network path transitions to .satisfied -> budget-reset path preserves history and reconnects immediately
+        pathMonitor.emitSatisfied()
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        XCTAssertFalse(appState.wsReconnectExhausted)
+        XCTAssertTrue(appState.wsConnecting)
+        XCTAssertTrue(appState.wsHasConnectedInSession)
+        XCTAssertEqual(appState.wsLastConnectedAt, initialLastConnectedAt)
+        XCTAssertEqual(appState.connectionStatusPresentation.statusLabel, "Reconnecting…")
+        XCTAssertEqual(transport.opened.count, 2)
+        XCTAssertTrue(appState.eventSocket === firstSocket, "Path recovery should reuse socket via resetReconnectBudgetAndReconnect")
+        XCTAssertEqual(pathMonitor.startCount, 1, "Path recovery must not duplicate NWPathMonitor")
+
+        // New socket opens cleanly -> connected & triggers snapshot resync
+        transport.opened[1].listener.onOpen(nil)
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+        XCTAssertTrue(appState.wsConnected)
+        XCTAssertFalse(appState.wsReconnectExhausted)
+        XCTAssertGreaterThanOrEqual(resyncCalls, 1, "Path-triggered recovery must run snapshot resync on open")
+
+        // Background cancels the monitor cleanly
+        appState.handleScenePhaseChanged(.background)
+        XCTAssertFalse(pathMonitor.isStarted)
+        XCTAssertEqual(pathMonitor.cancelCount, 1)
+
+        // Foreground restarts monitor once
+        appState.handleScenePhaseChanged(.active)
+        XCTAssertTrue(pathMonitor.isStarted)
+        XCTAssertEqual(pathMonitor.startCount, 2)
+
+        appState.disconnectEventFeed()
+        XCTAssertFalse(pathMonitor.isStarted)
+    }
+
+    @MainActor
+    func testNetworkPathSatisfiedWhileMidBackoffResetsBudgetAndReconnectsImmediately() async {
+        let suiteName = "sentinel.ws.pathmonitor.backoff.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let passkeyStore = InMemoryPasskeySessionStore()
+        passkeyStore.storedCredentialId = "cred-01"
+        passkeyStore.storedSession = PasskeySession(
+            sessionToken: "sess_path_mid_backoff",
+            expiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)),
+            ttlSecs: 3600,
+            deviceId: "dev-test-01",
+            rpId: "gate.example.com"
+        )
+
+        let transport = FakeFeedTransport()
+        let pathMonitor = FakeNetworkPathMonitor()
+        let appState = AppState(
+            passkeySessionStore: passkeyStore,
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: StubGateClient(),
+            userDefaults: defaults,
+            wsTransportFactory: { transport },
+            networkPathMonitor: pathMonitor
+        )
+        appState.isAuthenticated = true
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+
+        // Fail once (mid-backoff, not yet exhausted)
+        transport.opened[0].listener.onFailure(URLError(.networkConnectionLost), nil)
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        XCTAssertFalse(appState.wsConnected)
+        XCTAssertFalse(appState.wsReconnectExhausted)
+
+        // Path recovers -> resets backoff and immediately opens a new socket without waiting
+        pathMonitor.emitSatisfied()
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        XCTAssertEqual(transport.opened.count, 2)
+        XCTAssertTrue(appState.wsConnecting)
+
+        appState.disconnectEventFeed()
+    }
+
+    @MainActor
+    func testStaleNetworkPathCallbackAfterCancelDoesNotRecreateSocket() async {
+        let suiteName = "sentinel.ws.pathmonitor.stale.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let passkeyStore = InMemoryPasskeySessionStore()
+        passkeyStore.storedCredentialId = "cred-01"
+        passkeyStore.storedSession = PasskeySession(
+            sessionToken: "sess_stale_cb",
+            expiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)),
+            ttlSecs: 3600,
+            deviceId: "dev-test-01",
+            rpId: "gate.example.com"
+        )
+
+        let transport = FakeFeedTransport()
+        let pathMonitor = FakeNetworkPathMonitor()
+        let appState = AppState(
+            passkeySessionStore: passkeyStore,
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: StubGateClient(),
+            userDefaults: defaults,
+            wsTransportFactory: { transport },
+            networkPathMonitor: pathMonitor
+        )
+        appState.isAuthenticated = true
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+        XCTAssertTrue(pathMonitor.isStarted)
+
+        appState.wsReconnectExhausted = true
+
+        // Emit callback (queues async Task on MainActor) and cancel BEFORE yielding
+        pathMonitor.emitSatisfied()
+        appState.handleScenePhaseChanged(.background)
+        XCTAssertFalse(pathMonitor.isStarted)
+        XCTAssertNil(appState.eventSocket)
+
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        XCTAssertEqual(transport.opened.count, 1, "Stale callback after cancellation must not open a new socket")
+        XCTAssertNil(appState.eventSocket)
+        XCTAssertFalse(pathMonitor.isStarted, "Monitor must stay stopped after stale callback drains")
+
+        appState.disconnectEventFeed()
+    }
+
+    @MainActor
+    func testSessionExpiredAndCredentialLostBlockConnectAndPathRecovery() async {
+        let suiteName = "sentinel.ws.pathmonitor.passkey.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let passkeyStore = InMemoryPasskeySessionStore()
+        passkeyStore.storedCredentialId = "cred-01"
+        passkeyStore.storedSession = PasskeySession(
+            sessionToken: "sess_will_expire",
+            expiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)),
+            ttlSecs: 3600,
+            deviceId: "dev-test-01",
+            rpId: "gate.example.com"
+        )
+
+        let transport = FakeFeedTransport()
+        let pathMonitor = FakeNetworkPathMonitor()
+        let appState = AppState(
+            passkeySessionStore: passkeyStore,
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: StubGateClient(),
+            userDefaults: defaults,
+            wsTransportFactory: { transport },
+            networkPathMonitor: pathMonitor
+        )
+        appState.isAuthenticated = true
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+        XCTAssertTrue(pathMonitor.isStarted)
+
+        // Session expired -> stops feed & monitor; background->foreground and path callback must no-op
+        appState.handleFeedSessionExpired()
+        XCTAssertEqual(appState.passkeyState, .expired)
+        XCTAssertFalse(pathMonitor.isStarted)
+        XCTAssertNil(appState.eventSocket)
+
+        appState.handleScenePhaseChanged(.background)
+        appState.handleScenePhaseChanged(.active)
+        appState.connectEventFeedIfNeeded()
+        appState.handleNetworkPathSatisfied()
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        XCTAssertEqual(transport.opened.count, 1, "Expired session must not reconnect on foreground or path recovery")
+        XCTAssertFalse(pathMonitor.isStarted)
+        XCTAssertNil(appState.eventSocket)
+
+        // Credential lost -> also blocked on both entry points
+        appState.handlePasskeyCredentialLost("unknown_credential")
+        XCTAssertEqual(appState.passkeyState, .credentialLost("unknown_credential"))
+
+        appState.connectEventFeedIfNeeded()
+        appState.handleNetworkPathSatisfied()
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        XCTAssertEqual(transport.opened.count, 1, "Lost credential must not reconnect on connect or path recovery")
+        XCTAssertFalse(pathMonitor.isStarted)
+        XCTAssertNil(appState.eventSocket)
+    }
+
+    func testLiveNetworkPathMonitorTransitionPredicateMatrix() {
+        XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathSatisfied(previous: nil, current: .satisfied))
+        XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathSatisfied(previous: nil, current: .unsatisfied))
+        XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathSatisfied(previous: nil, current: .requiresConnection))
+        XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathSatisfied(previous: .satisfied, current: .satisfied))
+        XCTAssertTrue(LiveNetworkPathMonitor.shouldNotifyPathSatisfied(previous: .unsatisfied, current: .satisfied))
+        XCTAssertTrue(LiveNetworkPathMonitor.shouldNotifyPathSatisfied(previous: .requiresConnection, current: .satisfied))
+        XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathSatisfied(previous: .satisfied, current: .unsatisfied))
+        XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathSatisfied(previous: .satisfied, current: .requiresConnection))
+        XCTAssertFalse(LiveNetworkPathMonitor.shouldNotifyPathSatisfied(previous: .unsatisfied, current: .unsatisfied))
+    }
+
+    func testLowFrequencyRetryStopsOn401AfterExhaustion() {
+        let transport = FakeFeedTransport()
+        var scheduled: [(delay: TimeInterval, item: DispatchWorkItem, work: () -> Void)] = []
+        var exhaustedCount = 0
+        var sessionExpiredCount = 0
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: "https://gate-a.example.test",
+            pingInterval: 0,
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            onSessionExpired: { sessionExpiredCount += 1 },
+            maxReconnectAttempts: 1,
+            onReconnectExhausted: { exhaustedCount += 1 },
+            reconnectDelay: { attempt in TimeInterval(1 << attempt) },
+            scheduleWork: { delay, work in
+                let item = DispatchWorkItem(block: work)
+                scheduled.append((delay: delay, item: item, work: work))
+                return item
+            }
+        )
+        socket.connect()
+        XCTAssertEqual(transport.opened.count, 1)
+
+        // Attempt 1 fails -> backoff 1s
+        transport.opened[0].listener.onFailure(URLError(.cannotConnectToHost), nil)
+        XCTAssertEqual(scheduled.count, 1)
+        XCTAssertEqual(scheduled[0].delay, 1)
+        scheduled.removeFirst().work()
+
+        // Exhausted -> low-frequency retry scheduled
+        transport.opened[1].listener.onFailure(URLError(.cannotConnectToHost), nil)
+        XCTAssertEqual(exhaustedCount, 1)
+        XCTAssertEqual(scheduled.count, 1)
+        XCTAssertEqual(scheduled[0].delay, EventFeedSocket.defaultLowFrequencyRetryInterval)
+
+        // Fire low-frequency retry, server responds with HTTP 401
+        scheduled.removeFirst().work()
+        XCTAssertEqual(transport.opened.count, 3)
+        transport.opened[2].listener.onFailure(URLError(.userAuthenticationRequired), 401)
+        XCTAssertEqual(sessionExpiredCount, 1)
+        XCTAssertTrue(scheduled.isEmpty, "401 after exhaustion must not schedule another retry")
+
+        // Reset after 401 must be a no-op because socket is stopped
+        socket.resetReconnectBudgetAndReconnect()
+        XCTAssertEqual(transport.opened.count, 3)
+    }
+
+    func testResetReconnectBudgetAndReconnectCancelsPendingTimerAndResetsCounter() {
+        let transport = FakeFeedTransport()
+        var scheduled: [(delay: TimeInterval, item: DispatchWorkItem, work: () -> Void)] = []
+        var exhaustedCount = 0
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: "https://gate-a.example.test",
+            pingInterval: 0,
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            maxReconnectAttempts: 2,
+            onReconnectExhausted: { exhaustedCount += 1 },
+            reconnectDelay: { attempt in TimeInterval(1 << attempt) },
+            scheduleWork: { delay, work in
+                let item = DispatchWorkItem(block: work)
+                scheduled.append((delay: delay, item: item, work: work))
+                return item
+            }
+        )
+        socket.connect()
+        transport.opened[0].listener.onFailure(URLError(.cannotConnectToHost), nil)
+        scheduled.removeFirst().work()
+        transport.opened[1].listener.onFailure(URLError(.cannotConnectToHost), nil)
+        scheduled.removeFirst().work()
+
+        // Exhausted: low-frequency timer is now pending
+        transport.opened[2].listener.onFailure(URLError(.cannotConnectToHost), nil)
+        XCTAssertEqual(exhaustedCount, 1)
+        XCTAssertEqual(scheduled.count, 1)
+        let pendingLowFreq = scheduled.removeFirst()
+        XCTAssertEqual(pendingLowFreq.delay, EventFeedSocket.defaultLowFrequencyRetryInterval)
+        XCTAssertFalse(pendingLowFreq.item.isCancelled)
+
+        // Reset cancels the old timer and opens immediately
+        socket.resetReconnectBudgetAndReconnect()
+        XCTAssertTrue(pendingLowFreq.item.isCancelled, "resetReconnectBudgetAndReconnect must cancel pending timer")
+        XCTAssertEqual(transport.opened.count, 4)
+
+        // Executing the stale work item must not open a duplicate socket
+        pendingLowFreq.work()
+        XCTAssertEqual(transport.opened.count, 4)
+
+        // Failing the newly opened socket must restart backoff from 1s (attempt counter reset to 0)
+        transport.opened[3].listener.onFailure(URLError(.cannotConnectToHost), nil)
+        XCTAssertEqual(scheduled.count, 1)
+        XCTAssertEqual(scheduled[0].delay, 1, "Attempt counter must reset to 0 so delay starts at 1s")
+
+        socket.disconnect()
     }
 }

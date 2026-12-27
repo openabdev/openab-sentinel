@@ -164,11 +164,15 @@ final class EventFeedSocket {
     private let onTransportError: (_ error: Error) -> Void
     private let onDisconnectDetail: (_ detail: String) -> Void
     static let defaultMaxReconnectAttempts = 5
+    /// Low-frequency retry interval used after the exponential backoff budget is spent
+    /// so foregrounded sessions do not permanently stall if no path transition occurs.
+    static let defaultLowFrequencyRetryInterval: TimeInterval = 45
 
     private let onSessionExpired: () -> Void
     private let onProtocolWarning: (_ warning: String) -> Void
     private let onReconnectExhausted: () -> Void
     private let maxReconnectAttempts: Int
+    private let lowFrequencyRetryInterval: TimeInterval?
     private let pingInterval: TimeInterval
     private let reconnectDelay: (_ attempt: Int) -> TimeInterval
     private let decoder: JSONDecoder
@@ -214,6 +218,7 @@ final class EventFeedSocket {
         onSessionExpired: @escaping () -> Void = {},
         onProtocolWarning: @escaping (_ warning: String) -> Void = { _ in },
         maxReconnectAttempts: Int = EventFeedSocket.defaultMaxReconnectAttempts,
+        lowFrequencyRetryInterval: TimeInterval? = EventFeedSocket.defaultLowFrequencyRetryInterval,
         onReconnectExhausted: @escaping () -> Void = {},
         reconnectDelay: @escaping (_ attempt: Int) -> TimeInterval = EventFeedSocket.defaultReconnectDelay,
         decoder: JSONDecoder = GateDiscoveryAndDecisionClient.makeDecoder(),
@@ -236,6 +241,11 @@ final class EventFeedSocket {
         self.onSessionExpired = onSessionExpired
         self.onProtocolWarning = onProtocolWarning
         self.maxReconnectAttempts = max(0, maxReconnectAttempts)
+        if let interval = lowFrequencyRetryInterval, interval > 0 {
+            self.lowFrequencyRetryInterval = interval
+        } else {
+            self.lowFrequencyRetryInterval = nil
+        }
         self.onReconnectExhausted = onReconnectExhausted
         self.reconnectDelay = reconnectDelay
         self.decoder = decoder
@@ -309,6 +319,23 @@ final class EventFeedSocket {
         lock.lock()
         stopped = false
         reconnectAttempt = 0
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        let previous = openSocketLocked()
+        lock.unlock()
+        previous?.cancel(with: .normalClosure, reason: nil)
+    }
+
+    /// Resets the exponential backoff budget and immediately triggers a reconnect
+    /// if the socket is still active (e.g., when `NWPathMonitor` reports `.satisfied`).
+    func resetReconnectBudgetAndReconnect() {
+        lock.lock()
+        guard !stopped else {
+            lock.unlock()
+            return
+        }
+        reconnectAttempt = 0
+        needsResyncOnOpen = true
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
         let previous = openSocketLocked()
@@ -650,7 +677,21 @@ final class EventFeedSocket {
         guard !stopped, socketGeneration == generation else { return false }
         guard reconnectAttempt < maxReconnectAttempts else {
             reconnectWorkItem?.cancel()
-            reconnectWorkItem = nil
+            if let lowFreq = lowFrequencyRetryInterval, lowFreq > 0 {
+                reconnectWorkItem = scheduleWork(lowFreq) { [weak self] in
+                    guard let self else { return }
+                    self.lock.lock()
+                    guard !self.stopped, self.socketGeneration == generation else {
+                        self.lock.unlock()
+                        return
+                    }
+                    let previous = self.openSocketLocked()
+                    self.lock.unlock()
+                    previous?.cancel(with: .normalClosure, reason: nil)
+                }
+            } else {
+                reconnectWorkItem = nil
+            }
             return true
         }
         reconnectWorkItem?.cancel()
