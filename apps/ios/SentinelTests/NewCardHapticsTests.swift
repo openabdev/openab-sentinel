@@ -17,8 +17,34 @@ private final class StubCallStateChecker: CallStateChecking {
     }
 }
 
+private final class SpyWakeupNotificationScheduler: WakeupNotificationScheduling {
+    private(set) var scheduled: [(identifier: String, content: UNNotificationContent)] = []
+
+    func schedule(identifier: String, content: UNNotificationContent) {
+        scheduled.append((identifier: identifier, content: content))
+    }
+}
+
+private final class SpyCategoryAuthorizer: NotificationCenterAuthorizing {
+    private(set) var registeredLanguages: [AppLanguage] = []
+    var granted = true
+
+    func requestAuthorization(options: UNAuthorizationOptions) async -> Bool {
+        granted
+    }
+
+    func registerNotificationCategories(language: AppLanguage) async {
+        registeredLanguages.append(language)
+    }
+}
+
+private final class NoopRemoteRegistrar: RemoteNotificationRegistering {
+    @MainActor func registerForRemoteNotifications() {}
+}
+
 private final class StubGateClientForHaptics: GateDiscoveryAndDecisionClientProtocol {
     var pendingEvents: [GateEvent] = []
+    var fetchError: Error?
 
     func discoverGate(endpointRaw: String) async throws -> WellKnownConfig {
         throw PairingError.invalidResponse("unused")
@@ -29,7 +55,10 @@ private final class StubGateClientForHaptics: GateDiscoveryAndDecisionClientProt
         bearerToken: String?,
         locale: String?
     ) async throws -> [GateEvent] {
-        pendingEvents
+        if let fetchError {
+            throw fetchError
+        }
+        return pendingEvents
     }
 
     func submitDecision(
@@ -283,5 +312,223 @@ final class NewCardHapticsTests: XCTestCase {
         let evt4 = makeEvent(id: "evt_bg_4", cursor: 4, risk: .none)
         state.mergeLiveEvents([evt4], endpoint: state.endpoint, epoch: 0)
         XCTAssertEqual(spy.playedRisks, [.red])
+
+        // 6. Returning to foreground and resyncing does NOT re-vibrate for background-suppressed evt4
+        state.handleScenePhaseChanged(.active)
+        stubClient.pendingEvents = [evt1, evt2, evt4]
+        _ = await state.refreshPendingEvents()
+        XCTAssertEqual(spy.playedRisks, [.red])
+
+        // 7. .inactive phase suppresses haptics as non-foreground
+        state.handleScenePhaseChanged(.inactive)
+        let evt5 = makeEvent(id: "evt_inactive_5", cursor: 5, risk: .orange)
+        state.mergeLiveEvents([evt5], endpoint: state.endpoint, epoch: 0)
+        XCTAssertEqual(spy.playedRisks, [.red])
+    }
+
+    @MainActor
+    func testFailedSnapshotFollowedByWSReplayDoesNotVibrateUntilSnapshotSeeds() async throws {
+        let suite = "com.ttmuse.sentinel.tests.haptics-seed-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let tempQueue = FileManager.default.temporaryDirectory
+            .appendingPathComponent("haptics-seed-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempQueue) }
+
+        let stubClient = StubGateClientForHaptics()
+        let spy = SpyHapticPlayer()
+        let callChecker = StubCallStateChecker(isInCall: false)
+        let scheduler = SpyWakeupNotificationScheduler()
+
+        let state = AppState(
+            gateClient: stubClient,
+            decisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+            userDefaults: defaults,
+            demoDecisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+            demoPreferences: InMemoryPreferencesStore()
+        )
+        state.nowProvider = { self.baseNow }
+        state.hapticPlayer = spy
+        state.callStateChecker = callChecker
+        state.wakeupNotificationScheduler = scheduler
+        state.endpoint = "https://demo.example.invalid"
+
+        // 1. Initial REST snapshot fails -> tracker must remain unseeded
+        stubClient.fetchError = URLError(.notConnectedToInternet)
+        let failedResult = await state.refreshPendingEvents()
+        XCTAssertEqual(failedResult, .failed)
+        XCTAssertFalse(state.newCardTracker.isSeeded)
+
+        // 2. WS backlog replays old pending cards while unseeded -> ZERO vibration
+        let replayed1 = makeEvent(id: "evt_old_1", cursor: 1, risk: .orange)
+        let replayed2 = makeEvent(id: "evt_old_2", cursor: 2, risk: .red)
+        state.mergeLiveEvents([replayed1, replayed2], endpoint: state.endpoint, epoch: 0)
+        XCTAssertEqual(spy.playedRisks, [])
+        XCTAssertFalse(state.newCardTracker.isSeeded)
+
+        // 3. Subsequent REST snapshot succeeds -> seeds cleanly without vibrating
+        stubClient.fetchError = nil
+        stubClient.pendingEvents = [replayed1, replayed2]
+        _ = await state.refreshPendingEvents()
+        XCTAssertTrue(state.newCardTracker.isSeeded)
+        XCTAssertEqual(spy.playedRisks, [])
+        XCTAssertTrue(scheduler.scheduled.isEmpty)
+
+        // 4. Genuinely new batch arrives via WS -> vibrates ONCE at highest tier (.red)
+        let batchLow = makeEvent(id: "evt_batch_low", cursor: 3, risk: .none)
+        let batchHigh = makeEvent(id: "evt_batch_high", cursor: 4, risk: .red)
+        let batchMid = makeEvent(id: "evt_batch_mid", cursor: 5, risk: .orange)
+        state.mergeLiveEvents([batchLow, batchHigh, batchMid], endpoint: state.endpoint, epoch: 0)
+        XCTAssertEqual(spy.playedRisks, [.red])
+    }
+
+    @MainActor
+    func testMergeLiveEventsForwardsClockAndFiltersDecidedOrExpiredEvents() async throws {
+        let suite = "com.ttmuse.sentinel.tests.haptics-clock-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let tempQueue = FileManager.default.temporaryDirectory
+            .appendingPathComponent("haptics-clock-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempQueue) }
+
+        let stubClient = StubGateClientForHaptics()
+        let spy = SpyHapticPlayer()
+
+        let state = AppState(
+            gateClient: stubClient,
+            decisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+            userDefaults: defaults,
+            demoDecisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+            demoPreferences: InMemoryPreferencesStore()
+        )
+        let injectedNow = baseNow.addingTimeInterval(600)
+        state.nowProvider = { injectedNow }
+        state.hapticPlayer = spy
+        state.callStateChecker = StubCallStateChecker(isInCall: false)
+        state.endpoint = "https://demo.example.invalid"
+
+        // Seed with empty snapshot
+        stubClient.pendingEvents = []
+        _ = await state.refreshPendingEvents()
+        XCTAssertTrue(state.newCardTracker.isSeeded)
+
+        // Card expires at baseNow + 300 (before injectedNow = baseNow + 600)
+        let expiredByInjectedClock = makeEvent(id: "evt_clock_exp", cursor: 1, risk: .red, expiresIn: 300)
+        state.mergeLiveEvents([expiredByInjectedClock], endpoint: state.endpoint, epoch: 0)
+        XCTAssertEqual(spy.playedRisks, [])
+
+        // Locally decided card replayed via WS must not vibrate
+        let decidedId = "evt_decided_1"
+        state.liveFeedState.removeEvent(eventId: decidedId)
+        let replayedDecided = makeEvent(id: decidedId, cursor: 2, risk: .red, expiresIn: 1200)
+        state.mergeLiveEvents([replayedDecided], endpoint: state.endpoint, epoch: 0)
+        XCTAssertEqual(spy.playedRisks, [])
+
+        // Truly unexpired pending card relative to injectedNow vibrates once
+        let fresh = makeEvent(id: "evt_clock_ok", cursor: 3, risk: .orange, expiresIn: 1200)
+        state.mergeLiveEvents([fresh], endpoint: state.endpoint, epoch: 0)
+        XCTAssertEqual(spy.playedRisks, [.orange])
+    }
+
+    @MainActor
+    func testSilentPushWakeupSchedulesGenericPerEventNotificationsInBackground() async throws {
+        let suite = "com.ttmuse.sentinel.tests.haptics-notif-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let tempQueue = FileManager.default.temporaryDirectory
+            .appendingPathComponent("haptics-notif-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempQueue) }
+
+        let stubClient = StubGateClientForHaptics()
+        let spy = SpyHapticPlayer()
+        let scheduler = SpyWakeupNotificationScheduler()
+
+        let state = AppState(
+            gateClient: stubClient,
+            decisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+            userDefaults: defaults,
+            demoDecisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+            demoPreferences: InMemoryPreferencesStore()
+        )
+        state.nowProvider = { self.baseNow }
+        state.hapticPlayer = spy
+        state.callStateChecker = StubCallStateChecker(isInCall: false)
+        state.wakeupNotificationScheduler = scheduler
+        state.appLanguage = .en
+        state.endpoint = "https://demo.example.invalid"
+
+        // Unseeded silent push wakeup seeds without posting notifications
+        let oldEvt = makeEvent(id: "evt_old", cursor: 1, risk: .orange)
+        stubClient.pendingEvents = [oldEvt]
+        state.handleScenePhaseChanged(.background)
+        _ = await state.refreshPendingEvents(scheduleWakeupNotifications: true)
+        XCTAssertTrue(scheduler.scheduled.isEmpty)
+        XCTAssertEqual(spy.playedRisks, [])
+
+        // New card arriving on background silent push schedules generic per-event notification
+        let newEvt = makeEvent(id: "evt_bg_new", cursor: 2, risk: .red)
+        stubClient.pendingEvents = [oldEvt, newEvt]
+        _ = await state.refreshPendingEvents(scheduleWakeupNotifications: true)
+        XCTAssertEqual(scheduler.scheduled.count, 1)
+        XCTAssertEqual(scheduler.scheduled[0].identifier, "sentinel_event_evt_bg_new")
+        XCTAssertEqual(
+            scheduler.scheduled[0].content.body,
+            L10n.t("notif_wakeup_body", .en)
+        )
+        XCTAssertEqual(
+            scheduler.scheduled[0].content.categoryIdentifier,
+            WakeupNotificationBuilder.categoryIdentifier
+        )
+        XCTAssertEqual(spy.playedRisks, [])
+
+        // Foreground silent push does not post local notification
+        state.handleScenePhaseChanged(.active)
+        let fgEvt = makeEvent(id: "evt_fg_new", cursor: 3, risk: .orange)
+        stubClient.pendingEvents = [oldEvt, newEvt, fgEvt]
+        _ = await state.refreshPendingEvents(scheduleWakeupNotifications: true)
+        XCTAssertEqual(scheduler.scheduled.count, 1)
+        XCTAssertEqual(spy.playedRisks, [.orange])
+    }
+
+    func testMergingCategoryPreservesExistingCategoriesAndUpdatesLanguage() {
+        let unrelated = UNNotificationCategory(
+            identifier: "unrelated_category",
+            actions: [],
+            intentIdentifiers: [],
+            options: []
+        )
+        let initial: Set<UNNotificationCategory> = [
+            unrelated,
+            WakeupNotificationBuilder.makeCategory(language: .en),
+        ]
+
+        let merged = WakeupNotificationBuilder.mergingCategory(into: initial, language: .zhHant)
+        XCTAssertEqual(merged.count, 2)
+        XCTAssertTrue(merged.contains { $0.identifier == "unrelated_category" })
+        let wakeup = merged.first { $0.identifier == WakeupNotificationBuilder.categoryIdentifier }
+        XCTAssertEqual(
+            wakeup?.hiddenPreviewsBodyPlaceholder,
+            L10n.t("notif_wakeup_body", .zhHant)
+        )
+    }
+
+    func testAPNsServiceRegistersCategoriesWithConfiguredAppLanguage() async {
+        let auth = SpyCategoryAuthorizer()
+        var currentLanguage: AppLanguage = .en
+        let service = APNsService(
+            authorizer: auth,
+            registrar: NoopRemoteRegistrar(),
+            languageProvider: { currentLanguage }
+        )
+
+        _ = await service.registerForRemoteNotifications()
+        XCTAssertEqual(auth.registeredLanguages, [.en])
+
+        currentLanguage = .zhHant
+        _ = await service.registerForRemoteNotifications()
+        XCTAssertEqual(auth.registeredLanguages, [.en, .zhHant])
     }
 }

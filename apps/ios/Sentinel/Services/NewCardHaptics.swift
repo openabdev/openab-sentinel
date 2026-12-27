@@ -147,8 +147,9 @@ final class NewCardTracker {
         isSeeded = true
     }
 
-    /// Fallback seeding when initial catch-up fails and the WebSocket connects cleanly.
-    /// Guarantees genuinely new WS events arriving afterward are not silently swallowed forever.
+    /// Fallback seeding when explicitly requested outside the snapshot flow.
+    /// Production `AppState` keeps the tracker unseeded until a successful REST snapshot completes
+    /// so WebSocket backlog replays can never trigger false vibrations.
     func markSeededIfUnseeded() {
         if !isSeeded {
             isSeeded = true
@@ -243,5 +244,29 @@ enum WakeupNotificationBuilder {
             hiddenPreviewsBodyPlaceholder: placeholder,
             options: [.hiddenPreviewsShowTitle]
         )
+    }
+
+    /// Merges the generic wake-up category into `existing` without clobbering unrelated categories.
+    /// Replaces any prior registration for `categoryIdentifier` so locale changes take effect.
+    static func mergingCategory(
+        into existing: Set<UNNotificationCategory>,
+        language: AppLanguage
+    ) -> Set<UNNotificationCategory> {
+        var merged = existing.filter { $0.identifier != categoryIdentifier }
+        merged.insert(makeCategory(language: language))
+        return merged
+    }
+}
+
+/// Abstracts local notification scheduling for unit testing.
+protocol WakeupNotificationScheduling: AnyObject {
+    func schedule(identifier: String, content: UNNotificationContent)
+}
+
+/// Production local notification scheduler backed by `UNUserNotificationCenter`.
+final class SystemWakeupNotificationScheduler: WakeupNotificationScheduling {
+    func schedule(identifier: String, content: UNNotificationContent) {
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request) { _ in }
     }
 }
