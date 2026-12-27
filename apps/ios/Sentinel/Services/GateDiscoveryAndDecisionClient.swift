@@ -28,7 +28,8 @@ protocol GateDiscoveryAndDecisionClientProtocol {
     /// stays 100% identical across both entry points.
     func fetchPendingEvents(
         endpointRaw: String,
-        bearerToken: String?
+        bearerToken: String?,
+        locale: String?
     ) async throws -> [GateEvent]
     /// Submits a signed decision to `POST /api/v1/decisions`.
     /// Note: The frozen server authenticates this endpoint via trusted-peer identity and the
@@ -234,14 +235,19 @@ final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtoc
 
     func fetchPendingEvents(
         endpointRaw: String,
-        bearerToken: String? = nil
+        bearerToken: String? = nil,
+        locale: String? = nil
     ) async throws -> [GateEvent] {
         let baseURL = try Self.validateBaseURL(endpointRaw)
         var components = URLComponents(
             url: baseURL.appendingPathComponent("api/v1/events"),
             resolvingAgainstBaseURL: false
         )
-        components?.queryItems = [URLQueryItem(name: "status", value: EventStatus.pending.rawValue)]
+        var queryItems = [URLQueryItem(name: "status", value: EventStatus.pending.rawValue)]
+        if let loc = locale?.trimmingCharacters(in: .whitespacesAndNewlines), !loc.isEmpty {
+            queryItems.append(URLQueryItem(name: "locale", value: loc))
+        }
+        components?.queryItems = queryItems
         guard let url = components?.url else {
             throw PairingError.invalidEndpoint(endpointRaw)
         }

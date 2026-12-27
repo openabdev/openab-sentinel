@@ -37,12 +37,14 @@ class GateClient(
     fun listEventsSnapshot(
         endpointRaw: String,
         since: Long? = null,
-        status: EventStatus? = EventStatus.PENDING
+        status: EventStatus? = EventStatus.PENDING,
+        locale: String? = null
     ): EventsSnapshot {
         val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
         val params = buildList {
             if (since != null && since > 0L) add("since=$since")
             if (status != null) add("status=${status.wireValue}")
+            locale?.trim()?.takeIf { it.isNotEmpty() }?.let { add("locale=$it") }
         }.joinToString("&")
         val url = UrlNormalizer.buildUrl(baseUrl, "/api/v1/events", params.ifBlank { null })
         val resp = transport.get(url)
@@ -73,12 +75,18 @@ class GateClient(
     fun listEvents(
         endpointRaw: String,
         since: Long? = null,
-        status: EventStatus? = EventStatus.PENDING
-    ): List<GateEvent> = listEventsSnapshot(endpointRaw, since, status).events
+        status: EventStatus? = EventStatus.PENDING,
+        locale: String? = null
+    ): List<GateEvent> = listEventsSnapshot(endpointRaw, since, status, locale).events
 
-    fun getEvent(endpointRaw: String, eventId: String): GateEvent {
+    fun getEvent(
+        endpointRaw: String,
+        eventId: String,
+        locale: String? = null
+    ): GateEvent {
         val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
-        val url = UrlNormalizer.buildUrl(baseUrl, "/api/v1/events/$eventId")
+        val query = locale?.trim()?.takeIf { it.isNotEmpty() }?.let { "locale=$it" }
+        val url = UrlNormalizer.buildUrl(baseUrl, "/api/v1/events/$eventId", query)
         val resp = transport.get(url)
         if (resp.code != 200) {
             throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)

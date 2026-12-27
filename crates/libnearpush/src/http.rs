@@ -19,10 +19,11 @@ use crate::auth::{require_trusted_peer, PeerIdentity};
 use crate::error::GateError;
 use crate::store::GateStore;
 use crate::types::{
-    EventStatus, PairingCompleteRequest, PairingOptionsRequest, PairingOptionsResponse,
-    PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest, PasskeyRegisterCompleteRequest,
-    PasskeyRegisterOptionsRequest, RevokeDeviceResponse, SignedAutopilotToggleRequest,
-    SignedDecisionRequest, UpdateApnsRequest, UpdateFcmRequest,
+    DisplayLocale, EventStatus, PairingCompleteRequest, PairingOptionsRequest,
+    PairingOptionsResponse, PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest,
+    PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsRequest, RevokeDeviceResponse,
+    SignedAutopilotToggleRequest, SignedDecisionRequest, UpdateApnsRequest, UpdateFcmRequest,
+    UpdateLocaleRequest,
 };
 
 /// Maximum body size allowed on `POST /api/v1/pairing/complete` (16 KiB).
@@ -90,6 +91,7 @@ pub fn build_router(store: GateStore) -> Router {
             "/api/v1/devices/{device_id}/fcm",
             patch(update_fcm).delete(delete_fcm),
         )
+        .route("/api/v1/devices/{device_id}/locale", patch(update_locale))
         .route("/api/v1/devices/{device_id}", delete(revoke_device))
         .route("/api/v1/events/stream", get(events_stream))
         .route("/api/v1/events", get(list_events))
@@ -296,6 +298,23 @@ async fn delete_fcm(
     Ok((StatusCode::OK, Json(updated)))
 }
 
+async fn update_locale(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    Path(device_id): Path<String>,
+    body: Body,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let req: UpdateLocaleRequest = read_json_body(body, DEFAULT_JSON_MAX_BYTES).await?;
+    let updated = store.update_device_locale(
+        &device_id,
+        &peer.tailnet_identity,
+        &req.locale,
+        OffsetDateTime::now_utc(),
+    )?;
+    Ok((StatusCode::OK, Json(updated)))
+}
+
 async fn revoke_device(
     State(store): State<GateStore>,
     peer: Option<Extension<PeerIdentity>>,
@@ -320,6 +339,18 @@ async fn revoke_device(
 struct EventsQuery {
     since: Option<u64>,
     status: Option<EventStatus>,
+    locale: Option<String>,
+}
+
+fn resolve_display_locale(
+    store: &GateStore,
+    device_id: &str,
+    query_locale: Option<&str>,
+) -> DisplayLocale {
+    match query_locale {
+        Some(raw) => DisplayLocale::parse_allowlisted(Some(raw)),
+        None => store.device_locale(device_id),
+    }
 }
 
 async fn list_events(
@@ -333,13 +364,18 @@ async fn list_events(
         query.map_err(|err| GateError::invalid_request(format!("invalid query params: {err}")))?;
     let bearer = extract_bearer_token(&headers);
     let now = OffsetDateTime::now_utc();
-    let (_device_id, _session_hash) = store.check_peer_feed_access_with_session(
+    let (device_id, _session_hash) = store.check_peer_feed_access_with_session(
         &peer.tailnet_identity,
         bearer.as_deref(),
         now,
     )?;
+    let locale = resolve_display_locale(&store, &device_id, query.locale.as_deref());
     let (events, latest_cursor) =
         store.list_events_with_latest_cursor(query.since, query.status, now);
+    let events: Vec<_> = events
+        .into_iter()
+        .map(|ev| store.localize_event(ev, locale))
+        .collect();
     let mut resp = (StatusCode::OK, Json(events)).into_response();
     if let Ok(val) = latest_cursor.to_string().parse() {
         resp.headers_mut().insert(HEADER_LATEST_CURSOR, val);
@@ -350,27 +386,37 @@ async fn list_events(
     Ok(resp)
 }
 
+#[derive(Deserialize)]
+struct LocaleQuery {
+    locale: Option<String>,
+}
+
 async fn get_event(
     State(store): State<GateStore>,
     peer: Option<Extension<PeerIdentity>>,
     headers: HeaderMap,
+    query: Result<Query<LocaleQuery>, axum::extract::rejection::QueryRejection>,
     Path(event_id): Path<String>,
 ) -> Result<impl IntoResponse, GateError> {
     let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let Query(query) =
+        query.map_err(|err| GateError::invalid_request(format!("invalid query params: {err}")))?;
     let bearer = extract_bearer_token(&headers);
     let now = OffsetDateTime::now_utc();
-    let (_device_id, _session_hash) = store.check_peer_feed_access_with_session(
+    let (device_id, _session_hash) = store.check_peer_feed_access_with_session(
         &peer.tailnet_identity,
         bearer.as_deref(),
         now,
     )?;
-    let event = store.get_event(&event_id, now)?;
+    let locale = resolve_display_locale(&store, &device_id, query.locale.as_deref());
+    let event = store.localize_event(store.get_event(&event_id, now)?, locale);
     Ok((StatusCode::OK, Json(event)))
 }
 
 #[derive(Deserialize)]
 struct StreamQuery {
     since: Option<u64>,
+    locale: Option<String>,
 }
 
 async fn events_stream(
@@ -391,7 +437,9 @@ async fn events_stream(
         now,
     )?;
     let since = query.since;
-    Ok(ws.on_upgrade(move |socket| handle_ws(socket, store, device_id, session_hash, since)))
+    let locale = resolve_display_locale(&store, &device_id, query.locale.as_deref());
+    Ok(ws
+        .on_upgrade(move |socket| handle_ws(socket, store, device_id, session_hash, since, locale)))
 }
 
 async fn handle_ws(
@@ -400,6 +448,7 @@ async fn handle_ws(
     device_id: String,
     session_hash: Option<String>,
     since: Option<u64>,
+    locale: DisplayLocale,
 ) {
     // Register per-device presence and receive immediate revocation signal.
     let Ok(presence) = store.ws_connected_device(&device_id) else {
@@ -421,20 +470,21 @@ async fn handle_ws(
         HashMap::new();
 
     for event in backlog {
-        if let Ok(json) = serde_json::to_string(&event) {
+        let localized = store.localize_event(event, locale);
+        if let Ok(json) = serde_json::to_string(&localized) {
             if socket.send(Message::Text(json.into())).await.is_err() {
                 return;
             }
-            if event.cursor > last_sent_cursor {
-                last_sent_cursor = event.cursor;
+            if localized.cursor > last_sent_cursor {
+                last_sent_cursor = localized.cursor;
             }
-            if event.status == EventStatus::Pending {
+            if localized.status == EventStatus::Pending {
                 sent_display_meta.insert(
-                    event.cursor,
+                    localized.cursor,
                     (
-                        event.title.clone(),
-                        event.visibility.clone(),
-                        event.github_login.clone(),
+                        localized.title.clone(),
+                        localized.visibility.clone(),
+                        localized.github_login.clone(),
                     ),
                 );
             }
@@ -530,17 +580,18 @@ async fn handle_ws(
                         if event.cursor <= last_sent_cursor && !is_display_update {
                             continue;
                         }
-                        if let Ok(json) = serde_json::to_string(&event) {
+                        let localized = store.localize_event(event, locale);
+                        if let Ok(json) = serde_json::to_string(&localized) {
                             if socket.send(Message::Text(json.into())).await.is_err() {
                                 break;
                             }
-                            if event.cursor > last_sent_cursor {
-                                last_sent_cursor = event.cursor;
+                            if localized.cursor > last_sent_cursor {
+                                last_sent_cursor = localized.cursor;
                             }
-                            if event.status == EventStatus::Pending {
-                                sent_display_meta.insert(event.cursor, meta);
+                            if localized.status == EventStatus::Pending {
+                                sent_display_meta.insert(localized.cursor, meta);
                             } else {
-                                sent_display_meta.remove(&event.cursor);
+                                sent_display_meta.remove(&localized.cursor);
                             }
                         }
                     }

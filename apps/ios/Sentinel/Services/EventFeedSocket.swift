@@ -177,6 +177,7 @@ final class EventFeedSocket {
     private let lock = NSRecursiveLock()
     private var _lastCursor: Int64
     private var _bearerToken: String?
+    private let locale: String?
     private var stopped = false
     private var activeHandle: EventFeedWebSocketHandle?
     private var socketGeneration: UInt64 = 0
@@ -202,6 +203,7 @@ final class EventFeedSocket {
         baseUrl: String,
         bearerToken: String? = nil,
         initialCursor: Int64 = 0,
+        locale: String? = nil,
         pingInterval: TimeInterval = SentinelTransport.webSocketPingInterval,
         onEvent: @escaping (GateEvent) -> Void,
         onEventWithGeneration: ((_ event: GateEvent, _ generation: UInt64) -> Void)? = nil,
@@ -221,6 +223,8 @@ final class EventFeedSocket {
         self.baseUrl = baseUrl
         let trimmedToken = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines)
         self._bearerToken = (trimmedToken?.isEmpty == false) ? trimmedToken : nil
+        let trimmedLocale = locale?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.locale = (trimmedLocale?.isEmpty == false) ? trimmedLocale : nil
         self._lastCursor = max(0, initialCursor)
         self.pingInterval = pingInterval
         self.onEvent = onEvent
@@ -275,7 +279,8 @@ final class EventFeedSocket {
     static func buildStreamRequest(
         baseUrl: String,
         since: Int64,
-        bearerToken: String? = nil
+        bearerToken: String? = nil,
+        locale: String? = nil
     ) throws -> URLRequest {
         let validated = try SentinelTransport.validateBaseURL(baseUrl)
         guard var components = URLComponents(url: validated, resolvingAgainstBaseURL: false) else {
@@ -285,7 +290,11 @@ final class EventFeedSocket {
         components.scheme = (scheme == "http") ? "ws" : "wss"
         let basePath = components.path.hasSuffix("/") ? String(components.path.dropLast()) : components.path
         components.path = "\(basePath)/api/v1/events/stream"
-        components.queryItems = [URLQueryItem(name: "since", value: "\(max(0, since))")]
+        var queryItems = [URLQueryItem(name: "since", value: "\(max(0, since))")]
+        if let loc = locale?.trimmingCharacters(in: .whitespacesAndNewlines), !loc.isEmpty {
+            queryItems.append(URLQueryItem(name: "locale", value: loc))
+        }
+        components.queryItems = queryItems
         guard let url = components.url else {
             throw PairingError.invalidEndpoint(baseUrl)
         }
@@ -388,7 +397,8 @@ final class EventFeedSocket {
             request = try Self.buildStreamRequest(
                 baseUrl: baseUrl,
                 since: _lastCursor,
-                bearerToken: _bearerToken
+                bearerToken: _bearerToken,
+                locale: locale
             )
         } catch {
             needsResyncOnOpen = true

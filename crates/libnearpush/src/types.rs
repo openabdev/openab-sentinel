@@ -105,6 +105,60 @@ pub struct GateEvent {
     pub payload: Option<DecodedPayload>,
 }
 
+/// Strictly display-only locale selector for server-rendered card headlines (`#311`).
+///
+/// Allowlisted to exactly `"zh-Hant"` (default) and `"en"`. Omitted, empty, or unknown values
+/// normalize silently to [`DisplayLocale::ZhHant`].
+///
+/// **Security invariant:** `DisplayLocale` is strictly display-only and MUST NEVER participate
+/// in authorization, signing preimages, risk classification, or decision canonicalization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DisplayLocale {
+    #[default]
+    #[serde(rename = "zh-Hant")]
+    ZhHant,
+    #[serde(rename = "en")]
+    En,
+}
+
+/// Default display locale when omitted or outside the allowlist (`#311`).
+pub const DEFAULT_DISPLAY_LOCALE: DisplayLocale = DisplayLocale::ZhHant;
+
+/// Exact allowlist of supported display locales (`#311`).
+pub const ALLOWED_DISPLAY_LOCALES: &[&str] = &["zh-Hant", "en"];
+
+/// Default `zh-Hant` placeholder when a caller omits `X-Sentinel-Reason`.
+pub const MISSING_REASON_ZH_HANT: &str = "未提供理由";
+
+/// English rendering of [`MISSING_REASON_ZH_HANT`] when serving `en`-locale clients.
+pub const MISSING_REASON_EN: &str = "No reason provided";
+
+impl DisplayLocale {
+    /// Parses an untrusted locale input strictly against `{"zh-Hant", "en"}`.
+    /// Trims surrounding whitespace; exact case-sensitive match required.
+    /// Any omitted, empty, malformed, or out-of-allowlist input defaults to [`Self::ZhHant`].
+    pub fn parse_allowlisted(raw: Option<&str>) -> Self {
+        let Some(s) = raw else {
+            return Self::ZhHant;
+        };
+        if s.chars().any(char::is_control) {
+            return Self::ZhHant;
+        }
+        match s.trim() {
+            "en" => Self::En,
+            "zh-Hant" => Self::ZhHant,
+            _ => Self::ZhHant,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ZhHant => "zh-Hant",
+            Self::En => "en",
+        }
+    }
+}
+
 /// Input used by Sentinel internals to publish a new gate event.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishEventInput {
@@ -126,6 +180,11 @@ pub struct PublishEventInput {
     pub github_login: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<DecodedPayload>,
+    /// Optional server-rendered English headline for display-only localization (`#311`).
+    /// Never serialized onto the wire directly; swapped into `GateEvent::action` when serving
+    /// an `en`-locale request or WebSocket connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_en: Option<String>,
 }
 
 /// Enrolled device profile keyed by `device_id` and bound to a `tailnet_identity`.
@@ -144,6 +203,8 @@ pub struct DeviceProfile {
     pub apns_environment: Option<String>,
     #[serde(default, skip_serializing)]
     pub fcm_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
     pub enrolled_at: String,
     pub revoked: bool,
 }
@@ -162,6 +223,7 @@ impl std::fmt::Debug for DeviceProfile {
             )
             .field("apns_environment", &self.apns_environment)
             .field("fcm_token", &self.fcm_token.as_ref().map(|_| "<redacted>"))
+            .field("locale", &self.locale)
             .field("enrolled_at", &self.enrolled_at)
             .field("revoked", &self.revoked)
             .finish()
@@ -216,6 +278,10 @@ pub struct PairingCompleteRequest {
     pub apns_environment: Option<String>,
     #[serde(default)]
     pub fcm_token: Option<String>,
+    /// Optional display-only locale preference (`"zh-Hant"` / `"en"`).
+    /// Never included in `canonical_pairing_preimage` or any authorization check.
+    #[serde(default)]
+    pub locale: Option<String>,
     #[serde(default)]
     pub simulated: bool,
 }
@@ -272,6 +338,13 @@ impl std::fmt::Debug for UpdateFcmRequest {
             .field("fcm_token", &"<redacted>")
             .finish()
     }
+}
+
+/// Request for `PATCH /api/v1/devices/{device_id}/locale`.
+/// Display-only preference normalized against `{"zh-Hant", "en"}` (default `"zh-Hant"`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateLocaleRequest {
+    pub locale: String,
 }
 
 /// Response for `DELETE /api/v1/devices/{device_id}`.

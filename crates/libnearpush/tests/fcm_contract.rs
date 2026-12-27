@@ -132,6 +132,7 @@ fn enroll_device(
         apns_token: None,
         apns_environment: None,
         fcm_token: initial_fcm_token.map(str::to_string),
+        locale: None,
         simulated: false,
     };
     store.enroll_device(&req, identity, now).unwrap();
@@ -153,6 +154,7 @@ fn make_event(id: &str, now: OffsetDateTime) -> PublishEventInput {
         raw_action: Some("PUT /repos/org/repo/pulls/42/merge".to_string()),
         github_login: Some("octocat".to_string()),
         payload: None,
+        action_en: None,
     }
 }
 

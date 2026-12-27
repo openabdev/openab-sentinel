@@ -5,6 +5,7 @@
 //! [`CardDisplay::raw_action`] for detail views.
 
 use http::HeaderMap;
+pub use libnearpush::DisplayLocale;
 use libnearpush::{DecodedPayload, PayloadField};
 use serde_json::Value;
 
@@ -31,6 +32,11 @@ pub const MISSING_REASON_LABEL: &str = "未提供理由";
 /// Closed verb set allowed for mapped card-face headlines (`#229`, extended by `#278`).
 /// Action titles MUST strictly follow `動詞＋名詞（＋編號）` using only these 6 verbs.
 pub const ALLOWED_ACTION_VERBS: &[&str] = &["開", "改", "刪", "合併", "關閉", "重開"];
+
+/// Closed English verb set mirroring [`ALLOWED_ACTION_VERBS`] (`#311`).
+pub const ALLOWED_ACTION_VERBS_EN: &[&str] = &[
+    "Open", "Create", "Add", "Edit", "Update", "Delete", "Remove", "Merge", "Close", "Reopen",
+];
 
 /// Generic zero-information titles banned from approval card headlines (`#229`).
 /// Every card title must state a concrete operation and resource.
@@ -201,13 +207,37 @@ pub fn map_card_display(
     enriched_title: Option<&str>,
     repo_private: Option<bool>,
 ) -> CardDisplay {
-    let display = build_card_display(
+    map_card_display_localized(
         method,
         path,
         body,
         fallback_target,
         enriched_title,
         repo_private,
+        DisplayLocale::ZhHant,
+    )
+}
+
+/// Locale-aware variant of [`map_card_display`] (`#311`).
+///
+/// Strictly display-only; never participates in authorization, signing, risk, or decisions.
+pub fn map_card_display_localized(
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    fallback_target: &str,
+    enriched_title: Option<&str>,
+    repo_private: Option<bool>,
+    locale: DisplayLocale,
+) -> CardDisplay {
+    let display = build_card_display_localized(
+        method,
+        path,
+        body,
+        fallback_target,
+        enriched_title,
+        repo_private,
+        locale,
     );
     if !display.mapped {
         let method_upper = method.trim().to_ascii_uppercase();
@@ -236,6 +266,32 @@ pub fn build_card_display(
     enriched_title: Option<&str>,
     repo_private: Option<bool>,
 ) -> CardDisplay {
+    build_card_display_localized(
+        method,
+        path,
+        body,
+        fallback_target,
+        enriched_title,
+        repo_private,
+        DisplayLocale::ZhHant,
+    )
+}
+
+/// Locale-aware pure version of [`build_card_display`] (`#311`).
+///
+/// Renders headlines for the full closed 6-verb grammar (`開`/`改`/`刪`/`合併`/`關閉`/`重開`
+/// and their English equivalents) in `DisplayLocale::ZhHant` (default) or `DisplayLocale::En`.
+/// Strictly display-only; never participates in authorization, signing, risk, or decisions.
+pub fn build_card_display_localized(
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    fallback_target: &str,
+    enriched_title: Option<&str>,
+    repo_private: Option<bool>,
+    locale: DisplayLocale,
+) -> CardDisplay {
+    let is_en = locale == DisplayLocale::En;
     let method_upper = method.trim().to_ascii_uppercase();
     let clean_path = strip_query_and_fragment(path);
     let raw_action = format!("{method_upper} {clean_path}");
@@ -253,7 +309,7 @@ pub fn build_card_display(
     // GraphQL endpoint: POST /graphql
     if method_upper == "POST" && segs.as_slice() == ["graphql"] {
         let payload = decode_request_payload(&method_upper, &segs, body, enriched.as_deref());
-        if let Some((action, title)) = map_graphql_display(body) {
+        if let Some((action, title)) = map_graphql_display_localized(body, locale) {
             return CardDisplay {
                 action,
                 title,
@@ -287,13 +343,18 @@ pub fn build_card_display(
             // --- Issues ---
             ("POST", ["issues"]) => {
                 let title = json_card_title_field(json_body.as_ref(), "title").unwrap_or_default();
-                Some(("開 issue".to_string(), title))
+                let action = if is_en { "Open issue" } else { "開 issue" };
+                Some((action.to_string(), title))
             }
             ("PATCH", ["issues", n]) => {
-                let state_verb = patch_state_verb(body);
-                let verb = state_verb.unwrap_or("改");
+                let state_verb = patch_state_verb_localized(body, locale);
+                let verb = state_verb.unwrap_or(if is_en { "Update" } else { "改" });
                 let suffix = if state_verb.is_some() && patch_has_other_fields(body) {
-                    "（+其他變更）"
+                    if is_en {
+                        " (+other changes)"
+                    } else {
+                        "（+其他變更）"
+                    }
                 } else {
                     ""
                 };
@@ -303,113 +364,223 @@ pub fn build_card_display(
                     .unwrap_or_default();
                 Some((format!("{verb} issue #{n}{suffix}"), title))
             }
-            ("DELETE", ["issues", n]) => Some((format!("刪 issue #{n}"), String::new())),
+            ("DELETE", ["issues", n]) => {
+                let action = if is_en {
+                    format!("Delete issue #{n}")
+                } else {
+                    format!("刪 issue #{n}")
+                };
+                Some((action, String::new()))
+            }
 
             // --- Issue / PR Comments ---
             ("POST", ["issues", n, "comments"]) => {
-                Some((format!("開 issue #{n} 評論"), String::new()))
+                let action = if is_en {
+                    format!("Post comment on issue #{n}")
+                } else {
+                    format!("開 issue #{n} 評論")
+                };
+                Some((action, String::new()))
             }
             ("PATCH", ["issues", "comments", id]) => {
-                Some((format!("改 評論 #{id}"), String::new()))
+                let action = if is_en {
+                    format!("Edit comment #{id}")
+                } else {
+                    format!("改 評論 #{id}")
+                };
+                Some((action, String::new()))
             }
             ("DELETE", ["issues", "comments", id]) => {
-                Some((format!("刪 評論 #{id}"), String::new()))
+                let action = if is_en {
+                    format!("Delete comment #{id}")
+                } else {
+                    format!("刪 評論 #{id}")
+                };
+                Some((action, String::new()))
             }
 
             // --- Issue Labels ---
             ("POST", ["issues", n, "labels"]) => {
                 let labels = extract_label_names(json_body.as_ref());
-                let action = match labels {
-                    Some(l) => format!("開 issue #{n} label {l}"),
-                    None => format!("開 issue #{n} label"),
+                let action = match (is_en, labels) {
+                    (true, Some(l)) => format!("Add label {l} to issue #{n}"),
+                    (true, None) => format!("Add labels to issue #{n}"),
+                    (false, Some(l)) => format!("開 issue #{n} label {l}"),
+                    (false, None) => format!("開 issue #{n} label"),
                 };
                 Some((action, String::new()))
             }
             ("PUT", ["issues", n, "labels"]) => {
                 let labels = extract_label_names(json_body.as_ref());
-                let action = match labels {
-                    Some(l) => format!("改 issue #{n} label {l}"),
-                    None => format!("改 issue #{n} label"),
+                let action = match (is_en, labels) {
+                    (true, Some(l)) => format!("Update labels on issue #{n}: {l}"),
+                    (true, None) => format!("Update labels on issue #{n}"),
+                    (false, Some(l)) => format!("改 issue #{n} label {l}"),
+                    (false, None) => format!("改 issue #{n} label"),
                 };
                 Some((action, String::new()))
             }
             ("DELETE", ["issues", n, "labels", name]) => {
                 let label_name = sanitize_single_line(&percent_decode_utf8(name), MAX_REF_CHARS);
-                Some((format!("刪 issue #{n} label {label_name}"), String::new()))
+                let action = if is_en {
+                    format!("Remove label {label_name} from issue #{n}")
+                } else {
+                    format!("刪 issue #{n} label {label_name}")
+                };
+                Some((action, String::new()))
             }
             ("DELETE", ["issues", n, "labels"]) => {
-                Some((format!("刪 issue #{n} 全部 label"), String::new()))
+                let action = if is_en {
+                    format!("Remove all labels from issue #{n}")
+                } else {
+                    format!("刪 issue #{n} 全部 label")
+                };
+                Some((action, String::new()))
             }
 
             // --- Issue Assignees ---
             ("POST", ["issues", n, "assignees"]) => {
-                Some((format!("開 issue #{n} assignee"), String::new()))
+                let action = if is_en {
+                    format!("Add assignee to issue #{n}")
+                } else {
+                    format!("開 issue #{n} assignee")
+                };
+                Some((action, String::new()))
             }
             ("DELETE", ["issues", n, "assignees"]) => {
-                Some((format!("刪 issue #{n} assignee"), String::new()))
+                let action = if is_en {
+                    format!("Remove assignee from issue #{n}")
+                } else {
+                    format!("刪 issue #{n} assignee")
+                };
+                Some((action, String::new()))
             }
 
             // --- Reactions ---
             ("POST", ["issues", n, "reactions"]) => {
-                Some((format!("開 issue #{n} reaction"), String::new()))
+                let action = if is_en {
+                    format!("Add reaction to issue #{n}")
+                } else {
+                    format!("開 issue #{n} reaction")
+                };
+                Some((action, String::new()))
             }
             ("DELETE", ["issues", n, "reactions", id]) => {
-                Some((format!("刪 issue #{n} reaction #{id}"), String::new()))
+                let action = if is_en {
+                    format!("Remove reaction #{id} from issue #{n}")
+                } else {
+                    format!("刪 issue #{n} reaction #{id}")
+                };
+                Some((action, String::new()))
             }
             ("POST", ["issues", "comments", id, "reactions"]) => {
-                Some((format!("開 評論 #{id} reaction"), String::new()))
+                let action = if is_en {
+                    format!("Add reaction to comment #{id}")
+                } else {
+                    format!("開 評論 #{id} reaction")
+                };
+                Some((action, String::new()))
             }
             ("DELETE", ["issues", "comments", id, "reactions", rid]) => {
-                Some((format!("刪 評論 #{id} reaction #{rid}"), String::new()))
+                let action = if is_en {
+                    format!("Remove reaction #{rid} from comment #{id}")
+                } else {
+                    format!("刪 評論 #{id} reaction #{rid}")
+                };
+                Some((action, String::new()))
             }
 
             // --- Sub-issues ---
             ("POST", ["issues", n, "sub_issues"]) => {
-                Some((format!("開 issue #{n} sub-issue"), String::new()))
+                let action = if is_en {
+                    format!("Add sub-issue to issue #{n}")
+                } else {
+                    format!("開 issue #{n} sub-issue")
+                };
+                Some((action, String::new()))
             }
             ("DELETE", ["issues", n, "sub_issue"]) => {
-                Some((format!("刪 issue #{n} sub-issue"), String::new()))
+                let action = if is_en {
+                    format!("Remove sub-issue from issue #{n}")
+                } else {
+                    format!("刪 issue #{n} sub-issue")
+                };
+                Some((action, String::new()))
             }
 
             // --- Repository Labels CRUD ---
             ("POST", ["labels"]) => {
                 let name = json_str_field(json_body.as_ref(), "name", MAX_REF_CHARS);
-                let action = match name {
-                    Some(n) => format!("開 label {n}"),
-                    None => "開 label".to_string(),
+                let action = match (is_en, name) {
+                    (true, Some(n)) => format!("Create label {n}"),
+                    (true, None) => "Create label".to_string(),
+                    (false, Some(n)) => format!("開 label {n}"),
+                    (false, None) => "開 label".to_string(),
                 };
                 Some((action, String::new()))
             }
             ("PATCH", ["labels", name]) => {
                 let label_name = sanitize_single_line(&percent_decode_utf8(name), MAX_REF_CHARS);
-                Some((format!("改 label {label_name}"), String::new()))
+                let action = if is_en {
+                    format!("Update label {label_name}")
+                } else {
+                    format!("改 label {label_name}")
+                };
+                Some((action, String::new()))
             }
             ("DELETE", ["labels", name]) => {
                 let label_name = sanitize_single_line(&percent_decode_utf8(name), MAX_REF_CHARS);
-                Some((format!("刪 label {label_name}"), String::new()))
+                let action = if is_en {
+                    format!("Delete label {label_name}")
+                } else {
+                    format!("刪 label {label_name}")
+                };
+                Some((action, String::new()))
             }
 
             // --- Milestones ---
             ("POST", ["milestones"]) => {
                 let title = json_card_title_field(json_body.as_ref(), "title").unwrap_or_default();
-                Some(("開 milestone".to_string(), title))
+                let action = if is_en {
+                    "Create milestone"
+                } else {
+                    "開 milestone"
+                };
+                Some((action.to_string(), title))
             }
             ("PATCH", ["milestones", n]) => {
                 let title = json_card_title_field(json_body.as_ref(), "title").unwrap_or_default();
-                Some((format!("改 milestone #{n}"), title))
+                let action = if is_en {
+                    format!("Update milestone #{n}")
+                } else {
+                    format!("改 milestone #{n}")
+                };
+                Some((action, title))
             }
-            ("DELETE", ["milestones", n]) => Some((format!("刪 milestone #{n}"), String::new())),
+            ("DELETE", ["milestones", n]) => {
+                let action = if is_en {
+                    format!("Delete milestone #{n}")
+                } else {
+                    format!("刪 milestone #{n}")
+                };
+                Some((action, String::new()))
+            }
 
             // --- Pull Requests ---
             ("POST", ["pulls"]) => {
                 let title = json_card_title_field(json_body.as_ref(), "title").unwrap_or_default();
-                Some(("開 PR".to_string(), title))
+                let action = if is_en { "Open PR" } else { "開 PR" };
+                Some((action.to_string(), title))
             }
             ("PATCH", ["pulls", n]) => {
-                let state_verb = patch_state_verb(body);
-                let verb = state_verb.unwrap_or("改");
+                let state_verb = patch_state_verb_localized(body, locale);
+                let verb = state_verb.unwrap_or(if is_en { "Update" } else { "改" });
                 let suffix = if state_verb.is_some() && patch_has_other_fields(body) {
-                    "（+其他變更）"
+                    if is_en {
+                        " (+other changes)"
+                    } else {
+                        "（+其他變更）"
+                    }
                 } else {
                     ""
                 };
@@ -419,12 +590,21 @@ pub fn build_card_display(
                     .unwrap_or_default();
                 Some((format!("{verb} PR #{n}{suffix}"), title))
             }
-            ("PUT", ["pulls", n, "merge"]) => Some((
-                format!("合併 PR #{n}"),
-                enriched.clone().unwrap_or_default(),
-            )),
+            ("PUT", ["pulls", n, "merge"]) => {
+                let action = if is_en {
+                    format!("Merge PR #{n}")
+                } else {
+                    format!("合併 PR #{n}")
+                };
+                Some((action, enriched.clone().unwrap_or_default()))
+            }
             ("PUT", ["pulls", n, "update-branch"]) => {
-                Some((format!("改 PR #{n} 分支"), String::new()))
+                let action = if is_en {
+                    format!("Update PR #{n} branch")
+                } else {
+                    format!("改 PR #{n} 分支")
+                };
+                Some((action, String::new()))
             }
 
             // --- PR Reviews ---
@@ -438,67 +618,146 @@ pub fn build_card_display(
                         )
                     })
                     .unwrap_or_default();
-                Some((format!("開 PR #{n} review"), event))
+                let action = if is_en {
+                    format!("Create review on PR #{n}")
+                } else {
+                    format!("開 PR #{n} review")
+                };
+                Some((action, event))
             }
             ("PUT", ["pulls", n, "reviews", id]) => {
-                Some((format!("改 PR #{n} review #{id}"), String::new()))
+                let action = if is_en {
+                    format!("Update review #{id} on PR #{n}")
+                } else {
+                    format!("改 PR #{n} review #{id}")
+                };
+                Some((action, String::new()))
             }
             ("DELETE", ["pulls", n, "reviews", id]) => {
-                Some((format!("刪 PR #{n} review #{id}"), String::new()))
+                let action = if is_en {
+                    format!("Delete review #{id} on PR #{n}")
+                } else {
+                    format!("刪 PR #{n} review #{id}")
+                };
+                Some((action, String::new()))
             }
 
             // --- PR Review Comments ---
-            ("POST", ["pulls", n, "comments"]) => Some((format!("開 PR #{n} 評論"), String::new())),
+            ("POST", ["pulls", n, "comments"]) => {
+                let action = if is_en {
+                    format!("Post comment on PR #{n}")
+                } else {
+                    format!("開 PR #{n} 評論")
+                };
+                Some((action, String::new()))
+            }
             ("POST", ["pulls", n, "comments", id, "replies"]) => {
-                Some((format!("開 PR #{n} 評論 #{id} 回覆"), String::new()))
+                let action = if is_en {
+                    format!("Reply to PR #{n} comment #{id}")
+                } else {
+                    format!("開 PR #{n} 評論 #{id} 回覆")
+                };
+                Some((action, String::new()))
             }
             ("PATCH", ["pulls", "comments", id]) => {
-                Some((format!("改 PR 評論 #{id}"), String::new()))
+                let action = if is_en {
+                    format!("Edit PR comment #{id}")
+                } else {
+                    format!("改 PR 評論 #{id}")
+                };
+                Some((action, String::new()))
             }
             ("DELETE", ["pulls", "comments", id]) => {
-                Some((format!("刪 PR 評論 #{id}"), String::new()))
+                let action = if is_en {
+                    format!("Delete PR comment #{id}")
+                } else {
+                    format!("刪 PR 評論 #{id}")
+                };
+                Some((action, String::new()))
             }
 
             // --- PR Requested Reviewers ---
             ("POST", ["pulls", n, "requested_reviewers"]) => {
-                Some((format!("開 PR #{n} reviewer"), String::new()))
+                let action = if is_en {
+                    format!("Add reviewer to PR #{n}")
+                } else {
+                    format!("開 PR #{n} reviewer")
+                };
+                Some((action, String::new()))
             }
             ("DELETE", ["pulls", n, "requested_reviewers"]) => {
-                Some((format!("刪 PR #{n} reviewer"), String::new()))
+                let action = if is_en {
+                    format!("Remove reviewer from PR #{n}")
+                } else {
+                    format!("刪 PR #{n} reviewer")
+                };
+                Some((action, String::new()))
             }
 
             // --- Git Refs / Branches ---
             ("POST", ["git", "refs"]) => {
                 let git_ref = json_str_field(json_body.as_ref(), "ref", MAX_REF_CHARS);
-                let action = match git_ref {
-                    Some(r) => format!("開 ref {r}"),
-                    None => "開 ref".to_string(),
+                let action = match (is_en, git_ref) {
+                    (true, Some(r)) => format!("Create ref {r}"),
+                    (true, None) => "Create ref".to_string(),
+                    (false, Some(r)) => format!("開 ref {r}"),
+                    (false, None) => "開 ref".to_string(),
                 };
                 Some((action, String::new()))
             }
             ("PATCH", ["git", "refs", "heads", branch @ ..]) if !branch.is_empty() => {
                 let branch_name = sanitize_single_line(&branch.join("/"), MAX_REF_CHARS);
-                Some((format!("改 分支 {branch_name}"), String::new()))
+                let action = if is_en {
+                    format!("Update branch {branch_name}")
+                } else {
+                    format!("改 分支 {branch_name}")
+                };
+                Some((action, String::new()))
             }
             ("PATCH", ["git", "refs", resource, rest_id @ ..]) if !rest_id.is_empty() => {
                 let ident = sanitize_single_line(&rest_id.join("/"), MAX_REF_CHARS);
-                Some((format!("改 {resource} {ident}"), String::new()))
+                let action = if is_en {
+                    format!("Update {resource} {ident}")
+                } else {
+                    format!("改 {resource} {ident}")
+                };
+                Some((action, String::new()))
             }
             ("DELETE", ["git", "refs", "heads", branch @ ..]) if !branch.is_empty() => {
                 let branch_name = sanitize_single_line(&branch.join("/"), MAX_REF_CHARS);
-                Some((format!("刪 分支 {branch_name}"), String::new()))
+                let action = if is_en {
+                    format!("Delete branch {branch_name}")
+                } else {
+                    format!("刪 分支 {branch_name}")
+                };
+                Some((action, String::new()))
             }
             ("DELETE", ["git", "refs", resource, rest_id @ ..]) if !rest_id.is_empty() => {
                 let ident = sanitize_single_line(&rest_id.join("/"), MAX_REF_CHARS);
-                Some((format!("刪 {resource} {ident}"), String::new()))
+                let action = if is_en {
+                    format!("Delete {resource} {ident}")
+                } else {
+                    format!("刪 {resource} {ident}")
+                };
+                Some((action, String::new()))
             }
             ("PUT", ["branches", branch @ .., "protection"]) if !branch.is_empty() => {
                 let branch_name = sanitize_single_line(&branch.join("/"), MAX_REF_CHARS);
-                Some((format!("改 分支 {branch_name} 保護規則"), String::new()))
+                let action = if is_en {
+                    format!("Update protection rules on branch {branch_name}")
+                } else {
+                    format!("改 分支 {branch_name} 保護規則")
+                };
+                Some((action, String::new()))
             }
             ("DELETE", ["branches", branch @ .., "protection"]) if !branch.is_empty() => {
                 let branch_name = sanitize_single_line(&branch.join("/"), MAX_REF_CHARS);
-                Some((format!("刪 分支 {branch_name} 保護規則"), String::new()))
+                let action = if is_en {
+                    format!("Delete protection rules on branch {branch_name}")
+                } else {
+                    format!("刪 分支 {branch_name} 保護規則")
+                };
+                Some((action, String::new()))
             }
 
             // --- Contents ---
@@ -512,8 +771,13 @@ pub fn build_card_display(
                             .and_then(|s| s.as_str())
                             .map(|s| !s.trim().is_empty())
                             .unwrap_or(false);
-                        let verb = if has_sha { "改" } else { "開" };
-                        Some((format!("{verb} 檔案 {p}"), String::new()))
+                        let action = match (is_en, has_sha) {
+                            (true, true) => format!("Update file {p}"),
+                            (true, false) => format!("Create file {p}"),
+                            (false, true) => format!("改 檔案 {p}"),
+                            (false, false) => format!("開 檔案 {p}"),
+                        };
+                        Some((action, String::new()))
                     }
                     None => {
                         return CardDisplay {
@@ -531,24 +795,59 @@ pub fn build_card_display(
             ("DELETE", ["contents", file_path @ ..]) if !file_path.is_empty() => {
                 let p =
                     sanitize_single_line(&percent_decode_utf8(&file_path.join("/")), MAX_REF_CHARS);
-                Some((format!("刪 檔案 {p}"), String::new()))
+                let action = if is_en {
+                    format!("Delete file {p}")
+                } else {
+                    format!("刪 檔案 {p}")
+                };
+                Some((action, String::new()))
             }
 
             // --- Releases ---
             ("POST", ["releases"]) => {
                 let tag = json_str_field(json_body.as_ref(), "tag_name", MAX_REF_CHARS);
-                let action = match tag {
-                    Some(t) => format!("開 release {t}"),
-                    None => "開 release".to_string(),
+                let action = match (is_en, tag) {
+                    (true, Some(t)) => format!("Create release {t}"),
+                    (true, None) => "Create release".to_string(),
+                    (false, Some(t)) => format!("開 release {t}"),
+                    (false, None) => "開 release".to_string(),
                 };
                 Some((action, String::new()))
             }
-            ("PATCH", ["releases", id]) => Some((format!("改 release #{id}"), String::new())),
-            ("DELETE", ["releases", id]) => Some((format!("刪 release #{id}"), String::new())),
+            ("PATCH", ["releases", id]) => {
+                let action = if is_en {
+                    format!("Update release #{id}")
+                } else {
+                    format!("改 release #{id}")
+                };
+                Some((action, String::new()))
+            }
+            ("DELETE", ["releases", id]) => {
+                let action = if is_en {
+                    format!("Delete release #{id}")
+                } else {
+                    format!("刪 release #{id}")
+                };
+                Some((action, String::new()))
+            }
 
             // --- Repository ---
-            ("PATCH", []) => Some((format!("改 repo {target}"), String::new())),
-            ("DELETE", []) => Some((format!("刪 repo {target}"), String::new())),
+            ("PATCH", []) => {
+                let action = if is_en {
+                    format!("Update repo {target}")
+                } else {
+                    format!("改 repo {target}")
+                };
+                Some((action, String::new()))
+            }
+            ("DELETE", []) => {
+                let action = if is_en {
+                    format!("Delete repo {target}")
+                } else {
+                    format!("刪 repo {target}")
+                };
+                Some((action, String::new()))
+            }
             // Unknown DELETE paths MUST fall through to `DELETE <resource_type>` (mapped: false)
             // rather than fabricating a verb+noun title.
 
@@ -624,7 +923,11 @@ fn parse_resource_type(segs: &[&str]) -> String {
 /// field matching a known operation in the closed 4-verb grammar. Queries, subscriptions,
 /// unparseable documents, ambiguous `operationName`s, and batched multi-field mutations all
 /// return `None` and fall back to `POST graphql` (`mapped: false`).
-fn map_graphql_display(body: Option<&[u8]>) -> Option<(String, String)> {
+fn map_graphql_display_localized(
+    body: Option<&[u8]>,
+    locale: DisplayLocale,
+) -> Option<(String, String)> {
+    let is_en = locale == DisplayLocale::En;
     let fields = ap_core::github::extract_graphql_mutation_fields(body?)?;
     if fields.len() != 1 {
         return None;
@@ -632,37 +935,72 @@ fn map_graphql_display(body: Option<&[u8]>) -> Option<(String, String)> {
     let op = fields[0].as_str();
     match op {
         "mergePullRequest" => Some((
-            "合併 PR".to_string(),
+            if is_en { "Merge PR" } else { "合併 PR" }.to_string(),
             "GraphQL mergePullRequest".to_string(),
         )),
-        "createPullRequest" => Some(("開 PR".to_string(), "GraphQL createPullRequest".to_string())),
-        "updatePullRequest" => Some(("改 PR".to_string(), "GraphQL updatePullRequest".to_string())),
-        "closePullRequest" => Some(("改 PR".to_string(), "GraphQL closePullRequest".to_string())),
-        "createIssue" => Some(("開 issue".to_string(), "GraphQL createIssue".to_string())),
-        "updateIssue" => Some(("改 issue".to_string(), "GraphQL updateIssue".to_string())),
-        "closeIssue" => Some(("改 issue".to_string(), "GraphQL closeIssue".to_string())),
-        "addComment" => Some(("開 評論".to_string(), "GraphQL addComment".to_string())),
+        "createPullRequest" => Some((
+            if is_en { "Open PR" } else { "開 PR" }.to_string(),
+            "GraphQL createPullRequest".to_string(),
+        )),
+        "updatePullRequest" => Some((
+            if is_en { "Update PR" } else { "改 PR" }.to_string(),
+            "GraphQL updatePullRequest".to_string(),
+        )),
+        "closePullRequest" => Some((
+            if is_en { "Update PR" } else { "改 PR" }.to_string(),
+            "GraphQL closePullRequest".to_string(),
+        )),
+        "createIssue" => Some((
+            if is_en { "Open issue" } else { "開 issue" }.to_string(),
+            "GraphQL createIssue".to_string(),
+        )),
+        "updateIssue" => Some((
+            if is_en { "Update issue" } else { "改 issue" }.to_string(),
+            "GraphQL updateIssue".to_string(),
+        )),
+        "closeIssue" => Some((
+            if is_en { "Update issue" } else { "改 issue" }.to_string(),
+            "GraphQL closeIssue".to_string(),
+        )),
+        "addComment" => Some((
+            if is_en { "Post comment" } else { "開 評論" }.to_string(),
+            "GraphQL addComment".to_string(),
+        )),
         "updateIssueComment" => Some((
-            "改 評論".to_string(),
+            if is_en { "Edit comment" } else { "改 評論" }.to_string(),
             "GraphQL updateIssueComment".to_string(),
         )),
         "deleteIssueComment" => Some((
-            "刪 評論".to_string(),
+            if is_en {
+                "Delete comment"
+            } else {
+                "刪 評論"
+            }
+            .to_string(),
             "GraphQL deleteIssueComment".to_string(),
         )),
         "addLabelsToLabelable" => Some((
-            "開 label".to_string(),
+            if is_en { "Add label" } else { "開 label" }.to_string(),
             "GraphQL addLabelsToLabelable".to_string(),
         )),
         "removeLabelsFromLabelable" => Some((
-            "刪 label".to_string(),
+            if is_en { "Remove label" } else { "刪 label" }.to_string(),
             "GraphQL removeLabelsFromLabelable".to_string(),
         )),
-        "createRef" => Some(("開 ref".to_string(), "GraphQL createRef".to_string())),
-        "updateRef" => Some(("改 ref".to_string(), "GraphQL updateRef".to_string())),
-        "deleteRef" => Some(("刪 ref".to_string(), "GraphQL deleteRef".to_string())),
+        "createRef" => Some((
+            if is_en { "Create ref" } else { "開 ref" }.to_string(),
+            "GraphQL createRef".to_string(),
+        )),
+        "updateRef" => Some((
+            if is_en { "Update ref" } else { "改 ref" }.to_string(),
+            "GraphQL updateRef".to_string(),
+        )),
+        "deleteRef" => Some((
+            if is_en { "Delete ref" } else { "刪 ref" }.to_string(),
+            "GraphQL deleteRef".to_string(),
+        )),
         "addPullRequestReview" => Some((
-            "開 review".to_string(),
+            if is_en { "Create review" } else { "開 review" }.to_string(),
             "GraphQL addPullRequestReview".to_string(),
         )),
         _ => None,
@@ -722,11 +1060,12 @@ pub fn sanitize_card_title(input: &str) -> String {
 /// Precedence: state transition (`關閉` / `重開`) > merge (`合併`) > general edit (`改`).
 /// Uses strict duplicate-key rejection (`parse_json_no_dup_keys`) and exact string matching
 /// (no whitespace trimming) so ambiguous or malformed `state` values fall back to `改`.
-fn patch_state_verb(body: Option<&[u8]>) -> Option<&'static str> {
+fn patch_state_verb_localized(body: Option<&[u8]>, locale: DisplayLocale) -> Option<&'static str> {
     let strict = ap_core::policy::parse_json_no_dup_keys(body?).ok()?;
+    let is_en = locale == DisplayLocale::En;
     match strict.get("state")?.as_str()? {
-        "closed" => Some("關閉"),
-        "open" => Some("重開"),
+        "closed" => Some(if is_en { "Close" } else { "關閉" }),
+        "open" => Some(if is_en { "Reopen" } else { "重開" }),
         _ => None,
     }
 }
@@ -2535,6 +2874,7 @@ mod tests {
                     raw_action: None,
                     github_login: None,
                     payload: None,
+                    action_en: None,
                 },
                 now,
             )
@@ -2568,6 +2908,7 @@ mod tests {
                     raw_action: None,
                     github_login: None,
                     payload: Some(expected_payload.clone()),
+                    action_en: None,
                 },
                 now,
             )
@@ -2847,5 +3188,177 @@ mod tests {
         );
         let p = d.payload.expect("expected comment payload");
         assert_eq!(p.fields[0].value, "Hello\nPattern 掃描\nAPPROVED");
+    }
+
+    #[test]
+    fn localized_card_display_covers_full_verb_grammar_in_en_and_zh_hant() {
+        struct Case<'a> {
+            method: &'a str,
+            path: &'a str,
+            body: Option<&'a [u8]>,
+            want_zh: &'a str,
+            want_en: &'a str,
+            want_mapped: bool,
+        }
+        let cases: &[Case<'_>] = &[
+            Case {
+                method: "POST",
+                path: "/repos/org/demo/issues",
+                body: Some(br#"{"title":"Bug"}"#),
+                want_zh: "開 issue",
+                want_en: "Open issue",
+                want_mapped: true,
+            },
+            Case {
+                method: "PATCH",
+                path: "/repos/org/demo/issues/7",
+                body: Some(br#"{"title":"Updated"}"#),
+                want_zh: "改 issue #7",
+                want_en: "Update issue #7",
+                want_mapped: true,
+            },
+            Case {
+                method: "PATCH",
+                path: "/repos/org/demo/issues/7",
+                body: Some(br#"{"state":"closed"}"#),
+                want_zh: "關閉 issue #7",
+                want_en: "Close issue #7",
+                want_mapped: true,
+            },
+            Case {
+                method: "PATCH",
+                path: "/repos/org/demo/issues/7",
+                body: Some(br#"{"state":"open","title":"Again"}"#),
+                want_zh: "重開 issue #7（+其他變更）",
+                want_en: "Reopen issue #7 (+other changes)",
+                want_mapped: true,
+            },
+            Case {
+                method: "DELETE",
+                path: "/repos/org/demo/issues/7",
+                body: None,
+                want_zh: "刪 issue #7",
+                want_en: "Delete issue #7",
+                want_mapped: true,
+            },
+            Case {
+                method: "POST",
+                path: "/repos/org/demo/pulls",
+                body: Some(br#"{"title":"Feat"}"#),
+                want_zh: "開 PR",
+                want_en: "Open PR",
+                want_mapped: true,
+            },
+            Case {
+                method: "PATCH",
+                path: "/repos/org/demo/pulls/42",
+                body: Some(br#"{"state":"closed"}"#),
+                want_zh: "關閉 PR #42",
+                want_en: "Close PR #42",
+                want_mapped: true,
+            },
+            Case {
+                method: "PATCH",
+                path: "/repos/org/demo/pulls/42",
+                body: Some(br#"{"state":"open"}"#),
+                want_zh: "重開 PR #42",
+                want_en: "Reopen PR #42",
+                want_mapped: true,
+            },
+            Case {
+                method: "PUT",
+                path: "/repos/org/demo/pulls/42/merge",
+                body: None,
+                want_zh: "合併 PR #42",
+                want_en: "Merge PR #42",
+                want_mapped: true,
+            },
+            Case {
+                method: "POST",
+                path: "/repos/org/demo/issues/9/comments",
+                body: Some(br#"{"body":"hi"}"#),
+                want_zh: "開 issue #9 評論",
+                want_en: "Post comment on issue #9",
+                want_mapped: true,
+            },
+            Case {
+                method: "DELETE",
+                path: "/repos/org/demo/issues/9/labels",
+                body: None,
+                want_zh: "刪 issue #9 全部 label",
+                want_en: "Remove all labels from issue #9",
+                want_mapped: true,
+            },
+            Case {
+                method: "PUT",
+                path: "/repos/org/demo/contents/README.md",
+                body: Some(br#"{"sha":"abc"}"#),
+                want_zh: "改 檔案 README.md",
+                want_en: "Update file README.md",
+                want_mapped: true,
+            },
+            Case {
+                method: "POST",
+                path: "/graphql",
+                body: Some(
+                    br#"{"query":"mutation { mergePullRequest(input:{}) { clientMutationId } }"}"#,
+                ),
+                want_zh: "合併 PR",
+                want_en: "Merge PR",
+                want_mapped: true,
+            },
+            Case {
+                method: "POST",
+                path: "/repos/org/demo/unknown-op",
+                body: None,
+                want_zh: "POST unknown-op",
+                want_en: "POST unknown-op",
+                want_mapped: false,
+            },
+        ];
+
+        for c in cases {
+            let zh = build_card_display_localized(
+                c.method,
+                c.path,
+                c.body,
+                "api.example.test",
+                None,
+                None,
+                DisplayLocale::ZhHant,
+            );
+            let default_zh =
+                build_card_display(c.method, c.path, c.body, "api.example.test", None, None);
+            let en = build_card_display_localized(
+                c.method,
+                c.path,
+                c.body,
+                "api.example.test",
+                None,
+                None,
+                DisplayLocale::En,
+            );
+            assert_eq!(
+                zh, default_zh,
+                "zh-Hant must equal default for {} {}",
+                c.method, c.path
+            );
+            assert_eq!(
+                zh.action, c.want_zh,
+                "zh mismatch for {} {}",
+                c.method, c.path
+            );
+            assert_eq!(
+                en.action, c.want_en,
+                "en mismatch for {} {}",
+                c.method, c.path
+            );
+            assert_eq!(zh.mapped, c.want_mapped);
+            assert_eq!(en.mapped, c.want_mapped);
+            // Non-headline fields remain identical across locales
+            assert_eq!(zh.target, en.target);
+            assert_eq!(zh.raw_action, en.raw_action);
+            assert_eq!(zh.visibility, en.visibility);
+        }
     }
 }

@@ -120,6 +120,29 @@ class AppLanguageTest {
         assertTrue(html.contains("expiredLabel: 'Expired'"))
     }
 
+    @Test
+    fun eventsStreamUrlIncludesLocaleWhenProvided() {
+        val withLocale = com.ttmuse.sentinel.net.UrlNormalizer.buildEventsStreamUrl(
+            baseUrl = "https://gate.example.com",
+            sinceCursor = 7L,
+            locale = "en"
+        )
+        assertEquals("wss://gate.example.com/api/v1/events/stream?since=7&locale=en", withLocale)
+
+        val localeOnly = com.ttmuse.sentinel.net.UrlNormalizer.buildEventsStreamUrl(
+            baseUrl = "https://gate.example.com",
+            sinceCursor = null,
+            locale = "zh-Hant"
+        )
+        assertEquals("wss://gate.example.com/api/v1/events/stream?locale=zh-Hant", localeOnly)
+
+        val withoutLocale = com.ttmuse.sentinel.net.UrlNormalizer.buildEventsStreamUrl(
+            baseUrl = "https://gate.example.com",
+            sinceCursor = 3L
+        )
+        assertEquals("wss://gate.example.com/api/v1/events/stream?since=3", withoutLocale)
+    }
+
     private fun loadStringXml(relativePath: String): Map<String, String> {
         val file = File(relativePath)
         val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file)

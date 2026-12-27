@@ -125,6 +125,8 @@ struct PersistedDeviceRecord {
     apns_environment: Option<String>,
     #[serde(deserialize_with = "deserialize_required_option")]
     fcm_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    locale: Option<String>,
     enrolled_at: String,
     revoked: bool,
 }
@@ -143,6 +145,7 @@ impl std::fmt::Debug for PersistedDeviceRecord {
             )
             .field("apns_environment", &self.apns_environment)
             .field("fcm_token", &self.fcm_token.as_ref().map(|_| "<redacted>"))
+            .field("locale", &self.locale)
             .field("enrolled_at", &self.enrolled_at)
             .field("revoked", &self.revoked)
             .finish()
@@ -160,6 +163,7 @@ impl From<&DeviceProfile> for PersistedDeviceRecord {
             apns_token: d.apns_token.clone(),
             apns_environment: d.apns_environment.clone(),
             fcm_token: d.fcm_token.clone(),
+            locale: d.locale.clone(),
             enrolled_at: d.enrolled_at.clone(),
             revoked: d.revoked,
         }
@@ -177,6 +181,7 @@ impl PersistedDeviceRecord {
             apns_token: self.apns_token,
             apns_environment: self.apns_environment,
             fcm_token: self.fcm_token,
+            locale: self.locale,
             enrolled_at: self.enrolled_at,
             revoked: self.revoked,
         }
@@ -757,6 +762,9 @@ struct StoreInner {
     challenge_order: VecDeque<String>,
     events: BTreeMap<u64, GateEvent>,
     event_cursors: HashMap<String, u64>,
+    /// Display-only localized English action headlines keyed by `event_id` (`#311`).
+    /// Never enters authorization, signing, risk, or decision canonicalization.
+    event_localized_actions: HashMap<String, String>,
     decisions: HashMap<String, RecordedDecision>,
     decision_order: VecDeque<String>,
     autopilot_control: Option<Arc<dyn AutopilotControl>>,
@@ -903,6 +911,7 @@ impl GateStore {
             challenge_order: VecDeque::new(),
             events: BTreeMap::new(),
             event_cursors: HashMap::new(),
+            event_localized_actions: HashMap::new(),
             decisions: HashMap::new(),
             decision_order: VecDeque::new(),
             autopilot_control: None,
@@ -1180,6 +1189,11 @@ impl GateStore {
             )));
         }
 
+        let normalized_locale = req.locale.as_deref().map(|raw| {
+            crate::types::DisplayLocale::parse_allowlisted(Some(raw))
+                .as_str()
+                .to_string()
+        });
         let profile = DeviceProfile {
             device_id: req.device_id.clone(),
             tailnet_identity: norm_id.clone(),
@@ -1189,6 +1203,7 @@ impl GateStore {
             apns_token: validated_apns_token,
             apns_environment: validated_apns_env,
             fcm_token: validated_fcm_token,
+            locale: normalized_locale,
             enrolled_at: format_rfc3339(now),
             revoked: false,
         };
@@ -1218,6 +1233,102 @@ impl GateStore {
             None,
         );
         Ok(profile)
+    }
+
+    /// Updates the display-only locale preference for `device_id` (owner-authenticated).
+    ///
+    /// Out-of-allowlist or malformed values normalize cleanly to `"zh-Hant"`.
+    /// Never participates in authorization, signing, risk, or decision canonicalization.
+    pub fn update_device_locale(
+        &self,
+        device_id: &str,
+        tailnet_identity: &str,
+        locale: &str,
+        now: OffsetDateTime,
+    ) -> Result<DeviceProfile, GateError> {
+        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        let Some(device) = guard.devices.get_mut(device_id) else {
+            return Err(GateError::device_not_found(format!(
+                "device '{device_id}' not found"
+            )));
+        };
+        if device.tailnet_identity != norm_id {
+            return Err(GateError::device_identity_mismatch(
+                "authenticated peer does not own this device",
+            ));
+        }
+        if device.revoked {
+            return Err(GateError::device_revoked("device has been revoked"));
+        }
+        let normalized = crate::types::DisplayLocale::parse_allowlisted(Some(locale))
+            .as_str()
+            .to_string();
+        let mut updated = device.clone();
+        updated.locale = Some(normalized);
+        let _ = device;
+        if self.persistence_path.is_some() {
+            let mut snapshot =
+                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            snapshot.devices.insert(
+                updated.device_id.clone(),
+                PersistedDeviceRecord::from(&updated),
+            );
+            self.persist_snapshot(&snapshot)?;
+        }
+        guard
+            .devices
+            .insert(updated.device_id.clone(), updated.clone());
+        Self::push_audit(
+            &mut guard,
+            now,
+            "locale_update",
+            Some(&norm_id),
+            Some(device_id),
+            None,
+            None,
+            "accepted",
+            None,
+        );
+        Ok(updated)
+    }
+
+    /// Returns the persisted display-only locale for `device_id`, defaulting to `ZhHant`.
+    pub fn device_locale(&self, device_id: &str) -> crate::types::DisplayLocale {
+        let guard = self.inner.read().expect("store lock poisoned");
+        let raw = guard
+            .devices
+            .get(device_id)
+            .and_then(|d| d.locale.as_deref());
+        crate::types::DisplayLocale::parse_allowlisted(raw)
+    }
+
+    /// Applies display-only localization to a `GateEvent` for the given `DisplayLocale`.
+    ///
+    /// For `ZhHant`, returns `event` untouched (byte-for-byte identical).
+    /// For `En`, swaps `event.action` with the server-rendered English headline (if available)
+    /// and translates the default missing-reason sentinel (`"未提供理由"` -> `"No reason provided"`).
+    /// Never alters any non-display field (`id`, `cursor`, `risk`, `scan`, `payload_ref`, `expiry`,
+    /// `status`, `resolved_*`, `raw_action`).
+    pub fn localize_event(
+        &self,
+        mut event: GateEvent,
+        locale: crate::types::DisplayLocale,
+    ) -> GateEvent {
+        if locale != crate::types::DisplayLocale::En {
+            return event;
+        }
+        let action_en = {
+            let guard = self.inner.read().expect("store lock poisoned");
+            guard.event_localized_actions.get(&event.id).cloned()
+        };
+        if let Some(en) = action_en {
+            event.action = en;
+        }
+        if event.reason == crate::types::MISSING_REASON_ZH_HANT {
+            event.reason = crate::types::MISSING_REASON_EN.to_string();
+        }
+        event
     }
 
     pub fn update_apns(
@@ -1756,6 +1867,7 @@ impl GateStore {
             if let Some((&oldest_cursor, _)) = guard.events.iter().next() {
                 if let Some(evicted) = guard.events.remove(&oldest_cursor) {
                     guard.event_cursors.remove(&evicted.id);
+                    guard.event_localized_actions.remove(&evicted.id);
                 }
             } else {
                 break;
@@ -1764,6 +1876,10 @@ impl GateStore {
 
         let cursor = guard.next_cursor;
         guard.next_cursor += 1;
+        let action_en = input
+            .action_en
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let event = GateEvent {
             id: input.id,
             cursor,
@@ -1786,6 +1902,9 @@ impl GateStore {
             payload: input.payload,
         };
         guard.event_cursors.insert(event.id.clone(), cursor);
+        if let Some(en) = action_en {
+            guard.event_localized_actions.insert(event.id.clone(), en);
+        }
         guard.events.insert(cursor, event.clone());
 
         // Atomic APNs/FCM suppression decision per active enrolled device.

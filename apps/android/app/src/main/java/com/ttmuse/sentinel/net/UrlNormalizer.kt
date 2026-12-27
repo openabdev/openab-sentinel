@@ -53,13 +53,20 @@ object UrlNormalizer {
         return if (query.isNullOrBlank()) "$cleanBase$cleanPath" else "$cleanBase$cleanPath?$query"
     }
 
-    fun buildEventsStreamUrl(baseUrl: String, sinceCursor: Long?): String {
+    fun buildEventsStreamUrl(
+        baseUrl: String,
+        sinceCursor: Long?,
+        locale: String? = null
+    ): String {
         val wsBase = when {
             baseUrl.startsWith("https://") -> "wss://" + baseUrl.removePrefix("https://")
             baseUrl.startsWith("http://") -> "ws://" + baseUrl.removePrefix("http://")
             else -> baseUrl
         }
-        val query = sinceCursor?.takeIf { it > 0L }?.let { "since=$it" }
+        val query = buildList {
+            sinceCursor?.takeIf { it > 0L }?.let { add("since=$it") }
+            locale?.trim()?.takeIf { it.isNotEmpty() }?.let { add("locale=$it") }
+        }.joinToString("&").ifBlank { null }
         return buildUrl(wsBase, "/api/v1/events/stream", query)
     }
 }
