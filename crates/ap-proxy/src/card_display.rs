@@ -14,8 +14,17 @@ pub const MAX_REASON_CHARS: usize = 140;
 pub const MAX_GITHUB_LOGIN_CHARS: usize = 39;
 /// Maximum Unicode scalar characters for the single-line card-face payload preview (`#272`).
 pub const MAX_PAYLOAD_PREVIEW_CHARS: usize = 120;
-/// Maximum Unicode scalar characters stored per decoded payload field on the server (`#272`).
-pub const MAX_PAYLOAD_FIELD_CHARS: usize = 16_384;
+/// Maximum UTF-8 bytes stored per decoded payload field on the server (`#272`).
+///
+/// Set to 256 KiB (4× GitHub's own 65,536-char issue/PR/comment body limit) so real GitHub
+/// bodies are never truncated for scrolling approvers, while still bounding WebSocket frame
+/// size and in-memory event storage against pathological multi-MB payloads.
+pub const MAX_PAYLOAD_FIELD_BYTES: usize = 262_144;
+/// Maximum total UTF-8 bytes across all fields of a single decoded payload (`#279`).
+///
+/// Set to 512 KiB (fits 2× full 65,536-char 3-byte CJK GitHub bodies untruncated) while
+/// capping worst-case per-event memory and WebSocket frame size strictly at 512 KiB.
+pub const MAX_PAYLOAD_TOTAL_BYTES: usize = 512 * 1024;
 pub const SENTINEL_REASON_HEADER: &str = "x-sentinel-reason";
 pub const MISSING_REASON_LABEL: &str = "未提供理由";
 
@@ -725,10 +734,10 @@ fn sanitize_single_line(input: &str, max_chars: usize) -> String {
 ///
 /// Strips Unicode format/bidi (`Cf`) characters, normalizes line endings (`\r\n`, `\r`,
 /// `U+2028` LINE SEPARATOR, `U+2029` PARAGRAPH SEPARATOR) to `\n`, replaces non-whitespace
-/// control characters with spaces (preserving `\n` and `\t`), and truncates on Unicode scalar
-/// boundaries at `max_chars` with `…`.
+/// control characters with spaces (preserving `\n` and `\t`), and truncates safely on UTF-8
+/// char boundaries at `max_bytes` with `…`.
 /// Returns `(text, was_truncated)`.
-fn sanitize_multiline_plain_text(input: &str, max_chars: usize) -> (String, bool) {
+fn sanitize_multiline_plain_text(input: &str, max_bytes: usize) -> (String, bool) {
     let normalized = input
         .replace("\r\n", "\n")
         .replace(['\r', '\u{2028}', '\u{2029}'], "\n");
@@ -743,13 +752,16 @@ fn sanitize_multiline_plain_text(input: &str, max_chars: usize) -> (String, bool
             }
         });
     let mut out = String::new();
+    let mut byte_len = 0usize;
     let mut truncated = false;
-    for (count, ch) in cleaned.enumerate() {
-        if count >= max_chars {
+    for ch in cleaned {
+        let ch_bytes = ch.len_utf8();
+        if byte_len + ch_bytes > max_bytes {
             truncated = true;
             break;
         }
         out.push(ch);
+        byte_len += ch_bytes;
     }
     if truncated {
         let trimmed = out.trim_end();
@@ -806,7 +818,7 @@ fn push_multiline_field(
     label: &str,
     raw: &str,
 ) {
-    let (value, was_trunc) = sanitize_multiline_plain_text(raw, MAX_PAYLOAD_FIELD_CHARS);
+    let (value, was_trunc) = sanitize_multiline_plain_text(raw, MAX_PAYLOAD_FIELD_BYTES);
     if !value.is_empty() {
         *truncated |= was_trunc;
         fields.push(PayloadField {
@@ -814,6 +826,40 @@ fn push_multiline_field(
             value,
         });
     }
+}
+
+/// Enforce the per-event total UTF-8 byte budget (`MAX_PAYLOAD_TOTAL_BYTES`) across all fields
+/// of a decoded payload (`#279`). Each field is capped to `min(MAX_PAYLOAD_FIELD_BYTES, remaining_bytes)`
+/// on UTF-8 char boundaries. When `remaining_bytes == 0` or a field is cut by the budget, sets
+/// `payload.truncated = true` honestly and skips appending empty truncated fields.
+fn enforce_total_payload_budget(mut payload: DecodedPayload) -> DecodedPayload {
+    let mut remaining_bytes = MAX_PAYLOAD_TOTAL_BYTES;
+    let mut truncated = payload.truncated;
+    let mut kept = Vec::with_capacity(payload.fields.len());
+    for field in payload.fields {
+        if remaining_bytes == 0 {
+            truncated = true;
+            break;
+        }
+        let field_cap = MAX_PAYLOAD_FIELD_BYTES.min(remaining_bytes);
+        if field.value.len() <= field_cap {
+            remaining_bytes -= field.value.len();
+            kept.push(field);
+        } else {
+            let (capped, _) = sanitize_multiline_plain_text(&field.value, field_cap);
+            truncated = true;
+            if !capped.is_empty() && capped != "…" {
+                remaining_bytes = remaining_bytes.saturating_sub(capped.len());
+                kept.push(PayloadField {
+                    label: field.label,
+                    value: capped,
+                });
+            }
+        }
+    }
+    payload.fields = kept;
+    payload.truncated = truncated;
+    payload
 }
 
 /// Decode a held request's payload into a structured plain-text [`DecodedPayload`] (`#272`).
@@ -826,6 +872,16 @@ fn push_multiline_field(
 /// - Issue/PR edit (`PATCH /repos/{o}/{r}/issues/{n}`, `PATCH /repos/{o}/{r}/pulls/{n}`)
 /// - Fallback for unrecognized shapes (pretty-printed JSON or raw UTF-8 text, safely truncated)
 pub fn decode_request_payload(
+    method_upper: &str,
+    segs: &[&str],
+    body: Option<&[u8]>,
+    enriched_title: Option<&str>,
+) -> Option<DecodedPayload> {
+    decode_request_payload_inner(method_upper, segs, body, enriched_title)
+        .map(enforce_total_payload_budget)
+}
+
+fn decode_request_payload_inner(
     method_upper: &str,
     segs: &[&str],
     body: Option<&[u8]>,
@@ -904,7 +960,7 @@ pub fn decode_request_payload(
                 if let Some(labels) = json_body.as_ref().and_then(extract_all_label_names) {
                     let preview = Some(sanitize_single_line(&labels, MAX_PAYLOAD_PREVIEW_CHARS));
                     let (value, truncated) =
-                        sanitize_multiline_plain_text(&labels, MAX_PAYLOAD_FIELD_CHARS);
+                        sanitize_multiline_plain_text(&labels, MAX_PAYLOAD_FIELD_BYTES);
                     return Some(DecodedPayload {
                         kind: "labels".to_string(),
                         preview,
@@ -1048,19 +1104,13 @@ pub fn decode_request_payload(
                         .get("labels")
                         .and_then(|v| extract_string_list(v, "name"))
                     {
-                        fields.push(PayloadField {
-                            label: "Labels".to_string(),
-                            value: labels,
-                        });
+                        push_multiline_field(&mut fields, &mut truncated, "Labels", &labels);
                     }
                     if let Some(assignees) = obj
                         .get("assignees")
                         .and_then(|v| extract_string_list(v, "login"))
                     {
-                        fields.push(PayloadField {
-                            label: "Assignees".to_string(),
-                            value: assignees,
-                        });
+                        push_multiline_field(&mut fields, &mut truncated, "Assignees", &assignees);
                     }
                     if let Some(body_str) = obj.get("body").and_then(|v| v.as_str()) {
                         if preview.is_none() {
@@ -1097,7 +1147,7 @@ pub fn decode_request_payload(
     if let Some(val) = json_body {
         if let Ok(pretty) = serde_json::to_string_pretty(&val) {
             let (value, truncated) =
-                sanitize_multiline_plain_text(&pretty, MAX_PAYLOAD_FIELD_CHARS);
+                sanitize_multiline_plain_text(&pretty, MAX_PAYLOAD_FIELD_BYTES);
             if !value.is_empty() {
                 return Some(DecodedPayload {
                     kind: "json_fallback".to_string(),
@@ -1112,7 +1162,7 @@ pub fn decode_request_payload(
         }
     }
     let lossy = String::from_utf8_lossy(raw_bytes);
-    let (value, truncated) = sanitize_multiline_plain_text(&lossy, MAX_PAYLOAD_FIELD_CHARS);
+    let (value, truncated) = sanitize_multiline_plain_text(&lossy, MAX_PAYLOAD_FIELD_BYTES);
     if value.is_empty() {
         return None;
     }
@@ -2383,17 +2433,156 @@ mod tests {
     }
 
     #[test]
-    fn truncates_utf8_safely_and_strips_bidi_format_chars() {
-        let long_cjk = format!(
-            "中文測試\u{202E}🚀{}",
-            "字".repeat(MAX_PAYLOAD_FIELD_CHARS + 25)
+    fn preserves_long_github_sized_body_without_truncation() {
+        // GitHub's own REST body limit is 65,536 chars; 65,536 3-byte CJK chars = 196,608 bytes (< 256 KiB).
+        let body_text = "字".repeat(65_536);
+        assert_eq!(body_text.len(), 65_536 * 3);
+        let raw = serde_json::json!({ "body": body_text });
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        let d = build_card_display(
+            "POST",
+            "/repos/org/demo-repo/issues/272/comments",
+            Some(&bytes),
+            "api.example.test",
+            None,
+            Some(false),
         );
+        let p = d.payload.expect("expected comment payload");
+        assert!(!p.truncated);
+        assert_eq!(p.fields[0].value.chars().count(), 65_536);
+        assert_eq!(p.fields[0].value.len(), 65_536 * 3);
+        assert_eq!(
+            p.preview.as_deref().unwrap().chars().count(),
+            MAX_PAYLOAD_PREVIEW_CHARS + 1
+        );
+    }
+
+    #[test]
+    fn truncates_over_256kib_utf8_safely_and_strips_bidi_format_chars() {
+        // Each '字' is 3 UTF-8 bytes; repeat enough to exceed MAX_PAYLOAD_FIELD_BYTES (256 KiB).
+        let repeat_count = (MAX_PAYLOAD_FIELD_BYTES / 3) + 50;
+        let long_cjk = format!("中文測試\u{202E}🚀{}", "字".repeat(repeat_count));
         let (clean, was_truncated) =
-            sanitize_multiline_plain_text(&long_cjk, MAX_PAYLOAD_FIELD_CHARS);
+            sanitize_multiline_plain_text(&long_cjk, MAX_PAYLOAD_FIELD_BYTES);
         assert!(was_truncated);
         assert!(!clean.contains('\u{202E}'));
         assert!(clean.ends_with('…'));
-        assert_eq!(clean.chars().count(), MAX_PAYLOAD_FIELD_CHARS + 1);
+        assert!(clean.len() <= MAX_PAYLOAD_FIELD_BYTES + '…'.len_utf8());
+    }
+
+    #[test]
+    fn payload_byte_cap_exact_and_unaligned_utf8_boundaries() {
+        let ellipsis_len = '…'.len_utf8();
+
+        // 1. Exact MAX_PAYLOAD_FIELD_BYTES ASCII -> NOT truncated, exact length preserved.
+        let exact = "a".repeat(MAX_PAYLOAD_FIELD_BYTES);
+        let (clean_exact, trunc_exact) =
+            sanitize_multiline_plain_text(&exact, MAX_PAYLOAD_FIELD_BYTES);
+        assert!(!trunc_exact);
+        assert_eq!(clean_exact.len(), MAX_PAYLOAD_FIELD_BYTES);
+
+        // 2. MAX_PAYLOAD_FIELD_BYTES + 1 ASCII -> truncated, exact length MAX + ellipsis.
+        let over_one = "a".repeat(MAX_PAYLOAD_FIELD_BYTES + 1);
+        let (clean_over, trunc_over) =
+            sanitize_multiline_plain_text(&over_one, MAX_PAYLOAD_FIELD_BYTES);
+        assert!(trunc_over);
+        assert!(clean_over.ends_with('…'));
+        assert_eq!(clean_over.len(), MAX_PAYLOAD_FIELD_BYTES + ellipsis_len);
+
+        // 3a. Unaligned 3-byte CJK char straddling byte MAX_PAYLOAD_FIELD_BYTES.
+        // MAX_PAYLOAD_FIELD_BYTES = 262_144 (262_144 - 2 = 262_142 bytes of ASCII, then '字' occupies bytes 262_142..262_145).
+        let unaligned_cjk = format!("{}字", "a".repeat(MAX_PAYLOAD_FIELD_BYTES - 2));
+        let (clean_cjk, trunc_cjk) =
+            sanitize_multiline_plain_text(&unaligned_cjk, MAX_PAYLOAD_FIELD_BYTES);
+        assert!(trunc_cjk);
+        assert!(clean_cjk.ends_with('…'));
+        assert!(clean_cjk.len() < MAX_PAYLOAD_FIELD_BYTES + ellipsis_len);
+        assert_eq!(
+            clean_cjk.len(),
+            (MAX_PAYLOAD_FIELD_BYTES - 2) + ellipsis_len
+        );
+
+        // 3b. Unaligned 4-byte emoji straddling byte MAX_PAYLOAD_FIELD_BYTES.
+        let unaligned_emoji = format!("{}🚀", "a".repeat(MAX_PAYLOAD_FIELD_BYTES - 1));
+        let (clean_emoji, trunc_emoji) =
+            sanitize_multiline_plain_text(&unaligned_emoji, MAX_PAYLOAD_FIELD_BYTES);
+        assert!(trunc_emoji);
+        assert!(clean_emoji.ends_with('…'));
+        assert!(clean_emoji.len() < MAX_PAYLOAD_FIELD_BYTES + ellipsis_len);
+        assert_eq!(
+            clean_emoji.len(),
+            (MAX_PAYLOAD_FIELD_BYTES - 1) + ellipsis_len
+        );
+    }
+
+    #[test]
+    fn patch_labels_and_assignees_respect_256kib_cap_and_set_truncated() {
+        let label_item = "l".repeat(120);
+        let assignee_item = "u".repeat(120);
+        // 2,300 items * 122 bytes (", " separator) ≈ 280,600 bytes (> 256 KiB).
+        let labels: Vec<String> = (0..2_300).map(|_| label_item.clone()).collect();
+        let assignees: Vec<String> = (0..2_300).map(|_| assignee_item.clone()).collect();
+        let body = serde_json::json!({
+            "labels": labels,
+            "assignees": assignees,
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let d = build_card_display(
+            "PATCH",
+            "/repos/org/demo-repo/issues/42",
+            Some(&bytes),
+            "api.example.test",
+            None,
+            None,
+        );
+        let p = d.payload.expect("expected patch_edit payload");
+        assert!(p.truncated);
+        let ellipsis_len = '…'.len_utf8();
+        let labels_field = p.fields.iter().find(|f| f.label == "Labels").unwrap();
+        let assignees_field = p.fields.iter().find(|f| f.label == "Assignees").unwrap();
+        assert!(labels_field.value.ends_with('…'));
+        assert!(labels_field.value.len() <= MAX_PAYLOAD_FIELD_BYTES + ellipsis_len);
+        assert!(assignees_field.value.ends_with('…'));
+        assert!(assignees_field.value.len() <= MAX_PAYLOAD_FIELD_BYTES + ellipsis_len);
+    }
+
+    #[test]
+    fn enforces_512kib_total_budget_across_multiple_fields() {
+        // 3 fields × 200 KiB (each under 256 KiB individually, 600 KiB total > 512 KiB).
+        let chunk = "a".repeat(200 * 1024);
+        let payload = DecodedPayload {
+            kind: "patch_edit".to_string(),
+            preview: Some("Budget test".to_string()),
+            fields: vec![
+                PayloadField {
+                    label: "Title".to_string(),
+                    value: chunk.clone(),
+                },
+                PayloadField {
+                    label: "Labels".to_string(),
+                    value: chunk.clone(),
+                },
+                PayloadField {
+                    label: "Body".to_string(),
+                    value: chunk,
+                },
+            ],
+            truncated: false,
+        };
+
+        let bounded = enforce_total_payload_budget(payload);
+        assert!(bounded.truncated);
+        let ellipsis_len = '…'.len_utf8();
+        let total_bytes: usize = bounded.fields.iter().map(|f| f.value.len()).sum();
+        // The last truncated field may carry the 3-byte '…' indicator after capping to remaining_bytes.
+        assert!(total_bytes <= MAX_PAYLOAD_TOTAL_BYTES + ellipsis_len);
+        assert_eq!(bounded.fields[0].value.len(), 200 * 1024);
+        assert_eq!(bounded.fields[1].value.len(), 200 * 1024);
+        assert!(bounded.fields[2].value.ends_with('…'));
+        assert_eq!(
+            bounded.fields[2].value.len(),
+            (MAX_PAYLOAD_TOTAL_BYTES - 400 * 1024) + ellipsis_len
+        );
     }
 
     #[test]
@@ -2449,7 +2638,7 @@ mod tests {
     #[test]
     fn normalizes_unicode_line_and_paragraph_separators_to_newline() {
         let spoof = "Hello\u{2028}Pattern 掃描\u{2029}APPROVED";
-        let (clean, was_truncated) = sanitize_multiline_plain_text(spoof, MAX_PAYLOAD_FIELD_CHARS);
+        let (clean, was_truncated) = sanitize_multiline_plain_text(spoof, MAX_PAYLOAD_FIELD_BYTES);
         assert!(!was_truncated);
         assert!(!clean.contains('\u{2028}'));
         assert!(!clean.contains('\u{2029}'));

@@ -158,39 +158,15 @@ object EventDetailDialog {
                     setTextColor(Color.parseColor("#9CA3AF"))
                     setPadding(0, 0, 0, 4)
                 })
-                val isLong = field.value.codePointCount(0, field.value.length) > DecodedPayload.INITIAL_DETAIL_FIELD_CHARS
-                val previewText = if (isLong) {
-                    DecodedPayload.truncatePlainText(field.value, DecodedPayload.INITIAL_DETAIL_FIELD_CHARS)
-                } else {
-                    field.value
-                }
-                val quotedPreview = DecodedPayload.quoteLinesForDisplay(previewText)
                 val quotedFull = DecodedPayload.quoteLinesForDisplay(field.value)
                 val valueView = TextView(context).apply {
-                    text = quotedPreview
+                    text = quotedFull
                     textSize = if (isJson) 12f else 13f
                     typeface = Typeface.MONOSPACE
                     setTextColor(Color.parseColor("#E5E7EB"))
                     setTextIsSelectable(true)
                 }
                 box.addView(valueView)
-                if (isLong) {
-                    var expanded = false
-                    val toggleBtn = Button(context).apply {
-                        text = "顯示全文"
-                        textSize = 12f
-                        setTextColor(Color.parseColor("#93C5FD"))
-                        setBackgroundColor(Color.TRANSPARENT)
-                        gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                        setPadding(0, 4, 0, 0)
-                        setOnClickListener {
-                            expanded = !expanded
-                            valueView.text = if (expanded) quotedFull else quotedPreview
-                            text = if (expanded) "收合" else "顯示全文"
-                        }
-                    }
-                    box.addView(toggleBtn)
-                }
                 root.addView(box)
             }
 

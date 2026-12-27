@@ -116,4 +116,33 @@ final class DecodedPayloadTests: XCTestCase {
             "│ Hello\n│ Pattern 掃描\n│ APPROVED"
         )
     }
+
+    func testPreservesLongBodyUntruncatedForFullScrollDetail() throws {
+        let longBody = String(repeating: "a", count: 20_000)
+        let json = """
+        {
+          "id": "evt_long_ios",
+          "caller": "demo-agent",
+          "target": "org/demo-repo",
+          "action": "開 issue #272 評論",
+          "title": "",
+          "reason": "Long synthetic comment",
+          "risk": "none",
+          "expiry": "2030-01-01T00:00:00Z",
+          "status": "pending",
+          "payload": {
+            "kind": "comment",
+            "preview": "\(String(repeating: "a", count: 120))…",
+            "fields": [
+              { "label": "Comment", "value": "\(longBody)" }
+            ]
+          }
+        }
+        """.data(using: .utf8)!
+
+        let event = try makeDecoder().decode(GateEvent.self, from: json)
+        let payload = try XCTUnwrap(event.payload)
+        XCTAssertEqual(payload.fields[0].value.count, 20_000)
+        XCTAssertFalse(payload.truncated)
+    }
 }

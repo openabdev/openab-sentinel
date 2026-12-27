@@ -118,4 +118,36 @@ class DecodedPayloadTest {
         assertNotNull(emptyField)
         assertTrue(emptyField!!.fields.isEmpty())
     }
+
+    @Test
+    fun preservesLongBodyUntruncatedForFullScrollDetail() {
+        val longBody = "a".repeat(20_000)
+        val raw = JSONObject(
+            """
+            {
+              "id": "evt_long_272",
+              "caller": "demo-agent",
+              "target": "org/demo-repo",
+              "action": "開 issue #272 評論",
+              "title": "",
+              "reason": "Long synthetic comment",
+              "risk": "none",
+              "expiry": "2030-01-01T00:00:00Z",
+              "status": "pending",
+              "payload": {
+                "kind": "comment",
+                "preview": "${"a".repeat(120)}…",
+                "fields": [
+                  { "label": "Comment", "value": "$longBody" }
+                ]
+              }
+            }
+            """.trimIndent()
+        )
+        val event = GateEvent.fromJson(raw)
+        val payload = event.payload
+        assertNotNull(payload)
+        assertEquals(20_000, payload!!.fields[0].value.length)
+        assertFalse(payload.truncated)
+    }
 }
