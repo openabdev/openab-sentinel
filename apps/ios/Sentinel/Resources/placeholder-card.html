@@ -593,6 +593,7 @@
     swapSwipeDirection: false // false (default): Left=approve (Go), Right=reject (No Go)
   };
   let expiryTimerId = null;
+  const suppressedAutopilotIds = new Set();
   let expiredSwipeAbortController = null;
 
   const I18N = {
@@ -701,17 +702,20 @@
   }
 
   function renderAutopilotBanner(event, nowMs = Date.now()) {
+    if (!event || suppressedAutopilotIds.has(String(event.id ?? ''))) return '';
     const remaining = autopilotRemainingSeconds(event, nowMs);
-    if (remaining === null) return '';
-    return `<div class="autopilot-banner" data-autopilot-event-id="${escapeHtml(event.id)}"><span class="autopilot-badge">Autopilot enabled</span><span class="autopilot-countdown" data-autopilot-countdown="${escapeHtml(event.id)}">${remaining}s</span></div>`;
+    if (remaining === null || remaining <= 0) return '';
+    return `<div class="autopilot-banner" data-autopilot-event-id="${escapeHtml(event.id)}"><span class="autopilot-badge">Autopilot 將於 <strong class="autopilot-countdown" data-autopilot-countdown="${escapeHtml(event.id)}">${remaining}s</strong> 後自動放行 · 按拒絕可取消</span></div>`;
   }
 
   function updateAutopilotCountdowns(nowMs = Date.now()) {
     document.querySelectorAll('[data-autopilot-countdown]').forEach((el) => {
       const eventId = el.getAttribute('data-autopilot-countdown');
       const ev = state.events.find((item) => item.id === eventId);
-      const remaining = autopilotRemainingSeconds(ev, nowMs);
-      if (remaining === null) {
+      const remaining = (ev && !suppressedAutopilotIds.has(String(eventId ?? '')))
+        ? autopilotRemainingSeconds(ev, nowMs)
+        : null;
+      if (remaining === null || remaining <= 0) {
         const banner = el.closest('.autopilot-banner');
         const card = el.closest('.card');
         if (banner) banner.remove();
@@ -724,8 +728,7 @@
 
   function clearAutopilotBanner(eventId) {
     const safeId = String(eventId ?? '');
-    const ev = state.events.find((item) => item.id === safeId);
-    if (ev) ev.autopilot_deadline_at = null;
+    if (safeId) suppressedAutopilotIds.add(safeId);
     document.querySelectorAll(`[data-autopilot-event-id="${CSS.escape ? CSS.escape(safeId) : safeId}"]`).forEach((banner) => {
       const card = banner.closest('.card');
       banner.remove();
@@ -1426,6 +1429,7 @@
     },
     setEvents(events) {
       const nowMs = Date.now();
+      suppressedAutopilotIds.clear();
       const existingExpiredAt = new Map(state.expiredCards.map((ev) => [ev.id, ev._expiredAtMs]));
       const incoming = Array.isArray(events) ? events : [];
       const pending = [];

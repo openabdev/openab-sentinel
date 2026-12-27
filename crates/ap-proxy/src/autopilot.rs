@@ -844,8 +844,17 @@ pub async fn run_auto_approve_window(
         }
     };
 
+    // Helper to clear the server-issued `autopilot_deadline_at` on any cancellation/non-approval
+    // outcome and broadcast the updated pending event to subscribers (`#308` B11 F1).
+    let clear_deadline = || {
+        if let Some(ref apns) = app.apns {
+            let _ = apns.clear_autopilot_deadline(&params.held_id);
+        }
+    };
+
     // Pre-approve live policy re-check (no lock yet; avoids dropping on kill-switch).
     let Some(live) = app.policy.current() else {
+        clear_deadline();
         emit_cancelled(
             &initial_grant.grant_id,
             initial_final_risk,
@@ -856,6 +865,7 @@ pub async fn run_auto_approve_window(
         return AutoApproveWindowOutcome::CancelledPolicyChanged;
     };
     if live.generation != params.initial_generation {
+        clear_deadline();
         emit_cancelled(
             &initial_grant.grant_id,
             initial_final_risk,
@@ -867,6 +877,7 @@ pub async fn run_auto_approve_window(
     }
     let live_max_tier = live.snap.autopilot_max_tier();
     if live_max_tier == AutopilotMaxTier::Off {
+        clear_deadline();
         emit_cancelled(
             &initial_grant.grant_id,
             initial_final_risk,
@@ -885,6 +896,7 @@ pub async fn run_auto_approve_window(
     ) {
         Ok((Verdict::Hold, Some(g))) => g,
         _ => {
+            clear_deadline();
             emit_cancelled(
                 &initial_grant.grant_id,
                 initial_final_risk,
@@ -908,6 +920,7 @@ pub async fn run_auto_approve_window(
         live_grant.allows_orange,
     ) != AutopilotOutcome::AutoApprove
     {
+        clear_deadline();
         emit_cancelled(
             &live_grant.grant_id,
             live_final_risk,
@@ -935,6 +948,7 @@ pub async fn run_auto_approve_window(
         .await
         .is_err()
     {
+        clear_deadline();
         return AutoApproveWindowOutcome::CancelledAuditUnavailable;
     }
 
@@ -980,6 +994,7 @@ pub async fn run_auto_approve_window(
         .await;
 
     let Some(result) = outcome_opt else {
+        clear_deadline();
         emit_cancelled(
             &live_grant.grant_id,
             live_final_risk,
@@ -995,6 +1010,7 @@ pub async fn run_auto_approve_window(
             let _ = apns.mark_autopilot_approved(&params.held_id);
         }
     } else {
+        clear_deadline();
         emit_cancelled(
             &live_grant.grant_id,
             live_final_risk,
@@ -3208,5 +3224,111 @@ pending_window_secs = 10
             },
         )
         .is_none());
+    }
+
+    #[tokio::test]
+    async fn autopilot_deadline_cleared_on_policy_cancellation() {
+        let buf = SharedBuf::default();
+        let initial_policy = policy_toml("green", r#"["green"]"#);
+        let (mut app, policy_path, _dir) = make_test_app(&initial_policy, buf);
+
+        let store = libnearpush::GateStore::new(libnearpush::GateConfig::new(
+            "gate.example.test",
+            "Sentinel",
+        ));
+        let mut rx = store.subscribe();
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut app, store.clone())
+            .expect("attach GateStore");
+
+        let held_id = "h-cancel-deadline".to_string();
+        let initial_gen = app.policy.current().unwrap().generation;
+
+        // Open an Autopilot window for a Green hold and capture its server-issued deadline.
+        let (handle, deadline_opt) = spawn_auto_approve_with_deadline(
+            &app,
+            AutoApproveWindowParams {
+                held_id: held_id.clone(),
+                identity: "agent-a".to_string(),
+                route: "github".to_string(),
+                method: "POST".to_string(),
+                path: "/repos/o/r/issues/1/comments".to_string(),
+                body: br#"{"body":"hello"}"#.to_vec(),
+                initial_generation: initial_gen,
+                initial_max_tier: AutopilotMaxTier::Green,
+                initial_grant: Some(MatchedHoldGrant {
+                    grant_id: "g1".to_string(),
+                    allows_green: true,
+                    allows_orange: false,
+                }),
+                pending_window: Duration::from_millis(80),
+            },
+        )
+        .expect("green hold must open autopilot window");
+        let deadline = deadline_opt.expect("green hold must return a deadline");
+        let deadline_rfc3339 = libnearpush::format_rfc3339(deadline);
+
+        // Publish the pending GateEvent carrying that deadline.
+        let now = time::OffsetDateTime::now_utc();
+        apns.publish_hold_event_with_risk_payload_and_deadline(
+            held_id.clone(),
+            held_id.clone(),
+            "agent-a".to_string(),
+            "o/r".to_string(),
+            "留下留言".to_string(),
+            "Comment #1".to_string(),
+            "ref-1".to_string(),
+            "test".to_string(),
+            RiskLevel::None,
+            None,
+            None,
+            None,
+            None,
+            Some(deadline_rfc3339),
+            Duration::from_secs(60),
+            now,
+        )
+        .expect("publish hold event");
+
+        // Drain the initial publish broadcast.
+        let initial_bcast = rx.recv().await.expect("initial publish broadcast");
+        assert_eq!(initial_bcast.id, held_id);
+        assert!(initial_bcast.autopilot_deadline_at.is_some());
+
+        // Flip policy mid-window: max_tier = "off" (PolicyStore::current() auto-reloads and bumps generation).
+        let off_policy = policy_toml("off", r#"["green"]"#);
+        std::fs::write(&policy_path, &off_policy).unwrap();
+
+        // Window must finish with a cancelled outcome.
+        let outcome = handle.await.unwrap();
+        assert!(
+            matches!(
+                outcome,
+                AutoApproveWindowOutcome::CancelledPolicyChanged
+                    | AutoApproveWindowOutcome::CancelledByPolicy
+            ),
+            "expected cancellation outcome, got {outcome:?}"
+        );
+
+        // Stored event remains Pending with autopilot_deadline_at cleared.
+        let after = store
+            .get_event(&held_id, time::OffsetDateTime::now_utc())
+            .expect("event must remain in store");
+        assert_eq!(after.status, libnearpush::EventStatus::Pending);
+        assert!(
+            after.autopilot_deadline_at.is_none(),
+            "autopilot_deadline_at must be cleared on cancellation"
+        );
+
+        // Subscribers must have received the cleared deadline update.
+        let cleared_bcast = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("subscriber must receive cleared-deadline broadcast")
+            .expect("broadcast channel must stay open");
+        assert_eq!(cleared_bcast.id, held_id);
+        assert_eq!(cleared_bcast.status, libnearpush::EventStatus::Pending);
+        assert!(
+            cleared_bcast.autopilot_deadline_at.is_none(),
+            "broadcast event must carry autopilot_deadline_at = None"
+        );
     }
 }

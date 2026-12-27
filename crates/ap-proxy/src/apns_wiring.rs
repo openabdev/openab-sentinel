@@ -1270,6 +1270,12 @@ impl ApnsDaemonState {
         resolved
     }
 
+    /// Clears `autopilot_deadline_at` on a still-pending hold event when its Autopilot
+    /// pending window is cancelled, broadcasting the updated event to subscribers.
+    pub fn clear_autopilot_deadline(&self, event_id: &str) -> bool {
+        self.store.clear_autopilot_deadline(event_id)
+    }
+
     /// Updates display-only metadata on a still-pending hold event after async enrichment.
     /// Never alters risk, scan, decision, policy, or expiry.
     pub fn update_hold_display_metadata(

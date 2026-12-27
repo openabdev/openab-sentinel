@@ -947,6 +947,30 @@ final class HoldExpiryTests: XCTestCase {
         let spaJS = try XCTUnwrap(SentinelBridge.setEventsJavaScript(events: [event]))
         XCTAssertTrue(spaJS.contains("autopilot_deadline_at"))
 
+        // Fractional seconds must survive bridge re-encoding (B5 F1) so iOS matches Android/server.
+        let fractionalEvent = GateEvent(
+            id: "evt-ap-frac",
+            cursor: 12,
+            caller: "agent",
+            target: "owner/repo",
+            action: "留下留言",
+            title: "Comment frac",
+            reason: "Automated note",
+            bodyRef: nil,
+            scan: event.scan,
+            risk: .none,
+            expiry: event.expiry,
+            status: .pending,
+            visibility: nil,
+            payload: nil,
+            autopilotDeadlineAt: deadline.addingTimeInterval(0.75)
+        )
+        let fracJS = try XCTUnwrap(SentinelBridge.setEventsJavaScript(events: [fractionalEvent]))
+        XCTAssertTrue(
+            fracJS.contains("2030-01-01T00:00:15.750Z"),
+            "Expected fractional seconds preserved in bridge JS, got: \(fracJS)"
+        )
+
         let nonPending = GateEvent(
             id: event.id,
             cursor: event.cursor,

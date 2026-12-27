@@ -1970,6 +1970,27 @@ impl GateStore {
         true
     }
 
+    /// Clears `autopilot_deadline_at` on a still-pending event (e.g. when an Autopilot
+    /// pending window is cancelled mid-flight) and broadcasts the update to subscribers.
+    /// Returns `true` if a deadline was cleared and broadcast.
+    pub fn clear_autopilot_deadline(&self, event_id: &str) -> bool {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        let Some(&cursor) = guard.event_cursors.get(event_id) else {
+            return false;
+        };
+        let Some(event) = guard.events.get_mut(&cursor) else {
+            return false;
+        };
+        Self::refresh_expiry(event, OffsetDateTime::now_utc());
+        if event.status != EventStatus::Pending || event.autopilot_deadline_at.is_none() {
+            return false;
+        }
+        event.autopilot_deadline_at = None;
+        let updated = event.clone();
+        let _ = guard.tx.send(updated);
+        true
+    }
+
     /// Updates display-only metadata (`title`, `visibility`, `github_login`) on a still-pending
     /// event and broadcasts the updated event to subscribers. Never modifies `risk`, `scan`,
     /// `status`, `decision`, `cursor`, `expiry`, or `raw_action`.
