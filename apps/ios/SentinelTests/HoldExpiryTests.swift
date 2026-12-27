@@ -795,4 +795,172 @@ final class HoldExpiryTests: XCTestCase {
         XCTAssertEqual(appState.statusBanner, L10n.t("detail_expired_banner", appState.appLanguage))
         XCTAssertTrue(appState.statusBannerIsError)
     }
+
+    func testRefreshPendingEventsClearsRemovedNonRetainedCardAndShowsBanner() async {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let endpoint = "https://gate.example.com"
+        let suiteName = "sentinel.holdexpiry.refresh.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(endpoint, forKey: "sentinel.endpoint")
+
+        let pending = makeEvent(id: "evt-refresh-removed", expiry: now.addingTimeInterval(600), cursor: 1, risk: .orange)
+        let stub = HoldExpiryStubGateClient(
+            nextSnapshot: EventsSnapshot(
+                events: [pending],
+                latestCursor: 1,
+                instanceId: "boot-1"
+            )
+        )
+        let appState = AppState(
+            signingService: MockSigningService(),
+            passkeySessionStore: HoldExpiryInMemorySessionStore(),
+            gateClient: stub,
+            decisionQueue: OfflineDecisionQueue(
+                fileURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("hold-expiry-refresh-\(UUID().uuidString).json")
+            ),
+            userDefaults: defaults
+        )
+        appState.nowProvider = { now }
+
+        // Initial authoritative snapshot populates `events`.
+        _ = await appState.refreshPendingEvents()
+        XCTAssertEqual(appState.events.map(\.id), ["evt-refresh-removed"])
+
+        // User opens the non-retained pending card.
+        appState.openEvent(id: "evt-refresh-removed")
+        XCTAssertEqual(appState.selectedEventForDetail?.id, "evt-refresh-removed")
+        XCTAssertNil(appState.statusBanner)
+
+        // Subsequent authoritative snapshot omits the card -> refresh path clears overlay and fires banner.
+        stub.nextSnapshot = EventsSnapshot(
+            events: [],
+            latestCursor: 2,
+            instanceId: "boot-1"
+        )
+        _ = await appState.refreshPendingEvents()
+
+        XCTAssertTrue(appState.events.isEmpty)
+        XCTAssertNil(appState.selectedEventForDetail)
+        XCTAssertEqual(appState.statusBanner, L10n.t("detail_removed_remotely_banner", appState.appLanguage))
+        XCTAssertFalse(appState.statusBannerIsError)
+    }
+
+    func testReconcileSelectedEventForDetailSyncsMutatedRetainedExpiredContent() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let endpoint = "https://gate.example.com"
+        let appState = makeTestAppState(now: now)
+        appState.liveFeedState.reset(endpoint: endpoint, epoch: 0, initialCursor: 0)
+
+        let originalExpired = GateEvent(
+            id: "evt-retained-refresh",
+            cursor: 1,
+            caller: "tester",
+            target: "demo-org/demo-repo",
+            action: "open PR",
+            title: "Original retained title",
+            reason: "Original retained reason",
+            bodyRef: nil,
+            scan: .init(),
+            risk: .orange,
+            expiry: now.addingTimeInterval(-60),
+            status: .pending
+        )
+        appState.liveFeedState.mergeEventsIfActive(
+            endpoint: endpoint,
+            epoch: 0,
+            isDemoMode: false,
+            incoming: [originalExpired],
+            now: now.addingTimeInterval(-120)
+        )
+        appState.pruneExpiredEvents(now: now)
+        appState.events = []
+
+        appState.openEvent(id: "evt-retained-refresh")
+        XCTAssertEqual(appState.selectedEventForDetail?.id, "evt-retained-refresh")
+        XCTAssertEqual(appState.selectedEventForDetail?.title, "Original retained title")
+        XCTAssertEqual(appState.selectedEventForDetail?.reason, "Original retained reason")
+        XCTAssertEqual(appState.selectedEventForDetail?.status, .expired)
+
+        // Mutate the retained record's title/reason and sync into AppState.retainedExpiredCards.
+        let updatedExpired = GateEvent(
+            id: "evt-retained-refresh",
+            cursor: 2,
+            caller: "tester",
+            target: "demo-org/demo-repo",
+            action: "open PR",
+            title: "Updated retained title",
+            reason: "Updated retained reason",
+            bodyRef: nil,
+            scan: .init(),
+            risk: .red,
+            expiry: now.addingTimeInterval(-60),
+            status: .pending
+        )
+        appState.liveFeedState.reset(endpoint: endpoint, epoch: 0, initialCursor: 0)
+        appState.liveFeedState.mergeEventsIfActive(
+            endpoint: endpoint,
+            epoch: 0,
+            isDemoMode: false,
+            incoming: [updatedExpired],
+            now: now.addingTimeInterval(-120)
+        )
+        appState.pruneExpiredEvents(now: now)
+        appState.events = []
+
+        appState.reconcileSelectedEventForDetail(removedNotice: true)
+        XCTAssertEqual(appState.selectedEventForDetail?.id, "evt-retained-refresh")
+        XCTAssertEqual(appState.selectedEventForDetail?.title, "Updated retained title")
+        XCTAssertEqual(appState.selectedEventForDetail?.reason, "Updated retained reason")
+        XCTAssertEqual(appState.selectedEventForDetail?.risk, .red)
+        XCTAssertEqual(appState.selectedEventForDetail?.status, .expired)
+        XCTAssertNil(appState.statusBanner)
+    }
+}
+
+private final class HoldExpiryStubGateClient: GateDiscoveryAndDecisionClientProtocol {
+    var nextSnapshot: EventsSnapshot
+
+    init(nextSnapshot: EventsSnapshot = EventsSnapshot(events: [])) {
+        self.nextSnapshot = nextSnapshot
+    }
+
+    func discoverGate(endpointRaw: String) async throws -> WellKnownConfig {
+        throw PairingError.invalidResponse("unused")
+    }
+
+    func fetchPendingEvents(
+        endpointRaw: String,
+        bearerToken: String?,
+        locale: String?
+    ) async throws -> [GateEvent] {
+        nextSnapshot.events
+    }
+
+    func fetchPendingEventsSnapshot(
+        endpointRaw: String,
+        bearerToken: String?,
+        locale: String?
+    ) async throws -> EventsSnapshot {
+        nextSnapshot
+    }
+
+    func submitDecision(
+        _ request: SignedDecisionRequest,
+        endpointRaw: String
+    ) async throws -> DecisionOutcomeResponse {
+        throw PairingError.invalidResponse("unused")
+    }
+}
+
+private final class HoldExpiryInMemorySessionStore: PasskeySessionStoring {
+    private var session: PasskeySession?
+    private var credentialId: String?
+    func loadSession() -> PasskeySession? { session }
+    func saveSession(_ session: PasskeySession) throws { self.session = session }
+    func clearSession() { session = nil }
+    func loadCredentialId() -> String? { credentialId }
+    func saveCredentialId(_ credentialId: String) throws { self.credentialId = credentialId }
+    func clearCredentialId() { credentialId = nil }
 }

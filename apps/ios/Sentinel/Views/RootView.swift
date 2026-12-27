@@ -1166,6 +1166,10 @@ private struct InlineExpandedCardView: View {
             }
         }
         .onChange(of: event.status) { _, _ in
+            // Only marks the local card state expired; unlike `onChange(of: event.expiry)`,
+            // this path does not call `appState.discardExpiredEvent(...)` because a status
+            // transition to `.expired` already originates from authoritative/retained state
+            // rather than a shortened deadline requiring active pruning (#383).
             if event.isExpired(at: appState.nowProvider()) {
                 withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
                     cardState.markExpired()
