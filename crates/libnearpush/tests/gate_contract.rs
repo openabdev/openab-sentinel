@@ -1256,10 +1256,20 @@ async fn autopilot_status_and_signed_toggle_contract() {
     };
     use std::sync::{Arc, Mutex};
 
+    #[derive(Clone)]
+    #[allow(dead_code)]
+    struct RecordedChange {
+        actor: String,
+        device_id: String,
+        change_id: String,
+        transition: String,
+        generation: u64,
+    }
+
     struct FakeAutopilot {
         mode: Mutex<AutopilotMode>,
         generation: Mutex<u64>,
-        changes: Mutex<Vec<(String, String, String, String, u64)>>,
+        changes: Mutex<Vec<RecordedChange>>,
     }
 
     impl AutopilotControl for FakeAutopilot {
@@ -1300,13 +1310,13 @@ async fn autopilot_status_and_signed_toggle_contract() {
             *m = mode;
             let mut g = self.generation.lock().unwrap();
             *g += 1;
-            self.changes.lock().unwrap().push((
-                actor_tailnet_identity.into(),
-                device_id.into(),
-                change_id.into(),
-                format!("{from}->{}", mode.as_str()),
-                *g,
-            ));
+            self.changes.lock().unwrap().push(RecordedChange {
+                actor: actor_tailnet_identity.into(),
+                device_id: device_id.into(),
+                change_id: change_id.into(),
+                transition: format!("{from}->{}", mode.as_str()),
+                generation: *g,
+            });
             drop(m);
             drop(g);
             self.status()
@@ -1450,8 +1460,8 @@ async fn autopilot_status_and_signed_toggle_contract() {
 
     let recorded = ctrl.changes.lock().unwrap().clone();
     assert_eq!(recorded.len(), 2);
-    assert_eq!(recorded[0].3, "off->green");
-    assert_eq!(recorded[1].3, "green->off");
+    assert_eq!(recorded[0].transition, "off->green");
+    assert_eq!(recorded[1].transition, "green->off");
 
     // Concurrent identical change_id requests apply exactly once (atomic replay guard).
     let req_concurrent = sign_toggle("chg-concurrent", AutopilotMode::Green, true);
