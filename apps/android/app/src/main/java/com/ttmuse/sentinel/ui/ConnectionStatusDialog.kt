@@ -41,7 +41,7 @@ object ConnectionStatusDialog {
             }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor(presentation.colorHex))
+                setColor(Color.parseColor(SemanticColors.connectionToneHex(presentation.tone, isDark)))
             }
         })
         headerRow.addView(TextView(context).apply {

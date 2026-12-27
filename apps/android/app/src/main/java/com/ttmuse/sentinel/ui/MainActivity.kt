@@ -66,6 +66,7 @@ import com.ttmuse.sentinel.model.EndpointProfile
 import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
+import com.ttmuse.sentinel.model.SemanticColors
 import com.ttmuse.sentinel.model.SignedAutopilotToggleRequest
 import com.ttmuse.sentinel.model.SignedDecisionRequest
 import com.ttmuse.sentinel.model.ThemeID
@@ -377,7 +378,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         } else {
             presentation.chipText
         }
-        (statusDot.background as? GradientDrawable)?.setColor(Color.parseColor(presentation.colorHex))
+        (statusDot.background as? GradientDrawable)?.setColor(
+            Color.parseColor(SemanticColors.connectionToneHex(presentation.tone, currentIsDark()))
+        )
         statusLabel.text = chipText
         statusChip.contentDescription = "Connection status: $chipText"
     }

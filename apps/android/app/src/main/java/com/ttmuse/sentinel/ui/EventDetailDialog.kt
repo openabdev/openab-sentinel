@@ -62,7 +62,7 @@ object EventDetailDialog {
             })
         }
 
-        val riskColor = SemanticColors.riskColorHex(event.risk, isDark)
+        val riskColor = SemanticColors.riskTextHex(event.risk, isDark)
 
         root.addView(TextView(context).apply {
             text = "${event.action}  •  ${AppLocalizer.riskLabel(lctx, event.risk)}"

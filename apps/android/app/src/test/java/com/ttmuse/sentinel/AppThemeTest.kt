@@ -24,7 +24,7 @@ class AppThemeTest {
             AppTheme.entries.map { it.storageKey }
         )
         assertEquals(
-            listOf("預設", "暖陽", "海鹽", "抹茶", "暮紫", "青花"),
+            listOf("經典", "暖陽", "海鹽", "抹茶", "暮紫", "青花"),
             AppTheme.entries.map { it.displayName }
         )
         assertEquals(6, AppTheme.entries.size)
@@ -146,6 +146,18 @@ class AppThemeTest {
         }
         val statusHexes = ConnectionIndicatorTone.entries.map { it.colorHex }.toSet()
         assertEquals(4, statusHexes.size)
+        val lightStatusHexes = ConnectionIndicatorTone.entries.map { SemanticColors.connectionToneHex(it, isDark = false) }.toSet()
+        assertEquals(4, lightStatusHexes.size)
+        assertEquals(
+            setOf("#15803D", "#B45309", "#DC2626", "#52525B"),
+            lightStatusHexes
+        )
+        for (theme in AppTheme.entries) {
+            assertFalse(
+                "${theme.storageKey}.light textSecondary and textMuted must be distinct",
+                theme.lightPalette.textSecondaryHex.equals(theme.lightPalette.textMutedHex, ignoreCase = true)
+            )
+        }
     }
 
     private fun repoRoot(): File {

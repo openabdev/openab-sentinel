@@ -1417,6 +1417,7 @@ struct SentinelWebView: UIViewRepresentable {
 
 private struct ConnectionStatusPill: View {
     @Environment(\.sentinelPalette) private var palette
+    @Environment(\.sentinelIsDark) private var isDark
     let presentation: ConnectionStatusPresentation
     let onTap: () -> Void
 
@@ -1446,7 +1447,7 @@ private struct ConnectionStatusPill: View {
     }
 
     private var dotColor: Color {
-        SentinelSemanticColors.connectionToneColor(presentation.tone)
+        SentinelSemanticColors.connectionToneColor(presentation.tone, isDark: isDark)
     }
 }
 
@@ -1503,6 +1504,6 @@ private struct ConnectionStatusDetailSheet: View {
     }
 
     private var dotColor: Color {
-        SentinelSemanticColors.connectionToneColor(presentation.tone)
+        SentinelSemanticColors.connectionToneColor(presentation.tone, isDark: isDark)
     }
 }

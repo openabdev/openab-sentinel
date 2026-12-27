@@ -77,7 +77,7 @@ enum class AppTheme(
 ) {
     DEFAULT(
         storageKey = "default",
-        displayName = "預設",
+        displayName = "經典",
         lightPalette = CanonicalPalette(
             appBackgroundHex = "#F6F8FA",
             surfaceBackgroundHex = "#FFFFFF",
@@ -125,11 +125,11 @@ enum class AppTheme(
             onPrimaryHex = "#FFFFFF",
             titleTextHex = "#0E7A74",
             accentHex = "#F97316",
-            badgeBackgroundHex = "#FFF0E4",
-            badgeBorderHex = "#F6A08C",
-            badgeTextHex = "#C2410C",
+            badgeBackgroundHex = "#E6F3F2",
+            badgeBorderHex = "#A8D5D2",
+            badgeTextHex = "#0B615C",
             textPrimaryHex = "#23272E",
-            textSecondaryHex = "#7A6A5F",
+            textSecondaryHex = "#5C4E44",
             textMutedHex = "#7A6A5F",
             selectedSurfaceHex = "#E6F3F2"
         ),
@@ -142,9 +142,9 @@ enum class AppTheme(
             onPrimaryHex = "#0B201F",
             titleTextHex = "#5DD3CB",
             accentHex = "#FB923C",
-            badgeBackgroundHex = "#3A2416",
-            badgeBorderHex = "#6B3B1C",
-            badgeTextHex = "#FDBA74",
+            badgeBackgroundHex = "#192E2C",
+            badgeBorderHex = "#2D5955",
+            badgeTextHex = "#7FE0D9",
             textPrimaryHex = "#F5ECE3",
             textSecondaryHex = "#B8A89B",
             textMutedHex = "#9A8A7E",
@@ -163,11 +163,11 @@ enum class AppTheme(
             onPrimaryHex = "#FFFFFF",
             titleTextHex = "#1D6A85",
             accentHex = "#F0714A",
-            badgeBackgroundHex = "#FDF0EB",
-            badgeBorderHex = "#F4A988",
-            badgeTextHex = "#B8431F",
+            badgeBackgroundHex = "#E2F0F4",
+            badgeBorderHex = "#A7CBD6",
+            badgeTextHex = "#165268",
             textPrimaryHex = "#22303A",
-            textSecondaryHex = "#6B7F8A",
+            textSecondaryHex = "#4A5E69",
             textMutedHex = "#6B7F8A",
             selectedSurfaceHex = "#E2F0F4"
         ),
@@ -180,9 +180,9 @@ enum class AppTheme(
             onPrimaryHex = "#0A1F28",
             titleTextHex = "#7BC4DD",
             accentHex = "#F58A67",
-            badgeBackgroundHex = "#341F18",
-            badgeBorderHex = "#633728",
-            badgeTextHex = "#FAB59D",
+            badgeBackgroundHex = "#182B34",
+            badgeBorderHex = "#2C5163",
+            badgeTextHex = "#8AD0E8",
             textPrimaryHex = "#E8F0F3",
             textSecondaryHex = "#9FB2BC",
             textMutedHex = "#8196A1",
@@ -201,11 +201,11 @@ enum class AppTheme(
             onPrimaryHex = "#FFFFFF",
             titleTextHex = "#47663F",
             accentHex = "#D97B3F",
-            badgeBackgroundHex = "#FBF1E8",
-            badgeBorderHex = "#E8A598",
-            badgeTextHex = "#9E4E1B",
+            badgeBackgroundHex = "#ECEEE6",
+            badgeBorderHex = "#C6CCBA",
+            badgeTextHex = "#4A5243",
             textPrimaryHex = "#2C3327",
-            textSecondaryHex = "#7A7F6E",
+            textSecondaryHex = "#555C49",
             textMutedHex = "#7A7F6E",
             selectedSurfaceHex = "#E8EFE2"
         ),
@@ -218,9 +218,9 @@ enum class AppTheme(
             onPrimaryHex = "#101F0C",
             titleTextHex = "#A2C996",
             accentHex = "#E5945E",
-            badgeBackgroundHex = "#312217",
-            badgeBorderHex = "#5D3D27",
-            badgeTextHex = "#F2BE96",
+            badgeBackgroundHex = "#252922",
+            badgeBorderHex = "#444B3D",
+            badgeTextHex = "#C5CCB9",
             textPrimaryHex = "#EDF1E7",
             textSecondaryHex = "#ACB2A1",
             textMutedHex = "#8E9583",
@@ -239,11 +239,11 @@ enum class AppTheme(
             onPrimaryHex = "#FFFFFF",
             titleTextHex = "#5E548E",
             accentHex = "#F4845F",
-            badgeBackgroundHex = "#FEF1EC",
-            badgeBorderHex = "#F2A0B5",
-            badgeTextHex = "#B54422",
+            badgeBackgroundHex = "#ECE8F4",
+            badgeBorderHex = "#C6BCE0",
+            badgeTextHex = "#4A3F78",
             textPrimaryHex = "#2E2A38",
-            textSecondaryHex = "#7E7690",
+            textSecondaryHex = "#5A516E",
             textMutedHex = "#7E7690",
             selectedSurfaceHex = "#ECE8F4"
         ),
@@ -256,9 +256,9 @@ enum class AppTheme(
             onPrimaryHex = "#18122E",
             titleTextHex = "#BFB4EB",
             accentHex = "#F79B7C",
-            badgeBackgroundHex = "#35211E",
-            badgeBorderHex = "#663C32",
-            badgeTextHex = "#FAC0AC",
+            badgeBackgroundHex = "#251F35",
+            badgeBorderHex = "#493D6B",
+            badgeTextHex = "#C7BDF0",
             textPrimaryHex = "#F1ECF7",
             textSecondaryHex = "#B5ACC4",
             textMutedHex = "#968DA6",
@@ -277,11 +277,11 @@ enum class AppTheme(
             onPrimaryHex = "#FFFFFF",
             titleTextHex = "#2C4A7C",
             accentHex = "#C8462B",
-            badgeBackgroundHex = "#FBEFE9",
-            badgeBorderHex = "#EFA08A",
-            badgeTextHex = "#9A2F19",
+            badgeBackgroundHex = "#E4ECF6",
+            badgeBorderHex = "#B3C6DF",
+            badgeTextHex = "#233B66",
             textPrimaryHex = "#232A35",
-            textSecondaryHex = "#6E7A8A",
+            textSecondaryHex = "#4D5A6B",
             textMutedHex = "#6E7A8A",
             selectedSurfaceHex = "#E4ECF6"
         ),
@@ -294,9 +294,9 @@ enum class AppTheme(
             onPrimaryHex = "#0C1A33",
             titleTextHex = "#99B8E8",
             accentHex = "#DE664B",
-            badgeBackgroundHex = "#331D19",
-            badgeBorderHex = "#64342B",
-            badgeTextHex = "#F4A997",
+            badgeBackgroundHex = "#1A2638",
+            badgeBorderHex = "#334B6E",
+            badgeTextHex = "#A6C2EE",
             textPrimaryHex = "#ECF1F7",
             textSecondaryHex = "#A3B0C2",
             textMutedHex = "#8391A6",
@@ -359,6 +359,23 @@ object SemanticColors {
         RiskLevel.RED -> if (isDark) "#EF4444" else "#DC2626"
         RiskLevel.ORANGE -> if (isDark) "#F59E0B" else "#D97706"
         RiskLevel.NONE -> if (isDark) "#22C55E" else "#16A34A"
+    }
+
+    /**
+     * Risk label foreground colors aligned with WebView (`placeholder-card.html`
+     * `--red-text` / `--orange-text` / `--green-text`) for >= 4.5:1 contrast.
+     */
+    fun riskTextHex(level: RiskLevel, isDark: Boolean): String = when (level) {
+        RiskLevel.RED -> if (isDark) "#FCA5A5" else "#B91C1C"
+        RiskLevel.ORANGE -> if (isDark) "#FCD34D" else "#B45309"
+        RiskLevel.NONE -> if (isDark) "#86EFAC" else "#166534"
+    }
+
+    fun connectionToneHex(tone: ConnectionIndicatorTone, isDark: Boolean): String = when (tone) {
+        ConnectionIndicatorTone.GREEN -> if (isDark) "#22C55E" else "#15803D"
+        ConnectionIndicatorTone.AMBER -> if (isDark) "#F59E0B" else "#B45309"
+        ConnectionIndicatorTone.RED -> if (isDark) "#EF4444" else "#DC2626"
+        ConnectionIndicatorTone.GREY -> if (isDark) "#9CA3AF" else "#52525B"
     }
 
     fun errorTextHex(isDark: Boolean): String = if (isDark) "#FCA5A5" else "#B91C1C"

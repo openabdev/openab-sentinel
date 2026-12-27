@@ -110,7 +110,7 @@ enum AppTheme: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var displayName: String {
         switch self {
-        case .default: return "預設"
+        case .default: return "經典"
         case .warmSun: return "暖陽"
         case .seaSalt: return "海鹽"
         case .matcha: return "抹茶"
@@ -158,11 +158,11 @@ enum AppTheme: String, CaseIterable, Identifiable, Codable, Sendable {
                 onPrimaryHex: 0xFFFFFF,
                 titleTextHex: 0x0E7A74,
                 accentHex: 0xF97316,
-                badgeBackgroundHex: 0xFFF0E4,
-                badgeBorderHex: 0xF6A08C,
-                badgeTextHex: 0xC2410C,
+                badgeBackgroundHex: 0xE6F3F2,
+                badgeBorderHex: 0xA8D5D2,
+                badgeTextHex: 0x0B615C,
                 textPrimaryHex: 0x23272E,
-                textSecondaryHex: 0x7A6A5F,
+                textSecondaryHex: 0x5C4E44,
                 textMutedHex: 0x7A6A5F,
                 selectedSurfaceHex: 0xE6F3F2
             )
@@ -176,11 +176,11 @@ enum AppTheme: String, CaseIterable, Identifiable, Codable, Sendable {
                 onPrimaryHex: 0xFFFFFF,
                 titleTextHex: 0x1D6A85,
                 accentHex: 0xF0714A,
-                badgeBackgroundHex: 0xFDF0EB,
-                badgeBorderHex: 0xF4A988,
-                badgeTextHex: 0xB8431F,
+                badgeBackgroundHex: 0xE2F0F4,
+                badgeBorderHex: 0xA7CBD6,
+                badgeTextHex: 0x165268,
                 textPrimaryHex: 0x22303A,
-                textSecondaryHex: 0x6B7F8A,
+                textSecondaryHex: 0x4A5E69,
                 textMutedHex: 0x6B7F8A,
                 selectedSurfaceHex: 0xE2F0F4
             )
@@ -194,11 +194,11 @@ enum AppTheme: String, CaseIterable, Identifiable, Codable, Sendable {
                 onPrimaryHex: 0xFFFFFF,
                 titleTextHex: 0x47663F,
                 accentHex: 0xD97B3F,
-                badgeBackgroundHex: 0xFBF1E8,
-                badgeBorderHex: 0xE8A598,
-                badgeTextHex: 0x9E4E1B,
+                badgeBackgroundHex: 0xECEEE6,
+                badgeBorderHex: 0xC6CCBA,
+                badgeTextHex: 0x4A5243,
                 textPrimaryHex: 0x2C3327,
-                textSecondaryHex: 0x7A7F6E,
+                textSecondaryHex: 0x555C49,
                 textMutedHex: 0x7A7F6E,
                 selectedSurfaceHex: 0xE8EFE2
             )
@@ -212,11 +212,11 @@ enum AppTheme: String, CaseIterable, Identifiable, Codable, Sendable {
                 onPrimaryHex: 0xFFFFFF,
                 titleTextHex: 0x5E548E,
                 accentHex: 0xF4845F,
-                badgeBackgroundHex: 0xFEF1EC,
-                badgeBorderHex: 0xF2A0B5,
-                badgeTextHex: 0xB54422,
+                badgeBackgroundHex: 0xECE8F4,
+                badgeBorderHex: 0xC6BCE0,
+                badgeTextHex: 0x4A3F78,
                 textPrimaryHex: 0x2E2A38,
-                textSecondaryHex: 0x7E7690,
+                textSecondaryHex: 0x5A516E,
                 textMutedHex: 0x7E7690,
                 selectedSurfaceHex: 0xECE8F4
             )
@@ -230,11 +230,11 @@ enum AppTheme: String, CaseIterable, Identifiable, Codable, Sendable {
                 onPrimaryHex: 0xFFFFFF,
                 titleTextHex: 0x2C4A7C,
                 accentHex: 0xC8462B,
-                badgeBackgroundHex: 0xFBEFE9,
-                badgeBorderHex: 0xEFA08A,
-                badgeTextHex: 0x9A2F19,
+                badgeBackgroundHex: 0xE4ECF6,
+                badgeBorderHex: 0xB3C6DF,
+                badgeTextHex: 0x233B66,
                 textPrimaryHex: 0x232A35,
-                textSecondaryHex: 0x6E7A8A,
+                textSecondaryHex: 0x4D5A6B,
                 textMutedHex: 0x6E7A8A,
                 selectedSurfaceHex: 0xE4ECF6
             )
@@ -271,9 +271,9 @@ enum AppTheme: String, CaseIterable, Identifiable, Codable, Sendable {
                 onPrimaryHex: 0x0B201F,
                 titleTextHex: 0x5DD3CB,
                 accentHex: 0xFB923C,
-                badgeBackgroundHex: 0x3A2416,
-                badgeBorderHex: 0x6B3B1C,
-                badgeTextHex: 0xFDBA74,
+                badgeBackgroundHex: 0x192E2C,
+                badgeBorderHex: 0x2D5955,
+                badgeTextHex: 0x7FE0D9,
                 textPrimaryHex: 0xF5ECE3,
                 textSecondaryHex: 0xB8A89B,
                 textMutedHex: 0x9A8A7E,
@@ -289,9 +289,9 @@ enum AppTheme: String, CaseIterable, Identifiable, Codable, Sendable {
                 onPrimaryHex: 0x0A1F28,
                 titleTextHex: 0x7BC4DD,
                 accentHex: 0xF58A67,
-                badgeBackgroundHex: 0x341F18,
-                badgeBorderHex: 0x633728,
-                badgeTextHex: 0xFAB59D,
+                badgeBackgroundHex: 0x182B34,
+                badgeBorderHex: 0x2C5163,
+                badgeTextHex: 0x8AD0E8,
                 textPrimaryHex: 0xE8F0F3,
                 textSecondaryHex: 0x9FB2BC,
                 textMutedHex: 0x8196A1,
@@ -307,9 +307,9 @@ enum AppTheme: String, CaseIterable, Identifiable, Codable, Sendable {
                 onPrimaryHex: 0x101F0C,
                 titleTextHex: 0xA2C996,
                 accentHex: 0xE5945E,
-                badgeBackgroundHex: 0x312217,
-                badgeBorderHex: 0x5D3D27,
-                badgeTextHex: 0xF2BE96,
+                badgeBackgroundHex: 0x252922,
+                badgeBorderHex: 0x444B3D,
+                badgeTextHex: 0xC5CCB9,
                 textPrimaryHex: 0xEDF1E7,
                 textSecondaryHex: 0xACB2A1,
                 textMutedHex: 0x8E9583,
@@ -325,9 +325,9 @@ enum AppTheme: String, CaseIterable, Identifiable, Codable, Sendable {
                 onPrimaryHex: 0x18122E,
                 titleTextHex: 0xBFB4EB,
                 accentHex: 0xF79B7C,
-                badgeBackgroundHex: 0x35211E,
-                badgeBorderHex: 0x663C32,
-                badgeTextHex: 0xFAC0AC,
+                badgeBackgroundHex: 0x251F35,
+                badgeBorderHex: 0x493D6B,
+                badgeTextHex: 0xC7BDF0,
                 textPrimaryHex: 0xF1ECF7,
                 textSecondaryHex: 0xB5ACC4,
                 textMutedHex: 0x968DA6,
@@ -343,9 +343,9 @@ enum AppTheme: String, CaseIterable, Identifiable, Codable, Sendable {
                 onPrimaryHex: 0x0C1A33,
                 titleTextHex: 0x99B8E8,
                 accentHex: 0xDE664B,
-                badgeBackgroundHex: 0x331D19,
-                badgeBorderHex: 0x64342B,
-                badgeTextHex: 0xF4A997,
+                badgeBackgroundHex: 0x1A2638,
+                badgeBorderHex: 0x334B6E,
+                badgeTextHex: 0xA6C2EE,
                 textPrimaryHex: 0xECF1F7,
                 textSecondaryHex: 0xA3B0C2,
                 textMutedHex: 0x8391A6,
@@ -418,6 +418,16 @@ enum SentinelSemanticColors {
         }
     }
 
+    /// Risk label foreground colors aligned with WebView (`placeholder-card.html`
+    /// `--red-text` / `--orange-text` / `--green-text`) for >= 4.5:1 contrast.
+    static func riskTextColor(_ risk: GateEvent.RiskLevel, isDark: Bool) -> Color {
+        switch risk {
+        case .red: return Color(hex: isDark ? 0xFCA5A5 : 0xB91C1C)
+        case .orange: return Color(hex: isDark ? 0xFCD34D : 0xB45309)
+        case .none: return Color(hex: isDark ? 0x86EFAC : 0x166534)
+        }
+    }
+
     static func statusErrorText(isDark: Bool) -> Color {
         Color(hex: isDark ? 0xFCA5A5 : 0xB91C1C)
     }
@@ -426,12 +436,12 @@ enum SentinelSemanticColors {
         Color(hex: isDark ? 0xFCD34D : 0xB45309)
     }
 
-    static func connectionToneColor(_ tone: ConnectionIndicatorTone) -> Color {
+    static func connectionToneColor(_ tone: ConnectionIndicatorTone, isDark: Bool = true) -> Color {
         switch tone {
-        case .green: return Color(hex: 0x22C55E)
-        case .amber: return Color(hex: 0xF59E0B)
-        case .red: return Color(hex: 0xEF4444)
-        case .grey: return Color(hex: 0x9CA3AF)
+        case .green: return Color(hex: isDark ? 0x22C55E : 0x15803D)
+        case .amber: return Color(hex: isDark ? 0xF59E0B : 0xB45309)
+        case .red: return Color(hex: isDark ? 0xEF4444 : 0xDC2626)
+        case .grey: return Color(hex: isDark ? 0x9CA3AF : 0x52525B)
         }
     }
 }

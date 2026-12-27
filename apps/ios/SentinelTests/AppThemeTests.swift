@@ -9,7 +9,7 @@ final class AppThemeTests: XCTestCase {
         )
         XCTAssertEqual(
             AppTheme.allCases.map(\.displayName),
-            ["預設", "暖陽", "海鹽", "抹茶", "暮紫", "青花"]
+            ["經典", "暖陽", "海鹽", "抹茶", "暮紫", "青花"]
         )
         XCTAssertEqual(AppTheme.allCases.count, 6)
     }
@@ -221,5 +221,22 @@ final class AppThemeTests: XCTestCase {
             try extractSection(from: iosHtml, startMarker: "function applyPaletteVars(palette) {", endMarker: "\n  }"),
             "JS applyPaletteVars drifted between Android and iOS placeholder-card.html"
         )
+    }
+
+    func testLightModeMutedSecondarySeparationAndConnectionTones() {
+        for theme in AppTheme.allCases {
+            XCTAssertNotEqual(
+                theme.lightPalette.textSecondaryHex,
+                theme.lightPalette.textMutedHex,
+                "\(theme.rawValue).light textSecondary and textMuted must be distinct"
+            )
+        }
+        let lightColors = Set([
+            SentinelSemanticColors.connectionToneColor(.green, isDark: false),
+            SentinelSemanticColors.connectionToneColor(.amber, isDark: false),
+            SentinelSemanticColors.connectionToneColor(.red, isDark: false),
+            SentinelSemanticColors.connectionToneColor(.grey, isDark: false)
+        ])
+        XCTAssertEqual(lightColors.count, 4)
     }
 }
