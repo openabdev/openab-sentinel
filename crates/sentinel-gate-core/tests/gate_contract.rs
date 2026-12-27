@@ -924,6 +924,18 @@ async fn ws_atomic_catchup_no_duplicates_and_revoke_terminates_stream() {
         store.get_event("evt_3", decide_now).unwrap().status,
         EventStatus::Approved
     );
+    // Status transition from Pending -> Approved must be forwarded over WS even though
+    // evt_3.cursor <= last_sent_cursor (so clients clear the pending card).
+    let msg3_decided = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("ws should deliver status transition after decision")
+        .unwrap()
+        .unwrap();
+    let evt3_decided: GateEvent = serde_json::from_str(&msg3_decided.into_text().unwrap()).unwrap();
+    assert_eq!(evt3_decided.id, "evt_3");
+    assert_eq!(evt3_decided.cursor, evt3.cursor);
+    assert_eq!(evt3_decided.status, EventStatus::Approved);
+
     assert!(!store.update_event_display_metadata(
         "evt_3",
         Some("After decision".to_string()),
@@ -961,6 +973,185 @@ async fn ws_atomic_catchup_no_duplicates_and_revoke_terminates_stream() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(!store.is_device_online(DEVICE_ID));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn ws_forwards_all_non_pending_status_transitions_without_cursor_regression() {
+    let store = make_store();
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+    enroll_alice(&store, &key);
+
+    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let url = format!("ws://{addr}/api/v1/events/stream");
+    let (mut ws, _) = connect_async(&url).await.expect("ws connect");
+
+    // Publish 3 pending events: evt_ap (C1), evt_deny (C2), evt_exp (C3).
+    let p_ap = store
+        .publish_event_atomic(
+            sample_event_input("evt_ap", now + Duration::minutes(10), RiskLevel::Orange),
+            now,
+        )
+        .unwrap();
+    let p_deny = store
+        .publish_event_atomic(
+            sample_event_input("evt_deny", now + Duration::minutes(10), RiskLevel::Orange),
+            now,
+        )
+        .unwrap();
+    let p_exp = store
+        .publish_event_atomic(
+            sample_event_input("evt_exp", now + Duration::seconds(30), RiskLevel::Orange),
+            now,
+        )
+        .unwrap();
+    assert!(p_ap.event.cursor < p_deny.event.cursor);
+    assert!(p_deny.event.cursor < p_exp.event.cursor);
+
+    for (expected_id, expected_cursor) in [
+        ("evt_ap", p_ap.event.cursor),
+        ("evt_deny", p_deny.event.cursor),
+        ("evt_exp", p_exp.event.cursor),
+    ] {
+        let msg = ws.next().await.unwrap().unwrap();
+        let evt: GateEvent = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+        assert_eq!(evt.id, expected_id);
+        assert_eq!(evt.cursor, expected_cursor);
+        assert_eq!(evt.status, EventStatus::Pending);
+    }
+
+    // 1. Approved (autopilot resolution) at cursor C1 < last_sent_cursor (C3).
+    assert!(store.resolve_autopilot_event("evt_ap", "已由 autopilot 放行"));
+    let msg_ap_done = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("ws should deliver autopilot approved transition")
+        .unwrap()
+        .unwrap();
+    let val_ap: serde_json::Value =
+        serde_json::from_str(&msg_ap_done.into_text().unwrap()).unwrap();
+    assert_eq!(val_ap["id"], json!("evt_ap"));
+    assert_eq!(val_ap["cursor"], json!(p_ap.event.cursor));
+    assert_eq!(val_ap["status"], json!("approved"));
+
+    // Repeating resolve_autopilot_event is a no-op and must not spam WS.
+    assert!(!store.resolve_autopilot_event("evt_ap", "已由 autopilot 放行"));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(120), ws.next())
+            .await
+            .is_err(),
+        "already-approved event must not re-send over WS"
+    );
+
+    // 2. Denied (owner decision deny) at cursor C2 < last_sent_cursor (C3).
+    let deny_signed_at = format_rfc3339(now);
+    let deny_dec = sign_decision(
+        &key,
+        DEVICE_ID,
+        KEY_ID,
+        "dec_ws_deny",
+        "evt_deny",
+        DecisionKind::Deny,
+        &deny_signed_at,
+        true,
+    );
+    store.submit_decision(&deny_dec, ALICE, now).unwrap();
+    let msg_deny_done = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("ws should deliver denied transition")
+        .unwrap()
+        .unwrap();
+    let val_deny: serde_json::Value =
+        serde_json::from_str(&msg_deny_done.into_text().unwrap()).unwrap();
+    assert_eq!(val_deny["id"], json!("evt_deny"));
+    assert_eq!(val_deny["cursor"], json!(p_deny.event.cursor));
+    assert_eq!(val_deny["status"], json!("denied"));
+
+    // Idempotent replay of decision must not re-send over WS.
+    store.submit_decision(&deny_dec, ALICE, now).unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(120), ws.next())
+            .await
+            .is_err(),
+        "replayed deny decision must not re-send over WS"
+    );
+
+    // 3. Expired (expiry sweep) at cursor C3 == last_sent_cursor (C3).
+    // sample_event_input has payload: None, so purged count is 0, yet the Pending -> Expired
+    // transition must still be broadcast and forwarded over WS.
+    assert_eq!(
+        store.sweep_expired_payloads_at(now + Duration::seconds(60)),
+        0
+    );
+    let msg_exp_done = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("ws should deliver expired transition")
+        .unwrap()
+        .unwrap();
+    let val_exp: serde_json::Value =
+        serde_json::from_str(&msg_exp_done.into_text().unwrap()).unwrap();
+    assert_eq!(val_exp["id"], json!("evt_exp"));
+    assert_eq!(val_exp["cursor"], json!(p_exp.event.cursor));
+    assert_eq!(val_exp["status"], json!("expired"));
+
+    // Subsequent sweep is a no-op and must not re-send over WS.
+    assert_eq!(
+        store.sweep_expired_payloads_at(now + Duration::seconds(90)),
+        0
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(120), ws.next())
+            .await
+            .is_err(),
+        "already-expired event must not re-send over WS"
+    );
+
+    // 4. Cursor monotonicity: new event at C4 > C3 arrives normally after transitions.
+    let p_next = store
+        .publish_event_atomic(
+            sample_event_input("evt_next", now + Duration::minutes(10), RiskLevel::Red),
+            now,
+        )
+        .unwrap();
+    assert!(p_next.event.cursor > p_exp.event.cursor);
+    let msg_next = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("ws should deliver subsequent event")
+        .unwrap()
+        .unwrap();
+    let evt_next: GateEvent = serde_json::from_str(&msg_next.into_text().unwrap()).unwrap();
+    assert_eq!(evt_next.id, "evt_next");
+    assert_eq!(evt_next.cursor, p_next.event.cursor);
+    assert_eq!(evt_next.status, EventStatus::Pending);
+
+    // 5. Reconnect with ?since=C3 only replays C4 (does not resurrect C1/C2/C3).
+    let replay_url = format!(
+        "ws://{addr}/api/v1/events/stream?since={}",
+        p_exp.event.cursor
+    );
+    let (mut ws_replay, _) = connect_async(&replay_url).await.expect("ws replay connect");
+    let replay_msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws_replay.next())
+        .await
+        .expect("replay should deliver evt_next")
+        .unwrap()
+        .unwrap();
+    let replay_evt: GateEvent = serde_json::from_str(&replay_msg.into_text().unwrap()).unwrap();
+    assert_eq!(replay_evt.id, "evt_next");
+    assert_eq!(replay_evt.cursor, p_next.event.cursor);
+    assert_eq!(replay_evt.status, EventStatus::Pending);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(120), ws_replay.next())
+            .await
+            .is_err(),
+        "replay must not send extra frames or resurrect decided cards"
+    );
 
     server.abort();
 }

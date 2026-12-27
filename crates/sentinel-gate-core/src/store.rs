@@ -3766,7 +3766,9 @@ impl GateStore {
     fn sweep_expired_payloads_locked(inner: &RwLock<StoreInner>, now: OffsetDateTime) -> usize {
         let mut guard = inner.write().expect("store lock poisoned");
         let mut purged = 0usize;
+        let mut transitioned = Vec::new();
         for event in guard.events.values_mut() {
+            let was_pending = event.status == EventStatus::Pending;
             let had_payload = event.payload.is_some();
             Self::refresh_expiry(event, now);
             if event.status == EventStatus::Expired && event.payload.is_some() {
@@ -3775,6 +3777,12 @@ impl GateStore {
             if had_payload && event.status == EventStatus::Expired && event.payload.is_none() {
                 purged += 1;
             }
+            if was_pending && event.status == EventStatus::Expired {
+                transitioned.push(event.clone());
+            }
+        }
+        for event in transitioned {
+            let _ = guard.tx.send(event);
         }
         purged
     }
