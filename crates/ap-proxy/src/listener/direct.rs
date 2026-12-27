@@ -3205,4 +3205,117 @@ node_id = "nExampleNode123"
             "user-matched peer must not emit tag_node_matched: {lines}"
         );
     }
+
+    #[tokio::test]
+    async fn require_tag_nodes_takes_precedence_over_overlapping_require_tags_at_runtime() {
+        // Bypass config validation by injecting the overlapping tag into the loaded `Config`
+        // directly, exercising the `bound_tags` / `effective_tags` runtime filter.
+        let up = start_upstream().await;
+        let s = Scratch::new("direct-tag-nodes-overlap");
+        let key = caller_key();
+        let text = format!(
+            r#"version = 1
+[listen]
+proxy = "127.0.0.1:8443"
+[passthrough]
+public_authority = "gate.example.test"
+body_read_secs = 1
+[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.1:8444"
+cert_dir = "/tmp/direct-bind-test-certs"
+whois_mode = "enforce"
+require_users = []
+require_tags = ["tag:example-bot"]
+[[identity]]
+name = "example-caller"
+caller_key_sha256 = "{}"
+[[route]]
+name = "api"
+host = "{HOST}"
+port = {}
+mode = "passthrough"
+[[grant]]
+identity = "example-caller"
+route = "api"
+methods = ["GET"]
+paths = ["/api/"]
+"#,
+            sha256_hex(&key),
+            up.addr.port()
+        );
+        let path = s.path().join("policy.toml");
+        std::fs::write(&path, &text).unwrap();
+        let mut cfg = ap_core::config::load(&text).unwrap();
+        cfg.direct_bind
+            .as_mut()
+            .unwrap()
+            .require_tag_nodes
+            .push(ap_core::config::TagNodeBinding {
+                tag: "TAG:Example-Bot".to_string(),
+                node_id: "nExampleNode123".to_string(),
+                ip: None,
+            });
+        let (sink, audit) = buffer_sink();
+        let app = PtApp::new(path, cfg, &text, sink, client_for(&up));
+
+        // 1. Right tag + wrong node MUST be denied pre-TLS even with overlapping require_tags.
+        let wrong_node_whois = mock_whois(
+            Ok(whois_json(
+                "impostor-bot",
+                "nOtherNode999",
+                None,
+                &["tag:example-bot"],
+            )),
+            Duration::ZERO,
+        );
+        let denied_resp = send_direct_get(
+            Arc::clone(&app),
+            wrong_node_whois,
+            "100.64.0.42:55128".parse().unwrap(),
+            &key,
+        )
+        .await;
+        assert_eq!(
+            denied_resp, "",
+            "overlapping require_tags must not allow right tag + wrong node"
+        );
+        let lines = String::from_utf8(audit.lock().unwrap().clone()).unwrap();
+        assert!(
+            lines.lines().any(|l| l.contains("\"decision\":\"deny\"")),
+            "expected deny audit for wrong node, got:\n{lines}"
+        );
+
+        // 2. Control case: right tag + right node MUST be allowed via require_tag_nodes.
+        let right_node_whois = mock_whois(
+            Ok(whois_json(
+                "example-bot",
+                "nExampleNode123",
+                None,
+                &["tag:example-bot"],
+            )),
+            Duration::ZERO,
+        );
+        let allowed_resp = send_direct_get(
+            app,
+            right_node_whois,
+            "100.64.0.42:55129".parse().unwrap(),
+            &key,
+        )
+        .await;
+        assert!(
+            allowed_resp.starts_with("HTTP/1.1 200"),
+            "control case (right tag + right node) must be allowed: {allowed_resp}"
+        );
+        let lines = String::from_utf8(audit.lock().unwrap().clone()).unwrap();
+        assert!(
+            lines.lines().any(|l| {
+                l.contains("\"code\":\"tag_node_matched\"")
+                    && l.contains("\"decision\":\"allow\"")
+                    && l.contains("\"node_id\":\"nExampleNode123\"")
+            }),
+            "expected tag_node_matched audit for control case, got:\n{lines}"
+        );
+    }
 }

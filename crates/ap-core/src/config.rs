@@ -433,10 +433,6 @@ fn default_tls_handshake_secs() -> u64 {
     5
 }
 
-/// Optional tailnet direct-bind TLS listener configuration (passthrough profile only).
-///
-/// When `enabled = false` (the default), the table is completely inert: all other fields may be
-/// omitted and validation short-circuits immediately. When `enabled = true`, `mode`, `listen`,
 /// Dual-condition allowlist binding for a tagged tailnet peer on `[direct_bind]`.
 ///
 /// A peer matches only when its WhoIs tags contain `tag`, its `Node.StableID` equals `node_id`,
@@ -453,6 +449,10 @@ pub struct TagNodeBinding {
     pub ip: Option<std::net::Ipv4Addr>,
 }
 
+/// Optional tailnet direct-bind TLS listener configuration (passthrough profile only).
+///
+/// When `enabled = false` (the default), the table is completely inert: all other fields may be
+/// omitted and validation short-circuits immediately. When `enabled = true`, `mode`, `listen`,
 /// `cert_dir`, and `whois_mode = "enforce"` are all required explicitly (no implicit default for
 /// `mode` to avoid accidentally cutting loopback over to health-only).
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
