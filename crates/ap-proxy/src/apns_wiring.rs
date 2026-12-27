@@ -510,6 +510,7 @@ fn emit_enforce_reject(
         return;
     }
     let line = serde_json::json!({
+        "timestamp": format_rfc3339(OffsetDateTime::now_utc()),
         "event": "apns_enforce_reject",
         "decision": "deny",
         "code": "untrusted_peer",
@@ -4340,6 +4341,10 @@ paths = ["/api/"]
             .iter()
             .map(|line| {
                 let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                let ts = v["timestamp"]
+                    .as_str()
+                    .expect("apns_enforce_reject must include RFC3339 timestamp string");
+                super::parse_rfc3339(ts).expect("timestamp must be valid RFC3339");
                 assert_eq!(v["event"], "apns_enforce_reject");
                 assert_eq!(v["decision"], "deny");
                 assert_eq!(v["code"], "untrusted_peer");
