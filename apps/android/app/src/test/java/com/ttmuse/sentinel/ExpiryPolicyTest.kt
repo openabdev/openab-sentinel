@@ -1,5 +1,6 @@
 package com.ttmuse.sentinel
 
+import com.ttmuse.sentinel.model.DecisionKind
 import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
@@ -423,5 +424,123 @@ class ExpiryPolicyTest {
         assertTrue(regressed)
         assertTrue("Grey card must win; event must not resurrect into currentEvents", state.currentEvents.isEmpty())
         assertEquals(listOf("evt-dup"), state.retainedExpiredEvents.map { it.id })
+    }
+
+    @Test
+    fun detailOpenThenExpiredBlocksApproveAndDenyWithZeroSigningOrNetwork() {
+        val endpoint = "https://gate.example.com"
+        val t0 = Instant.parse("2026-12-26T12:00:00Z").toEpochMilli()
+        val tAfterExpiry = Instant.parse("2026-12-26T12:05:00Z").toEpochMilli()
+        val state = LiveFeedState()
+        val epoch = state.resetFor(endpoint)
+
+        // User opens detail view and holds a copy created before expiry.
+        val detailCopy = makeEvent("evt-detail-exp", "2026-12-26T12:02:00Z", cursor = 1L, risk = RiskLevel.RED)
+        state.mergeIfActive(endpoint, epoch, isDemoMode = false, incoming = listOf(detailCopy), nowEpochMs = t0)
+        assertEquals(listOf("evt-detail-exp"), state.currentEvents.map { it.id })
+
+        // Event expires while detail view remains open with the stale copy.
+        val pruned = state.pruneExpired(tAfterExpiry)
+        assertEquals(listOf("evt-detail-exp"), pruned.map { it.id })
+        assertTrue(state.currentEvents.isEmpty())
+        assertTrue(state.isKnownExpired(detailCopy.id))
+
+        var signCalls = 0
+        var networkSubmitCalls = 0
+        val discardResults = mutableListOf<ExpiryPolicy.DecisionDispatchResult>()
+
+        fun tapDetailDecision(decision: DecisionKind) {
+            val result = ExpiryPolicy.checkAuthoritativePending(
+                eventId = detailCopy.id,
+                pendingEvents = state.currentEvents,
+                isKnownExpired = state.isKnownExpired(detailCopy.id),
+                nowEpochMs = tAfterExpiry
+            )
+            discardResults.add(result)
+            if (result == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED) {
+                state.discardExpiredEvent(detailCopy.id, fallbackEvent = detailCopy, nowEpochMs = tAfterExpiry)
+                return
+            }
+            signCalls += 1
+            networkSubmitCalls += 1
+            check(decision == DecisionKind.APPROVE || decision == DecisionKind.DENY)
+        }
+
+        tapDetailDecision(DecisionKind.APPROVE) // ✓
+        tapDetailDecision(DecisionKind.DENY)    // ✗
+
+        assertEquals(
+            listOf(
+                ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED,
+                ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED
+            ),
+            discardResults
+        )
+        assertEquals("Expired detail copy must never trigger signing", 0, signCalls)
+        assertEquals("Expired detail copy must never mutate over network", 0, networkSubmitCalls)
+        assertTrue(state.currentEvents.isEmpty())
+        assertEquals(listOf("evt-detail-exp"), state.retainedExpiredEvents.map { it.id })
+        assertEquals(EventStatus.EXPIRED, state.retainedExpiredEvents.first().status)
+        assertEquals("此請求已過期", ExpiryPolicy.MESSAGE_EXPIRED)
+    }
+
+    @Test
+    fun detailOpenThenSnapshotOmittedBlocksApproveAndDenyWithZeroSigningOrNetwork() {
+        val endpoint = "https://gate.example.com"
+        val nowMs = Instant.parse("2026-12-26T12:00:00Z").toEpochMilli()
+        val state = LiveFeedState()
+        val epoch = state.resetFor(endpoint)
+
+        // User opens detail view and holds an unexpired stale copy.
+        val detailCopy = makeEvent("evt-detail-omitted", "2026-12-26T12:30:00Z", cursor = 1L, risk = RiskLevel.RED)
+        state.mergeIfActive(endpoint, epoch, isDemoMode = false, incoming = listOf(detailCopy), nowEpochMs = nowMs)
+        assertEquals(listOf("evt-detail-omitted"), state.currentEvents.map { it.id })
+
+        // Authoritative empty status=pending snapshot omits the event while detail holds stale copy.
+        state.reconcileSnapshotIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = emptyList(),
+            nowEpochMs = nowMs
+        )
+        assertTrue(state.currentEvents.isEmpty())
+
+        var signCalls = 0
+        var networkSubmitCalls = 0
+        val discardResults = mutableListOf<ExpiryPolicy.DecisionDispatchResult>()
+
+        fun tapDetailDecision(decision: DecisionKind) {
+            val result = ExpiryPolicy.checkAuthoritativePending(
+                eventId = detailCopy.id,
+                pendingEvents = state.currentEvents,
+                isKnownExpired = state.isKnownExpired(detailCopy.id),
+                nowEpochMs = nowMs
+            )
+            discardResults.add(result)
+            if (result == ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED) {
+                state.discardExpiredEvent(detailCopy.id, fallbackEvent = detailCopy, nowEpochMs = nowMs)
+                return
+            }
+            signCalls += 1
+            networkSubmitCalls += 1
+            check(decision == DecisionKind.APPROVE || decision == DecisionKind.DENY)
+        }
+
+        tapDetailDecision(DecisionKind.APPROVE) // ✓
+        tapDetailDecision(DecisionKind.DENY)    // ✗
+
+        assertEquals(
+            listOf(
+                ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED,
+                ExpiryPolicy.DecisionDispatchResult.LOCAL_DISCARD_EXPIRED
+            ),
+            discardResults
+        )
+        assertEquals("Snapshot-omitted detail copy must never trigger signing", 0, signCalls)
+        assertEquals("Snapshot-omitted detail copy must never mutate over network", 0, networkSubmitCalls)
+        assertTrue(state.currentEvents.isEmpty())
+        assertTrue(state.isKnownExpired(detailCopy.id))
+        assertEquals("此請求已過期", ExpiryPolicy.MESSAGE_EXPIRED)
     }
 }
