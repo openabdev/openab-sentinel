@@ -619,5 +619,49 @@ final class HoldExpiryTests: XCTestCase {
         let expiredFnBody = String(html[expiredFnRange.lowerBound..<renderFnRange.lowerBound])
         XCTAssertFalse(expiredFnBody.contains("sendSignDecision"))
         XCTAssertTrue(expiredFnBody.contains("sendDismissExpired(eventId)"))
+        XCTAssertTrue(expiredFnBody.contains("if (isDiscarding) return;"))
+        // Dead non-AbortController fallback branch removed so window listeners cannot leak.
+        XCTAssertFalse(html.contains("attachExpiredSwipeHandlers(expiredCard, null)"))
+    }
+
+    func testDismissExpiredPrePruneRaceAtomicallyExpiresAndPreventsResurrection() {
+        let endpoint = "https://gate.example.com"
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let tAfterExpiry = t0.addingTimeInterval(120)
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialCursor: 0)
+
+        // Event is still in currentEvents when expiry < now (pruneExpired has not run yet).
+        let expiringSoon = makeEvent(id: "evt-pre-prune-race", expiry: t0.addingTimeInterval(60), cursor: 1)
+        feed.mergeEventsIfActive(endpoint: endpoint, epoch: 1, isDemoMode: false, incoming: [expiringSoon], now: t0)
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-pre-prune-race"])
+        XCTAssertTrue(feed.retainedExpiredCards.isEmpty)
+
+        // Atomic expire-then-dismiss removes it from currentEvents and writes both tombstones.
+        XCTAssertTrue(feed.dismissRetainedExpired(eventId: expiringSoon.id, now: tAfterExpiry))
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+        XCTAssertTrue(feed.retainedExpiredCards.isEmpty)
+        XCTAssertTrue(feed.isKnownExpired(eventId: expiringSoon.id))
+
+        // Repeat dismiss is idempotent and returns false.
+        XCTAssertFalse(feed.dismissRetainedExpired(eventId: expiringSoon.id, now: tAfterExpiry))
+
+        // Neither live WS merge nor snapshot refresh may resurrect it.
+        let revived = makeEvent(id: "evt-pre-prune-race", expiry: tAfterExpiry.addingTimeInterval(600), cursor: 10, status: .pending)
+        feed.mergeEventsIfActive(endpoint: endpoint, epoch: 1, isDemoMode: false, incoming: [revived], now: tAfterExpiry)
+        feed.reconcileSnapshotIfActive(endpoint: endpoint, epoch: 1, isDemoMode: false, snapshot: [revived], previousCursor: 10, now: tAfterExpiry)
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+        XCTAssertTrue(feed.retainedExpiredCards.isEmpty)
+
+        // Demo mode AppState pre-prune race also removes expired pending event without decision history.
+        let state = makeTestAppState(now: tAfterExpiry)
+        state.enterDemoMode()
+        state.events = [expiringSoon]
+        let revBefore = state.cardRenderRevision
+        XCTAssertTrue(state.dismissRetainedExpired(eventId: expiringSoon.id))
+        XCTAssertTrue(state.events.isEmpty)
+        XCTAssertTrue(state.retainedExpiredCards.isEmpty)
+        XCTAssertGreaterThan(state.cardRenderRevision, revBefore)
+        XCTAssertTrue(state.decisionHistory.isEmpty)
     }
 }

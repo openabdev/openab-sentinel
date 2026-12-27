@@ -1056,6 +1056,7 @@
     let isDragging = false;
     let axisLocked = null;
     let activePointerId = null;
+    let isDiscarding = false;
 
     function resetVisuals() {
       cardEl.classList.remove('dragging');
@@ -1066,6 +1067,8 @@
     }
 
     function discardCard(direction) {
+      if (isDiscarding) return;
+      isDiscarding = true;
       cardEl.classList.remove('dragging');
       const offset = direction === 'right' ? '125%' : '-125%';
       const angle = direction === 'right' ? '14deg' : '-14deg';
@@ -1080,6 +1083,7 @@
     }
 
     function onStart(x, y, target, pointerId) {
+      if (isDiscarding) return;
       if (target && target.closest('button')) return;
       startX = x;
       startY = y;
@@ -1205,12 +1209,10 @@
     attachActionHandlers(container);
     attachSwipeHandlers(topCard);
     const expiredCards = container.querySelectorAll('.card.is-expired[data-event-id]');
-    if (expiredCards.length && typeof AbortController === 'function') {
+    if (expiredCards.length) {
       expiredSwipeAbortController = new AbortController();
       const signal = expiredSwipeAbortController.signal;
       expiredCards.forEach((expiredCard) => attachExpiredSwipeHandlers(expiredCard, signal));
-    } else {
-      expiredCards.forEach((expiredCard) => attachExpiredSwipeHandlers(expiredCard, null));
     }
   }
 
