@@ -50,11 +50,13 @@ pub use store::{
 };
 pub use types::{
     AuditRecord, AutopilotGrantScope, AutopilotMode, AutopilotStatusResponse, DecisionKind,
-    DecisionOutcome, DecodedPayload, DeviceProfile, EventStatus, GateEvent, PairingCompleteRequest,
-    PairingOptionsRequest, PairingOptionsResponse, PasskeyAuthCompleteRequest,
-    PasskeyAuthOptionsRequest, PasskeyAuthOptionsResponse, PasskeyCredentialRecord,
-    PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsRequest, PasskeyRegisterOptionsResponse,
-    PasskeySessionResponse, PayloadField, PublishEventInput, RevokeDeviceResponse, RiskLevel,
-    ScanSummary, SignedAutopilotToggleRequest, SignedDecisionRequest, UpdateApnsRequest,
-    UpdateFcmRequest, WellKnownConfig,
+    DecisionOutcome, DecodedPayload, DeviceProfile, DisplayLocale, EventStatus, GateEvent,
+    PairingCompleteRequest, PairingOptionsRequest, PairingOptionsResponse,
+    PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest, PasskeyAuthOptionsResponse,
+    PasskeyCredentialRecord, PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsRequest,
+    PasskeyRegisterOptionsResponse, PasskeySessionResponse, PayloadField, PublishEventInput,
+    RevokeDeviceResponse, RiskLevel, ScanSummary, SignedAutopilotToggleRequest,
+    SignedDecisionRequest, UpdateApnsRequest, UpdateFcmRequest, UpdateLocaleRequest,
+    WellKnownConfig, ALLOWED_DISPLAY_LOCALES, DEFAULT_DISPLAY_LOCALE, MISSING_REASON_EN,
+    MISSING_REASON_ZH_HANT,
 };

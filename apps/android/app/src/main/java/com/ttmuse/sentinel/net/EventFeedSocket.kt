@@ -49,6 +49,7 @@ class EventFeedSocket(
     private val reconnectDelayMillis: (attempt: Int) -> Long = ::defaultReconnectDelayMillis,
     private val maxReconnectAttempts: Int = DEFAULT_MAX_RECONNECT_ATTEMPTS,
     private val onReconnectExhausted: () -> Unit = {},
+    private val locale: String? = null,
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
 ) {
     companion object {
@@ -182,7 +183,7 @@ class EventFeedSocket(
         val gen = ++socketGeneration
         previous?.cancel()
 
-        val wsUrl = UrlNormalizer.buildEventsStreamUrl(baseUrl, lastCursor)
+        val wsUrl = UrlNormalizer.buildEventsStreamUrl(baseUrl, lastCursor, locale)
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val shouldResync: Boolean

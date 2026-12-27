@@ -105,6 +105,7 @@ fn enroll_alice(store: &GateStore, key: &TestDeviceKey, initial_token: Option<&s
         apns_token: initial_token.map(str::to_string),
         apns_environment: initial_token.map(|_| "production".to_string()),
         fcm_token: None,
+        locale: None,
         simulated: false,
     };
     store.enroll_device(&req, ALICE, now).unwrap();
@@ -129,6 +130,7 @@ fn sample_event(id: &str, now: OffsetDateTime) -> PublishEventInput {
         raw_action: None,
         github_login: None,
         payload: None,
+        action_en: None,
     }
 }
 
@@ -797,6 +799,7 @@ fn enroll_device_validates_and_normalizes_apns_fields() {
             apns_token: apns_token.map(str::to_string),
             apns_environment: apns_environment.map(str::to_string),
             fcm_token: None,
+            locale: None,
             simulated: false,
         }
     };
@@ -849,6 +852,7 @@ async fn env_mismatch_and_unset_env_skip_without_invalidating_token() {
                 apns_token: Some(TOKEN_A.to_string()),
                 apns_environment: Some("sandbox".to_string()),
                 fcm_token: None,
+                locale: None,
                 simulated: false,
             },
             ALICE,
@@ -918,6 +922,7 @@ async fn env_mismatch_and_unset_env_skip_without_invalidating_token() {
                 apns_token: Some(TOKEN_B.to_string()),
                 apns_environment: None,
                 fcm_token: None,
+                locale: None,
                 simulated: false,
             },
             ALICE,

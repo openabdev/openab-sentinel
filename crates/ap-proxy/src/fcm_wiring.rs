@@ -121,6 +121,7 @@ mod tests {
             raw_action: None,
             github_login: None,
             payload: None,
+            action_en: None,
         }
     }
 

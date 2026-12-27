@@ -1087,6 +1087,47 @@ impl ApnsDaemonState {
         hold_ttl: Duration,
         now: OffsetDateTime,
     ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
+        self.publish_hold_event_with_risk_payload_and_action_en(
+            event_id,
+            hold_id,
+            caller,
+            target,
+            action,
+            None,
+            title,
+            payload_ref,
+            reason,
+            risk,
+            visibility,
+            raw_action,
+            github_login,
+            payload,
+            hold_ttl,
+            now,
+        )
+    }
+
+    /// Publishes a hold event with an optional server-rendered English action headline (`#311`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_hold_event_with_risk_payload_and_action_en(
+        &self,
+        event_id: String,
+        hold_id: String,
+        caller: String,
+        target: String,
+        action: String,
+        action_en: Option<String>,
+        title: String,
+        payload_ref: String,
+        reason: String,
+        risk: RiskLevel,
+        visibility: Option<String>,
+        raw_action: Option<String>,
+        github_login: Option<String>,
+        payload: Option<libnearpush::DecodedPayload>,
+        hold_ttl: Duration,
+        now: OffsetDateTime,
+    ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
         let ttl = time::Duration::try_from(hold_ttl).unwrap_or(time::Duration::MAX);
         let input = PublishEventInput {
             id: event_id.clone(),
@@ -1106,6 +1147,7 @@ impl ApnsDaemonState {
             raw_action,
             github_login,
             payload,
+            action_en,
         };
         // Register before publishing so a decision arriving immediately after
         // `publish_event_atomic` commits cannot hit `UnknownEvent` (issue #171).
@@ -1535,6 +1577,7 @@ mod tests {
             apns_token: Some(TOKEN_A.to_string()),
             apns_environment: Some(env.to_string()),
             fcm_token: None,
+            locale: None,
             simulated: false,
         };
         store.enroll_device(&req, ALICE, now).unwrap();
@@ -1559,6 +1602,7 @@ mod tests {
             raw_action: None,
             github_login: None,
             payload: None,
+            action_en: None,
         }
     }
 
@@ -2026,6 +2070,7 @@ paths = ["/"]
             apns_token: None,
             apns_environment: None,
             fcm_token: None,
+            locale: None,
             simulated: false,
         };
         store.enroll_device(&req, ALICE, now).unwrap();

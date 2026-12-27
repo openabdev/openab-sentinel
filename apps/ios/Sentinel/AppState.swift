@@ -1514,6 +1514,7 @@ final class AppState: ObservableObject {
             baseUrl: trimmedEndpoint,
             bearerToken: bearerToken,
             initialCursor: liveFeedState.highestCursor,
+            locale: appLanguage.rawValue,
             onEvent: { _ in },
             onEventWithGeneration: { [weak self] event, socketGen in
                 Task { @MainActor [weak self] in
@@ -1664,7 +1665,8 @@ final class AppState: ObservableObject {
         do {
             let fetched = try await gateClient.fetchPendingEvents(
                 endpointRaw: trimmedEndpoint,
-                bearerToken: bearerToken
+                bearerToken: bearerToken,
+                locale: appLanguage.rawValue
             )
             guard profileGeneration == capturedGeneration else { return .noData }
             let previousIds = Set(events.map(\.id))

@@ -131,6 +131,7 @@ fn sample_event_input(id: &str, expiry: OffsetDateTime, risk: RiskLevel) -> Publ
         raw_action: None,
         github_login: None,
         payload: None,
+        action_en: None,
     }
 }
 
@@ -164,6 +165,7 @@ fn build_pairing_req(
         ),
         apns_environment: Some("production".to_string()),
         fcm_token: None,
+        locale: None,
         simulated: false,
     }
 }
@@ -1356,6 +1358,7 @@ async fn autopilot_status_and_signed_toggle_contract() {
                 apns_token: None,
                 apns_environment: None,
                 fcm_token: None,
+                locale: None,
                 simulated: false,
             })
             .unwrap(),

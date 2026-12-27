@@ -72,6 +72,7 @@ fn enroll_device(store: &GateStore, peer: &str, device_id: &str, key_id: &str) -
         apns_token: None,
         apns_environment: None,
         fcm_token: None,
+        locale: None,
         simulated: false,
     };
     store.enroll_device(&req, peer, now).unwrap();
@@ -351,6 +352,7 @@ async fn passkey_register_auth_and_feed_session_lifecycle() {
                 raw_action: None,
                 github_login: None,
                 payload: None,
+                action_en: None,
             },
             OffsetDateTime::now_utc(),
         )
@@ -658,6 +660,7 @@ async fn passkey_session_cannot_cross_device_or_sign_decision() {
                 raw_action: None,
                 github_login: None,
                 payload: None,
+                action_en: None,
             },
             now,
         )

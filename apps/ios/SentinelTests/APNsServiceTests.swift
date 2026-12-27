@@ -145,7 +145,7 @@ private final class SpyGateClient: GateDiscoveryAndDecisionClientProtocol {
         throw PairingError.invalidEndpoint(endpointRaw)
     }
 
-    func fetchPendingEvents(endpointRaw: String, bearerToken: String?) async throws -> [GateEvent] {
+    func fetchPendingEvents(endpointRaw: String, bearerToken: String?, locale: String? = nil) async throws -> [GateEvent] {
         fetchCalls.append((endpointRaw, bearerToken))
         return try pendingEventsResult.get()
     }

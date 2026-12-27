@@ -63,7 +63,7 @@ private final class StubGateClient: GateDiscoveryAndDecisionClientProtocol {
 
     var onFetchPending: (() async -> [GateEvent])?
 
-    func fetchPendingEvents(endpointRaw: String, bearerToken: String?) async throws -> [GateEvent] {
+    func fetchPendingEvents(endpointRaw: String, bearerToken: String?, locale: String? = nil) async throws -> [GateEvent] {
         lastBearerToken = bearerToken
         if let onFetchPending {
             return await onFetchPending()
@@ -241,6 +241,14 @@ final class WebSocketParityTests: XCTestCase {
         )
         XCTAssertEqual(withoutToken.url?.query, "since=0")
         XCTAssertNil(withoutToken.value(forHTTPHeaderField: "Authorization"))
+
+        let withLocale = try EventFeedSocket.buildStreamRequest(
+            baseUrl: "https://gate.example.com",
+            since: 7,
+            bearerToken: nil,
+            locale: "en"
+        )
+        XCTAssertEqual(withLocale.url?.query, "since=7&locale=en")
     }
 
     func testSocketCursorAdvancesOnlyAfterUpdateCursorAndResyncsOnReconnect() {

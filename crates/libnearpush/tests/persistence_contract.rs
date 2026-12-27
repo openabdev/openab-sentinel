@@ -126,6 +126,7 @@ fn enroll(store: &GateStore, key: &TestKey, params: EnrollParams<'_>, now: Offse
         apns_environment: params.apns_env.map(str::to_string),
         fcm_token: params.fcm_token.map(str::to_string),
         passkey_credential_id: None,
+        locale: None,
         simulated: false,
     };
     store
@@ -152,6 +153,7 @@ fn sample_event(id: &str, now: OffsetDateTime) -> PublishEventInput {
         raw_action: None,
         github_login: None,
         payload: None,
+        action_en: None,
     }
 }
 
@@ -419,6 +421,7 @@ fn revoked_device_clears_tokens_and_stays_revoked_across_restart() {
         apns_environment: None,
         fcm_token: None,
         passkey_credential_id: None,
+        locale: None,
         simulated: false,
     };
     let enroll_err = reopened
@@ -669,6 +672,7 @@ fn pairing_with_dangling_passkey_credential_id_reopens_and_scrubs_with_audit() {
             apns_environment: Some("production".to_string()),
             fcm_token: Some(FCM_TOKEN_A.to_string()),
             passkey_credential_id: Some("cred_not_registered_yet".to_string()),
+            locale: None,
             simulated: false,
         };
         store

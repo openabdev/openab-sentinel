@@ -787,6 +787,7 @@ pub(crate) fn is_gate_route(method: &Method, path: &str) -> bool {
             .and_then(|rest| {
                 rest.strip_suffix("/apns")
                     .or_else(|| rest.strip_suffix("/fcm"))
+                    .or_else(|| rest.strip_suffix("/locale"))
             })
             .is_some_and(|device_id| !device_id.contains('/') && is_safe_gate_segment(device_id)),
         (&Method::DELETE, p) => p.strip_prefix("/api/v1/devices/").is_some_and(|rest| {
@@ -1981,6 +1982,7 @@ decision = "hold"
             (Method::DELETE, "/api/v1/devices/dev-1/apns"),
             (Method::PATCH, "/api/v1/devices/dev-1_a.b/fcm"),
             (Method::DELETE, "/api/v1/devices/dev-1/fcm"),
+            (Method::PATCH, "/api/v1/devices/dev-1_a.b/locale"),
             (Method::DELETE, "/api/v1/devices/dev-1"),
             (Method::GET, "/api/v1/events/stream"),
             (Method::GET, "/api/v1/events"),
@@ -2253,6 +2255,7 @@ decision = "hold"
                     apns_token: None,
                     apns_environment: None,
                     fcm_token: None,
+                    locale: None,
                     simulated: false,
                 },
                 "alice@example.com",
@@ -2415,6 +2418,7 @@ decision = "hold"
                     apns_token: None,
                     apns_environment: None,
                     fcm_token: None,
+                    locale: None,
                     simulated: false,
                 },
                 "alice@example.com",

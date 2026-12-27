@@ -180,13 +180,23 @@ fn announce(
     }
     if let Some(ref apns) = app.apns {
         let now = time::OffsetDateTime::now_utc();
-        let display = crate::card_display::map_card_display(
+        let display = crate::card_display::map_card_display_localized(
             &req.method,
             &req.path,
             Some(&req.body),
             &req.upstream.host,
             None,
             None,
+            libnearpush::DisplayLocale::ZhHant,
+        );
+        let display_en = crate::card_display::build_card_display_localized(
+            &req.method,
+            &req.path,
+            Some(&req.body),
+            &req.upstream.host,
+            None,
+            None,
+            libnearpush::DisplayLocale::En,
         );
         let (reason_present, reason_text) = match ctx.caller_reason.clone() {
             Some(r) => (true, r),
@@ -209,12 +219,13 @@ fn announce(
         } else {
             None
         };
-        if let Err(err) = apns.publish_hold_event_with_risk_and_payload(
+        if let Err(err) = apns.publish_hold_event_with_risk_payload_and_action_en(
             held.id.clone(),
             held.id.clone(),
             caller,
             display.target,
             display.action,
+            Some(display_en.action),
             display.title,
             held.digest.clone(),
             reason_text,

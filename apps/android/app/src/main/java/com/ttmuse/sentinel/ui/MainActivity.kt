@@ -223,7 +223,12 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         resyncJob = scope.launch(Dispatchers.IO) {
             runCatching {
                 sessionRouter.activeGateClient()
-                    .listEventsSnapshot(profile.endpoint, since = null, status = EventStatus.PENDING)
+                    .listEventsSnapshot(
+                        profile.endpoint,
+                        since = null,
+                        status = EventStatus.PENDING,
+                        locale = store.appLanguage.wireValue
+                    )
             }.onSuccess { snap ->
                 withContext(Dispatchers.Main) {
                     reconcileSnapshot(
@@ -554,7 +559,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 val caughtUp = activeGate.listEventsSnapshot(
                     endpointRaw = profile.endpoint,
                     since = null,
-                    status = EventStatus.PENDING
+                    status = EventStatus.PENDING,
+                    locale = store.appLanguage.wireValue
                 )
                 withContext(Dispatchers.Main) {
                     reconcileSnapshot(
@@ -595,6 +601,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             feedTransport = activeFeed,
             baseUrl = profile.endpoint,
             initialCursor = profile.lastCursor,
+            locale = store.appLanguage.wireValue,
             onEvent = { evt ->
                 runOnUiThread { mergeEvents(listOf(evt), profile.endpoint, sessionEpoch) }
             },
@@ -604,7 +611,12 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 resyncJob = scope.launch(Dispatchers.IO) {
                     runCatching {
                         sessionRouter.activeGateClient()
-                            .listEventsSnapshot(profile.endpoint, since = null, status = EventStatus.PENDING)
+                            .listEventsSnapshot(
+                                profile.endpoint,
+                                since = null,
+                                status = EventStatus.PENDING,
+                                locale = store.appLanguage.wireValue
+                            )
                     }.onSuccess { snap ->
                         withContext(Dispatchers.Main) {
                             reconcileSnapshot(
