@@ -15,7 +15,16 @@ final class LiveFeedState {
     private(set) var activeEndpoint: String = ""
     private(set) var activeEpoch: UInt64 = 0
     private(set) var highestCursor: Int64 = 0
+    private(set) var lastKnownInstanceId: String? = nil
     private(set) var currentEvents: [GateEvent] = []
+
+    static func normalizeInstanceId(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
     private(set) var retainedExpiredCards: [RetainedExpiredCard] = []
 
     var retainedExpiredEvents: [GateEvent] {
@@ -79,10 +88,16 @@ final class LiveFeedState {
         retainedExpiredCards.removeAll()
     }
 
-    func reset(endpoint: String, epoch: UInt64, initialCursor: Int64 = 0) {
+    func reset(
+        endpoint: String,
+        epoch: UInt64,
+        initialCursor: Int64 = 0,
+        initialInstanceId: String? = nil
+    ) {
         activeEndpoint = endpoint
         activeEpoch = epoch
         highestCursor = max(0, initialCursor)
+        lastKnownInstanceId = Self.normalizeInstanceId(initialInstanceId)
         currentEvents.removeAll()
         retainedExpiredCards.removeAll()
         decidedIds.removeAll()
@@ -162,6 +177,8 @@ final class LiveFeedState {
         snapshot: [GateEvent],
         snapshotStartSeq: Int64? = nil,
         previousCursor: Int64? = nil,
+        latestCursor: Int64? = nil,
+        instanceId: String? = nil,
         now: Date = Date(),
         onCursorReset: (Int64) -> Void = { _ in },
         onCursorRegressed: (Int64) -> Void = { _ in }
@@ -171,6 +188,34 @@ final class LiveFeedState {
         }
         let startSeq = snapshotStartSeq ?? liveSeq
         let prevCursor = previousCursor ?? highestCursor
+        let normalizedInstanceId = Self.normalizeInstanceId(instanceId)
+        let normalizedLatestCursor = latestCursor.flatMap { $0 >= 0 ? $0 : nil }
+        let baselineCursor = max(max(0, prevCursor), highestCursor)
+
+        // Compute post-snapshot live high-water before deciding regression so a live event
+        // from the current boot prevents a false regression signal (matches Android PR #199).
+        var postSnapshotLiveMax: Int64 = 0
+        for existing in currentEvents {
+            let seq = eventLiveSeq[existing.id] ?? -1
+            if !decidedIds.contains(existing.id),
+               !isRetainedExpired(eventId: existing.id),
+               seq > startSeq,
+               !existing.isExpired(at: now),
+               existing.cursor > postSnapshotLiveMax {
+                postSnapshotLiveMax = existing.cursor
+            }
+        }
+
+        let instanceChanged = normalizedInstanceId != nil
+            && lastKnownInstanceId != nil
+            && normalizedInstanceId != lastKnownInstanceId
+        let latestCursorRegressed = normalizedLatestCursor != nil
+            && baselineCursor > 0
+            && normalizedLatestCursor! < baselineCursor
+            && postSnapshotLiveMax < baselineCursor
+        if instanceChanged || latestCursorRegressed {
+            decidedIds.removeAll()
+        }
 
         var reconciledById: [String: GateEvent] = [:]
         var orderedIds: [String] = []
@@ -213,7 +258,6 @@ final class LiveFeedState {
         }
 
         // Preserve any undecided, unexpired live WS events that arrived after snapshotStartSeq.
-        var postSnapshotLiveMax: Int64 = 0
         var preservedLiveIds: Set<String> = []
         for existing in currentEvents {
             let seq = eventLiveSeq[existing.id] ?? -1
@@ -232,11 +276,46 @@ final class LiveFeedState {
             }
         }
 
-        let effectiveCursor = max(snapshotMax, postSnapshotLiveMax)
-        let baselineCursor = max(max(0, prevCursor), highestCursor)
-        let regressed = baselineCursor > 0
-            && snapshotMax < baselineCursor
-            && postSnapshotLiveMax < baselineCursor
+        let serverCursor = normalizedLatestCursor ?? snapshotMax
+        let effectiveCursor: Int64
+        let regressed: Bool
+        switch (normalizedInstanceId, normalizedLatestCursor) {
+        case (let inst?, let latest?):
+            // 1. Both instance_id and latest_cursor present.
+            lastKnownInstanceId = inst
+            if instanceChanged || latestCursorRegressed {
+                effectiveCursor = max(latest, postSnapshotLiveMax)
+                regressed = true
+            } else {
+                effectiveCursor = max(baselineCursor, max(latest, postSnapshotLiveMax))
+                regressed = false
+            }
+        case (let inst?, nil):
+            // 2. Only instance_id present (latest_cursor absent or malformed).
+            lastKnownInstanceId = inst
+            if instanceChanged {
+                effectiveCursor = max(snapshotMax, postSnapshotLiveMax)
+                regressed = true
+            } else {
+                effectiveCursor = max(baselineCursor, max(snapshotMax, postSnapshotLiveMax))
+                regressed = false
+            }
+        case (nil, let latest?):
+            // 3. Only latest_cursor present (instance_id absent or malformed).
+            if latestCursorRegressed {
+                effectiveCursor = max(latest, postSnapshotLiveMax)
+                regressed = true
+            } else {
+                effectiveCursor = max(baselineCursor, max(latest, postSnapshotLiveMax))
+                regressed = false
+            }
+        case (nil, nil):
+            // 4. Neither present (older server): preserve PR #190 heuristic.
+            effectiveCursor = max(serverCursor, postSnapshotLiveMax)
+            regressed = baselineCursor > 0
+                && snapshotMax < baselineCursor
+                && postSnapshotLiveMax < baselineCursor
+        }
 
         currentEvents = orderedIds.compactMap { reconciledById[$0] }
         eventLiveSeq = eventLiveSeq.filter { preservedLiveIds.contains($0.key) }
