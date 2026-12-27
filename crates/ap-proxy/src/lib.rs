@@ -687,8 +687,13 @@ a passthrough-only config has no per-UID rules"
             }
         };
         let audit_app = Arc::clone(&app);
-        let apns_audit: apns_wiring::ApnsEnforceAuditSink =
-            Arc::new(move |line: &str| audit_app.audit.write_line(line));
+        let apns_audit: apns_wiring::ApnsEnforceAuditSink = Arc::new(move |line: &str| {
+            if let Some(total) = apns_wiring::write_apns_audit_line(&audit_app.audit, line) {
+                if apns_wiring::should_warn_audit_failure(total) {
+                    eprintln!("auth-proxy: apns audit write failed (total_failures={total})");
+                }
+            }
+        });
         let enforce = match enforce_policy_source {
             Some(policy_source) => apns_wiring::ApnsWhoIsEnforce::with_policy_result_source(
                 whois,
