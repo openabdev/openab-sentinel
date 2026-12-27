@@ -95,6 +95,10 @@ impl GateError {
         Self::new(StatusCode::CONFLICT, "device_already_enrolled", message)
     }
 
+    pub fn device_limit_reached(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "device_limit_reached", message)
+    }
+
     pub fn already_resolved(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, "already_resolved", message)
     }
