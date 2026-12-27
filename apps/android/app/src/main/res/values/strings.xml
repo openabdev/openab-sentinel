@@ -8,6 +8,7 @@
     <string name="action_use">Use</string>
     <string name="action_unpair">Unpair</string>
     <string name="action_unpairing">Unpairing…</string>
+    <string name="action_details">Details</string>
     <string name="action_delete">Delete</string>
     <string name="cd_more_profile_actions">More profile actions</string>
     <string name="action_pair_endpoint">Add Pairing Endpoint</string>
@@ -44,6 +45,11 @@
     <string name="settings_meta_none">none</string>
     <string name="settings_section_keystore">Keystore Diagnostics</string>
     <string name="settings_section_autopilot">Autopilot (#296)</string>
+    <string name="settings_autopilot_mode_label">Mode: %1$s</string>
+    <string name="settings_autopilot_switch_to_green">Switch to Green</string>
+    <string name="settings_autopilot_switch_to_off">Switch to Off</string>
+    <string name="settings_autopilot_updating">Updating…</string>
+    <string name="settings_autopilot_refresh">Refresh</string>
     <string name="settings_autopilot_note">In-memory only — server restart reverts to policy.toml value. Orange stays locked off (MVP lock). Red is always type-locked. Switching requires biometric confirmation.</string>
     <string name="settings_keystore_empty">No hardware device key enrolled yet.</string>
     <string name="settings_keystore_info">Key ID: %1$s\nSource: %2$s\nHardware backed: %3$s\nSecurity level: %4$s</string>
@@ -118,6 +124,8 @@
     <string name="toast_remove_local_failed">Failed to delete local device key (%1$s). Local profile kept; please retry.</string>
     <string name="dialog_remove_local_title">Delete local profile?</string>
     <string name="dialog_remove_local_message">This deletes the local profile and device key for %1$s without contacting the server. If the server is still alive, its device record will remain orphaned. This is harmless if the endpoint has been retired.</string>
+    <string name="dialog_profile_details_title">Endpoint Details</string>
+    <string name="dialog_profile_details_message">Endpoint: %1$s\nRP ID: %2$s\nKey ID: %3$s\nDevice ID: %4$s</string>
     <string name="toast_demo_reset">Demo events reset</string>
     <string name="toast_language_updated">Language switched to English</string>
 

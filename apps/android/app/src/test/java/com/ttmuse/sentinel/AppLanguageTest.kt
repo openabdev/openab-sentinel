@@ -88,8 +88,18 @@ class AppLanguageTest {
         assertFalse(zhMap.containsKey("action_remove_local_only"))
         assertEquals("Delete", enMap["action_delete"])
         assertEquals("刪除", zhMap["action_delete"])
+        assertEquals("Details", enMap["action_details"])
+        assertEquals("詳細資訊", zhMap["action_details"])
         assertEquals("More profile actions", enMap["cd_more_profile_actions"])
         assertEquals("更多設定檔操作", zhMap["cd_more_profile_actions"])
+        assertEquals("Switch to Green", enMap["settings_autopilot_switch_to_green"])
+        assertEquals("切換為綠燈", zhMap["settings_autopilot_switch_to_green"])
+        assertEquals("Switch to Off", enMap["settings_autopilot_switch_to_off"])
+        assertEquals("切換為關閉", zhMap["settings_autopilot_switch_to_off"])
+        assertEquals("Updating…", enMap["settings_autopilot_updating"])
+        assertEquals("更新中…", zhMap["settings_autopilot_updating"])
+        assertEquals("Refresh", enMap["settings_autopilot_refresh"])
+        assertEquals("重新整理", zhMap["settings_autopilot_refresh"])
         assertFalse(enMap["icon_pushou_name"]!!.any { it in '\u4e00'..'\u9fff' })
         assertFalse(enMap["icon_shaobing_name"]!!.any { it in '\u4e00'..'\u9fff' })
         assertEquals("Mode: %1\$s", enMap["autopilot_mode_prefix"])
@@ -115,6 +125,19 @@ class AppLanguageTest {
         assertFalse(
             "English Autopilot note must not contain CJK characters (#322)",
             enMap["settings_autopilot_note"]!!.any { it in '\u4e00'..'\u9fff' }
+        )
+        assertFalse(
+            "English Autopilot button labels must not contain CJK characters",
+            listOf(
+                "settings_autopilot_mode_label",
+                "settings_autopilot_switch_to_green",
+                "settings_autopilot_switch_to_off",
+                "settings_autopilot_updating",
+                "settings_autopilot_refresh",
+                "action_details",
+                "dialog_profile_details_title",
+                "dialog_profile_details_message"
+            ).any { key -> enMap[key]!!.any { it in '\u4e00'..'\u9fff' } }
         )
     }
 

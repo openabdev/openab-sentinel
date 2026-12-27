@@ -17,10 +17,12 @@ import com.ttmuse.sentinel.store.isServerUnreachable
 import com.ttmuse.sentinel.store.removeLocalProfileOnly
 import com.ttmuse.sentinel.store.unpairSafely
 import androidx.core.view.WindowInsetsCompat
+import com.ttmuse.sentinel.ui.ProfileMenuAction
 import com.ttmuse.sentinel.ui.SettingsDialog
 import com.ttmuse.sentinel.ui.SettingsProfileUiState
 import com.ttmuse.sentinel.ui.UnpairCoordinator
 import com.ttmuse.sentinel.ui.UnpairSessionRegistry
+import com.ttmuse.sentinel.ui.maskIdentifier
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -820,5 +822,64 @@ class SettingsProfileUiStateTest {
         gate.complete(Unit)
         assertTrue(firstJob.await())
         assertFalse(coordinator.isUnpairing(profileA.endpoint))
+    }
+
+    @Test
+    fun maskIdentifierHandlesNullEmptyShortAndLongValues() {
+        assertEquals("none", maskIdentifier(null))
+        assertEquals("無", maskIdentifier(null, noneLabel = "無"))
+        assertEquals("none", maskIdentifier(""))
+        assertEquals("none", maskIdentifier("   "))
+
+        // Very short IDs (<= 4 chars) remain intact instead of growing with ellipsis.
+        assertEquals("a", maskIdentifier("a"))
+        assertEquals("pk_b", maskIdentifier("pk_b"))
+
+        // Medium IDs (5..10 chars) mask the middle cleanly.
+        assertEquals("ab…de", maskIdentifier("abcde"))
+        assertEquals("an…-a", maskIdentifier("android-a"))
+
+        // Long key/device IDs (> 10 chars) show first 4 + ellipsis + last 4.
+        assertEquals("pk_0…cdef", maskIdentifier("pk_0123456789abcdef"))
+        assertEquals("dev_…0000", maskIdentifier("dev_550e8400-e29b-41d4-a716-446655440000"))
+        assertEquals("pk_0…cdef", maskIdentifier("  pk_0123456789abcdef  "))
+    }
+
+    @Test
+    fun formatKeyDiagnosticsMasksLongKeyIds() {
+        val longKeyId = "pk_0123456789abcdef9876543210"
+        val state = SettingsProfileUiState(
+            profiles = listOf(profileA.copy(keyId = longKeyId)),
+            activeEndpoint = profileA.endpoint,
+            keyInfo = keyInfoA.copy(keyId = longKeyId)
+        )
+        val diag = state.formatKeyDiagnostics()
+        assertTrue(diag.contains("Key ID: pk_0…3210"))
+        assertFalse("Full key ID must not appear on main surface", diag.contains(longKeyId))
+    }
+
+    @Test
+    fun splitMenuItemsContainUnpairDetailsAndDeleteWithCorrectEnabledState() {
+        val state = SettingsProfileUiState(
+            profiles = listOf(profileA, profileB),
+            activeEndpoint = profileA.endpoint,
+            keyInfo = keyInfoA
+        )
+
+        val idleItems = state.splitMenuItems(profileA.endpoint)
+        assertEquals(
+            listOf(ProfileMenuAction.UNPAIR, ProfileMenuAction.DETAILS, ProfileMenuAction.DELETE),
+            idleItems.map { it.action }
+        )
+        assertTrue(idleItems.all { it.enabled })
+
+        val unpairingItems = state.withUnpairStarted(profileA.endpoint).splitMenuItems(profileA.endpoint)
+        assertEquals(
+            listOf(ProfileMenuAction.UNPAIR, ProfileMenuAction.DETAILS, ProfileMenuAction.DELETE),
+            unpairingItems.map { it.action }
+        )
+        assertFalse(unpairingItems.first { it.action == ProfileMenuAction.UNPAIR }.enabled)
+        assertTrue(unpairingItems.first { it.action == ProfileMenuAction.DETAILS }.enabled)
+        assertFalse(unpairingItems.first { it.action == ProfileMenuAction.DELETE }.enabled)
     }
 }
