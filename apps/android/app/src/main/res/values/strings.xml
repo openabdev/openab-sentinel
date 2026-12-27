@@ -8,6 +8,8 @@
     <string name="action_use">Use</string>
     <string name="action_unpair">Unpair</string>
     <string name="action_unpairing">Unpairing…</string>
+    <string name="action_delete">Delete</string>
+    <string name="cd_more_profile_actions">More profile actions</string>
     <string name="action_remove_local_only">Remove local profile only</string>
     <string name="action_pair_endpoint">Add Pairing Endpoint</string>
     <string name="action_reset_demo">Reset 4 Demo Events</string>
@@ -114,8 +116,8 @@
     <string name="toast_unpair_failed">Unpair failed — server did not revoke device (%1$s). Local key kept; please retry.</string>
     <string name="toast_unpair_unreachable">Unpair failed — endpoint unreachable (%1$s). Local key kept. You can retry or remove the local profile only.</string>
     <string name="toast_removed_local_only">Local profile removed.</string>
-    <string name="dialog_remove_local_title">Remove local profile only?</string>
-    <string name="dialog_remove_local_message">The server at %1$s could not be reached. Removing this profile deletes the local record and device key only; the server-side device record may remain as an orphan. This is harmless if the endpoint has been retired.</string>
+    <string name="dialog_remove_local_title">Delete local profile?</string>
+    <string name="dialog_remove_local_message">This deletes the local profile and device key for %1$s without contacting the server. If the server is still alive, its device record will remain orphaned. This is harmless if the endpoint has been retired.</string>
     <string name="toast_demo_reset">Demo events reset</string>
     <string name="toast_language_updated">Language switched to English</string>
 

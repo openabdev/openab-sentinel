@@ -10,6 +10,7 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
@@ -970,6 +971,35 @@ object SettingsDialog {
                         isEnabled = !unpairing
                         setOnClickListener { listener.onUnpairProfile(p.endpoint) }
                     })
+                    row.addView(Button(context).apply {
+                        text = "▽"
+                        contentDescription = lctx.getString(R.string.cd_more_profile_actions)
+                        isEnabled = !unpairing
+                        minimumWidth = (44 * density).toInt()
+                        setPadding((10 * density).toInt(), 0, (10 * density).toInt(), 0)
+                        setOnClickListener { anchor ->
+                            PopupMenu(context, anchor).apply {
+                                menu.add(lctx.getString(R.string.action_delete))
+                                setOnMenuItemClickListener {
+                                    AlertDialog.Builder(context)
+                                        .setTitle(lctx.getString(R.string.dialog_remove_local_title))
+                                        .setMessage(
+                                            lctx.getString(
+                                                R.string.dialog_remove_local_message,
+                                                p.endpoint
+                                            )
+                                        )
+                                        .setNegativeButton(lctx.getString(R.string.action_cancel), null)
+                                        .setPositiveButton(lctx.getString(R.string.action_delete)) { _, _ ->
+                                            listener.onRemoveLocalProfileOnly(p.endpoint)
+                                        }
+                                        .show()
+                                    true
+                                }
+                                show()
+                            }
+                        }
+                    })
                     profilesContainer.addView(row)
                     if (!rowError.isNullOrBlank()) {
                         profilesContainer.addView(TextView(context).apply {
@@ -977,26 +1007,6 @@ object SettingsDialog {
                             textSize = 12f
                             setTextColor(Color.parseColor("#FCA5A5"))
                             setPadding(0, 2, 0, 6)
-                        })
-                    }
-                    if (state.isUnreachable(p.endpoint) && !unpairing) {
-                        profilesContainer.addView(Button(context).apply {
-                            text = lctx.getString(R.string.action_remove_local_only)
-                            setOnClickListener {
-                                AlertDialog.Builder(context)
-                                    .setTitle(lctx.getString(R.string.dialog_remove_local_title))
-                                    .setMessage(
-                                        lctx.getString(
-                                            R.string.dialog_remove_local_message,
-                                            p.endpoint
-                                        )
-                                    )
-                                    .setNegativeButton(lctx.getString(R.string.action_cancel), null)
-                                    .setPositiveButton(lctx.getString(R.string.action_remove_local_only)) { _, _ ->
-                                        listener.onRemoveLocalProfileOnly(p.endpoint)
-                                    }
-                                    .show()
-                            }
                         })
                     }
                 }

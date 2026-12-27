@@ -644,4 +644,31 @@ class SettingsProfileUiStateTest {
         assertNotNull(store.getProfile(liveProfile.endpoint))
         assertNotNull(provider.forAlias(aliasA).peekExistingKeyInfo())
     }
+
+    @Test
+    fun localOnlyDeleteWorksUnconditionallyWithoutUnreachableState() {
+        val store = ProfileStore(InMemoryPreferencesStore())
+        val provider = InMemoryKeyStoreProvider {
+            EphemeralSoftwareKeyStore(keySource = DeviceKeySource.STRONGBOX, simulatedInsideHardware = true)
+        }
+        val alias = "com.ttmuse.sentinel.device-signing-key.v2.test.directdel"
+        val keyInfo = provider.forAlias(alias).enrollNewKey()
+        val profile = profileB.copy(keyId = keyInfo.keyId, keyAlias = alias)
+        store.saveProfile(profile)
+
+        // Endpoint has never failed unpair and is NOT in unreachableEndpoints.
+        val coordinator = UnpairCoordinator()
+        assertFalse(coordinator.isUnreachable(profile.endpoint))
+
+        runBlocking {
+            val started = coordinator.removeLocalOnly(
+                endpoint = profile.endpoint,
+                isDemoMode = false,
+                runRemoveLocal = { removeLocalProfileOnly(profile.endpoint, store, provider) }
+            )
+            assertTrue(started)
+        }
+        assertNull("Profile must be deleted unconditionally via local-only delete", store.getProfile(profile.endpoint))
+        assertNull("Local key must be deleted unconditionally via local-only delete", provider.forAlias(alias).peekExistingKeyInfo())
+    }
 }
