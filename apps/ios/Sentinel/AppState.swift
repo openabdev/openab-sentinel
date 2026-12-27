@@ -313,6 +313,44 @@ final class AppState: ObservableObject {
         return evicted
     }
 
+    /// Permanently discards a retained expired grey card from local display state (#337).
+    /// Handles the pre-prune expiry-boundary race atomically via `LiveFeedState.dismissRetainedExpired`
+    /// when an already-expired event is still in `events`/`currentEvents`.
+    /// Never signs, never enqueues a decision, never touches the network, and never removes
+    /// an active unexpired pending card.
+    @discardableResult
+    func dismissRetainedExpired(eventId: String) -> Bool {
+        let now = nowProvider()
+        if events.contains(where: { $0.id == eventId && $0.status != .expired && !$0.isExpired(at: now) }) {
+            return false
+        }
+        let removed: Bool
+        if !isDemoMode {
+            removed = liveFeedState.dismissRetainedExpired(eventId: eventId, now: now)
+            if removed {
+                events.removeAll { $0.id == eventId }
+                expiredEventIds.insert(eventId)
+            }
+            retainedExpiredCards = liveFeedState.retainedExpiredCards
+        } else {
+            let beforeEvents = events.count
+            events.removeAll { $0.id == eventId && ($0.status == .expired || $0.isExpired(at: now)) }
+            let removedFromEvents = events.count != beforeEvents
+            let beforeRetained = retainedExpiredCards.count
+            retainedExpiredCards.removeAll { $0.event.id == eventId }
+            let removedFromRetained = retainedExpiredCards.count != beforeRetained
+            removed = removedFromEvents || removedFromRetained
+            if removed {
+                expiredEventIds.insert(eventId)
+            }
+        }
+        if removed {
+            cardRenderRevision &+= 1
+            ensureExpiryTicker()
+        }
+        return removed
+    }
+
     /// Clears all retained expired grey cards (e.g. cold launch / session reset).
     func clearRetainedExpiredCards() {
         if !isDemoMode {

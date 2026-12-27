@@ -484,4 +484,184 @@ final class HoldExpiryTests: XCTestCase {
         XCTAssertTrue(feed.currentEvents.isEmpty)
         XCTAssertEqual(feed.retainedExpiredEvents.map(\.id), ["evt-dup"])
     }
+
+    func testDismissRetainedExpiredRemovesCardAndPreventsResurrection() {
+        let endpoint = "https://gate.example.com"
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialCursor: 0)
+
+        let expLeft = makeEvent(id: "evt-exp-left", expiry: t0.addingTimeInterval(-10), cursor: 1, status: .expired)
+        let expRight = makeEvent(id: "evt-exp-right", expiry: t0.addingTimeInterval(-5), cursor: 2, status: .expired)
+        feed.discardExpiredEvent(eventId: expLeft.id, fallbackEvent: expLeft, now: t0)
+        feed.discardExpiredEvent(eventId: expRight.id, fallbackEvent: expRight, now: t0)
+        XCTAssertEqual(feed.retainedExpiredEvents.count, 2)
+
+        XCTAssertTrue(feed.dismissRetainedExpired(eventId: expLeft.id))
+        XCTAssertEqual(feed.retainedExpiredEvents.map(\.id), ["evt-exp-right"])
+
+        // Second dismiss is idempotent and returns false.
+        XCTAssertFalse(feed.dismissRetainedExpired(eventId: expLeft.id))
+
+        XCTAssertTrue(feed.dismissRetainedExpired(eventId: expRight.id))
+        XCTAssertTrue(feed.retainedExpiredEvents.isEmpty)
+
+        // Neither live WS merge nor snapshot refresh may resurrect dismissed expired cards.
+        let revivedLeft = makeEvent(id: "evt-exp-left", expiry: t0.addingTimeInterval(600), cursor: 10, status: .pending)
+        let revivedRight = makeEvent(id: "evt-exp-right", expiry: t0.addingTimeInterval(600), cursor: 11, status: .expired)
+        feed.mergeEventsIfActive(endpoint: endpoint, epoch: 1, isDemoMode: false, incoming: [revivedLeft, revivedRight], now: t0)
+        feed.reconcileSnapshotIfActive(endpoint: endpoint, epoch: 1, isDemoMode: false, snapshot: [revivedLeft, revivedRight], previousCursor: 11, now: t0)
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+        XCTAssertTrue(feed.retainedExpiredEvents.isEmpty)
+    }
+
+    func testDismissRetainedExpiredDoesNotRemoveActivePendingCard() {
+        let endpoint = "https://gate.example.com"
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialCursor: 0)
+
+        let pending = makeEvent(id: "evt-pending", expiry: now.addingTimeInterval(600), cursor: 1)
+        feed.mergeEventsIfActive(endpoint: endpoint, epoch: 1, isDemoMode: false, incoming: [pending], now: now)
+        XCTAssertFalse(feed.dismissRetainedExpired(eventId: pending.id))
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-pending"])
+
+        let state = makeTestAppState(now: now)
+        state.events = [pending]
+        let revBefore = state.cardRenderRevision
+        XCTAssertFalse(state.dismissRetainedExpired(eventId: pending.id))
+        XCTAssertEqual(state.events.map(\.id), ["evt-pending"])
+        XCTAssertEqual(state.cardRenderRevision, revBefore)
+        XCTAssertTrue(state.decisionHistory.isEmpty)
+    }
+
+    func testAppStateDismissRetainedExpiredUpdatesCountDisappearsAndSendsZeroDecisions() {
+        final class SpySigningService: SigningServiceProtocol {
+            let base = MockSigningService()
+            private(set) var signCallCount = 0
+            func authenticateOwnerPresence(reason: String) async throws -> String {
+                try await base.authenticateOwnerPresence(reason: reason)
+            }
+            func signDecision(eventId: String, decision: DecisionKind) async throws -> SignedDecision {
+                signCallCount += 1
+                return try await base.signDecision(eventId: eventId, decision: decision)
+            }
+            func signDecision(eventId: String, decision: DecisionKind, requireOwnerPresence: Bool) async throws -> SignedDecision {
+                signCallCount += 1
+                return try await base.signDecision(eventId: eventId, decision: decision, requireOwnerPresence: requireOwnerPresence)
+            }
+        }
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let spy = SpySigningService()
+        let state = makeTestAppState(now: now, signer: spy)
+
+        let exp1 = makeEvent(id: "evt-e1", expiry: now.addingTimeInterval(-30), cursor: 1, status: .expired)
+        let exp2 = makeEvent(id: "evt-e2", expiry: now.addingTimeInterval(-10), cursor: 2, status: .expired)
+        state.events = [exp1, exp2]
+        state.discardExpiredEvent(eventId: exp1.id, showBanner: false)
+        state.discardExpiredEvent(eventId: exp2.id, showBanner: false)
+        XCTAssertEqual(state.retainedExpiredCards.count, 2)
+
+        let rev1 = state.cardRenderRevision
+        XCTAssertTrue(state.dismissRetainedExpired(eventId: exp1.id))
+        XCTAssertEqual(state.retainedExpiredCards.count, 1)
+        XCTAssertEqual(state.retainedExpiredEvents.map(\.id), ["evt-e2"])
+        XCTAssertGreaterThan(state.cardRenderRevision, rev1)
+
+        let rev2 = state.cardRenderRevision
+        XCTAssertTrue(state.dismissRetainedExpired(eventId: exp2.id))
+        XCTAssertTrue(state.retainedExpiredCards.isEmpty)
+        XCTAssertTrue(state.displayEvents.isEmpty)
+        XCTAssertGreaterThan(state.cardRenderRevision, rev2)
+
+        XCTAssertEqual(spy.signCallCount, 0)
+        XCTAssertEqual(spy.base.authenticateCallCount, 0)
+        XCTAssertTrue(state.decisionHistory.isEmpty)
+    }
+
+    func testDismissRetainedExpiredDemoMode() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let state = makeTestAppState(now: now)
+        state.enterDemoMode()
+
+        let exp = makeEvent(id: "evt-demo-exp", expiry: now.addingTimeInterval(-15), cursor: 1, status: .expired)
+        state.events = [exp]
+        state.discardExpiredEvent(eventId: exp.id, showBanner: false)
+        XCTAssertEqual(state.retainedExpiredCards.map(\.event.id), ["evt-demo-exp"])
+
+        let revBefore = state.cardRenderRevision
+        XCTAssertTrue(state.dismissRetainedExpired(eventId: exp.id))
+        XCTAssertTrue(state.retainedExpiredCards.isEmpty)
+        XCTAssertGreaterThan(state.cardRenderRevision, revBefore)
+        XCTAssertTrue(state.decisionHistory.isEmpty)
+    }
+
+    func testPlaceholderCardHTMLExpiredSwipeDiscardBothDirectionsAndPendingRegression() throws {
+        let htmlURL = try XCTUnwrap(
+            Bundle(for: AppState.self).url(forResource: "placeholder-card", withExtension: "html"),
+            "placeholder-card.html must be bundled"
+        )
+        let html = try String(contentsOf: htmlURL, encoding: .utf8)
+        XCTAssertTrue(html.contains("function sendDismissExpired(id)"))
+        XCTAssertTrue(html.contains("window.webkit?.messageHandlers?.dismissExpired?.postMessage({ id })"))
+        XCTAssertTrue(html.contains("function attachExpiredSwipeHandlers(cardEl, signal)"))
+        XCTAssertTrue(html.contains("discardCard('right')"))
+        XCTAssertTrue(html.contains("discardCard('left')"))
+        XCTAssertTrue(html.contains("state.expiredCards = state.expiredCards.filter((ev) => ev.id !== eventId)"))
+        // Pending card swipe semantics remain intact.
+        XCTAssertTrue(html.contains("const topCard = container.querySelector('.deck-card.is-top:not(.is-expired)')"))
+        XCTAssertTrue(html.contains("function attachSwipeHandlers(cardEl)"))
+        XCTAssertTrue(html.contains("function swipeDirectionMap()"))
+        // Ensure attachExpiredSwipeHandlers never calls sendSignDecision.
+        let expiredFnRange = try XCTUnwrap(html.range(of: "function attachExpiredSwipeHandlers"))
+        let renderFnRange = try XCTUnwrap(html.range(of: "function render()"))
+        let expiredFnBody = String(html[expiredFnRange.lowerBound..<renderFnRange.lowerBound])
+        XCTAssertFalse(expiredFnBody.contains("sendSignDecision"))
+        XCTAssertTrue(expiredFnBody.contains("sendDismissExpired(eventId)"))
+        XCTAssertTrue(expiredFnBody.contains("if (isDiscarding) return;"))
+        // Dead non-AbortController fallback branch removed so window listeners cannot leak.
+        XCTAssertFalse(html.contains("attachExpiredSwipeHandlers(expiredCard, null)"))
+    }
+
+    func testDismissExpiredPrePruneRaceAtomicallyExpiresAndPreventsResurrection() {
+        let endpoint = "https://gate.example.com"
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let tAfterExpiry = t0.addingTimeInterval(120)
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialCursor: 0)
+
+        // Event is still in currentEvents when expiry < now (pruneExpired has not run yet).
+        let expiringSoon = makeEvent(id: "evt-pre-prune-race", expiry: t0.addingTimeInterval(60), cursor: 1)
+        feed.mergeEventsIfActive(endpoint: endpoint, epoch: 1, isDemoMode: false, incoming: [expiringSoon], now: t0)
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-pre-prune-race"])
+        XCTAssertTrue(feed.retainedExpiredCards.isEmpty)
+
+        // Atomic expire-then-dismiss removes it from currentEvents and writes both tombstones.
+        XCTAssertTrue(feed.dismissRetainedExpired(eventId: expiringSoon.id, now: tAfterExpiry))
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+        XCTAssertTrue(feed.retainedExpiredCards.isEmpty)
+        XCTAssertTrue(feed.isKnownExpired(eventId: expiringSoon.id))
+
+        // Repeat dismiss is idempotent and returns false.
+        XCTAssertFalse(feed.dismissRetainedExpired(eventId: expiringSoon.id, now: tAfterExpiry))
+
+        // Neither live WS merge nor snapshot refresh may resurrect it.
+        let revived = makeEvent(id: "evt-pre-prune-race", expiry: tAfterExpiry.addingTimeInterval(600), cursor: 10, status: .pending)
+        feed.mergeEventsIfActive(endpoint: endpoint, epoch: 1, isDemoMode: false, incoming: [revived], now: tAfterExpiry)
+        feed.reconcileSnapshotIfActive(endpoint: endpoint, epoch: 1, isDemoMode: false, snapshot: [revived], previousCursor: 10, now: tAfterExpiry)
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+        XCTAssertTrue(feed.retainedExpiredCards.isEmpty)
+
+        // Demo mode AppState pre-prune race also removes expired pending event without decision history.
+        let state = makeTestAppState(now: tAfterExpiry)
+        state.enterDemoMode()
+        state.events = [expiringSoon]
+        let revBefore = state.cardRenderRevision
+        XCTAssertTrue(state.dismissRetainedExpired(eventId: expiringSoon.id))
+        XCTAssertTrue(state.events.isEmpty)
+        XCTAssertTrue(state.retainedExpiredCards.isEmpty)
+        XCTAssertGreaterThan(state.cardRenderRevision, revBefore)
+        XCTAssertTrue(state.decisionHistory.isEmpty)
+    }
 }

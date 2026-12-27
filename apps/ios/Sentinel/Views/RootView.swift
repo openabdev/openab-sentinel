@@ -142,6 +142,9 @@ struct RootView: View {
                                     onOpenEvent: { request in
                                         appState.openEvent(id: request.id)
                                     },
+                                    onDismissExpired: { request in
+                                        appState.dismissRetainedExpired(eventId: request.id)
+                                    },
                                     onRejectMessage: { error, method in
                                         appState.setStatusBanner(
                                             L10n.f("banner_bridge_rejected", appState.appLanguage, method, "\(error)"),
@@ -1190,12 +1193,14 @@ struct SentinelWebView: UIViewRepresentable {
     let cardRenderRevision: Int
     let onSignDecision: (SignDecisionRequest) -> Void
     let onOpenEvent: (OpenEventRequest) -> Void
+    let onDismissExpired: (DismissExpiredRequest) -> Void
     let onRejectMessage: (BridgeError, String) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onSignDecision: onSignDecision,
             onOpenEvent: onOpenEvent,
+            onDismissExpired: onDismissExpired,
             onRejectMessage: onRejectMessage
         )
     }
@@ -1253,6 +1258,7 @@ struct SentinelWebView: UIViewRepresentable {
         let bridge = SentinelBridge()
         let onSignDecision: (SignDecisionRequest) -> Void
         let onOpenEvent: (OpenEventRequest) -> Void
+        let onDismissExpired: (DismissExpiredRequest) -> Void
         let onRejectMessage: (BridgeError, String) -> Void
 
         var didFinishLoading = false
@@ -1279,10 +1285,12 @@ struct SentinelWebView: UIViewRepresentable {
         init(
             onSignDecision: @escaping (SignDecisionRequest) -> Void,
             onOpenEvent: @escaping (OpenEventRequest) -> Void,
+            onDismissExpired: @escaping (DismissExpiredRequest) -> Void,
             onRejectMessage: @escaping (BridgeError, String) -> Void
         ) {
             self.onSignDecision = onSignDecision
             self.onOpenEvent = onOpenEvent
+            self.onDismissExpired = onDismissExpired
             self.onRejectMessage = onRejectMessage
             super.init()
             self.bridge.delegate = self
@@ -1311,6 +1319,12 @@ struct SentinelWebView: UIViewRepresentable {
         func bridgeDidRequestOpenEvent(_ request: OpenEventRequest) {
             DispatchQueue.main.async {
                 self.onOpenEvent(request)
+            }
+        }
+
+        func bridgeDidRequestDismissExpired(_ request: DismissExpiredRequest) {
+            DispatchQueue.main.async {
+                self.onDismissExpired(request)
             }
         }
 

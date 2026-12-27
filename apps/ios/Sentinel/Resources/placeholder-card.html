@@ -312,6 +312,19 @@
     background: rgba(245, 158, 11, 0.22);
     transform: rotate(-4deg);
   }
+  .swipe-stamp.discard {
+    color: #e5e7eb;
+    border: 2px solid #9ca3af;
+    background: rgba(75, 85, 99, 0.35);
+  }
+  .swipe-stamp.discard.left {
+    left: 16px;
+    transform: rotate(-8deg);
+  }
+  .swipe-stamp.discard.right {
+    right: 16px;
+    transform: rotate(8deg);
+  }
   .swipe-feedback {
     font-size: 12px;
     color: #fca5a5;
@@ -435,10 +448,18 @@
     opacity: 0.76;
     filter: grayscale(1);
     box-shadow: none;
-    cursor: default;
+    position: relative;
+    touch-action: pan-y;
+    cursor: grab;
     user-select: none;
     -webkit-user-select: none;
+    will-change: transform, opacity;
+    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease;
     margin-bottom: 10px;
+  }
+  .card.is-expired.dragging {
+    transition: none;
+    cursor: grabbing;
   }
   .card.is-expired .hero-action,
   .card.is-expired .card-title {
@@ -489,11 +510,13 @@
     swapSwipeDirection: false // false (default): Left=approve (Go), Right=reject (No Go)
   };
   let expiryTimerId = null;
+  let expiredSwipeAbortController = null;
 
   const I18N = {
     'zh-Hant': {
       expired: '此請求已過期',
       expiredLabel: '已過期',
+      discardStamp: '移除',
       riskRed: '🔴 紅色鎖定',
       riskOrange: '🟠 橘色警示',
       riskNone: '🟢 無命中',
@@ -532,6 +555,7 @@
     'en': {
       expired: 'This request has expired',
       expiredLabel: 'Expired',
+      discardStamp: 'Dismiss',
       riskRed: '🔴 Locked (Red)',
       riskOrange: '🟠 Infra Warning',
       riskNone: '🟢 No Hits',
@@ -664,13 +688,18 @@
       .replace(/'/g, '&#39;');
   }
 
-  // Strictly calls ONLY the 2 allowed native bridge methods.
+  // Strictly calls ONLY the allowlisted native bridge methods.
   function sendSignDecision(eventId, decision) {
     window.webkit?.messageHandlers?.signDecision?.postMessage({ eventId, decision });
   }
 
   function sendOpenEvent(id) {
     window.webkit?.messageHandlers?.openEvent?.postMessage({ id });
+  }
+
+  // Local-only removal of an expired grey card: zero signing, zero network decision calls.
+  function sendDismissExpired(id) {
+    window.webkit?.messageHandlers?.dismissExpired?.postMessage({ id });
   }
 
   function riskLabel(risk) {
@@ -745,7 +774,10 @@
     const rightClass = rightIsLocked ? 'locked' : dirMap.right;
     const leftText = leftIsLocked ? t.highRiskLocked : (dirMap.left === 'approve' ? '✓' : '✗');
     const rightText = rightIsLocked ? t.highRiskLocked : (dirMap.right === 'approve' ? '✓' : '✗');
-    const stampHtml = expired ? '' : `
+    const stampHtml = expired ? `
+      <div class="swipe-stamp discard left" data-stamp="left">${escapeHtml(t.discardStamp)}</div>
+      <div class="swipe-stamp discard right" data-stamp="right">${escapeHtml(t.discardStamp)}</div>
+    ` : `
       <div class="swipe-stamp ${leftClass}" data-stamp="left">${leftText}</div>
       <div class="swipe-stamp ${rightClass}" data-stamp="right">${rightText}</div>
     `;
@@ -1008,7 +1040,133 @@
     window.addEventListener('pointercancel', onEnd);
   }
 
+  // Expired grey cards support whole-card swipe in either direction for local-only discard (#337).
+  // Never calls signDecision; buttons remain inert while Details stays clickable.
+  function attachExpiredSwipeHandlers(cardEl, signal) {
+    if (!cardEl) return;
+    const eventId = cardEl.getAttribute('data-event-id');
+    if (!eventId) return;
+    const rightStamp = cardEl.querySelector('[data-stamp="right"]');
+    const leftStamp = cardEl.querySelector('[data-stamp="left"]');
+    const listenerOpts = signal ? { signal } : undefined;
+
+    let startX = 0;
+    let startY = 0;
+    let dx = 0;
+    let isDragging = false;
+    let axisLocked = null;
+    let activePointerId = null;
+    let isDiscarding = false;
+
+    function resetVisuals() {
+      cardEl.classList.remove('dragging');
+      cardEl.style.transform = '';
+      cardEl.style.opacity = '';
+      if (rightStamp) rightStamp.style.opacity = '0';
+      if (leftStamp) leftStamp.style.opacity = '0';
+    }
+
+    function discardCard(direction) {
+      if (isDiscarding) return;
+      isDiscarding = true;
+      cardEl.classList.remove('dragging');
+      const offset = direction === 'right' ? '125%' : '-125%';
+      const angle = direction === 'right' ? '14deg' : '-14deg';
+      cardEl.style.transform = `translate3d(${offset}, 0, 0) rotate(${angle})`;
+      cardEl.style.opacity = '0';
+      setTimeout(() => {
+        state.expiredCards = state.expiredCards.filter((ev) => ev.id !== eventId);
+        sendDismissExpired(eventId);
+        ensureExpiryTimer();
+        render();
+      }, 180);
+    }
+
+    function onStart(x, y, target, pointerId) {
+      if (isDiscarding) return;
+      if (target && target.closest('button')) return;
+      startX = x;
+      startY = y;
+      dx = 0;
+      axisLocked = null;
+      isDragging = true;
+      activePointerId = pointerId ?? null;
+    }
+
+    function onMove(x, y, preventDefaultFn) {
+      if (!isDragging) return;
+      const deltaX = x - startX;
+      const deltaY = y - startY;
+
+      if (!axisLocked) {
+        if (Math.abs(deltaX) > 8 && Math.abs(deltaX) > Math.abs(deltaY)) {
+          axisLocked = 'x';
+          cardEl.classList.add('dragging');
+        } else if (Math.abs(deltaY) > 10) {
+          isDragging = false;
+          resetVisuals();
+          return;
+        } else {
+          return;
+        }
+      }
+
+      if (axisLocked === 'x' && preventDefaultFn) preventDefaultFn();
+
+      dx = deltaX;
+      const rotate = dx * 0.035;
+      cardEl.style.transform = `translate3d(${dx}px, 0, 0) rotate(${rotate}deg)`;
+      if (dx > 0) {
+        if (rightStamp) rightStamp.style.opacity = String(Math.min(1, Math.max(0, (dx - 16) / 70)));
+        if (leftStamp) leftStamp.style.opacity = '0';
+      } else {
+        if (leftStamp) leftStamp.style.opacity = String(Math.min(1, Math.max(0, (-dx - 16) / 70)));
+        if (rightStamp) rightStamp.style.opacity = '0';
+      }
+    }
+
+    function onEnd() {
+      if (!isDragging) return;
+      isDragging = false;
+      activePointerId = null;
+
+      if (axisLocked !== 'x') {
+        resetVisuals();
+        return;
+      }
+
+      const threshold = Math.max(85, cardEl.offsetWidth * 0.26);
+      if (dx >= threshold) {
+        discardCard('right');
+        return;
+      }
+      if (dx <= -threshold) {
+        discardCard('left');
+        return;
+      }
+      resetVisuals();
+    }
+
+    cardEl.addEventListener('pointerdown', (e) => {
+      if (activePointerId !== null) return;
+      onStart(e.clientX, e.clientY, e.target, e.pointerId);
+    }, listenerOpts);
+    window.addEventListener('pointermove', (e) => {
+      if (activePointerId !== null && e.pointerId !== activePointerId) return;
+      onMove(e.clientX, e.clientY, () => e.preventDefault());
+    }, listenerOpts);
+    window.addEventListener('pointerup', (e) => {
+      if (activePointerId !== null && e.pointerId !== activePointerId) return;
+      onEnd();
+    }, listenerOpts);
+    window.addEventListener('pointercancel', onEnd, listenerOpts);
+  }
+
   function render() {
+    if (expiredSwipeAbortController) {
+      expiredSwipeAbortController.abort();
+      expiredSwipeAbortController = null;
+    }
     const t = tr();
     document.documentElement.lang = state.locale;
     document.body.setAttribute('data-theme', state.theme);
@@ -1050,6 +1208,12 @@
     const topCard = container.querySelector('.deck-card.is-top:not(.is-expired)');
     attachActionHandlers(container);
     attachSwipeHandlers(topCard);
+    const expiredCards = container.querySelectorAll('.card.is-expired[data-event-id]');
+    if (expiredCards.length) {
+      expiredSwipeAbortController = new AbortController();
+      const signal = expiredSwipeAbortController.signal;
+      expiredCards.forEach((expiredCard) => attachExpiredSwipeHandlers(expiredCard, signal));
+    }
   }
 
   function attachActionHandlers(container) {

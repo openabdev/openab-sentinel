@@ -14,9 +14,9 @@ The iOS client is a strict hybrid split: **native shell for identity & delivery;
 
 > **Web NEVER touches keys; Native NEVER renders cards.**
 
-## 2. Action Bridge (Strictly 2 Methods)
+## 2. Action Bridge (Strictly 3 Methods)
 
-The native shell registers **exactly two** `WKScriptMessageHandler` channels on the `WKWebView`'s `WKUserContentController`. Any other method name is rejected by `SentinelBridge.allowedMethods`.
+The native shell registers **exactly three** `WKScriptMessageHandler` channels on the `WKWebView`'s `WKUserContentController`. Any other method name is rejected by `SentinelBridge.allowedMethods`.
 
 ### 2.1 `signDecision(eventId, decision)`
 
@@ -53,7 +53,24 @@ The native shell registers **exactly two** `WKScriptMessageHandler` channels on 
   1. Validate payload strictly against `OpenEventRequest`.
   2. Route the app to the event detail context (also reused by APNs notification tap deep-linking).
 
-### 2.3 Disallowed Bridge Operations
+### 2.3 `dismissExpired(id)`
+
+- **JS channel**: `window.webkit.messageHandlers.dismissExpired.postMessage({ id })`
+- **Request payload**:
+  ```json
+  {
+    "id": "evt_01JXYZ..."
+  }
+  ```
+- **Constraints**:
+  - `id`: non-empty string identifying the retained expired grey card.
+  - Local presentation removal only: **never** signs, **never** sends any decision over the network, and **never** removes an active unexpired pending card.
+- **Native execution flow**:
+  1. Validate payload strictly against `DismissExpiredRequest`.
+  2. Drop the card from `LiveFeedState.retainedExpiredCards` (keeping it tombstoned so refreshes cannot resurrect it).
+  3. Re-render the deck synchronously; when count reaches `0`, the expired section disappears.
+
+### 2.4 Disallowed Bridge Operations
 
 The following must **never** be exposed to JS:
 - Reading or exporting Secure Enclave keys / key handles.

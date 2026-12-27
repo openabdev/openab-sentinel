@@ -3,8 +3,8 @@ import XCTest
 @testable import Sentinel
 
 final class SentinelBridgeTests: XCTestCase {
-    func testAllowedMethodsStrictlyLimitedToTwo() {
-        XCTAssertEqual(SentinelBridge.allowedMethods, Set(["signDecision", "openEvent"]))
+    func testAllowedMethodsStrictlyLimitedToAllowlist() {
+        XCTAssertEqual(SentinelBridge.allowedMethods, Set(["signDecision", "openEvent", "dismissExpired"]))
     }
 
     func testParseValidSignDecisionApprove() throws {
@@ -39,6 +39,30 @@ final class SentinelBridgeTests: XCTestCase {
             body: ["id": "evt_1730"]
         )
         XCTAssertEqual(action, .openEvent(OpenEventRequest(id: "evt_1730")))
+    }
+
+    func testParseValidDismissExpired() throws {
+        let action = try SentinelBridge.parse(
+            method: "dismissExpired",
+            body: ["id": "evt_exp_1"]
+        )
+        XCTAssertEqual(action, .dismissExpired(DismissExpiredRequest(id: "evt_exp_1")))
+    }
+
+    func testDismissExpiredRejectsEmptyId() {
+        XCTAssertThrowsError(
+            try SentinelBridge.parse(method: "dismissExpired", body: ["id": "   "])
+        ) { error in
+            XCTAssertEqual(error as? BridgeError, .emptyIdentifier("id"))
+        }
+    }
+
+    func testDismissExpiredRejectsUnexpectedFields() {
+        XCTAssertThrowsError(
+            try SentinelBridge.parse(method: "dismissExpired", body: ["id": "evt_exp_1", "decision": "deny"])
+        ) { error in
+            XCTAssertEqual(error as? BridgeError, .unexpectedFields(Set(["decision"])))
+        }
     }
 
     func testRejectsUnknownMethod() {
@@ -1005,6 +1029,7 @@ final class SentinelBridgeTests: XCTestCase {
         let coordinator = SentinelWebView.Coordinator(
             onSignDecision: { _ in },
             onOpenEvent: { _ in },
+            onDismissExpired: { _ in },
             onRejectMessage: { _, _ in }
         )
         coordinator.lastEvents = state.events
