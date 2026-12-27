@@ -1,14 +1,30 @@
 import Foundation
 
+/// An expired hold card retained in memory for display-only `"已過期"` rendering (#304).
+/// Cleared on next cold launch, 24 hours after `expiredAt`, or when evicted past the 20-card cap.
+struct RetainedExpiredCard: Equatable {
+    let event: GateEvent
+    let expiredAt: Date
+}
+
 /// Thread-contained live feed state for a single endpoint session.
 /// Mirrors Android `LiveFeedState` (PR #190) so iOS and Android converge on the exact same
 /// `status=pending` snapshot reconcile, ghost pruning, E13 non-resurrection, post-snapshot
-/// live WS preservation, and daemon cursor reset handling.
+/// live WS preservation, daemon cursor reset handling, and inert grey expired cards (#304).
 final class LiveFeedState {
     private(set) var activeEndpoint: String = ""
     private(set) var activeEpoch: UInt64 = 0
     private(set) var highestCursor: Int64 = 0
     private(set) var currentEvents: [GateEvent] = []
+    private(set) var retainedExpiredCards: [RetainedExpiredCard] = []
+
+    var retainedExpiredEvents: [GateEvent] {
+        retainedExpiredCards.map(\.event)
+    }
+
+    var displayEvents: [GateEvent] {
+        currentEvents + retainedExpiredEvents
+    }
 
     private var decidedIds: Set<String> = []
     private(set) var expiredEventIds: Set<String> = []
@@ -19,11 +35,56 @@ final class LiveFeedState {
         expiredEventIds.contains(eventId)
     }
 
+    private func isRetainedExpired(eventId: String) -> Bool {
+        retainedExpiredCards.contains(where: { $0.event.id == eventId })
+    }
+
+    /// Anchors the 24h retention clock to `min(serverExpiry, now)` (B2 F1 + B11 F2).
+    static func effectiveExpiredAt(for event: GateEvent, now: Date) -> Date {
+        min(event.expiry, now)
+    }
+
+    private func retainExpired(_ event: GateEvent, now: Date) {
+        // Strict invariant: an event cannot coexist in both active pending and retained grey lists (B5 F1).
+        currentEvents.removeAll { $0.id == event.id }
+        expiredEventIds.insert(event.id)
+        if isRetainedExpired(eventId: event.id) {
+            pruneRetainedExpired(now: now)
+            return
+        }
+        let anchor = Self.effectiveExpiredAt(for: event, now: now)
+        retainedExpiredCards.insert(
+            RetainedExpiredCard(event: event.markedExpired(), expiredAt: anchor),
+            at: 0
+        )
+        retainedExpiredCards.sort { $0.expiredAt > $1.expiredAt }
+        pruneRetainedExpired(now: now)
+    }
+
+    /// Enforces retention policy (#304): drops cards older than 24h after expiry
+    /// and caps retained expired grey cards at 20 (evicting oldest first).
+    /// Returns the number of cards evicted.
+    @discardableResult
+    func pruneRetainedExpired(now: Date = Date()) -> Int {
+        let before = retainedExpiredCards.count
+        retainedExpiredCards.removeAll { now.timeIntervalSince($0.expiredAt) >= GateEvent.expiredRetentionInterval }
+        if retainedExpiredCards.count > GateEvent.maxRetainedExpiredCards {
+            retainedExpiredCards = Array(retainedExpiredCards.prefix(GateEvent.maxRetainedExpiredCards))
+        }
+        return before - retainedExpiredCards.count
+    }
+
+    /// Clears all retained expired grey cards (e.g. cold launch / session reset).
+    func clearRetainedExpired() {
+        retainedExpiredCards.removeAll()
+    }
+
     func reset(endpoint: String, epoch: UInt64, initialCursor: Int64 = 0) {
         activeEndpoint = endpoint
         activeEpoch = epoch
         highestCursor = max(0, initialCursor)
         currentEvents.removeAll()
+        retainedExpiredCards.removeAll()
         decidedIds.removeAll()
         expiredEventIds.removeAll()
         liveSeq = 0
@@ -60,11 +121,12 @@ final class LiveFeedState {
                 }
                 onCursorAdvanced(evt.cursor)
             }
-            if decidedIds.contains(evt.id) {
+            if decidedIds.contains(evt.id) || isRetainedExpired(eventId: evt.id) {
                 currentEvents.removeAll { $0.id == evt.id }
                 eventLiveSeq.removeValue(forKey: evt.id)
                 continue
             }
+            let existing = currentEvents.first(where: { $0.id == evt.id })
             currentEvents.removeAll { $0.id == evt.id }
             if evt.status == .pending && !evt.isExpired(at: now) {
                 liveSeq += 1
@@ -75,9 +137,13 @@ final class LiveFeedState {
                 if evt.status == .expired || evt.isExpired(at: now) {
                     decidedIds.insert(evt.id)
                     expiredEventIds.insert(evt.id)
+                    if let existing {
+                        retainExpired(existing, now: now)
+                    }
                 }
             }
         }
+        pruneRetainedExpired(now: now)
         return true
     }
 
@@ -114,13 +180,16 @@ final class LiveFeedState {
             if evt.cursor > snapshotMax {
                 snapshotMax = evt.cursor
             }
-            if decidedIds.contains(evt.id) {
+            if decidedIds.contains(evt.id) || isRetainedExpired(eventId: evt.id) {
                 continue
             }
             guard evt.status == .pending && !evt.isExpired(at: now) else {
                 if evt.status == .expired || evt.isExpired(at: now) {
                     decidedIds.insert(evt.id)
                     expiredEventIds.insert(evt.id)
+                    if let existing = currentEvents.first(where: { $0.id == evt.id }) {
+                        retainExpired(existing, now: now)
+                    }
                 }
                 continue
             }
@@ -130,12 +199,28 @@ final class LiveFeedState {
             reconciledById[evt.id] = evt
         }
 
+        // Preserve grey-card visibility for omitted existing events whose TTL already expired
+        // before the 1s prune tick ran (B11 F3).
+        let snapshotIds = Set(snapshot.map(\.id))
+        for existing in currentEvents {
+            if !snapshotIds.contains(existing.id),
+               !decidedIds.contains(existing.id),
+               existing.isExpired(at: now) {
+                decidedIds.insert(existing.id)
+                expiredEventIds.insert(existing.id)
+                retainExpired(existing, now: now)
+            }
+        }
+
         // Preserve any undecided, unexpired live WS events that arrived after snapshotStartSeq.
         var postSnapshotLiveMax: Int64 = 0
         var preservedLiveIds: Set<String> = []
         for existing in currentEvents {
             let seq = eventLiveSeq[existing.id] ?? -1
-            if !decidedIds.contains(existing.id), seq > startSeq, !existing.isExpired(at: now) {
+            if !decidedIds.contains(existing.id),
+               !isRetainedExpired(eventId: existing.id),
+               seq > startSeq,
+               !existing.isExpired(at: now) {
                 if reconciledById[existing.id] == nil {
                     orderedIds.append(existing.id)
                 }
@@ -156,6 +241,7 @@ final class LiveFeedState {
         currentEvents = orderedIds.compactMap { reconciledById[$0] }
         eventLiveSeq = eventLiveSeq.filter { preservedLiveIds.contains($0.key) }
         highestCursor = effectiveCursor
+        pruneRetainedExpired(now: now)
 
         onCursorReset(effectiveCursor)
         if regressed {
@@ -172,28 +258,40 @@ final class LiveFeedState {
         currentEvents.removeAll { $0.id == eventId }
     }
 
-    /// Locally discards an expired card so stale snapshots or WS frames cannot resurrect it.
+    /// Locally transitions an expired card to the inert grey `"已過期"` retained list so stale
+    /// snapshots or WS frames cannot resurrect it (#304).
     /// Distinct from an active deny: never sends a decision to the server.
-    func discardExpiredEvent(eventId: String) {
+    func discardExpiredEvent(eventId: String, fallbackEvent: GateEvent? = nil, now: Date = Date()) {
+        let existing = currentEvents.first(where: { $0.id == eventId }) ?? fallbackEvent
         decidedIds.insert(eventId)
         expiredEventIds.insert(eventId)
         eventLiveSeq.removeValue(forKey: eventId)
         currentEvents.removeAll { $0.id == eventId }
+        if let existing {
+            retainExpired(existing, now: now)
+        } else {
+            pruneRetainedExpired(now: now)
+        }
     }
 
-    /// Proactively prunes buffered events whose `isExpired(at:)` is true at `now`.
-    /// Returns the removed expired events.
+    /// Proactively transitions buffered events whose `isExpired(at:)` is true at `now`
+    /// into the inert grey `"已過期"` retained list (#304), and prunes retained cards past
+    /// the 24h TTL or 20-card cap.
+    /// Returns the newly expired events transitioned.
     @discardableResult
     func pruneExpired(now: Date = Date()) -> [GateEvent] {
         let expired = currentEvents.filter { $0.isExpired(at: now) }
-        guard !expired.isEmpty else { return [] }
-        let expiredIds = Set(expired.map(\.id))
-        for id in expiredIds {
-            decidedIds.insert(id)
-            expiredEventIds.insert(id)
-            eventLiveSeq.removeValue(forKey: id)
+        if !expired.isEmpty {
+            let expiredIds = Set(expired.map(\.id))
+            for evt in expired {
+                decidedIds.insert(evt.id)
+                expiredEventIds.insert(evt.id)
+                eventLiveSeq.removeValue(forKey: evt.id)
+                retainExpired(evt, now: now)
+            }
+            currentEvents.removeAll { expiredIds.contains($0.id) }
         }
-        currentEvents.removeAll { expiredIds.contains($0.id) }
+        pruneRetainedExpired(now: now)
         return expired
     }
 }

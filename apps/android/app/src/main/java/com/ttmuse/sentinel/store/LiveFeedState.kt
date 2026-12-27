@@ -8,12 +8,26 @@ import com.ttmuse.sentinel.net.GateHttpException
 import com.ttmuse.sentinel.net.PairingClientProtocol
 
 /**
- * Shared client-side expiry policy for hold cards (#220).
- * Once expired, a card is void and inert: gestures discard locally with zero network effect,
- * and `410` / `event_expired` race responses show an explicit expired message.
+ * An expired hold card retained in memory for display-only `"已過期"` rendering (#304).
+ * Cleared on next cold launch, 24 hours after [expiredAtEpochMs], or when evicted past the 20-card cap.
+ */
+data class RetainedExpiredCard(
+    val event: GateEvent,
+    val expiredAtEpochMs: Long
+)
+
+/**
+ * Shared client-side expiry policy for hold cards (#220, #304).
+ * Once expired, a card is void and inert: gestures do not send decisions (fail-closed, display-only),
+ * cards transition to grey `"已過期"` cards retained until the earlier of next cold launch or 24h
+ * (capped at 20 most recent per device), and `410` / `event_expired` race responses show an explicit
+ * expired message.
  */
 object ExpiryPolicy {
     const val MESSAGE_EXPIRED = "此請求已過期"
+    const val LABEL_EXPIRED = "已過期"
+    const val RETENTION_MS: Long = 24L * 60L * 60L * 1000L
+    const val MAX_RETAINED_EXPIRED: Int = 20
 
     enum class DecisionDispatchResult {
         PROCEED,
@@ -32,6 +46,32 @@ object ExpiryPolicy {
 
     fun isExpiredHttpError(error: Throwable): Boolean =
         error is GateHttpException && error.isEventExpiredError
+
+    /**
+     * Authoritative pre-sign / post-biometric guard (#304 R1 B11 F1):
+     * an event may only be signed when it is NOT tombstoned as expired, is still present in
+     * [pendingEvents], and is unexpired at [nowEpochMs].
+     */
+    fun checkAuthoritativePending(
+        eventId: String,
+        pendingEvents: List<GateEvent>,
+        isKnownExpired: Boolean,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ): DecisionDispatchResult {
+        if (isKnownExpired) return DecisionDispatchResult.LOCAL_DISCARD_EXPIRED
+        val current = pendingEvents.firstOrNull { it.id == eventId }
+            ?: return DecisionDispatchResult.LOCAL_DISCARD_EXPIRED
+        return checkBeforeDecision(current, nowEpochMs)
+    }
+
+    /**
+     * Anchors the 24h retention clock to `min(serverExpiry, now)` when the server expiry timestamp
+     * parses cleanly (B2 F1 + B11 F2), falling back to [nowEpochMs] only if unparseable.
+     */
+    fun effectiveExpiredAtEpochMs(event: GateEvent, nowEpochMs: Long = System.currentTimeMillis()): Long {
+        val serverExpiryMs = event.parseExpiryEpochMs()
+        return if (serverExpiryMs != null && serverExpiryMs < nowEpochMs) serverExpiryMs else nowEpochMs
+    }
 }
 
 /**
@@ -49,7 +89,9 @@ class LiveFeedState {
     private var activeEpoch: Long = 0L
     private var activeEndpoint: String? = null
     private val events = mutableListOf<GateEvent>()
+    private val retainedExpired = mutableListOf<RetainedExpiredCard>()
     private val decidedIds = mutableSetOf<String>()
+    private val expiredEventIds = mutableSetOf<String>()
     private var liveSeq: Long = 0L
     private val eventLiveSeq = mutableMapOf<String, Long>()
     private var highestCursor: Long = 0L
@@ -57,6 +99,48 @@ class LiveFeedState {
 
     val currentEpoch: Long get() = activeEpoch
     val currentEvents: List<GateEvent> get() = events.toList()
+    val retainedExpiredEvents: List<GateEvent> get() = retainedExpired.map { it.event }
+    val displayEvents: List<GateEvent> get() = events + retainedExpired.map { it.event }
+
+    fun isKnownExpired(eventId: String): Boolean =
+        eventId in expiredEventIds
+
+    private fun isRetainedExpired(eventId: String): Boolean =
+        retainedExpired.any { it.event.id == eventId }
+
+    private fun retainExpired(event: GateEvent, nowEpochMs: Long) {
+        // Strict invariant: an event cannot coexist in both active pending and retained grey lists (B5 F1).
+        events.removeAll { it.id == event.id }
+        expiredEventIds.add(event.id)
+        if (isRetainedExpired(event.id)) {
+            pruneRetainedExpired(nowEpochMs)
+            return
+        }
+        val expiredEvent = event.copy(status = EventStatus.EXPIRED)
+        val anchorMs = ExpiryPolicy.effectiveExpiredAtEpochMs(event, nowEpochMs)
+        retainedExpired.add(0, RetainedExpiredCard(event = expiredEvent, expiredAtEpochMs = anchorMs))
+        retainedExpired.sortByDescending { it.expiredAtEpochMs }
+        pruneRetainedExpired(nowEpochMs)
+    }
+
+    /**
+     * Enforces retention policy (#304): drops cards older than 24h after expiry
+     * and caps retained expired grey cards at 20 (evicting oldest first).
+     * Returns the number of cards evicted.
+     */
+    fun pruneRetainedExpired(nowEpochMs: Long = System.currentTimeMillis()): Int {
+        val before = retainedExpired.size
+        retainedExpired.removeAll { nowEpochMs - it.expiredAtEpochMs >= ExpiryPolicy.RETENTION_MS }
+        if (retainedExpired.size > ExpiryPolicy.MAX_RETAINED_EXPIRED) {
+            retainedExpired.subList(ExpiryPolicy.MAX_RETAINED_EXPIRED, retainedExpired.size).clear()
+        }
+        return before - retainedExpired.size
+    }
+
+    /** Clears all retained expired grey cards (e.g. cold launch / session reset). */
+    fun clearRetainedExpired() {
+        retainedExpired.clear()
+    }
 
     /**
      * Captures the current live sequence token right BEFORE starting a REST snapshot
@@ -73,7 +157,9 @@ class LiveFeedState {
         activeEpoch += 1L
         activeEndpoint = endpoint
         events.clear()
+        retainedExpired.clear()
         decidedIds.clear()
+        expiredEventIds.clear()
         liveSeq = 0L
         eventLiveSeq.clear()
         highestCursor = 0L
@@ -105,11 +191,12 @@ class LiveFeedState {
                 }
                 onCursorAdvanced(evt.cursor)
             }
-            if (evt.id in decidedIds) {
+            if (evt.id in decidedIds || isRetainedExpired(evt.id)) {
                 events.removeAll { it.id == evt.id }
                 eventLiveSeq.remove(evt.id)
                 return@forEach
             }
+            val existing = events.firstOrNull { it.id == evt.id }
             events.removeAll { it.id == evt.id }
             if (evt.status == EventStatus.PENDING && !evt.isExpired(nowEpochMs)) {
                 liveSeq += 1L
@@ -119,9 +206,14 @@ class LiveFeedState {
                 eventLiveSeq.remove(evt.id)
                 if (evt.status == EventStatus.EXPIRED || evt.isExpired(nowEpochMs)) {
                     decidedIds.add(evt.id)
+                    expiredEventIds.add(evt.id)
+                    if (existing != null) {
+                        retainExpired(existing, nowEpochMs)
+                    }
                 }
             }
         }
+        pruneRetainedExpired(nowEpochMs)
         return true
     }
 
@@ -181,13 +273,29 @@ class LiveFeedState {
             if (evt.cursor > snapshotMax) {
                 snapshotMax = evt.cursor
             }
-            if (evt.id in decidedIds) {
+            if (evt.id in decidedIds || isRetainedExpired(evt.id)) {
                 return@forEach
             }
             if (evt.status == EventStatus.PENDING && !evt.isExpired(nowEpochMs)) {
                 reconciled[evt.id] = evt
             } else if (evt.status == EventStatus.EXPIRED || evt.isExpired(nowEpochMs)) {
                 decidedIds.add(evt.id)
+                expiredEventIds.add(evt.id)
+                val existing = events.firstOrNull { it.id == evt.id }
+                if (existing != null) {
+                    retainExpired(existing, nowEpochMs)
+                }
+            }
+        }
+
+        // Preserve grey-card visibility for omitted existing events whose TTL already expired
+        // before the 1s prune tick ran (B11 F3).
+        val snapshotIds = snapshot.mapTo(mutableSetOf()) { it.id }
+        events.toList().forEach { existing ->
+            if (existing.id !in snapshotIds && existing.id !in decidedIds && existing.isExpired(nowEpochMs)) {
+                decidedIds.add(existing.id)
+                expiredEventIds.add(existing.id)
+                retainExpired(existing, nowEpochMs)
             }
         }
 
@@ -195,7 +303,7 @@ class LiveFeedState {
         val preservedLiveIds = mutableSetOf<String>()
         events.forEach { existing ->
             val seq = eventLiveSeq[existing.id] ?: -1L
-            if (existing.id !in decidedIds && seq > snapshotStartSeq && !existing.isExpired(nowEpochMs)) {
+            if (existing.id !in decidedIds && !isRetainedExpired(existing.id) && seq > snapshotStartSeq && !existing.isExpired(nowEpochMs)) {
                 reconciled[existing.id] = existing
                 preservedLiveIds.add(existing.id)
                 if (existing.cursor > postSnapshotLiveMax) {
@@ -251,6 +359,7 @@ class LiveFeedState {
         events.addAll(reconciled.values)
         eventLiveSeq.keys.retainAll(preservedLiveIds)
         highestCursor = effectiveCursor
+        pruneRetainedExpired(nowEpochMs)
 
         onCursorReset(effectiveCursor)
         if (regressed) {
@@ -266,28 +375,46 @@ class LiveFeedState {
     }
 
     /**
-     * Locally discards an expired card so it cannot be resurrected by stale snapshots or WS frames.
+     * Locally transitions an expired card to the inert grey `"已過期"` retained list so it cannot
+     * be resurrected by stale snapshots or WS frames (#304).
      * Distinct from active deny: never sends a decision to the server.
      */
-    fun discardExpiredEvent(eventId: String) {
+    fun discardExpiredEvent(
+        eventId: String,
+        fallbackEvent: GateEvent? = null,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ) {
+        val existing = events.firstOrNull { it.id == eventId } ?: fallbackEvent
         decidedIds.add(eventId)
+        expiredEventIds.add(eventId)
         eventLiveSeq.remove(eventId)
         events.removeAll { it.id == eventId }
+        if (existing != null) {
+            retainExpired(existing, nowEpochMs)
+        } else {
+            pruneRetainedExpired(nowEpochMs)
+        }
     }
 
     /**
-     * Proactively prunes any buffered events whose [GateEvent.isExpired] is true at [nowEpochMs].
-     * Returns the list of expired events removed.
+     * Proactively transitions any buffered events whose [GateEvent.isExpired] is true at [nowEpochMs]
+     * from the pending deck into the inert grey `"已過期"` retained list (#304), and prunes retained
+     * cards past the 24h TTL or 20-card cap.
+     * Returns the list of newly expired events transitioned.
      */
     fun pruneExpired(nowEpochMs: Long = System.currentTimeMillis()): List<GateEvent> {
         val expired = events.filter { it.isExpired(nowEpochMs) }
-        if (expired.isEmpty()) return emptyList()
-        expired.forEach { evt ->
-            decidedIds.add(evt.id)
-            eventLiveSeq.remove(evt.id)
+        if (expired.isNotEmpty()) {
+            expired.forEach { evt ->
+                decidedIds.add(evt.id)
+                expiredEventIds.add(evt.id)
+                eventLiveSeq.remove(evt.id)
+                retainExpired(evt, nowEpochMs)
+            }
+            val expiredIds = expired.mapTo(mutableSetOf()) { it.id }
+            events.removeAll { it.id in expiredIds }
         }
-        val expiredIds = expired.mapTo(mutableSetOf()) { it.id }
-        events.removeAll { it.id in expiredIds }
+        pruneRetainedExpired(nowEpochMs)
         return expired
     }
 }

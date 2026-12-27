@@ -271,6 +271,29 @@ struct GateEvent: Codable, Equatable, Identifiable {
     }
 
     static let expiredMessage = "此請求已過期"
+    static let expiredLabel = "已過期"
+    static let expiredRetentionInterval: TimeInterval = 24 * 60 * 60
+    static let maxRetainedExpiredCards: Int = 20
+
+    /// Returns a copy of this event marked with `.expired` status for inert grey display (#304).
+    func markedExpired() -> GateEvent {
+        GateEvent(
+            id: id,
+            cursor: cursor,
+            caller: caller,
+            target: target,
+            action: action,
+            title: title,
+            reason: reason,
+            bodyRef: bodyRef,
+            scan: scan,
+            risk: risk,
+            expiry: expiry,
+            status: .expired,
+            visibility: visibility,
+            payload: payload
+        )
+    }
 
     /// Returns `true` when this hold card has expired by explicit status or elapsed `expiry` TTL.
     func isExpired(at now: Date = Date()) -> Bool {
