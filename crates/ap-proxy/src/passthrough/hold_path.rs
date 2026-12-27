@@ -76,11 +76,11 @@ fn maybe_spawn_autopilot(
     autopilot: &ap_core::config::Autopilot,
     matched_grant: Option<ap_core::policy::MatchedHoldGrant>,
     req: &HeldRequest,
-) {
+) -> Option<String> {
     if autopilot.max_tier == ap_core::config::AutopilotMaxTier::Off {
-        return;
+        return None;
     }
-    let _ = crate::autopilot::spawn_auto_approve_if_eligible(
+    let (_, deadline_at) = crate::autopilot::spawn_auto_approve_with_deadline(
         app,
         crate::autopilot::AutoApproveWindowParams {
             held_id: held_id.to_string(),
@@ -96,7 +96,8 @@ fn maybe_spawn_autopilot(
                 autopilot.pending_window_secs,
             ),
         },
-    );
+    )?;
+    deadline_at.map(sentinel_gate_core::format_rfc3339)
 }
 
 /// What the audit records of one held request share. No header value, no body, no query.
@@ -166,6 +167,7 @@ fn announce(
     held: &crate::hold::Held,
     req: &HeldRequest,
     hold_ttl: Duration,
+    autopilot_deadline_at: Option<String>,
 ) {
     let github_route = is_github_route(route);
     let outbound_auth: Option<Vec<u8>> = req
@@ -219,7 +221,7 @@ fn announce(
         } else {
             None
         };
-        if let Err(err) = apns.publish_hold_event_with_risk_payload_and_action_en(
+        if let Err(err) = apns.publish_hold_event_with_risk_payload_and_deadline(
             held.id.clone(),
             held.id.clone(),
             caller,
@@ -234,6 +236,7 @@ fn announce(
             Some(display.raw_action),
             initial_github_login,
             display.payload,
+            autopilot_deadline_at,
             hold_ttl,
             now,
         ) {
@@ -804,7 +807,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
         Admission::Refused(code) => return Ok(refuse(&app, &trail, code)),
         Admission::Held(h) => h,
     };
-    maybe_spawn_autopilot(
+    let autopilot_deadline_at = maybe_spawn_autopilot(
         &app,
         &held.id,
         identity,
@@ -817,7 +820,15 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
     // anything. The entry's state does not depend on the outcome, so a failure only leaves a
     // `notify_failed` line.
     if held.superseded.is_none() || app.view_base.is_some() {
-        announce(&app, &ctx, route, &held, &req, app.hold.limits().hold);
+        announce(
+            &app,
+            &ctx,
+            route,
+            &held,
+            &req,
+            app.hold.limits().hold,
+            autopilot_deadline_at,
+        );
     }
     let mut guard = Guard {
         app: Arc::clone(&app),

@@ -199,6 +199,7 @@ final class SentinelBridge: NSObject, WKScriptMessageHandler {
         let status: EventStatus
         let visibility: String?
         let payload: DecodedPayload.SpaPreview?
+        let autopilotDeadlineAt: Date?
 
         init(_ event: GateEvent) {
             self.id = event.id
@@ -215,6 +216,7 @@ final class SentinelBridge: NSObject, WKScriptMessageHandler {
             self.status = event.status
             self.visibility = event.visibility
             self.payload = event.payload?.spaPreview
+            self.autopilotDeadlineAt = event.autopilotDeadlineAt
         }
 
         enum CodingKeys: String, CodingKey {
@@ -232,6 +234,7 @@ final class SentinelBridge: NSObject, WKScriptMessageHandler {
             case status
             case visibility
             case payload
+            case autopilotDeadlineAt = "autopilot_deadline_at"
         }
     }
 

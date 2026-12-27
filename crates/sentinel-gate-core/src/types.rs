@@ -103,6 +103,11 @@ pub struct GateEvent {
     /// Display-only: never enters allow/hold/deny decisions or pattern-scan output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<DecodedPayload>,
+    /// Optional server-provided RFC 3339 deadline for an active Autopilot pending window (`#308`).
+    /// Set only on Green holds entering an Autopilot pending window; omitted when Off, on
+    /// Orange/Red holds, or once the event leaves `Pending`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autopilot_deadline_at: Option<String>,
 }
 
 /// Strictly display-only locale selector for server-rendered card headlines (`#311`).
@@ -185,6 +190,8 @@ pub struct PublishEventInput {
     /// an `en`-locale request or WebSocket connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_en: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autopilot_deadline_at: Option<String>,
 }
 
 /// Enrolled device profile keyed by `device_id` and bound to a `tailnet_identity`.

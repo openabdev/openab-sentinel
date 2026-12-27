@@ -1017,6 +1017,19 @@ pub fn spawn_auto_approve_if_eligible(
     app: &Arc<PtApp>,
     params: AutoApproveWindowParams,
 ) -> Option<tokio::task::JoinHandle<AutoApproveWindowOutcome>> {
+    spawn_auto_approve_with_deadline(app, params).map(|(handle, _)| handle)
+}
+
+/// Same as [`spawn_auto_approve_if_eligible`], also returning the server-anchored
+/// Autopilot pending-window deadline (`#308`) when a **Green** (`RiskLevel::None`) hold
+/// enters a pending window. Always returns `None` for the deadline on Orange/Red holds.
+pub fn spawn_auto_approve_with_deadline(
+    app: &Arc<PtApp>,
+    params: AutoApproveWindowParams,
+) -> Option<(
+    tokio::task::JoinHandle<AutoApproveWindowOutcome>,
+    Option<time::OffsetDateTime>,
+)> {
     if params.initial_max_tier == AutopilotMaxTier::Off {
         return None;
     }
@@ -1036,10 +1049,16 @@ pub fn spawn_auto_approve_if_eligible(
     {
         return None;
     }
+    let deadline_at = if final_risk == RiskLevel::None && !params.pending_window.is_zero() {
+        let dur = time::Duration::try_from(params.pending_window).unwrap_or(time::Duration::MAX);
+        Some(time::OffsetDateTime::now_utc() + dur)
+    } else {
+        None
+    };
     let app_clone = Arc::clone(app);
     let log_request_id = params.held_id.clone();
     let log_grant_id = grant.grant_id.clone();
-    Some(tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let outcome = run_auto_approve_window(&app_clone, params).await;
         match &outcome {
             AutoApproveWindowOutcome::Approved(ApproveResult::Success) => {}
@@ -1051,7 +1070,8 @@ pub fn spawn_auto_approve_if_eligible(
             }
         }
         outcome
-    }))
+    });
+    Some((handle, deadline_at))
 }
 
 #[cfg(test)]
@@ -3087,5 +3107,106 @@ pending_window_secs = 10
             audit.contains(r#""classifier_version":"per_caller_v1""#),
             "expected bumped classifier_version in cancelled audit line, got: {audit}"
         );
+    }
+
+    #[tokio::test]
+    async fn deadline_returned_only_for_eligible_green_holds() {
+        let buf = SharedBuf::default();
+        let (app, _path, _dir) = make_test_app(&policy_toml("green", r#"["green"]"#), buf);
+
+        // 1. Green + max_tier=Green + grant allows green -> returns Some(deadline).
+        let (handle, deadline) = spawn_auto_approve_with_deadline(
+            &app,
+            AutoApproveWindowParams {
+                held_id: "h-green".to_string(),
+                identity: "alice".to_string(),
+                route: "github".to_string(),
+                method: "POST".to_string(),
+                path: "/repos/o/r/issues/1/comments".to_string(),
+                body: br#"{"body":"ok"}"#.to_vec(),
+                initial_generation: 1,
+                initial_max_tier: AutopilotMaxTier::Green,
+                initial_grant: Some(MatchedHoldGrant {
+                    grant_id: "g1".to_string(),
+                    allows_green: true,
+                    allows_orange: false,
+                }),
+                pending_window: Duration::from_secs(15),
+            },
+        )
+        .expect("green hold must spawn autopilot");
+        assert!(deadline.is_some(), "eligible green hold must set deadline");
+        handle.abort();
+
+        // 2. Autopilot Off -> returns None.
+        assert!(spawn_auto_approve_with_deadline(
+            &app,
+            AutoApproveWindowParams {
+                held_id: "h-off".to_string(),
+                identity: "alice".to_string(),
+                route: "github".to_string(),
+                method: "POST".to_string(),
+                path: "/repos/o/r/issues/1/comments".to_string(),
+                body: br#"{"body":"ok"}"#.to_vec(),
+                initial_generation: 1,
+                initial_max_tier: AutopilotMaxTier::Off,
+                initial_grant: Some(MatchedHoldGrant {
+                    grant_id: "g1".to_string(),
+                    allows_green: true,
+                    allows_orange: false,
+                }),
+                pending_window: Duration::from_secs(15),
+            },
+        )
+        .is_none());
+
+        // 3. Orange hold even with max_tier=Orange + allows_orange -> deadline MUST be None (#308).
+        let (orange_handle, orange_deadline) = spawn_auto_approve_with_deadline(
+            &app,
+            AutoApproveWindowParams {
+                held_id: "h-orange".to_string(),
+                identity: "alice".to_string(),
+                route: "github".to_string(),
+                method: "POST".to_string(),
+                path: "/repos/o/r/issues".to_string(),
+                body: br#"{"title":"hi"}"#.to_vec(),
+                initial_generation: 1,
+                initial_max_tier: AutopilotMaxTier::Orange,
+                initial_grant: Some(MatchedHoldGrant {
+                    grant_id: "g1".to_string(),
+                    allows_green: true,
+                    allows_orange: true,
+                }),
+                pending_window: Duration::from_secs(15),
+            },
+        )
+        .expect("orange opt-in hold may spawn autopilot");
+        assert!(
+            orange_deadline.is_none(),
+            "orange hold must NOT expose autopilot_deadline_at"
+        );
+        orange_handle.abort();
+
+        // 4. Red hold (DELETE) -> returns None.
+        assert!(spawn_auto_approve_with_deadline(
+            &app,
+            AutoApproveWindowParams {
+                held_id: "h-red".to_string(),
+                identity: "alice".to_string(),
+                route: "github".to_string(),
+                method: "DELETE".to_string(),
+                path: "/repos/o/r/git/refs/heads/feat".to_string(),
+                body: Vec::new(),
+                initial_generation: 1,
+                initial_max_tier: AutopilotMaxTier::Orange,
+                initial_grant: Some(MatchedHoldGrant {
+                    grant_id: "g1".to_string(),
+                    allows_green: true,
+                    allows_orange: true,
+                }),
+                pending_window: Duration::from_secs(15),
+            },
+        )
+        .is_none());
     }
 }

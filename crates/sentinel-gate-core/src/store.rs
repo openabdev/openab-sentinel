@@ -1908,6 +1908,7 @@ impl GateStore {
             raw_action: input.raw_action,
             github_login: input.github_login,
             payload: input.payload,
+            autopilot_deadline_at: input.autopilot_deadline_at,
         };
         guard.event_cursors.insert(event.id.clone(), cursor);
         if let Some(en) = action_en {
@@ -1955,6 +1956,7 @@ impl GateStore {
         event.status = EventStatus::Approved;
         // Hold-only retention (#274): clear decoded payload immediately on autopilot decision.
         event.payload = None;
+        event.autopilot_deadline_at = None;
         let marker = status_marker.trim();
         if !marker.is_empty() && !event.title.contains(marker) {
             if event.title.trim().is_empty() {
@@ -2442,6 +2444,7 @@ impl GateStore {
         event.resolved_at = Some(resolved_at.clone());
         // Hold-only retention (#274): clear decoded payload immediately once decided.
         event.payload = None;
+        event.autopilot_deadline_at = None;
         let updated_event = event.clone();
 
         // Echoed unauthenticated client claim (not cryptographically verified in v1).
@@ -3867,6 +3870,7 @@ impl GateStore {
                     event.status = EventStatus::Expired;
                     // Hold-only retention (#274): clear decoded payload immediately on expiry.
                     event.payload = None;
+                    event.autopilot_deadline_at = None;
                     true
                 }
             }
@@ -3974,6 +3978,7 @@ mod tests {
             raw_action: None,
             github_login: None,
             payload: None,
+            autopilot_deadline_at: None,
         }
     }
 

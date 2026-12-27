@@ -154,6 +154,7 @@ fn sample_event(id: &str, now: OffsetDateTime) -> PublishEventInput {
         github_login: None,
         payload: None,
         action_en: None,
+        autopilot_deadline_at: None,
     }
 }
 

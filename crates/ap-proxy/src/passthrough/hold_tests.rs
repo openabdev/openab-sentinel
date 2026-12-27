@@ -5909,6 +5909,11 @@ autopilot_tiers = ["green"]
             .get_event(&held_id, now)
             .expect("GateEvent must be published");
         assert_eq!(initial_ev.status, sentinel_gate_core::EventStatus::Pending);
+        let ap_deadline = initial_ev.autopilot_deadline_at.as_deref().expect(
+            "Green hold entering Autopilot pending window must carry autopilot_deadline_at",
+        );
+        sentinel_gate_core::parse_rfc3339(ap_deadline)
+            .expect("autopilot_deadline_at must be valid RFC 3339");
         let original_title = if initial_ev.title.trim().is_empty() {
             let t = "Issue #1 comment".to_string();
             assert!(store.update_event_display_metadata(&held_id, Some(t.clone()), None, None));
@@ -5924,6 +5929,10 @@ autopilot_tiers = ["green"]
             .get_event(&held_id, time::OffsetDateTime::now_utc())
             .expect("GateEvent must still exist");
         assert_eq!(updated_ev.status, sentinel_gate_core::EventStatus::Approved);
+        assert!(
+            updated_ev.autopilot_deadline_at.is_none(),
+            "autopilot_deadline_at must be cleared once resolved"
+        );
         assert!(
             updated_ev.title.contains("已由 autopilot 放行"),
             "title must carry autopilot marker: {:?}",
