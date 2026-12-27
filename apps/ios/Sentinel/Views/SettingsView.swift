@@ -26,6 +26,8 @@ enum AppVersionDisplay {
 
 struct SettingsView: View {
     @ObservedObject var appState: AppState
+    @Environment(\.sentinelPalette) private var palette
+    @Environment(\.sentinelIsDark) private var isDark
     var onOpenDrawer: (() -> Void)? = nil
     var isTopBarActive: Bool = true
     @State private var pairingMessage: String?
@@ -33,7 +35,7 @@ struct SettingsView: View {
 
     var body: some View {
         ZStack {
-            SentinelShellPalette.background
+            palette.appBackground
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
@@ -67,9 +69,81 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .listRowBackground(SentinelShellPalette.surface)
+            .listRowBackground(palette.surfaceBackground)
 
-            Section(L10n.t("settings_section_demo", appState.appLanguage)) {
+                        Section("外觀與主題") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("主題配色")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.textSecondary)
+
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3),
+                        spacing: 8
+                    ) {
+                        ForEach(AppTheme.allCases) { theme in
+                            let selected = appState.appTheme == theme
+                            Button {
+                                appState.appTheme = theme
+                            } label: {
+                                Text(theme.displayName)
+                                    .font(.subheadline.weight(selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? palette.onPrimary : palette.textPrimary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(selected ? palette.primary : palette.appBackground)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(selected ? palette.primary : palette.surfaceBorder, lineWidth: selected ? 1.5 : 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("appThemeChip_\(theme.rawValue)")
+                            .accessibilityLabel(theme.displayName)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+
+                    Text("明暗模式")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.textSecondary)
+                        .padding(.top, 4)
+
+                    HStack(spacing: 6) {
+                        ForEach(AppearanceMode.allCases) { mode in
+                            let selected = appState.appearanceMode == mode
+                            Button {
+                                appState.appearanceMode = mode
+                            } label: {
+                                Text(mode.displayName)
+                                    .font(.subheadline.weight(selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? palette.onPrimary : palette.textPrimary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 9)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(selected ? palette.primary : palette.appBackground)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(selected ? palette.primary : palette.surfaceBorder, lineWidth: selected ? 1.5 : 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("appearanceMode_\(mode.rawValue)")
+                            .accessibilityLabel(mode.displayName)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+            .listRowBackground(palette.surfaceBackground)
+
+                        Section(L10n.t("settings_section_demo", appState.appLanguage)) {
                 if appState.isDemoMode {
                     LabeledContent(L10n.t("settings_demo_current_profile", appState.appLanguage), value: DemoFixtures.profileName)
                     Stepper(
@@ -103,7 +177,7 @@ struct SettingsView: View {
                     .accessibilityIdentifier("settingsTryDemoButton")
                 }
             }
-            .listRowBackground(SentinelShellPalette.surface)
+            .listRowBackground(palette.surfaceBackground)
 
             Section(L10n.t("settings_section_endpoint", appState.appLanguage)) {
                 TextField("https://sentinel.example.ts.net", text: $appState.endpoint)
@@ -122,13 +196,13 @@ struct SettingsView: View {
                     LabeledContent(L10n.t("settings_device_id", appState.appLanguage)) {
                         Text(record.deviceId)
                             .font(.caption.monospaced())
-                            .foregroundStyle(SentinelShellPalette.primaryText)
+                            .foregroundStyle(palette.textPrimary)
                             .accessibilityIdentifier("pairedDeviceIdText")
                     }
                     LabeledContent(L10n.t("settings_rp_id", appState.appLanguage)) {
                         Text(record.rpId)
                             .font(.caption.monospaced())
-                            .foregroundStyle(SentinelShellPalette.secondaryText)
+                            .foregroundStyle(palette.textSecondary)
                     }
                 }
 
@@ -180,7 +254,7 @@ struct SettingsView: View {
                 } else if appState.canUnpair {
                     Text(L10n.t("settings_repair_note", appState.appLanguage))
                         .font(.caption)
-                        .foregroundStyle(SentinelShellPalette.secondaryText)
+                        .foregroundStyle(palette.textSecondary)
                 }
 
                 if case .pendingRevoke(_, let reason) = appState.pairingState {
@@ -227,10 +301,10 @@ struct SettingsView: View {
                 if let pairingMessage {
                     Text(pairingMessage)
                         .font(.caption)
-                        .foregroundStyle(SentinelShellPalette.secondaryText)
+                        .foregroundStyle(palette.textSecondary)
                 }
             }
-            .listRowBackground(SentinelShellPalette.surface)
+            .listRowBackground(palette.surfaceBackground)
 
             Section(L10n.t("settings_section_theme", appState.appLanguage)) {
                 Picker(L10n.t("settings_theme_picker", appState.appLanguage), selection: $appState.themeID) {
@@ -254,7 +328,7 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }
-            .listRowBackground(SentinelShellPalette.surface)
+            .listRowBackground(palette.surfaceBackground)
 
             Section(L10n.t("settings_section_faceid", appState.appLanguage)) {
                 ForEach(FaceIDPolicy.allCases) { policy in
@@ -287,7 +361,7 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("faceIDRejectBypassNote")
             }
-            .listRowBackground(SentinelShellPalette.surface)
+            .listRowBackground(palette.surfaceBackground)
 
             Section(L10n.t("settings_section_connection", appState.appLanguage)) {
                 Picker(L10n.t("settings_connection_picker", appState.appLanguage), selection: $appState.connectionMode) {
@@ -301,7 +375,7 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .listRowBackground(SentinelShellPalette.surface)
+            .listRowBackground(palette.surfaceBackground)
 
             Section(L10n.t("settings_section_identity", appState.appLanguage)) {
                 LabeledContent(L10n.t("settings_identity_device", appState.appLanguage)) {
@@ -326,7 +400,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .listRowBackground(SentinelShellPalette.surface)
+            .listRowBackground(palette.surfaceBackground)
 
             Section(L10n.t("settings_section_icon", appState.appLanguage)) {
                 HStack(spacing: 12) {
@@ -351,7 +425,7 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .listRowBackground(SentinelShellPalette.surface)
+            .listRowBackground(palette.surfaceBackground)
 
             Section(L10n.t("settings_section_autopilot", appState.appLanguage)) {
                 LabeledContent("目前模式") {
@@ -435,10 +509,10 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
-            .listRowBackground(SentinelShellPalette.surface)
+            .listRowBackground(palette.surfaceBackground)
         }
                 .scrollContentBackground(.hidden)
-                .background(SentinelShellPalette.background)
+                .background(palette.appBackground)
                 .environment(\.defaultMinListRowHeight, 44)
             }
         }
@@ -474,14 +548,14 @@ struct SettingsView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(isSelected ? Color.accentColor : SentinelShellPalette.hairline, lineWidth: isSelected ? 2 : 1)
+                                .stroke(isSelected ? palette.primary : palette.surfaceBorder, lineWidth: isSelected ? 2 : 1)
                         )
 
                     if isSelected {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 18))
-                            .foregroundStyle(.tint)
-                            .background(Circle().fill(SentinelShellPalette.surface))
+                            .foregroundStyle(palette.primary)
+                            .background(Circle().fill(palette.surfaceBackground))
                             .offset(x: 6, y: -6)
                     }
                 }
@@ -490,11 +564,11 @@ struct SettingsView: View {
                 VStack(spacing: 2) {
                     Text(title)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(SentinelShellPalette.primaryText)
+                        .foregroundStyle(palette.textPrimary)
                         .lineLimit(1)
                     Text(subtitle)
                         .font(.caption2)
-                        .foregroundStyle(SentinelShellPalette.secondaryText)
+                        .foregroundStyle(palette.textSecondary)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -502,11 +576,11 @@ struct SettingsView: View {
             .padding(.horizontal, 8)
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(isSelected ? Color.accentColor.opacity(0.14) : SentinelShellPalette.background.opacity(0.6))
+                    .fill(isSelected ? palette.selectedSurface : palette.appBackground.opacity(0.75))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(isSelected ? Color.accentColor.opacity(0.75) : SentinelShellPalette.hairline, lineWidth: 1)
+                    .stroke(isSelected ? palette.primary : palette.surfaceBorder, lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
@@ -553,7 +627,7 @@ struct SettingsView: View {
     private var pairingStatusColor: Color {
         switch appState.pairingState {
         case .unpaired:
-            return SentinelShellPalette.secondaryText
+            return palette.textSecondary
         case .pairing:
             return .yellow
         case .paired:

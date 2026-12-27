@@ -4,9 +4,10 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.content.res.ColorStateList
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
-import android.content.res.ColorStateList
 import android.os.Build
 import android.text.TextUtils
 import android.view.Gravity
@@ -32,10 +33,14 @@ import com.ttmuse.sentinel.crypto.DeviceKeyInfo
 import com.ttmuse.sentinel.demo.DemoEventGenerator
 import com.ttmuse.sentinel.model.AppIconChoice
 import com.ttmuse.sentinel.model.AppLanguage
+import com.ttmuse.sentinel.model.AppTheme
+import com.ttmuse.sentinel.model.AppearanceMode
 import com.ttmuse.sentinel.model.AutopilotMode
 import com.ttmuse.sentinel.model.AutopilotStatusResponse
 import com.ttmuse.sentinel.model.BiometricPolicy
+import com.ttmuse.sentinel.model.CanonicalPalette
 import com.ttmuse.sentinel.model.EndpointProfile
+import com.ttmuse.sentinel.model.SemanticColors
 import com.ttmuse.sentinel.model.ThemeID
 import com.ttmuse.sentinel.store.ProfileStore
 import com.ttmuse.sentinel.store.UnpairResult
@@ -625,6 +630,8 @@ object SettingsDialog {
         fun onDemoModeChanged(enabled: Boolean)
         fun onDemoRateChanged(ratePerHour: Int) {}
         fun onThemeChanged(theme: ThemeID)
+        fun onAppThemeChanged(theme: AppTheme) {}
+        fun onAppearanceModeChanged(mode: AppearanceMode) {}
         fun onSwapSwipeChanged(swapped: Boolean)
         fun onBiometricPolicyChanged(policy: BiometricPolicy)
         fun onAppIconChanged(choice: AppIconChoice)
@@ -691,17 +698,30 @@ object SettingsDialog {
         val density = context.resources.displayMetrics.density
         val pad = (16 * density).toInt()
         val gap = (12 * density).toInt()
+        val smallGap = (8 * density).toInt()
+
+        var currentAppTheme = store.appTheme
+        var currentAppearance = store.appearanceMode
+        var currentIsDark = currentAppearance.isDark(AppearanceMode.isSystemDark(context))
+        var currentPalette = currentAppTheme.palette(currentIsDark)
+
+        val sectionTitleViews = mutableListOf<TextView>()
+        val primaryTextViews = mutableListOf<TextView>()
+        val secondaryTextViews = mutableListOf<TextView>()
+        val themedButtons = mutableListOf<Button>()
+        val themeChipViews = mutableMapOf<AppTheme, TextView>()
+        val appearanceChipViews = mutableMapOf<AppearanceMode, TextView>()
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#171A21"))
+            setBackgroundColor(currentPalette.surfaceBackground)
             setPadding(pad, pad, pad, pad)
         }
 
         // Read-only current endpoint info card mirroring the iOS endpoint section (#360).
         // Palette colors are dark-surface inspired-by tones (not exact SentinelShellPalette values).
         // Version row is an Android-only addition per owner direction.
-        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_current_endpoint)))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_current_endpoint), currentPalette).also { sectionTitleViews.add(it) })
         val infoCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedCardBackground(density)
@@ -732,32 +752,116 @@ object SettingsDialog {
         root.addView(infoCard)
 
         root.addView(spacer(context, gap))
-        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_language)))
-        val languageGroup = RadioGroup(context)
-        AppLanguage.entries.forEach { lang ->
-            val rb = RadioButton(context).apply {
-                text = lang.displayName
-                setTextColor(Color.parseColor("#E5E7EB"))
-                isChecked = store.appLanguage == lang
-                setOnClickListener {
-                    if (store.appLanguage != lang) {
-                        store.appLanguage = lang
-                        listener.onLanguageChanged(lang)
-                    }
-                }
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_language), currentPalette).also { sectionTitleViews.add(it) })
+        val languageGroup = buildSingleChoiceRadioGroup(
+            context = context,
+            options = AppLanguage.entries,
+            initialSelection = store.appLanguage,
+            labelOf = { it.displayName },
+            palette = currentPalette,
+            primaryTextViews = primaryTextViews
+        ) { lang ->
+            if (store.appLanguage != lang) {
+                store.appLanguage = lang
+                listener.onLanguageChanged(lang)
             }
-            languageGroup.addView(rb)
         }
         root.addView(languageGroup)
         root.addView(TextView(context).apply {
             text = lctx.getString(R.string.settings_language_hint)
             textSize = 11f
-            setTextColor(Color.parseColor("#9CA3AF"))
+            setTextColor(currentPalette.textSecondary)
             setPadding(0, 2, 0, 4)
+            secondaryTextViews.add(this)
         })
 
         root.addView(spacer(context, gap))
-        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_demo)))
+        // --- Appearance & 6-Theme Palette Picker (#307) ---
+        root.addView(sectionTitle(context, "外觀與主題", currentPalette).also { sectionTitleViews.add(it) })
+        root.addView(TextView(context).apply {
+            text = "主題配色"
+            textSize = 12f
+            setTextColor(currentPalette.textSecondary)
+            setPadding(0, 0, 0, (6 * density).toInt())
+            secondaryTextViews.add(this)
+        })
+
+        // 2×3 rounded chip button grid (no color dots)
+        val themeGrid = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val allThemes = AppTheme.entries
+        for (rowIdx in 0 until 2) {
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    if (rowIdx > 0) topMargin = smallGap
+                }
+            }
+            for (colIdx in 0 until 3) {
+                val theme = allThemes[rowIdx * 3 + colIdx]
+                val chip = TextView(context).apply {
+                    text = theme.displayName
+                    textSize = 13f
+                    gravity = Gravity.CENTER
+                    setPadding((8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt(), (10 * density).toInt())
+                    isClickable = true
+                    isFocusable = true
+                    contentDescription = "主題 ${theme.displayName}"
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (colIdx > 0) marginStart = smallGap
+                    }
+                }
+                themeChipViews[theme] = chip
+                row.addView(chip)
+            }
+            themeGrid.addView(row)
+        }
+        root.addView(themeGrid)
+
+        root.addView(TextView(context).apply {
+            text = "明暗模式"
+            textSize = 12f
+            setTextColor(currentPalette.textSecondary)
+            setPadding(0, (10 * density).toInt(), 0, (6 * density).toInt())
+            secondaryTextViews.add(this)
+        })
+
+        // 3-way appearance toggle: 跟隨系統 (default) / 淺色 / 深色
+        val appearanceRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        AppearanceMode.entries.forEachIndexed { idx, mode ->
+            val chip = TextView(context).apply {
+                text = mode.displayName
+                textSize = 12.5f
+                gravity = Gravity.CENTER
+                setPadding((6 * density).toInt(), (9 * density).toInt(), (6 * density).toInt(), (9 * density).toInt())
+                isClickable = true
+                isFocusable = true
+                contentDescription = "外觀 ${mode.displayName}"
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx > 0) marginStart = (6 * density).toInt()
+                }
+            }
+            appearanceChipViews[mode] = chip
+            appearanceRow.addView(chip)
+        }
+        root.addView(appearanceRow)
+
+        root.addView(spacer(context, gap))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_demo), currentPalette).also { sectionTitleViews.add(it) })
         val rateLabel = TextView(context).apply {
             val r = store.demoRatePerHour
             text = lctx.getString(
@@ -766,8 +870,9 @@ object SettingsDialog {
                 DemoEventGenerator.avgMinutesPerRequest(r)
             )
             textSize = 12f
-            setTextColor(Color.parseColor("#E5E7EB"))
+            setTextColor(currentPalette.textPrimary)
             setPadding(0, 6, 0, 2)
+            primaryTextViews.add(this)
         }
         val demoControlsContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -795,11 +900,12 @@ object SettingsDialog {
         )
         val demoSwitch = Switch(context).apply {
             text = lctx.getString(R.string.settings_demo_switch)
-            setTextColor(Color.parseColor("#F3F4F6"))
+            setTextColor(currentPalette.textPrimary)
             isChecked = store.demoModeEnabled
             setOnCheckedChangeListener { _, checked ->
                 demoController.onToggleChanged(checked)
             }
+            primaryTextViews.add(this)
         }
         root.addView(demoSwitch)
 
@@ -831,11 +937,12 @@ object SettingsDialog {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = (6 * density).toInt() }
+            themedButtons.add(this)
         })
         root.addView(demoControlsContainer)
 
         root.addView(spacer(context, gap))
-        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_biometric)))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_biometric), currentPalette).also { sectionTitleViews.add(it) })
         val bioGroup = buildSingleChoiceRadioGroup(
             context = context,
             options = BiometricPolicy.entries,
@@ -845,6 +952,7 @@ object SettingsDialog {
         ) { policy ->
             store.biometricPolicy = policy
             listener.onBiometricPolicyChanged(policy)
+
         }
         root.addView(bioGroup)
 
@@ -854,41 +962,48 @@ object SettingsDialog {
             context = context,
             options = ThemeID.entries,
             initialSelection = store.themeId,
-            labelOf = { AppLocalizer.themeLabel(lctx, it) }
+            labelOf = { AppLocalizer.themeLabel(lctx, it) },
+            palette = currentPalette,
+            primaryTextViews = primaryTextViews
         ) { theme ->
             store.themeId = theme
             listener.onThemeChanged(theme)
+
         }
         root.addView(themeGroup)
 
         root.addView(spacer(context, gap))
-        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_swipe)))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_swipe), currentPalette).also { sectionTitleViews.add(it) })
         val swipeSwitch = Switch(context).apply {
             text = lctx.getString(R.string.settings_swipe_swap)
-            setTextColor(Color.parseColor("#F3F4F6"))
+            setTextColor(currentPalette.textPrimary)
             isChecked = store.swapSwipeDirection
             setOnCheckedChangeListener { _, checked ->
                 store.swapSwipeDirection = checked
                 listener.onSwapSwipeChanged(checked)
             }
+            primaryTextViews.add(this)
         }
         root.addView(swipeSwitch)
 
         root.addView(spacer(context, gap))
-        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_app_icon)))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_app_icon), currentPalette).also { sectionTitleViews.add(it) })
         val iconGroup = buildSingleChoiceRadioGroup(
             context = context,
             options = AppIconChoice.entries,
             initialSelection = store.appIconChoice,
-            labelOf = { AppLocalizer.appIconName(lctx, it) }
+            labelOf = { AppLocalizer.appIconName(lctx, it) },
+            palette = currentPalette,
+            primaryTextViews = primaryTextViews
         ) { choice ->
             store.appIconChoice = choice
             listener.onAppIconChanged(choice)
+
         }
         root.addView(iconGroup)
 
         root.addView(spacer(context, gap))
-        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_endpoints)))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_endpoints), currentPalette).also { sectionTitleViews.add(it) })
         val profilesContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -896,12 +1011,15 @@ object SettingsDialog {
 
         val endpointInput = EditText(context).apply {
             hint = lctx.getString(R.string.settings_endpoint_hint)
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#6B7280"))
+            setTextColor(currentPalette.textPrimary)
+            setHintTextColor(currentPalette.textMuted)
         }
         root.addView(endpointInput)
 
-        val scroll = ScrollView(context).apply { addView(root) }
+        val scroll = ScrollView(context).apply {
+            setBackgroundColor(currentPalette.surfaceBackground)
+            addView(root)
+        }
         val dialog = AlertDialog.Builder(context)
             .setTitle(lctx.getString(R.string.settings_title))
             .setView(scroll)
@@ -924,6 +1042,7 @@ object SettingsDialog {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = (8 * density).toInt() }
+            themedButtons.add(this)
         }
         root.addView(pairButton)
 
@@ -979,21 +1098,23 @@ object SettingsDialog {
         }
 
         root.addView(spacer(context, gap))
-        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_autopilot)))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_autopilot), currentPalette).also { sectionTitleViews.add(it) })
         val autopilotModeText = TextView(context).apply {
             textSize = 13f
-            setTextColor(Color.parseColor("#E5E7EB"))
+            setTextColor(currentPalette.textPrimary)
+            primaryTextViews.add(this)
         }
         root.addView(autopilotModeText)
         val autopilotScopeText = TextView(context).apply {
             textSize = 12f
-            setTextColor(Color.parseColor("#9CA3AF"))
+            setTextColor(currentPalette.textSecondary)
+            secondaryTextViews.add(this)
             setPadding(0, 4, 0, 6)
         }
         root.addView(autopilotScopeText)
         val autopilotErrorText = TextView(context).apply {
             textSize = 12f
-            setTextColor(Color.parseColor("#FCA5A5"))
+            setTextColor(Color.parseColor(SemanticColors.errorTextHex(currentIsDark)))
             visibility = View.GONE
         }
         root.addView(autopilotErrorText)
@@ -1015,12 +1136,14 @@ object SettingsDialog {
             }
             listener.onToggleAutopilot(target)
         }
+        themedButtons.add(autopilotToggleBtn)
         val autopilotRefreshBtn = modernActionButton(
             context = context,
             label = lctx.getString(R.string.settings_autopilot_refresh),
             primary = false,
             density = density
         ) { listener.onRefreshAutopilot() }
+        themedButtons.add(autopilotRefreshBtn)
         autopilotActions.addView(
             autopilotToggleBtn,
             LinearLayout.LayoutParams(
@@ -1039,7 +1162,8 @@ object SettingsDialog {
         root.addView(TextView(context).apply {
             text = lctx.getString(R.string.settings_autopilot_note)
             textSize = 11f
-            setTextColor(Color.parseColor("#9CA3AF"))
+            setTextColor(currentPalette.textSecondary)
+            secondaryTextViews.add(this)
             setPadding(0, 2, 0, 4)
         })
 
@@ -1070,10 +1194,12 @@ object SettingsDialog {
         }
 
         root.addView(spacer(context, gap))
-        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_keystore)))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_keystore), currentPalette).also { sectionTitleViews.add(it) })
+
         val diagView = TextView(context).apply {
             textSize = 12f
-            setTextColor(Color.parseColor("#9CA3AF"))
+            setTextColor(currentPalette.textSecondary)
+            secondaryTextViews.add(this)
         }
         root.addView(diagView)
 
@@ -1107,7 +1233,7 @@ object SettingsDialog {
                 profilesContainer.addView(TextView(context).apply {
                     text = lctx.getString(R.string.settings_no_endpoints)
                     textSize = 12f
-                    setTextColor(Color.parseColor("#9CA3AF"))
+                    setTextColor(currentPalette.textSecondary)
                 })
             } else {
                 state.profiles.forEach { p ->
@@ -1227,7 +1353,7 @@ object SettingsDialog {
                         card.addView(TextView(context).apply {
                             text = rowError
                             textSize = 12f
-                            setTextColor(Color.parseColor("#FCA5A5"))
+                            setTextColor(Color.parseColor(SemanticColors.errorTextHex(currentIsDark)))
                             setPadding(0, (6 * density).toInt(), 0, 0)
                         })
                     }
@@ -1235,6 +1361,78 @@ object SettingsDialog {
                 }
             }
             diagView.text = state.formatKeyDiagnostics(lctx)
+        }
+
+        val applyThemeChrome: () -> Unit = {
+            currentIsDark = currentAppearance.isDark(AppearanceMode.isSystemDark(context))
+            currentPalette = currentAppTheme.palette(currentIsDark)
+            root.setBackgroundColor(currentPalette.surfaceBackground)
+            scroll.setBackgroundColor(currentPalette.surfaceBackground)
+            sectionTitleViews.forEach { it.setTextColor(currentPalette.titleText) }
+            primaryTextViews.forEach { it.setTextColor(currentPalette.textPrimary) }
+            secondaryTextViews.forEach { it.setTextColor(currentPalette.textSecondary) }
+            endpointInput.setTextColor(currentPalette.textPrimary)
+            endpointInput.setHintTextColor(currentPalette.textMuted)
+            val strokePx = (1 * density).toInt().coerceAtLeast(1)
+            val selectedStrokePx = (1.5f * density).toInt().coerceAtLeast(1)
+            themeChipViews.forEach { (theme, chip) ->
+                val selected = theme == currentAppTheme
+                chip.setTextColor(if (selected) currentPalette.onPrimary else currentPalette.textPrimary)
+                chip.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                chip.background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 10f * density
+                    setColor(if (selected) currentPalette.primary else currentPalette.appBackground)
+                    setStroke(
+                        if (selected) selectedStrokePx else strokePx,
+                        if (selected) currentPalette.primary else currentPalette.surfaceBorder
+                    )
+                }
+            }
+            appearanceChipViews.forEach { (mode, chip) ->
+                val selected = mode == currentAppearance
+                chip.setTextColor(if (selected) currentPalette.onPrimary else currentPalette.textPrimary)
+                chip.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                chip.background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 10f * density
+                    setColor(if (selected) currentPalette.primary else currentPalette.appBackground)
+                    setStroke(
+                        if (selected) selectedStrokePx else strokePx,
+                        if (selected) currentPalette.primary else currentPalette.surfaceBorder
+                    )
+                }
+            }
+            dialog.window?.let { win ->
+                win.setBackgroundDrawable(ColorDrawable(currentPalette.surfaceBackground))
+                WindowInsetsControllerCompat(win, win.decorView).apply {
+                    isAppearanceLightStatusBars = !currentIsDark
+                    isAppearanceLightNavigationBars = !currentIsDark
+                }
+            }
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setTextColor(currentPalette.primary)
+            val titleId = context.resources.getIdentifier("alertTitle", "id", "androidx.appcompat")
+            if (titleId != 0) {
+                dialog.findViewById<TextView>(titleId)?.setTextColor(currentPalette.textPrimary)
+            }
+            renderProfileState(handle.state)
+        }
+
+        themeChipViews.forEach { (theme, chip) ->
+            chip.setOnClickListener {
+                currentAppTheme = theme
+                store.appTheme = theme
+                applyThemeChrome()
+                listener.onAppThemeChanged(theme)
+            }
+        }
+        appearanceChipViews.forEach { (mode, chip) ->
+            chip.setOnClickListener {
+                currentAppearance = mode
+                store.appearanceMode = mode
+                applyThemeChrome()
+                listener.onAppearanceModeChanged(mode)
+            }
         }
 
         handle = Handle(
@@ -1245,18 +1443,15 @@ object SettingsDialog {
             initialState = initialState,
             initialAutopilotState = initialAutopilotState
         )
-        renderProfileState(initialState)
+        applyThemeChrome()
         renderAutopilotState(initialAutopilotState)
 
         dialog.setOnDismissListener { onDismiss(handle) }
         dialog.show()
+        applyThemeChrome()
         dialog.window?.let { win ->
             @Suppress("DEPRECATION")
             win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-            WindowInsetsControllerCompat(win, win.decorView).apply {
-                isAppearanceLightStatusBars = false
-                isAppearanceLightNavigationBars = false
-            }
         }
         ViewCompat.requestApplyInsets(scroll)
         return handle
@@ -1267,6 +1462,8 @@ object SettingsDialog {
         options: List<T>,
         initialSelection: T,
         labelOf: (T) -> String,
+        palette: CanonicalPalette,
+        primaryTextViews: MutableList<TextView>,
         textSizeSp: Float? = null,
         onSelected: (T) -> Unit
     ): RadioGroup {
@@ -1284,8 +1481,9 @@ object SettingsDialog {
                         this.id = id
                         text = label
                         textSizeSp?.let { textSize = it }
-                        setTextColor(Color.parseColor("#E5E7EB"))
+                        setTextColor(palette.textPrimary)
                         isChecked = false
+                        primaryTextViews.add(this)
                     }
                     group.addView(rb)
                 }
@@ -1489,12 +1687,12 @@ object SettingsDialog {
         return container
     }
 
-    private fun sectionTitle(context: Context, title: String): TextView =
+    private fun sectionTitle(context: Context, title: String, palette: CanonicalPalette): TextView =
         TextView(context).apply {
             text = title
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#93C5FD"))
+            setTextColor(palette.titleText)
             setPadding(0, 4, 0, 6)
         }
 

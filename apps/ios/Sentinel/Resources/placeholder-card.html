@@ -6,18 +6,61 @@
 <title>Sentinel Gate Cards</title>
 <style>
   :root {
-    --bg: #0f1115;
-    --surface: #171a21;
-    --surface-2: #1f2430;
-    --border: #2a3140;
-    --text: #f3f4f6;
-    --muted: #9ca3af;
-    --accent: #3b82f6;
+    --bg: #1a1613;
+    --surface: #25201c;
+    --surface-2: #1e3331;
+    --border: #3d342d;
+    --divider: #383029;
+    --primary: #2fb4ac;
+    --on-primary: #0b201f;
+    --title: #5dd3cb;
+    --text: #f5ece3;
+    --text-secondary: #b8a89b;
+    --muted: #9a8a7e;
+    --accent: #fb923c;
+    --badge-bg: #3a2416;
+    --badge-border: #6b3b1c;
+    --badge-text: #fdba74;
+    --card-shadow: 0 8px 24px rgba(0,0,0,0.28);
+    --reason-bg: rgba(148, 163, 184, 0.08);
+    --reason-border: rgba(148, 163, 184, 0.55);
     --approve: #16a34a;
     --reject: #dc2626;
     --orange: #f59e0b;
+    --orange-text: #fcd34d;
+    --orange-bg: rgba(245,158,11,0.18);
+    --orange-border: rgba(245,158,11,0.32);
     --red: #ef4444;
+    --red-text: #fca5a5;
+    --red-bg: rgba(239,68,68,0.22);
+    --red-border: rgba(239,68,68,0.36);
     --green: #22c55e;
+    --green-text: #86efac;
+    --green-bg: rgba(34,197,94,0.18);
+    --green-border: rgba(34,197,94,0.32);
+    --disabled-bg: #374151;
+    --disabled-text: #9ca3af;
+  }
+  body[data-mode="light"] {
+    --card-shadow: 0 6px 18px rgba(15,23,42,0.08);
+    --reason-bg: rgba(15, 23, 42, 0.04);
+    --reason-border: rgba(100, 116, 139, 0.45);
+    --approve: #15803d;
+    --reject: #b91c1c;
+    --orange: #d97706;
+    --orange-text: #b45309;
+    --orange-bg: rgba(217,119,6,0.14);
+    --orange-border: rgba(217,119,6,0.35);
+    --red: #dc2626;
+    --red-text: #b91c1c;
+    --red-bg: rgba(220,38,38,0.14);
+    --red-border: rgba(220,38,38,0.35);
+    --green: #16a34a;
+    --green-text: #166534;
+    --green-bg: rgba(22,163,74,0.14);
+    --green-border: rgba(22,163,74,0.35);
+    --disabled-bg: #e5e7eb;
+    --disabled-text: #6b7280;
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   body {
@@ -34,7 +77,7 @@
     border-radius: 16px;
     padding: 12px 14px;
     margin-bottom: 8px;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.28);
+    box-shadow: var(--card-shadow);
   }
   .card.risk-orange { border-left: 4px solid var(--orange); }
   .card.risk-red { border-left: 4px solid var(--red); }
@@ -56,8 +99,9 @@
     font-size: 13px;
     padding: 4px 10px;
     border-radius: 8px;
-    background: rgba(59,130,246,0.18);
-    color: #bfdbfe;
+    background: var(--badge-bg);
+    border: 1px solid var(--badge-border);
+    color: var(--badge-text);
   }
   .risk-badge {
     font-size: 11px;
@@ -65,9 +109,9 @@
     padding: 3px 8px;
     border-radius: 999px;
   }
-  .risk-badge.orange { background: rgba(245,158,11,0.18); color: #fcd34d; }
-  .risk-badge.red { background: rgba(239,68,68,0.22); color: #fca5a5; }
-  .risk-badge.none { background: rgba(34,197,94,0.18); color: #86efac; }
+  .risk-badge.orange { background: var(--orange-bg); color: var(--orange-text); }
+  .risk-badge.red { background: var(--red-bg); color: var(--red-text); }
+  .risk-badge.none { background: var(--green-bg); color: var(--green-text); }
 
   /* Style B: Official Sentinel Gate (Near Push-style) */
   body[data-theme="style-b"] .sg-topbar {
@@ -82,7 +126,7 @@
   }
   body[data-theme="style-b"] .sg-brand {
     letter-spacing: 0.02em;
-    color: #9ca3af;
+    color: var(--text-secondary);
   }
   body[data-theme="style-b"] .caller-row {
     display: inline-flex;
@@ -90,7 +134,7 @@
     gap: 5px;
     font-size: 12px;
     font-weight: 500;
-    color: #93c5fd;
+    color: var(--primary);
   }
   body[data-theme="style-b"] .caller-icon {
     width: 13px;
@@ -107,7 +151,7 @@
   }
   .card-preview {
     font-size: 13.5px;
-    color: #d1d5db;
+    color: var(--text-secondary);
     margin: 0 0 8px 0;
     white-space: nowrap;
     overflow: hidden;
@@ -120,7 +164,7 @@
     letter-spacing: -0.025em;
     line-height: 1.15;
     margin: 0 0 4px 0;
-    color: #fff;
+    color: var(--text);
   }
   body[data-theme="style-b"] .hero-repo {
     font-size: 13px;
@@ -132,17 +176,17 @@
     font-size: 19px;
     font-weight: 700;
     line-height: 1.3;
-    color: #fff;
+    color: var(--text);
     margin: 0 0 6px 0;
   }
   .sg-reason {
     font-size: 13px;
     line-height: 1.4;
-    color: #d1d5db;
+    color: var(--text);
     margin: 0 0 10px 0;
     padding: 6px 10px;
-    border-left: 3px solid rgba(148, 163, 184, 0.55);
-    background: rgba(148, 163, 184, 0.08);
+    border-left: 3px solid var(--reason-border);
+    background: var(--reason-bg);
     border-radius: 0 6px 6px 0;
   }
   .sg-reason-label {
@@ -165,15 +209,15 @@
   .sg-reason-missing {
     font-size: 12.5px;
     font-weight: 700;
-    color: #fcd34d;
+    color: var(--orange-text);
     margin: 0 0 10px 0;
     padding: 5px 10px;
     border-left: 3px solid var(--orange);
-    background: rgba(245, 158, 11, 0.12);
+    background: var(--orange-bg);
     border-radius: 0 6px 6px 0;
   }
   body[data-theme="style-b"] .sg-scan {
-    border-top: 1px solid var(--border);
+    border-top: 1px solid var(--divider);
     padding-top: 8px;
     margin: 0 0 10px 0;
   }
@@ -195,8 +239,8 @@
     align-items: center;
     padding: 3px 0;
     font-size: 13px;
-    color: #e5e7eb;
-    border-bottom: 1px solid rgba(42, 49, 64, 0.55);
+    color: var(--text);
+    border-bottom: 1px solid var(--divider);
   }
   body[data-theme="style-b"] .sg-scan-item:last-child {
     border-bottom: none;
@@ -204,7 +248,7 @@
   body[data-theme="style-b"] .sg-scan-count {
     font-variant-numeric: tabular-nums;
     font-weight: 600;
-    color: #d1d5db;
+    color: var(--text-secondary);
   }
   body[data-theme="style-b"] .sg-status {
     display: flex;
@@ -220,11 +264,11 @@
     border-radius: 50%;
     flex-shrink: 0;
   }
-  body[data-theme="style-b"] .sg-status.red { color: #fca5a5; }
+  body[data-theme="style-b"] .sg-status.red { color: var(--red-text); }
   body[data-theme="style-b"] .sg-status.red .sg-status-dot { background: var(--red); }
-  body[data-theme="style-b"] .sg-status.orange { color: #fcd34d; }
+  body[data-theme="style-b"] .sg-status.orange { color: var(--orange-text); }
   body[data-theme="style-b"] .sg-status.orange .sg-status-dot { background: var(--orange); }
-  body[data-theme="style-b"] .sg-status.none { color: #86efac; }
+  body[data-theme="style-b"] .sg-status.none { color: var(--green-text); }
   body[data-theme="style-b"] .sg-status.none .sg-status-dot { background: var(--green); }
 
   /* Swipeable card deck */
@@ -293,23 +337,23 @@
   }
   .swipe-stamp.approve {
     left: 16px;
-    color: #86efac;
+    color: var(--green-text);
     border: 2px solid var(--approve);
-    background: rgba(22, 163, 74, 0.22);
+    background: var(--green-bg);
     transform: rotate(-8deg);
   }
   .swipe-stamp.reject {
     right: 16px;
-    color: #fca5a5;
+    color: var(--red-text);
     border: 2px solid var(--reject);
-    background: rgba(220, 38, 38, 0.22);
+    background: var(--red-bg);
     transform: rotate(8deg);
   }
   .swipe-stamp.locked {
     left: 16px;
-    color: #fcd34d;
+    color: var(--orange-text);
     border: 2px solid var(--orange);
-    background: rgba(245, 158, 11, 0.22);
+    background: var(--orange-bg);
     transform: rotate(-4deg);
   }
   .swipe-stamp.discard {
@@ -327,7 +371,7 @@
   }
   .swipe-feedback {
     font-size: 12px;
-    color: #fca5a5;
+    color: var(--red-text);
     text-align: center;
     min-height: 0;
     margin-top: 4px;
@@ -335,12 +379,12 @@
 
   /* Style A: Title-first */
   body[data-theme="style-a"] .card {
-    background: linear-gradient(180deg, #1b202b 0%, #151820 100%);
+    background: var(--surface);
   }
   body[data-theme="style-a"] .card-title {
     font-size: 20px;
     font-weight: 700;
-    color: #fff;
+    color: var(--text);
     margin: 4px 0 10px 0;
   }
   body[data-theme="style-a"] .meta-strip {
@@ -355,7 +399,7 @@
     border: 1px solid var(--border);
     padding: 4px 8px;
     border-radius: 8px;
-    color: #d1d5db;
+    color: var(--text-secondary);
   }
 
   /* Style C / D lightweight variants */
@@ -368,14 +412,14 @@
     color: var(--muted);
     margin: 4px 0;
   }
-  .meta-line strong { color: #e5e7eb; font-weight: 600; }
+  .meta-line strong { color: var(--text); font-weight: 600; }
   .reason {
     margin: 10px 0;
     padding: 10px 12px;
     background: var(--surface-2);
     border-radius: 10px;
     font-size: 13px;
-    color: #e5e7eb;
+    color: var(--text);
   }
   .scan-row {
     display: flex;
@@ -388,19 +432,19 @@
     font-weight: 600;
     padding: 4px 8px;
     border-radius: 6px;
-    background: rgba(245,158,11,0.14);
-    color: #fde68a;
-    border: 1px solid rgba(245,158,11,0.28);
+    background: var(--orange-bg);
+    color: var(--orange-text);
+    border: 1px solid var(--orange-border);
   }
   .scan-chip.red {
-    background: rgba(239,68,68,0.14);
-    color: #fecaca;
-    border-color: rgba(239,68,68,0.32);
+    background: var(--red-bg);
+    color: var(--red-text);
+    border-color: var(--red-border);
   }
   .scan-chip.none {
-    background: rgba(34,197,94,0.14);
-    color: #bbf7d0;
-    border-color: rgba(34,197,94,0.3);
+    background: var(--green-bg);
+    color: var(--green-text);
+    border-color: var(--green-border);
   }
   .expiry {
     font-size: 11px;
@@ -428,17 +472,17 @@
   .btn-view {
     background: var(--surface-2);
     border: 1px solid var(--border);
-    color: #e5e7eb;
+    color: var(--text);
     padding: 10px 14px;
   }
   .btn-approve:disabled {
-    background: #374151;
-    color: #9ca3af;
+    background: var(--disabled-bg);
+    color: var(--disabled-text);
     cursor: not-allowed;
   }
   .lock-note {
     font-size: 11px;
-    color: #fca5a5;
+    color: var(--red-text);
     margin-bottom: 6px;
   }
   .card.is-expired {
@@ -1241,10 +1285,48 @@
     });
   }
 
+  function applyPaletteVars(palette) {
+    if (!palette || typeof palette !== 'object') return;
+    const rootStyle = document.documentElement.style;
+    const map = {
+      bg: '--bg',
+      surface: '--surface',
+      surface2: '--surface-2',
+      border: '--border',
+      divider: '--divider',
+      primary: '--primary',
+      onPrimary: '--on-primary',
+      title: '--title',
+      accent: '--accent',
+      badgeBg: '--badge-bg',
+      badgeBorder: '--badge-border',
+      badgeText: '--badge-text',
+      text: '--text',
+      textSecondary: '--text-secondary',
+      muted: '--muted'
+    };
+    Object.keys(map).forEach((key) => {
+      if (typeof palette[key] === 'string' && palette[key].trim()) {
+        rootStyle.setProperty(map[key], palette[key].trim());
+      }
+    });
+    if (typeof palette.themeId === 'string' && palette.themeId.trim()) {
+      document.body.setAttribute('data-palette', palette.themeId.trim());
+    }
+    if (palette.mode === 'light' || palette.mode === 'dark') {
+      document.body.setAttribute('data-mode', palette.mode);
+    } else if (typeof palette.isDark === 'boolean') {
+      document.body.setAttribute('data-mode', palette.isDark ? 'dark' : 'light');
+    }
+  }
+
   window.SentinelApp = {
     applyTheme(themeId) {
       state.theme = themeId || 'style-b';
       render();
+    },
+    applyColorPalette(palette) {
+      applyPaletteVars(palette);
     },
     setEvents(events) {
       const nowMs = Date.now();

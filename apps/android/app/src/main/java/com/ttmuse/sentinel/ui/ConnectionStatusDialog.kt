@@ -8,10 +8,17 @@ import android.view.Gravity
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
+import com.ttmuse.sentinel.model.CanonicalPalette
 import com.ttmuse.sentinel.model.ConnectionStatusPresentation
+import com.ttmuse.sentinel.model.SemanticColors
 
 object ConnectionStatusDialog {
-    fun show(context: Context, presentation: ConnectionStatusPresentation) {
+    fun show(
+        context: Context,
+        presentation: ConnectionStatusPresentation,
+        palette: CanonicalPalette,
+        isDark: Boolean
+    ) {
         val density = context.resources.displayMetrics.density
         val pad = (16 * density).toInt()
         val smallPad = (8 * density).toInt()
@@ -19,7 +26,7 @@ object ConnectionStatusDialog {
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#171A21"))
+            setBackgroundColor(palette.surfaceBackground)
             setPadding(pad, pad, pad, pad)
         }
 
@@ -41,15 +48,15 @@ object ConnectionStatusDialog {
             text = presentation.statusLabel
             textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
+            setTextColor(palette.textPrimary)
         })
         root.addView(headerRow)
 
-        fun addRow(label: String, value: String, valueColor: Int = Color.parseColor("#E5E7EB")) {
+        fun addRow(label: String, value: String, valueColor: Int = palette.textPrimary) {
             root.addView(TextView(context).apply {
                 text = label
                 textSize = 11f
-                setTextColor(Color.parseColor("#9CA3AF"))
+                setTextColor(palette.textSecondary)
                 setPadding(0, smallPad, 0, (2 * density).toInt())
             })
             root.addView(TextView(context).apply {
@@ -64,13 +71,16 @@ object ConnectionStatusDialog {
         addRow("Transport", presentation.transportLabel)
         addRow("Last connected", presentation.lastConnectedText)
         presentation.lastErrorText?.let { err ->
-            addRow("Last error", err, Color.parseColor("#FCA5A5"))
+            addRow("Last error", err, Color.parseColor(SemanticColors.errorTextHex(isDark)))
         }
 
-        AlertDialog.Builder(context)
+        val dialog = AlertDialog.Builder(context)
             .setTitle("Connection Status")
             .setView(root)
             .setPositiveButton("Close", null)
-            .show()
+            .create()
+        dialog.show()
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(palette.surfaceBackground))
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setTextColor(palette.primary)
     }
 }

@@ -34,6 +34,7 @@ enum AppDestination: String, CaseIterable, Identifiable {
 }
 
 struct ShellTopBar<Trailing: View>: View {
+    @Environment(\.sentinelPalette) private var palette
     let title: String
     let onOpenDrawer: (() -> Void)?
     var menuAccessibilityLabel: String = "選單"
@@ -57,7 +58,7 @@ struct ShellTopBar<Trailing: View>: View {
                 Button(action: onOpenDrawer) {
                     Image(systemName: "line.3.horizontal")
                         .font(.system(size: 19, weight: .medium))
-                        .foregroundStyle(SentinelShellPalette.primaryText)
+                        .foregroundStyle(palette.textPrimary)
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
@@ -71,7 +72,7 @@ struct ShellTopBar<Trailing: View>: View {
 
             Text(title)
                 .font(.headline.weight(.semibold))
-                .foregroundStyle(SentinelShellPalette.primaryText)
+                .foregroundStyle(palette.titleText)
                 .lineLimit(1)
                 .accessibilityAddTraits(.isHeader)
 
@@ -81,25 +82,27 @@ struct ShellTopBar<Trailing: View>: View {
         }
         .frame(maxWidth: .infinity, minHeight: 44)
         .padding(.horizontal, 4)
-        .background(SentinelShellPalette.background)
+        .background(palette.surfaceBackground)
     }
 }
 
 struct RootView: View {
     @ObservedObject var appState: AppState
+    @Environment(\.sentinelPalette) private var palette
+    @Environment(\.sentinelIsDark) private var isDark
     @State private var selectedDestination: AppDestination = .cards
     @State private var isDrawerOpen = false
     @State private var isConnectionDetailPresented = false
 
     var body: some View {
         ZStack(alignment: .leading) {
-            SentinelShellPalette.background
+            palette.appBackground
                 .ignoresSafeArea()
 
             ZStack {
                 NavigationStack {
                     ZStack {
-                        SentinelShellPalette.background
+                        palette.appBackground
                             .ignoresSafeArea()
 
                         VStack(spacing: 0) {
@@ -131,6 +134,9 @@ struct RootView: View {
                                 SentinelWebView(
                                     events: appState.displayEvents,
                                     themeID: appState.themeID,
+                                    appTheme: appState.appTheme,
+                                    appearanceMode: appState.appearanceMode,
+                                    isDark: isDark,
                                     swapSwipeDirection: appState.swapSwipeDirection,
                                     language: appState.appLanguage,
                                     cardRenderRevision: appState.cardRenderRevision,
@@ -152,7 +158,7 @@ struct RootView: View {
                                         )
                                     }
                                 )
-                                .background(SentinelShellPalette.background)
+                                .background(palette.appBackground)
                                 .allowsHitTesting(appState.selectedEventForDetail == nil)
                                 .accessibilityHidden(appState.selectedEventForDetail != nil)
 
@@ -167,6 +173,8 @@ struct RootView: View {
                                         }
                                     )
                                     .id(expandedEvent.id)
+                                    .environment(\.sentinelPalette, palette)
+                                    .environment(\.sentinelIsDark, isDark)
                                     .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
                                     .zIndex(5)
                                 }
@@ -232,11 +240,13 @@ struct RootView: View {
                     .zIndex(20)
             }
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(appState.appearanceMode.colorScheme)
         .sheet(isPresented: $isConnectionDetailPresented) {
             ConnectionStatusDetailSheet(presentation: appState.connectionStatusPresentation)
                 .presentationDetents([.height(290), .medium])
-                .preferredColorScheme(.dark)
+                .environment(\.sentinelPalette, palette)
+                .environment(\.sentinelIsDark, isDark)
+                .preferredColorScheme(appState.appearanceMode.colorScheme)
         }
     }
 
@@ -377,10 +387,10 @@ struct RootView: View {
         }
         .frame(width: 250, alignment: .leading)
         .frame(maxHeight: .infinity)
-        .background(SentinelShellPalette.background.ignoresSafeArea())
+        .background(palette.surfaceBackground.ignoresSafeArea())
         .overlay(alignment: .trailing) {
             Rectangle()
-                .fill(SentinelShellPalette.hairline)
+                .fill(palette.divider)
                 .frame(width: 0.5)
                 .ignoresSafeArea()
         }
@@ -410,7 +420,7 @@ struct RootView: View {
             } label: {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 16))
-                    .foregroundStyle(SentinelShellPalette.secondaryText)
+                    .foregroundStyle(palette.textSecondary)
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
@@ -422,10 +432,10 @@ struct RootView: View {
         .padding(.vertical, 2)
         .background(
             RoundedRectangle(cornerRadius: 10)
-                .fill(SentinelShellPalette.surface.opacity(0.96))
+                .fill(palette.surfaceBackground.opacity(0.96))
                 .overlay(
                     RoundedRectangle(cornerRadius: 10)
-                        .stroke(isError ? Color.red.opacity(0.45) : SentinelShellPalette.hairline, lineWidth: 1)
+                        .stroke(isError ? Color.red.opacity(0.45) : palette.surfaceBorder, lineWidth: 1)
                 )
         )
         .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
@@ -559,6 +569,8 @@ private struct InlineExpandedCardView: View {
     let event: GateEvent
     @ObservedObject var appState: AppState
     let onCollapse: () -> Void
+    @Environment(\.sentinelPalette) private var palette
+    @Environment(\.sentinelIsDark) private var isDark
 
     @State private var cardState: InlineExpandedCardState
 
@@ -1141,7 +1153,7 @@ private struct InlineExpandedCardView: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(appState.appearanceMode.colorScheme)
         .onChange(of: event.id) { _, newId in
             cardState.resetForEvent(id: newId, isExpired: event.isExpired(at: appState.nowProvider()))
         }
@@ -1192,26 +1204,27 @@ private struct InlineExpandedCardView: View {
 }
 
 private struct PayloadFieldRow: View {
+    @Environment(\.sentinelPalette) private var palette
     let field: PayloadField
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(verbatim: field.label)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.textSecondary)
             Text(verbatim: DecodedPayload.quoteLinesForDisplay(field.value))
                 .font(.footnote.monospaced())
-                .foregroundStyle(SentinelShellPalette.primaryText)
+                .foregroundStyle(palette.textPrimary)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(8)
                 .background(
                     RoundedRectangle(cornerRadius: 8)
-                        .fill(Color(red: 0.067, green: 0.082, blue: 0.110))
+                        .fill(palette.appBackground)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color(red: 0.20, green: 0.255, blue: 0.333), lineWidth: 1)
+                        .stroke(palette.surfaceBorder, lineWidth: 1)
                 )
         }
         .padding(.vertical, 4)
@@ -1221,6 +1234,9 @@ private struct PayloadFieldRow: View {
 struct SentinelWebView: UIViewRepresentable {
     let events: [GateEvent]
     let themeID: ThemeID
+    let appTheme: AppTheme
+    let appearanceMode: AppearanceMode
+    let isDark: Bool
     let swapSwipeDirection: Bool
     var language: AppLanguage = .default
     let cardRenderRevision: Int
@@ -1249,10 +1265,14 @@ struct SentinelWebView: UIViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.isOpaque = false
-        webView.backgroundColor = SentinelShellPalette.uiBackground
-        webView.scrollView.backgroundColor = SentinelShellPalette.uiBackground
+        let bg = appTheme.palette(isDark: isDark).uiAppBackground
+        webView.backgroundColor = bg
+        webView.scrollView.backgroundColor = bg
 
         context.coordinator.lastThemeID = themeID
+        context.coordinator.lastAppTheme = appTheme
+        context.coordinator.lastAppearanceMode = appearanceMode
+        context.coordinator.lastIsDark = isDark
         context.coordinator.lastSwapSwipeDirection = swapSwipeDirection
         context.coordinator.lastLanguage = language
         context.coordinator.lastEvents = events
@@ -1267,14 +1287,23 @@ struct SentinelWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
+        let bg = appTheme.palette(isDark: isDark).uiAppBackground
+        webView.backgroundColor = bg
+        webView.scrollView.backgroundColor = bg
         let needsPush = context.coordinator.shouldPushState(
             events: events,
             themeID: themeID,
+            appTheme: appTheme,
+            appearanceMode: appearanceMode,
+            isDark: isDark,
             swapSwipeDirection: swapSwipeDirection,
             language: language,
             cardRenderRevision: cardRenderRevision
         )
         context.coordinator.lastThemeID = themeID
+        context.coordinator.lastAppTheme = appTheme
+        context.coordinator.lastAppearanceMode = appearanceMode
+        context.coordinator.lastIsDark = isDark
         context.coordinator.lastSwapSwipeDirection = swapSwipeDirection
         context.coordinator.lastLanguage = language
         context.coordinator.lastEvents = events
@@ -1296,6 +1325,9 @@ struct SentinelWebView: UIViewRepresentable {
 
         var didFinishLoading = false
         var lastThemeID: ThemeID = .default
+        var lastAppTheme: AppTheme = .defaultTheme
+        var lastAppearanceMode: AppearanceMode = .defaultMode
+        var lastIsDark: Bool = true
         var lastSwapSwipeDirection = false
         var lastLanguage: AppLanguage = .default
         var lastEvents: [GateEvent] = []
@@ -1304,12 +1336,18 @@ struct SentinelWebView: UIViewRepresentable {
         func shouldPushState(
             events: [GateEvent],
             themeID: ThemeID,
+            appTheme: AppTheme = .defaultTheme,
+            appearanceMode: AppearanceMode = .defaultMode,
+            isDark: Bool = true,
             swapSwipeDirection: Bool,
             language: AppLanguage = .default,
             cardRenderRevision: Int
         ) -> Bool {
             lastEvents != events
                 || lastThemeID != themeID
+                || lastAppTheme != appTheme
+                || lastAppearanceMode != appearanceMode
+                || lastIsDark != isDark
                 || lastSwapSwipeDirection != swapSwipeDirection
                 || lastLanguage != language
                 || lastCardRenderRevision != cardRenderRevision
@@ -1336,6 +1374,13 @@ struct SentinelWebView: UIViewRepresentable {
 
         func pushState(to webView: WKWebView) {
             webView.evaluateJavaScript(SentinelBridge.setLocaleJavaScript(language: lastLanguage))
+            webView.evaluateJavaScript(
+                SentinelBridge.applyColorPaletteJavaScript(
+                    theme: lastAppTheme,
+                    appearance: lastAppearanceMode,
+                    isDark: lastIsDark
+                )
+            )
             if let js = SentinelBridge.setEventsJavaScript(events: lastEvents) {
                 webView.evaluateJavaScript(js)
             }
@@ -1371,6 +1416,7 @@ struct SentinelWebView: UIViewRepresentable {
 
 
 private struct ConnectionStatusPill: View {
+    @Environment(\.sentinelPalette) private var palette
     let presentation: ConnectionStatusPresentation
     let onTap: () -> Void
 
@@ -1382,15 +1428,15 @@ private struct ConnectionStatusPill: View {
                     .frame(width: 8, height: 8)
                 Text(presentation.endpointShortLabel)
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(SentinelShellPalette.primaryText)
+                    .foregroundStyle(palette.textPrimary)
                     .lineLimit(1)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(Color(white: 0.14))
+            .background(palette.appBackground)
             .overlay(
                 Capsule()
-                    .stroke(Color(white: 0.24), lineWidth: 1)
+                    .stroke(palette.surfaceBorder, lineWidth: 1)
             )
             .clipShape(Capsule())
         }
@@ -1400,16 +1446,13 @@ private struct ConnectionStatusPill: View {
     }
 
     private var dotColor: Color {
-        switch presentation.tone {
-        case .green: return Color(red: 0x22/255, green: 0xC5/255, blue: 0x5E/255)
-        case .amber: return Color(red: 0xF5/255, green: 0x9E/255, blue: 0x0B/255)
-        case .red:   return Color(red: 0xEF/255, green: 0x44/255, blue: 0x44/255)
-        case .grey:  return Color(red: 0x9C/255, green: 0xA3/255, blue: 0xAF/255)
-        }
+        SentinelSemanticColors.connectionToneColor(presentation.tone)
     }
 }
 
 private struct ConnectionStatusDetailSheet: View {
+    @Environment(\.sentinelPalette) private var palette
+    @Environment(\.sentinelIsDark) private var isDark
     let presentation: ConnectionStatusPresentation
     @Environment(\.dismiss) private var dismiss
 
@@ -1422,21 +1465,21 @@ private struct ConnectionStatusDetailSheet: View {
                         .frame(width: 10, height: 10)
                     Text(presentation.statusLabel)
                         .font(.headline)
-                        .foregroundStyle(.white)
+                        .foregroundStyle(palette.textPrimary)
                 }
 
                 detailRow(label: "Endpoint", value: presentation.endpointDisplayURL)
                 detailRow(label: "Transport", value: presentation.transportLabel)
                 detailRow(label: "Last connected", value: presentation.lastConnectedText)
                 if let error = presentation.lastErrorText {
-                    detailRow(label: "Last error", value: error, valueColor: Color(red: 0xFC/255, green: 0xA5/255, blue: 0xA5/255))
+                    detailRow(label: "Last error", value: error, valueColor: SentinelSemanticColors.statusErrorText(isDark: isDark))
                 }
 
                 Spacer(minLength: 0)
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(SentinelShellPalette.background)
+            .background(palette.surfaceBackground)
             .navigationTitle("Connection Status")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1447,24 +1490,19 @@ private struct ConnectionStatusDetailSheet: View {
         }
     }
 
-    private func detailRow(label: String, value: String, valueColor: Color = .primary) -> some View {
+    private func detailRow(label: String, value: String, valueColor: Color? = nil) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.textSecondary)
             Text(value)
                 .font(.subheadline)
-                .foregroundStyle(valueColor)
+                .foregroundStyle(valueColor ?? palette.textPrimary)
                 .textSelection(.enabled)
         }
     }
 
     private var dotColor: Color {
-        switch presentation.tone {
-        case .green: return Color(red: 0x22/255, green: 0xC5/255, blue: 0x5E/255)
-        case .amber: return Color(red: 0xF5/255, green: 0x9E/255, blue: 0x0B/255)
-        case .red:   return Color(red: 0xEF/255, green: 0x44/255, blue: 0x44/255)
-        case .grey:  return Color(red: 0x9C/255, green: 0xA3/255, blue: 0xAF/255)
-        }
+        SentinelSemanticColors.connectionToneColor(presentation.tone)
     }
 }

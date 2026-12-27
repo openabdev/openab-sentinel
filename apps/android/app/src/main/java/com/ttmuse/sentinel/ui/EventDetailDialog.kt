@@ -18,10 +18,12 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.ttmuse.sentinel.R
 import com.ttmuse.sentinel.model.AppLanguage
+import com.ttmuse.sentinel.model.CanonicalPalette
 import com.ttmuse.sentinel.model.DecisionKind
 import com.ttmuse.sentinel.model.DecodedPayload
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
+import com.ttmuse.sentinel.model.SemanticColors
 import com.ttmuse.sentinel.store.ExpiryPolicy
 
 /**
@@ -35,6 +37,8 @@ object EventDetailDialog {
         event: GateEvent,
         isDemo: Boolean,
         language: AppLanguage = AppLanguage.DEFAULT,
+        palette: CanonicalPalette,
+        isDark: Boolean,
         onDecision: (DecisionKind) -> Unit,
         onExpired: (() -> Unit)? = null
     ) {
@@ -44,7 +48,7 @@ object EventDetailDialog {
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#171A21"))
+            setBackgroundColor(palette.surfaceBackground)
             setPadding(pad, pad, pad, pad)
         }
 
@@ -53,16 +57,12 @@ object EventDetailDialog {
                 text = lctx.getString(R.string.detail_demo_badge)
                 textSize = 11f
                 typeface = Typeface.DEFAULT_BOLD
-                setTextColor(Color.parseColor("#FCD34D"))
+                setTextColor(Color.parseColor(SemanticColors.warningTextHex(isDark)))
                 setPadding(0, 0, 0, smallPad)
             })
         }
 
-        val riskColor = when (event.risk) {
-            RiskLevel.RED -> "#EF4444"
-            RiskLevel.ORANGE -> "#F59E0B"
-            RiskLevel.NONE -> "#22C55E"
-        }
+        val riskColor = SemanticColors.riskColorHex(event.risk, isDark)
 
         root.addView(TextView(context).apply {
             text = "${event.action}  •  ${AppLocalizer.riskLabel(lctx, event.risk)}"
@@ -76,7 +76,7 @@ object EventDetailDialog {
                 text = event.title
                 textSize = 19f
                 typeface = Typeface.DEFAULT_BOLD
-                setTextColor(Color.parseColor("#F3F4F6"))
+                setTextColor(palette.textPrimary)
                 setPadding(0, smallPad, 0, smallPad)
             })
         }
@@ -87,19 +87,19 @@ object EventDetailDialog {
             else -> null
         }
 
-        root.addView(metaLine(context, lctx.getString(R.string.detail_label_caller), event.caller))
+        root.addView(metaLine(context, lctx.getString(R.string.detail_label_caller), event.caller, palette))
         val ghIdentity = event.githubLogin?.trim()?.takeIf { it.isNotEmpty() }
             ?: lctx.getString(R.string.detail_github_unknown)
-        root.addView(metaLine(context, lctx.getString(R.string.detail_label_github), ghIdentity))
-        root.addView(metaLine(context, lctx.getString(R.string.detail_label_target), event.target))
+        root.addView(metaLine(context, lctx.getString(R.string.detail_label_github), ghIdentity, palette))
+        root.addView(metaLine(context, lctx.getString(R.string.detail_label_target), event.target, palette))
         if (visibilityLabel != null) {
-            root.addView(metaLine(context, lctx.getString(R.string.detail_label_visibility), visibilityLabel))
+            root.addView(metaLine(context, lctx.getString(R.string.detail_label_visibility), visibilityLabel, palette))
         }
         if (!event.rawAction.isNullOrBlank()) {
-            root.addView(metaLine(context, lctx.getString(R.string.detail_label_request), event.rawAction))
+            root.addView(metaLine(context, lctx.getString(R.string.detail_label_request), event.rawAction, palette))
         }
-        root.addView(metaLine(context, lctx.getString(R.string.detail_label_event_id), event.id))
-        root.addView(metaLine(context, lctx.getString(R.string.detail_label_expires), event.expiry))
+        root.addView(metaLine(context, lctx.getString(R.string.detail_label_event_id), event.id, palette))
+        root.addView(metaLine(context, lctx.getString(R.string.detail_label_expires), event.expiry, palette))
 
         val trimmedReason = event.reason.trim()
         if (trimmedReason.isEmpty() || trimmedReason == "未提供理由") {
@@ -107,14 +107,14 @@ object EventDetailDialog {
                 text = lctx.getString(R.string.detail_reason_missing)
                 textSize = 14f
                 typeface = Typeface.DEFAULT_BOLD
-                setTextColor(Color.parseColor("#FCD34D"))
+                setTextColor(Color.parseColor(SemanticColors.warningTextHex(isDark)))
                 setPadding(0, pad, 0, smallPad)
             })
         } else {
             root.addView(TextView(context).apply {
                 text = lctx.getString(R.string.detail_reason_label, trimmedReason)
                 textSize = 14f
-                setTextColor(Color.parseColor("#D1D5DB"))
+                setTextColor(palette.textPrimary)
                 setPadding(0, pad, 0, smallPad)
             })
         }
@@ -126,7 +126,7 @@ object EventDetailDialog {
             root.addView(TextView(context).apply {
                 text = lctx.getString(R.string.detail_scan_hits) + escalatedSuffix + "\n$hitsText"
                 textSize = 13f
-                setTextColor(Color.parseColor("#FCA5A5"))
+                setTextColor(Color.parseColor(SemanticColors.errorTextHex(isDark)))
                 setPadding(0, smallPad, 0, pad)
             })
         }
@@ -138,7 +138,7 @@ object EventDetailDialog {
                 text = lctx.getString(R.string.detail_payload_heading)
                 textSize = 13f
                 typeface = Typeface.DEFAULT_BOLD
-                setTextColor(Color.parseColor("#93C5FD"))
+                setTextColor(palette.titleText)
                 setPadding(0, smallPad, 0, smallPad / 2)
             })
 
@@ -147,8 +147,8 @@ object EventDetailDialog {
                 val box = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
                     background = GradientDrawable().apply {
-                        setColor(Color.parseColor("#11151C"))
-                        setStroke((1 * context.resources.displayMetrics.density).toInt(), Color.parseColor("#334155"))
+                        setColor(palette.appBackground)
+                        setStroke((1 * context.resources.displayMetrics.density).toInt(), palette.surfaceBorder)
                         cornerRadius = 8f * context.resources.displayMetrics.density
                     }
                     setPadding(smallPad, smallPad, smallPad, smallPad)
@@ -161,7 +161,7 @@ object EventDetailDialog {
                     text = field.label
                     textSize = 11f
                     typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(Color.parseColor("#9CA3AF"))
+                    setTextColor(palette.textSecondary)
                     setPadding(0, 0, 0, 4)
                 })
                 val quotedFull = DecodedPayload.quoteLinesForDisplay(field.value)
@@ -169,7 +169,7 @@ object EventDetailDialog {
                     text = quotedFull
                     textSize = if (isJson) 12f else 13f
                     typeface = Typeface.MONOSPACE
-                    setTextColor(Color.parseColor("#E5E7EB"))
+                    setTextColor(palette.textPrimary)
                     setTextIsSelectable(true)
                 }
                 box.addView(valueView)
@@ -180,13 +180,16 @@ object EventDetailDialog {
                 root.addView(TextView(context).apply {
                     text = lctx.getString(R.string.detail_payload_truncated)
                     textSize = 11f
-                    setTextColor(Color.parseColor("#FCD34D"))
+                    setTextColor(Color.parseColor(SemanticColors.warningTextHex(isDark)))
                     setPadding(0, 0, 0, smallPad)
                 })
             }
         }
 
-        val scroll = ScrollView(context).apply { addView(root) }
+        val scroll = ScrollView(context).apply {
+            setBackgroundColor(palette.surfaceBackground)
+            addView(root)
+        }
 
         val dialog = AlertDialog.Builder(context)
             .setView(scroll)
@@ -196,8 +199,8 @@ object EventDetailDialog {
             text = lctx.getString(R.string.detail_expired_banner)
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#FCA5A5"))
-            setBackgroundColor(Color.parseColor("#3F1D1D"))
+            setTextColor(Color.parseColor(SemanticColors.errorTextHex(isDark)))
+            setBackgroundColor(Color.parseColor(SemanticColors.expiredBannerBgHex(isDark)))
             gravity = Gravity.CENTER
             setPadding(pad, smallPad, pad, smallPad)
             visibility = View.GONE
@@ -307,19 +310,20 @@ object EventDetailDialog {
         }
         dialog.show()
         dialog.window?.let { win ->
+            win.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(palette.surfaceBackground))
             WindowInsetsControllerCompat(win, win.decorView).apply {
-                isAppearanceLightStatusBars = false
-                isAppearanceLightNavigationBars = false
+                isAppearanceLightStatusBars = !isDark
+                isAppearanceLightNavigationBars = !isDark
             }
         }
         ViewCompat.requestApplyInsets(scroll)
     }
 
-    private fun metaLine(context: Context, label: String, value: String): TextView =
+    private fun metaLine(context: Context, label: String, value: String, palette: CanonicalPalette): TextView =
         TextView(context).apply {
             text = "$label: $value"
             textSize = 12f
-            setTextColor(Color.parseColor("#9CA3AF"))
+            setTextColor(palette.textSecondary)
             setPadding(0, 2, 0, 2)
         }
 }
