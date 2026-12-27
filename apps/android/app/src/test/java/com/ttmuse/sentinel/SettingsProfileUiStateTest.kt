@@ -492,4 +492,41 @@ class SettingsProfileUiStateTest {
         assertFalse(SettingsDialog.shouldRevealPairButton(imeBottom = 800, endpointInputFocused = false))
         assertFalse(SettingsDialog.shouldRevealPairButton(imeBottom = 0, endpointInputFocused = false))
     }
+
+    @Test
+    fun computeOverlapPaddingAvoidsDoubleShrinkWhenDialogAlreadyResizedAboveIme() {
+        // Pixel 10a metrics (1080x2424): IME occupies bottom 965px (top at y=1459).
+        // When ADJUST_RESIZE shrinks the dialog window so ScrollView ends at y=1311,
+        // overlap is 0 so ScrollView must NOT receive an extra 965px bottom padding.
+        assertEquals(
+            0,
+            SettingsDialog.computeOverlapPaddingBottom(
+                viewBottomOnScreen = 1311,
+                windowHeight = 2424,
+                systemBottomInset = 63,
+                imeBottomInset = 965
+            )
+        )
+        // When the dialog is NOT resized and ScrollView extends to y=2171 behind the IME,
+        // padding equals the exact occluded overlap (2171 - 1459 = 712px).
+        assertEquals(
+            712,
+            SettingsDialog.computeOverlapPaddingBottom(
+                viewBottomOnScreen = 2171,
+                windowHeight = 2424,
+                systemBottomInset = 63,
+                imeBottomInset = 965
+            )
+        )
+        // When ScrollView already starts at y=302 (below the 152px status bar), top padding is 0.
+        assertEquals(
+            0,
+            SettingsDialog.computeOverlapPaddingTop(viewTopOnScreen = 302, systemTopInset = 152)
+        )
+        // When ScrollView starts at y=0 behind the 152px status bar, top padding is 152px.
+        assertEquals(
+            152,
+            SettingsDialog.computeOverlapPaddingTop(viewTopOnScreen = 0, systemTopInset = 152)
+        )
+    }
 }
