@@ -144,6 +144,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private lateinit var webView: WebView
     private lateinit var historyContainer: ScrollView
     private lateinit var historyList: LinearLayout
+    private lateinit var expandedCardView: InlineExpandedCardView
     private lateinit var drawerBackdrop: View
     private lateinit var drawerPanel: LinearLayout
     private lateinit var drawerHeaderTitle: TextView
@@ -217,6 +218,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         applyActiveTheme()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (::expandedCardView.isInitialized && expandedCardView.isShowingEvent()) {
+                    expandedCardView.clearAndHide()
+                    return
+                }
                 val previousDestination = drawerState.selectedDestination
                 if (drawerState.handleBackPress()) {
                     applyDrawerUiState(animate = true)
@@ -273,6 +278,14 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             isAppearanceLightNavigationBars = !isDark
         }
         updateConnectionIndicator()
+        if (::expandedCardView.isInitialized && expandedCardView.isShowingEvent()) {
+            expandedCardView.refreshAppearance(
+                language = store.appLanguage,
+                palette = palette,
+                isDark = isDark,
+                swapSwipeDirection = store.swapSwipeDirection
+            )
+        }
     }
 
     override fun onStart() {
@@ -604,6 +617,17 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             addView(historyList)
         }
         contentContainer.addView(historyContainer)
+
+        expandedCardView = InlineExpandedCardView(
+            context = this,
+            onDecision = { event, decision -> handleDecision(event, decision) },
+            onCollapse = { expandedCardView.clearAndHide() },
+            onExpired = { event -> discardExpiredLocally(event.id, fallbackEvent = event, showToast = false) }
+        ).apply {
+            visibility = View.GONE
+        }
+        contentContainer.addView(expandedCardView)
+
         root.addView(contentContainer)
         outerRoot.addView(root)
 
@@ -984,6 +1008,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             ctx.getString(R.string.app_name)
         }
         if (isHistory) {
+            if (::expandedCardView.isInitialized && expandedCardView.isShowingEvent()) {
+                expandedCardView.clearAndHide()
+            }
             renderDecisionHistory()
         } else {
             clearHistoryButton.visibility = View.GONE
@@ -1155,6 +1182,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         resyncJob?.cancel()
         resyncJob = null
         disconnectEventFeed()
+        if (::expandedCardView.isInitialized && expandedCardView.isShowingEvent()) {
+            expandedCardView.clearAndHide()
+        }
         webViewReady = false
         currentWebViewUrl = WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL
 
@@ -1436,6 +1466,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         if (pruned.isNotEmpty() || evictedRetained > 0) {
             pruned.forEach { expired ->
                 ApprovalNotifier.cancelNotification(this, expired.id)
+                if (::expandedCardView.isInitialized) {
+                    expandedCardView.markActiveEventExpiredIfMatches(expired.id)
+                }
             }
             pushStateToWebView()
             return true
@@ -1485,6 +1518,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         }
         if (refreshHistory) {
             renderDecisionHistory()
+        }
+        if (::expandedCardView.isInitialized) {
+            expandedCardView.markActiveEventExpiredIfMatches(eventId)
         }
         pushStateToWebView()
         ensureExpiryTicker()
@@ -1687,18 +1723,21 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     override fun onOpenEvent(request: OpenEventBridgeRequest) {
         runOnUiThread {
-            val event = currentEvents().firstOrNull { it.id == request.id }
-                ?: (if (!store.demoModeEnabled) liveFeedState.retainedExpiredEvents.firstOrNull { it.id == request.id } else null)
-                ?: return@runOnUiThread
-            EventDetailDialog.show(
-                context = this,
+            val activeEvent = currentEvents().firstOrNull { it.id == request.id }
+            val retainedExpired = if (activeEvent == null && !store.demoModeEnabled) {
+                liveFeedState.retainedExpiredEvents.firstOrNull { it.id == request.id }
+            } else {
+                null
+            }
+            val event = activeEvent ?: retainedExpired ?: return@runOnUiThread
+            expandedCardView.showEvent(
                 event = event,
                 isDemo = store.demoModeEnabled || isLocalSimulatedEvent(event),
                 language = store.appLanguage,
                 palette = currentPalette(),
                 isDark = currentIsDark(),
-                onDecision = { decision -> handleDecision(event, decision) },
-                onExpired = { discardExpiredLocally(event.id, fallbackEvent = event, showToast = false) }
+                swapSwipeDirection = store.swapSwipeDirection,
+                forceExpired = retainedExpired != null
             )
         }
     }
@@ -1739,6 +1778,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 },
                 onBiometricDenied = { reason ->
                     // Restore swiped card on biometric cancel / unavailable / fail-closed (B5 F1).
+                    if (::expandedCardView.isInitialized && expandedCardView.activeEventId() == event.id) {
+                        expandedCardView.finishDecision(eventStillPending = true, expiredNow = event.isExpired())
+                    }
                     pushStateToWebView()
                     Toast.makeText(this@MainActivity, reason, Toast.LENGTH_LONG).show()
                 },
@@ -1748,6 +1790,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                         decision = decision,
                         ownerPresenceVerified = ownerPresenceVerified
                     )
+                    if (::expandedCardView.isInitialized && expandedCardView.activeEventId() == event.id) {
+                        expandedCardView.finishDecision(eventStillPending = false, expiredNow = false)
+                        expandedCardView.clearAndHide()
+                    }
                     if (drawerState.selectedDestination == DrawerDestination.HISTORY) {
                         renderDecisionHistory()
                     }
@@ -1769,6 +1815,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     ) {
         if (isLocalSimulatedEvent(event)) {
             liveSimulatedEvents.removeAll { it.id == event.id && it.isLocalSimulated }
+            if (::expandedCardView.isInitialized && expandedCardView.activeEventId() == event.id) {
+                expandedCardView.finishDecision(eventStillPending = false, expiredNow = false)
+                expandedCardView.clearAndHide()
+            }
             if (drawerState.selectedDestination == DrawerDestination.HISTORY) {
                 renderDecisionHistory()
             }
@@ -1779,6 +1829,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         }
         val profile = store.getActiveProfile()
         if (profile == null || !profile.isPaired) {
+            if (::expandedCardView.isInitialized && expandedCardView.activeEventId() == event.id) {
+                expandedCardView.finishDecision(eventStillPending = true, expiredNow = false)
+            }
             pushStateToWebView()
             Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_not_paired), Toast.LENGTH_SHORT).show()
             return
@@ -1821,6 +1874,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             liveDecisionHistory.add(0, req)
             liveFeedState.removeEvent(event.id)
             ApprovalNotifier.cancelNotification(this@MainActivity, event.id)
+            if (::expandedCardView.isInitialized && expandedCardView.activeEventId() == event.id) {
+                expandedCardView.finishDecision(eventStillPending = false, expiredNow = false)
+                expandedCardView.clearAndHide()
+            }
             if (drawerState.selectedDestination == DrawerDestination.HISTORY) {
                 renderDecisionHistory()
             }
@@ -1842,6 +1899,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             activeProfileKeyPresent = false
             disconnectEventFeed()
             updateConnectionIndicator()
+            if (::expandedCardView.isInitialized && expandedCardView.activeEventId() == event.id) {
+                expandedCardView.finishDecision(eventStillPending = true, expiredNow = false)
+            }
             pushStateToWebView()
             Toast.makeText(this@MainActivity, e.message, Toast.LENGTH_LONG).show()
         } catch (e: Exception) {
@@ -1852,8 +1912,14 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     showToast = false,
                     refreshHistory = drawerState.selectedDestination == DrawerDestination.HISTORY
                 )
+                if (::expandedCardView.isInitialized && expandedCardView.activeEventId() == event.id) {
+                    expandedCardView.finishDecision(eventStillPending = false, expiredNow = true)
+                }
                 Toast.makeText(this@MainActivity, lctx().getString(R.string.detail_expired_banner), Toast.LENGTH_LONG).show()
             } else {
+                if (::expandedCardView.isInitialized && expandedCardView.activeEventId() == event.id) {
+                    expandedCardView.finishDecision(eventStillPending = true, expiredNow = false)
+                }
                 pushStateToWebView()
                 Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_submit_failed, e.message ?: ""), Toast.LENGTH_LONG).show()
             }
@@ -1914,6 +1980,14 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     override fun onSwapSwipeChanged(swapped: Boolean) {
+        if (::expandedCardView.isInitialized && expandedCardView.isShowingEvent()) {
+            expandedCardView.refreshAppearance(
+                language = store.appLanguage,
+                palette = currentPalette(),
+                isDark = currentIsDark(),
+                swapSwipeDirection = swapped
+            )
+        }
         pushStateToWebView()
     }
 
@@ -1951,6 +2025,14 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             }
         }
         AppLocalizer.applyAppLocale(language)
+        if (::expandedCardView.isInitialized && expandedCardView.isShowingEvent()) {
+            expandedCardView.refreshAppearance(
+                language = language,
+                palette = currentPalette(),
+                isDark = currentIsDark(),
+                swapSwipeDirection = store.swapSwipeDirection
+            )
+        }
         pushStateToWebView()
         Toast.makeText(this, ctx.getString(R.string.toast_language_updated), Toast.LENGTH_SHORT).show()
         // Re-render the open Settings dialog immediately in the new language.

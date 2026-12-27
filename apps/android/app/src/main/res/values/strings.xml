@@ -102,13 +102,20 @@
     <string name="detail_label_expires">Expires</string>
     <string name="detail_reason_missing">No reason provided</string>
     <string name="detail_reason_label">Reason (agent self-reported)\n\"%1$s\"</string>
+    <string name="detail_section_scan">Scan Results (category × count)</string>
+    <string name="detail_scan_none">No hits</string>
     <string name="detail_scan_hits">Scan Hits</string>
     <string name="detail_scan_escalated"> (Escalated)</string>
     <string name="detail_payload_heading">Request payload (untrusted input)</string>
     <string name="detail_payload_truncated">(Truncated by server)</string>
     <string name="detail_expired_banner">This request has expired</string>
+    <string name="detail_expired_label">Expired</string>
     <string name="detail_cd_deny">Deny</string>
     <string name="detail_cd_approve">Approve</string>
+    <string name="action_collapse">Collapse</string>
+    <string name="detail_locked_swipe_feedback">Red card locked — tap ✓ below to approve.</string>
+    <string name="detail_verifying">Verifying…</string>
+    <string name="detail_payload_empty">No detailed payload attached.</string>
 
     <!-- Toasts / errors -->
     <string name="toast_red_card_locked">Red card locked — open detail view to approve.</string>

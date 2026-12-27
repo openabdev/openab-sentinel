@@ -102,13 +102,20 @@
     <string name="detail_label_expires">逾時時間</string>
     <string name="detail_reason_missing">未提供理由</string>
     <string name="detail_reason_label">理由（agent 自述）\n「%1$s」</string>
+    <string name="detail_section_scan">掃描結果（類別 × 次數）</string>
+    <string name="detail_scan_none">無命中</string>
     <string name="detail_scan_hits">掃描命中</string>
     <string name="detail_scan_escalated">（已升級）</string>
     <string name="detail_payload_heading">請求內容（未信任輸入）</string>
     <string name="detail_payload_truncated">（伺服器已截斷超長內容）</string>
     <string name="detail_expired_banner">此請求已過期</string>
+    <string name="detail_expired_label">已過期</string>
     <string name="detail_cd_deny">駁回</string>
     <string name="detail_cd_approve">核准</string>
+    <string name="action_collapse">收起</string>
+    <string name="detail_locked_swipe_feedback">紅色高風險卡片已鎖定 — 請點擊下方 ✓ 核准。</string>
+    <string name="detail_verifying">驗證中…</string>
+    <string name="detail_payload_empty">無詳細請求內容。</string>
 
     <!-- Toasts / errors -->
     <string name="toast_red_card_locked">紅色高風險卡片已鎖定 — 請開啟詳情頁核准。</string>
