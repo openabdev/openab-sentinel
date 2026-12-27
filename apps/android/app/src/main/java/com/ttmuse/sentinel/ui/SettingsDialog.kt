@@ -123,7 +123,7 @@ data class SettingsProfileUiState(
                 endpoint = current.endpoint,
                 isPaired = true,
                 deviceId = current.deviceId?.takeIf { it.isNotBlank() } ?: placeholder,
-                rpId = current.rpId.takeIf { it.isNotBlank() } ?: placeholder
+                rpId = current.rpId?.takeIf { it.isNotBlank() } ?: placeholder
             )
         } else {
             EndpointInfoSnapshot(
