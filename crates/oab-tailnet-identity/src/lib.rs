@@ -125,6 +125,14 @@ pub struct BindingPolicy {
     has_invalid_binding: bool,
 }
 
+/// Normalize a Tailscale user identity for case-insensitive comparison.
+///
+/// Matches peer-side user matching (`trim().to_lowercase()`), folding in the full Unicode
+/// alphabet rather than restricting users to the ASCII-only tag alphabet.
+pub fn normalize_user(user: &str) -> String {
+    user.trim().to_lowercase()
+}
+
 /// Normalize a Tailscale ACL tag for case-insensitive comparison across config validation,
 /// identity policy evaluation, and runtime matching.
 ///
@@ -134,7 +142,19 @@ pub fn normalize_tag(tag: &str) -> String {
     tag.trim().to_ascii_lowercase()
 }
 
-fn normalize_entries<I, S>(entries: I) -> Vec<String>
+fn normalize_user_entries<I, S>(entries: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    entries
+        .into_iter()
+        .map(|s| normalize_user(s.as_ref()))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn normalize_tag_entries<I, S>(entries: I) -> Vec<String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -169,8 +189,8 @@ impl BindingPolicy {
             .into_iter()
             .map(|s| s.as_ref().to_string())
             .collect();
-        let normalized_users = normalize_entries(&raw_users);
-        let normalized_tags = normalize_entries(&raw_tags);
+        let normalized_users = normalize_user_entries(&raw_users);
+        let normalized_tags = normalize_tag_entries(&raw_tags);
         let has_invalid_binding = (!raw_users.is_empty() && normalized_users.is_empty())
             || (!raw_tags.is_empty() && normalized_tags.is_empty());
         Self {
@@ -410,8 +430,8 @@ pub fn binding_decision(
     }
     let raw_users_nonempty = !policy.require_users.is_empty();
     let raw_tags_nonempty = !policy.require_tags.is_empty();
-    let users = normalize_entries(&policy.require_users);
-    let tags = normalize_entries(&policy.require_tags);
+    let users = normalize_user_entries(&policy.require_users);
+    let tags = normalize_tag_entries(&policy.require_tags);
     if policy.has_invalid_binding
         || (raw_users_nonempty && users.is_empty())
         || (raw_tags_nonempty && tags.is_empty())
@@ -425,7 +445,7 @@ pub fn binding_decision(
         return apply_mode(policy.mode, false, "no-whois");
     };
     if let Some(user) = &id.user {
-        let user_lower = user.trim().to_lowercase();
+        let user_lower = normalize_user(user);
         if users.iter().any(|u| u == &user_lower) {
             return (true, "user-matched");
         }
@@ -1356,6 +1376,49 @@ mod tests {
         assert_eq!(
             binding_decision(PEER_IP, Some(&peer_mixed), &policy_ascii, None),
             (true, "tag-matched")
+        );
+    }
+
+    #[test]
+    fn normalize_user_folds_unicode_separately_from_ascii_tags() {
+        assert_eq!(
+            normalize_user("  ALICE@CAFÉ.EXAMPLE  "),
+            "alice@café.example"
+        );
+        // Tag normalizer must stay ASCII-only.
+        assert_eq!(normalize_tag("  TAG:CAFÉ  "), "tag:cafÉ");
+
+        let policy = BindingPolicy::new(
+            WhoIsMode::Enforce,
+            false,
+            vec!["  ALICE@CAFÉ.EXAMPLE  "],
+            vec!["  TAG:CAFÉ  "],
+        );
+        assert_eq!(policy.require_users, vec!["alice@café.example"]);
+        assert_eq!(policy.require_tags, vec!["tag:cafÉ"]);
+
+        let user_peer = PeerIdentity {
+            ip: None,
+            node_id: Some("n1".to_string()),
+            node_name: "laptop".to_string(),
+            user: Some("alice@café.example".to_string()),
+            tags: Vec::new(),
+        };
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&user_peer), &policy, None),
+            (true, "user-matched")
+        );
+
+        let tag_peer = PeerIdentity {
+            ip: None,
+            node_id: Some("n2".to_string()),
+            node_name: "bot".to_string(),
+            user: None,
+            tags: vec!["tag:café".to_string()],
+        };
+        assert_eq!(
+            binding_decision(PEER_IP, Some(&tag_peer), &policy, None),
+            (false, "binding-not-matched")
         );
     }
 }

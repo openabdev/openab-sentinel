@@ -653,7 +653,7 @@ fn validate_direct_bind(
             ));
         }
         let tag = oab_tailnet_identity::normalize_tag(t);
-        if !is_valid_ascii_tailscale_tag(&tag) {
+        if !t.is_ascii() || !is_valid_ascii_tailscale_tag(&tag) {
             return Err(invalid(format!(
                 "direct_bind.require_tags entry {t:?} must match tag:[A-Za-z][A-Za-z0-9-]*"
             )));
@@ -666,7 +666,7 @@ fn validate_direct_bind(
         .collect();
     for b in &d.require_tag_nodes {
         let tag = oab_tailnet_identity::normalize_tag(&b.tag);
-        if !is_valid_ascii_tailscale_tag(&tag) {
+        if !b.tag.is_ascii() || !is_valid_ascii_tailscale_tag(&tag) {
             return Err(invalid(format!(
                 "direct_bind.require_tag_nodes.tag {:?} must match tag:[A-Za-z][A-Za-z0-9-]*",
                 b.tag
@@ -4430,6 +4430,9 @@ node_id = "nExampleNode123"
             "tag:café",
             "  TAG:CAFÉ  ",
             "tag:\u{212a}",
+            "\u{00A0}tag:foo",
+            "\u{3000}tag:foo",
+            "tag:foo\u{00A0}",
             "tag:1bot",
             "tag:a_b",
             "tag:",
@@ -4447,8 +4450,10 @@ require_tags = ["{bad_tag}"]
             )))
             .expect_err("invalid or non-ASCII require_tags entry must fail");
             let msg = err_legacy.to_string();
+            let escaped = format!("{bad_tag:?}");
             assert!(
-                msg.contains("direct_bind.require_tags entry") && msg.contains(bad_tag),
+                msg.contains("direct_bind.require_tags entry")
+                    && (msg.contains(bad_tag) || msg.contains(&escaped)),
                 "expected error naming {bad_tag:?}, got: {msg}"
             );
 
@@ -4467,8 +4472,10 @@ node_id = "nExampleNode123"
             )))
             .expect_err("invalid or non-ASCII require_tag_nodes.tag must fail");
             let msg = err_bound.to_string();
+            let escaped = format!("{bad_tag:?}");
             assert!(
-                msg.contains("direct_bind.require_tag_nodes.tag") && msg.contains(bad_tag),
+                msg.contains("direct_bind.require_tag_nodes.tag")
+                    && (msg.contains(bad_tag) || msg.contains(&escaped)),
                 "expected error naming {bad_tag:?}, got: {msg}"
             );
         }
