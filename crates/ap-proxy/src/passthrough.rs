@@ -402,6 +402,11 @@ impl PtApp {
                 effective_tags,
             );
             if policy.require_users.is_empty() && policy.require_tags.is_empty() {
+                // Precedence: if a non-empty allowlist field normalized to empty (invalid binding),
+                // report `AllowlistEmpty` rather than `AllTagsFilteredByBindings`.
+                if raw_policy.has_invalid_binding() {
+                    return Err(PolicyUnavailableReason::AllowlistEmpty);
+                }
                 return Err(PolicyUnavailableReason::AllTagsFilteredByBindings);
             }
             Ok(policy)
