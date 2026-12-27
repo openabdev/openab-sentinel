@@ -1055,19 +1055,13 @@ pub fn decode_request_payload(
                         .get("labels")
                         .and_then(|v| extract_string_list(v, "name"))
                     {
-                        fields.push(PayloadField {
-                            label: "Labels".to_string(),
-                            value: labels,
-                        });
+                        push_multiline_field(&mut fields, &mut truncated, "Labels", &labels);
                     }
                     if let Some(assignees) = obj
                         .get("assignees")
                         .and_then(|v| extract_string_list(v, "login"))
                     {
-                        fields.push(PayloadField {
-                            label: "Assignees".to_string(),
-                            value: assignees,
-                        });
+                        push_multiline_field(&mut fields, &mut truncated, "Assignees", &assignees);
                     }
                     if let Some(body_str) = obj.get("body").and_then(|v| v.as_str()) {
                         if preview.is_none() {
@@ -2391,7 +2385,9 @@ mod tests {
 
     #[test]
     fn preserves_long_github_sized_body_without_truncation() {
-        let body_text = "x".repeat(20_000);
+        // GitHub's own REST body limit is 65,536 chars; 65,536 3-byte CJK chars = 196,608 bytes (< 256 KiB).
+        let body_text = "字".repeat(65_536);
+        assert_eq!(body_text.len(), 65_536 * 3);
         let raw = serde_json::json!({ "body": body_text });
         let bytes = serde_json::to_vec(&raw).unwrap();
         let d = build_card_display(
@@ -2404,7 +2400,8 @@ mod tests {
         );
         let p = d.payload.expect("expected comment payload");
         assert!(!p.truncated);
-        assert_eq!(p.fields[0].value.len(), 20_000);
+        assert_eq!(p.fields[0].value.chars().count(), 65_536);
+        assert_eq!(p.fields[0].value.len(), 65_536 * 3);
         assert_eq!(
             p.preview.as_deref().unwrap().chars().count(),
             MAX_PAYLOAD_PREVIEW_CHARS + 1
@@ -2422,6 +2419,82 @@ mod tests {
         assert!(!clean.contains('\u{202E}'));
         assert!(clean.ends_with('…'));
         assert!(clean.len() <= MAX_PAYLOAD_FIELD_BYTES + '…'.len_utf8());
+    }
+
+    #[test]
+    fn payload_byte_cap_exact_and_unaligned_utf8_boundaries() {
+        let ellipsis_len = '…'.len_utf8();
+
+        // 1. Exact MAX_PAYLOAD_FIELD_BYTES ASCII -> NOT truncated, exact length preserved.
+        let exact = "a".repeat(MAX_PAYLOAD_FIELD_BYTES);
+        let (clean_exact, trunc_exact) =
+            sanitize_multiline_plain_text(&exact, MAX_PAYLOAD_FIELD_BYTES);
+        assert!(!trunc_exact);
+        assert_eq!(clean_exact.len(), MAX_PAYLOAD_FIELD_BYTES);
+
+        // 2. MAX_PAYLOAD_FIELD_BYTES + 1 ASCII -> truncated, exact length MAX + ellipsis.
+        let over_one = "a".repeat(MAX_PAYLOAD_FIELD_BYTES + 1);
+        let (clean_over, trunc_over) =
+            sanitize_multiline_plain_text(&over_one, MAX_PAYLOAD_FIELD_BYTES);
+        assert!(trunc_over);
+        assert!(clean_over.ends_with('…'));
+        assert_eq!(clean_over.len(), MAX_PAYLOAD_FIELD_BYTES + ellipsis_len);
+
+        // 3a. Unaligned 3-byte CJK char straddling byte MAX_PAYLOAD_FIELD_BYTES.
+        // MAX_PAYLOAD_FIELD_BYTES = 262_144 (262_144 - 2 = 262_142 bytes of ASCII, then '字' occupies bytes 262_142..262_145).
+        let unaligned_cjk = format!("{}字", "a".repeat(MAX_PAYLOAD_FIELD_BYTES - 2));
+        let (clean_cjk, trunc_cjk) =
+            sanitize_multiline_plain_text(&unaligned_cjk, MAX_PAYLOAD_FIELD_BYTES);
+        assert!(trunc_cjk);
+        assert!(clean_cjk.ends_with('…'));
+        assert!(clean_cjk.len() < MAX_PAYLOAD_FIELD_BYTES + ellipsis_len);
+        assert_eq!(
+            clean_cjk.len(),
+            (MAX_PAYLOAD_FIELD_BYTES - 2) + ellipsis_len
+        );
+
+        // 3b. Unaligned 4-byte emoji straddling byte MAX_PAYLOAD_FIELD_BYTES.
+        let unaligned_emoji = format!("{}🚀", "a".repeat(MAX_PAYLOAD_FIELD_BYTES - 1));
+        let (clean_emoji, trunc_emoji) =
+            sanitize_multiline_plain_text(&unaligned_emoji, MAX_PAYLOAD_FIELD_BYTES);
+        assert!(trunc_emoji);
+        assert!(clean_emoji.ends_with('…'));
+        assert!(clean_emoji.len() < MAX_PAYLOAD_FIELD_BYTES + ellipsis_len);
+        assert_eq!(
+            clean_emoji.len(),
+            (MAX_PAYLOAD_FIELD_BYTES - 1) + ellipsis_len
+        );
+    }
+
+    #[test]
+    fn patch_labels_and_assignees_respect_256kib_cap_and_set_truncated() {
+        let label_item = "l".repeat(120);
+        let assignee_item = "u".repeat(120);
+        // 2,300 items * 122 bytes (", " separator) ≈ 280,600 bytes (> 256 KiB).
+        let labels: Vec<String> = (0..2_300).map(|_| label_item.clone()).collect();
+        let assignees: Vec<String> = (0..2_300).map(|_| assignee_item.clone()).collect();
+        let body = serde_json::json!({
+            "labels": labels,
+            "assignees": assignees,
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let d = build_card_display(
+            "PATCH",
+            "/repos/org/demo-repo/issues/42",
+            Some(&bytes),
+            "api.example.test",
+            None,
+            None,
+        );
+        let p = d.payload.expect("expected patch_edit payload");
+        assert!(p.truncated);
+        let ellipsis_len = '…'.len_utf8();
+        let labels_field = p.fields.iter().find(|f| f.label == "Labels").unwrap();
+        let assignees_field = p.fields.iter().find(|f| f.label == "Assignees").unwrap();
+        assert!(labels_field.value.ends_with('…'));
+        assert!(labels_field.value.len() <= MAX_PAYLOAD_FIELD_BYTES + ellipsis_len);
+        assert!(assignees_field.value.ends_with('…'));
+        assert!(assignees_field.value.len() <= MAX_PAYLOAD_FIELD_BYTES + ellipsis_len);
     }
 
     #[test]
