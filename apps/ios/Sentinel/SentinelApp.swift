@@ -185,7 +185,8 @@ final class SentinelAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
             let payload = APNsWakePayload(
                 eventId: eventId,
                 action: (userInfo["action"] as? String) ?? "",
-                target: (userInfo["target"] as? String) ?? ""
+                target: (userInfo["target"] as? String) ?? "",
+                finalTier: userInfo["final_tier"] as? String
             )
             apnsService?.handleNotificationTap(payload: payload)
         }

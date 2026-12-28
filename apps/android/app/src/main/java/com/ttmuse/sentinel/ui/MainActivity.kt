@@ -1690,7 +1690,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 val posted = ApprovalNotifier.showWakeupNotification(
                     context = this,
                     eventId = item.eventId,
-                    timeoutAfterMs = item.timeoutAfterMs
+                    timeoutAfterMs = item.timeoutAfterMs,
+                    finalTier = item.finalTier
                 )
                 if (!posted) {
                     Log.w("SentinelNotify", "Background WS local notification was not posted")

@@ -192,4 +192,11 @@
     <string name="history_signature">Signature: %1$s</string>
     <string name="history_cleared_demo">Cleared DEMO local decision history</string>
     <string name="history_cleared_live">Cleared local decision history</string>
+
+    <!-- Push notification risk tier banners (#482) -->
+    <string name="notif_wakeup_title">Sentinel</string>
+    <string name="notif_wakeup_title_green">🟢 Sentinel · Green</string>
+    <string name="notif_wakeup_title_orange">🟠 Sentinel · Orange</string>
+    <string name="notif_wakeup_title_red">🔴 Sentinel · Red</string>
+    <string name="notif_wakeup_body">New approval request</string>
 </resources>
