@@ -14,9 +14,14 @@ import com.ttmuse.sentinel.net.PairingClientProtocol
 import com.ttmuse.sentinel.net.PairingResult
 import com.ttmuse.sentinel.push.AppVisibility
 import com.ttmuse.sentinel.push.ApprovalNotifier
+import com.ttmuse.sentinel.push.BackgroundWsNotificationPolicy
+import com.ttmuse.sentinel.push.FcmTokenSyncCoordinator
 import com.ttmuse.sentinel.push.NewCardTracker
+import com.ttmuse.sentinel.push.NotificationDedupTracker
 import com.ttmuse.sentinel.push.SentinelMessagingService
 import com.ttmuse.sentinel.push.VibrationPolicy
+import kotlinx.coroutines.test.runTest
+import java.time.Instant
 import com.ttmuse.sentinel.store.InMemoryPreferencesStore
 import com.ttmuse.sentinel.store.ProfileStore
 import com.ttmuse.sentinel.store.UnpairResult
@@ -333,5 +338,190 @@ class FcmAndHapticsTest {
         val okResult = unpairSafely(profile.endpoint, store, okClient, InMemoryKeyStoreProvider())
         assertTrue(okResult is UnpairResult.Success)
         assertEquals(listOf("revoke", "clear"), order)
+    }
+
+    @Test
+    fun backgroundWsSelectsPendingUnexpiredEventsAndSuppressesInForeground() {
+        val nowMs = Instant.parse("2026-12-28T10:00:00Z").toEpochMilli()
+        val dedup = NotificationDedupTracker()
+        val liveEvent = sampleEvent("evt-bg-1").copy(expiry = "2026-12-28T10:05:00Z")
+        val expiredEvent = sampleEvent("evt-bg-expired").copy(expiry = "2026-12-28T09:59:00Z")
+        val approvedEvent = sampleEvent("evt-bg-approved", status = EventStatus.APPROVED)
+            .copy(expiry = "2026-12-28T10:05:00Z")
+
+        // Foreground suppresses local WS notifications completely (and does not consume dedup slots).
+        val fgResult = BackgroundWsNotificationPolicy.selectEventsToNotify(
+            newPending = listOf(liveEvent),
+            isForeground = true,
+            nowEpochMs = nowMs,
+            dedupTracker = dedup
+        )
+        assertTrue(fgResult.isEmpty())
+        assertFalse(dedup.hasClaimed("evt-bg-1"))
+
+        // Background selects only live pending event with remaining timeout.
+        val bgResult = BackgroundWsNotificationPolicy.selectEventsToNotify(
+            newPending = listOf(liveEvent, expiredEvent, approvedEvent),
+            isForeground = false,
+            nowEpochMs = nowMs,
+            dedupTracker = dedup
+        )
+        assertEquals(1, bgResult.size)
+        assertEquals("evt-bg-1", bgResult[0].eventId)
+        assertEquals(300_000L, bgResult[0].timeoutAfterMs)
+    }
+
+    @Test
+    fun dedupPreventsDoubleNotificationAcrossWsAndFcmInEitherOrder() {
+        val nowMs = Instant.parse("2026-12-28T10:00:00Z").toEpochMilli()
+        val dedup = NotificationDedupTracker()
+
+        // Order A: WS arrives first in background, then FCM arrives for the same event_id.
+        val wsEvt = sampleEvent("evt-race-a").copy(expiry = "2026-12-28T10:05:00Z")
+        val wsSelected = BackgroundWsNotificationPolicy.selectEventsToNotify(
+            newPending = listOf(wsEvt),
+            isForeground = false,
+            nowEpochMs = nowMs,
+            dedupTracker = dedup
+        )
+        assertEquals(1, wsSelected.size)
+
+        var fcmNotifyCountA = 0
+        SentinelMessagingService.handleWakeupData(
+            data = mapOf(
+                "type" to SentinelMessagingService.WAKEUP_TYPE,
+                "event_id" to "evt-race-a",
+                "expires_at" to "2026-12-28T10:05:00Z"
+            ),
+            isForeground = false,
+            nowEpochMs = nowMs,
+            dedupTracker = dedup,
+            onNotify = { _, _ -> fcmNotifyCountA += 1 },
+            onForegroundRefresh = {}
+        )
+        assertEquals("FCM must be suppressed after WS already notified evt-race-a", 0, fcmNotifyCountA)
+
+        // Order B: FCM arrives first in background, then WS arrives for the same event_id.
+        var fcmNotifyCountB = 0
+        SentinelMessagingService.handleWakeupData(
+            data = mapOf(
+                "type" to SentinelMessagingService.WAKEUP_TYPE,
+                "event_id" to "evt-race-b",
+                "expires_at" to "2026-12-28T10:05:00Z"
+            ),
+            isForeground = false,
+            nowEpochMs = nowMs,
+            dedupTracker = dedup,
+            onNotify = { _, _ -> fcmNotifyCountB += 1 },
+            onForegroundRefresh = {}
+        )
+        assertEquals(1, fcmNotifyCountB)
+
+        val wsEvtB = sampleEvent("evt-race-b").copy(expiry = "2026-12-28T10:05:00Z")
+        val wsSelectedB = BackgroundWsNotificationPolicy.selectEventsToNotify(
+            newPending = listOf(wsEvtB),
+            isForeground = false,
+            nowEpochMs = nowMs,
+            dedupTracker = dedup
+        )
+        assertTrue("WS local notify must be suppressed after FCM already notified evt-race-b", wsSelectedB.isEmpty())
+    }
+
+    @Test
+    fun foregroundFcmSuppressesRedundantRefreshWhenEventAlreadyVisible() {
+        var notifyCount = 0
+        var refreshCount = 0
+
+        // Event already visible in foreground -> neither notify nor redundant refresh.
+        SentinelMessagingService.handleWakeupData(
+            data = mapOf(
+                "type" to SentinelMessagingService.WAKEUP_TYPE,
+                "event_id" to "evt-already-shown"
+            ),
+            isForeground = true,
+            isEventAlreadyVisible = { it == "evt-already-shown" },
+            onNotify = { _, _ -> notifyCount += 1 },
+            onForegroundRefresh = { refreshCount += 1 }
+        )
+        assertEquals(0, notifyCount)
+        assertEquals(0, refreshCount)
+
+        // Event NOT yet visible in foreground -> still no notification, but triggers foreground refresh.
+        SentinelMessagingService.handleWakeupData(
+            data = mapOf(
+                "type" to SentinelMessagingService.WAKEUP_TYPE,
+                "event_id" to "evt-not-yet-shown"
+            ),
+            isForeground = true,
+            isEventAlreadyVisible = { it == "evt-already-shown" },
+            onNotify = { _, _ -> notifyCount += 1 },
+            onForegroundRefresh = { refreshCount += 1 }
+        )
+        assertEquals(0, notifyCount)
+        assertEquals(1, refreshCount)
+    }
+
+    @Test
+    fun fcmTokenSyncCoordinatorRetriesTransientFailuresAndSkipsAlreadySynced() = runTest {
+        val coordinator = FcmTokenSyncCoordinator()
+        var attempts = 0
+        val delays = mutableListOf<Long>()
+
+        // Fails twice with transient error, succeeds on 3rd attempt.
+        val ok = coordinator.uploadWithRetry(
+            endpoint = "https://gate.example.com",
+            deviceId = "android-1",
+            token = "fcm-tok-1",
+            maxAttempts = 3,
+            initialDelayMs = 100L,
+            delayFn = { delays.add(it) }
+        ) { _, _, _ ->
+            attempts += 1
+            if (attempts < 3) throw RuntimeException("transient network error")
+        }
+        assertTrue(ok)
+        assertEquals(3, attempts)
+        assertEquals(listOf(100L, 200L), delays)
+        assertTrue(coordinator.isSynced("https://gate.example.com", "android-1", "fcm-tok-1"))
+
+        // Subsequent call with same (endpoint, deviceId, token) is a no-op.
+        val deduped = coordinator.uploadWithRetry(
+            endpoint = "https://gate.example.com",
+            deviceId = "android-1",
+            token = "fcm-tok-1"
+        ) { _, _, _ ->
+            attempts += 1
+        }
+        assertTrue(deduped)
+        assertEquals(3, attempts)
+
+        // Rotated token triggers a new upload.
+        val rotated = coordinator.uploadWithRetry(
+            endpoint = "https://gate.example.com",
+            deviceId = "android-1",
+            token = "fcm-tok-2"
+        ) { _, _, _ ->
+            attempts += 1
+        }
+        assertTrue(rotated)
+        assertEquals(4, attempts)
+
+        // Permanent 4xx does not retry and does not mark synced.
+        coordinator.clearSynced()
+        var permAttempts = 0
+        val permOk = coordinator.uploadWithRetry(
+            endpoint = "https://gate.example.com",
+            deviceId = "android-1",
+            token = "fcm-tok-3",
+            maxAttempts = 3,
+            initialDelayMs = 100L,
+            delayFn = { delays.add(it) }
+        ) { _, _, _ ->
+            permAttempts += 1
+            throw GateHttpException(403, "forbidden", "forbidden")
+        }
+        assertFalse(permOk)
+        assertEquals(1, permAttempts)
+        assertFalse(coordinator.isSynced("https://gate.example.com", "android-1", "fcm-tok-3"))
     }
 }

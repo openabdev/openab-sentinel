@@ -660,8 +660,8 @@ impl ApnsDispatcher {
         self.client.is_some()
     }
 
-    /// Atomically publishes an event and dispatches wakeup-only APNs pushes ONLY to
-    /// active devices with a registered token and no live WebSocket session.
+    /// Atomically publishes an event and dispatches wakeup-only APNs pushes to all
+    /// active devices of the owning identity with a registered token (regardless of WS state).
     pub async fn publish_and_notify(
         &self,
         input: PublishEventInput,
@@ -673,7 +673,7 @@ impl ApnsDispatcher {
     }
 
     /// Dispatches wakeup-only APNs pushes for an already-published event according to
-    /// the atomic `should_send_apns` suppression decisions.
+    /// the atomic `should_send_apns` eligibility map.
     pub async fn notify_published(
         &self,
         published: &PublishedEvent,

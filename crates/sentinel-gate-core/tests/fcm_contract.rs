@@ -664,11 +664,11 @@ async fn http_patch_and_delete_fcm_routes_and_presence_suppression() {
     assert!(profile_dbg.contains("<redacted>"));
     assert!(!profile_dbg.contains(FCM_TOKEN_A));
 
-    // Presence suppression: offline -> true, online WS -> false.
+    // Always-push policy: FCM is sent regardless of active WS session (clients deduplicate).
     assert!(store.should_send_fcm(ALICE));
     {
         let _guard = store.ws_connected_device(DEVICE_ID).unwrap();
-        assert!(!store.should_send_fcm(ALICE));
+        assert!(store.should_send_fcm(ALICE));
     }
     assert!(store.should_send_fcm(ALICE));
 
@@ -904,4 +904,35 @@ async fn mock_fcm_send_with_expiry_sends_expires_at_and_bounded_ttl() {
     assert_eq!(body["message"]["data"]["event_id"], "evt_exp_http");
     assert_eq!(body["message"]["data"]["expires_at"], exp);
     assert_eq!(body["message"]["android"]["ttl"], "90s");
+}
+
+#[tokio::test]
+async fn fcm_dispatcher_always_sends_push_even_when_live_ws_session_exists() {
+    let (priv_pem, _) = generate_test_rsa_keypair();
+    let (base_url, state) = start_mock_fcm(vec![]).await;
+
+    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let key = TestDeviceKey::generate();
+    let now = OffsetDateTime::now_utc();
+    enroll_device(&store, ALICE, DEVICE_ID, &key, Some(FCM_TOKEN_A), now);
+
+    let cfg = FcmConfig::new(TEST_PROJECT_ID, TEST_SA_EMAIL, priv_pem)
+        .with_token_uri(format!("{base_url}/token"))
+        .with_endpoint_override(&base_url)
+        .with_retry_policy(1, Duration::from_millis(1));
+    let dispatcher = FcmDispatcher::new(store.clone(), Some(cfg)).unwrap();
+
+    // Live WS session => FCM push is STILL sent (client deduplicates in foreground).
+    let _ws_guard = store.ws_connected_device(DEVICE_ID).unwrap();
+    let (published, outcomes) = dispatcher
+        .publish_and_notify(make_event("evt_fcm_online", now), now)
+        .await
+        .unwrap();
+    assert_eq!(published.should_send_fcm.get(DEVICE_ID), Some(&true));
+    assert_eq!(outcomes.len(), 1);
+    assert!(matches!(
+        outcomes[0].1,
+        FcmSendOutcome::Sent { status: 200, .. }
+    ));
+    assert_eq!(state.fcm_requests.lock().unwrap().len(), 1);
 }

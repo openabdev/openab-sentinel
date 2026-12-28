@@ -1248,8 +1248,8 @@ fn dual_device_first_response_wins_audit_and_online_offline_fanout() {
         .expect("publish event");
     assert_eq!(
         published.should_send_fcm.get(android_id),
-        Some(&false),
-        "online android must suppress push wakeup"
+        Some(&true),
+        "online android must still receive FCM wakeup (client deduplicates)"
     );
     assert_eq!(
         published.should_send_apns.get(ios_id),
@@ -1263,8 +1263,8 @@ fn dual_device_first_response_wins_audit_and_online_offline_fanout() {
     );
     assert_eq!(
         published.should_send_apns.get(android_id),
-        Some(&false),
-        "online android must suppress APNs wakeup"
+        Some(&true),
+        "online android marked eligible for push map"
     );
     let ws_ev = ws_rx.try_recv().expect("online ws receives pending event");
     assert_eq!(ws_ev.id, "evt_fanout_1");

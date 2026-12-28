@@ -832,4 +832,57 @@ final class APNsServiceTests: XCTestCase {
         let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
         XCTAssertTrue(modes.contains("remote-notification"))
     }
+
+    func testForegroundNotificationSuppressedWhenEventAlreadyInLiveFeed() {
+        let liveFeed = LiveFeedState()
+        liveFeed.reset(endpoint: "https://sentinel.example.ts.net", epoch: 1)
+        let event = GateEvent(
+            id: "evt-fg-dedup-1",
+            cursor: 10,
+            caller: "agent",
+            target: "github",
+            action: "github.issue.create",
+            title: "Open issue",
+            reason: "review",
+            bodyRef: "ref://evt-fg-dedup-1",
+            scan: .init(hits: [:], escalated: false),
+            risk: .none,
+            expiry: Date().addingTimeInterval(300)
+        )
+        _ = liveFeed.mergeEventsIfActive(
+            endpoint: "https://sentinel.example.ts.net",
+            epoch: 1,
+            isDemoMode: false,
+            incoming: [event]
+        )
+
+        let delegate = SentinelAppDelegate()
+        delegate.isAppInForegroundProvider = { true }
+        delegate.hasLiveFeedEventProvider = { eventId in
+            liveFeed.currentEvents.contains(where: { $0.id == eventId })
+        }
+
+        // Foreground + event_id already present in LiveFeedState -> suppressed ([])
+        let suppressed = delegate.foregroundPresentationOptions(
+            for: ["event_id": "evt-fg-dedup-1"]
+        )
+        XCTAssertTrue(suppressed.isEmpty, "Duplicate foreground APNs banner/sound must be suppressed when event_id is already in LiveFeedState")
+
+        // Foreground + unknown event_id not yet in LiveFeedState -> presented ([.banner, .sound])
+        let unseenInForeground = delegate.foregroundPresentationOptions(
+            for: ["event_id": "evt-fg-new-2"]
+        )
+        XCTAssertEqual(unseenInForeground, [.banner, .sound])
+
+        // Foreground + missing event_id -> presented ([.banner, .sound])
+        let missingId = delegate.foregroundPresentationOptions(for: [:])
+        XCTAssertEqual(missingId, [.banner, .sound])
+
+        // Background + event_id already in LiveFeedState -> presented ([.banner, .sound])
+        delegate.isAppInForegroundProvider = { false }
+        let backgrounded = delegate.foregroundPresentationOptions(
+            for: ["event_id": "evt-fg-dedup-1"]
+        )
+        XCTAssertEqual(backgrounded, [.banner, .sound])
+    }
 }

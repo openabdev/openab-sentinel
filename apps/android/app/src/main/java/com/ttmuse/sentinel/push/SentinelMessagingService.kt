@@ -41,6 +41,7 @@ class SentinelMessagingService : FirebaseMessagingService() {
                     keyStoreProvider = AndroidKeyStoreProvider()
                 )
                 client.updateFcmToken(profile.endpoint, deviceId, token)
+                FcmRegistration.coordinator.markSynced(profile.endpoint, deviceId, token)
             }.onFailure { err ->
                 val detail = if (err is GateHttpException) " (HTTP ${err.statusCode})" else ""
                 Log.w(TAG, "Failed to upload rotated FCM token$detail")
@@ -57,11 +58,16 @@ class SentinelMessagingService : FirebaseMessagingService() {
         handleWakeupData(
             data = message.data,
             isForeground = AppVisibility.isInForeground,
+            isEventAlreadyVisible = { eventId ->
+                AppVisibility.isEventVisibleInForeground?.invoke(eventId) == true
+            },
+            dedupTracker = ApprovalNotifier.dedupTracker,
             onNotify = { eventId, timeoutAfterMs ->
                 ApprovalNotifier.showWakeupNotification(
                     applicationContext,
                     eventId,
-                    timeoutAfterMs = timeoutAfterMs
+                    timeoutAfterMs = timeoutAfterMs,
+                    alreadyClaimed = true
                 )
             },
             onForegroundRefresh = {
@@ -88,19 +94,23 @@ class SentinelMessagingService : FirebaseMessagingService() {
         fun isWakeupMessage(type: String?): Boolean = type == WAKEUP_TYPE
 
         /**
-         * Routes parsed FCM data payload without requiring Android runtime dependencies (#252).
+         * Routes parsed FCM data payload without requiring Android runtime dependencies (#252, #464).
          *
          * Preserves exact `onMessageReceived` semantics:
          * - Missing/unknown `type` fails closed (neither notify nor foreground refresh).
-         * - Foreground state triggers [onForegroundRefresh] and never [onNotify].
-         * - Background state drops expired or malformed/blank `expires_at`, posts live
-         *   wake-ups with `remainingMs`, and posts legacy wake-ups without `expires_at`
-         *   using `timeoutAfterMs = null`.
+         * - Foreground state never calls [onNotify]; suppresses redundant [onForegroundRefresh]
+         *   when `event_id` is already visible in-app ([isEventAlreadyVisible]).
+         * - Background state drops expired or malformed/blank `expires_at`, deduplicates by
+         *   `event_id` via [dedupTracker] (shared with background WS local notifications),
+         *   posts live wake-ups with `remainingMs`, and posts legacy wake-ups without
+         *   `expires_at` using `timeoutAfterMs = null`.
          */
         internal fun handleWakeupData(
             data: Map<String, String>,
             isForeground: Boolean,
             nowEpochMs: Long = System.currentTimeMillis(),
+            isEventAlreadyVisible: (String) -> Boolean = { false },
+            dedupTracker: NotificationDedupTracker? = null,
             onNotify: (eventId: String?, timeoutAfterMs: Long?) -> Unit,
             onForegroundRefresh: () -> Unit,
             onNonWakeup: () -> Unit = {},
@@ -111,14 +121,23 @@ class SentinelMessagingService : FirebaseMessagingService() {
                 return
             }
 
+            val eventId = data["event_id"]
             if (isForeground) {
+                val trimmedId = eventId?.trim()
+                if (!trimmedId.isNullOrEmpty() && isEventAlreadyVisible(trimmedId)) {
+                    return
+                }
                 onForegroundRefresh()
                 return
             }
 
             when (val expiryDecision = ApprovalNotifier.resolveWakeupExpiry(data["expires_at"], nowEpochMs)) {
                 is WakeupExpiryDecision.Drop -> onExpiredOrInvalid()
-                is WakeupExpiryDecision.Post -> onNotify(data["event_id"], expiryDecision.timeoutAfterMs)
+                is WakeupExpiryDecision.Post -> {
+                    if (dedupTracker == null || dedupTracker.tryClaim(eventId)) {
+                        onNotify(eventId, expiryDecision.timeoutAfterMs)
+                    }
+                }
             }
         }
     }

@@ -959,8 +959,8 @@ impl FcmDispatcher {
         self.client.is_some()
     }
 
-    /// Atomically publishes an event and dispatches data-only FCM wake-up pushes ONLY to
-    /// active devices with a registered `fcm_token` and no live WebSocket session.
+    /// Atomically publishes an event and dispatches data-only FCM wake-up pushes to all
+    /// active devices of the owning identity with a registered `fcm_token` (regardless of WS state).
     pub async fn publish_and_notify(
         &self,
         input: PublishEventInput,
@@ -972,7 +972,7 @@ impl FcmDispatcher {
     }
 
     /// Dispatches data-only FCM wake-up pushes for an already-published event according to
-    /// the atomic `should_send_fcm` suppression decisions.
+    /// the atomic `should_send_fcm` eligibility map.
     pub async fn notify_published(
         &self,
         published: &PublishedEvent,

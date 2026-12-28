@@ -685,9 +685,12 @@ async fn mock_apns_retries_bounded_on_429_and_5xx_and_not_on_403() {
 }
 
 #[tokio::test]
-async fn trigger_suppresses_push_when_live_session_exists() {
+async fn trigger_always_sends_push_even_when_live_session_exists() {
     let (pem, _) = generate_test_apns_p8();
-    let mock = MockApnsState::new(vec![(200, None, Some("offline-push"))]);
+    let mock = MockApnsState::new(vec![
+        (200, None, Some("online-push")),
+        (200, None, Some("offline-push")),
+    ]);
     let endpoint = spawn_mock_apns(mock.clone()).await;
 
     let store = make_store();
@@ -707,17 +710,17 @@ async fn trigger_suppresses_push_when_live_session_exists() {
 
     let now = OffsetDateTime::now_utc();
 
-    // Live WS session => NO push
+    // Live WS session => push is STILL sent (client deduplicates in foreground)
     let guard = store.ws_connected_device(DEVICE_ID).unwrap();
     let (pub_online, outcomes_online) = dispatcher
         .publish_and_notify(sample_event("evt_online", now), now)
         .await
         .unwrap();
-    assert_eq!(pub_online.should_send_apns.get(DEVICE_ID), Some(&false));
-    assert!(outcomes_online.is_empty());
-    assert_eq!(mock.captured().len(), 0);
+    assert_eq!(pub_online.should_send_apns.get(DEVICE_ID), Some(&true));
+    assert_eq!(outcomes_online.len(), 1);
+    assert_eq!(mock.captured().len(), 1);
 
-    // WS disconnects => push IS sent
+    // WS disconnects => push is ALSO sent
     drop(guard);
     let (pub_offline, outcomes_offline) = dispatcher
         .publish_and_notify(sample_event("evt_offline", now), now)
@@ -725,7 +728,7 @@ async fn trigger_suppresses_push_when_live_session_exists() {
         .unwrap();
     assert_eq!(pub_offline.should_send_apns.get(DEVICE_ID), Some(&true));
     assert_eq!(outcomes_offline.len(), 1);
-    assert_eq!(mock.captured().len(), 1);
+    assert_eq!(mock.captured().len(), 2);
 }
 
 #[tokio::test]

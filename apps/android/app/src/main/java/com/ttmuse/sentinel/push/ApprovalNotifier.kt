@@ -14,6 +14,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.ttmuse.sentinel.R
+import com.ttmuse.sentinel.model.EventStatus
+import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.parseRfc3339EpochMs
 import com.ttmuse.sentinel.ui.MainActivity
 
@@ -21,6 +23,83 @@ data class NotificationContent(
     val title: String,
     val text: String
 )
+
+/**
+ * Bounded, thread-safe per-`event_id` notification deduplication tracker shared between
+ * background WebSocket local notifications and FCM wake-up notifications (#464).
+ */
+class NotificationDedupTracker(
+    private val maxEntries: Int = 512
+) {
+    private val claimedEventIds = LinkedHashSet<String>()
+
+    /**
+     * Atomically claims notification rights for [eventId].
+     * - Null/blank IDs cannot be deduplicated and always return `true`.
+     * - Non-blank trimmed IDs return `true` on the first claim and `false` on duplicates.
+     */
+    @Synchronized
+    fun tryClaim(eventId: String?): Boolean {
+        val trimmed = eventId?.trim().orEmpty()
+        if (trimmed.isEmpty()) return true
+        if (!claimedEventIds.add(trimmed)) return false
+        while (claimedEventIds.size > maxEntries) {
+            val oldest = claimedEventIds.iterator().next()
+            claimedEventIds.remove(oldest)
+        }
+        return true
+    }
+
+    @Synchronized
+    fun hasClaimed(eventId: String?): Boolean {
+        val trimmed = eventId?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        return trimmed in claimedEventIds
+    }
+
+    @Synchronized
+    fun clear() {
+        claimedEventIds.clear()
+    }
+}
+
+data class PendingLocalNotification(
+    val eventId: String,
+    val timeoutAfterMs: Long?
+)
+
+/**
+ * Pure policy deciding which newly arrived WebSocket pending events should raise a local
+ * notification while Sentinel is backgrounded (#464).
+ */
+object BackgroundWsNotificationPolicy {
+    fun selectEventsToNotify(
+        newPending: List<GateEvent>,
+        isForeground: Boolean,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        dedupTracker: NotificationDedupTracker = ApprovalNotifier.dedupTracker
+    ): List<PendingLocalNotification> {
+        if (isForeground || newPending.isEmpty()) return emptyList()
+        val selected = mutableListOf<PendingLocalNotification>()
+        for (evt in newPending) {
+            if (evt.status != EventStatus.PENDING) continue
+            when (val expiryDecision = ApprovalNotifier.resolveWakeupExpiry(evt.expiry, nowEpochMs)) {
+                is WakeupExpiryDecision.Drop -> continue
+                is WakeupExpiryDecision.Post -> {
+                    if (dedupTracker.tryClaim(evt.id)) {
+                        selected.add(
+                            PendingLocalNotification(
+                                eventId = evt.id,
+                                timeoutAfterMs = expiryDecision.timeoutAfterMs
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return selected
+    }
+}
 
 /**
  * Outcome of evaluating optional `expires_at` metadata on an incoming FCM wake-up (#248).
@@ -56,9 +135,12 @@ object ApprovalNotifier {
     const val CHANNEL_NAME = "Approval Requests"
     const val CHANNEL_DESCRIPTION = "Alerts when a new approval request arrives"
     const val NOTIFICATION_ID = 22401
+    const val EXTRA_EVENT_ID = "sentinel_event_id"
     const val FALLBACK_NOTIFICATION_TAG = "sentinel_event_generic"
     private const val EVENT_TAG_PREFIX = "sentinel_event_"
     private const val MAX_SANITIZED_TAG_LENGTH = 48
+
+    val dedupTracker = NotificationDedupTracker()
 
     const val GENERIC_TITLE = "Sentinel"
     const val GENERIC_TEXT = "New approval request"
@@ -203,16 +285,22 @@ object ApprovalNotifier {
     fun showWakeupNotification(
         context: Context,
         eventId: String? = null,
-        timeoutAfterMs: Long? = null
-    ) {
+        timeoutAfterMs: Long? = null,
+        alreadyClaimed: Boolean = false
+    ): Boolean {
         ensureChannel(context)
-        if (!hasNotificationPermission(context)) return
+        if (!hasNotificationPermission(context)) return false
+        if (!alreadyClaimed && !dedupTracker.tryClaim(eventId)) return false
 
         val content = buildGenericContent()
         val tag = notificationTagForEvent(eventId)
         val requestCode = pendingIntentRequestCodeForEvent(eventId)
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            val trimmedId = eventId?.trim()
+            if (!trimmedId.isNullOrEmpty()) {
+                putExtra(EXTRA_EVENT_ID, trimmedId)
+            }
         }
         val pendingIntent = PendingIntent.getActivity(
             context,
@@ -248,11 +336,12 @@ object ApprovalNotifier {
         }
 
         val notification = builder.build()
-        runCatching {
+        return runCatching {
             NotificationManagerCompat.from(context).notify(tag, NOTIFICATION_ID, notification)
+            true
         }.onFailure {
             Log.w(TAG, "Failed to post wake-up notification")
-        }
+        }.getOrDefault(false)
     }
 
     /**
@@ -295,6 +384,7 @@ object ApprovalNotifier {
      * Dismisses all active Sentinel notifications (e.g. on unpair/sign-out).
      */
     fun cancelAllNotifications(context: Context) {
+        dedupTracker.clear()
         runCatching {
             NotificationManagerCompat.from(context).cancelAll()
         }.onFailure {
