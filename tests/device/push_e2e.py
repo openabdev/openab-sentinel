@@ -158,10 +158,11 @@ class NotificationRecord:
 @dataclasses.dataclass(frozen=True)
 class PushAuditRecord:
     platform: str  # "apns" | "fcm" | "unknown"
-    outcome: str  # e.g. "sent", "skipped_no_token", "env_mismatch", "failed_transient"
+    outcome: str  # e.g. "sent", "skipped_no_token", "unregistered", "invalid_token", "failed_permanent"
     event_id: Optional[str] = None
     device_id: Optional[str] = None
     reason: Optional[str] = None
+    status: Optional[int] = None
 
 
 @dataclasses.dataclass
@@ -434,12 +435,66 @@ _LOG_EVENT_ID_RE = re.compile(r"\bevent_id\s*[:=]\s*\"?([A-Za-z0-9_.:-]+)\"?")
 _LOG_DEVICE_ID_RE = re.compile(r"\bdevice_id\s*[:=]\s*\"?([A-Za-z0-9_.:-]+)\"?")
 _LOG_OUTCOME_RE = re.compile(r"\boutcome\s*[:=]\s*\"?([A-Za-z0-9_-]+)\"?")
 _LOG_REASON_RE = re.compile(r"\breason\s*[:=]\s*\"?([A-Za-z0-9_.:-]+)\"?")
+_LOG_STATUS_RE = re.compile(r"\bstatus\s*[:=]\s*(?:Some\((\d{3})\)|(\d{3})\b)")
+_LOG_TIMEOUT_MS_RE = re.compile(r"\btimeout_ms\s*[:=]\s*(\d+)\b")
+_LOG_CONFIGURED_RE = re.compile(r"\bconfigured\s*[:=]\s*([A-Za-z0-9_-]+)\b")
+_LOG_DEVICE_ENV_RE = re.compile(r"\bdevice_env\s*[:=]\s*([^\s]+)")
+_WAKEUP_OUTCOME_RE = re.compile(
+    r"\b(?P<platform>apns|fcm)\s+wakeup\s+"
+    r"(?P<outcome>sent|skipped_no_token|skipped_env_mismatch|unregistered|"
+    r"invalid_token|failed_permanent|failed_transient|dispatch\s+timed\s+out)\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_optional_status(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            return int(text)
+    return None
+
+
+def is_push_audit_sent_ok(record: PushAuditRecord) -> bool:
+    """Return True iff the record confirms a successful push send (sent + 2xx or unset status)."""
+    if record.outcome != "sent":
+        return False
+    if record.status is not None and not (200 <= record.status < 300):
+        return False
+    return True
+
+
+def is_push_audit_terminal_failure(record: PushAuditRecord) -> bool:
+    """Return True iff the record represents a terminal push failure that must fail fast."""
+    if record.status is not None and not (200 <= record.status < 300):
+        return True
+    outcome = record.outcome.lower()
+    if outcome in ("unregistered", "invalid_token"):
+        return True
+    if outcome.startswith(("skipped", "failed", "error")):
+        return True
+    return False
+
+
+def _format_audit_failure(record: PushAuditRecord) -> str:
+    details: list[str] = []
+    if record.status is not None:
+        details.append(f"status={record.status}")
+    if record.reason:
+        details.append(f"reason={record.reason}")
+    if not details:
+        return record.outcome
+    return f"{record.outcome}({','.join(details)})"
 
 
 def parse_push_audit_records(
     raw_text: str, event_id: Optional[str] = None
 ) -> list[PushAuditRecord]:
-    """Parse JSONL audit rows or `sentinel-gate-core` stderr push log lines."""
+    """Parse JSONL `audit.jsonl` rows or `auth-proxy` / `sentinel-gate-core` push log lines."""
     records: list[PushAuditRecord] = []
     if not raw_text:
         return records
@@ -454,60 +509,105 @@ def parse_push_audit_records(
             try:
                 obj = json.loads(line)
                 if isinstance(obj, dict) and "outcome" in obj:
-                    plat = str(obj.get("platform") or obj.get("channel") or "unknown").lower()
+                    plat = str(obj.get("platform") or obj.get("channel") or "").lower()
                     if plat not in ("apns", "fcm"):
                         kind = str(obj.get("kind") or "").lower()
                         if "apns" in kind:
                             plat = "apns"
                         elif "fcm" in kind:
                             plat = "fcm"
-                    parsed = PushAuditRecord(
-                        platform=plat,
-                        outcome=str(obj["outcome"]).lower(),
-                        event_id=obj.get("event_id"),
-                        device_id=obj.get("device_id"),
-                        reason=obj.get("reason"),
-                    )
+                        else:
+                            plat = ""
+                    if plat in ("apns", "fcm"):
+                        parsed = PushAuditRecord(
+                            platform=plat,
+                            outcome=str(obj["outcome"]).lower(),
+                            event_id=obj.get("event_id"),
+                            device_id=obj.get("device_id"),
+                            reason=obj.get("reason"),
+                            status=_parse_optional_status(obj.get("status")),
+                        )
             except ValueError:
                 parsed = None
 
         if parsed is None:
             lower = line.lower()
-            plat = "unknown"
-            if "apns" in lower:
-                plat = "apns"
-            elif "fcm" in lower:
-                plat = "fcm"
+            wakeup_m = _WAKEUP_OUTCOME_RE.search(line)
+            plat = wakeup_m.group("platform").lower() if wakeup_m else "unknown"
+            if plat == "unknown":
+                if "apns" in lower:
+                    plat = "apns"
+                elif "fcm" in lower:
+                    plat = "fcm"
 
             ev_m = _LOG_EVENT_ID_RE.search(line)
             dev_m = _LOG_DEVICE_ID_RE.search(line)
             out_m = _LOG_OUTCOME_RE.search(line)
             reason_m = _LOG_REASON_RE.search(line)
+            status_m = _LOG_STATUS_RE.search(line)
+            status_val: Optional[int] = None
+            if status_m:
+                raw_status = status_m.group(1) or status_m.group(2)
+                if raw_status:
+                    status_val = int(raw_status)
 
-            outcome = out_m.group(1).lower() if out_m else None
-            if outcome is None:
+            outcome: Optional[str] = None
+            reason: Optional[str] = reason_m.group(1) if reason_m else None
+
+            if wakeup_m:
+                raw_outcome = re.sub(r"\s+", "_", wakeup_m.group("outcome").lower())
+                if raw_outcome == "dispatch_timed_out":
+                    outcome = "failed_timeout"
+                    if reason is None:
+                        tm_m = _LOG_TIMEOUT_MS_RE.search(line)
+                        if tm_m:
+                            reason = f"timeout_ms={tm_m.group(1)}"
+                else:
+                    outcome = raw_outcome
+                if outcome == "skipped_env_mismatch" and reason is None:
+                    cfg_m = _LOG_CONFIGURED_RE.search(line)
+                    dev_env_m = _LOG_DEVICE_ENV_RE.search(line)
+                    env_parts: list[str] = []
+                    if cfg_m:
+                        env_parts.append(f"configured={cfg_m.group(1)}")
+                    if dev_env_m:
+                        env_parts.append(f"device_env={dev_env_m.group(1)}")
+                    if env_parts:
+                        reason = ",".join(env_parts)
+            elif out_m:
+                outcome = out_m.group(1).lower()
+            else:
                 if "apnssendoutcome::sent" in lower or "fcmsendoutcome::sent" in lower:
                     outcome = "sent"
+                elif "apnssendoutcome::unregistered" in lower:
+                    outcome = "unregistered"
+                elif "fcmsendoutcome::invalidtoken" in lower:
+                    outcome = "invalid_token"
                 elif "skipped_no_token" in lower:
                     outcome = "skipped_no_token"
-                elif "env_mismatch" in lower:
+                elif "skipped_env_mismatch" in lower or "env_mismatch" in lower:
                     outcome = "skipped_env_mismatch"
+                elif "invalid_token" in lower:
+                    outcome = "invalid_token"
                 elif "failed_transient" in lower:
                     outcome = "failed_transient"
                 elif "failed_permanent" in lower:
                     outcome = "failed_permanent"
+                elif "unregistered" in lower and plat in ("apns", "fcm"):
+                    outcome = "unregistered"
 
-            if outcome:
+            if outcome and plat in ("apns", "fcm"):
                 parsed = PushAuditRecord(
                     platform=plat,
                     outcome=outcome,
                     event_id=ev_m.group(1) if ev_m else None,
                     device_id=dev_m.group(1) if dev_m else None,
-                    reason=reason_m.group(1) if reason_m else None,
+                    reason=reason,
+                    status=status_val,
                 )
 
         if parsed is not None:
-            if event_id is None or parsed.event_id is None or parsed.event_id == event_id:
+            if event_id is None or parsed.event_id == event_id:
                 records.append(parsed)
     return records
 
@@ -633,7 +733,11 @@ class PushE2ERunner:
                 return True, f"gate event {event_id} confirmed via API"
             return False, f"gate event lookup failed (http={status})"
 
-        return True, "no verify-card hook or gate-url configured (app foreground confirmed)"
+        return (
+            False,
+            "missing --verify-card-cmd / SENTINEL_VERIFY_CARD_CMD or --gate-url / SENTINEL_GATE_URL "
+            "(fail-closed: card verification requires a verification hook or gate API)",
+        )
 
     def _poll_server_push_audit(
         self, platform: str, event_id: str
@@ -653,20 +757,18 @@ class PushE2ERunner:
             )
             if res.returncode == 0:
                 records = parse_push_audit_records(res.stdout, event_id=event_id)
-                plat_records = [
-                    r for r in records if r.platform in (platform, "unknown")
-                ]
+                plat_records = [r for r in records if r.platform == platform]
                 if plat_records:
                     last_records = plat_records
-                sent = [r for r in plat_records if r.outcome == "sent"]
+                sent = [r for r in plat_records if is_push_audit_sent_ok(r)]
                 if sent:
                     return True, f"{platform.upper()} dispatch confirmed (sent={len(sent)})", plat_records
-                skipped = [r for r in plat_records if r.outcome.startswith("skipped")]
-                if skipped:
+                failures = [r for r in plat_records if is_push_audit_terminal_failure(r)]
+                if failures:
                     reasons = ",".join(
-                        sorted({f"{r.outcome}:{r.reason or 'none'}" for r in skipped})
+                        sorted({_format_audit_failure(r) for r in failures})
                     )
-                    return False, f"{platform.upper()} push skipped ({reasons})", plat_records
+                    return False, f"{platform.upper()} push failed ({reasons})", plat_records
 
             if self.clock() >= deadline:
                 return (
@@ -762,20 +864,40 @@ class PushE2ERunner:
                 self._android_launch_app(self.config.android_bg_pkg)
                 fg = self._android_foreground_pkg()
                 checks["arranged_foreground_pkg"] = fg
-                if fg == self.config.android_pkg:
+                if not fg or fg == self.config.android_pkg:
                     return ScenarioResult(
                         "android",
                         scenario,
                         "FAIL",
                         self.clock() - t0,
                         None,
-                        "failed to move Sentinel to background",
+                        f"failed to move Sentinel to background (observed foreground={fg!r})",
                         checks,
                     )
             elif scenario == "locked":
-                self.cmd.run(self._adb("shell", "input", "keyevent", "KEYCODE_SLEEP"))
+                sleep_res = self.cmd.run(self._adb("shell", "input", "keyevent", "KEYCODE_SLEEP"))
+                if sleep_res.returncode != 0:
+                    return ScenarioResult(
+                        "android",
+                        scenario,
+                        "FAIL",
+                        self.clock() - t0,
+                        None,
+                        f"failed to lock Android screen via KEYCODE_SLEEP (rc={sleep_res.returncode})",
+                        checks,
+                    )
                 if self.config.force_idle:
-                    self.cmd.run(self._adb("shell", "dumpsys", "deviceidle", "force-idle"))
+                    idle_res = self.cmd.run(self._adb("shell", "dumpsys", "deviceidle", "force-idle"))
+                    if idle_res.returncode != 0:
+                        return ScenarioResult(
+                            "android",
+                            scenario,
+                            "FAIL",
+                            self.clock() - t0,
+                            None,
+                            f"failed to force Android Doze idle (rc={idle_res.returncode})",
+                            checks,
+                        )
                     doze_forced = True
                 checks["screen_locked"] = True
                 checks["doze_forced"] = doze_forced
@@ -884,7 +1006,16 @@ class PushE2ERunner:
                     checks,
                 )
 
-            # Background / Locked / Killed: must receive a system notification within timeout
+            # Background / Locked / Killed: require server FCM Sent audit confirmation (fail closed)
+            audit_ok, audit_detail, audit_records = self._poll_server_push_audit("fcm", event_id)
+            checks["fcm_audit_ok"] = audit_ok
+            checks["fcm_audit_outcomes"] = [r.outcome for r in audit_records]
+            if not audit_ok:
+                return ScenarioResult(
+                    "android", scenario, "FAIL", self.clock() - t0, event_id, audit_detail, checks
+                )
+
+            # Must also receive a system notification on device within timeout
             notif, notif_err = self._android_poll_new_notification(baseline_keys, event_id)
             if notif_err or notif is None:
                 return ScenarioResult(
@@ -1105,25 +1236,36 @@ class PushE2ERunner:
 
         # 3. Assert delivery
         if scenario == "foreground":
-            self.sleeper(self.config.foreground_settle_secs)
-            if self.config.ios_notify_check_cmd:
-                nres = self.cmd.run_hook(
-                    self.config.ios_notify_check_cmd,
-                    env_overrides={
-                        "SENTINEL_E2E_SCENARIO": scenario,
-                        "SENTINEL_E2E_EVENT_ID": event_id,
-                    },
+            if not self.config.ios_notify_check_cmd:
+                return ScenarioResult(
+                    "ios",
+                    scenario,
+                    "FAIL",
+                    self.clock() - t0,
+                    event_id,
+                    "missing --ios-notify-check-cmd / SENTINEL_IOS_NOTIFY_CHECK_CMD "
+                    "(fail-closed: required to verify iOS foreground notification/presentation dedup)",
+                    checks,
                 )
-                if nres.returncode != 0:
-                    return ScenarioResult(
-                        "ios",
-                        scenario,
-                        "FAIL",
-                        self.clock() - t0,
-                        event_id,
-                        f"foreground notification dedup check failed: {nres.stderr.strip()}",
-                        checks,
-                    )
+            self.sleeper(self.config.foreground_settle_secs)
+            nres = self.cmd.run_hook(
+                self.config.ios_notify_check_cmd,
+                env_overrides={
+                    "SENTINEL_E2E_SCENARIO": scenario,
+                    "SENTINEL_E2E_EVENT_ID": event_id,
+                },
+            )
+            checks["foreground_notify_check_ok"] = nres.returncode == 0
+            if nres.returncode != 0:
+                return ScenarioResult(
+                    "ios",
+                    scenario,
+                    "FAIL",
+                    self.clock() - t0,
+                    event_id,
+                    f"foreground notification dedup check failed: {nres.stderr.strip()}",
+                    checks,
+                )
             card_ok, card_detail = self._verify_card_in_app("ios", scenario, event_id)
             checks["card_verified"] = card_ok
             if not card_ok:
@@ -1357,17 +1499,26 @@ def run_self_test() -> int:
         check(parsed[0].text == DEFAULT_ANDROID_TEXT, "text mismatch")
         check(check_notification_privacy(parsed[0], "ev-123") is None, "unexpected privacy failure")
 
-    # 3. Push audit parser check
+    # 3. Push audit parser check (JSONL audit.jsonl + live #465 stderr/journalctl lines)
     audit_sample = (
-        '{"platform":"apns","event_id":"ev-99","device_id":"dev-1","outcome":"sent"}\n'
-        'sentinel-gate-core: fcm event_id=ev-99 device_id=dev-2 outcome=skipped_no_token reason=missing_fcm_token\n'
+        '{"kind":"apns_push","event_id":"ev-99","device_id":"dev-1","outcome":"sent","reason":null}\n'
+        'auth-proxy: apns wakeup sent event_id=ev-99 device_id=dev-1 status=200\n'
+        'sentinel-gate-core: fcm wakeup skipped_no_token event_id=ev-99 device_id=dev-2 reason=missing_fcm_token\n'
+        'auth-proxy: apns wakeup unregistered event_id=ev-99 device_id=dev-3 status=410\n'
     )
     audits = parse_push_audit_records(audit_sample, event_id="ev-99")
-    check(len(audits) == 2, f"expected 2 audit records, got {len(audits)}")
-    check(any(a.platform == "apns" and a.outcome == "sent" for a in audits), "missing apns sent")
+    check(len(audits) == 4, f"expected 4 audit records, got {len(audits)}")
+    check(
+        any(a.platform == "apns" and is_push_audit_sent_ok(a) and a.status == 200 for a in audits),
+        "missing apns wakeup sent status=200",
+    )
     check(
         any(a.platform == "fcm" and a.outcome == "skipped_no_token" for a in audits),
         "missing fcm skipped_no_token",
+    )
+    check(
+        any(a.platform == "apns" and a.outcome == "unregistered" and a.status == 410 for a in audits),
+        "missing apns unregistered status=410",
     )
 
     # 4. Timeout FAIL detection check (reproducing #462 silent background push bug)
@@ -1383,6 +1534,8 @@ def run_self_test() -> int:
                 return CommandResult(0, "", "")
             if "trigger" in joined:
                 return CommandResult(0, '{"event_id":"ev-silent"}', "")
+            if "audit" in joined:
+                return CommandResult(0, "auth-proxy: fcm wakeup sent event_id=ev-silent status=200\n", "")
             return CommandResult(0, "", "")
 
     silent = _SilentRunner()
@@ -1394,11 +1547,15 @@ def run_self_test() -> int:
         platforms=("android",),
         scenarios=("background",),
         trigger_cmd="trigger",
+        server_audit_cmd="audit",
         timeout_secs=2.0,
         poll_interval_secs=1.0,
     )
     res = PushE2ERunner(cfg, cmd=silent, clock=lambda: silent.now, sleeper=_sleep).run_all()
-    check(len(res) == 1 and res[0].status == "FAIL", f"expected timeout FAIL, got {res}")
+    check(
+        len(res) == 1 and res[0].status == "FAIL" and "timed out" in res[0].detail,
+        f"expected timeout FAIL, got {res}",
+    )
 
     if failures:
         for f in failures:
