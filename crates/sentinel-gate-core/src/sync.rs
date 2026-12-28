@@ -45,9 +45,11 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::sync::broadcast;
 
-/// Default identity bucket used by single-tenant convenience helpers when no explicit
-/// identity is supplied.
-pub const DEFAULT_SYNC_IDENTITY: &str = "default";
+/// Internal fallback identity bucket used only by legacy single-tenant convenience helpers
+/// when no explicit identity is supplied. Prefixed with a NUL byte (`\0`) so it can never
+/// collide with any valid tailnet user login or node name (control characters are rejected
+/// by peer auth, enrollment, and publish identity validation).
+pub const DEFAULT_SYNC_IDENTITY: &str = "\0default";
 
 /// Default gap threshold above which the server sends a full snapshot instead of replaying.
 pub const DEFAULT_SNAPSHOT_GAP_THRESHOLD: u64 = 500;
@@ -64,9 +66,11 @@ pub const DEFAULT_DEVICE_STALE_TTL_SECS: i64 = 14 * 24 * 60 * 60;
 /// Default broadcast channel capacity for live sync envelopes.
 pub const DEFAULT_SYNC_BROADCAST_CAPACITY: usize = 256;
 
-/// Normalizes an identity key consistently across SQLite tables and broadcast filtering.
+/// Normalizes an identity key consistently across policy matching, enrollment, SQLite tables,
+/// broadcast filtering, and publish scoping using Unicode lowercase (`trim().to_lowercase()`),
+/// matching `oab_tailnet_identity::normalize_user`.
 pub fn normalize_sync_identity(identity: &str) -> String {
-    identity.trim().to_ascii_lowercase()
+    identity.trim().to_lowercase()
 }
 
 /// Configuration controlling snapshot thresholds and SQLite log retention.

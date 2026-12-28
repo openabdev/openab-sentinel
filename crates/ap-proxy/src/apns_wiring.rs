@@ -134,11 +134,12 @@ pub const DEVICE_STORE_PATH_ENV: &str = "SENTINEL_DEVICE_STORE_PATH";
 /// normalized `tailnet_identity` (highest precedence over single-user `require_users` inference).
 pub const PUBLISH_IDENTITY_ENV: &str = "SENTINEL_APNS_PUBLISH_IDENTITY";
 
-/// Parses an optional publish identity value, trimming whitespace and normalizing to lowercase.
-/// Returns `None` when unset or whitespace-only.
+/// Parses an optional publish identity value, trimming whitespace, rejecting control characters,
+/// and normalizing with Unicode lowercase (`sentinel_gate_core::normalize_sync_identity`).
+/// Returns `None` when unset, whitespace-only, or containing control characters.
 pub fn parse_publish_identity(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
         .map(sentinel_gate_core::normalize_sync_identity)
 }
 
@@ -177,6 +178,41 @@ pub fn single_user_publish_identity_from_policy(policy: &BindingPolicy) -> Optio
         return None;
     }
     single_user_publish_identity(&policy.require_users)
+}
+
+/// Builds the single authoritative [`PublishIdentitySource`] for an [`ApnsDaemonState`]
+/// (deduplicating wiring between [`ApnsDaemonState::wire_from_env`] and `ap-proxy` startup):
+///
+/// 1. Explicit `explicit_publish_identity` (`SENTINEL_APNS_PUBLISH_IDENTITY`) — highest precedence.
+/// 2. Explicit `apns_listen` env override (`SENTINEL_APNS_REQUIRE_USERS` when
+///    `SENTINEL_APNS_REQUIRE_TAGS` is empty):
+///    - single distinct user -> static `Some(user)`
+///    - multiple distinct users -> ambiguous (`None`, does not fall through to `[direct_bind]`)
+/// 3. Live `[direct_bind]` policy source (via `direct_bind_policy`):
+///    - single distinct user with empty `require_tags` -> `Some(user)`
+///    - otherwise -> `None` (production `publish` fails closed)
+pub fn build_publish_identity_source(
+    explicit_publish_identity: Option<&str>,
+    apns_listen: Option<&ApnsListenEnv>,
+    direct_bind_policy: Option<Arc<dyn Fn() -> Option<BindingPolicy> + Send + Sync>>,
+) -> Option<PublishIdentitySource> {
+    if let Some(id) = parse_publish_identity(explicit_publish_identity) {
+        return Some(Arc::new(move || Some(id.clone())));
+    }
+    if let Some(listen) = apns_listen {
+        if listen.require_tags.is_empty() && !listen.require_users.is_empty() {
+            return single_user_publish_identity(&listen.require_users).map(|id| {
+                let src: PublishIdentitySource = Arc::new(move || Some(id.clone()));
+                src
+            });
+        }
+    }
+    direct_bind_policy.map(|policy_fn| {
+        let src: PublishIdentitySource = Arc::new(move || {
+            (policy_fn)().and_then(|p| single_user_publish_identity_from_policy(&p))
+        });
+        src
+    })
 }
 
 /// Reads [`DEVICE_STORE_PATH_ENV`] from the process environment.
@@ -1054,22 +1090,37 @@ impl ApnsDaemonState {
     ///
     /// Returns the attached `Arc<ApnsDaemonState>` so the optional tailnet `WhoIs` `Enforce`
     /// listener mounts the router backed by the exact same `GateStore` instance.
+    #[cfg(test)]
     pub(crate) fn wire_from_env(
         app: &mut Arc<crate::passthrough::PtApp>,
         store: GateStore,
     ) -> Result<Arc<Self>, GateError> {
+        Self::wire_from_env_with_listen(app, store, None)
+    }
+
+    /// Same as [`Self::wire_from_env`], additionally incorporating `apns_listen` env overrides
+    /// into the single authoritative publish-identity resolver (preventing post-wire overwrites).
+    pub(crate) fn wire_from_env_with_listen(
+        app: &mut Arc<crate::passthrough::PtApp>,
+        store: GateStore,
+        apns_listen: Option<&ApnsListenEnv>,
+    ) -> Result<Arc<Self>, GateError> {
         let state = Arc::new(Self::from_env(store.clone())?);
         crate::passthrough::PtApp::set_apns(app, Arc::clone(&state));
         let weak_app = Arc::downgrade(app);
-        if state.resolved_publish_identity().is_none() {
-            let weak_for_publish = weak_app.clone();
-            state.set_publish_identity_source(Some(Arc::new(move || {
+        let explicit = publish_identity_from_env();
+        let weak_for_publish = weak_app.clone();
+        let direct_bind_policy: Arc<dyn Fn() -> Option<BindingPolicy> + Send + Sync> =
+            Arc::new(move || {
                 weak_for_publish
                     .upgrade()
                     .and_then(|a| (a.direct_bind_policy_source())())
-                    .and_then(|p| single_user_publish_identity_from_policy(&p))
-            })));
-        }
+            });
+        state.set_publish_identity_source(build_publish_identity_source(
+            explicit.as_deref(),
+            apns_listen,
+            Some(direct_bind_policy),
+        ));
         app.policy.set_override_replaced_hook(Arc::new(move |rec| {
             if let Some(a) = weak_app.upgrade() {
                 let _ = a.audit.try_write_autopilot_mode_change(&rec);
@@ -1640,24 +1691,13 @@ impl ApnsDaemonState {
         })
     }
 
-    /// Persists `input` to `GateStore` synchronously, scoped to `tailnet_identity` (`#438`),
-    /// and returns immediately (`#163`).
-    pub fn publish_for_identity(
-        &self,
-        tailnet_identity: &str,
-        input: PublishEventInput,
-        now: OffsetDateTime,
-    ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
-        self.publish_inner(Some(tailnet_identity), input, now)
-    }
-
     /// Persists `input` to `GateStore` synchronously and returns immediately (`#163`).
     ///
-    /// When a scoped `tailnet_identity` is configured (via `SENTINEL_APNS_PUBLISH_IDENTITY`,
-    /// single-user `SENTINEL_APNS_REQUIRE_USERS`, or single-user inherited `[direct_bind]`),
-    /// publishes strictly into that identity's sync stream (`publish_event_atomic_for_identity`)
-    /// so events never fall back to the unscoped `"default"` bucket when multiple identities
-    /// are enrolled (`#438`).
+    /// Production publishing strictly requires a resolved scoped `tailnet_identity` (configured
+    /// via `SENTINEL_APNS_PUBLISH_IDENTITY`, single-user `SENTINEL_APNS_REQUIRE_USERS`, or
+    /// single-user live `[direct_bind]`). If no unambiguous identity resolves, publishing fails
+    /// closed with an explicit configuration error and never falls back to the unscoped
+    /// `DEFAULT_SYNC_IDENTITY` bucket (`#438`).
     ///
     /// If APNs is enabled, the event is `Pending`, and at least one device requires a wakeup
     /// push (no live WebSocket session), spawns an asynchronous background dispatch wrapped in
@@ -1667,22 +1707,14 @@ impl ApnsDaemonState {
         input: PublishEventInput,
         now: OffsetDateTime,
     ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
-        let scoped_identity = self.resolved_publish_identity();
-        self.publish_inner(scoped_identity.as_deref(), input, now)
-    }
-
-    fn publish_inner(
-        &self,
-        explicit_identity: Option<&str>,
-        input: PublishEventInput,
-        now: OffsetDateTime,
-    ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
-        let published = match explicit_identity {
-            Some(identity) => self
-                .store
-                .publish_event_atomic_for_identity(identity, input, now)?,
-            None => self.store.publish_event_atomic(input, now)?,
-        };
+        let identity = self.resolved_publish_identity().ok_or_else(|| {
+            GateError::internal_error(
+                "production publish requires a scoped tailnet_identity (set SENTINEL_APNS_PUBLISH_IDENTITY or a single-user require_users policy without require_tags)",
+            )
+        })?;
+        let published = self
+            .store
+            .publish_event_atomic_for_identity(&identity, input, now)?;
 
         let _ = crate::fcm_wiring::spawn_fcm_dispatch(
             &self.fcm_dispatcher,
@@ -1921,7 +1953,7 @@ mod tests {
         let now = OffsetDateTime::now_utc();
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
         enroll_alice_with_apns(&store, "sandbox", now);
-        let state = ApnsDaemonState::disabled(store.clone());
+        let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
         // 1. Unauthenticated PATCH fails closed with 403.
         let unauth_resp = state
@@ -2078,8 +2110,9 @@ mod tests {
         .with_request_timeout(Duration::from_secs(5));
 
         let overall_timeout = Duration::from_millis(120);
-        let state =
-            ApnsDaemonState::with_config(store.clone(), Some(cfg), overall_timeout).unwrap();
+        let state = ApnsDaemonState::with_config(store.clone(), Some(cfg), overall_timeout)
+            .unwrap()
+            .with_publish_identity(ALICE);
 
         let started = Instant::now();
         let (published, handle) = state.publish(make_event("evt_slow_163", now), now).unwrap();
@@ -2124,8 +2157,9 @@ mod tests {
         .with_endpoint_override(endpoint)
         .with_retry_policy(0, Duration::ZERO);
 
-        let state =
-            ApnsDaemonState::with_config(store.clone(), Some(cfg), Duration::from_secs(5)).unwrap();
+        let state = ApnsDaemonState::with_config(store.clone(), Some(cfg), Duration::from_secs(5))
+            .unwrap()
+            .with_publish_identity(ALICE);
 
         let (published, handle) = state
             .publish(make_event("evt_happy_159", now), now)
@@ -2165,8 +2199,9 @@ mod tests {
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
         enroll_alice_with_apns(&store, "production", now);
 
-        let state =
-            ApnsDaemonState::with_config(store.clone(), None, Duration::from_secs(5)).unwrap();
+        let state = ApnsDaemonState::with_config(store.clone(), None, Duration::from_secs(5))
+            .unwrap()
+            .with_publish_identity(ALICE);
         assert!(!state.is_enabled());
 
         let (published, handle) = state.publish(make_event("evt_disabled", now), now).unwrap();
@@ -2226,6 +2261,7 @@ paths = ["/"]
             .apns
             .as_ref()
             .expect("production wiring must attach disabled ApnsDaemonState");
+        apns.set_publish_identity(Some(ALICE.to_string()));
         assert!(
             !apns.is_enabled(),
             "expected disabled mode when SENTINEL_APNS_* is unset"
@@ -2251,7 +2287,7 @@ paths = ["/"]
     async fn hold_event_expiry_matches_600s_hold_ttl_at_t301() {
         let now = OffsetDateTime::now_utc();
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
-        let state = ApnsDaemonState::disabled(store.clone());
+        let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
         let (published, handle) = state
             .publish_hold_event(
@@ -2440,7 +2476,7 @@ decision = "hold"
         let now = OffsetDateTime::now_utc();
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
         let (pair, rng) = enroll_alice_returning_key(&store, now);
-        let state = ApnsDaemonState::disabled(store.clone());
+        let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
         let table = test_hold_table();
         let policy = allow_policy_source();
@@ -2545,7 +2581,7 @@ decision = "hold"
         let now = OffsetDateTime::now_utc();
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
         let (pair, rng) = enroll_alice_returning_key(&store, now);
-        let state = ApnsDaemonState::disabled(store.clone());
+        let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
         let table = test_hold_table();
         let policy = allow_policy_source();
@@ -2633,7 +2669,7 @@ decision = "hold"
         let now = OffsetDateTime::now_utc();
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
         let (pair, rng) = enroll_alice_returning_key(&store, now);
-        let state = ApnsDaemonState::disabled(store.clone());
+        let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
         let table = test_hold_table();
         let policy = deny_policy_source();
@@ -2686,7 +2722,7 @@ decision = "hold"
         let now = OffsetDateTime::now_utc();
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
         let (pair, rng) = enroll_alice_returning_key(&store, now);
-        let state = ApnsDaemonState::disabled(store.clone());
+        let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
         let table = test_hold_table();
         let policy = allow_policy_source();
@@ -2792,7 +2828,7 @@ decision = "hold"
         let now = OffsetDateTime::now_utc();
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
         let (pair, rng) = enroll_alice_returning_key(&store, now);
-        let state = ApnsDaemonState::disabled(store.clone());
+        let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
         let table = test_hold_table();
         let policy = allow_policy_source();
@@ -2961,6 +2997,7 @@ paths = ["/"]
             reqwest::Client::new(),
         );
         let apns_state = ApnsDaemonState::wire_from_env(&mut app, store.clone()).unwrap();
+        apns_state.set_publish_identity(Some(ALICE.to_string()));
 
         // Publish a hold event through PtApp's attached ApnsDaemonState to prove the mounted
         // WhoIs Enforce listener reads and writes the exact same GateStore instance.
@@ -3124,7 +3161,7 @@ paths = ["/"]
         let now = OffsetDateTime::now_utc();
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
         enroll_alice_with_apns(&store, "sandbox", now);
-        let state = ApnsDaemonState::disabled(store);
+        let state = ApnsDaemonState::disabled(store).with_publish_identity(ALICE);
 
         let delay: Arc<Mutex<Duration>> = Arc::new(Mutex::new(Duration::ZERO));
         let next_whois: Arc<Mutex<Result<String, String>>> = Arc::new(Mutex::new(Ok(json!({
@@ -3233,7 +3270,7 @@ paths = ["/"]
         let now = OffsetDateTime::now_utc();
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
         enroll_alice_with_apns(&store, "sandbox", now);
-        let state = ApnsDaemonState::disabled(store);
+        let state = ApnsDaemonState::disabled(store).with_publish_identity(ALICE);
 
         let alice_whois = json!({
             "Node": { "Name": "alice-iphone.tailnet.ts.net.", "StableID": "node-alice" },
@@ -3342,7 +3379,7 @@ Host: x
         let now = OffsetDateTime::now_utc();
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
         let (pair, rng) = enroll_alice_returning_key(&store, now);
-        let state = ApnsDaemonState::disabled(store.clone());
+        let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
         let table = test_hold_table();
         let policy = allow_policy_source();
@@ -3463,7 +3500,7 @@ Host: x
     async fn publish_hold_event_rolls_back_mapping_on_error() {
         let now = OffsetDateTime::now_utc();
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
-        let state = ApnsDaemonState::disabled(store);
+        let state = ApnsDaemonState::disabled(store).with_publish_identity(ALICE);
 
         // Existing valid publish registers its mapping.
         state
@@ -3517,7 +3554,7 @@ Host: x
         let now = OffsetDateTime::now_utc();
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
         let (pair, rng) = enroll_alice_returning_key(&store, now);
-        let state = ApnsDaemonState::disabled(store.clone());
+        let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
         let table = test_hold_table();
         let held_1 = match table.admit("agent", test_held_request(b"{\"r\":1}"), |_, _| Ok(())) {
@@ -3658,7 +3695,7 @@ Host: x
         let now = OffsetDateTime::now_utc();
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
         let (pair, rng) = enroll_alice_returning_key(&store, now);
-        let state = ApnsDaemonState::disabled(store.clone());
+        let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
         let table = test_hold_table();
         let policy = allow_policy_source();
@@ -3986,7 +4023,7 @@ paths = ["/api/"]
         let policy_source = app.direct_bind_policy_source();
 
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
-        let apns_state = ApnsDaemonState::disabled(store);
+        let apns_state = ApnsDaemonState::disabled(store).with_publish_identity(ALICE);
 
         let alice_whois = json!({
             "Node": { "Name": "alice-iphone.tailnet.ts.net.", "StableID": "node-alice" },
@@ -4093,7 +4130,7 @@ paths = ["/api/"]
         let now = OffsetDateTime::now_utc();
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
         let (pair, rng) = enroll_alice_returning_key(&store, now);
-        let state = ApnsDaemonState::disabled(store.clone());
+        let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
         let table = test_hold_table();
         let policy = allow_policy_source();
 
@@ -4465,7 +4502,7 @@ paths = ["/api/"]
         use tower::ServiceExt;
 
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
-        let apns_state = ApnsDaemonState::disabled(store);
+        let apns_state = ApnsDaemonState::disabled(store).with_publish_identity(ALICE);
 
         let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let lines_sink = Arc::clone(&lines);
@@ -4621,7 +4658,7 @@ paths = ["/api/"]
         use tower::ServiceExt;
 
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
-        let apns_state = ApnsDaemonState::disabled(store);
+        let apns_state = ApnsDaemonState::disabled(store).with_publish_identity(ALICE);
 
         let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let lines_sink = Arc::clone(&lines);
@@ -4762,7 +4799,7 @@ paths = ["/api/"]
         use tower::ServiceExt;
 
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
-        let apns_state = ApnsDaemonState::disabled(store);
+        let apns_state = ApnsDaemonState::disabled(store).with_publish_identity(ALICE);
 
         let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let lines_sink = Arc::clone(&lines);
@@ -5111,7 +5148,7 @@ paths = ["/api/"]
     async fn autopilot_approved_event_is_ignored_without_malformed_rejection_392() {
         let now = OffsetDateTime::now_utc();
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
-        let state = ApnsDaemonState::disabled(store.clone());
+        let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
         let table = test_hold_table();
         let policy = allow_policy_source();
 
@@ -5233,7 +5270,7 @@ paths = ["/api/"]
         let now = OffsetDateTime::now_utc();
         let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
         let (pair, rng) = enroll_alice_returning_key(&store, now);
-        let state = ApnsDaemonState::disabled(store.clone());
+        let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
         let table = test_hold_table();
         let policy = allow_policy_source();
 
@@ -5568,6 +5605,303 @@ paths = ["/"]
             store.latest_seq_for_identity(sentinel_gate_core::DEFAULT_SYNC_IDENTITY),
             0
         );
+        let _ = std::fs::remove_file(&policy_path);
+    }
+
+    #[test]
+    fn production_publish_fails_closed_when_identity_unresolved_and_isolates_default_tenant() {
+        // B11-F1 regression: enroll Alice + a tailnet node named "default", use a tag-based or
+        // ambiguous policy so no scoped publish identity resolves, publish through the production
+        // `ApnsDaemonState::publish` path, and assert:
+        // 1. Production publish fails closed with an explicit error.
+        // 2. Nothing lands in, is readable by, or wakes up `"default"` or Alice.
+        // 3. Even a direct legacy unscoped `store.publish_event_atomic(...)` lands in the
+        //    uncollidable internal `DEFAULT_SYNC_IDENTITY` ("\0default"), never tenant `"default"`.
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel"));
+        let now = OffsetDateTime::now_utc();
+        const DEFAULT_TENANT: &str = "default";
+        const TOKEN_DEF: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+        enroll_identity_device(&store, ALICE, "dev-alice-b11", "key-a-b11", TOKEN_A, now);
+        enroll_identity_device(
+            &store,
+            DEFAULT_TENANT,
+            "dev-default-b11",
+            "key-d-b11",
+            TOKEN_DEF,
+            now,
+        );
+
+        // Control characters (including internal DEFAULT_SYNC_IDENTITY) must be rejected.
+        assert!(
+            super::parse_publish_identity(Some(sentinel_gate_core::DEFAULT_SYNC_IDENTITY))
+                .is_none()
+        );
+        assert!(store
+            .issue_pairing_challenge(sentinel_gate_core::DEFAULT_SYNC_IDENTITY, now)
+            .is_err());
+
+        // Tag-based policy: resolver returns None -> production publish MUST fail closed.
+        let tag_policy = oab_tailnet_identity::BindingPolicy::new(
+            oab_tailnet_identity::WhoIsMode::Enforce,
+            true,
+            Vec::<String>::new(),
+            vec!["tag:phone".to_string()],
+        );
+        let state = ApnsDaemonState::disabled(store.clone());
+        state.set_publish_identity_source(super::build_publish_identity_source(
+            None,
+            None,
+            Some(Arc::new(move || Some(tag_policy.clone()))),
+        ));
+        assert_eq!(state.resolved_publish_identity(), None);
+
+        let err = state
+            .publish_hold_event(
+                "evt-b11-tag-1".to_string(),
+                "api.github.com".to_string(),
+                "POST /repos/org/repo/issues/1/comments".to_string(),
+                "sha256:b11tag".to_string(),
+                Duration::from_secs(300),
+                now,
+            )
+            .expect_err("unresolved tag-based policy must fail closed on production publish");
+        assert!(
+            err.message.contains("scoped tailnet_identity"),
+            "unexpected error: {err:?}"
+        );
+
+        // Ambiguous multi-user policy: resolver returns None -> MUST also fail closed.
+        let multi_policy = oab_tailnet_identity::BindingPolicy::new(
+            oab_tailnet_identity::WhoIsMode::Enforce,
+            true,
+            vec![ALICE.to_string(), DEFAULT_TENANT.to_string()],
+            Vec::<String>::new(),
+        );
+        state.set_publish_identity_source(super::build_publish_identity_source(
+            None,
+            None,
+            Some(Arc::new(move || Some(multi_policy.clone()))),
+        ));
+        assert!(state
+            .publish_hold_event(
+                "evt-b11-multi-1".to_string(),
+                "api.github.com".to_string(),
+                "POST /repos/org/repo/issues/2/comments".to_string(),
+                "sha256:b11multi".to_string(),
+                Duration::from_secs(300),
+                now,
+            )
+            .is_err());
+
+        // Zero events landed in "default", Alice, or internal DEFAULT_SYNC_IDENTITY.
+        let (def_events, def_meta) =
+            store.list_events_with_sync_meta_for_identity(DEFAULT_TENANT, None, None, now);
+        assert!(def_events.is_empty());
+        assert_eq!(def_meta.latest_seq, 0);
+        assert!(store
+            .get_event_for_identity(DEFAULT_TENANT, "evt-b11-tag-1", now)
+            .is_err());
+        assert_eq!(store.latest_seq_for_identity(ALICE), 0);
+        assert_eq!(
+            store.latest_seq_for_identity(sentinel_gate_core::DEFAULT_SYNC_IDENTITY),
+            0
+        );
+
+        // Defense-in-depth: even if the legacy unscoped `GateStore::publish_event_atomic` is
+        // called directly with Alice + "default" enrolled, it routes to the uncollidable internal
+        // `DEFAULT_SYNC_IDENTITY` ("\0default") — never tenant `"default"` — with zero wakeups.
+        let legacy = store
+            .publish_event_atomic(make_event("evt-b11-legacy", now), now)
+            .expect("legacy unscoped store publish succeeds into internal bucket");
+        assert!(
+            !legacy.should_send_apns.contains_key("dev-default-b11"),
+            "tenant 'default' must never receive wakeups from internal fallback bucket"
+        );
+        assert!(
+            !legacy.should_send_fcm.contains_key("dev-default-b11"),
+            "tenant 'default' must never receive FCM wakeups from internal fallback bucket"
+        );
+        assert_eq!(store.latest_seq_for_identity(DEFAULT_TENANT), 0);
+        assert!(store
+            .get_event_for_identity(DEFAULT_TENANT, "evt-b11-legacy", now)
+            .is_err());
+        assert_eq!(
+            store.latest_seq_for_identity(sentinel_gate_core::DEFAULT_SYNC_IDENTITY),
+            1
+        );
+    }
+
+    #[test]
+    fn unicode_identity_normalization_matches_across_policy_enrollment_and_publish() {
+        // B11-F2 regression: mixed-case Unicode identity (`ALICE@CAFÉ.EXAMPLE`) must normalize
+        // identically across `oab_tailnet_identity::normalize_user`, `verify_whois_enforce`,
+        // `GateStore` enrollment, and `ApnsDaemonState` publish scoping.
+        const UNICODE_RAW: &str = "  ALICE@CAFÉ.EXAMPLE  ";
+        const UNICODE_NORM: &str = "alice@café.example";
+        assert_eq!(
+            oab_tailnet_identity::normalize_user(UNICODE_RAW),
+            UNICODE_NORM
+        );
+        assert_eq!(
+            sentinel_gate_core::normalize_sync_identity(UNICODE_RAW),
+            UNICODE_NORM
+        );
+
+        let policy = oab_tailnet_identity::BindingPolicy::new(
+            oab_tailnet_identity::WhoIsMode::Enforce,
+            false,
+            vec![UNICODE_RAW.to_string()],
+            Vec::<String>::new(),
+        );
+        let peer_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 9));
+        let peer = oab_tailnet_identity::PeerIdentity {
+            ip: Some(peer_ip),
+            user: Some(UNICODE_RAW.trim().to_string()),
+            tags: Vec::new(),
+            node_id: Some("node-cafe".to_string()),
+            node_name: "cafe-laptop".to_string(),
+        };
+        let verified =
+            sentinel_gate_core::auth::verify_whois_enforce(peer_ip, Some(&peer), &policy, None)
+                .expect("WhoIs Enforce must accept Unicode login");
+        assert_eq!(verified.tailnet_identity, UNICODE_NORM);
+
+        let resolved = super::single_user_publish_identity_from_policy(&policy);
+        assert_eq!(resolved.as_deref(), Some(UNICODE_NORM));
+
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel"));
+        let now = OffsetDateTime::now_utc();
+        enroll_identity_device(
+            &store,
+            &verified.tailnet_identity,
+            "dev-alice-cafe",
+            "key-cafe",
+            TOKEN_A,
+            now,
+        );
+
+        let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(UNICODE_RAW);
+        assert_eq!(
+            state.resolved_publish_identity().as_deref(),
+            Some(UNICODE_NORM)
+        );
+
+        let (published, _) = state
+            .publish_hold_event(
+                "evt-unicode-1".to_string(),
+                "api.github.com".to_string(),
+                "POST /repos/org/repo/issues/3/comments".to_string(),
+                "sha256:unicode".to_string(),
+                Duration::from_secs(300),
+                now,
+            )
+            .expect("Unicode-scoped publish must succeed");
+        assert_eq!(
+            published.should_send_apns.get("dev-alice-cafe"),
+            Some(&true)
+        );
+
+        let (events, meta) =
+            store.list_events_with_sync_meta_for_identity(UNICODE_NORM, None, None, now);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, "evt-unicode-1");
+        assert_eq!(meta.latest_seq, 1);
+    }
+
+    #[test]
+    fn wire_from_env_with_listen_preserves_direct_bind_when_require_tags_non_empty() {
+        // B2-F1 regression: non-empty `SENTINEL_APNS_REQUIRE_TAGS` must not wipe the live
+        // single-user `[direct_bind]` publish identity source; explicit multi-user
+        // `SENTINEL_APNS_REQUIRE_USERS` must remain ambiguous (fail closed); explicit
+        // `SENTINEL_APNS_PUBLISH_IDENTITY` must take highest precedence.
+        let policy_path =
+            std::env::temp_dir().join(format!("ap-wire-b2f1-policy-{}.toml", std::process::id()));
+        let policy_text = format!(
+            r#"
+version = 1
+
+[listen]
+proxy = "127.0.0.1:8443"
+
+[passthrough]
+public_authority = "127.0.0.1:8443"
+body_read_secs = 5
+hold_secs = 600
+
+[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.1:8444"
+cert_dir = "/tmp/direct-bind-test-certs"
+whois_mode = "enforce"
+require_users = ["{ALICE}"]
+require_tags = []
+
+[[identity]]
+name = "agent"
+caller_key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[[route]]
+name = "api"
+host = "example.com"
+port = 443
+mode = "passthrough"
+
+[[grant]]
+identity = "agent"
+route = "api"
+methods = ["POST"]
+paths = ["/"]
+"#
+        );
+        std::fs::write(&policy_path, &policy_text).unwrap();
+        let cfg = ap_core::config::load(&policy_text).unwrap();
+        let mut app = crate::passthrough::PtApp::new(
+            policy_path.clone(),
+            cfg,
+            &policy_text,
+            crate::audit_sink::AuditSink::new(Box::new(std::io::sink())),
+            reqwest::Client::new(),
+        );
+
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel"));
+        let tag_listen = super::ApnsListenEnv {
+            listen: "100.64.0.1:8445".parse().unwrap(),
+            require_users: Vec::new(),
+            require_tags: vec!["tag:phone".to_string()],
+        };
+        let apns =
+            ApnsDaemonState::wire_from_env_with_listen(&mut app, store.clone(), Some(&tag_listen))
+                .unwrap();
+        assert_eq!(
+            apns.resolved_publish_identity().as_deref(),
+            Some(ALICE),
+            "non-empty REQUIRE_TAGS must preserve live single-user [direct_bind] source"
+        );
+
+        // Explicit multi-user REQUIRE_USERS with empty REQUIRE_TAGS is ambiguous -> None (no fallthrough).
+        let multi_user_listen = super::ApnsListenEnv {
+            listen: "100.64.0.1:8445".parse().unwrap(),
+            require_users: vec![ALICE.to_string(), "bob@example.ts.net".to_string()],
+            require_tags: Vec::new(),
+        };
+        let src_multi = super::build_publish_identity_source(
+            None,
+            Some(&multi_user_listen),
+            Some(app.direct_bind_policy_source()),
+        );
+        assert!(src_multi.is_none());
+
+        // Explicit publish identity overrides everything.
+        let src_explicit = super::build_publish_identity_source(
+            Some("Bob@Example.TS.Net"),
+            Some(&multi_user_listen),
+            Some(app.direct_bind_policy_source()),
+        )
+        .expect("explicit identity must take highest precedence");
+        assert_eq!((src_explicit)().as_deref(), Some("bob@example.ts.net"));
+
         let _ = std::fs::remove_file(&policy_path);
     }
 }

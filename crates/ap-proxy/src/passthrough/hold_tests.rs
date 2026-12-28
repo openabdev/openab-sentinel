@@ -5373,7 +5373,7 @@ decision = "hold"
         });
         let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
             .expect("attach GateStore");
-        let _ = apns;
+        apns.set_publish_identity(Some("alice@example.ts.net".to_string()));
 
         let mut req = f
             .builder(
@@ -5530,8 +5530,9 @@ decision = "hold"
             production_mode: true,
             require_passkey_session: false,
         });
-        let _apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
             .expect("attach GateStore");
+        apns.set_publish_identity(Some("alice@example.ts.net".to_string()));
 
         // 1. Cold-cache PATCH PR
         let mut patch_pr_req = f
@@ -5669,8 +5670,9 @@ decision = "hold"
             production_mode: true,
             require_passkey_session: false,
         });
-        let _apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
             .expect("attach GateStore");
+        apns.set_publish_identity(Some("alice@example.ts.net".to_string()));
 
         let cases: Vec<(&str, &str, &'static [u8], sentinel_gate_core::RiskLevel)> = vec![
             (
@@ -6138,8 +6140,9 @@ autopilot_tiers = ["green"]
         let up = start_upstream().await;
         let mut ht = Ht::with("ap-card-sync-ok", &up, autopilot_opts("green", false)).await;
         let store = make_store();
-        let _apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut ht.app, store.clone())
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut ht.app, store.clone())
             .expect("attach GateStore");
+        apns.set_publish_identity(Some("alice@example.ts.net".to_string()));
 
         let req = ht
             .builder(&ht.key, "POST", "/discord/repos/org/repo/issues/1/comments")
@@ -6216,9 +6219,10 @@ autopilot_tiers = ["green"]
         o2.sink = Some(sw.clone());
         let mut ht2 = Ht::with("ap-card-sync-fail", &up2, o2).await;
         let store2 = make_store();
-        let _apns2 =
+        let apns2 =
             crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut ht2.app, store2.clone())
                 .expect("attach GateStore");
+        apns2.set_publish_identity(Some("alice@example.ts.net".to_string()));
 
         let req2 = ht2
             .builder(
