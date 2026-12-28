@@ -14,6 +14,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 
 class AppThemeTest {
 
@@ -246,5 +249,112 @@ class AppThemeTest {
             extractSection(androidHtml, "function applyPaletteVars(palette) {", "\n  }"),
             extractSection(iosHtml, "function applyPaletteVars(palette) {", "\n  }")
         )
+    }
+
+    @Test
+    fun autopilotBannerUsesAdaptiveGreenTokensWithWCAGAAContrast() {
+        val root = repoRoot()
+        val androidHtml = File(root, "apps/android/app/src/main/assets/placeholder-card.html").readText(Charsets.UTF_8)
+
+        val autopilotCardCss = extractSection(androidHtml, ".card.is-autopilot {", "}")
+        assertTrue(
+            "Autopilot card shadow must use --green-border and --card-shadow",
+            autopilotCardCss.contains("box-shadow: 0 0 0 1px var(--green-border), var(--card-shadow);")
+        )
+
+        val bannerCss = extractSection(androidHtml, ".autopilot-banner {", "}")
+        assertTrue("Banner text must use adaptive --green-text", bannerCss.contains("color: var(--green-text);"))
+        assertTrue("Banner background must use adaptive --green-bg", bannerCss.contains("background: var(--green-bg);"))
+        assertTrue(
+            "Banner border must use adaptive --green-border",
+            bannerCss.contains("border: 1px solid var(--green-border);")
+        )
+        assertFalse("Hardcoded pale green #a7f3d0 washes out in light mode", bannerCss.contains("#a7f3d0"))
+
+        val badgeDotCss = extractSection(androidHtml, ".autopilot-badge::before {", "}")
+        assertTrue("Autopilot dot must use adaptive --green", badgeDotCss.contains("background: var(--green);"))
+        assertTrue("Autopilot dot must not shrink", badgeDotCss.contains("flex-shrink: 0;"))
+
+        val lightCountdownCss = extractSection(
+            androidHtml,
+            "body[data-mode=\"light\"] .autopilot-countdown {",
+            "}"
+        )
+        assertTrue(lightCountdownCss.contains("color: #ffffff;"))
+        assertTrue(lightCountdownCss.contains("background: var(--green-text);"))
+
+        fun rgb(hex: String): Triple<Double, Double, Double> {
+            val v = hex.removePrefix("#").toInt(16)
+            return Triple(
+                ((v shr 16) and 0xFF).toDouble(),
+                ((v shr 8) and 0xFF).toDouble(),
+                (v and 0xFF).toDouble()
+            )
+        }
+
+        fun composite(
+            fg: Triple<Double, Double, Double>,
+            alpha: Double,
+            bg: Triple<Double, Double, Double>
+        ): Triple<Double, Double, Double> = Triple(
+            fg.first * alpha + bg.first * (1.0 - alpha),
+            fg.second * alpha + bg.second * (1.0 - alpha),
+            fg.third * alpha + bg.third * (1.0 - alpha)
+        )
+
+        fun luminance(c: Triple<Double, Double, Double>): Double {
+            fun ch(v: Double): Double {
+                val s = v / 255.0
+                return if (s <= 0.03928) s / 12.92 else ((s + 0.055) / 1.055).pow(2.4)
+            }
+            return 0.2126 * ch(c.first) + 0.7152 * ch(c.second) + 0.0722 * ch(c.third)
+        }
+
+        fun contrast(a: Triple<Double, Double, Double>, b: Triple<Double, Double, Double>): Double {
+            val la = luminance(a)
+            val lb = luminance(b)
+            return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+        }
+
+        // Verify WCAG AA (>= 4.5:1) across all 6 canonical themes in both light and dark modes
+        for (theme in AppTheme.entries) {
+            val lightBannerBg = composite(rgb("#16A34A"), 0.14, rgb(theme.lightPalette.surfaceBackgroundHex))
+            val lightRatio = contrast(rgb("#166534"), lightBannerBg)
+            assertTrue(
+                "${theme.storageKey}.light autopilot banner contrast $lightRatio < 4.5:1",
+                lightRatio >= 4.5
+            )
+
+            val darkBannerBg = composite(rgb("#22C55E"), 0.18, rgb(theme.darkPalette.surfaceBackgroundHex))
+            val darkRatio = contrast(rgb("#86EFAC"), darkBannerBg)
+            assertTrue(
+                "${theme.storageKey}.dark autopilot banner contrast $darkRatio < 4.5:1",
+                darkRatio >= 4.5
+            )
+        }
+
+        val lightPillRatio = contrast(rgb("#FFFFFF"), rgb("#166534"))
+        assertTrue("Light mode countdown pill contrast must be >= 4.5:1", lightPillRatio >= 4.5)
+    }
+
+    @Test
+    fun riskBadgeAndChipsStaySingleLineWithoutWrapping() {
+        val root = repoRoot()
+        val androidHtml = File(root, "apps/android/app/src/main/assets/placeholder-card.html").readText(Charsets.UTF_8)
+
+        val riskBadgeCss = extractSection(androidHtml, ".risk-badge {", "}")
+        assertTrue(".risk-badge must not wrap across lines", riskBadgeCss.contains("white-space: nowrap;"))
+        assertTrue(".risk-badge must not shrink in flex header", riskBadgeCss.contains("flex-shrink: 0;"))
+
+        val headerMetaCss = extractSection(androidHtml, ".header-row .meta-line {", "}")
+        assertTrue(headerMetaCss.contains("min-width: 0;"))
+        assertTrue(headerMetaCss.contains("text-overflow: ellipsis;"))
+        assertTrue(headerMetaCss.contains("white-space: nowrap;"))
+
+        val scanChipCss = extractSection(androidHtml, ".scan-chip {", "}")
+        assertTrue(".scan-chip must stay single-line", scanChipCss.contains("white-space: nowrap;"))
+
+        val expiredBadgeCss = extractSection(androidHtml, ".expired-badge {", "}")
+        assertTrue(".expired-badge must stay single-line", expiredBadgeCss.contains("white-space: nowrap;"))
     }
 }
