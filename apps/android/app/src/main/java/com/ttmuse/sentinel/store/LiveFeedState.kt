@@ -5,20 +5,57 @@ import com.ttmuse.sentinel.crypto.KeyStoreProvider
 import com.ttmuse.sentinel.model.EventSource
 import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
+import com.ttmuse.sentinel.net.ClientSyncMessage
 import com.ttmuse.sentinel.net.GateHttpException
 import com.ttmuse.sentinel.net.PairingClientProtocol
+import com.ttmuse.sentinel.net.ServerSyncMessage
 import com.ttmuse.sentinel.net.SyncEventKind
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Outcome of applying an incremental `#422` sync protocol event envelope to [LiveFeedState].
+ * Immutable, thread-safe snapshot of the authoritative `#422` sync cursor owned by [LiveFeedState].
+ * Transport adapters (e.g. `EventFeedSocket`) read this lock-free on background threads when
+ * building `ClientSyncMessage.Hello`, eliminating mutable shadow cursor state (`#441`).
  */
-sealed class SyncApplyResult {
-    data object Applied : SyncApplyResult()
-    data object Duplicate : SyncApplyResult()
-    data object Inactive : SyncApplyResult()
-    data object EpochMismatch : SyncApplyResult()
-    data class Gap(val expectedSeq: Long, val receivedSeq: Long) : SyncApplyResult()
+data class SyncCursorSnapshot(
+    val epoch: String? = null,
+    val lastSeenSeq: Long = 0L
+) {
+    fun toHelloMessage(): ClientSyncMessage.Hello =
+        ClientSyncMessage.Hello(
+            epoch = epoch?.trim()?.takeIf { it.isNotEmpty() },
+            lastSeenSeq = lastSeenSeq.coerceAtLeast(0L)
+        )
+}
+
+/**
+ * Explicit post-commit directives returned by [LiveFeedState.applySyncMessage] and
+ * [LiveFeedState.applyRestSnapshot] so callers enforce persist-before-ack and
+ * ack-after-apply structurally in one place (`#441`).
+ */
+sealed class SyncTransitionOutcome {
+    data class Applied(
+        val persistCursor: SyncCursorSnapshot? = null,
+        val ackSeq: Long? = null,
+        val deckReplaced: Boolean = false,
+        val warning: String? = null
+    ) : SyncTransitionOutcome()
+
+    /** Idempotent duplicate WS event or stale REST snapshot (`same epoch && seq <= lastSeenSeq`). */
+    data object Ignored : SyncTransitionOutcome()
+
+    /** Session epoch, active endpoint, or Demo Mode guard rejected the write. */
+    data object Inactive : SyncTransitionOutcome()
+
+    /**
+     * Protocol invariant violation or server-reported gap requiring a forced snapshot reconnect
+     * (`Hello(epoch = null, last_seen_seq = 0)` without mutating [LiveFeedState] early).
+     */
+    data class RequestResync(
+        val forceSnapshot: Boolean = true,
+        val reason: String
+    ) : SyncTransitionOutcome()
 }
 
 /**
@@ -119,15 +156,23 @@ class LiveFeedState {
     private var syncEpoch: String? = null
     private var lastSeenSeq: Long = 0L
     private var syncCaughtUp: Boolean = false
+    private val retiredEpochs = mutableSetOf<String>()
+    private var _syncEpochGeneration: Long = 0L
+    private val publishedCursor = AtomicReference(SyncCursorSnapshot())
 
     val currentEpoch: Long get() = activeEpoch
+    val syncEpochGeneration: Long get() = _syncEpochGeneration
     val currentEvents: List<GateEvent> get() = events.toList()
     val retainedExpiredEvents: List<GateEvent> get() = retainedExpired.map { it.event }
     val displayEvents: List<GateEvent> get() = events + retainedExpired.map { it.event }
     val currentSyncEpoch: String? get() = syncEpoch
     val currentLastSeenSeq: Long get() = lastSeenSeq
     val isSyncCaughtUp: Boolean get() = syncCaughtUp
-    val isSyncActive: Boolean get() = syncCaughtUp || syncEpoch != null
+    val syncCursorSnapshot: SyncCursorSnapshot get() = publishedCursor.get()
+
+    private fun publishCursorSnapshot() {
+        publishedCursor.set(SyncCursorSnapshot(epoch = syncEpoch, lastSeenSeq = lastSeenSeq))
+    }
 
     fun isKnownExpired(eventId: String): Boolean =
         eventId in expiredEventIds
@@ -199,31 +244,188 @@ class LiveFeedState {
         syncEpoch = initialSyncEpoch?.trim()?.takeIf { it.isNotEmpty() }
         lastSeenSeq = initialLastSeenSeq.coerceAtLeast(0L)
         syncCaughtUp = false
+        retiredEpochs.clear()
+        _syncEpochGeneration += 1L
+        publishCursorSnapshot()
         return activeEpoch
     }
 
     /**
-     * Atomically replaces the local live pending deck with a `#422` sync protocol `Snapshot`.
-     * - Clears any stale local pending cards NOT present in [pending].
-     * - Preserves `LOCAL_SIMULATED` events strictly separate (never removed).
-     * - Sets `(syncEpoch, lastSeenSeq) = (snapshotEpoch, snapshotSeq)` and marks caught-up.
+     * Single-owner ingress for all `#422` WebSocket sync protocol messages (`#441`).
+     *
+     * Enforces all protocol invariants in one authoritative place:
+     * - `Snapshot`: atomic REPLACE (preserving `LOCAL_SIMULATED`), clears `decidedIds`,
+     *   `expiredEventIds`, and retained expired cards on epoch change, requests forced-snapshot resync
+     *   on same-epoch regression (`snapshotSeq < lastSeenSeq`), drops `EventStatus.UNKNOWN`
+     *   fail-closed, updates [syncCursorSnapshot], and returns `Applied(persistCursor, ackSeq)`.
+     * - `Event`: requires an established `syncEpoch` matching `message.epoch`, verifies
+     *   `envelope.eventId == payload.id`, ignores duplicates (`seq <= lastSeenSeq`), requests
+     *   replay-first resync (`forceSnapshot = false`, aligned with iOS `#453`) on gap
+     *   (`seq > lastSeenSeq + 1`) without advancing state, applies strict `EventStatus` fail-closed
+     *   and resurrection guard, updates [syncCursorSnapshot], and returns `Applied(persistCursor, ackSeq)`.
+     * - `ReplayComplete`: rejects null/mismatched epoch (`B10-4`) and `latestSeq > lastSeenSeq` (`B11-3`)
+     *   with `RequestResync` (never fast-forwards), otherwise marks caught-up.
+     * - `Gap`: returns `RequestResync(forceSnapshot = true)` without mutating local cursor early.
      */
-    fun applySyncSnapshot(
+    fun applySyncMessage(
         endpoint: String,
         epoch: Long,
         isDemoMode: Boolean,
-        snapshotEpoch: String,
-        snapshotSeq: Long,
-        pending: List<GateEvent>,
-        nowEpochMs: Long = System.currentTimeMillis(),
-        onSyncStateChanged: (epoch: String, lastSeenSeq: Long) -> Unit = { _, _ -> }
-    ): Boolean {
+        message: ServerSyncMessage,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ): SyncTransitionOutcome {
         if (isDemoMode || epoch != activeEpoch || activeEndpoint != endpoint) {
-            return false
+            return SyncTransitionOutcome.Inactive
         }
-        val normalizedSnapshotSeq = snapshotSeq.coerceAtLeast(0L)
-        if (syncEpoch != null && syncEpoch != snapshotEpoch) {
+        return when (message) {
+            is ServerSyncMessage.Snapshot -> applyAuthoritativeSnapshot(
+                snapshotEpochRaw = message.epoch,
+                snapshotSeqRaw = message.snapshotSeq,
+                pending = message.pending,
+                isRestSnapshot = false,
+                shouldAck = true,
+                nowEpochMs = nowEpochMs
+            )
+            is ServerSyncMessage.Event -> applyAuthoritativeEvent(
+                message = message,
+                nowEpochMs = nowEpochMs
+            )
+            is ServerSyncMessage.ReplayComplete -> applyAuthoritativeReplayComplete(
+                message = message
+            )
+            is ServerSyncMessage.Gap -> SyncTransitionOutcome.RequestResync(
+                forceSnapshot = true,
+                reason = "Server reported sync gap (epoch=${message.epoch}, expected=${message.expectedSeq}, received=${message.receivedSeq}); forcing resync"
+            )
+        }
+    }
+
+    /**
+     * Converged REST `GET /api/v1/events` snapshot writer sharing the exact same monotonic
+     * `(syncEpoch, lastSeenSeq)` authority as WebSocket sync (`#441`):
+     * - When `(syncEpoch, syncSeq)` headers are present:
+     *   - Same `syncEpoch` and `syncSeq <= lastSeenSeq` -> stale REST response (`Ignored`).
+     *   - Same `syncEpoch` and `syncSeq > lastSeenSeq`, OR epoch changed, OR local `syncEpoch == null`
+     *     -> atomic REPLACE + monotonic advance of `(syncEpoch, lastSeenSeq)` (never sends WS Ack).
+     * - When sync headers are absent (pre-sync server fallback):
+     *   - Only permitted while local `syncEpoch == null`; never allowed to overwrite an established
+     *     sync epoch.
+     */
+    fun applyRestSnapshot(
+        endpoint: String,
+        epoch: Long,
+        isDemoMode: Boolean,
+        syncEpoch: String?,
+        syncSeq: Long?,
+        pending: List<GateEvent>,
+        expectedSyncEpochGeneration: Long? = null,
+        snapshotStartSeq: Long = liveSeq,
+        previousCursor: Long = highestCursor,
+        latestCursor: Long? = null,
+        instanceId: String? = null,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        onCursorReset: (Long) -> Unit = {},
+        onCursorRegressed: (Long) -> Unit = {}
+    ): SyncTransitionOutcome {
+        if (isDemoMode || epoch != activeEpoch || activeEndpoint != endpoint) {
+            return SyncTransitionOutcome.Inactive
+        }
+        val normalizedEpoch = syncEpoch?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedSeq = syncSeq?.takeIf { it >= 0L }
+        if (normalizedEpoch != null && normalizedSeq != null) {
+            return applyAuthoritativeSnapshot(
+                snapshotEpochRaw = normalizedEpoch,
+                snapshotSeqRaw = normalizedSeq,
+                pending = pending,
+                isRestSnapshot = true,
+                shouldAck = false,
+                expectedSyncEpochGeneration = expectedSyncEpochGeneration,
+                nowEpochMs = nowEpochMs
+            )
+        }
+        // Pre-sync headerless REST fallback: never permitted to overwrite an established sync epoch.
+        if (this.syncEpoch != null) {
+            return SyncTransitionOutcome.Ignored
+        }
+        reconcileLegacySnapshotInternal(
+            snapshot = pending,
+            snapshotStartSeq = snapshotStartSeq,
+            previousCursor = previousCursor,
+            latestCursor = latestCursor,
+            instanceId = instanceId,
+            nowEpochMs = nowEpochMs,
+            onCursorReset = onCursorReset,
+            onCursorRegressed = onCursorRegressed
+        )
+        return SyncTransitionOutcome.Applied(
+            persistCursor = null,
+            ackSeq = null,
+            deckReplaced = true
+        )
+    }
+
+    private fun applyAuthoritativeSnapshot(
+        snapshotEpochRaw: String,
+        snapshotSeqRaw: Long,
+        pending: List<GateEvent>,
+        isRestSnapshot: Boolean,
+        shouldAck: Boolean,
+        expectedSyncEpochGeneration: Long? = null,
+        nowEpochMs: Long
+    ): SyncTransitionOutcome {
+        val snapshotEpoch = snapshotEpochRaw.trim()
+        if (snapshotEpoch.isEmpty()) {
+            return SyncTransitionOutcome.RequestResync(
+                forceSnapshot = true,
+                reason = "Sync snapshot missing epoch; forcing resync"
+            )
+        }
+        val normalizedSnapshotSeq = snapshotSeqRaw.coerceAtLeast(0L)
+        // B11-F4 + B4 twin parity (#453): reject delayed REST snapshots from already-retired epochs
+        // OR carrying an epoch transition raced against a newer committed epoch (e.g. A -> C via WS
+        // while delayed REST carrying unseen epoch B arrives), while keeping authoritative WS
+        // snapshots able to recover after a server rollback/restore.
+        if (isRestSnapshot) {
+            if (snapshotEpoch in retiredEpochs) {
+                return SyncTransitionOutcome.Ignored
+            }
+            if (syncEpoch != null && syncEpoch != snapshotEpoch &&
+                expectedSyncEpochGeneration != null &&
+                expectedSyncEpochGeneration != _syncEpochGeneration
+            ) {
+                return SyncTransitionOutcome.Ignored
+            }
+        }
+        if (syncEpoch == snapshotEpoch) {
+            if (isRestSnapshot) {
+                if (normalizedSnapshotSeq <= lastSeenSeq) {
+                    return SyncTransitionOutcome.Ignored
+                }
+            } else if (normalizedSnapshotSeq < lastSeenSeq) {
+                // B4-F1: Same-epoch WS snapshot regression must trigger forced-snapshot recovery
+                // (aligned with iOS #427/#453) instead of silently looping on stale Hello seq.
+                return SyncTransitionOutcome.RequestResync(
+                    forceSnapshot = true,
+                    reason = "snapshot_regression: same-epoch WS snapshot seq=$normalizedSnapshotSeq < lastSeenSeq=$lastSeenSeq"
+                )
+            }
+        }
+        val previousSyncEpoch = syncEpoch
+        if (previousSyncEpoch != null && previousSyncEpoch != snapshotEpoch) {
+            retiredEpochs.add(previousSyncEpoch)
+            // B4-F2: Three-way epoch-change cleanup aligned with iOS (#453).
             decidedIds.clear()
+            expiredEventIds.clear()
+            retainedExpired.clear()
+        }
+        retiredEpochs.remove(snapshotEpoch)
+        if (previousSyncEpoch != snapshotEpoch) {
+            _syncEpochGeneration += 1L
+        }
+        val warning = if (pending.any { it.status == EventStatus.UNKNOWN }) {
+            "Sync snapshot contained event(s) with unknown status; dropped fail-closed"
+        } else {
+            null
         }
         val preservedLocalSimulated = events.filter { it.source == EventSource.LOCAL_SIMULATED }
         val replaced = LinkedHashMap<String, GateEvent>()
@@ -247,106 +449,119 @@ class LiveFeedState {
         syncEpoch = snapshotEpoch
         lastSeenSeq = normalizedSnapshotSeq
         syncCaughtUp = true
+        publishCursorSnapshot()
         pruneRetainedExpired(nowEpochMs)
-        onSyncStateChanged(snapshotEpoch, normalizedSnapshotSeq)
-        return true
+        return SyncTransitionOutcome.Applied(
+            persistCursor = SyncCursorSnapshot(epoch = snapshotEpoch, lastSeenSeq = normalizedSnapshotSeq),
+            ackSeq = if (shouldAck) normalizedSnapshotSeq else null,
+            deckReplaced = true,
+            warning = warning
+        )
     }
 
-    /**
-     * Applies a `#422` sync protocol `Event` envelope with strict epoch & sequence checks:
-     * - Epoch mismatch -> returns [SyncApplyResult.EpochMismatch] (caller must resync).
-     * - `seq <= lastSeenSeq` -> returns [SyncApplyResult.Duplicate] (idempotent no-op).
-     * - `seq > lastSeenSeq + 1` -> returns [SyncApplyResult.Gap] (caller must resync; never skips).
-     * - `seq == lastSeenSeq + 1` -> applies upsert or terminal removal idempotently and advances `lastSeenSeq`.
-     */
-    fun applySyncEvent(
-        endpoint: String,
-        epoch: Long,
-        isDemoMode: Boolean,
-        eventEpoch: String,
-        seq: Long,
-        eventId: String,
-        kind: SyncEventKind,
-        payload: GateEvent,
-        nowEpochMs: Long = System.currentTimeMillis(),
-        onSyncStateChanged: (epoch: String, lastSeenSeq: Long) -> Unit = { _, _ -> }
-    ): SyncApplyResult {
-        if (isDemoMode || epoch != activeEpoch || activeEndpoint != endpoint) {
-            return SyncApplyResult.Inactive
+    private fun applyAuthoritativeEvent(
+        message: ServerSyncMessage.Event,
+        nowEpochMs: Long
+    ): SyncTransitionOutcome {
+        val expectedEpoch = syncEpoch
+        if (expectedEpoch == null || message.epoch != expectedEpoch) {
+            return SyncTransitionOutcome.RequestResync(
+                forceSnapshot = true,
+                reason = "Sync epoch mismatch (expected=${expectedEpoch ?: "none"}, got=${message.epoch}); forcing resync"
+            )
         }
-        if (syncEpoch != null && eventEpoch != syncEpoch) {
-            return SyncApplyResult.EpochMismatch
+        if (message.eventId.isBlank() || message.payload.id.isBlank() || message.eventId != message.payload.id) {
+            return SyncTransitionOutcome.RequestResync(
+                forceSnapshot = true,
+                reason = "Sync event ID mismatch (envelope=${message.eventId}, payload=${message.payload.id}); forcing resync"
+            )
         }
-        if (seq <= lastSeenSeq) {
-            return SyncApplyResult.Duplicate
+        if (message.seq <= lastSeenSeq) {
+            return SyncTransitionOutcome.Ignored
         }
         val expectedSeq = lastSeenSeq + 1L
-        if (seq > expectedSeq) {
-            return SyncApplyResult.Gap(expectedSeq = expectedSeq, receivedSeq = seq)
+        if (message.seq > expectedSeq) {
+            // B4-F3: Replay-first reconnect from lastSeenSeq (aligned with iOS #453);
+            // server replies with Gap/Snapshot if the replay window was exceeded.
+            return SyncTransitionOutcome.RequestResync(
+                forceSnapshot = false,
+                reason = "Sync sequence gap (expected=$expectedSeq, received=${message.seq}); reconnecting for replay"
+            )
         }
 
-        if (payload.cursor > highestCursor) {
-            highestCursor = payload.cursor
+        val warning = if (message.payload.status == EventStatus.UNKNOWN) {
+            "Unknown event status for ${message.eventId}; dropping fail-closed"
+        } else {
+            null
         }
-        val effectiveId = eventId.ifBlank { payload.id }
+        if (message.payload.cursor > highestCursor) {
+            highestCursor = message.payload.cursor
+        }
+        val effectiveId = message.eventId
         val existing = events.firstOrNull { it.id == effectiveId && it.source != EventSource.LOCAL_SIMULATED }
-        if (payload.status == EventStatus.PENDING && !payload.isExpired(nowEpochMs)) {
+        if (message.payload.status == EventStatus.PENDING && !message.payload.isExpired(nowEpochMs)) {
             if (effectiveId !in decidedIds && effectiveId !in expiredEventIds && !isRetainedExpired(effectiveId)) {
                 events.removeAll { it.id == effectiveId && it.source != EventSource.LOCAL_SIMULATED }
                 liveSeq += 1L
                 eventLiveSeq[effectiveId] = liveSeq
-                events.add(payload)
+                events.add(message.payload)
             }
         } else {
             // Terminal or unknown status (approved/denied/expired/superseded/unknown):
             // remove card or clean no-op if unseen; never render as actionable pending.
             events.removeAll { it.id == effectiveId && it.source != EventSource.LOCAL_SIMULATED }
             eventLiveSeq.remove(effectiveId)
-            if (payload.status == EventStatus.EXPIRED || payload.isExpired(nowEpochMs)) {
+            if (message.payload.status == EventStatus.EXPIRED || message.payload.isExpired(nowEpochMs)) {
                 decidedIds.add(effectiveId)
                 expiredEventIds.add(effectiveId)
                 if (existing != null) {
                     retainExpired(existing, nowEpochMs)
                 }
-            } else if (kind == SyncEventKind.TRANSITION || payload.status == EventStatus.UNKNOWN) {
+            } else if (message.kind == SyncEventKind.TRANSITION || message.payload.status == EventStatus.UNKNOWN) {
                 decidedIds.add(effectiveId)
             }
         }
 
-        syncEpoch = eventEpoch
-        lastSeenSeq = seq
+        lastSeenSeq = message.seq
+        publishCursorSnapshot()
         pruneRetainedExpired(nowEpochMs)
-        onSyncStateChanged(eventEpoch, seq)
-        return SyncApplyResult.Applied
+        return SyncTransitionOutcome.Applied(
+            persistCursor = SyncCursorSnapshot(epoch = expectedEpoch, lastSeenSeq = message.seq),
+            ackSeq = message.seq,
+            deckReplaced = false,
+            warning = warning
+        )
     }
 
-    /**
-     * Marks the sync stream caught-up when `eventEpoch` matches an already-established
-     * `syncEpoch` and `latestSeq <= lastSeenSeq`.
-     * - B10-4: Returns `false` when `syncEpoch == null` (must establish epoch via Snapshot first).
-     * - B11-3: Returns `false` when `latestSeq > lastSeenSeq` (never silently fast-forwards past missed events).
-     */
-    fun applyReplayComplete(
-        endpoint: String,
-        epoch: Long,
-        isDemoMode: Boolean,
-        eventEpoch: String,
-        latestSeq: Long,
-        onSyncStateChanged: (epoch: String, lastSeenSeq: Long) -> Unit = { _, _ -> }
-    ): Boolean {
-        if (isDemoMode || epoch != activeEpoch || activeEndpoint != endpoint) {
-            return false
+    private fun applyAuthoritativeReplayComplete(
+        message: ServerSyncMessage.ReplayComplete
+    ): SyncTransitionOutcome {
+        // B10-4: Require an established epoch (from a prior Snapshot or restored cursor) before accepting ReplayComplete.
+        val expectedEpoch = syncEpoch ?: return SyncTransitionOutcome.RequestResync(
+            forceSnapshot = true,
+            reason = "ReplayComplete received before epoch established (got=${message.epoch}); forcing resync"
+        )
+        if (message.epoch != expectedEpoch) {
+            return SyncTransitionOutcome.RequestResync(
+                forceSnapshot = true,
+                reason = "ReplayComplete epoch mismatch (expected=$expectedEpoch, got=${message.epoch}); forcing resync"
+            )
         }
-        val expectedEpoch = syncEpoch ?: return false
-        if (eventEpoch != expectedEpoch) {
-            return false
-        }
-        if (latestSeq.coerceAtLeast(0L) > lastSeenSeq) {
-            return false
+        val latestSeq = message.latestSeq.coerceAtLeast(0L)
+        // B11-3: Never silently fast-forward lastSeenSeq across missed events; force resync on gap.
+        if (latestSeq > lastSeenSeq) {
+            return SyncTransitionOutcome.RequestResync(
+                forceSnapshot = true,
+                reason = "ReplayComplete sequence gap (lastSeenSeq=$lastSeenSeq, latestSeq=$latestSeq); forcing resync"
+            )
         }
         syncCaughtUp = true
-        onSyncStateChanged(expectedEpoch, lastSeenSeq)
-        return true
+        publishCursorSnapshot()
+        return SyncTransitionOutcome.Applied(
+            persistCursor = SyncCursorSnapshot(epoch = expectedEpoch, lastSeenSeq = lastSeenSeq),
+            ackSeq = null,
+            deckReplaced = false
+        )
     }
 
     /**
@@ -420,15 +635,32 @@ class LiveFeedState {
         nowEpochMs: Long = System.currentTimeMillis(),
         onCursorReset: (Long) -> Unit = {},
         onCursorRegressed: (Long) -> Unit = {}
-    ): Boolean {
-        if (isDemoMode || epoch != activeEpoch || activeEndpoint != endpoint) {
-            return false
-        }
-        // B5-F1: Once sync protocol state is active, ignore legacy REST snapshot writes so
-        // late REST responses can never overwrite sync state or roll back lastSeenSeq.
-        if (isSyncActive) {
-            return false
-        }
+    ): Boolean = applyRestSnapshot(
+        endpoint = endpoint,
+        epoch = epoch,
+        isDemoMode = isDemoMode,
+        syncEpoch = null,
+        syncSeq = null,
+        pending = snapshot,
+        snapshotStartSeq = snapshotStartSeq,
+        previousCursor = previousCursor,
+        latestCursor = latestCursor,
+        instanceId = instanceId,
+        nowEpochMs = nowEpochMs,
+        onCursorReset = onCursorReset,
+        onCursorRegressed = onCursorRegressed
+    ) is SyncTransitionOutcome.Applied
+
+    private fun reconcileLegacySnapshotInternal(
+        snapshot: List<GateEvent>,
+        snapshotStartSeq: Long,
+        previousCursor: Long,
+        latestCursor: Long?,
+        instanceId: String?,
+        nowEpochMs: Long,
+        onCursorReset: (Long) -> Unit,
+        onCursorRegressed: (Long) -> Unit
+    ) {
         val normalizedInstanceId = instanceId?.trim()?.takeIf { it.isNotEmpty() }
         val normalizedLatestCursor = latestCursor?.takeIf { it >= 0L }
         val baselineCursor = maxOf(previousCursor.coerceAtLeast(0L), highestCursor)
@@ -552,7 +784,6 @@ class LiveFeedState {
         if (regressed) {
             onCursorRegressed(effectiveCursor)
         }
-        return true
     }
 
     fun removeEvent(eventId: String) {

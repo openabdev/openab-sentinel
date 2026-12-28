@@ -31,29 +31,28 @@ class OkHttpFeedTransport(
 }
 
 /**
- * WebSocket event feed client for `/api/v1/events/stream?protocol=sync` (`#422`).
+ * Pure WebSocket transport adapter for `/api/v1/events/stream?protocol=sync` (`#422`, `#441`).
  *
- * Replaces the interim `#423` `?since=minPendingCursor-1` query-param workaround with
- * the explicit `Hello` / `Snapshot` / `Event` / `ReplayComplete` / `Gap` / `Ack` sync protocol:
- * - On open, immediately sends `Hello { epoch, last_seen_seq }`.
- * - On `Snapshot`, updates `(epoch, last_seen_seq)`, invokes [onSyncSnapshot], and sends `Ack { seq: snapshot_seq }`.
- * - On `Event`, enforces strict epoch match and `seq == last_seen_seq + 1` continuity:
- *   duplicates (`seq <= last_seen_seq`) are ignored idempotently; gaps (`seq > last_seen_seq + 1`)
- *   or epoch mismatches immediately trigger a clean reconnect with fresh `Hello { epoch: null, last_seen_seq: 0 }`.
- * - On `ReplayComplete`, advances `last_seen_seq = max(last_seen_seq, latest_seq)` and invokes [onReplayComplete].
- * - On server `Gap`, immediately triggers a clean resync reconnect.
+ * Holds zero authoritative sync cursor state and performs zero duplicate/gap/epoch/replay
+ * validation. All sync state transitions are owned exclusively by `LiveFeedState`:
+ * - On open/reconnect, calls [helloProvider] (reading `LiveFeedState.syncCursorSnapshot`)
+ *   unless a one-shot [requestResync]`(forceSnapshot = true)` is pending, in which case it
+ *   sends `Hello(epoch = null, last_seen_seq = 0)` without mutating `LiveFeedState` early.
+ * - Decodes incoming sync JSON frames and forwards them to [onSyncMessage] with the active
+ *   socket generation token.
+ * - Sends `ClientSyncMessage` frames (e.g. `Ack`) strictly when instructed by the caller
+ *   after `LiveFeedState` commits and persists state.
  */
 class EventFeedSocket(
     private val feedTransport: EventFeedTransport,
     private val baseUrl: String,
     initialCursor: Long = 0L,
-    initialSyncEpoch: String? = null,
-    initialLastSeenSeq: Long = 0L,
+    private val helloProvider: () -> ClientSyncMessage.Hello = {
+        ClientSyncMessage.Hello(epoch = null, lastSeenSeq = 0L)
+    },
+    private val onSyncMessage: (message: ServerSyncMessage, generation: Long) -> Unit = { _, _ -> },
     private val onEvent: (GateEvent) -> Unit = {},
-    private val onSyncSnapshot: (ServerSyncMessage.Snapshot) -> Unit = {},
-    private val onSyncEvent: (ServerSyncMessage.Event) -> Unit = {},
-    private val onReplayComplete: (ServerSyncMessage.ReplayComplete) -> Unit = {},
-    private val onResyncRequested: (lastCursor: Long) -> Unit = {},
+    private val onResyncRequested: (lastCursor: Long, generation: Long) -> Unit = { _, _ -> },
     private val onStateChange: (connected: Boolean) -> Unit = {},
     private val onTransportError: (Throwable) -> Unit = {},
     private val onDisconnectDetail: (detail: String) -> Unit = {},
@@ -61,15 +60,16 @@ class EventFeedSocket(
     private val onProtocolWarning: (warning: String) -> Unit = {},
     private val reconnectDelayMillis: (attempt: Int) -> Long = ::defaultReconnectDelayMillis,
     private val maxReconnectAttempts: Int = DEFAULT_MAX_RECONNECT_ATTEMPTS,
+    private val maxSyncResyncAttempts: Int = DEFAULT_MAX_SYNC_RESYNC_ATTEMPTS,
     private val lowFrequencyRetryDelayMillis: Long = DEFAULT_LOW_FREQUENCY_RETRY_DELAY_MILLIS,
     private val onReconnectExhausted: () -> Unit = {},
     private val onAuthFailure: () -> Unit = {},
     private val locale: String? = null,
-    private val autoAck: Boolean = true,
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
 ) {
     companion object {
         const val DEFAULT_MAX_RECONNECT_ATTEMPTS = 5
+        const val DEFAULT_MAX_SYNC_RESYNC_ATTEMPTS = 5
         const val DEFAULT_LOW_FREQUENCY_RETRY_DELAY_MILLIS = 45_000L
 
         /**
@@ -114,21 +114,30 @@ class EventFeedSocket(
         private set
 
     @Volatile
-    var syncEpoch: String? = initialSyncEpoch?.trim()?.takeIf { it.isNotEmpty() }
-        private set
-
-    @Volatile
-    var lastSeenSeq: Long = initialLastSeenSeq.coerceAtLeast(0L)
-        private set
-
-    @Volatile
     private var stopped = false
 
     @Volatile
     private var socket: WebSocket? = null
 
     private var socketGeneration = 0L
+    private var forceSnapshotNextOpen = false
+    private var pendingForcedSnapshotGen: Long? = null
+
+    val currentGeneration: Long
+        get() = synchronized(lock) { socketGeneration }
+
+    val syncResyncAttempts: Int
+        get() = synchronized(lock) { consecutiveSyncResyncs }
+
+    /**
+     * Returns `true` iff the socket is active (not stopped) and [generation] matches the
+     * currently active socket generation (B11-F3 ingress fence).
+     */
+    fun isCurrentGeneration(generation: Long): Boolean =
+        synchronized(lock) { !stopped && socketGeneration == generation }
+
     private var reconnectAttempt = 0
+    private var consecutiveSyncResyncs = 0
     private var exhaustedNotified = false
     private var authFailed = false
     private var reconnectFuture: ScheduledFuture<*>? = null
@@ -147,7 +156,7 @@ class EventFeedSocket(
 
     /**
      * Cancels any pending backoff or low-frequency retry timer, resets the reconnect
-     * attempt budget, and opens a fresh socket (which sends `Hello { epoch, last_seen_seq }`).
+     * attempt budget, and opens a fresh socket (which sends [helloProvider]).
      * No-op if explicitly disconnected or blocked by a prior 401 auth failure.
      */
     fun resetReconnectBudgetAndReconnect() {
@@ -162,25 +171,95 @@ class EventFeedSocket(
     }
 
     /**
-     * Forces a fresh snapshot resync by resetting `(syncEpoch, lastSeenSeq)` to `(null, 0)`
-     * and reconnecting immediately so the next `Hello` requests an authoritative `Snapshot`.
+     * Confirms an authoritative `Snapshot` was committed on `LiveFeedState` for [expectedGeneration],
+     * clearing both forced-snapshot intent (B11-F2) and consecutive sync resync backoff (B11-F1).
      */
-    fun forceSyncSnapshotReconnect() {
+    fun confirmSnapshotReceived(expectedGeneration: Long): Boolean {
         synchronized(lock) {
-            syncEpoch = null
-            lastSeenSeq = 0L
-            if (stopped || authFailed) return
-            reconnectAttempt = 0
+            if (stopped || expectedGeneration != socketGeneration) return false
+            forceSnapshotNextOpen = false
+            if (pendingForcedSnapshotGen == expectedGeneration) {
+                pendingForcedSnapshotGen = null
+            }
+            consecutiveSyncResyncs = 0
             exhaustedNotified = false
-            reconnectFuture?.cancel(false)
-            reconnectFuture = null
-            openSocketLocked()
+            return true
         }
     }
 
     /**
-     * Advances [lastCursor] monotonically. Call only AFTER the delivery path has
-     * accepted the event so a disconnect before UI dispatch cannot lose events.
+     * Records authoritative sync progress (`Event` or `ReplayComplete` committed on `LiveFeedState`)
+     * for [expectedGeneration], resetting the consecutive sync resync backoff counter (B11-F1).
+     */
+    fun recordSyncProgress(expectedGeneration: Long): Boolean {
+        synchronized(lock) {
+            if (stopped || expectedGeneration != socketGeneration) return false
+            consecutiveSyncResyncs = 0
+            exhaustedNotified = false
+            return true
+        }
+    }
+
+    /**
+     * Schedules a reconnect for resync with exponential backoff and a consecutive-failure circuit
+     * breaker (B11-F1, aligned with iOS `#453`) when [expectedGeneration] matches the active socket
+     * generation (B5-F1) — never a 0ms infinite reconnect loop. Stale callbacks from superseded
+     * generations are ignored without tearing down the healthy socket or arming [forceSnapshotNextOpen].
+     *
+     * When [forceSnapshot] is `true`, arms a transport flag so the next open sends
+     * `Hello(epoch = null, last_seen_seq = 0)` without mutating `LiveFeedState` early (state
+     * updates only when the authoritative `Snapshot` commits and calls [confirmSnapshotReceived]).
+     */
+    fun requestResync(forceSnapshot: Boolean = true, expectedGeneration: Long): Boolean {
+        var notifyExhausted = false
+        val previous: WebSocket?
+        synchronized(lock) {
+            if (expectedGeneration != socketGeneration) return false
+            if (forceSnapshot || pendingForcedSnapshotGen == expectedGeneration) {
+                forceSnapshotNextOpen = true
+            }
+            pendingForcedSnapshotGen = null
+            if (stopped || authFailed) return false
+            reconnectFuture?.cancel(false)
+            reconnectFuture = null
+            previous = socket
+            socket = null
+            socketGeneration += 1L
+            val nextGen = socketGeneration
+
+            val attempt = consecutiveSyncResyncs
+            consecutiveSyncResyncs += 1
+            val limit = maxSyncResyncAttempts.coerceAtLeast(0)
+            val delayMs = if (attempt >= limit) {
+                if (!exhaustedNotified) {
+                    exhaustedNotified = true
+                    notifyExhausted = true
+                }
+                lowFrequencyRetryDelayMillis.coerceAtLeast(0L)
+            } else {
+                reconnectDelayMillis(attempt).coerceAtLeast(0L)
+            }
+            reconnectFuture = scheduler.schedule(
+                {
+                    synchronized(lock) {
+                        if (!stopped && !authFailed && nextGen == socketGeneration) {
+                            openSocketLocked()
+                        }
+                    }
+                },
+                delayMs,
+                TimeUnit.MILLISECONDS
+            )
+        }
+        previous?.cancel()
+        if (notifyExhausted) {
+            onReconnectExhausted()
+        }
+        return true
+    }
+
+    /**
+     * Advances [lastCursor] monotonically (legacy pre-sync cursor tracking).
      */
     fun updateCursor(cursor: Long) {
         synchronized(lock) {
@@ -191,7 +270,7 @@ class EventFeedSocket(
     }
 
     /**
-     * Sets [lastCursor] directly (legacy cursor tracking).
+     * Sets [lastCursor] directly (legacy pre-sync cursor tracking).
      */
     fun setCursor(cursor: Long) {
         synchronized(lock) {
@@ -200,30 +279,28 @@ class EventFeedSocket(
     }
 
     /**
-     * Updates the persisted sync state tuple `(syncEpoch, lastSeenSeq)`.
+     * Sends a [ClientSyncMessage] on the currently open WebSocket only when [expectedGeneration]
+     * matches the active socket generation, preventing stale callbacks from cross-talking on a
+     * newer session.
      */
-    fun setSyncState(epoch: String?, seq: Long) {
-        synchronized(lock) {
-            syncEpoch = epoch?.trim()?.takeIf { it.isNotEmpty() }
-            lastSeenSeq = seq.coerceAtLeast(0L)
-        }
-    }
-
-    /**
-     * Sends a `ClientSyncMessage.Ack` frame for [seq] on the currently open WebSocket.
-     * Callers using `autoAck = false` invoke this strictly AFTER applying and persisting
-     * the corresponding `Snapshot` or `Event`.
-     */
-    fun sendAck(seq: Long): Boolean {
+    fun sendSyncMessage(message: ClientSyncMessage, expectedGeneration: Long): Boolean {
         val activeSocket = synchronized(lock) {
             if (stopped) return false
+            if (expectedGeneration != socketGeneration) return false
             socket
         } ?: return false
-        return activeSocket.send(ClientSyncMessage.Ack(seq.coerceAtLeast(0L)).toWireJson())
+        return activeSocket.send(message.toWireJson())
     }
 
     /**
-     * Resets [lastCursor] and forces a fresh WebSocket reconnect.
+     * Sends a `ClientSyncMessage.Ack` frame for [seq] strictly AFTER `LiveFeedState` has
+     * committed and persisted the corresponding `Snapshot` or `Event`.
+     */
+    fun sendAck(seq: Long, expectedGeneration: Long): Boolean =
+        sendSyncMessage(ClientSyncMessage.Ack(seq.coerceAtLeast(0L)), expectedGeneration)
+
+    /**
+     * Resets [lastCursor] and forces a fresh WebSocket reconnect (legacy pre-sync path).
      */
     fun resetCursorAndReconnect(cursor: Long) {
         synchronized(lock) {
@@ -242,6 +319,8 @@ class EventFeedSocket(
         synchronized(lock) {
             stopped = true
             socketGeneration += 1L
+            forceSnapshotNextOpen = false
+            pendingForcedSnapshotGen = null
             exhaustedNotified = false
             reconnectFuture?.cancel(false)
             reconnectFuture = null
@@ -257,19 +336,6 @@ class EventFeedSocket(
         scheduler.shutdownNow()
     }
 
-    private fun triggerForcedResyncLocked(warning: String) {
-        onProtocolWarning(warning)
-        syncEpoch = null
-        lastSeenSeq = 0L
-        if (!stopped && !authFailed) {
-            reconnectAttempt = 0
-            exhaustedNotified = false
-            reconnectFuture?.cancel(false)
-            reconnectFuture = null
-            openSocketLocked()
-        }
-    }
-
     private fun openSocketLocked() {
         if (stopped) return
         val previous = socket
@@ -281,41 +347,69 @@ class EventFeedSocket(
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val helloJson: String
+                val usedForcedSnapshot: Boolean
                 synchronized(lock) {
                     if (stopped || gen != socketGeneration) return
                     reconnectAttempt = 0
-                    exhaustedNotified = false
+                    if (consecutiveSyncResyncs == 0) {
+                        exhaustedNotified = false
+                    }
                     reconnectFuture?.cancel(false)
                     reconnectFuture = null
-                    helloJson = ClientSyncMessage.Hello(
-                        epoch = syncEpoch,
-                        lastSeenSeq = lastSeenSeq
-                    ).toWireJson()
+                    usedForcedSnapshot = forceSnapshotNextOpen
+                    val hello = if (usedForcedSnapshot) {
+                        forceSnapshotNextOpen = false
+                        pendingForcedSnapshotGen = gen
+                        ClientSyncMessage.Hello(epoch = null, lastSeenSeq = 0L)
+                    } else {
+                        helloProvider()
+                    }
+                    helloJson = hello.toWireJson()
                 }
-                webSocket.send(helloJson)
+                // B11-F2 twin parity (#453): keep forced-snapshot intent alive if Hello send fails
+                // or the socket drops before an authoritative Snapshot arrives on this generation.
+                val sent = try {
+                    webSocket.send(helloJson)
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!sent && usedForcedSnapshot) {
+                    synchronized(lock) {
+                        if (!stopped && gen == socketGeneration) {
+                            forceSnapshotNextOpen = true
+                            if (pendingForcedSnapshotGen == gen) {
+                                pendingForcedSnapshotGen = null
+                            }
+                        }
+                    }
+                }
                 onStateChange(true)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                synchronized(lock) {
+                val currentCursor = synchronized(lock) {
                     if (stopped || gen != socketGeneration) return
-                    try {
-                        val obj = JSONObject(text)
-                        if (ServerSyncMessage.isSyncFrame(obj)) {
-                            handleSyncMessageLocked(webSocket, ServerSyncMessage.fromJson(obj))
-                            return
-                        }
-                        if (obj.optString("type") == "resync") {
-                            onResyncRequested(lastCursor)
-                            return
-                        }
-                        val event = GateEvent.fromJson(obj)
-                        onEvent(event)
-                    } catch (e: Exception) {
-                        val detail = e.message?.takeIf { it.isNotBlank() } ?: e::class.simpleName.orEmpty()
-                        onProtocolWarning("Malformed WS frame ignored; requesting resync ($detail)")
-                        onResyncRequested(lastCursor)
+                    lastCursor
+                }
+                try {
+                    val obj = JSONObject(text)
+                    if (ServerSyncMessage.isSyncFrame(obj)) {
+                        val decoded = ServerSyncMessage.fromJson(obj)
+                        // B11-F2: Do NOT clear pendingForcedSnapshotGen on WS decode; clear only
+                        // via confirmSnapshotReceived(gen) after authoritative LiveFeedState commit.
+                        onSyncMessage(decoded, gen)
+                        return
                     }
+                    if (obj.optString("type") == "resync") {
+                        onResyncRequested(currentCursor, gen)
+                        return
+                    }
+                    val event = GateEvent.fromJson(obj)
+                    onEvent(event)
+                } catch (e: Exception) {
+                    val detail = e.message?.takeIf { it.isNotBlank() } ?: e::class.simpleName.orEmpty()
+                    onProtocolWarning("Malformed WS frame ignored; requesting resync ($detail)")
+                    onResyncRequested(currentCursor, gen)
                 }
             }
 
@@ -323,6 +417,10 @@ class EventFeedSocket(
                 val shouldNotify = synchronized(lock) {
                     if (stopped || gen != socketGeneration) return
                     socket = null
+                    if (pendingForcedSnapshotGen == gen) {
+                        forceSnapshotNextOpen = true
+                        pendingForcedSnapshotGen = null
+                    }
                     true
                 }
                 if (shouldNotify) {
@@ -341,8 +439,13 @@ class EventFeedSocket(
                     if (pairingRejected) {
                         stopped = true
                         socketGeneration += 1L
+                        forceSnapshotNextOpen = false
+                        pendingForcedSnapshotGen = null
                         reconnectFuture?.cancel(false)
                         reconnectFuture = null
+                    } else if (pendingForcedSnapshotGen == gen) {
+                        forceSnapshotNextOpen = true
+                        pendingForcedSnapshotGen = null
                     }
                     true
                 }
@@ -379,75 +482,6 @@ class EventFeedSocket(
                 opened.cancel()
             } else {
                 socket = opened
-            }
-        }
-    }
-
-    private fun handleSyncMessageLocked(webSocket: WebSocket, message: ServerSyncMessage) {
-        when (message) {
-            is ServerSyncMessage.Snapshot -> {
-                val seq = message.snapshotSeq.coerceAtLeast(0L)
-                syncEpoch = message.epoch
-                lastSeenSeq = seq
-                if (message.pending.any { it.status == com.ttmuse.sentinel.model.EventStatus.UNKNOWN }) {
-                    onProtocolWarning("Sync snapshot contained event(s) with unknown status; dropped fail-closed")
-                }
-                onSyncSnapshot(message)
-                if (autoAck) {
-                    webSocket.send(ClientSyncMessage.Ack(seq).toWireJson())
-                }
-            }
-            is ServerSyncMessage.Event -> {
-                if (syncEpoch == null || message.epoch != syncEpoch) {
-                    triggerForcedResyncLocked(
-                        "Sync epoch mismatch (expected=${syncEpoch ?: "none"}, got=${message.epoch}); forcing resync"
-                    )
-                    return
-                }
-                if (message.seq <= lastSeenSeq) {
-                    // Duplicate event: ignore idempotently.
-                    return
-                }
-                val expectedSeq = lastSeenSeq + 1L
-                if (message.seq > expectedSeq) {
-                    // Protocol gap: never silently skip! Immediately trigger resync.
-                    triggerForcedResyncLocked(
-                        "Sync sequence gap (expected=$expectedSeq, received=${message.seq}); forcing resync"
-                    )
-                    return
-                }
-                if (message.payload.status == com.ttmuse.sentinel.model.EventStatus.UNKNOWN) {
-                    onProtocolWarning("Unknown event status for ${message.eventId}; dropping fail-closed")
-                }
-                lastSeenSeq = message.seq
-                onSyncEvent(message)
-                if (autoAck) {
-                    webSocket.send(ClientSyncMessage.Ack(message.seq).toWireJson())
-                }
-            }
-            is ServerSyncMessage.ReplayComplete -> {
-                val expectedEpoch = syncEpoch
-                // B10-4: Require an established epoch (from a prior Snapshot) before accepting ReplayComplete.
-                if (expectedEpoch == null || message.epoch != expectedEpoch) {
-                    triggerForcedResyncLocked(
-                        "ReplayComplete epoch mismatch (expected=${expectedEpoch ?: "none"}, got=${message.epoch}); forcing resync"
-                    )
-                    return
-                }
-                val latestSeq = message.latestSeq.coerceAtLeast(0L)
-                // B11-3: Never silently fast-forward lastSeenSeq across missed events; force resync on gap.
-                if (latestSeq > lastSeenSeq) {
-                    triggerForcedResyncLocked(
-                        "ReplayComplete sequence gap (lastSeenSeq=$lastSeenSeq, latestSeq=$latestSeq); forcing resync"
-                    )
-                    return
-                }
-                onReplayComplete(message)
-            }
-            is ServerSyncMessage.Gap -> {
-                triggerForcedResyncLocked(
-                    "Server reported sync gap (epoch=${message.epoch}, expected=${message.expectedSeq}, received=${message.receivedSeq}); forcing resync"
-                )
             }
         }
     }

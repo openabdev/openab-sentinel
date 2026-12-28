@@ -18,7 +18,8 @@ import com.ttmuse.sentinel.net.UrlNormalizer
 import com.ttmuse.sentinel.store.InMemoryPreferencesStore
 import com.ttmuse.sentinel.store.LiveFeedState
 import com.ttmuse.sentinel.store.ProfileStore
-import com.ttmuse.sentinel.store.SyncApplyResult
+import com.ttmuse.sentinel.store.SyncCursorSnapshot
+import com.ttmuse.sentinel.store.SyncTransitionOutcome
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
@@ -42,12 +43,13 @@ private class SyncFakeWebSocket : WebSocket {
     val sentMessages = mutableListOf<String>()
     var cancelled = false
     var closedCode: Int? = null
+    var sendResult: Boolean = true
 
     override fun request(): Request = Request.Builder().url("https://gate.example.com").build()
     override fun queueSize(): Long = 0L
     override fun send(text: String): Boolean {
         sentMessages.add(text)
-        return true
+        return sendResult
     }
     override fun send(bytes: ByteString): Boolean = true
     override fun close(code: Int, reason: String?): Boolean {
@@ -73,7 +75,17 @@ private class SyncScriptedTransport : EventFeedTransport {
 
 private class SyncManualScheduler : AbstractExecutorService(), ScheduledExecutorService {
     private val tasks = mutableListOf<Runnable>()
+    val scheduledDelaysMs = mutableListOf<Long>()
     private var isShutdownFlag = false
+
+    val pendingCount: Int get() = tasks.size
+
+    fun runNext(): Boolean {
+        if (tasks.isEmpty()) return false
+        val task = tasks.removeAt(0)
+        task.run()
+        return true
+    }
 
     private class DummyFuture<V>(private val onCancel: () -> Unit) : ScheduledFuture<V> {
         private var cancelledFlag = false
@@ -91,6 +103,7 @@ private class SyncManualScheduler : AbstractExecutorService(), ScheduledExecutor
     }
 
     override fun schedule(command: Runnable, delay: Long, unit: TimeUnit): ScheduledFuture<*> {
+        scheduledDelaysMs.add(unit.toMillis(delay))
         tasks.add(command)
         return DummyFuture<Unit> { tasks.remove(command) }
     }
@@ -293,23 +306,62 @@ class SyncProtocolTest {
         assertEquals(77L, reloaded.lastCursor)
     }
 
-    @Test
-    fun socketSendsHelloOnOpenAndAcksSnapshotAndContiguousEvents() {
-        val transport = SyncScriptedTransport()
-        val snapshots = mutableListOf<ServerSyncMessage.Snapshot>()
-        val events = mutableListOf<ServerSyncMessage.Event>()
-        val replays = mutableListOf<ServerSyncMessage.ReplayComplete>()
-
-        val socket = EventFeedSocket(
+    private fun wireCoordinator(
+        state: LiveFeedState,
+        endpoint: String,
+        sessionEpoch: Long,
+        transport: SyncScriptedTransport,
+        scheduler: SyncManualScheduler = SyncManualScheduler(),
+        persisted: MutableList<SyncCursorSnapshot> = mutableListOf(),
+        warnings: MutableList<String> = mutableListOf(),
+        reconnectDelayMillis: (Int) -> Long = { 0L },
+        maxSyncResyncAttempts: Int = EventFeedSocket.DEFAULT_MAX_SYNC_RESYNC_ATTEMPTS,
+        lowFrequencyRetryDelayMillis: Long = EventFeedSocket.DEFAULT_LOW_FREQUENCY_RETRY_DELAY_MILLIS,
+        onReconnectExhausted: () -> Unit = {}
+    ): EventFeedSocket {
+        lateinit var socket: EventFeedSocket
+        socket = EventFeedSocket(
             feedTransport = transport,
-            baseUrl = "https://gate.example.com",
-            initialSyncEpoch = null,
-            initialLastSeenSeq = 0L,
-            onSyncSnapshot = { snapshots.add(it) },
-            onSyncEvent = { events.add(it) },
-            onReplayComplete = { replays.add(it) },
-            scheduler = SyncManualScheduler()
+            baseUrl = endpoint,
+            helloProvider = { state.syncCursorSnapshot.toHelloMessage() },
+            onSyncMessage = { message, generation ->
+                if (!socket.isCurrentGeneration(generation)) return@EventFeedSocket
+                when (val outcome = state.applySyncMessage(endpoint, sessionEpoch, isDemoMode = false, message = message)) {
+                    is SyncTransitionOutcome.Applied -> {
+                        outcome.warning?.let { warnings.add(it) }
+                        outcome.persistCursor?.let { persisted.add(it) }
+                        outcome.ackSeq?.let { seq -> socket.sendAck(seq, expectedGeneration = generation) }
+                        if (outcome.deckReplaced && message is ServerSyncMessage.Snapshot) {
+                            socket.confirmSnapshotReceived(expectedGeneration = generation)
+                        } else {
+                            socket.recordSyncProgress(expectedGeneration = generation)
+                        }
+                    }
+                    is SyncTransitionOutcome.RequestResync -> {
+                        warnings.add(outcome.reason)
+                        socket.requestResync(forceSnapshot = outcome.forceSnapshot, expectedGeneration = generation)
+                    }
+                    is SyncTransitionOutcome.Ignored, is SyncTransitionOutcome.Inactive -> Unit
+                }
+            },
+            onProtocolWarning = { warnings.add(it) },
+            reconnectDelayMillis = reconnectDelayMillis,
+            maxSyncResyncAttempts = maxSyncResyncAttempts,
+            lowFrequencyRetryDelayMillis = lowFrequencyRetryDelayMillis,
+            onReconnectExhausted = onReconnectExhausted,
+            scheduler = scheduler
         )
+        return socket
+    }
+
+    @Test
+    fun socketSendsHelloFromLiveFeedStateAndAcksAfterCommit() {
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(endpoint)
+        val transport = SyncScriptedTransport()
+        val persisted = mutableListOf<SyncCursorSnapshot>()
+        val socket = wireCoordinator(state, endpoint, sessionEpoch, transport, persisted = persisted)
 
         socket.connect()
         assertEquals("wss://gate.example.com/api/v1/events/stream?protocol=sync", transport.urls[0])
@@ -318,88 +370,87 @@ class SyncProtocolTest {
         assertHelloFrame(ws.sentMessages[0], null, 0L)
 
         listener.onMessage(ws, snapshotFrame("ep-1", 42L, pendingJson = listOf(eventJsonObj("evt_42", 42L))))
-        assertEquals(1, snapshots.size)
-        assertEquals("ep-1", socket.syncEpoch)
-        assertEquals(42L, socket.lastSeenSeq)
+        assertEquals("ep-1", state.currentSyncEpoch)
+        assertEquals(42L, state.currentLastSeenSeq)
+        assertEquals(SyncCursorSnapshot("ep-1", 42L), state.syncCursorSnapshot)
+        assertEquals(listOf("evt_42"), state.currentEvents.map { it.id })
         assertAckFrame(ws.sentMessages[1], 42L)
 
-        // Duplicate seq <= last_seen_seq must be ignored idempotently (no callback, no ack).
+        // Duplicate seq <= last_seen_seq is ignored idempotently in LiveFeedState (no ack, no extra persist).
         listener.onMessage(ws, eventFrame("ep-1", 42L, "evt_42", "created", "pending"))
-        assertEquals(0, events.size)
         assertEquals(2, ws.sentMessages.size)
+        assertEquals(1, persisted.size)
 
-        // Contiguous seq == 43 applies and acks.
+        // Contiguous seq == 43 applies, persists, and acks.
         listener.onMessage(ws, eventFrame("ep-1", 43L, "evt_42", "transition", "approved"))
-        assertEquals(1, events.size)
-        assertEquals(43L, socket.lastSeenSeq)
+        assertTrue(state.currentEvents.isEmpty())
+        assertEquals(43L, state.currentLastSeenSeq)
         assertAckFrame(ws.sentMessages[2], 43L)
 
-        // ReplayComplete at contiguous latest_seq == 43 marks replay complete without skipping.
+        // ReplayComplete at contiguous latest_seq == 43 marks replay complete without skipping or acking.
         listener.onMessage(ws, """{"type":"replay_complete","epoch":"ep-1","latest_seq":43}""")
-        assertEquals(1, replays.size)
-        assertEquals(43L, socket.lastSeenSeq)
+        assertTrue(state.isSyncCaughtUp)
+        assertEquals(43L, state.currentLastSeenSeq)
+        assertEquals(3, ws.sentMessages.size)
 
         socket.shutdown()
     }
 
     @Test
-    fun socketSequenceGapTriggersResyncAndNeverSilentlySkips() {
+    fun sequenceGapTriggersResyncWithoutAdvancingOrMutatingStateEarly() {
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 10L)
         val transport = SyncScriptedTransport()
+        val scheduler = SyncManualScheduler()
         val warnings = mutableListOf<String>()
-        val events = mutableListOf<ServerSyncMessage.Event>()
-
-        val socket = EventFeedSocket(
-            feedTransport = transport,
-            baseUrl = "https://gate.example.com",
-            initialSyncEpoch = "ep-1",
-            initialLastSeenSeq = 10L,
-            onSyncEvent = { events.add(it) },
-            onProtocolWarning = { warnings.add(it) },
-            scheduler = SyncManualScheduler()
-        )
+        val socket = wireCoordinator(state, endpoint, sessionEpoch, transport, scheduler = scheduler, warnings = warnings)
 
         socket.connect()
         val (ws1, listener1) = transport.sockets[0]
         listener1.onOpen(ws1, ok101())
+        assertHelloFrame(ws1.sentMessages[0], "ep-1", 10L)
 
-        // seq 12 arrives when expected is 11 -> GAP! Must NOT deliver event, must reconnect with Hello(null, 0).
+        // B4-F3: seq 12 arrives when expected is 11 -> GAP! LiveFeedState must NOT advance or wipe cursor early;
+        // EventFeedSocket schedules replay-first reconnect with Hello("ep-1", 10) (aligned with iOS #453).
         listener1.onMessage(ws1, eventFrame("ep-1", 12L, "evt_12", "created", "pending"))
-        assertTrue(events.isEmpty())
+        assertTrue(state.currentEvents.isEmpty())
+        assertEquals("ep-1", state.currentSyncEpoch)
+        assertEquals(10L, state.currentLastSeenSeq)
         assertEquals(1, warnings.size)
         assertTrue(ws1.cancelled)
+        assertTrue(scheduler.runNext())
         assertEquals(2, transport.sockets.size)
 
         val (ws2, listener2) = transport.sockets[1]
         listener2.onOpen(ws2, ok101())
-        assertHelloFrame(ws2.sentMessages[0], null, 0L)
+        assertHelloFrame(ws2.sentMessages[0], "ep-1", 10L)
 
         socket.shutdown()
     }
 
     @Test
-    fun socketEpochMismatchTriggersResync() {
+    fun epochMismatchTriggersResyncWithoutMutatingStateEarly() {
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(endpoint, initialSyncEpoch = "ep-old", initialLastSeenSeq = 5L)
         val transport = SyncScriptedTransport()
+        val scheduler = SyncManualScheduler()
         val warnings = mutableListOf<String>()
-        val events = mutableListOf<ServerSyncMessage.Event>()
-
-        val socket = EventFeedSocket(
-            feedTransport = transport,
-            baseUrl = "https://gate.example.com",
-            initialSyncEpoch = "ep-old",
-            initialLastSeenSeq = 5L,
-            onSyncEvent = { events.add(it) },
-            onProtocolWarning = { warnings.add(it) },
-            scheduler = SyncManualScheduler()
-        )
+        val socket = wireCoordinator(state, endpoint, sessionEpoch, transport, scheduler = scheduler, warnings = warnings)
 
         socket.connect()
         val (ws1, listener1) = transport.sockets[0]
         listener1.onOpen(ws1, ok101())
+        assertHelloFrame(ws1.sentMessages[0], "ep-old", 5L)
 
         listener1.onMessage(ws1, eventFrame("ep-new", 6L, "evt_6", "created", "pending"))
-        assertTrue(events.isEmpty())
+        assertTrue(state.currentEvents.isEmpty())
+        assertEquals("ep-old", state.currentSyncEpoch)
+        assertEquals(5L, state.currentLastSeenSeq)
         assertEquals(1, warnings.size)
         assertTrue(ws1.cancelled)
+        assertTrue(scheduler.runNext())
         assertEquals(2, transport.sockets.size)
 
         val (ws2, listener2) = transport.sockets[1]
@@ -410,18 +461,14 @@ class SyncProtocolTest {
     }
 
     @Test
-    fun socketServerGapFrameTriggersResync() {
+    fun serverGapFrameTriggersResyncWithoutMutatingStateEarly() {
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 10L)
         val transport = SyncScriptedTransport()
+        val scheduler = SyncManualScheduler()
         val warnings = mutableListOf<String>()
-
-        val socket = EventFeedSocket(
-            feedTransport = transport,
-            baseUrl = "https://gate.example.com",
-            initialSyncEpoch = "ep-1",
-            initialLastSeenSeq = 10L,
-            onProtocolWarning = { warnings.add(it) },
-            scheduler = SyncManualScheduler()
-        )
+        val socket = wireCoordinator(state, endpoint, sessionEpoch, transport, scheduler = scheduler, warnings = warnings)
 
         socket.connect()
         val (ws1, listener1) = transport.sockets[0]
@@ -429,7 +476,10 @@ class SyncProtocolTest {
 
         listener1.onMessage(ws1, """{"type":"gap","epoch":"ep-1","expected_seq":11,"received_seq":15}""")
         assertEquals(1, warnings.size)
+        assertEquals("ep-1", state.currentSyncEpoch)
+        assertEquals(10L, state.currentLastSeenSeq)
         assertTrue(ws1.cancelled)
+        assertTrue(scheduler.runNext())
         assertEquals(2, transport.sockets.size)
 
         val (ws2, listener2) = transport.sockets[1]
@@ -445,28 +495,35 @@ class SyncProtocolTest {
         val endpoint = "https://gate.example.com"
         val epoch = state.resetFor(endpoint)
 
-        // Seed stale live card and a local simulated event.
         val sim = makeEvent("sim_1", cursor = 0L, source = EventSource.LOCAL_SIMULATED)
         state.mergeIfActive(endpoint, epoch, isDemoMode = false, incoming = listOf(sim, makeEvent("stale_1", cursor = 1L)))
         assertEquals(listOf("sim_1", "stale_1"), state.currentEvents.map { it.id })
 
-        val persisted = mutableListOf<Pair<String, Long>>()
-        assertTrue(
-            state.applySyncSnapshot(
-                endpoint = endpoint,
-                epoch = epoch,
-                isDemoMode = false,
-                snapshotEpoch = "ep-1",
+        val outcome = state.applySyncMessage(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            message = ServerSyncMessage.Snapshot(
+                epoch = "ep-1",
                 snapshotSeq = 10L,
-                pending = listOf(makeEvent("fresh_10", cursor = 10L)),
-                onSyncStateChanged = { e, s -> persisted.add(e to s) }
+                oldestRetainedSeq = 1L,
+                reason = SnapshotReason.INITIAL,
+                pending = listOf(makeEvent("fresh_10", cursor = 10L))
             )
+        )
+        assertEquals(
+            SyncTransitionOutcome.Applied(
+                persistCursor = SyncCursorSnapshot("ep-1", 10L),
+                ackSeq = 10L,
+                deckReplaced = true,
+                warning = null
+            ),
+            outcome
         )
         assertEquals(listOf("sim_1", "fresh_10"), state.currentEvents.map { it.id })
         assertEquals("ep-1", state.currentSyncEpoch)
         assertEquals(10L, state.currentLastSeenSeq)
         assertTrue(state.isSyncCaughtUp)
-        assertEquals(listOf("ep-1" to 10L), persisted)
     }
 
     @Test
@@ -476,28 +533,37 @@ class SyncProtocolTest {
         val epoch = state.resetFor(endpoint)
 
         // Cold-start snapshot at seq=42 with pending card evt_42.
-        state.applySyncSnapshot(
-            endpoint = endpoint,
-            epoch = epoch,
-            isDemoMode = false,
-            snapshotEpoch = "ep-1",
-            snapshotSeq = 42L,
-            pending = listOf(makeEvent("evt_42", cursor = 42L))
+        assertTrue(
+            state.applySyncMessage(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                message = ServerSyncMessage.Snapshot(
+                    epoch = "ep-1",
+                    snapshotSeq = 42L,
+                    oldestRetainedSeq = 1L,
+                    reason = SnapshotReason.INITIAL,
+                    pending = listOf(makeEvent("evt_42", cursor = 42L))
+                )
+            ) is SyncTransitionOutcome.Applied
         )
         assertEquals(listOf("evt_42"), state.currentEvents.map { it.id })
 
         // Duplicate seq <= 42 is ignored idempotently.
         assertEquals(
-            SyncApplyResult.Duplicate,
-            state.applySyncEvent(endpoint, epoch, false, "ep-1", 42L, "evt_42", SyncEventKind.CREATED, makeEvent("evt_42", 42L))
+            SyncTransitionOutcome.Ignored,
+            state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Event("ep-1", 42L, "evt_42", SyncEventKind.CREATED, makeEvent("evt_42", 42L))
+            )
         )
 
         // Terminal transition arrives at seq=43 -> card removed cleanly & lastSeenSeq advances to 43.
         assertEquals(
-            SyncApplyResult.Applied,
-            state.applySyncEvent(
-                endpoint, epoch, false, "ep-1", 43L, "evt_42",
-                SyncEventKind.TRANSITION, makeEvent("evt_42", 43L, EventStatus.APPROVED)
+            SyncTransitionOutcome.Applied(SyncCursorSnapshot("ep-1", 43L), ackSeq = 43L, deckReplaced = false),
+            state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Event("ep-1", 43L, "evt_42", SyncEventKind.TRANSITION, makeEvent("evt_42", 43L, EventStatus.APPROVED))
             )
         )
         assertTrue(state.currentEvents.isEmpty())
@@ -505,117 +571,353 @@ class SyncProtocolTest {
 
         // Terminal transition for unseen event_id at seq=44 is clean no-op + advances seq.
         assertEquals(
-            SyncApplyResult.Applied,
-            state.applySyncEvent(
-                endpoint, epoch, false, "ep-1", 44L, "evt_never_seen",
-                SyncEventKind.TRANSITION, makeEvent("evt_never_seen", 44L, EventStatus.SUPERSEDED)
+            SyncTransitionOutcome.Applied(SyncCursorSnapshot("ep-1", 44L), ackSeq = 44L, deckReplaced = false),
+            state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Event("ep-1", 44L, "evt_never_seen", SyncEventKind.TRANSITION, makeEvent("evt_never_seen", 44L, EventStatus.SUPERSEDED))
             )
         )
         assertTrue(state.currentEvents.isEmpty())
         assertEquals(44L, state.currentLastSeenSeq)
 
-        // Gap at seq=46 returns Gap without advancing lastSeenSeq.
-        assertEquals(
-            SyncApplyResult.Gap(expectedSeq = 45L, receivedSeq = 46L),
-            state.applySyncEvent(
-                endpoint, epoch, false, "ep-1", 46L, "evt_46",
-                SyncEventKind.CREATED, makeEvent("evt_46", 46L, EventStatus.PENDING)
-            )
+        // Gap at seq=46 returns replay-first RequestResync(forceSnapshot = false) without advancing lastSeenSeq.
+        val gapOutcome = state.applySyncMessage(
+            endpoint, epoch, false,
+            ServerSyncMessage.Event("ep-1", 46L, "evt_46", SyncEventKind.CREATED, makeEvent("evt_46", 46L))
         )
+        assertTrue(gapOutcome is SyncTransitionOutcome.RequestResync)
+        assertFalse((gapOutcome as SyncTransitionOutcome.RequestResync).forceSnapshot)
         assertEquals(44L, state.currentLastSeenSeq)
 
-        // Epoch mismatch returns EpochMismatch without advancing state.
-        assertEquals(
-            SyncApplyResult.EpochMismatch,
-            state.applySyncEvent(
-                endpoint, epoch, false, "ep-other", 45L, "evt_45",
-                SyncEventKind.CREATED, makeEvent("evt_45", 45L, EventStatus.PENDING)
-            )
+        // Epoch mismatch returns RequestResync without advancing lastSeenSeq.
+        val epochOutcome = state.applySyncMessage(
+            endpoint, epoch, false,
+            ServerSyncMessage.Event("ep-2", 45L, "evt_45", SyncEventKind.CREATED, makeEvent("evt_45", 45L))
         )
+        assertTrue(epochOutcome is SyncTransitionOutcome.RequestResync)
         assertEquals("ep-1", state.currentSyncEpoch)
         assertEquals(44L, state.currentLastSeenSeq)
     }
 
     @Test
-    fun restSyncHeadersAreParsedCaseInsensitively() {
-        val client = GateClient(
-            transport = object : HttpTransport {
-                override fun get(url: String, headers: Map<String, String>): HttpResponse = HttpResponse(
-                    code = 200,
-                    body = "[${eventJsonObj("e1", 10L)}]",
-                    headers = mapOf(
-                        "X-Sentinel-Sync-Epoch" to "ep-99",
-                        "X-Sentinel-Sync-Seq" to "150",
-                        "X-Sentinel-Oldest-Retained-Seq" to "25",
-                        "X-Sentinel-Latest-Cursor" to "10",
-                        "X-Sentinel-Instance-Id" to "inst-abc"
-                    )
-                )
-                override fun postJson(url: String, jsonBody: String, headers: Map<String, String>): HttpResponse =
-                    throw UnsupportedOperationException()
-                override fun delete(url: String, headers: Map<String, String>): HttpResponse =
-                    throw UnsupportedOperationException()
-            }
-        )
-
-        val snap = client.listEventsSnapshot("https://gate.example.com")
-        assertEquals("ep-99", snap.syncEpoch)
-        assertEquals(150L, snap.syncSeq)
-        assertEquals(25L, snap.oldestRetainedSeq)
-        assertEquals(10L, snap.latestCursor)
-        assertEquals("inst-abc", snap.instanceId)
-        assertFalse(snap.events.isEmpty())
-    }
-
-    @Test
-    fun lateRestSnapshotCannotOverwriteActiveSyncStateOrRollBackSeq() {
+    fun eventBeforeEpochEstablishedAndEnvelopeIdMismatchAreRejectedFailClosed() {
         val state = LiveFeedState()
         val endpoint = "https://gate.example.com"
         val epoch = state.resetFor(endpoint)
 
-        // Apply authoritative sync snapshot at seq=10 with evt_10.
-        assertTrue(
-            state.applySyncSnapshot(
-                endpoint = endpoint,
-                epoch = epoch,
-                isDemoMode = false,
-                snapshotEpoch = "ep-1",
-                snapshotSeq = 10L,
-                pending = listOf(makeEvent("evt_10", cursor = 10L))
-            )
+        // Event arriving when syncEpoch == null must force resync.
+        val nullEpochOutcome = state.applySyncMessage(
+            endpoint, epoch, false,
+            ServerSyncMessage.Event("ep-1", 1L, "evt_1", SyncEventKind.CREATED, makeEvent("evt_1", 1L))
         )
-        // Apply live sync event at seq=11 adding evt_11.
-        assertEquals(
-            SyncApplyResult.Applied,
-            state.applySyncEvent(
-                endpoint = endpoint,
-                epoch = epoch,
-                isDemoMode = false,
-                eventEpoch = "ep-1",
-                seq = 11L,
-                eventId = "evt_11",
-                kind = SyncEventKind.CREATED,
-                payload = makeEvent("evt_11", cursor = 11L, status = EventStatus.PENDING)
-            )
-        )
-        assertEquals(listOf("evt_10", "evt_11"), state.currentEvents.map { it.id })
-        assertEquals(11L, state.currentLastSeenSeq)
+        assertTrue(nullEpochOutcome is SyncTransitionOutcome.RequestResync)
+        assertNull(state.currentSyncEpoch)
+        assertEquals(0L, state.currentLastSeenSeq)
 
-        // Inject a stale late REST response carrying an older/different card set.
-        val restAccepted = state.reconcileSnapshotIfActive(
-            endpoint = endpoint,
-            epoch = epoch,
-            isDemoMode = false,
-            snapshot = listOf(makeEvent("stale_rest_9", cursor = 9L)),
-            snapshotStartSeq = 0L,
-            previousCursor = 9L,
-            latestCursor = 9L,
-            instanceId = "inst-old"
+        // Establish epoch via Snapshot.
+        assertTrue(
+            state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Snapshot("ep-1", 10L, 1L, SnapshotReason.INITIAL, emptyList())
+            ) is SyncTransitionOutcome.Applied
         )
-        assertFalse("Late REST reconcile must be rejected while sync protocol is active", restAccepted)
+
+        // Envelope eventId != payload.id must force resync without mutating deck or lastSeenSeq.
+        val mismatchOutcome = state.applySyncMessage(
+            endpoint, epoch, false,
+            ServerSyncMessage.Event("ep-1", 11L, "evt_envelope", SyncEventKind.CREATED, makeEvent("evt_payload", 11L))
+        )
+        assertTrue(mismatchOutcome is SyncTransitionOutcome.RequestResync)
+        assertEquals(10L, state.currentLastSeenSeq)
+        assertTrue(state.currentEvents.isEmpty())
+    }
+
+    @Test
+    fun sameEpochWsSnapshotRegressionRequestsResyncWhileEqualSeqWsSnapshotIsAccepted() {
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val epoch = state.resetFor(endpoint)
+
+        assertTrue(
+            state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Snapshot("ep-1", 20L, 1L, SnapshotReason.INITIAL, listOf(makeEvent("evt_20", 20L)))
+            ) is SyncTransitionOutcome.Applied
+        )
+
+        // B4-F1: Same-epoch WS snapshot regression (snapshotSeq=15 < 20) must trigger forced-snapshot resync
+        // without rolling back lastSeenSeq or mutating pending events.
+        val rollbackOutcome = state.applySyncMessage(
+            endpoint, epoch, false,
+            ServerSyncMessage.Snapshot("ep-1", 15L, 1L, SnapshotReason.REQUESTED, listOf(makeEvent("evt_stale", 15L)))
+        )
+        assertTrue(rollbackOutcome is SyncTransitionOutcome.RequestResync)
+        val resync = rollbackOutcome as SyncTransitionOutcome.RequestResync
+        assertTrue(resync.forceSnapshot)
+        assertTrue(resync.reason.contains("snapshot_regression"))
+        assertEquals(20L, state.currentLastSeenSeq)
+        assertEquals(listOf("evt_20"), state.currentEvents.map { it.id })
+
+        // Same-epoch WS Snapshot at equal seq (20 == 20, e.g. forced resync) MUST be accepted and acked.
+        val equalOutcome = state.applySyncMessage(
+            endpoint, epoch, false,
+            ServerSyncMessage.Snapshot("ep-1", 20L, 1L, SnapshotReason.REQUESTED, listOf(makeEvent("evt_20", 20L)))
+        )
+        assertEquals(
+            SyncTransitionOutcome.Applied(SyncCursorSnapshot("ep-1", 20L), ackSeq = 20L, deckReplaced = true),
+            equalOutcome
+        )
+    }
+
+    @Test
+    fun lateRestSnapshotAfterNewerWsEventIsIgnoredNoOp() {
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val epoch = state.resetFor(endpoint)
+
+        assertTrue(
+            state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Snapshot("ep-1", 10L, 1L, SnapshotReason.INITIAL, listOf(makeEvent("evt_10", 10L)))
+            ) is SyncTransitionOutcome.Applied
+        )
+        assertTrue(
+            state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Event("ep-1", 11L, "evt_11", SyncEventKind.CREATED, makeEvent("evt_11", 11L))
+            ) is SyncTransitionOutcome.Applied
+        )
+
+        // Late REST snapshot (seq=9 < 11) in same epoch -> Ignored no-op.
+        assertEquals(
+            SyncTransitionOutcome.Ignored,
+            state.applyRestSnapshot(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                syncEpoch = "ep-1",
+                syncSeq = 9L,
+                pending = listOf(makeEvent("stale_rest_9", 9L))
+            )
+        )
+        // Equal REST snapshot (seq=11 == 11) in same epoch -> Ignored no-op.
+        assertEquals(
+            SyncTransitionOutcome.Ignored,
+            state.applyRestSnapshot(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                syncEpoch = "ep-1",
+                syncSeq = 11L,
+                pending = listOf(makeEvent("same_rest_11", 11L))
+            )
+        )
+        // Headerless REST fallback once syncEpoch is established -> Ignored no-op.
+        assertFalse(
+            state.reconcileSnapshotIfActive(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                snapshot = listOf(makeEvent("headerless_rest", 9L)),
+                latestCursor = 9L,
+                instanceId = "inst-old"
+            )
+        )
         assertEquals(listOf("evt_10", "evt_11"), state.currentEvents.map { it.id })
         assertEquals("ep-1", state.currentSyncEpoch)
         assertEquals(11L, state.currentLastSeenSeq)
+    }
+
+    @Test
+    fun fresherRestSnapshotWhileDisconnectedReplacesDeckAndAdvancesReconnectHello() {
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(endpoint)
+        val transport = SyncScriptedTransport()
+        val scheduler = SyncManualScheduler()
+        val socket = wireCoordinator(state, endpoint, sessionEpoch, transport, scheduler = scheduler)
+
+        socket.connect()
+        val (ws1, listener1) = transport.sockets[0]
+        listener1.onOpen(ws1, ok101())
+        listener1.onMessage(ws1, snapshotFrame("ep-1", 10L, pendingJson = listOf(eventJsonObj("evt_10", 10L))))
+        listener1.onMessage(ws1, eventFrame("ep-1", 11L, "evt_11", "created", "pending"))
+        assertEquals(11L, state.currentLastSeenSeq)
+
+        // WS disconnects.
+        listener1.onClosed(ws1, 1001, "going_away")
+
+        // While WS is disconnected, a fresher REST snapshot arrives at (ep-1, seq=15).
+        val restOutcome = state.applyRestSnapshot(
+            endpoint = endpoint,
+            epoch = sessionEpoch,
+            isDemoMode = false,
+            syncEpoch = "ep-1",
+            syncSeq = 15L,
+            pending = listOf(makeEvent("evt_15", 15L))
+        )
+        assertEquals(
+            SyncTransitionOutcome.Applied(
+                persistCursor = SyncCursorSnapshot("ep-1", 15L),
+                ackSeq = null,
+                deckReplaced = true
+            ),
+            restOutcome
+        )
+        assertEquals(listOf("evt_15"), state.currentEvents.map { it.id })
+        assertEquals(SyncCursorSnapshot("ep-1", 15L), state.syncCursorSnapshot)
+
+        // Next WS reconnect MUST send Hello(epoch="ep-1", last_seen_seq=15).
+        socket.resetReconnectBudgetAndReconnect()
+        val (ws2, listener2) = transport.sockets[1]
+        listener2.onOpen(ws2, ok101())
+        assertHelloFrame(ws2.sentMessages[0], "ep-1", 15L)
+
+        socket.shutdown()
+    }
+
+    @Test
+    fun restSnapshotWithNewEpochReplacesDeckClearsDecidedIdsAndUpdatesHello() {
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(endpoint)
+
+        assertTrue(
+            state.applySyncMessage(
+                endpoint, sessionEpoch, false,
+                ServerSyncMessage.Snapshot("ep-1", 10L, 1L, SnapshotReason.INITIAL, listOf(makeEvent("evt_1", 10L)))
+            ) is SyncTransitionOutcome.Applied
+        )
+        // Locally decide evt_1 in ep-1 -> tombstoned in decidedIds.
+        state.removeEvent("evt_1")
+        assertTrue(state.currentEvents.isEmpty())
+
+        // Same-epoch REST snapshot with newer seq=12 still respects decidedIds resurrection guard.
+        assertTrue(
+            state.applyRestSnapshot(
+                endpoint = endpoint,
+                epoch = sessionEpoch,
+                isDemoMode = false,
+                syncEpoch = "ep-1",
+                syncSeq = 12L,
+                pending = listOf(makeEvent("evt_1", 12L))
+            ) is SyncTransitionOutcome.Applied
+        )
+        assertTrue(state.currentEvents.isEmpty())
+
+        // New-epoch REST snapshot (ep-2, seq=1) clears decidedIds and replaces deck atomically.
+        val newEpochOutcome = state.applyRestSnapshot(
+            endpoint = endpoint,
+            epoch = sessionEpoch,
+            isDemoMode = false,
+            syncEpoch = "ep-2",
+            syncSeq = 1L,
+            pending = listOf(makeEvent("evt_1", 1L))
+        )
+        assertEquals(
+            SyncTransitionOutcome.Applied(SyncCursorSnapshot("ep-2", 1L), ackSeq = null, deckReplaced = true),
+            newEpochOutcome
+        )
+        assertEquals(listOf("evt_1"), state.currentEvents.map { it.id })
+        assertEquals(SyncCursorSnapshot("ep-2", 1L), state.syncCursorSnapshot)
+    }
+
+    @Test
+    fun rapidReconnectNeverSendsStaleHelloAndFencesStaleGenerationAck() {
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(endpoint)
+        val transport = SyncScriptedTransport()
+        val scheduler = SyncManualScheduler()
+        val receivedGenerations = mutableListOf<Long>()
+
+        lateinit var socket: EventFeedSocket
+        socket = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = endpoint,
+            helloProvider = { state.syncCursorSnapshot.toHelloMessage() },
+            onSyncMessage = { message, generation ->
+                receivedGenerations.add(generation)
+                val outcome = state.applySyncMessage(endpoint, sessionEpoch, false, message)
+                if (outcome is SyncTransitionOutcome.Applied) {
+                    outcome.ackSeq?.let { socket.sendAck(it, expectedGeneration = generation) }
+                }
+            },
+            scheduler = scheduler
+        )
+
+        socket.connect()
+        val (ws1, listener1) = transport.sockets[0]
+        listener1.onOpen(ws1, ok101())
+        assertHelloFrame(ws1.sentMessages[0], null, 0L)
+
+        listener1.onMessage(ws1, snapshotFrame("ep-1", 10L, pendingJson = listOf(eventJsonObj("evt_10", 10L))))
+        listener1.onMessage(ws1, eventFrame("ep-1", 11L, "evt_11", "created", "pending"))
+        val gen1 = receivedGenerations.last()
+
+        // Rapid reconnect right after commit -> gen 2 MUST send Hello("ep-1", 11), never stale (null, 0) or (ep-1, 10).
+        socket.resetReconnectBudgetAndReconnect()
+        val (ws2, listener2) = transport.sockets[1]
+        listener2.onOpen(ws2, ok101())
+        assertHelloFrame(ws2.sentMessages[0], "ep-1", 11L)
+
+        // Late Ack from superseded gen 1 MUST be fenced and never sent on ws2.
+        assertFalse(socket.sendAck(11L, expectedGeneration = gen1))
+        assertEquals(1, ws2.sentMessages.size)
+
+        // Advance on gen 2, then rapid reconnect to gen 3 -> MUST send Hello("ep-1", 12).
+        listener2.onMessage(ws2, eventFrame("ep-1", 12L, "evt_12", "created", "pending"))
+        assertAckFrame(ws2.sentMessages[1], 12L)
+        val gen2 = receivedGenerations.last()
+        assertTrue(socket.requestResync(forceSnapshot = false, expectedGeneration = gen2))
+        assertTrue(scheduler.runNext())
+        val (ws3, listener3) = transport.sockets[2]
+        listener3.onOpen(ws3, ok101())
+        assertHelloFrame(ws3.sentMessages[0], "ep-1", 12L)
+
+        socket.shutdown()
+    }
+
+    @Test
+    fun forcedSnapshotResyncFlagSurvivesHandshakeFailureUntilFirstOpen() {
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 20L)
+        val transport = SyncScriptedTransport()
+        val scheduler = SyncManualScheduler()
+        val socket = wireCoordinator(state, endpoint, sessionEpoch, transport, scheduler = scheduler)
+
+        socket.connect()
+        val (ws1, listener1) = transport.sockets[0]
+        listener1.onOpen(ws1, ok101())
+        assertHelloFrame(ws1.sentMessages[0], "ep-1", 20L)
+
+        // Trigger forced snapshot resync; ws2 fails handshake BEFORE onOpen.
+        assertTrue(socket.requestResync(forceSnapshot = true, expectedGeneration = socket.currentGeneration))
+        assertTrue(scheduler.runNext())
+        assertEquals(2, transport.sockets.size)
+        val (ws2, listener2) = transport.sockets[1]
+        listener2.onFailure(ws2, RuntimeException("transient handshake error"), null)
+
+        // Scheduled retry opens ws3 -> one-shot forceSnapshot flag must still send Hello(null, 0).
+        // Simulate scheduler firing the scheduled reconnect task:
+        val pending = scheduler.shutdownNow()
+        assertEquals(1, pending.size)
+        pending[0].run()
+
+        assertEquals(3, transport.sockets.size)
+        val (ws3, listener3) = transport.sockets[2]
+        listener3.onOpen(ws3, ok101())
+        assertHelloFrame(ws3.sentMessages[0], null, 0L)
+
+        // Authoritative Snapshot commits (ep-2, 5); subsequent reconnect sends Hello("ep-2", 5).
+        listener3.onMessage(ws3, snapshotFrame("ep-2", 5L))
+        socket.resetReconnectBudgetAndReconnect()
+        val (ws4, listener4) = transport.sockets[3]
+        listener4.onOpen(ws4, ok101())
+        assertHelloFrame(ws4.sentMessages[0], "ep-2", 5L)
+
+        socket.shutdown()
     }
 
     @Test
@@ -630,56 +932,55 @@ class SyncProtocolTest {
         val endpoint = "https://gate.example.com"
         val epoch = state.resetFor(endpoint)
 
-        // Snapshot containing an unknown-status card must drop it fail-closed.
-        assertTrue(
-            state.applySyncSnapshot(
-                endpoint = endpoint,
-                epoch = epoch,
-                isDemoMode = false,
-                snapshotEpoch = "ep-1",
+        // Snapshot containing an unknown-status card must drop it fail-closed and emit warning.
+        val snapOutcome = state.applySyncMessage(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            message = ServerSyncMessage.Snapshot(
+                epoch = "ep-1",
                 snapshotSeq = 10L,
+                oldestRetainedSeq = 1L,
+                reason = SnapshotReason.INITIAL,
                 pending = listOf(
                     makeEvent("evt_good", cursor = 10L, status = EventStatus.PENDING),
                     makeEvent("evt_unknown", cursor = 10L, status = EventStatus.UNKNOWN)
                 )
             )
         )
+        assertTrue(snapOutcome is SyncTransitionOutcome.Applied && snapOutcome.warning != null)
         assertEquals(listOf("evt_good"), state.currentEvents.map { it.id })
 
         // Transitioning an existing pending card to an unknown status removes it fail-closed.
         val parsedUnknown = GateEvent.fromJson(JSONObject(eventJsonObj("evt_good", 11L, "cancelled")))
         assertEquals(EventStatus.UNKNOWN, parsedUnknown.status)
-        assertEquals(
-            SyncApplyResult.Applied,
-            state.applySyncEvent(
-                endpoint = endpoint,
-                epoch = epoch,
-                isDemoMode = false,
-                eventEpoch = "ep-1",
+        val evtOutcome = state.applySyncMessage(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            message = ServerSyncMessage.Event(
+                epoch = "ep-1",
                 seq = 11L,
                 eventId = "evt_good",
                 kind = SyncEventKind.TRANSITION,
                 payload = parsedUnknown
             )
         )
+        assertTrue(evtOutcome is SyncTransitionOutcome.Applied && evtOutcome.warning != null)
         assertTrue(state.currentEvents.isEmpty())
         assertEquals(11L, state.currentLastSeenSeq)
     }
 
     @Test
-    fun socketWithAutoAckDisabledDefersAckUntilExplicitSendAckAfterApply() {
+    fun pureTransportSocketDefersAckUntilExplicitSendAckAfterApply() {
         val transport = SyncScriptedTransport()
-        val warnings = mutableListOf<String>()
-        val snapshots = mutableListOf<ServerSyncMessage.Snapshot>()
-        val events = mutableListOf<ServerSyncMessage.Event>()
+        val received = mutableListOf<Pair<ServerSyncMessage, Long>>()
 
         val socket = EventFeedSocket(
             feedTransport = transport,
             baseUrl = "https://gate.example.com",
-            autoAck = false,
-            onSyncSnapshot = { snapshots.add(it) },
-            onSyncEvent = { events.add(it) },
-            onProtocolWarning = { warnings.add(it) },
+            helloProvider = { ClientSyncMessage.Hello(epoch = null, lastSeenSeq = 0L) },
+            onSyncMessage = { msg, gen -> received.add(msg to gen) },
             scheduler = SyncManualScheduler()
         )
 
@@ -690,71 +991,44 @@ class SyncProtocolTest {
 
         // Snapshot delivered -> NO Ack yet until caller applies & calls sendAck.
         listener.onMessage(ws, snapshotFrame("ep-1", 20L, pendingJson = listOf(eventJsonObj("e20", 20L))))
-        assertEquals(1, snapshots.size)
+        assertEquals(1, received.size)
+        assertTrue(received[0].first is ServerSyncMessage.Snapshot)
         assertEquals(1, ws.sentMessages.size)
-        assertTrue(socket.sendAck(20L))
+        assertTrue(socket.sendAck(20L, expectedGeneration = received[0].second))
         assertAckFrame(ws.sentMessages[1], 20L)
 
-        // Event with unknown status triggers warning and defers Ack.
-        listener.onMessage(ws, eventFrame("ep-1", 21L, "e20", "transition", "cancelled"))
-        assertEquals(1, events.size)
-        assertEquals(1, warnings.size)
+        // Event delivered -> forwarded raw without socket-side validation or auto-Ack.
+        listener.onMessage(ws, eventFrame("ep-1", 99L, "e99", "created", "pending"))
+        assertEquals(2, received.size)
+        assertTrue(received[1].first is ServerSyncMessage.Event)
         assertEquals(2, ws.sentMessages.size)
-        assertTrue(socket.sendAck(21L))
-        assertAckFrame(ws.sentMessages[2], 21L)
 
         socket.shutdown()
     }
 
     @Test
     fun replayCompleteWithSeqAheadTriggersResyncWithoutFastForwarding() {
-        // B11-3: LiveFeedState must reject ReplayComplete when latestSeq > lastSeenSeq.
+        // B11-3: Single-owner LiveFeedState rejects ReplayComplete when latestSeq > lastSeenSeq
+        // and triggers forced snapshot resync via EventFeedSocket.
         val state = LiveFeedState()
         val endpoint = "https://gate.example.com"
         val epoch = state.resetFor(endpoint)
-        assertTrue(
-            state.applySyncSnapshot(
-                endpoint = endpoint,
-                epoch = epoch,
-                isDemoMode = false,
-                snapshotEpoch = "ep-1",
-                snapshotSeq = 10L,
-                pending = listOf(makeEvent("evt_10", cursor = 10L))
-            )
-        )
-        assertFalse(
-            state.applyReplayComplete(
-                endpoint = endpoint,
-                epoch = epoch,
-                isDemoMode = false,
-                eventEpoch = "ep-1",
-                latestSeq = 12L
-            )
-        )
-        assertEquals("ep-1", state.currentSyncEpoch)
-        assertEquals(10L, state.currentLastSeenSeq)
-
-        // B11-3: EventFeedSocket must trigger forced resync instead of fast-forwarding lastSeenSeq.
         val transport = SyncScriptedTransport()
+        val scheduler = SyncManualScheduler()
         val warnings = mutableListOf<String>()
-        val replays = mutableListOf<ServerSyncMessage.ReplayComplete>()
-        val socket = EventFeedSocket(
-            feedTransport = transport,
-            baseUrl = endpoint,
-            initialSyncEpoch = "ep-1",
-            initialLastSeenSeq = 10L,
-            onReplayComplete = { replays.add(it) },
-            onProtocolWarning = { warnings.add(it) },
-            scheduler = SyncManualScheduler()
-        )
+        val socket = wireCoordinator(state, endpoint, epoch, transport, scheduler = scheduler, warnings = warnings)
+
         socket.connect()
         val (ws1, listener1) = transport.sockets[0]
         listener1.onOpen(ws1, ok101())
+        listener1.onMessage(ws1, snapshotFrame("ep-1", 10L, pendingJson = listOf(eventJsonObj("evt_10", 10L))))
 
         listener1.onMessage(ws1, """{"type":"replay_complete","epoch":"ep-1","latest_seq":12}""")
-        assertTrue(replays.isEmpty())
+        assertEquals("ep-1", state.currentSyncEpoch)
+        assertEquals(10L, state.currentLastSeenSeq)
         assertEquals(1, warnings.size)
         assertTrue(ws1.cancelled)
+        assertTrue(scheduler.runNext())
         assertEquals(2, transport.sockets.size)
 
         val (ws2, listener2) = transport.sockets[1]
@@ -765,49 +1039,696 @@ class SyncProtocolTest {
 
     @Test
     fun replayCompleteWithNullEpochTriggersResyncWithoutSettingEpochOrSeq() {
-        // B10-4: LiveFeedState must reject ReplayComplete when syncEpoch == null.
+        // B10-4: Single-owner LiveFeedState rejects ReplayComplete when syncEpoch == null
+        // and triggers forced snapshot resync via EventFeedSocket.
         val state = LiveFeedState()
         val endpoint = "https://gate.example.com"
         val epoch = state.resetFor(endpoint)
-        assertFalse(
-            state.applyReplayComplete(
-                endpoint = endpoint,
-                epoch = epoch,
-                isDemoMode = false,
-                eventEpoch = "ep-1",
-                latestSeq = 5L
-            )
-        )
-        assertNull(state.currentSyncEpoch)
-        assertEquals(0L, state.currentLastSeenSeq)
-        assertFalse(state.isSyncCaughtUp)
-
-        // B10-4: EventFeedSocket must force resync when ReplayComplete arrives before Snapshot establishes epoch.
         val transport = SyncScriptedTransport()
+        val scheduler = SyncManualScheduler()
         val warnings = mutableListOf<String>()
-        val replays = mutableListOf<ServerSyncMessage.ReplayComplete>()
-        val socket = EventFeedSocket(
-            feedTransport = transport,
-            baseUrl = endpoint,
-            initialSyncEpoch = null,
-            initialLastSeenSeq = 0L,
-            onReplayComplete = { replays.add(it) },
-            onProtocolWarning = { warnings.add(it) },
-            scheduler = SyncManualScheduler()
-        )
+        val socket = wireCoordinator(state, endpoint, epoch, transport, scheduler = scheduler, warnings = warnings)
+
         socket.connect()
         val (ws1, listener1) = transport.sockets[0]
         listener1.onOpen(ws1, ok101())
 
         listener1.onMessage(ws1, """{"type":"replay_complete","epoch":"ep-1","latest_seq":5}""")
-        assertTrue(replays.isEmpty())
+        assertNull(state.currentSyncEpoch)
+        assertEquals(0L, state.currentLastSeenSeq)
+        assertFalse(state.isSyncCaughtUp)
         assertEquals(1, warnings.size)
         assertTrue(ws1.cancelled)
+        assertTrue(scheduler.runNext())
         assertEquals(2, transport.sockets.size)
 
         val (ws2, listener2) = transport.sockets[1]
         listener2.onOpen(ws2, ok101())
         assertHelloFrame(ws2.sentMessages[0], null, 0L)
+        socket.shutdown()
+    }
+
+    @Test
+    fun sameEpochWsSnapshotRegressionTriggersForcedSnapshotResync() {
+        // B4-F1: Same-epoch WS snapshot with snapshotSeq < lastSeenSeq must trigger
+        // RequestResync(forceSnapshot = true, reason = "snapshot_regression...") rather than silent Ignored.
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val epoch = state.resetFor(endpoint)
+
+        assertTrue(
+            state.applySyncMessage(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                message = ServerSyncMessage.Snapshot(
+                    epoch = "ep-1",
+                    snapshotSeq = 10L,
+                    oldestRetainedSeq = 1L,
+                    reason = SnapshotReason.INITIAL,
+                    pending = listOf(makeEvent("evt_10", cursor = 10L))
+                )
+            ) is SyncTransitionOutcome.Applied
+        )
+
+        val regressedOutcome = state.applySyncMessage(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            message = ServerSyncMessage.Snapshot(
+                epoch = "ep-1",
+                snapshotSeq = 8L,
+                oldestRetainedSeq = 1L,
+                reason = SnapshotReason.INITIAL,
+                pending = listOf(makeEvent("evt_8", cursor = 8L))
+            )
+        )
+        assertTrue(regressedOutcome is SyncTransitionOutcome.RequestResync)
+        val resync = regressedOutcome as SyncTransitionOutcome.RequestResync
+        assertTrue(resync.forceSnapshot)
+        assertTrue(resync.reason.contains("snapshot_regression"))
+        assertEquals("ep-1", state.currentSyncEpoch)
+        assertEquals(10L, state.currentLastSeenSeq)
+        assertEquals(listOf("evt_10"), state.currentEvents.map { it.id })
+
+        // Same-epoch equal-seq WS snapshot remains valid (Applied).
+        assertTrue(
+            state.applySyncMessage(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                message = ServerSyncMessage.Snapshot(
+                    epoch = "ep-1",
+                    snapshotSeq = 10L,
+                    oldestRetainedSeq = 1L,
+                    reason = SnapshotReason.INITIAL,
+                    pending = listOf(makeEvent("evt_10", cursor = 10L))
+                )
+            ) is SyncTransitionOutcome.Applied
+        )
+
+        // Same-epoch regressed REST snapshot remains Ignored (never triggers WS resync).
+        assertEquals(
+            SyncTransitionOutcome.Ignored,
+            state.applyRestSnapshot(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                syncEpoch = "ep-1",
+                syncSeq = 8L,
+                pending = listOf(makeEvent("evt_8", cursor = 8L))
+            )
+        )
+    }
+
+    @Test
+    fun staleGen1RequestResyncDoesNotTearDownOrArmForceSnapshotOnGen2() {
+        // B5-F1: A stale gen-1 RequestResync executed after gen-2 is established and has applied
+        // a valid snapshot must leave gen-2 uncancelled and must NOT arm forceSnapshot on gen-2.
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(endpoint)
+        val transport = SyncScriptedTransport()
+        val scheduler = SyncManualScheduler()
+        val receivedGenerations = mutableListOf<Long>()
+
+        lateinit var socket: EventFeedSocket
+        socket = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = endpoint,
+            helloProvider = { state.syncCursorSnapshot.toHelloMessage() },
+            onSyncMessage = { message, generation ->
+                receivedGenerations.add(generation)
+                when (val outcome = state.applySyncMessage(endpoint, sessionEpoch, false, message)) {
+                    is SyncTransitionOutcome.Applied -> {
+                        outcome.ackSeq?.let { socket.sendAck(it, expectedGeneration = generation) }
+                    }
+                    is SyncTransitionOutcome.RequestResync -> {
+                        socket.requestResync(forceSnapshot = outcome.forceSnapshot, expectedGeneration = generation)
+                    }
+                    is SyncTransitionOutcome.Ignored, is SyncTransitionOutcome.Inactive -> Unit
+                }
+            },
+            scheduler = scheduler
+        )
+
+        socket.connect()
+        val (ws1, listener1) = transport.sockets[0]
+        listener1.onOpen(ws1, ok101())
+        listener1.onMessage(ws1, snapshotFrame("ep-1", 10L, pendingJson = listOf(eventJsonObj("evt_10", 10L))))
+        val gen1 = receivedGenerations.last()
+
+        // Rotate to gen 2 and commit a valid snapshot at seq=12.
+        socket.resetReconnectBudgetAndReconnect()
+        val (ws2, listener2) = transport.sockets[1]
+        listener2.onOpen(ws2, ok101())
+        assertHelloFrame(ws2.sentMessages[0], "ep-1", 10L)
+        listener2.onMessage(ws2, snapshotFrame("ep-1", 12L, pendingJson = listOf(eventJsonObj("evt_12", 12L))))
+        val gen2 = receivedGenerations.last()
+        assertTrue(gen2 > gen1)
+
+        // Late gen-1 RequestResync executes after gen-2 is healthy -> MUST be ignored.
+        assertFalse(socket.requestResync(forceSnapshot = true, expectedGeneration = gen1))
+        assertFalse(ws2.cancelled)
+        assertEquals(2, transport.sockets.size)
+
+        // Verify forceSnapshotNextOpen was NOT armed on gen-2: normal reconnect sends Hello("ep-1", 12).
+        socket.resetReconnectBudgetAndReconnect()
+        val (ws3, listener3) = transport.sockets[2]
+        listener3.onOpen(ws3, ok101())
+        assertHelloFrame(ws3.sentMessages[0], "ep-1", 12L)
+
+        socket.shutdown()
+    }
+
+    @Test
+    fun epochChangeClearsDecidedIdsExpiredTombstonesAndRetainedExpiredCards() {
+        // B4-F2: Epoch transition must clear decidedIds, expiredEventIds, and retained expired cards
+        // together (aligned with iOS #453 three-way cleanup).
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val epoch = state.resetFor(endpoint)
+        val nowMs = 1_700_000_000_000L
+
+        assertTrue(
+            state.applySyncMessage(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                message = ServerSyncMessage.Snapshot(
+                    epoch = "ep-1",
+                    snapshotSeq = 10L,
+                    oldestRetainedSeq = 1L,
+                    reason = SnapshotReason.INITIAL,
+                    pending = listOf(
+                        makeEvent("evt_decided", cursor = 9L),
+                        makeEvent("evt_expired", cursor = 10L)
+                    )
+                ),
+                nowEpochMs = nowMs
+            ) is SyncTransitionOutcome.Applied
+        )
+
+        // Record decided tombstone and expired tombstone + retained expired card in ep-1.
+        state.removeEvent("evt_decided")
+        assertTrue(
+            state.applySyncMessage(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                message = ServerSyncMessage.Event(
+                    epoch = "ep-1",
+                    seq = 11L,
+                    eventId = "evt_expired",
+                    kind = SyncEventKind.TRANSITION,
+                    payload = makeEvent("evt_expired", cursor = 11L, status = EventStatus.EXPIRED)
+                ),
+                nowEpochMs = nowMs
+            ) is SyncTransitionOutcome.Applied
+        )
+        assertTrue(state.isKnownExpired("evt_expired"))
+        assertEquals(listOf("evt_expired"), state.retainedExpiredEvents.map { it.id })
+
+        // Epoch rotates to ep-2 with fresh pending events carrying the same IDs.
+        assertTrue(
+            state.applySyncMessage(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                message = ServerSyncMessage.Snapshot(
+                    epoch = "ep-2",
+                    snapshotSeq = 1L,
+                    oldestRetainedSeq = 1L,
+                    reason = SnapshotReason.EPOCH_MISMATCH,
+                    pending = listOf(
+                        makeEvent("evt_decided", cursor = 1L),
+                        makeEvent("evt_expired", cursor = 2L)
+                    )
+                ),
+                nowEpochMs = nowMs + 1_000L
+            ) is SyncTransitionOutcome.Applied
+        )
+
+        assertEquals("ep-2", state.currentSyncEpoch)
+        assertEquals(1L, state.currentLastSeenSeq)
+        assertFalse(state.isKnownExpired("evt_expired"))
+        assertTrue(state.retainedExpiredEvents.isEmpty())
+        assertEquals(listOf("evt_decided", "evt_expired"), state.currentEvents.map { it.id })
+    }
+
+    @Test
+    fun applyRestSnapshotRejectsRetiredEpochAfterNewerEpochCommit() {
+        // B11-F1 twin parity (#453): After ep-old -> ep-new, a delayed ep-old REST snapshot must be
+        // ignored without clearing tombstones or regressing syncCursorSnapshot, while an authoritative
+        // WS Snapshot can still recover after a legitimate server rollback/restore.
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val epoch = state.resetFor(endpoint)
+
+        // Commit ep-old seq=100, then transition to ep-new seq=20.
+        assertTrue(
+            state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Snapshot("ep-old", 100L, 1L, SnapshotReason.INITIAL, listOf(makeEvent("evt_old", 100L)))
+            ) is SyncTransitionOutcome.Applied
+        )
+        assertTrue(
+            state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Snapshot(
+                    "ep-new", 20L, 1L, SnapshotReason.EPOCH_MISMATCH,
+                    listOf(makeEvent("evt_new", 20L), makeEvent("evt_decided", 19L))
+                )
+            ) is SyncTransitionOutcome.Applied
+        )
+        state.removeEvent("evt_decided")
+        assertEquals(listOf("evt_new"), state.currentEvents.map { it.id })
+
+        // Delayed REST snapshot from retired ep-old seq=150 MUST be ignored.
+        val restOutcome = state.applyRestSnapshot(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            syncEpoch = "ep-old",
+            syncSeq = 150L,
+            pending = listOf(makeEvent("evt_decided", 150L), makeEvent("evt_resurrect", 149L))
+        )
+        assertEquals(SyncTransitionOutcome.Ignored, restOutcome)
+        assertEquals(SyncCursorSnapshot("ep-new", 20L), state.syncCursorSnapshot)
+        assertEquals(listOf("evt_new"), state.currentEvents.map { it.id })
+
+        // Verify decidedIds was NOT cleared by the rejected REST response.
+        assertTrue(
+            state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Event("ep-new", 21L, "evt_decided", SyncEventKind.CREATED, makeEvent("evt_decided", 21L))
+            ) is SyncTransitionOutcome.Applied
+        )
+        assertEquals(listOf("evt_new"), state.currentEvents.map { it.id })
+
+        // Authoritative WS Snapshot for ep-old (e.g. legitimate server rollback/restore) is still allowed.
+        val wsRollbackOutcome = state.applySyncMessage(
+            endpoint, epoch, false,
+            ServerSyncMessage.Snapshot("ep-old", 50L, 1L, SnapshotReason.EPOCH_MISMATCH, listOf(makeEvent("evt_restored", 50L)))
+        )
+        assertTrue(wsRollbackOutcome is SyncTransitionOutcome.Applied)
+        assertEquals(SyncCursorSnapshot("ep-old", 50L), state.syncCursorSnapshot)
+        assertEquals(listOf("evt_restored"), state.currentEvents.map { it.id })
+    }
+
+    @Test
+    fun forcedSnapshotIntentSurvivesFailedHelloSend() {
+        // B11-F2 twin parity (#453): If sending the forced Hello(null, 0) frame fails (or the socket
+        // closes before an authoritative Snapshot arrives), the next open still sends Hello(null, 0).
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 20L)
+        val transport = SyncScriptedTransport()
+        val scheduler = SyncManualScheduler()
+        val socket = wireCoordinator(state, endpoint, sessionEpoch, transport, scheduler = scheduler)
+
+        socket.connect()
+        val (ws1, listener1) = transport.sockets[0]
+        listener1.onOpen(ws1, ok101())
+        assertHelloFrame(ws1.sentMessages[0], "ep-1", 20L)
+
+        // Arm forced snapshot resync -> ws2 opens, but send(Hello) returns false!
+        assertTrue(socket.requestResync(forceSnapshot = true, expectedGeneration = socket.currentGeneration))
+        assertTrue(scheduler.runNext())
+        val (ws2, listener2) = transport.sockets[1]
+        ws2.sendResult = false
+        listener2.onOpen(ws2, ok101())
+        assertHelloFrame(ws2.sentMessages[0], null, 0L)
+
+        // ws2 fails and reconnects to ws3 -> MUST still send Hello(null, 0).
+        listener2.onFailure(ws2, RuntimeException("hello write failed"), null)
+        val retry1 = scheduler.shutdownNow()
+        assertEquals(1, retry1.size)
+        retry1[0].run()
+
+        val (ws3, listener3) = transport.sockets[2]
+        listener3.onOpen(ws3, ok101())
+        assertHelloFrame(ws3.sentMessages[0], null, 0L)
+
+        // Even if ws3 closes BEFORE any Snapshot arrives, next reconnect ws4 MUST still send Hello(null, 0).
+        listener3.onClosed(ws3, 1006, "dropped_before_snapshot")
+        socket.resetReconnectBudgetAndReconnect()
+        val (ws4, listener4) = transport.sockets[3]
+        listener4.onOpen(ws4, ok101())
+        assertHelloFrame(ws4.sentMessages[0], null, 0L)
+
+        // Once authoritative Snapshot commits on ws4, subsequent reconnect ws5 resumes with ("ep-2", 5).
+        listener4.onMessage(ws4, snapshotFrame("ep-2", 5L))
+        socket.resetReconnectBudgetAndReconnect()
+        val (ws5, listener5) = transport.sockets[4]
+        listener5.onOpen(ws5, ok101())
+        assertHelloFrame(ws5.sentMessages[0], "ep-2", 5L)
+
+        socket.shutdown()
+    }
+
+    @Test
+    fun snapshotRegressionResyncAppliesExponentialBackoffAndCircuitBreaker() {
+        // B11-F1: Repeated same-epoch snapshot regressions MUST back off exponentially and trip
+        // the circuit breaker to low-frequency retry instead of looping synchronously at 0ms.
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 25L)
+        val transport = SyncScriptedTransport()
+        val scheduler = SyncManualScheduler()
+        var exhaustedCount = 0
+        val socket = wireCoordinator(
+            state = state,
+            endpoint = endpoint,
+            sessionEpoch = sessionEpoch,
+            transport = transport,
+            scheduler = scheduler,
+            reconnectDelayMillis = EventFeedSocket::defaultReconnectDelayMillis,
+            maxSyncResyncAttempts = 3,
+            lowFrequencyRetryDelayMillis = 45_000L,
+            onReconnectExhausted = { exhaustedCount += 1 }
+        )
+
+        socket.connect()
+        // Repeatedly deliver regressed same-epoch snapshots (seq=10 < lastSeenSeq=25).
+        // Attempts 0, 1, 2 should schedule 1s, 2s, 4s; attempt 3 trips the circuit breaker (45s).
+        for (i in 0 until 4) {
+            val (ws, listener) = transport.sockets[i]
+            listener.onOpen(ws, ok101())
+            if (i == 0) {
+                assertHelloFrame(ws.sentMessages[0], "ep-1", 25L)
+            } else {
+                assertHelloFrame(ws.sentMessages[0], null, 0L)
+            }
+            val socketCountBefore = transport.sockets.size
+            listener.onMessage(ws, snapshotFrame("ep-1", 10L))
+            // Never opens synchronously in a tight 0ms loop.
+            assertEquals(socketCountBefore, transport.sockets.size)
+            assertEquals(i + 1, socket.syncResyncAttempts)
+            assertEquals(1, scheduler.pendingCount)
+            assertTrue(scheduler.runNext())
+        }
+
+        assertEquals(listOf(1_000L, 2_000L, 4_000L, 45_000L), scheduler.scheduledDelaysMs)
+        assertEquals(1, exhaustedCount)
+        assertEquals(4, socket.syncResyncAttempts)
+
+        // Another regressed snapshot while tripped stays at low-frequency retry (45s).
+        val (ws5, listener5) = transport.sockets[4]
+        listener5.onOpen(ws5, ok101())
+        assertHelloFrame(ws5.sentMessages[0], null, 0L)
+        listener5.onMessage(ws5, snapshotFrame("ep-1", 10L))
+        assertEquals(listOf(1_000L, 2_000L, 4_000L, 45_000L, 45_000L), scheduler.scheduledDelaysMs)
+        assertEquals(1, exhaustedCount)
+        assertTrue(scheduler.runNext())
+
+        // Once an authoritative snapshot finally commits (new epoch ep-2), confirmSnapshotReceived
+        // resets consecutiveSyncResyncs back to 0 so future isolated resyncs start at 1s again.
+        val (ws6, listener6) = transport.sockets[5]
+        listener6.onOpen(ws6, ok101())
+        assertHelloFrame(ws6.sentMessages[0], null, 0L)
+        listener6.onMessage(ws6, snapshotFrame("ep-2", 5L, pendingJson = listOf(eventJsonObj("evt_5", 5L))))
+        assertEquals(0, socket.syncResyncAttempts)
+        assertEquals(SyncCursorSnapshot("ep-2", 5L), state.syncCursorSnapshot)
+
+        socket.shutdown()
+    }
+
+    @Test
+    fun forcedSnapshotIntentClearedOnlyAfterAuthoritativeCommitNotOnDecode() {
+        // B11-F2: Decoding a Snapshot frame on WS MUST NOT clear forced-snapshot intent before
+        // Main-thread LiveFeedState commits and calls confirmSnapshotReceived(expectedGeneration).
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 20L)
+        val transport = SyncScriptedTransport()
+        val scheduler = SyncManualScheduler()
+        val mainThreadQueue = mutableListOf<Pair<ServerSyncMessage, Long>>()
+
+        lateinit var socket: EventFeedSocket
+        socket = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = endpoint,
+            helloProvider = { state.syncCursorSnapshot.toHelloMessage() },
+            onSyncMessage = { message, generation ->
+                // Simulate posting to Main thread (queued, not yet committed).
+                mainThreadQueue.add(message to generation)
+            },
+            reconnectDelayMillis = { 1_000L },
+            scheduler = scheduler
+        )
+
+        socket.connect()
+        val (ws1, listener1) = transport.sockets[0]
+        listener1.onOpen(ws1, ok101())
+        assertHelloFrame(ws1.sentMessages[0], "ep-1", 20L)
+
+        // Arm forced snapshot resync -> ws2 sends Hello(null, 0).
+        assertTrue(socket.requestResync(forceSnapshot = true, expectedGeneration = socket.currentGeneration))
+        assertTrue(scheduler.runNext())
+        val (ws2, listener2) = transport.sockets[1]
+        listener2.onOpen(ws2, ok101())
+        assertHelloFrame(ws2.sentMessages[0], null, 0L)
+
+        // Snapshot frame is decoded on ws2 and queued to Main thread, NOT yet committed!
+        listener2.onMessage(ws2, snapshotFrame("ep-2", 5L, pendingJson = listOf(eventJsonObj("evt_5", 5L))))
+        assertEquals(1, mainThreadQueue.size)
+
+        // Socket drops BEFORE Main thread commits the queued Snapshot -> forced-snapshot intent
+        // MUST remain armed for ws3!
+        listener2.onClosed(ws2, 1006, "drop_before_main_commit")
+        assertTrue(scheduler.runNext())
+        val (ws3, listener3) = transport.sockets[2]
+        listener3.onOpen(ws3, ok101())
+        assertHelloFrame(ws3.sentMessages[0], null, 0L)
+
+        // Now deliver Snapshot on ws3, commit on LiveFeedState, and call confirmSnapshotReceived.
+        listener3.onMessage(ws3, snapshotFrame("ep-2", 6L, pendingJson = listOf(eventJsonObj("evt_6", 6L))))
+        val (msg3, gen3) = mainThreadQueue.last()
+        assertTrue(socket.isCurrentGeneration(gen3))
+        val outcome = state.applySyncMessage(endpoint, sessionEpoch, isDemoMode = false, message = msg3)
+        assertTrue(outcome is SyncTransitionOutcome.Applied)
+        assertTrue(socket.confirmSnapshotReceived(expectedGeneration = gen3))
+
+        // Subsequent disconnect/reconnect MUST resume normally with Hello("ep-2", 6), not (null, 0).
+        listener3.onClosed(ws3, 1006, "drop_after_commit")
+        assertTrue(scheduler.runNext())
+        val (ws4, listener4) = transport.sockets[3]
+        listener4.onOpen(ws4, ok101())
+        assertHelloFrame(ws4.sentMessages[0], "ep-2", 6L)
+
+        socket.shutdown()
+    }
+
+    @Test
+    fun staleGen1WsSnapshotAndEventAreGenerationFencedBeforeMutatingLiveFeedState() {
+        // B11-F3: A queued gen1 WS Snapshot (even carrying a retired epoch that would otherwise
+        // bypass retired-epoch checks on WS) or Event delivered after gen2 is active MUST be
+        // dropped before LiveFeedState.applySyncMessage so gen2 state is never overwritten.
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(endpoint)
+        val transport = SyncScriptedTransport()
+        val scheduler = SyncManualScheduler()
+        val queuedFrames = mutableListOf<Pair<ServerSyncMessage, Long>>()
+
+        lateinit var socket: EventFeedSocket
+        socket = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = endpoint,
+            helloProvider = { state.syncCursorSnapshot.toHelloMessage() },
+            onSyncMessage = { message, generation ->
+                queuedFrames.add(message to generation)
+            },
+            scheduler = scheduler
+        )
+
+        fun dispatchToMain(message: ServerSyncMessage, generation: Long): Boolean {
+            if (!socket.isCurrentGeneration(generation)) return false
+            val outcome = state.applySyncMessage(endpoint, sessionEpoch, isDemoMode = false, message = message)
+            if (outcome is SyncTransitionOutcome.Applied) {
+                outcome.ackSeq?.let { socket.sendAck(it, expectedGeneration = generation) }
+                if (outcome.deckReplaced && message is ServerSyncMessage.Snapshot) {
+                    socket.confirmSnapshotReceived(expectedGeneration = generation)
+                } else {
+                    socket.recordSyncProgress(expectedGeneration = generation)
+                }
+            }
+            return true
+        }
+
+        socket.connect()
+        val (ws1, listener1) = transport.sockets[0]
+        listener1.onOpen(ws1, ok101())
+        // Queue a gen1 Snapshot (ep-old) and a gen1 Event before rotating to gen2.
+        listener1.onMessage(ws1, snapshotFrame("ep-old", 99L, pendingJson = listOf(eventJsonObj("evt_old", 99L))))
+        listener1.onMessage(ws1, eventFrame("ep-new", 21L, "evt_stale_gen1", "created", "pending"))
+        assertEquals(2, queuedFrames.size)
+        val (staleSnapshot, gen1Snap) = queuedFrames[0]
+        val (staleEvent, gen1Event) = queuedFrames[1]
+        assertEquals(gen1Snap, gen1Event)
+
+        // Rotate to gen2 and commit authoritative epoch ep-new seq=20.
+        socket.resetReconnectBudgetAndReconnect()
+        val (ws2, listener2) = transport.sockets[1]
+        listener2.onOpen(ws2, ok101())
+        listener2.onMessage(ws2, snapshotFrame("ep-new", 20L, pendingJson = listOf(eventJsonObj("evt_new", 20L))))
+        val (gen2Snapshot, gen2) = queuedFrames[2]
+        assertTrue(gen2 > gen1Snap)
+        assertTrue(dispatchToMain(gen2Snapshot, gen2))
+        assertEquals(SyncCursorSnapshot("ep-new", 20L), state.syncCursorSnapshot)
+        assertEquals(listOf("evt_new"), state.currentEvents.map { it.id })
+        val ws2SentCountBeforeStale = ws2.sentMessages.size
+
+        // Now deliver the queued gen1 Snapshot and gen1 Event -> MUST be fenced before mutation!
+        assertFalse(socket.isCurrentGeneration(gen1Snap))
+        assertFalse(dispatchToMain(staleSnapshot, gen1Snap))
+        assertFalse(dispatchToMain(staleEvent, gen1Event))
+
+        // Verify LiveFeedState and ws2 are completely untouched.
+        assertEquals(SyncCursorSnapshot("ep-new", 20L), state.syncCursorSnapshot)
+        assertEquals(listOf("evt_new"), state.currentEvents.map { it.id })
+        assertEquals(ws2SentCountBeforeStale, ws2.sentMessages.size)
+
+        socket.shutdown()
+    }
+
+    @Test
+    fun applyRestSnapshotRejectsDelayedUnseenEpochWhenSyncEpochGenerationChanged() {
+        // B11-F4 + B4: Exact A -> C (WS commits C first) vs delayed REST carrying unseen epoch B
+        // (never local, so not in retiredEpochs). expectedSyncEpochGeneration rejects delayed B
+        // without mutating cursor, tombstones, or deck.
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(endpoint)
+
+        // 1. Local epoch is A (seq=10).
+        assertTrue(
+            state.applySyncMessage(
+                endpoint, sessionEpoch, isDemoMode = false,
+                ServerSyncMessage.Snapshot("ep-A", 10L, 1L, SnapshotReason.INITIAL, listOf(makeEvent("evt_a", 10L)))
+            ) is SyncTransitionOutcome.Applied
+        )
+        // Capture syncEpochGeneration right before async REST fetch begins.
+        val capturedSyncEpochGen = state.syncEpochGeneration
+
+        // 2. Server rotates A -> B -> C (client never sees B). WS commits C (seq=20).
+        assertTrue(
+            state.applySyncMessage(
+                endpoint, sessionEpoch, isDemoMode = false,
+                ServerSyncMessage.Snapshot(
+                    "ep-C", 20L, 1L, SnapshotReason.EPOCH_MISMATCH,
+                    listOf(makeEvent("evt_c", 20L), makeEvent("evt_c_decided", 19L))
+                )
+            ) is SyncTransitionOutcome.Applied
+        )
+        assertTrue(state.syncEpochGeneration > capturedSyncEpochGen)
+        state.removeEvent("evt_c_decided")
+        assertEquals(listOf("evt_c"), state.currentEvents.map { it.id })
+
+        // 3. Delayed REST response carrying unseen epoch B arrives with capturedSyncEpochGen.
+        // B is NOT in retiredEpochs (only A is), but syncEpochGeneration advanced -> MUST be Ignored.
+        val delayedBOutcome = state.applyRestSnapshot(
+            endpoint = endpoint,
+            epoch = sessionEpoch,
+            isDemoMode = false,
+            syncEpoch = "ep-B",
+            syncSeq = 15L,
+            pending = listOf(makeEvent("evt_b_stale", 15L), makeEvent("evt_c_decided", 14L)),
+            expectedSyncEpochGeneration = capturedSyncEpochGen
+        )
+        assertEquals(SyncTransitionOutcome.Ignored, delayedBOutcome)
+        assertEquals(SyncCursorSnapshot("ep-C", 20L), state.syncCursorSnapshot)
+        assertEquals(listOf("evt_c"), state.currentEvents.map { it.id })
+
+        // Confirm tombstones (decidedIds) were NOT cleared by the rejected delayed REST response.
+        assertTrue(
+            state.applySyncMessage(
+                endpoint, sessionEpoch, isDemoMode = false,
+                ServerSyncMessage.Event("ep-C", 21L, "evt_c_decided", SyncEventKind.CREATED, makeEvent("evt_c_decided", 21L))
+            ) is SyncTransitionOutcome.Applied
+        )
+        assertEquals(listOf("evt_c"), state.currentEvents.map { it.id })
+
+        // 4. Legitimate REST epoch transition (C -> D) started at the current syncEpochGeneration IS accepted.
+        val currentGen = state.syncEpochGeneration
+        val legitDOutcome = state.applyRestSnapshot(
+            endpoint = endpoint,
+            epoch = sessionEpoch,
+            isDemoMode = false,
+            syncEpoch = "ep-D",
+            syncSeq = 5L,
+            pending = listOf(makeEvent("evt_d", 5L)),
+            expectedSyncEpochGeneration = currentGen
+        )
+        assertTrue(legitDOutcome is SyncTransitionOutcome.Applied)
+        assertEquals(SyncCursorSnapshot("ep-D", 5L), state.syncCursorSnapshot)
+        assertEquals(listOf("evt_d"), state.currentEvents.map { it.id })
+        assertTrue(state.syncEpochGeneration > currentGen)
+    }
+
+    @Test
+    fun lifecycleRecoveryDoesNotResetConsecutiveSyncResyncsUntilAuthoritativeCommit() {
+        val endpoint = "https://gate.example.com"
+        val transport = SyncScriptedTransport()
+        val scheduler = SyncManualScheduler()
+        val socket = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = endpoint,
+            helloProvider = { SyncCursorSnapshot("ep-1", 25L).toHelloMessage() },
+            reconnectDelayMillis = { attempt -> 1_000L shl attempt },
+            maxSyncResyncAttempts = 3,
+            lowFrequencyRetryDelayMillis = 45_000L,
+            scheduler = scheduler
+        )
+
+        // Attempt 0 -> schedules 1s backoff (consecutiveSyncResyncs = 1).
+        socket.connect()
+        val (ws0, listener0) = transport.sockets[0]
+        listener0.onOpen(ws0, ok101())
+        assertTrue(socket.requestResync(forceSnapshot = true, expectedGeneration = socket.currentGeneration))
+        assertEquals(1, socket.syncResyncAttempts)
+        assertEquals(listOf(1_000L), scheduler.scheduledDelaysMs)
+
+        // Foreground / network recovery MUST NOT reset consecutiveSyncResyncs or backoff sequence.
+        socket.resetReconnectBudgetAndReconnect()
+        assertEquals(1, socket.syncResyncAttempts)
+        val (ws1, listener1) = transport.sockets[1]
+        listener1.onOpen(ws1, ok101())
+        assertTrue(socket.requestResync(forceSnapshot = true, expectedGeneration = socket.currentGeneration))
+        assertEquals(2, socket.syncResyncAttempts)
+        assertEquals(listOf(1_000L, 2_000L), scheduler.scheduledDelaysMs)
+
+        // Explicit disconnect + reconnect MUST NOT reset consecutiveSyncResyncs or backoff sequence.
+        socket.disconnect()
+        assertEquals(2, socket.syncResyncAttempts)
+        socket.connect()
+        assertEquals(2, socket.syncResyncAttempts)
+        val (ws2, listener2) = transport.sockets[2]
+        listener2.onOpen(ws2, ok101())
+        assertTrue(socket.requestResync(forceSnapshot = true, expectedGeneration = socket.currentGeneration))
+        assertEquals(3, socket.syncResyncAttempts)
+        assertEquals(listOf(1_000L, 2_000L, 4_000L), scheduler.scheduledDelaysMs)
+
+        // Authoritative confirmSnapshotReceived resets consecutiveSyncResyncs and backoff sequence.
+        assertTrue(scheduler.runNext())
+        val (ws3, listener3) = transport.sockets[3]
+        listener3.onOpen(ws3, ok101())
+        assertTrue(socket.confirmSnapshotReceived(socket.currentGeneration))
+        assertEquals(0, socket.syncResyncAttempts)
+
+        // Next resync starts fresh at 1s backoff.
+        assertTrue(socket.requestResync(forceSnapshot = true, expectedGeneration = socket.currentGeneration))
+        assertEquals(1, socket.syncResyncAttempts)
+        assertEquals(listOf(1_000L, 2_000L, 4_000L, 1_000L), scheduler.scheduledDelaysMs)
+
+        // Authoritative recordSyncProgress also resets consecutiveSyncResyncs.
+        assertTrue(scheduler.runNext())
+        val (ws4, listener4) = transport.sockets[4]
+        listener4.onOpen(ws4, ok101())
+        assertTrue(socket.recordSyncProgress(socket.currentGeneration))
+        assertEquals(0, socket.syncResyncAttempts)
+
         socket.shutdown()
     }
 }
