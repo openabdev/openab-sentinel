@@ -378,30 +378,6 @@ object SemanticColors {
         ConnectionIndicatorTone.GREY -> if (isDark) "#9CA3AF" else "#52525B"
     }
 
-    fun autopilotDotHex(tone: AutopilotIndicatorTone, isDark: Boolean): String = when (tone) {
-        AutopilotIndicatorTone.GREEN -> if (isDark) "#22C55E" else "#15803D"
-        AutopilotIndicatorTone.AMBER -> if (isDark) "#F59E0B" else "#B45309"
-        AutopilotIndicatorTone.GREY -> if (isDark) "#6B7280" else "#71717A"
-    }
-
-    fun autopilotTextHex(tone: AutopilotIndicatorTone, isDark: Boolean): String = when (tone) {
-        AutopilotIndicatorTone.GREEN -> if (isDark) "#86EFAC" else "#166534"
-        AutopilotIndicatorTone.AMBER -> if (isDark) "#FCD34D" else "#92400E"
-        AutopilotIndicatorTone.GREY -> if (isDark) "#9CA3AF" else "#52525B"
-    }
-
-    fun autopilotBgHex(tone: AutopilotIndicatorTone, isDark: Boolean): String = when (tone) {
-        AutopilotIndicatorTone.GREEN -> if (isDark) "#14532D" else "#DCFCE7"
-        AutopilotIndicatorTone.AMBER -> if (isDark) "#451A03" else "#FEF3C7"
-        AutopilotIndicatorTone.GREY -> if (isDark) "#1F2937" else "#F4F4F5"
-    }
-
-    fun autopilotBorderHex(tone: AutopilotIndicatorTone, isDark: Boolean): String = when (tone) {
-        AutopilotIndicatorTone.GREEN -> if (isDark) "#22C55E" else "#16A34A"
-        AutopilotIndicatorTone.AMBER -> if (isDark) "#D97706" else "#D97706"
-        AutopilotIndicatorTone.GREY -> if (isDark) "#374151" else "#D4D4D8"
-    }
-
     fun errorTextHex(isDark: Boolean): String = if (isDark) "#FCA5A5" else "#B91C1C"
     fun warningTextHex(isDark: Boolean): String = if (isDark) "#FCD34D" else "#B45309"
     fun expiredBannerBgHex(isDark: Boolean): String = if (isDark) "#3F1D1D" else "#FEE2E2"

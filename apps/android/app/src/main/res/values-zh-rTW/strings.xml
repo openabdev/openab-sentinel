@@ -145,18 +145,6 @@
     <string name="autopilot_status_unauthorized">未授權（HTTP 401/403）</string>
     <string name="autopilot_status_not_configured">控制端未設定（HTTP 503）</string>
     <string name="autopilot_status_network_error">網路或伺服器錯誤</string>
-    <string name="autopilot_indicator_green">綠燈</string>
-    <string name="autopilot_indicator_green_window">綠燈 · %1$d 秒</string>
-    <string name="autopilot_indicator_off">自動允許已關</string>
-    <string name="autopilot_indicator_orange_locked">橘燈鎖定</string>
-    <string name="autopilot_indicator_orange">橘燈</string>
-    <string name="autopilot_indicator_unavailable">自動允許 —</string>
-    <string name="autopilot_indicator_a11y_green">自動允許狀態：綠燈</string>
-    <string name="autopilot_indicator_a11y_green_window">自動允許狀態：綠燈，待審視窗 %1$d 秒</string>
-    <string name="autopilot_indicator_a11y_off">自動允許狀態：已關閉</string>
-    <string name="autopilot_indicator_a11y_orange_locked">自動允許狀態：橘燈已鎖定關閉</string>
-    <string name="autopilot_indicator_a11y_orange">自動允許狀態：橘燈</string>
-    <string name="autopilot_indicator_a11y_unavailable">自動允許狀態：無法取得</string>
 
     <!-- Drawer navigation (#326) -->
     <string name="action_menu">選單</string>

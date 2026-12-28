@@ -82,6 +82,45 @@
   .card.risk-orange { border-left: 4px solid var(--orange); }
   .card.risk-red { border-left: 4px solid var(--red); }
   .card.risk-none { border-left: 4px solid var(--green); }
+  .card.is-autopilot {
+    box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.45), 0 8px 24px rgba(0, 0, 0, 0.35);
+  }
+  .autopilot-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 10px;
+    margin: 0 0 8px 0;
+    border-radius: 8px;
+    background: rgba(16, 185, 129, 0.14);
+    border: 1px solid rgba(52, 211, 153, 0.45);
+    font-size: 12px;
+    font-weight: 600;
+    color: #a7f3d0;
+  }
+  .autopilot-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    letter-spacing: 0.01em;
+  }
+  .autopilot-badge::before {
+    content: '';
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #34d399;
+    display: inline-block;
+  }
+  .autopilot-countdown {
+    font-variant-numeric: tabular-nums;
+    font-weight: 700;
+    color: #ecfdf5;
+    background: rgba(5, 150, 105, 0.45);
+    padding: 1px 7px;
+    border-radius: 999px;
+  }
 
   /* Layout switcher driven strictly by themeId (owned by sentinel-gate-core) */
   .header-row {
@@ -558,6 +597,7 @@
     swapSwipeDirection: false // false (default): Left=approve (Go), Right=reject (No Go)
   };
   let expiryTimerId = null;
+  const suppressedAutopilotIds = new Set();
 
   const I18N = {
     'zh-Hant': {
@@ -660,17 +700,67 @@
     return state.locale === 'en' ? I18N.en : I18N['zh-Hant'];
   }
 
-  function isEventExpired(event, nowMs = Date.now()) {
-    if (!event) return true;
-    if (String(event.status ?? '').toLowerCase() === 'expired') return true;
-    if (typeof event.expiry !== 'string' || !event.expiry.trim()) return true;
-    const normalized = event.expiry
+  function parseRfc3339Ms(raw) {
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    const normalized = raw
       .trim()
       .replace('t', 'T')
       .replace('z', 'Z')
       .replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
     const parsed = Date.parse(normalized);
-    if (!Number.isFinite(parsed)) return true;
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  function autopilotRemainingSeconds(event, nowMs = Date.now()) {
+    if (!event) return null;
+    if (String(event.status ?? '').toLowerCase() !== 'pending') return null;
+    if (String(event.risk ?? '').toLowerCase() !== 'none') return null;
+    const deadlineMs = parseRfc3339Ms(event.autopilot_deadline_at);
+    if (deadlineMs === null) return null;
+    const diffMs = deadlineMs - nowMs;
+    return diffMs <= 0 ? 0 : Math.ceil(diffMs / 1000);
+  }
+
+  function renderAutopilotBanner(event, nowMs = Date.now()) {
+    if (!event || suppressedAutopilotIds.has(String(event.id ?? ''))) return '';
+    const remaining = autopilotRemainingSeconds(event, nowMs);
+    if (remaining === null || remaining <= 0) return '';
+    return `<div class="autopilot-banner" data-autopilot-event-id="${escapeHtml(event.id)}"><span class="autopilot-badge">Autopilot 將於 <strong class="autopilot-countdown" data-autopilot-countdown="${escapeHtml(event.id)}">${remaining}s</strong> 後自動放行 · 按拒絕可取消</span></div>`;
+  }
+
+  function updateAutopilotCountdowns(nowMs = Date.now()) {
+    document.querySelectorAll('[data-autopilot-countdown]').forEach((el) => {
+      const eventId = el.getAttribute('data-autopilot-countdown');
+      const ev = state.events.find((item) => item.id === eventId);
+      const remaining = (ev && !suppressedAutopilotIds.has(String(eventId ?? '')))
+        ? autopilotRemainingSeconds(ev, nowMs)
+        : null;
+      if (remaining === null || remaining <= 0) {
+        const banner = el.closest('.autopilot-banner');
+        const card = el.closest('.card');
+        if (banner) banner.remove();
+        if (card) card.classList.remove('is-autopilot');
+        return;
+      }
+      el.textContent = `${remaining}s`;
+    });
+  }
+
+  function clearAutopilotBanner(eventId) {
+    const safeId = String(eventId ?? '');
+    if (safeId) suppressedAutopilotIds.add(safeId);
+    document.querySelectorAll(`[data-autopilot-event-id="${CSS.escape ? CSS.escape(safeId) : safeId}"]`).forEach((banner) => {
+      const card = banner.closest('.card');
+      banner.remove();
+      if (card) card.classList.remove('is-autopilot');
+    });
+  }
+
+  function isEventExpired(event, nowMs = Date.now()) {
+    if (!event) return true;
+    if (String(event.status ?? '').toLowerCase() === 'expired') return true;
+    const parsed = parseRfc3339Ms(event.expiry);
+    if (parsed === null) return true;
     return parsed <= nowMs;
   }
 
@@ -738,7 +828,11 @@
       return;
     }
     if (expiryTimerId === null) {
-      expiryTimerId = setInterval(() => transitionExpiredCards(false), 1000);
+      expiryTimerId = setInterval(() => {
+        const nowMs = Date.now();
+        transitionExpiredCards(false);
+        updateAutopilotCountdowns(nowMs);
+      }, 1000);
     }
   }
 
@@ -753,6 +847,7 @@
 
   // Strictly calls ONLY the 3 allowed native bridge methods.
   function sendSignDecision(eventId, decision) {
+    clearAutopilotBanner(eventId);
     window.webkit?.messageHandlers?.signDecision?.postMessage({ eventId, decision });
   }
 
@@ -884,11 +979,15 @@
       ? `<div class="sg-reason-missing">${escapeHtml(t.reasonMissing)}</div>`
       : `<div class="sg-reason"><span class="sg-reason-label">${escapeHtml(t.reasonLabel)}</span><span class="sg-reason-text">「${escapeHtml(reasonText)}」</span></div>`;
 
+    const autopilotHtml = renderAutopilotBanner(event);
+    const autopilotClass = autopilotHtml ? 'is-autopilot' : '';
+
     if (state.theme === 'style-a') {
       // Style A: Title-first layout
       return `
-        <article class="card deck-card ${deckClass} ${expiredClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}" ${expiredAttr}>
+        <article class="card deck-card ${deckClass} ${expiredClass} risk-${escapeHtml(event.risk)} ${autopilotClass}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}" ${expiredAttr}>
           ${stampHtml}
+          ${autopilotHtml}
           <div class="header-row">
             <span class="meta-line" style="margin:0;">${escapeHtml(t.styleAPrefix)} · ${escapeHtml(event.id)}</span>
             ${expired ? expiredBadgeHtml : `<span class="risk-badge ${escapeHtml(event.risk)}">${riskLabel(event.risk)}</span>`}
@@ -929,8 +1028,9 @@
       ? `<div class="sg-github-identity">${escapeHtml(t.ghIdentity(ghLogin))}</div>`
       : `<div class="sg-github-identity unknown">${escapeHtml(t.ghUnknown)}</div>`;
     return `
-      <article class="card deck-card ${deckClass} ${expiredClass} risk-${escapeHtml(event.risk)}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}" ${expiredAttr}>
+      <article class="card deck-card ${deckClass} ${expiredClass} risk-${escapeHtml(event.risk)} ${autopilotClass}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}" ${expiredAttr}>
         ${stampHtml}
+        ${autopilotHtml}
         <div class="sg-topbar">
           <span class="sg-brand">Sentinel Gate</span>
           ${expired ? expiredBadgeHtml : ''}
@@ -1388,14 +1488,19 @@
     },
     setEvents(events) {
       const nowMs = Date.now();
+      suppressedAutopilotIds.clear();
       const existingExpiredAt = new Map(state.expiredCards.map((ev) => [ev.id, ev._expiredAtMs]));
       const incoming = Array.isArray(events) ? events : [];
       const pending = [];
       const expired = [];
       for (const ev of incoming) {
-        if (isEventExpired(ev, nowMs)) {
+        if (!ev) continue;
+        const status = String(ev.status ?? 'pending').toLowerCase();
+        if (status === 'expired' || (status === 'pending' && isEventExpired(ev, nowMs))) {
           const prevAt = existingExpiredAt.get(ev.id);
           expired.push({ ...ev, status: 'expired', _expiredAtMs: Number.isFinite(prevAt) ? prevAt : nowMs });
+        } else if (status !== 'pending') {
+          continue;
         } else {
           pending.push(ev);
         }
