@@ -3,11 +3,15 @@ name: sentinel-gate-core
 on:
   pull_request:
     paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "crates/sentinel-gate-core/**"
       - "docs/design/sentinel-gate-api-contract.md"
       - ".github/workflows/sentinel-gate-core.yml"
   push:
     paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "crates/sentinel-gate-core/**"
       - "docs/design/sentinel-gate-api-contract.md"
       - ".github/workflows/sentinel-gate-core.yml"
