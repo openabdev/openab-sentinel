@@ -11,6 +11,7 @@ pub mod error;
 pub mod fcm;
 pub mod http;
 pub mod store;
+pub mod sync;
 pub mod types;
 pub mod webauthn;
 
@@ -38,8 +39,9 @@ pub use fcm::{
     FCM_TOKEN_MIN_LEN, FCM_TOKEN_REFRESH_MARGIN_SECS, MAX_FCM_RETRIES,
 };
 pub use http::{
-    build_router, GateRoute, HEADER_INSTANCE_ID, HEADER_LATEST_CURSOR, PAIRING_COMPLETE_MAX_BYTES,
-    PASSKEY_COMPLETE_MAX_BYTES, WS_IDLE_TIMEOUT, WS_PING_INTERVAL,
+    build_router, GateRoute, HEADER_INSTANCE_ID, HEADER_LATEST_CURSOR, HEADER_OLDEST_RETAINED_SEQ,
+    HEADER_SYNC_EPOCH, HEADER_SYNC_SEQ, PAIRING_COMPLETE_MAX_BYTES, PASSKEY_COMPLETE_MAX_BYTES,
+    WS_IDLE_TIMEOUT, WS_PING_INTERVAL,
 };
 pub use store::{
     AutopilotControl, GateConfig, GateStore, PublishedEvent, WsPresenceGuard, BROADCAST_CAPACITY,
@@ -48,6 +50,13 @@ pub use store::{
     MAX_PASSKEY_CHALLENGES_PER_DEVICE, MAX_PASSKEY_CREDENTIALS, MAX_PASSKEY_SESSIONS,
     MAX_PENDING_CHALLENGES, PAIRING_CHALLENGE_TTL_SECS, PASSKEY_CHALLENGE_RATE_WINDOW_SECS,
     PASSKEY_SESSION_TTL_SECS,
+};
+pub use sync::{
+    normalize_sync_identity, ClientSyncMessage, DeviceSyncCursor, RetentionPruneReport,
+    ServerSyncMessage, SnapshotReason, SyncBroadcastItem, SyncConfig, SyncError, SyncEventEnvelope,
+    SyncEventKind, SyncHandshake, SyncLog, SyncSnapshot, SyncStreamMeta,
+    DEFAULT_DEVICE_STALE_TTL_SECS, DEFAULT_RETENTION_AGE_SECS, DEFAULT_RETENTION_MIN_EVENTS,
+    DEFAULT_SNAPSHOT_GAP_THRESHOLD, DEFAULT_SYNC_BROADCAST_CAPACITY, DEFAULT_SYNC_IDENTITY,
 };
 pub use types::{
     AuditRecord, AutopilotGrantScope, AutopilotMode, AutopilotStatusResponse, DecisionKind,

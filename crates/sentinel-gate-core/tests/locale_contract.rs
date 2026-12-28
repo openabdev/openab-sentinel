@@ -218,7 +218,7 @@ async fn device_locale_update_requires_owner_auth_and_defaults_feed_when_query_o
     enroll(&store, &key_a, PEER_A, DEV_A, None, now);
     enroll(&store, &key_b, PEER_B, DEV_B, None, now);
     store
-        .publish_event(sample_localized_event("evt-owner-1", now), now)
+        .publish_event_atomic_for_identity(PEER_A, sample_localized_event("evt-owner-1", now), now)
         .unwrap();
 
     // Cross-peer overwrite attempt must be rejected with 403 device_identity_mismatch
@@ -269,19 +269,14 @@ async fn ws_broadcast_localizes_per_connection_simultaneously() {
     let now = OffsetDateTime::now_utc();
     let key_a = TestKey::generate();
     let key_b = TestKey::generate();
+    // Enroll two devices for the same owner identity with different display locales (#422).
     enroll(&store, &key_a, PEER_A, DEV_A, Some("zh-Hant"), now);
-    enroll(&store, &key_b, PEER_B, DEV_B, Some("en"), now);
+    enroll(&store, &key_b, PEER_A, DEV_B, Some("en"), now);
 
-    // Route peer based on ?locale query param for this test server
+    // Route both connections as PEER_A (per-connection ?locale overrides display rendering).
     let router = build_router(store.clone()).layer(axum::middleware::from_fn(
         |mut req: Request<Body>, next: axum::middleware::Next| async move {
-            let is_en = req
-                .uri()
-                .query()
-                .map(|q| q.contains("locale=en"))
-                .unwrap_or(false);
-            let peer = if is_en { PEER_B } else { PEER_A };
-            req.extensions_mut().insert(PeerIdentity::new(peer, None));
+            req.extensions_mut().insert(PeerIdentity::new(PEER_A, None));
             next.run(req).await
         },
     ));
@@ -299,9 +294,9 @@ async fn ws_broadcast_localizes_per_connection_simultaneously() {
         .await
         .unwrap();
 
-    // Publish a single event while both clients are connected
+    // Publish a single event for PEER_A while both clients are connected.
     store
-        .publish_event(sample_localized_event("evt-ws-both", now), now)
+        .publish_event_atomic_for_identity(PEER_A, sample_localized_event("evt-ws-both", now), now)
         .unwrap();
 
     let zh_msg = match ws_zh.next().await.unwrap().unwrap() {
