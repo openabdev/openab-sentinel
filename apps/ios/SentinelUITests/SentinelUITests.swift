@@ -33,9 +33,9 @@ final class SentinelUITests: XCTestCase {
         unlockButton.tap()
 
         // Wait briefly for either fallback navigation or system biometric prompt.
-        let cardsNav = app.staticTexts["Gate 卡片"].firstMatch
+        let cardsShell = app.buttons["drawerMenuButton"].firstMatch
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        let unlocked = cardsNav.waitForExistence(timeout: 4)
+        let unlocked = cardsShell.waitForExistence(timeout: 4)
         let appStillAlive = app.state == .runningForeground || app.state == .runningBackground
 
         if !unlocked {
@@ -43,7 +43,8 @@ final class SentinelUITests: XCTestCase {
             let hasSystemAlert = springboard.alerts.firstMatch.exists || springboard.buttons["Cancel"].exists || springboard.buttons["取消"].exists
             XCTAssertTrue(appStillAlive || hasSystemAlert, "App must remain alive when biometric prompt is shown")
         } else {
-            XCTAssertTrue(cardsNav.exists, "Main Gate cards screen should be visible after fallback unlock")
+            XCTAssertTrue(cardsShell.exists, "Main Gate cards screen should be visible after fallback unlock")
+            XCTAssertTrue(app.staticTexts["Sentinel"].firstMatch.exists, "Header should display 'Sentinel' after #417")
             XCTAssertFalse(app.tabBars.firstMatch.exists, "Bottom TabView should be removed")
             XCTAssertTrue(app.buttons["drawerMenuButton"].exists, "Hamburger menu button should be visible")
             XCTAssertFalse(app.buttons["simulateEventButton"].exists, "Simulate button must NOT be on card nav bar")
@@ -60,8 +61,8 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(unlockButton.waitForExistence(timeout: 10), "Login unlock button should be visible")
         unlockButton.tap()
 
-        let cardsNav = app.staticTexts["Gate 卡片"].firstMatch
-        guard cardsNav.waitForExistence(timeout: 6) else {
+        let cardsShell = app.buttons["drawerMenuButton"].firstMatch
+        guard cardsShell.waitForExistence(timeout: 6) else {
             // Real biometric prompt on enrolled device requires physical owner interaction (Face ID / Touch ID).
             let appAlive = app.state == .runningForeground || app.state == .runningBackground
             XCTAssertTrue(appAlive, "App must not crash when biometric prompt blocks login on enrolled device")
@@ -165,8 +166,8 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(unlockButton.waitForExistence(timeout: 10), "Login unlock button should be visible")
         unlockButton.tap()
 
-        let cardsNav = app.staticTexts["Gate 卡片"].firstMatch
-        guard cardsNav.waitForExistence(timeout: 6) else {
+        let cardsShell = app.buttons["drawerMenuButton"].firstMatch
+        guard cardsShell.waitForExistence(timeout: 6) else {
             throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
         }
 
@@ -222,8 +223,8 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(unlockButton.waitForExistence(timeout: 10), "Login unlock button should be visible")
         unlockButton.tap()
 
-        let cardsNav = app.staticTexts["Gate 卡片"].firstMatch
-        guard cardsNav.waitForExistence(timeout: 6) else {
+        let cardsShell = app.buttons["drawerMenuButton"].firstMatch
+        guard cardsShell.waitForExistence(timeout: 6) else {
             throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
         }
 
@@ -283,8 +284,8 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(unlockButton.waitForExistence(timeout: 10), "Login unlock button should be visible")
         unlockButton.tap()
 
-        let cardsNav = app.staticTexts["Gate 卡片"].firstMatch
-        guard cardsNav.waitForExistence(timeout: 6) else {
+        let cardsShell = app.buttons["drawerMenuButton"].firstMatch
+        guard cardsShell.waitForExistence(timeout: 6) else {
             throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
         }
 
@@ -367,8 +368,8 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(unlockButton.waitForExistence(timeout: 10), "Login unlock button should be visible")
         unlockButton.tap()
 
-        let cardsNav = app.staticTexts["Gate 卡片"].firstMatch
-        guard cardsNav.waitForExistence(timeout: 6) else {
+        let cardsShell = app.buttons["drawerMenuButton"].firstMatch
+        guard cardsShell.waitForExistence(timeout: 6) else {
             throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
         }
 
@@ -402,7 +403,7 @@ final class SentinelUITests: XCTestCase {
         let unlockButton2 = app.buttons["使用 Face ID 解鎖（REAL）"]
         XCTAssertTrue(unlockButton2.waitForExistence(timeout: 10))
         unlockButton2.tap()
-        guard app.staticTexts["Gate 卡片"].firstMatch.waitForExistence(timeout: 6) else {
+        guard app.buttons["drawerMenuButton"].firstMatch.waitForExistence(timeout: 6) else {
             throw XCTSkip("Device has enrolled biometrics requiring physical interaction after relaunch.")
         }
 
@@ -430,7 +431,7 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(unlockButton.waitForExistence(timeout: 10))
         unlockButton.tap()
 
-        guard app.staticTexts["Gate 卡片"].firstMatch.waitForExistence(timeout: 6) else {
+        guard app.buttons["drawerMenuButton"].firstMatch.waitForExistence(timeout: 6) else {
             throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
         }
 
@@ -460,7 +461,7 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(pairingMsg.waitForExistence(timeout: 5), "Settings @State pairingMessage must persist when returning from History")
 
         openDrawerAndSelect("drawerItem_cards")
-        XCTAssertTrue(app.staticTexts["Gate 卡片"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 5), "Cards WKWebView should be visible after switching back from Settings")
         XCTAssertEqual(menuQuery.count, 1, "Cards screen must still expose exactly 1 drawerMenuButton")
     }
 
@@ -474,7 +475,7 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(unlockButton.waitForExistence(timeout: 10))
         unlockButton.tap()
 
-        guard app.staticTexts["Gate 卡片"].firstMatch.waitForExistence(timeout: 6) else {
+        guard app.buttons["drawerMenuButton"].firstMatch.waitForExistence(timeout: 6) else {
             throw XCTSkip("Device has enrolled biometrics requiring physical interaction to unlock.")
         }
 
@@ -514,7 +515,7 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["設定"].firstMatch.waitForExistence(timeout: 5))
 
         openDrawerAndSelect("drawerItem_cards")
-        XCTAssertTrue(app.staticTexts["Gate 卡片"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 5), "Cards WKWebView should be visible after switching back from Settings")
 
         // Ephemeral DOM text is only preserved if WKWebView stayed mounted without reloading/re-rendering.
         XCTAssertTrue(redTitle.exists, "Red locked card should remain on top after switching destinations")
