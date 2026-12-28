@@ -1,0 +1,1164 @@
+import XCTest
+@testable import Sentinel
+
+private final class SyncRecordingWebSocketHandle: EventFeedWebSocketHandle {
+    var resumed = false
+    var cancelled = false
+    var sentStrings: [String] = []
+    var pendingReceive: ((Result<URLSessionWebSocketTask.Message, Error>) -> Void)?
+
+    func resume() { resumed = true }
+
+    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping (Error?) -> Void) {
+        if case .string(let text) = message {
+            sentStrings.append(text)
+        }
+        completionHandler(nil)
+    }
+
+    func sendPing(pongReceiveHandler: @escaping (Error?) -> Void) {
+        pongReceiveHandler(nil)
+    }
+
+    func receive(completionHandler: @escaping (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {
+        pendingReceive = completionHandler
+    }
+
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        cancelled = true
+    }
+}
+
+private final class SyncRecordingTransport: EventFeedTransport {
+    struct OpenedSocket {
+        let request: URLRequest
+        let listener: EventFeedSocketListener
+        let handle: SyncRecordingWebSocketHandle
+    }
+
+    private(set) var opened: [OpenedSocket] = []
+
+    func openWebSocket(
+        request: URLRequest,
+        listener: EventFeedSocketListener
+    ) -> EventFeedWebSocketHandle {
+        let handle = SyncRecordingWebSocketHandle()
+        opened.append(OpenedSocket(request: request, listener: listener, handle: handle))
+        return handle
+    }
+}
+
+private final class SyncStubGateClient: GateDiscoveryAndDecisionClientProtocol {
+    var snapshotResponse = EventsSnapshot(events: [], latestCursor: nil, instanceId: nil)
+    private(set) var fetchCount = 0
+
+    func discoverGate(endpointRaw: String) async throws -> WellKnownConfig {
+        WellKnownConfig(
+            protocolVersion: "1",
+            rpId: "gate.example.com",
+            rpName: "Sentinel Test",
+            serverPublicKeyB64: nil,
+            supportedModes: ["apns", "websocket"],
+            defaultTheme: "style-b",
+            authExtensions: []
+        )
+    }
+
+    func fetchPendingEvents(endpointRaw: String, bearerToken: String?, locale: String? = nil) async throws -> [GateEvent] {
+        fetchCount += 1
+        return snapshotResponse.events
+    }
+
+    func fetchPendingEventsSnapshot(endpointRaw: String, bearerToken: String?, locale: String? = nil) async throws -> EventsSnapshot {
+        fetchCount += 1
+        return snapshotResponse
+    }
+
+    func submitDecision(_ request: SignedDecisionRequest, endpointRaw: String) async throws -> DecisionOutcomeResponse {
+        DecisionOutcomeResponse(
+            decisionId: request.decisionId,
+            eventId: request.eventId,
+            decision: request.decision,
+            status: request.decision == .approve ? .approved : .denied,
+            idempotentReplay: false,
+            ownerPresenceVerified: request.ownerPresenceVerified,
+            resolvedAt: "2026-12-28T00:00:00Z"
+        )
+    }
+}
+
+private final class SyncInMemoryPasskeySessionStore: PasskeySessionStoring {
+    var storedSession: PasskeySession?
+    var storedCredentialId: String?
+    func saveSession(_ session: PasskeySession) throws { storedSession = session }
+    func loadSession() -> PasskeySession? { storedSession }
+    func clearSession() { storedSession = nil }
+    func saveCredentialId(_ credentialId: String) throws { storedCredentialId = credentialId }
+    func loadCredentialId() -> String? { storedCredentialId }
+    func clearCredentialId() { storedCredentialId = nil }
+}
+
+private final class SyncStubKeyStore: DeviceKeyStoring {
+    let keyInfo = DeviceKeyInfo(
+        keyID: "key-sync-01",
+        publicKeyX963Base64: "BAECAwQ=",
+        keySource: .simulatorSoftwareKey
+    )
+    func peekExistingKeyInfo() -> DeviceKeyInfo? { keyInfo }
+    func loadExistingKeyInfo() throws -> DeviceKeyInfo { keyInfo }
+    func enrollNewKey() throws -> DeviceKeyInfo { keyInfo }
+    func sign(preimage: Data) throws -> Data { Data([0x30, 0x06]) }
+    func deleteKey() throws {}
+}
+
+final class SyncProtocolTests: XCTestCase {
+    private let endpoint = "https://gate.example.com"
+    private let now = Date(timeIntervalSince1970: 1_750_000_000)
+
+    private func makeEvent(
+        id: String,
+        cursor: Int64 = 1,
+        status: EventStatus = .pending,
+        title: String = "Test Action",
+        source: EventSource = .live,
+        expiryOffset: TimeInterval = 300
+    ) -> GateEvent {
+        GateEvent(
+            id: id,
+            cursor: cursor,
+            caller: "agent-a",
+            target: "svc-b",
+            action: "exec",
+            title: title,
+            reason: "reason",
+            bodyRef: nil,
+            scan: GateEvent.ScanSummary(),
+            risk: .none,
+            expiry: now.addingTimeInterval(expiryOffset),
+            status: status,
+            source: source
+        )
+    }
+
+    private func makeEventJSON(
+        id: String,
+        seq: UInt64,
+        status: String = "pending"
+    ) -> String {
+        let expiry = "2099-01-01T00:00:00Z"
+        return """
+        {"id":"\(id)","cursor":\(seq),"caller":"agent-a","target":"svc-b","action":"exec","title":"Action \(id)","reason":"reason","body_ref":null,"scan":{"hits":{},"escalated":false},"risk":"none","expiry":"\(expiry)","status":"\(status)"}
+        """
+    }
+
+    func testClientSyncMessageHelloAndAckEncodingMatchesPR426WireContract() throws {
+        let encoder = JSONEncoder()
+
+        let helloInitial = try encoder.encode(ClientSyncMessage.hello(epoch: nil, lastSeenSeq: 0))
+        let helloInitialObj = try JSONSerialization.jsonObject(with: helloInitial) as? [String: Any]
+        XCTAssertEqual(helloInitialObj?["type"] as? String, "hello")
+        XCTAssertTrue(helloInitialObj?["epoch"] is NSNull)
+        XCTAssertEqual(helloInitialObj?["last_seen_seq"] as? UInt64, 0)
+
+        let helloResume = try encoder.encode(ClientSyncMessage.hello(epoch: "ep-1", lastSeenSeq: 42))
+        let helloResumeObj = try JSONSerialization.jsonObject(with: helloResume) as? [String: Any]
+        XCTAssertEqual(helloResumeObj?["type"] as? String, "hello")
+        XCTAssertEqual(helloResumeObj?["epoch"] as? String, "ep-1")
+        XCTAssertEqual(helloResumeObj?["last_seen_seq"] as? UInt64, 42)
+
+        let ackData = try encoder.encode(ClientSyncMessage.ack(seq: 42))
+        let ackObj = try JSONSerialization.jsonObject(with: ackData) as? [String: Any]
+        XCTAssertEqual(ackObj?["type"] as? String, "ack")
+        XCTAssertEqual(ackObj?["seq"] as? UInt64, 42)
+    }
+
+    func testServerSyncMessageDecodingMatchesPR426WireContract() throws {
+        let decoder = GateDiscoveryAndDecisionClient.makeDecoder()
+        let evJson = makeEventJSON(id: "evt-1", seq: 10, status: "pending")
+
+        let snapshotJson = """
+        {"type":"snapshot","epoch":"ep-abc","snapshot_seq":10,"oldest_retained_seq":1,"reason":"initial","pending":[\(evJson)]}
+        """
+        let snapshotMsg = try decoder.decode(ServerSyncMessage.self, from: Data(snapshotJson.utf8))
+        guard case .snapshot(let snap) = snapshotMsg else {
+            return XCTFail("Expected snapshot")
+        }
+        XCTAssertEqual(snap.epoch, "ep-abc")
+        XCTAssertEqual(snap.snapshotSeq, 10)
+        XCTAssertEqual(snap.oldestRetainedSeq, 1)
+        XCTAssertEqual(snap.reason, .initial)
+        XCTAssertEqual(snap.pending.map(\.id), ["evt-1"])
+
+        let eventJson = """
+        {"type":"event","epoch":"ep-abc","seq":11,"event_id":"evt-1","kind":"transition","payload":\(makeEventJSON(id: "evt-1", seq: 11, status: "approved"))}
+        """
+        let eventMsg = try decoder.decode(ServerSyncMessage.self, from: Data(eventJson.utf8))
+        guard case .event(let env) = eventMsg else {
+            return XCTFail("Expected event")
+        }
+        XCTAssertEqual(env.epoch, "ep-abc")
+        XCTAssertEqual(env.seq, 11)
+        XCTAssertEqual(env.eventId, "evt-1")
+        XCTAssertEqual(env.kind, .transition)
+        XCTAssertEqual(env.payload.status, .approved)
+
+        let replayJson = """
+        {"type":"replay_complete","epoch":"ep-abc","latest_seq":11}
+        """
+        let replayMsg = try decoder.decode(ServerSyncMessage.self, from: Data(replayJson.utf8))
+        XCTAssertEqual(replayMsg, .replayComplete(epoch: "ep-abc", latestSeq: 11))
+
+        let gapJson = """
+        {"type":"gap","epoch":"ep-abc","expected_seq":12,"received_seq":15}
+        """
+        let gapMsg = try decoder.decode(ServerSyncMessage.self, from: Data(gapJson.utf8))
+        XCTAssertEqual(gapMsg, .gap(epoch: "ep-abc", expectedSeq: 12, receivedSeq: 15))
+    }
+
+    func testWebSocketOpenSendsHelloHandshakeOnSyncProtocol() throws {
+        let transport = SyncRecordingTransport()
+        var scheduledWorks: [() -> Void] = []
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: endpoint,
+            useSyncProtocol: true,
+            initialSyncEpoch: "ep-42",
+            initialLastSeenSeq: 7,
+            pingInterval: 0,
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            scheduleWork: { _, work in
+                scheduledWorks.append(work)
+                return DispatchWorkItem {}
+            }
+        )
+
+        socket.connect()
+        XCTAssertEqual(transport.opened.count, 1)
+        let components = URLComponents(url: transport.opened[0].request.url!, resolvingAgainstBaseURL: false)
+        XCTAssertEqual(components?.path, "/api/v1/events/stream")
+        XCTAssertEqual(components?.queryItems?.first(where: { $0.name == "protocol" })?.value, "sync")
+        XCTAssertNil(components?.queryItems?.first(where: { $0.name == "since" }))
+
+        transport.opened[0].listener.onOpen(nil)
+        XCTAssertEqual(transport.opened[0].handle.sentStrings.count, 1)
+        let helloObj = try JSONSerialization.jsonObject(
+            with: Data(transport.opened[0].handle.sentStrings[0].utf8)
+        ) as? [String: Any]
+        XCTAssertEqual(helloObj?["type"] as? String, "hello")
+        XCTAssertEqual(helloObj?["epoch"] as? String, "ep-42")
+        XCTAssertEqual(helloObj?["last_seen_seq"] as? UInt64, 7)
+
+        // Forced snapshot reconnect schedules backoff and sends Hello { epoch: null, last_seen_seq: 0 }
+        socket.requestSyncResync(forceSnapshot: true)
+        XCTAssertEqual(transport.opened.count, 1, "Must not reconnect synchronously at 0ms")
+        XCTAssertEqual(scheduledWorks.count, 1)
+        scheduledWorks.removeFirst()()
+        XCTAssertEqual(transport.opened.count, 2)
+        transport.opened[1].listener.onOpen(nil)
+        let forcedObj = try JSONSerialization.jsonObject(
+            with: Data(transport.opened[1].handle.sentStrings[0].utf8)
+        ) as? [String: Any]
+        XCTAssertEqual(forcedObj?["type"] as? String, "hello")
+        XCTAssertTrue(forcedObj?["epoch"] is NSNull)
+        XCTAssertEqual(forcedObj?["last_seen_seq"] as? UInt64, 0)
+
+        socket.disconnect()
+    }
+
+    func testAtomicSnapshotReplaceClearsStalePendingAndPreservesLocalSimulated() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1)
+
+        // Seed stale live event and a local simulated event
+        feed.mergeEventsIfActive(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            incoming: [
+                makeEvent(id: "stale-live", cursor: 3, source: .live),
+                makeEvent(id: "sim-1", cursor: 0, source: .localSimulated),
+            ],
+            now: now
+        )
+        XCTAssertEqual(Set(feed.currentEvents.map(\.id)), Set(["stale-live", "sim-1"]))
+
+        var acked: [UInt64] = []
+        var persisted: [(String, UInt64)] = []
+        let snapshot = SyncSnapshot(
+            epoch: "ep-1",
+            snapshotSeq: 10,
+            oldestRetainedSeq: 1,
+            reason: .initial,
+            pending: [makeEvent(id: "fresh-live", cursor: 10, source: .live)]
+        )
+        let result = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: snapshot,
+            now: now,
+            onCursorPersisted: { ep, seq in persisted.append((ep, seq)) },
+            onAck: { acked.append($0) }
+        )
+
+        XCTAssertEqual(result, .snapshotApplied(epoch: "ep-1", snapshotSeq: 10))
+        XCTAssertEqual(Set(feed.currentEvents.map(\.id)), Set(["fresh-live", "sim-1"]))
+        XCTAssertEqual(feed.syncEpoch, "ep-1")
+        XCTAssertEqual(feed.lastSeenSeq, 10)
+        XCTAssertEqual(acked, [10])
+        XCTAssertEqual(persisted.first?.0, "ep-1")
+        XCTAssertEqual(persisted.first?.1, 10)
+    }
+
+    func testDuplicateEventIgnoredIdempotently() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-1", initialLastSeenSeq: 10)
+
+        var acked: [UInt64] = []
+        let dup = SyncEventEnvelope(
+            epoch: "ep-1",
+            seq: 10,
+            eventId: "evt-dup",
+            kind: .created,
+            payload: makeEvent(id: "evt-dup", cursor: 10, status: .pending)
+        )
+        let result = feed.applySyncEvent(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            envelope: dup,
+            now: now,
+            onAck: { acked.append($0) }
+        )
+        XCTAssertEqual(result, .duplicateIgnored(seq: 10))
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+        XCTAssertEqual(feed.lastSeenSeq, 10)
+        XCTAssertTrue(acked.isEmpty)
+    }
+
+    func testTerminalEventForUnseenIdIsCleanNoOpAndAdvancesSeq() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-1", initialLastSeenSeq: 10)
+
+        var acked: [UInt64] = []
+        let env = SyncEventEnvelope(
+            epoch: "ep-1",
+            seq: 11,
+            eventId: "never-seen",
+            kind: .transition,
+            payload: makeEvent(id: "never-seen", cursor: 11, status: .approved)
+        )
+        let result = feed.applySyncEvent(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            envelope: env,
+            now: now,
+            onAck: { acked.append($0) }
+        )
+        XCTAssertEqual(result, .eventApplied(seq: 11, eventId: "never-seen", status: .approved))
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+        XCTAssertEqual(feed.lastSeenSeq, 11)
+        XCTAssertEqual(acked, [11])
+    }
+
+    func testSequenceGapTriggersResyncAndNeverSilentlySkips() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-1", initialLastSeenSeq: 10)
+
+        var acked: [UInt64] = []
+        let gapEnv = SyncEventEnvelope(
+            epoch: "ep-1",
+            seq: 13,
+            eventId: "evt-13",
+            kind: .created,
+            payload: makeEvent(id: "evt-13", cursor: 13, status: .pending)
+        )
+        let result = feed.applySyncEvent(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            envelope: gapEnv,
+            now: now,
+            onAck: { acked.append($0) }
+        )
+        XCTAssertEqual(
+            result,
+            .resyncRequired(reason: .sequenceGap(expected: 11, received: 13), forceSnapshot: false)
+        )
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+        XCTAssertEqual(feed.lastSeenSeq, 10)
+        XCTAssertTrue(acked.isEmpty)
+    }
+
+    func testEpochMismatchTriggersForcedSnapshotResync() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-old", initialLastSeenSeq: 10)
+
+        let env = SyncEventEnvelope(
+            epoch: "ep-new",
+            seq: 11,
+            eventId: "evt-11",
+            kind: .created,
+            payload: makeEvent(id: "evt-11", cursor: 11, status: .pending)
+        )
+        let result = feed.applySyncEvent(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            envelope: env,
+            now: now
+        )
+        XCTAssertEqual(
+            result,
+            .resyncRequired(reason: .epochMismatch(expected: "ep-old", received: "ep-new"), forceSnapshot: true)
+        )
+        XCTAssertEqual(feed.lastSeenSeq, 10)
+        XCTAssertEqual(feed.syncEpoch, "ep-old")
+    }
+
+    func testGapFrameTriggersForcedSnapshotResync() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-1", initialLastSeenSeq: 10)
+
+        let result = feed.applySyncMessage(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            message: .gap(epoch: "ep-1", expectedSeq: 11, receivedSeq: 15),
+            now: now
+        )
+        XCTAssertEqual(
+            result,
+            .resyncRequired(reason: .serverGap(epoch: "ep-1", expected: 11, received: 15), forceSnapshot: true)
+        )
+    }
+
+    func testStateMachineSnapshotNThenTransitionNPlus1RemovesCard() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1)
+
+        // Snapshot at seq N = 42 with pending card evt-420
+        let snapResult = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-420",
+                snapshotSeq: 42,
+                oldestRetainedSeq: 1,
+                reason: .initial,
+                pending: [makeEvent(id: "evt-420", cursor: 42, status: .pending)]
+            ),
+            now: now
+        )
+        XCTAssertEqual(snapResult, .snapshotApplied(epoch: "ep-420", snapshotSeq: 42))
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-420"])
+
+        // Transition arrives at seq N + 1 = 43 -> card removed cleanly
+        let evResult = feed.applySyncEvent(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            envelope: SyncEventEnvelope(
+                epoch: "ep-420",
+                seq: 43,
+                eventId: "evt-420",
+                kind: .transition,
+                payload: makeEvent(id: "evt-420", cursor: 43, status: .approved)
+            ),
+            now: now
+        )
+        XCTAssertEqual(evResult, .eventApplied(seq: 43, eventId: "evt-420", status: .approved))
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+        XCTAssertEqual(feed.lastSeenSeq, 43)
+    }
+
+    func testRestSyncHeaderParsing() {
+        XCTAssertEqual(GateDiscoveryAndDecisionClient.parseSyncEpochHeader("  ep-123  "), "ep-123")
+        XCTAssertNil(GateDiscoveryAndDecisionClient.parseSyncEpochHeader("   "))
+        XCTAssertNil(GateDiscoveryAndDecisionClient.parseSyncEpochHeader(nil))
+
+        XCTAssertEqual(GateDiscoveryAndDecisionClient.parseSyncSeqHeader("42"), 42)
+        XCTAssertEqual(GateDiscoveryAndDecisionClient.parseSyncSeqHeader("0"), 0)
+        XCTAssertNil(GateDiscoveryAndDecisionClient.parseSyncSeqHeader("-1"))
+        XCTAssertNil(GateDiscoveryAndDecisionClient.parseSyncSeqHeader("abc"))
+
+        XCTAssertEqual(GateDiscoveryAndDecisionClient.parseOldestRetainedSeqHeader("7"), 7)
+        XCTAssertNil(GateDiscoveryAndDecisionClient.parseOldestRetainedSeqHeader(""))
+    }
+
+    // MARK: - Round 2 Blocker Regression Tests
+
+    /// Item 1 (B4-F1 + B11-F3): Resurrection guard aligned with Android.
+    func testResurrectionGuardSuppressesLocallyDecidedAndExpiredCards() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1)
+
+        // Establish epoch via snapshot containing evt-decided and evt-expired
+        let snap1 = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-1",
+                snapshotSeq: 10,
+                oldestRetainedSeq: 1,
+                reason: .initial,
+                pending: [
+                    makeEvent(id: "evt-decided", cursor: 9, status: .pending),
+                    makeEvent(id: "evt-expired", cursor: 10, status: .pending)
+                ]
+            ),
+            now: now
+        )
+        XCTAssertEqual(snap1, .snapshotApplied(epoch: "ep-1", snapshotSeq: 10))
+
+        // Locally decide evt-decided and locally expire evt-expired
+        feed.removeEvent(eventId: "evt-decided")
+        _ = feed.applySyncEvent(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            envelope: SyncEventEnvelope(
+                epoch: "ep-1",
+                seq: 11,
+                eventId: "evt-expired",
+                kind: .transition,
+                payload: makeEvent(id: "evt-expired", cursor: 11, status: .expired)
+            ),
+            now: now
+        )
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+
+        // Same-epoch pending Event must NOT resurrect locally decided or expired cards
+        let evDecided = feed.applySyncEvent(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            envelope: SyncEventEnvelope(
+                epoch: "ep-1",
+                seq: 12,
+                eventId: "evt-decided",
+                kind: .updated,
+                payload: makeEvent(id: "evt-decided", cursor: 12, status: .pending)
+            ),
+            now: now
+        )
+        XCTAssertEqual(evDecided, .eventApplied(seq: 12, eventId: "evt-decided", status: .pending))
+        XCTAssertTrue(feed.currentEvents.isEmpty, "Locally decided card must not resurrect on .pending event")
+
+        let evExpired = feed.applySyncEvent(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            envelope: SyncEventEnvelope(
+                epoch: "ep-1",
+                seq: 13,
+                eventId: "evt-expired",
+                kind: .updated,
+                payload: makeEvent(id: "evt-expired", cursor: 13, status: .pending)
+            ),
+            now: now
+        )
+        XCTAssertEqual(evExpired, .eventApplied(seq: 13, eventId: "evt-expired", status: .pending))
+        XCTAssertTrue(feed.currentEvents.isEmpty, "Locally expired card must not resurrect on .pending event")
+
+        // Same-epoch Snapshot at seq >= lastSeenSeq must also suppress decided and expired cards
+        let snap2 = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-1",
+                snapshotSeq: 14,
+                oldestRetainedSeq: 1,
+                reason: .requested,
+                pending: [
+                    makeEvent(id: "evt-decided", cursor: 12, status: .pending),
+                    makeEvent(id: "evt-expired", cursor: 13, status: .pending),
+                    makeEvent(id: "evt-fresh", cursor: 14, status: .pending)
+                ]
+            ),
+            now: now
+        )
+        XCTAssertEqual(snap2, .snapshotApplied(epoch: "ep-1", snapshotSeq: 14))
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-fresh"])
+    }
+
+    /// Item 2 (B10-F1): Sync mode rejects legacy GateEvent frames and legacy "resync" frames.
+    func testSyncModeRejectsLegacyGateEventAndResyncFrames() {
+        let transport = SyncRecordingTransport()
+        var legacyEvents: [GateEvent] = []
+        var syncMessages: [ServerSyncMessage] = []
+        var legacyResyncCount = 0
+        var warnings: [String] = []
+
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: endpoint,
+            useSyncProtocol: true,
+            onEvent: { legacyEvents.append($0) },
+            onEventWithGeneration: { evt, _ in legacyEvents.append(evt) },
+            onSyncMessage: { msg, _ in syncMessages.append(msg) },
+            onResyncRequested: { _ in legacyResyncCount += 1 },
+            onProtocolWarning: { warnings.append($0) }
+        )
+
+        socket.connect()
+        transport.opened[0].listener.onOpen(nil)
+
+        // Raw GateEvent without "type" must NOT fall through to legacy decoding
+        transport.opened[0].listener.onMessage(makeEventJSON(id: "evt-legacy", seq: 1, status: "pending"))
+        // Legacy {"type":"resync"} must NOT trigger legacy REST refresh
+        transport.opened[0].listener.onMessage(#"{"type":"resync"}"#)
+        // Unknown type must be rejected
+        transport.opened[0].listener.onMessage(#"{"type":"unknown_control","foo":"bar"}"#)
+
+        XCTAssertTrue(legacyEvents.isEmpty, "Sync mode must never fall through to legacy GateEvent")
+        XCTAssertTrue(syncMessages.isEmpty, "Non-sync frames must not dispatch to onSyncMessage")
+        XCTAssertEqual(legacyResyncCount, 0, "Sync mode must never trigger legacy REST resync")
+        XCTAssertEqual(warnings.count, 3, "Each rejected frame must emit a protocol warning")
+        socket.disconnect()
+    }
+
+    /// Item 3 (B11-F1): AppState surfaces sync resync reason and count in diagnostic state.
+    @MainActor
+    func testAppStateSurfacesResyncReasonInDiagnosticState() async {
+        let suiteName = "sentinel.sync.diag.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(endpoint, forKey: "sentinel.endpoint")
+        defaults.set("dev-diag-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-sync-01", forKey: "sentinel.paired_key_id")
+
+        let transport = SyncRecordingTransport()
+        let appState = AppState(
+            passkeySessionStore: SyncInMemoryPasskeySessionStore(),
+            keyStore: SyncStubKeyStore(),
+            gateClient: SyncStubGateClient(),
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+
+        appState.connectEventFeedIfNeeded()
+        transport.opened[0].listener.onOpen(nil)
+
+        // Establish epoch at seq 5
+        let snapJSON = #"{"type":"snapshot","epoch":"ep-diag","snapshot_seq":5,"oldest_retained_seq":1,"reason":"initial","pending":[]}"#
+        transport.opened[0].listener.onMessage(snapJSON)
+
+        // Feed a sequence gap (seq 9 instead of 6)
+        let gapEventJSON = #"{"type":"event","epoch":"ep-diag","seq":9,"event_id":"evt-9","kind":"created","payload":\#(makeEventJSON(id: "evt-9", seq: 9, status: "pending"))}"#
+        transport.opened[0].listener.onMessage(gapEventJSON)
+
+        for _ in 0..<40 {
+            if appState.syncResyncCount > 0 { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertEqual(appState.syncResyncCount, 1)
+        XCTAssertEqual(appState.lastSyncResync?.reason, .sequenceGap(expected: 6, received: 9))
+        XCTAssertEqual(appState.lastSyncResync?.forceSnapshot, false)
+        XCTAssertEqual(appState.lastSyncResync?.count, 1)
+        appState.disconnectEventFeed()
+    }
+
+    /// Item 4 (B11-F2): replay_complete with latest_seq > last_seen_seq triggers forced snapshot resync.
+    func testReplayCompleteWithLatestSeqGreaterThanLastSeenSeqTriggersResync() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-1", initialLastSeenSeq: 10)
+
+        let res = feed.applySyncReplayComplete(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            syncEpoch: "ep-1",
+            latestSeq: 15
+        )
+        XCTAssertEqual(res, .resyncRequired(reason: .sequenceGap(expected: 10, received: 15), forceSnapshot: true))
+        XCTAssertEqual(feed.lastSeenSeq, 10, "Must never silently fast-forward lastSeenSeq")
+        XCTAssertFalse(feed.syncCaughtUp)
+
+        // When latestSeq <= lastSeenSeq, replay_complete succeeds normally
+        let ok = feed.applySyncReplayComplete(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            syncEpoch: "ep-1",
+            latestSeq: 10
+        )
+        XCTAssertEqual(ok, .replayComplete(epoch: "ep-1", latestSeq: 10))
+        XCTAssertTrue(feed.syncCaughtUp)
+    }
+
+    /// Item 5a (B5-F2): Same-epoch snapshot regression (snapshot_seq < last_seen_seq) is rejected.
+    func testSameEpochSnapshotRegressionIsRejectedWithoutRewindingCursor() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1)
+
+        _ = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-1",
+                snapshotSeq: 20,
+                oldestRetainedSeq: 1,
+                reason: .initial,
+                pending: [makeEvent(id: "evt-20", cursor: 20, status: .pending)]
+            ),
+            now: now
+        )
+        XCTAssertEqual(feed.lastSeenSeq, 20)
+
+        var ackCalled = false
+        var persistCalled = false
+        let regressed = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-1",
+                snapshotSeq: 15,
+                oldestRetainedSeq: 1,
+                reason: .requested,
+                pending: []
+            ),
+            now: now,
+            onCursorPersisted: { _, _ in persistCalled = true },
+            onAck: { _ in ackCalled = true }
+        )
+        XCTAssertEqual(
+            regressed,
+            .resyncRequired(
+                reason: .snapshotRegression(epoch: "ep-1", currentSeq: 20, snapshotSeq: 15),
+                forceSnapshot: true
+            )
+        )
+        XCTAssertEqual(feed.lastSeenSeq, 20, "Must not rewind lastSeenSeq")
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-20"], "Must not clobber newer pending cards")
+        XCTAssertFalse(ackCalled)
+        XCTAssertFalse(persistCalled)
+    }
+
+    /// Item 5b (B10-F3): Only Snapshot may establish syncEpoch when syncEpoch == nil.
+    func testEventAndReplayCompleteCannotEstablishUnsetSyncEpoch() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1)
+        XCTAssertNil(feed.syncEpoch)
+
+        let evRes = feed.applySyncEvent(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            envelope: SyncEventEnvelope(
+                epoch: "ep-hijack",
+                seq: 1,
+                eventId: "evt-1",
+                kind: .created,
+                payload: makeEvent(id: "evt-1", cursor: 1, status: .pending)
+            ),
+            now: now
+        )
+        XCTAssertEqual(
+            evRes,
+            .resyncRequired(
+                reason: .unestablishedEpoch(frameType: "event", receivedEpoch: "ep-hijack"),
+                forceSnapshot: true
+            )
+        )
+        XCTAssertNil(feed.syncEpoch)
+        XCTAssertEqual(feed.lastSeenSeq, 0)
+
+        let rcRes = feed.applySyncReplayComplete(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            syncEpoch: "ep-hijack",
+            latestSeq: UInt64.max
+        )
+        XCTAssertEqual(
+            rcRes,
+            .resyncRequired(
+                reason: .unestablishedEpoch(frameType: "replay_complete", receivedEpoch: "ep-hijack"),
+                forceSnapshot: true
+            )
+        )
+        XCTAssertNil(feed.syncEpoch)
+        XCTAssertEqual(feed.lastSeenSeq, 0)
+    }
+
+    /// Item 6 (B5-F1): Epoch change clears expiredEventIds + retainedExpiredCards; same-epoch deduplicates.
+    func testEpochChangeClearsExpiredStateAndSameEpochSnapshotDeduplicatesOverlap() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1)
+
+        _ = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-old",
+                snapshotSeq: 5,
+                oldestRetainedSeq: 1,
+                reason: .initial,
+                pending: [makeEvent(id: "evt-exp", cursor: 5, status: .pending)]
+            ),
+            now: now
+        )
+        _ = feed.applySyncEvent(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            envelope: SyncEventEnvelope(
+                epoch: "ep-old",
+                seq: 6,
+                eventId: "evt-exp",
+                kind: .transition,
+                payload: makeEvent(id: "evt-exp", cursor: 6, status: .expired)
+            ),
+            now: now
+        )
+        XCTAssertTrue(feed.isKnownExpired(eventId: "evt-exp"))
+        XCTAssertEqual(feed.retainedExpiredCards.map(\.event.id), ["evt-exp"])
+
+        // Same-epoch snapshot containing evt-exp must not create overlap between currentEvents and retainedExpiredCards
+        _ = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-old",
+                snapshotSeq: 7,
+                oldestRetainedSeq: 1,
+                reason: .requested,
+                pending: [makeEvent(id: "evt-exp", cursor: 7, status: .pending)]
+            ),
+            now: now
+        )
+        let activeIds = Set(feed.currentEvents.map(\.id))
+        let retainedIds = Set(feed.retainedExpiredCards.map(\.event.id))
+        XCTAssertTrue(activeIds.isDisjoint(with: retainedIds))
+
+        // New-epoch snapshot MUST clear expiredEventIds and retainedExpiredCards together
+        _ = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-new",
+                snapshotSeq: 1,
+                oldestRetainedSeq: 1,
+                reason: .epochMismatch,
+                pending: [makeEvent(id: "evt-exp", cursor: 1, status: .pending)]
+            ),
+            now: now
+        )
+        XCTAssertFalse(feed.isKnownExpired(eventId: "evt-exp"))
+        XCTAssertTrue(feed.retainedExpiredCards.isEmpty)
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-exp"])
+    }
+
+    /// Item 7 (B11-F4): Envelope event_id != payload.id is rejected at ingress with forced resync.
+    func testEventEnvelopeAndPayloadIdMismatchRejectedWithResync() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1)
+
+        _ = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-1",
+                snapshotSeq: 10,
+                oldestRetainedSeq: 1,
+                reason: .initial,
+                pending: [makeEvent(id: "evt-A", cursor: 10, status: .pending)]
+            ),
+            now: now
+        )
+
+        var acked = false
+        let res = feed.applySyncEvent(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            envelope: SyncEventEnvelope(
+                epoch: "ep-1",
+                seq: 11,
+                eventId: "evt-A",
+                kind: .updated,
+                payload: makeEvent(id: "evt-B", cursor: 11, status: .pending)
+            ),
+            now: now,
+            onAck: { _ in acked = true }
+        )
+
+        XCTAssertEqual(
+            res,
+            .resyncRequired(
+                reason: .eventIdMismatch(envelopeId: "evt-A", payloadId: "evt-B", seq: 11),
+                forceSnapshot: true
+            )
+        )
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-A"], "Card A must not be deleted and Card B must not be inserted")
+        XCTAssertEqual(feed.lastSeenSeq, 10)
+        XCTAssertFalse(acked)
+    }
+
+    /// Item 8 (B10-F2): requestSyncResync uses exponential backoff, trips circuit breaker, and resets on progress.
+    func testRequestSyncResyncAppliesExponentialBackoffAndCircuitBreaker() {
+        let transport = SyncRecordingTransport()
+        var recordedDelays: [TimeInterval] = []
+        var scheduledWorks: [() -> Void] = []
+        var exhaustedCount = 0
+
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: endpoint,
+            useSyncProtocol: true,
+            initialSyncEpoch: "ep-1",
+            initialLastSeenSeq: 1,
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            maxSyncResyncAttempts: 3,
+            lowFrequencyRetryInterval: nil,
+            onReconnectExhausted: { exhaustedCount += 1 },
+            scheduleWork: { delay, work in
+                recordedDelays.append(delay)
+                scheduledWorks.append(work)
+                return DispatchWorkItem {}
+            }
+        )
+
+        socket.connect()
+        XCTAssertEqual(transport.opened.count, 1)
+
+        // 3 consecutive resyncs -> exponential backoff delays [1.0, 2.0, 4.0], never 0ms
+        for expectedOpens in 2...4 {
+            socket.requestSyncResync(forceSnapshot: true)
+            XCTAssertEqual(transport.opened.count, expectedOpens - 1, "Must wait for backoff timer")
+            scheduledWorks.removeFirst()()
+            XCTAssertEqual(transport.opened.count, expectedOpens)
+        }
+        XCTAssertEqual(recordedDelays, [1.0, 2.0, 4.0])
+        XCTAssertEqual(exhaustedCount, 0)
+
+        // 4th consecutive resync without progress trips circuit breaker
+        socket.requestSyncResync(forceSnapshot: true)
+        XCTAssertEqual(exhaustedCount, 1)
+        XCTAssertTrue(scheduledWorks.isEmpty, "Circuit breaker must not schedule rapid reconnect")
+
+        // Recording sync progress resets backoff counter
+        socket.recordSyncProgress()
+        XCTAssertEqual(socket.syncResyncAttempts, 0)
+        socket.requestSyncResync(forceSnapshot: false)
+        XCTAssertEqual(recordedDelays.last, 1.0)
+        socket.disconnect()
+    }
+
+    /// B5-F3 convergence: sync-active guards legacy REST reconcile, and disconnected REST consumes sync headers.
+    @MainActor
+    func testSyncActiveBlocksLegacyRestReconcileAndDisconnectedRestAdoptsSyncHeaders() async {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-sync", initialLastSeenSeq: 20)
+        let blocked = feed.reconcileSnapshotIfActive(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            isSyncActive: true,
+            snapshot: [makeEvent(id: "evt-stale", cursor: 5, status: .pending)],
+            now: now
+        )
+        XCTAssertFalse(blocked, "reconcileSnapshotIfActive must refuse writes when isSyncActive == true")
+
+        // AppState: when sync WS is connected, refreshPendingEvents skips REST fetch completely
+        let suiteName = "sentinel.sync.b5f3.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(endpoint, forKey: "sentinel.endpoint")
+        defaults.set("dev-b5f3", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-sync-01", forKey: "sentinel.paired_key_id")
+
+        let transport = SyncRecordingTransport()
+        let stubGate = SyncStubGateClient()
+        stubGate.snapshotResponse = EventsSnapshot(
+            events: [makeEvent(id: "evt-bg", cursor: 30, status: .pending, expiryOffset: 60 * 60 * 24 * 365 * 50)],
+            latestCursor: 30,
+            instanceId: "inst-1",
+            syncEpoch: "ep-rest",
+            syncSeq: 30,
+            oldestRetainedSeq: 1
+        )
+        let appState = AppState(
+            passkeySessionStore: SyncInMemoryPasskeySessionStore(),
+            keyStore: SyncStubKeyStore(),
+            gateClient: stubGate,
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+
+        // While WS is disconnected, REST refresh runs and adopts REST sync headers
+        let bgResult = await appState.refreshPendingEvents()
+        XCTAssertEqual(bgResult, .newData)
+        XCTAssertEqual(stubGate.fetchCount, 1)
+        XCTAssertEqual(appState.liveFeedState.syncEpoch, "ep-rest")
+        XCTAssertEqual(appState.liveFeedState.lastSeenSeq, 30)
+
+        // Once sync WS is connected, refreshPendingEvents skips REST to eliminate dual-writer race
+        appState.connectEventFeedIfNeeded()
+        transport.opened[0].listener.onOpen(nil)
+        for _ in 0..<20 {
+            if appState.wsConnected { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(appState.wsConnected)
+        let activeResult = await appState.refreshPendingEvents()
+        XCTAssertEqual(activeResult, .noData)
+        XCTAssertEqual(stubGate.fetchCount, 1, "Must not issue legacy REST reconcile while sync WS is connected")
+        appState.disconnectEventFeed()
+    }
+
+    /// #428 B4-F1 parity: unknown and superseded wire statuses decode fail-closed (never .pending).
+    func testUnknownAndSupersededEventStatusDecodeFailClosed() throws {
+        let decoder = GateDiscoveryAndDecisionClient.makeDecoder()
+        let unknownEvt = try decoder.decode(GateEvent.self, from: Data(makeEventJSON(id: "evt-u", seq: 1, status: "future_terminal").utf8))
+        XCTAssertEqual(unknownEvt.status, .unknown)
+        let supersededEvt = try decoder.decode(GateEvent.self, from: Data(makeEventJSON(id: "evt-s", seq: 2, status: "superseded").utf8))
+        XCTAssertEqual(supersededEvt.status, .superseded)
+
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1)
+        _ = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-1",
+                snapshotSeq: 10,
+                oldestRetainedSeq: 1,
+                reason: .initial,
+                pending: [makeEvent(id: "evt-u", cursor: 10, status: .pending)]
+            ),
+            now: now
+        )
+        let res = feed.applySyncEvent(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            envelope: SyncEventEnvelope(
+                epoch: "ep-1",
+                seq: 11,
+                eventId: "evt-u",
+                kind: .transition,
+                payload: unknownEvt
+            ),
+            now: now
+        )
+        XCTAssertEqual(res, .eventApplied(seq: 11, eventId: "evt-u", status: .unknown))
+        XCTAssertTrue(feed.currentEvents.isEmpty, "Unknown status must remove pending card fail-closed")
+    }
+
+    /// Item 9 (AC6 / B2): True #420 cold-start boundary / junction test.
+    /// Persists PersistedCursorState to UserDefaults via session 1 -> reconstructs a brand-new AppState
+    /// from disk -> verifies Hello carries persisted (epoch, seq=N) -> feeds N+1 transition -> asserts card removal + Ack(N+1).
+    @MainActor
+    func testColdStartIssue420BoundaryPersistedCursorReconstructsAppStateHelloAndRemovesCardOnNPlus1() async throws {
+        let suiteName = "sentinel.sync.issue420.junction.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(endpoint, forKey: "sentinel.endpoint")
+        defaults.set("dev-420", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-sync-01", forKey: "sentinel.paired_key_id")
+
+        // Session 1: receives Snapshot at seq N = 42 with pending card evt-420 -> persists (ep-420, 42) to UserDefaults
+        let transport1 = SyncRecordingTransport()
+        let appState1 = AppState(
+            passkeySessionStore: SyncInMemoryPasskeySessionStore(),
+            keyStore: SyncStubKeyStore(),
+            gateClient: SyncStubGateClient(),
+            userDefaults: defaults,
+            wsTransportFactory: { transport1 }
+        )
+        appState1.connectEventFeedIfNeeded()
+        transport1.opened[0].listener.onOpen(nil)
+        let snapJSON = #"{"type":"snapshot","epoch":"ep-420","snapshot_seq":42,"oldest_retained_seq":1,"reason":"initial","pending":[\#(makeEventJSON(id: "evt-420", seq: 42, status: "pending"))]}"#
+        transport1.opened[0].listener.onMessage(snapJSON)
+
+        for _ in 0..<40 {
+            if appState1.liveFeedState.lastSeenSeq == 42 && appState1.events.map(\.id) == ["evt-420"] {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(appState1.events.map(\.id), ["evt-420"])
+        XCTAssertEqual(appState1.liveFeedState.syncEpoch, "ep-420")
+        XCTAssertEqual(appState1.liveFeedState.lastSeenSeq, 42)
+        appState1.disconnectEventFeed()
+
+        // Verify PersistedCursorState was actually persisted to UserDefaults on disk
+        let persistedData = try XCTUnwrap(defaults.data(forKey: "sentinel.cursor_state"))
+        let persistedObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: persistedData) as? [String: Any])
+        XCTAssertEqual(persistedObj["sync_epoch"] as? String, "ep-420")
+        XCTAssertEqual(persistedObj["last_seen_seq"] as? UInt64, 42)
+
+        // Session 2 (cold launch): reconstruct brand-new AppState from the same UserDefaults
+        let transport2 = SyncRecordingTransport()
+        let appState2 = AppState(
+            passkeySessionStore: SyncInMemoryPasskeySessionStore(),
+            keyStore: SyncStubKeyStore(),
+            gateClient: SyncStubGateClient(),
+            userDefaults: defaults,
+            wsTransportFactory: { transport2 }
+        )
+        appState2.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport2.opened.count, 1)
+        transport2.opened[0].listener.onOpen(nil)
+
+        // Assert Hello carries persisted (epoch: "ep-420", last_seen_seq: 42)
+        XCTAssertEqual(transport2.opened[0].handle.sentStrings.count, 1)
+        let helloObj = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport2.opened[0].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(helloObj["type"] as? String, "hello")
+        XCTAssertEqual(helloObj["epoch"] as? String, "ep-420")
+        XCTAssertEqual(helloObj["last_seen_seq"] as? UInt64, 42)
+
+        // Seed visible pending card evt-420 at N=42 (e.g. restored/rendered before N+1 transition arrives)
+        let sameSeqSnap = #"{"type":"snapshot","epoch":"ep-420","snapshot_seq":42,"oldest_retained_seq":1,"reason":"requested","pending":[\#(makeEventJSON(id: "evt-420", seq: 42, status: "pending"))]}"#
+        transport2.opened[0].listener.onMessage(sameSeqSnap)
+        for _ in 0..<40 {
+            if appState2.events.map(\.id) == ["evt-420"] { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(appState2.events.map(\.id), ["evt-420"])
+
+        // Feed N+1 (seq 43) transition event -> assert card is removed and Ack(43) is sent
+        let transitionJSON = #"{"type":"event","epoch":"ep-420","seq":43,"event_id":"evt-420","kind":"transition","payload":\#(makeEventJSON(id: "evt-420", seq: 43, status: "approved"))}"#
+        transport2.opened[0].listener.onMessage(transitionJSON)
+
+        for _ in 0..<40 {
+            if appState2.events.isEmpty && appState2.liveFeedState.lastSeenSeq == 43 {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(appState2.events.isEmpty, "N+1 transition must remove pending card evt-420 after cold-start Hello handoff")
+        XCTAssertEqual(appState2.liveFeedState.lastSeenSeq, 43)
+
+        let ackFound = transport2.opened[0].handle.sentStrings.contains { text in
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { return false }
+            return (obj["type"] as? String) == "ack" && (obj["seq"] as? UInt64) == 43
+        }
+        XCTAssertTrue(ackFound, "Client must send Ack { seq: 43 } after applying N+1 transition")
+        appState2.disconnectEventFeed()
+    }
+}

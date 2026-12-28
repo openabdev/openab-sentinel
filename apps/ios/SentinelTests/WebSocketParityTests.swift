@@ -8,9 +8,17 @@ private final class FakeWebSocketHandle: EventFeedWebSocketHandle {
     var cancelled = false
     var cancelCloseCode: URLSessionWebSocketTask.CloseCode?
     var pingCount = 0
+    var sentStrings: [String] = []
     var pendingReceive: ((Result<URLSessionWebSocketTask.Message, Error>) -> Void)?
 
     func resume() { resumed = true }
+
+    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping (Error?) -> Void) {
+        if case .string(let text) = message {
+            sentStrings.append(text)
+        }
+        completionHandler(nil)
+    }
 
     func sendPing(pongReceiveHandler: @escaping (Error?) -> Void) {
         pingCount += 1
@@ -598,7 +606,7 @@ final class WebSocketParityTests: XCTestCase {
         let event = try decoder.decode(GateEvent.self, from: json)
         XCTAssertEqual(event.id, "evt-future")
         XCTAssertEqual(event.cursor, 77)
-        XCTAssertEqual(event.status, .pending)
+        XCTAssertEqual(event.status, .unknown)
         XCTAssertEqual(event.risk, .red)
     }
 
@@ -1462,7 +1470,11 @@ final class WebSocketParityTests: XCTestCase {
         }
         XCTAssertTrue(appState.wsConnected)
         XCTAssertFalse(appState.wsReconnectExhausted)
-        XCTAssertGreaterThanOrEqual(resyncCalls, 1, "Path-triggered recovery must run snapshot resync on open")
+        XCTAssertEqual(resyncCalls, 0, "Path-triggered recovery in sync mode uses Hello handshake rather than legacy REST resync")
+        XCTAssertTrue(
+            transport.opened[1].handle.sentStrings.contains(where: { $0.contains("\"type\":\"hello\"") }),
+            "Path-triggered recovery must send Hello handshake on open"
+        )
 
         // Background cancels the monitor cleanly
         appState.handleScenePhaseChanged(.background)
@@ -1886,7 +1898,11 @@ final class WebSocketParityTests: XCTestCase {
         XCTAssertTrue(appState.wsConnected)
         XCTAssertEqual(appState.connectionStatusPresentation.tone, .green)
         XCTAssertNil(appState.wsDisconnectDetail)
-        XCTAssertGreaterThanOrEqual(resyncCalls, 1, "Recovery after path loss must resync pending events")
+        XCTAssertEqual(resyncCalls, 0, "Recovery after path loss in sync mode uses Hello handshake rather than legacy REST resync")
+        XCTAssertTrue(
+            transport.opened[1].handle.sentStrings.contains(where: { $0.contains("\"type\":\"hello\"") }),
+            "Recovery after path loss must send Hello handshake on open"
+        )
 
         appState.disconnectEventFeed()
     }
@@ -2188,78 +2204,11 @@ final class WebSocketParityTests: XCTestCase {
         socket.disconnect()
     }
 
-    // MARK: - WS ?since= pending-cursor fix (#420 / #391 / #394 / #395)
-
-    func testEffectiveWsSinceCursorClampsBelowPendingEvents() {
-        // Exact #420 sequence: REST catch-up fetches pending card 42 and advances lastCursor to 42.
-        XCTAssertEqual(
-            AppState.effectiveWsSinceCursor(
-                lastCursor: 42,
-                pendingEvents: [makeEvent(id: "evt-42", cursor: 42, status: .pending)]
-            ),
-            41
-        )
-
-        // Multiple pending cards -> clamp below the lowest positive pending cursor.
-        XCTAssertEqual(
-            AppState.effectiveWsSinceCursor(
-                lastCursor: 60,
-                pendingEvents: [
-                    makeEvent(id: "evt-52", cursor: 52, status: .pending),
-                    makeEvent(id: "evt-45", cursor: 45, status: .pending),
-                    makeEvent(id: "evt-60", cursor: 60, status: .pending),
-                ]
-            ),
-            44
-        )
-
-        // Boundary: minPendingCursor == 1 -> since == 0.
-        XCTAssertEqual(
-            AppState.effectiveWsSinceCursor(
-                lastCursor: 1,
-                pendingEvents: [makeEvent(id: "evt-1", cursor: 1, status: .pending)]
-            ),
-            0
-        )
-
-        // Empty pending -> preserve lastCursor unchanged (#395 AC3).
-        XCTAssertEqual(
-            AppState.effectiveWsSinceCursor(lastCursor: 99, pendingEvents: []),
-            99
-        )
-
-        // Non-pending or zero-cursor entries do not pull since backward.
-        XCTAssertEqual(
-            AppState.effectiveWsSinceCursor(
-                lastCursor: 99,
-                pendingEvents: [
-                    makeEvent(id: "evt-10", cursor: 10, status: .approved),
-                    makeEvent(id: "evt-11", cursor: 11, status: .expired),
-                    makeEvent(id: "evt-zero", cursor: 0, status: .pending),
-                ]
-            ),
-            99
-        )
-
-        // If lastCursor is already below minPendingCursor - 1, keep lastCursor.
-        XCTAssertEqual(
-            AppState.effectiveWsSinceCursor(
-                lastCursor: 10,
-                pendingEvents: [makeEvent(id: "evt-42", cursor: 42, status: .pending)]
-            ),
-            10
-        )
-
-        // Negative lastCursor clamps to 0.
-        XCTAssertEqual(
-            AppState.effectiveWsSinceCursor(lastCursor: -5, pendingEvents: []),
-            0
-        )
-    }
+    // MARK: - WS ?protocol=sync replaces #421 interim ?since= workaround (#422)
 
     @MainActor
-    func testConnectEventFeedAfterRestCatchUpSendsCursorBelowPendingCard() async {
-        let suiteName = "sentinel.ws.since.pending.\(UUID().uuidString)"
+    func testConnectEventFeedUsesSyncProtocolInsteadOfSinceWorkaround() async {
+        let suiteName = "sentinel.ws.sync.protocol.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -2272,7 +2221,7 @@ final class WebSocketParityTests: XCTestCase {
         let passkeyStore = InMemoryPasskeySessionStore()
         passkeyStore.storedCredentialId = "cred-01"
         passkeyStore.storedSession = PasskeySession(
-            sessionToken: "sess_bearer_420",
+            sessionToken: "sess_bearer_422",
             expiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)),
             ttlSecs: 3600,
             deviceId: "dev-test-01",
@@ -2291,26 +2240,14 @@ final class WebSocketParityTests: XCTestCase {
             wsTransportFactory: { transport }
         )
 
-        // Step 1: Initial REST catch-up fetches pending card 42 and advances highestCursor to 42.
         await appState.refreshPendingEvents()
         XCTAssertEqual(appState.events.map(\.id), ["evt-42"])
 
-        // Step 2: Connecting EventFeedSocket must send ?since=41 (not 42).
         appState.connectEventFeedIfNeeded()
         XCTAssertEqual(transport.opened.count, 1)
         let components = URLComponents(url: transport.opened[0].request.url!, resolvingAgainstBaseURL: false)
-        let sinceValue = components?.queryItems?.first(where: { $0.name == "since" })?.value
-        XCTAssertEqual(sinceValue, "41")
-        XCTAssertEqual(appState.eventSocket?.lastCursor, 41)
-
-        // Step 3: Live terminal transition clears card 42 and un-clamps WS cursor to 43.
-        appState.mergeLiveEvents(
-            [makeEvent(id: "evt-42", cursor: 43, status: .approved)],
-            endpoint: sampleEndpoint,
-            epoch: appState.liveFeedState.activeEpoch
-        )
-        XCTAssertTrue(appState.events.isEmpty)
-        XCTAssertEqual(appState.eventSocket?.lastCursor, 43)
+        XCTAssertEqual(components?.queryItems?.first(where: { $0.name == "protocol" })?.value, "sync")
+        XCTAssertNil(components?.queryItems?.first(where: { $0.name == "since" }))
 
         appState.disconnectEventFeed()
     }
@@ -2621,8 +2558,32 @@ final class WebSocketParityTests: XCTestCase {
         XCTAssertEqual(transport.opened.count, 1)
         transport.opened[0].listener.onOpen(nil)
 
-        // Wait for async refreshPendingEvents() to populate pending card 42
-        for _ in 0..<20 {
+        // Server establishes sync snapshot at seq 42 with pending evt-green-1
+        let snapshotJSON = """
+        {
+          "type": "snapshot",
+          "epoch": "ep-apns-1",
+          "snapshot_seq": 42,
+          "oldest_retained_seq": 1,
+          "reason": "initial",
+          "pending": [{
+            "id": "evt-green-1",
+            "cursor": 42,
+            "caller": "agent-1",
+            "target": "repo/test",
+            "action": "read_file",
+            "title": "Read file",
+            "reason": "Autopilot green test",
+            "payload_ref": "sha256:abc",
+            "scan": { "hits": {}, "escalated": false },
+            "risk": "none",
+            "expiry": "2099-01-01T00:00:00Z",
+            "status": "pending"
+          }]
+        }
+        """
+        transport.opened[0].listener.onMessage(snapshotJSON)
+        for _ in 0..<40 {
             if appState.events.map(\.id) == ["evt-green-1"] {
                 break
             }
@@ -2635,119 +2596,40 @@ final class WebSocketParityTests: XCTestCase {
         appState.connectionMode = .apns
         XCTAssertNotNil(appState.eventSocket)
 
-        // Server Autopilot auto-approves evt-green-1 and broadcasts status="approved" with same cursor=42 and omitted payload
+        // Server Autopilot auto-approves evt-green-1 at seq 43 over the same foreground sync WS
         let autopilotApprovedJSON = """
         {
-          "id": "evt-green-1",
-          "cursor": 42,
-          "caller": "agent-1",
-          "target": "repo/test",
-          "action": "read_file",
-          "title": "Read file",
-          "reason": "Autopilot green test",
-          "payload_ref": "sha256:abc",
-          "scan": { "hits": {}, "escalated": false },
-          "risk": "none",
-          "expiry": "2099-01-01T00:00:00Z",
-          "status": "approved"
+          "type": "event",
+          "epoch": "ep-apns-1",
+          "seq": 43,
+          "event_id": "evt-green-1",
+          "kind": "transition",
+          "payload": {
+            "id": "evt-green-1",
+            "cursor": 43,
+            "caller": "agent-1",
+            "target": "repo/test",
+            "action": "read_file",
+            "title": "Read file",
+            "reason": "Autopilot green test",
+            "payload_ref": "sha256:abc",
+            "scan": { "hits": {}, "escalated": false },
+            "risk": "none",
+            "expiry": "2099-01-01T00:00:00Z",
+            "status": "approved"
+          }
         }
         """
         transport.opened.last!.listener.onMessage(autopilotApprovedJSON)
 
-        for _ in 0..<20 {
-            if appState.events.isEmpty {
+        for _ in 0..<40 {
+            if appState.events.isEmpty && appState.liveFeedState.lastSeenSeq == 43 {
                 break
             }
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
-        XCTAssertTrue(appState.events.isEmpty, "Autopilot Approved WS frame must remove pending card in default .apns mode")
-        appState.disconnectEventFeed()
-    }
-
-    func testEnsureCursorCoversPendingReconnectsOnlyWhenNeeded() {
-        let transport = FakeFeedTransport()
-        let socket = EventFeedSocket(
-            feedTransport: transport,
-            baseUrl: sampleEndpoint,
-            initialCursor: 42,
-            onEvent: { _ in },
-            onResyncRequested: { _ in }
-        )
-
-        socket.connect()
-        XCTAssertEqual(transport.opened.count, 1)
-        XCTAssertEqual(socket.lastOpenedSinceCursor, 42)
-        transport.opened[0].listener.onOpen(nil)
-
-        // Pending card 42 is NOT covered by ?since=42 (minPendingCursor 42 <= lastOpenedSinceCursor 42) -> must reconnect at ?since=41
-        let pending42 = [makeEvent(id: "evt-42", cursor: 42, status: .pending)]
-        let reconnected = socket.ensureCursorCoversPending(latestCursor: 42, pendingEvents: pending42)
-        XCTAssertTrue(reconnected)
-        XCTAssertEqual(transport.opened.count, 2)
-        XCTAssertEqual(socket.lastOpenedSinceCursor, 41)
-        XCTAssertEqual(socket.lastCursor, 41)
-        let components = URLComponents(url: transport.opened[1].request.url!, resolvingAgainstBaseURL: false)
-        XCTAssertEqual(components?.queryItems?.first(where: { $0.name == "since" })?.value, "41")
-
-        // Calling again with same pending card 42: already covered (lastOpenedSinceCursor 41 < 42) -> must NOT reconnect
-        let reconnectedAgain = socket.ensureCursorCoversPending(latestCursor: 42, pendingEvents: pending42)
-        XCTAssertFalse(reconnectedAgain)
-        XCTAssertEqual(transport.opened.count, 2)
-
-        // Calling with empty pending events -> updates cursor to 45 without reconnecting
-        let reconnectedEmpty = socket.ensureCursorCoversPending(latestCursor: 45, pendingEvents: [])
-        XCTAssertFalse(reconnectedEmpty)
-        XCTAssertEqual(transport.opened.count, 2)
-        XCTAssertEqual(socket.lastCursor, 45)
-
-        socket.disconnect()
-    }
-
-    @MainActor
-    func testRefreshPendingEventsReconnectsActiveSocketWhenOpenedAtOrAbovePendingCursor() async {
-        let suiteName = "sentinel.ws.cover.pending.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
-        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
-        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
-        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
-
-        let transport = FakeFeedTransport()
-        let stubGate = StubGateClient()
-        stubGate.pendingEvents = [makeEvent(id: "evt-42", cursor: 42, status: .pending)]
-
-        let appState = AppState(
-            passkeySessionStore: InMemoryPasskeySessionStore(),
-            keyStore: StubKeyStore(keyID: "key-test-01"),
-            gateClient: stubGate,
-            userDefaults: defaults,
-            wsTransportFactory: { transport }
-        )
-
-        // Seed persisted cursor 42 (e.g. cold start after background wake persisted lastCursor = 42, currentEvents is empty)
-        appState.liveFeedState.reset(endpoint: sampleEndpoint, epoch: appState.liveFeedState.activeEpoch, initialCursor: 42)
-
-        // Step 1: Foreground WS opens before REST snapshot returns -> opens with ?since=42
-        appState.connectEventFeedIfNeeded()
-        XCTAssertEqual(transport.opened.count, 1)
-        let firstSince = URLComponents(url: transport.opened[0].request.url!, resolvingAgainstBaseURL: false)?
-            .queryItems?.first(where: { $0.name == "since" })?.value
-        XCTAssertEqual(firstSince, "42")
-
-        // Step 2: REST snapshot returns pending card 42 -> must immediately reconnect active socket at ?since=41
-        await appState.refreshPendingEvents()
-        XCTAssertEqual(appState.events.map(\.id), ["evt-42"])
-        XCTAssertEqual(transport.opened.count, 2)
-        let secondSince = URLComponents(url: transport.opened[1].request.url!, resolvingAgainstBaseURL: false)?
-            .queryItems?.first(where: { $0.name == "since" })?.value
-        XCTAssertEqual(secondSince, "41")
-
-        // Step 3: Second REST snapshot with same card 42 -> already covered, no extra reconnect
-        await appState.refreshPendingEvents()
-        XCTAssertEqual(transport.opened.count, 2)
-
+        XCTAssertTrue(appState.events.isEmpty, "Autopilot Approved sync WS frame must remove pending card in default .apns mode")
+        XCTAssertEqual(appState.liveFeedState.lastSeenSeq, 43)
         appState.disconnectEventFeed()
     }
 }
