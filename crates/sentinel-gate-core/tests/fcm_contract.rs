@@ -471,7 +471,8 @@ async fn mock_fcm_404_unregistered_and_invalid_argument_invalidate_token_in_stor
     ])
     .await;
 
-    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let store =
+        GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, BOB]));
     let key = TestDeviceKey::generate();
     let now = OffsetDateTime::now_utc();
     enroll_device(&store, ALICE, DEVICE_ID, &key, Some(FCM_TOKEN_A), now);
@@ -565,7 +566,8 @@ async fn mock_fcm_500_retries_and_succeeds() {
 
 #[tokio::test]
 async fn http_patch_and_delete_fcm_routes_and_presence_suppression() {
-    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let store =
+        GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, BOB]));
     let key = TestDeviceKey::generate();
     let now = OffsetDateTime::now_utc();
     enroll_device(&store, ALICE, DEVICE_ID, &key, None, now);
@@ -727,7 +729,8 @@ async fn upstream_error_messages_and_unknown_codes_never_leak() {
     )])
     .await;
 
-    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let store =
+        GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, BOB]));
     let key = TestDeviceKey::generate();
     let now = OffsetDateTime::now_utc();
     enroll_device(&store, ALICE, DEVICE_ID, &key, Some(FCM_TOKEN_A), now);
@@ -765,7 +768,8 @@ async fn upstream_error_messages_and_unknown_codes_never_leak() {
 
 #[test]
 fn invalidate_fcm_token_does_not_clobber_rotated_token() {
-    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let store =
+        GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, BOB]));
     let key = TestDeviceKey::generate();
     let now = OffsetDateTime::now_utc();
     enroll_device(&store, ALICE, DEVICE_ID, &key, Some(FCM_TOKEN_A), now);
@@ -918,7 +922,8 @@ async fn fcm_dispatcher_always_sends_push_even_when_live_ws_session_exists() {
     let (priv_pem, _) = generate_test_rsa_keypair();
     let (base_url, state) = start_mock_fcm(vec![]).await;
 
-    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let store =
+        GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, BOB]));
     let key = TestDeviceKey::generate();
     let now = OffsetDateTime::now_utc();
     enroll_device(&store, ALICE, DEVICE_ID, &key, Some(FCM_TOKEN_A), now);
@@ -949,7 +954,8 @@ async fn tokenless_device_emits_skipped_no_token_fcm_audit_record() {
     let (priv_pem, _) = generate_test_rsa_keypair();
     let (base_url, state) = start_mock_fcm(vec![]).await;
 
-    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let store =
+        GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, BOB]));
     let key = TestDeviceKey::generate();
     let now = OffsetDateTime::now_utc();
     // Enrolled without an FCM token

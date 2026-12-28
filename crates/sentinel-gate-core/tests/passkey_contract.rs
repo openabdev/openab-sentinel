@@ -44,7 +44,7 @@ fn sign_der_b64(kp: &EcdsaKeyPair, msg: &[u8]) -> String {
 }
 
 fn make_store() -> GateStore {
-    GateStore::new(GateConfig::new(RP_ID, RP_NAME))
+    GateStore::new(GateConfig::new(RP_ID, RP_NAME).with_owner_identities([PEER_A, PEER_B]))
 }
 
 fn make_app(store: GateStore, peer: Option<&str>) -> Router {
@@ -773,7 +773,11 @@ async fn passkey_session_cannot_cross_device_or_sign_decision() {
 
 #[tokio::test]
 async fn require_passkey_session_disables_legacy_fallback() {
-    let store = GateStore::new(GateConfig::new(RP_ID, RP_NAME).with_require_passkey_session(true));
+    let store = GateStore::new(
+        GateConfig::new(RP_ID, RP_NAME)
+            .with_owner_identities([PEER_A, PEER_B])
+            .with_require_passkey_session(true),
+    );
     let _kp = enroll_device(&store, PEER_A, "dev_a", "key_a");
     let now = OffsetDateTime::now_utc();
 
@@ -785,7 +789,11 @@ async fn require_passkey_session_disables_legacy_fallback() {
 
 #[tokio::test]
 async fn require_passkey_session_rejects_multidevice_without_session() {
-    let store = GateStore::new(GateConfig::new(RP_ID, RP_NAME).with_require_passkey_session(true));
+    let store = GateStore::new(
+        GateConfig::new(RP_ID, RP_NAME)
+            .with_owner_identities([PEER_A, PEER_B])
+            .with_require_passkey_session(true),
+    );
     let _kp_a = enroll_device(&store, PEER_A, "dev_a", "key_a");
     let _kp_b = enroll_device(&store, PEER_A, "dev_b", "key_b");
     let now = OffsetDateTime::now_utc();
@@ -798,7 +806,11 @@ async fn require_passkey_session_rejects_multidevice_without_session() {
 
 #[tokio::test]
 async fn require_passkey_session_preserves_revoked_sibling_audit_and_error() {
-    let store = GateStore::new(GateConfig::new(RP_ID, RP_NAME).with_require_passkey_session(true));
+    let store = GateStore::new(
+        GateConfig::new(RP_ID, RP_NAME)
+            .with_owner_identities([PEER_A, PEER_B])
+            .with_require_passkey_session(true),
+    );
     let _kp_a = enroll_device(&store, PEER_A, "dev_a", "key_a");
     let _kp_b = enroll_device(&store, PEER_A, "dev_b", "key_b");
     let now = OffsetDateTime::now_utc();

@@ -2033,7 +2033,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         scope.launch {
             val coordinator = com.ttmuse.sentinel.auth.TierOverrideMutationCoordinator(
                 biometricGate = biometricGate,
-                stepUpProvider = null
+                stepUpProvider = com.ttmuse.sentinel.auth.CredentialManagerTierOverrideStepUpProvider(
+                    gateClientProvider = { sessionRouter.activeGateClient() },
+                    executor = com.ttmuse.sentinel.auth.AndroidCredentialManagerPasskeyExecutor(this@MainActivity)
+                )
             )
             val result = runCatching {
                 val changeId = UUID.randomUUID().toString().lowercase()

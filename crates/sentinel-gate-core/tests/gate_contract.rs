@@ -63,7 +63,7 @@ impl TestKey {
 }
 
 fn make_store() -> GateStore {
-    GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"))
+    GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, BOB]))
 }
 
 fn make_app(store: GateStore, peer: Option<PeerIdentity>) -> Router {
@@ -1717,9 +1717,9 @@ async fn autopilot_status_and_signed_toggle_contract() {
 
     // Unauthenticated GET and POST fail closed with 403.
     let (st, _) = send_raw(&unauth_app, "GET", "/api/v1/autopilot", None).await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, axum::http::StatusCode::FORBIDDEN);
     let (st, _) = send_raw(&unauth_app, "POST", "/api/v1/autopilot", None).await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, axum::http::StatusCode::FORBIDDEN);
 
     // GET returns live status and scope.
     let (st, body) = send_raw(&app, "GET", "/api/v1/autopilot", None).await;
@@ -1769,7 +1769,7 @@ async fn autopilot_status_and_signed_toggle_contract() {
         Some(serde_json::to_value(&req_no_bio).unwrap()),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, axum::http::StatusCode::FORBIDDEN);
     assert_eq!(err["error"]["code"], "owner_presence_required");
 
     // Toggle off -> green succeeds immediately and audits transition.
@@ -2166,4 +2166,78 @@ fn pairing_challenge_ttl_expiry_boundary() {
         .expect_err("consumed expired challenge must not be replayable");
     assert_eq!(replay_err.status, StatusCode::UNAUTHORIZED);
     assert_eq!(replay_err.code, "invalid_challenge");
+}
+
+#[tokio::test]
+async fn empty_owner_identities_fails_closed_on_enrollment_and_passkey_registration() {
+    // AC4 Finding 1: unconfigured (empty) owner_identities MUST fail closed on pairing and
+    // passkey registration, never open enrollment.
+    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let now = OffsetDateTime::now_utc();
+
+    let err = store
+        .issue_pairing_challenge(ALICE, now)
+        .expect_err("empty owner_identities must reject pairing options");
+    assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(err.code, "owner_authorization_required");
+
+    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let (st, body) = send_json(&app, "POST", "/api/v1/pairing/options", Some(json!({}))).await;
+    assert_eq!(st, axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "owner_authorization_required");
+
+    let (st, body) = send_json(
+        &app,
+        "POST",
+        "/api/v1/passkey/register/options",
+        Some(json!({"device_id": "dev-1"})),
+    )
+    .await;
+    assert_eq!(st, axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "owner_authorization_required");
+}
+
+#[tokio::test]
+async fn whois_tagged_machine_principal_rejected_even_when_node_name_collides_with_owner() {
+    // AC4 Finding 2: Real Tailscale WhoIs for a tagged machine produces `user: None`,
+    // `tags: ["tag:agent-caller"]`, and `node_name` which could collide with an owner string.
+    // `verify_whois_enforce` MUST tag it as `PeerPrincipalKind::Machine`, and owner-plane
+    // endpoints MUST reject it with `403 owner_authorization_required`.
+    let raw_whois_json = r#"{
+        "Node": {
+            "StableID": "node-agent-collision",
+            "Name": "alice@example.com.tailnet.ts.net.",
+            "Tags": ["tag:agent-caller"]
+        },
+        "UserProfile": {
+            "LoginName": "alice@example.com"
+        }
+    }"#;
+    let parsed = oab_tailnet_identity::parse_whois(raw_whois_json).expect("valid WhoIs JSON");
+    assert_eq!(parsed.user, None, "tagged machine must have no user login");
+    assert_eq!(parsed.tags, vec!["tag:agent-caller".to_string()]);
+
+    let policy = BindingPolicy::new(
+        WhoIsMode::Enforce,
+        false,
+        Vec::<String>::new(),
+        vec!["tag:agent-caller".to_string()],
+    );
+    let ip: std::net::IpAddr = "100.64.0.99".parse().unwrap();
+    let verified = verify_whois_enforce(ip, Some(&parsed), &policy, None)
+        .expect("tagged caller allowed by tag policy");
+    assert!(!verified.is_verified_user());
+    assert_eq!(
+        verified.principal_kind,
+        sentinel_gate_core::PeerPrincipalKind::Machine
+    );
+
+    let store = GateStore::new(
+        GateConfig::new(RP_ID, "Sentinel Gate")
+            .with_owner_identities([verified.tailnet_identity.clone()]),
+    );
+    let app = make_app(store, Some(verified));
+    let (st, body) = send_json(&app, "POST", "/api/v1/pairing/options", Some(json!({}))).await;
+    assert_eq!(st, axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "owner_authorization_required");
 }

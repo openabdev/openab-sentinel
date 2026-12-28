@@ -2016,10 +2016,14 @@ decision = "hold"
         assert_eq!(a2["peer"]["ip"], "fd7a:115c:a1e0::1");
     }
     fn attach_disabled_apns(app: &mut Arc<PtApp>) {
-        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig::new(
-            "sentinel.local",
-            "Sentinel Gate",
-        ));
+        let store = sentinel_gate_core::GateStore::new(
+            sentinel_gate_core::GateConfig::new("sentinel.local", "Sentinel Gate")
+                .with_owner_identities([
+                    "alice@example.com",
+                    "alice@example.ts.net",
+                    "owner@example.com",
+                ]),
+        );
         let state = Arc::new(crate::apns_wiring::ApnsDaemonState::disabled(store));
         PtApp::set_apns(app, state);
     }
@@ -2321,10 +2325,14 @@ decision = "hold"
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (mut app, _buf, _key, _scratch, _up) = setup_app().await;
-        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig::new(
-            "sentinel.local",
-            "Sentinel Gate",
-        ));
+        let store = sentinel_gate_core::GateStore::new(
+            sentinel_gate_core::GateConfig::new("sentinel.local", "Sentinel Gate")
+                .with_owner_identities([
+                    "alice@example.com",
+                    "alice@example.ts.net",
+                    "owner@example.com",
+                ]),
+        );
         // Enroll a valid device for alice@example.com so /api/v1/events/stream allows WS upgrade.
         let now = time::OffsetDateTime::now_utc();
         let rng = SystemRandom::new();
@@ -2485,10 +2493,14 @@ decision = "hold"
         use ring::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_ASN1_SIGNING};
 
         let (mut app, buf, key, scratch, up) = setup_app().await;
-        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig::new(
-            "sentinel.local",
-            "Sentinel Gate",
-        ));
+        let store = sentinel_gate_core::GateStore::new(
+            sentinel_gate_core::GateConfig::new("sentinel.local", "Sentinel Gate")
+                .with_owner_identities([
+                    "alice@example.com",
+                    "alice@example.ts.net",
+                    "owner@example.com",
+                ]),
+        );
         let now = time::OffsetDateTime::now_utc();
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();

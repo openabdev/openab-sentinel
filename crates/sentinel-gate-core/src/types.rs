@@ -657,9 +657,12 @@ pub struct TierOverrideEntry {
 
 /// Structured push broadcast telemetry returned consistently across tier-override responses (`#460`).
 ///
-/// `attempted_devices` and `sent_devices` are deduplicated by `device_id` so dual-registered
-/// (APNs + FCM) devices are never double-counted. `unconfigured` distinguishes an unconfigured
-/// push dispatcher from delivery failures.
+/// All device counters (`attempted_devices`, `sent_devices`, `skipped`, `failed`) are
+/// deduplicated per `device_id` so dual-registered (APNs + FCM) devices land in exactly one
+/// bucket (`attempted_devices == sent_devices + skipped + failed`, precedence: sent > failed >
+/// skipped). `unconfigured` distinguishes an unconfigured push dispatcher from delivery failures.
+/// `audit_failed` is set `true` if the post-push `tier_override_broadcast` audit receipt could
+/// not be persisted durably (the receipt is retained in the replay cache for retry on replay).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BroadcastResult {
     pub attempted_devices: usize,
@@ -667,6 +670,8 @@ pub struct BroadcastResult {
     pub skipped: usize,
     pub failed: usize,
     pub unconfigured: bool,
+    #[serde(default)]
+    pub audit_failed: bool,
 }
 
 /// Response for `GET /api/v1/tier-overrides` and `PUT /api/v1/tier-overrides` (`#460`).

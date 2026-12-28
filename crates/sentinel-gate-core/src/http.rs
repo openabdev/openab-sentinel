@@ -14,7 +14,7 @@ use serde_json::json;
 use time::OffsetDateTime;
 use tokio::time::Instant;
 
-use crate::auth::{require_trusted_peer, PeerIdentity};
+use crate::auth::{require_trusted_peer, require_verified_user_peer, PeerIdentity};
 use crate::error::GateError;
 use crate::store::GateStore;
 use crate::sync::{
@@ -361,7 +361,7 @@ async fn pairing_options(
     peer: Option<Extension<PeerIdentity>>,
     body: Body,
 ) -> Result<Json<PairingOptionsResponse>, GateError> {
-    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
     // Accept empty body or valid JSON PairingOptionsRequest.
     let bytes = to_bytes(body, DEFAULT_JSON_MAX_BYTES)
         .await
@@ -379,7 +379,7 @@ async fn pairing_complete(
     peer: Option<Extension<PeerIdentity>>,
     body: Body,
 ) -> Result<impl IntoResponse, GateError> {
-    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
     let req: PairingCompleteRequest = read_json_body(body, PAIRING_COMPLETE_MAX_BYTES).await?;
     let profile = store.enroll_device(&req, &peer.tailnet_identity, OffsetDateTime::now_utc())?;
     Ok((StatusCode::CREATED, Json(profile)))
@@ -390,7 +390,7 @@ async fn passkey_register_options(
     peer: Option<Extension<PeerIdentity>>,
     body: Body,
 ) -> Result<impl IntoResponse, GateError> {
-    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
     let req: PasskeyRegisterOptionsRequest = read_json_body(body, DEFAULT_JSON_MAX_BYTES).await?;
     let resp = store.issue_passkey_register_options(
         &req.device_id,
@@ -405,7 +405,7 @@ async fn passkey_register_complete(
     peer: Option<Extension<PeerIdentity>>,
     body: Body,
 ) -> Result<impl IntoResponse, GateError> {
-    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
     let req: PasskeyRegisterCompleteRequest =
         read_json_body(body, PASSKEY_COMPLETE_MAX_BYTES).await?;
     let cred = store.complete_passkey_registration(
@@ -1383,14 +1383,14 @@ async fn update_tier_override(
     peer: Option<Extension<PeerIdentity>>,
     body: Body,
 ) -> Result<impl IntoResponse, GateError> {
-    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
     let req: UpdateTierOverrideRequest =
         read_json_body_no_dup_keys(body, DEFAULT_JSON_MAX_BYTES).await?;
     let now = OffsetDateTime::now_utc();
-    let mut result = store.update_tier_override(&req, &peer.tailnet_identity, now)?;
+    let mut result = store.update_tier_override(&req, peer, now)?;
     if !result.replayed {
         if let Some(notification) = result.push_notification.take() {
-            let broadcast = if let Some(broadcaster) = store.tier_override_broadcaster() {
+            let mut broadcast = if let Some(broadcaster) = store.tier_override_broadcaster() {
                 broadcaster.broadcast_tier_override(notification, now).await
             } else {
                 crate::types::BroadcastResult {
@@ -1398,14 +1398,28 @@ async fn update_tier_override(
                     ..Default::default()
                 }
             };
-            result.response.broadcast = broadcast.clone();
+            let mut pending_audit = None;
             if let Some(ctrl) = store.tier_override_control() {
                 let mut broadcast_audit = result.audit.clone();
                 broadcast_audit.event = "tier_override_broadcast".to_string();
                 broadcast_audit.outcome = "broadcast".to_string();
-                broadcast_audit.broadcast = broadcast;
-                ctrl.record_override_audit(&broadcast_audit)?;
+                broadcast_audit.broadcast = broadcast.clone();
+                if let Err(err) = ctrl.record_override_audit(&broadcast_audit) {
+                    // AC2: The policy mutation (gated by durable audit) and push broadcast have
+                    // already completed. Do NOT surface 500/503 as if the change rolled back;
+                    // instead mark `broadcast.audit_failed = true` explicitly and retain the
+                    // pending receipt in the replay cache so replay retries durable persistence
+                    // and never silently loses the receipt.
+                    eprintln!(
+                        "sentinel-gate: tier_override_broadcast audit write failed for change_id={}: {}",
+                        req.change_id, err.message
+                    );
+                    broadcast.audit_failed = true;
+                    pending_audit = Some(broadcast_audit);
+                }
             }
+            result.response.broadcast = broadcast.clone();
+            store.record_tier_override_broadcast_outcome(&req.change_id, broadcast, pending_audit);
         }
     }
     Ok((StatusCode::OK, Json(result.response)))

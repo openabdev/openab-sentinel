@@ -865,6 +865,9 @@ struct RecordedAutopilotChange {
 struct RecordedTierOverrideChange {
     request: UpdateTierOverrideRequest,
     response: TierOverridesResponse,
+    /// Pending `tier_override_broadcast` audit receipt retained when initial durable persistence
+    /// failed after the mutation and push already completed; retried on idempotent replay.
+    pending_broadcast_audit: Option<TierOverrideAuditInput>,
 }
 
 struct StoreInner {
@@ -3146,11 +3149,10 @@ impl GateStore {
                 "tagged caller nodes are not authorized on the owner enrollment plane",
             ));
         }
-        if !guard.owner_identities.is_empty()
-            && !guard.owner_identities.iter().any(|o| o == norm_id)
+        if guard.owner_identities.is_empty() || !guard.owner_identities.iter().any(|o| o == norm_id)
         {
             return Err(GateError::owner_authorization_required(
-                "peer identity is not in the authorized owner allowlist",
+                "explicit owner authorization is required on the owner enrollment plane",
             ));
         }
         Ok(())
@@ -3183,6 +3185,21 @@ impl GateStore {
         guard.tier_override_broadcaster.clone()
     }
 
+    /// Updates the cached `BroadcastResult` and optional pending broadcast-audit receipt for an
+    /// already-applied `change_id` (`#460` AC2).
+    pub fn record_tier_override_broadcast_outcome(
+        &self,
+        change_id: &str,
+        broadcast: BroadcastResult,
+        pending_audit: Option<TierOverrideAuditInput>,
+    ) {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        if let Some(entry) = guard.tier_override_changes.get_mut(change_id) {
+            entry.response.broadcast = broadcast;
+            entry.pending_broadcast_audit = pending_audit;
+        }
+    }
+
     /// Returns current effective overrides, seeded defaults, and canonical categories (`GET /api/v1/tier-overrides`).
     pub fn get_tier_overrides(&self) -> Result<TierOverridesResponse, GateError> {
         let ctrl = {
@@ -3201,10 +3218,25 @@ impl GateStore {
     pub fn update_tier_override(
         &self,
         req: &UpdateTierOverrideRequest,
-        tailnet_identity: &str,
+        peer: &crate::auth::PeerIdentity,
         now: OffsetDateTime,
     ) -> Result<TierOverrideUpdateResult, GateError> {
-        let norm_id = normalize_sync_identity(tailnet_identity);
+        let norm_id = normalize_sync_identity(&peer.tailnet_identity);
+        if !peer.is_verified_user() {
+            self.record_audit(
+                now,
+                "tier_override_update",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                Some(&req.change_id),
+                "rejected",
+                Some("owner_authorization_required"),
+            );
+            return Err(GateError::owner_authorization_required(
+                "verified tailnet user principal is required to mutate tier overrides",
+            ));
+        }
 
         if !CANONICAL_TIER_CATEGORIES.contains(&req.category.as_str()) {
             self.record_audit(
@@ -3390,12 +3422,28 @@ impl GateStore {
             // emits a replay audit record (AC3).
             if let Some(existing) = guard.tier_override_changes.get(&req.change_id) {
                 if existing.request == *req {
-                    let resp = existing.response.clone();
+                    let mut resp = existing.response.clone();
+                    let pending_broadcast = existing.pending_broadcast_audit.clone();
                     let cur_tier = resp
                         .effective
                         .get(&req.category)
                         .copied()
                         .unwrap_or(target_tier);
+                    drop(guard);
+
+                    // AC2: If the initial broadcast audit receipt failed to persist, retry it on
+                    // replay so the receipt is never silently lost.
+                    if let Some(pending) = pending_broadcast {
+                        if ctrl.record_override_audit(&pending).is_ok() {
+                            resp.broadcast.audit_failed = false;
+                            let mut w = self.inner.write().expect("store lock poisoned");
+                            if let Some(entry) = w.tier_override_changes.get_mut(&req.change_id) {
+                                entry.pending_broadcast_audit = None;
+                                entry.response.broadcast.audit_failed = false;
+                            }
+                        }
+                    }
+
                     let replay_audit = TierOverrideAuditInput {
                         event: "tier_override_replayed".to_string(),
                         tailnet_identity: norm_id,
@@ -3412,7 +3460,6 @@ impl GateStore {
                         reason: None,
                         timestamp: format_rfc3339(now),
                     };
-                    drop(guard);
                     ctrl.record_override_audit(&replay_audit)?;
                     return Ok(TierOverrideUpdateResult {
                         response: resp,
@@ -3544,6 +3591,7 @@ impl GateStore {
                 RecordedTierOverrideChange {
                     request: req.clone(),
                     response: applied.response.clone(),
+                    pending_broadcast_audit: None,
                 },
             );
             Self::push_audit(

@@ -72,7 +72,7 @@ fn generate_test_apns_p8() -> (String, Vec<u8>) {
 }
 
 fn make_store() -> GateStore {
-    GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"))
+    GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, BOB]))
 }
 
 fn make_app(store: GateStore, peer: Option<PeerIdentity>) -> Router {

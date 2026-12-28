@@ -81,7 +81,10 @@ impl TestKey {
 }
 
 fn make_store() -> GateStore {
-    GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"))
+    GateStore::new(
+        GateConfig::new(RP_ID, "Sentinel Gate")
+            .with_owner_identities([ALICE, "bob@example.ts.net"]),
+    )
 }
 
 fn enroll_device(store: &GateStore, device_id: &str, key: &TestKey) {
@@ -1396,7 +1399,10 @@ fn sync_current_migrates_legacy_single_column_pk_on_open() {
 
 #[test]
 fn unscoped_publish_with_multiple_identities_does_not_leak_push_wakeups() {
-    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel"));
+    let store = GateStore::new(
+        GateConfig::new(RP_ID, "Sentinel")
+            .with_owner_identities(["alice@example.ts.net", "bob@example.ts.net"]),
+    );
     let now = OffsetDateTime::now_utc();
     let key_a = TestKey::generate();
     let key_b = TestKey::generate();

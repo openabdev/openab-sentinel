@@ -714,7 +714,8 @@ data class BroadcastResult(
     val sentDevices: Int = 0,
     val skipped: Int = 0,
     val failed: Int = 0,
-    val unconfigured: Boolean = false
+    val unconfigured: Boolean = false,
+    val auditFailed: Boolean = false
 ) {
     companion object {
         fun fromJson(obj: JSONObject?): BroadcastResult {
@@ -724,7 +725,8 @@ data class BroadcastResult(
                 sentDevices = obj.optInt("sent_devices", 0),
                 skipped = obj.optInt("skipped", 0),
                 failed = obj.optInt("failed", 0),
-                unconfigured = obj.optBoolean("unconfigured", false)
+                unconfigured = obj.optBoolean("unconfigured", false),
+                auditFailed = obj.optBoolean("audit_failed", false)
             )
         }
     }

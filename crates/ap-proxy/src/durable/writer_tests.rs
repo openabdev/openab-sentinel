@@ -11,7 +11,7 @@ use super::fault::{Call, MemFs, Release, SyncAct, WriteAct};
 use super::record::Record;
 use super::*;
 
-pub(super) fn params() -> Params {
+pub(crate) fn params() -> Params {
     Params {
         channel_capacity: 16,
         write_timeout: Duration::from_millis(200),
@@ -1006,7 +1006,7 @@ async fn timed_out_job_keeps_health_stuck_regardless_of_clock_granularity_and_cl
             id: 0,
             rec: hold_rec("held"),
             class: writer::Class::Gating,
-            ack: Some(tx),
+            ack: Some(writer::AckTx::Async(tx)),
             cancel,
             enq_ms: 0,
         }])

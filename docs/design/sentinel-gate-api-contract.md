@@ -345,13 +345,13 @@ On the APNs tailnet listener (`SENTINEL_APNS_LISTEN`), peer allowlist resolution
 ## 10. Action Tier Overrides (`#460` PR 2)
 
 - **Schema version:** `"tier_overrides_v1"` (clients MUST validate `schema_version` fail-closed).
-- **Owner-plane isolation (AC4):** Pairing, passkey registration, and `PUT /api/v1/tier-overrides` enforce an explicit owner identity allowlist (`GateConfig.owner_identities`). Tagged caller nodes (`tag:*`) and unlisted identities are always rejected with `403 owner_authorization_required`.
+- **Owner-plane isolation (AC4):** Pairing, passkey registration, and `PUT /api/v1/tier-overrides` enforce BOTH a verified human-user principal (`PeerPrincipalKind::User`, derived from tailnet WhoIs with `user = Some(...)` and `tags.is_empty()`) AND an explicit owner identity allowlist (`GateConfig.owner_identities`, wired explicitly from `SENTINEL_OWNER_IDENTITIES` or `apns_listen.require_users` — never from routing settings like `SENTINEL_APNS_PUBLISH_IDENTITY`). Empty allowlists, machine/tagged nodes (`PeerPrincipalKind::Machine`, even if `node_name` collides with an owner string), and unlisted users always fail closed with `403 owner_authorization_required`.
 - **Single-owner broadcast assumption (B11-F3):** Because enrollment enforces the single-owner allowlist, `active_devices_all()` targets all active owner devices on every applied override change.
 
 ### 10.1 `GET /api/v1/tier-overrides`
 - Auth: trusted peer + feed/session access check (`Authorization: Bearer <token>` when passkey registered).
 - Returns `TierOverridesResponse`: `{ schema_version, policy_generation, categories, effective, seeded_defaults, broadcast }`.
-- `broadcast` is always present with `{ attempted_devices, sent_devices, skipped, failed, unconfigured }` (deduplicated by `device_id`).
+- `broadcast` is always present with `{ attempted_devices, sent_devices, skipped, failed, unconfigured, audit_failed }`, where all four device counters are deduplicated per `device_id` (`attempted_devices == sent_devices + skipped + failed`, precedence `sent > failed > skipped`).
 
 ### 10.2 `PUT /api/v1/tier-overrides`
 - Strict JSON parsing: rejects duplicate keys at any nesting depth and unknown fields (`#[serde(deny_unknown_fields)]`) with `400 invalid_request`.
@@ -368,7 +368,7 @@ On the APNs tailnet listener (`SENTINEL_APNS_LISTEN`), peer allowlist resolution
   ```
   where `{target}` is `"green"`, `"orange"`, `"red"`, or `"default"` when `reset_to_default == true` (`tier` must be omitted).
 - **Direction & step-up (AC1):** Evaluated atomically under the `PolicyStore` write lock. Downgrades (`new_tier < old_tier`) REQUIRE a single-use, action-bound WebAuthn `passkey_assertion` obtained from `POST /api/v1/passkey/auth/options` with `action_binding: { change_id, category, target }`. Reusable session bearers are rejected (`403 biometric_step_up_required`).
-- **Broadcast (AC2):** Every applied change (upgrade or downgrade) broadcasts a zero-secret APNs + FCM notification to all active registered owner devices.
-- **Audit (AC3):** `tier_override_changed` is written durably to `audit.jsonl` before committing the sidecar file or live snapshot; failed audit writes abort (`503 service_unavailable`) leaving live policy and sidecar unchanged. Replays emit `tier_override_replayed`; rejections emit `tier_override_rejected` (audit failures propagate fail-closed).
+- **Broadcast (AC2):** Every applied change (upgrade or downgrade) broadcasts a zero-secret APNs + FCM notification to all active registered owner devices. If persisting the post-push `tier_override_broadcast` audit receipt fails after the mutation and push already completed, the server returns `200 OK` with `broadcast.audit_failed = true` and retains the pending receipt in the replay cache so idempotent replay retries durable persistence without losing the receipt.
+- **Audit (AC3):** `tier_override_changed` is written durably through `DurableSink` (`FsBackend` with `sync_data` fsync when `audit.mode = "fail_closed"`) BEFORE committing the sidecar file or live snapshot; failed audit writes abort (`503 service_unavailable`) leaving live policy and sidecar unchanged. Replays emit `tier_override_replayed`; rejections emit `tier_override_rejected` (audit failures propagate fail-closed).
 - **Sidecar integrity:** Corrupt `<policy_path>.tier_overrides.json` fails closed (`503 service_unavailable`).
 - **Error codes:** `400 invalid_request`, `400 rp_id_mismatch`, `400 clock_skew`, `401 key_id_mismatch`, `401 invalid_signature`, `401 counter_regression`, `403 untrusted_peer`, `403 owner_authorization_required`, `403 unenrolled_device`, `403 device_identity_mismatch`, `403 device_revoked`, `403 biometric_step_up_required`, `409 replay_conflict`, `503 service_unavailable`.

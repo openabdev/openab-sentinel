@@ -4,7 +4,11 @@ import com.ttmuse.sentinel.auth.BiometricAuthenticator
 import com.ttmuse.sentinel.auth.BiometricGateResult
 import com.ttmuse.sentinel.auth.BiometricPolicyGate
 import com.ttmuse.sentinel.auth.TierOverrideMutationCoordinator
+import com.ttmuse.sentinel.auth.CredentialManagerTierOverrideStepUpProvider
+import com.ttmuse.sentinel.auth.PasskeyAssertionExecutor
 import com.ttmuse.sentinel.auth.TierOverrideStepUpProvider
+import com.ttmuse.sentinel.model.PasskeyAuthOptionsResponse
+import kotlinx.coroutines.Dispatchers
 import com.ttmuse.sentinel.crypto.CanonicalPayloads
 import com.ttmuse.sentinel.model.TierOverrideActionBinding
 import com.ttmuse.sentinel.model.TierOverrideEntry
@@ -260,5 +264,139 @@ class TierOverridesSettingsTest {
         assertTrue(ui.isDowngrade("merge", TierOverrideLevel.GREEN))
         assertTrue(ui.isResetDowngrade("comment"))
         assertFalse(ui.isResetDowngrade("merge"))
+    }
+
+    @Test
+    fun credentialManagerStepUpProviderBuildsWebAuthnRequestAndParsesAssertion() = runBlocking {
+        val options = PasskeyAuthOptionsResponse(
+            rpId = "gate.example.test",
+            deviceId = "dev-1",
+            challenge = "chal-r3-123",
+            allowCredentials = listOf("cred-abc", "cred-def"),
+            expiresAt = "2026-12-28T18:05:00Z"
+        )
+        val reqJson = JSONObject(CredentialManagerTierOverrideStepUpProvider.buildWebAuthnRequestJson(options))
+        assertEquals("chal-r3-123", reqJson.getString("challenge"))
+        assertEquals("gate.example.test", reqJson.getString("rpId"))
+        assertEquals("required", reqJson.getString("userVerification"))
+        val creds = reqJson.getJSONArray("allowCredentials")
+        assertEquals(2, creds.length())
+        assertEquals("public-key", creds.getJSONObject(0).getString("type"))
+        assertEquals("cred-abc", creds.getJSONObject(0).getString("id"))
+
+        // Base64URL inputs with '-' and '_' must normalize cleanly to standard Base64.
+        val rawResponseJson = JSONObject()
+            .put("id", "cred-abc")
+            .put(
+                "response",
+                JSONObject()
+                    .put("clientDataJSON", "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0")
+                    .put("authenticatorData", "AQID-_8")
+                    .put("signature", "MEUCIQ-_AA")
+            )
+            .toString()
+
+        val parsed = CredentialManagerTierOverrideStepUpProvider.parseWebAuthnAssertionResponse(
+            challenge = "chal-r3-123",
+            responseJson = rawResponseJson
+        )
+        assertEquals("chal-r3-123", parsed.challenge)
+        assertEquals("cred-abc", parsed.credentialId)
+        assertFalse(parsed.authenticatorDataB64.contains('-'))
+        assertFalse(parsed.authenticatorDataB64.contains('_'))
+
+        // Missing signature must fail closed.
+        val missingSigJson = JSONObject()
+            .put("id", "cred-abc")
+            .put(
+                "response",
+                JSONObject()
+                    .put("clientDataJSON", "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0")
+                    .put("authenticatorData", "AQID")
+            )
+            .toString()
+        try {
+            CredentialManagerTierOverrideStepUpProvider.parseWebAuthnAssertionResponse(
+                challenge = "chal-r3-123",
+                responseJson = missingSigJson
+            )
+            fail("expected SecurityException on missing signature")
+        } catch (_: SecurityException) {
+            // expected fail-closed
+        }
+    }
+
+    @Test
+    fun credentialManagerStepUpProviderEndToEndDowngradeFlow() = runBlocking {
+        val transport = FakeTransport(
+            getHandler = { _, _ -> HttpResponse(200, sampleResponseJson) },
+            postHandler = { url, body, _ ->
+                assertTrue(url.endsWith("/api/v1/passkey/auth/options"))
+                val req = JSONObject(body)
+                assertEquals("dev-1", req.getString("device_id"))
+                val binding = req.getJSONObject("action_binding")
+                assertEquals("chg-r3-down", binding.getString("change_id"))
+                assertEquals("delete", binding.getString("category"))
+                assertEquals("orange", binding.getString("target"))
+                HttpResponse(
+                    200,
+                    JSONObject()
+                        .put("rp_id", "gate.example.test")
+                        .put("device_id", "dev-1")
+                        .put("challenge", "chal-action-bound-1")
+                        .put("allow_credentials", org.json.JSONArray().put("cred-prod-1"))
+                        .put("expires_at", "2026-12-28T18:05:00Z")
+                        .toString()
+                )
+            },
+            putHandler = { _, _, _ -> HttpResponse(200, sampleResponseJson) }
+        )
+        val client = GateClient(transport)
+        var capturedRequestJson: String? = null
+        val executor = object : PasskeyAssertionExecutor {
+            override suspend fun getPublicKeyAssertionJson(requestJson: String): String {
+                capturedRequestJson = requestJson
+                return JSONObject()
+                    .put("id", "cred-prod-1")
+                    .put(
+                        "response",
+                        JSONObject()
+                            .put("clientDataJSON", "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0")
+                            .put("authenticatorData", "AQIDBA")
+                            .put("signature", "MEUCIQAA")
+                    )
+                    .toString()
+            }
+        }
+        val provider = CredentialManagerTierOverrideStepUpProvider(
+            gateClientProvider = { client },
+            executor = executor,
+            ioDispatcher = Dispatchers.Unconfined
+        )
+        val coordinator = TierOverrideMutationCoordinator(
+            biometricGate = BiometricPolicyGate(FakeAuthenticator(available = true)),
+            stepUpProvider = provider
+        )
+        val resp = coordinator.submit(
+            gateClient = client,
+            endpointRaw = "https://gate.example.test:8443",
+            rpId = "gate.example.test",
+            deviceId = "dev-1",
+            keyId = "pk_1",
+            category = "delete",
+            currentTier = TierOverrideLevel.RED,
+            targetTier = TierOverrideLevel.ORANGE,
+            resetToDefault = false,
+            changeId = "chg-r3-down",
+            signedAt = "2026-12-28T18:00:00Z",
+            signPreimage = { "AAAA" }
+        )
+        assertEquals(7L, resp.policyGeneration)
+        assertNotNull(capturedRequestJson)
+        assertEquals(1, transport.putCount)
+        val putJson = JSONObject(transport.lastPutBody!!)
+        val assertion = putJson.getJSONObject("passkey_assertion")
+        assertEquals("chal-action-bound-1", assertion.getString("challenge"))
+        assertEquals("cred-prod-1", assertion.getString("credential_id"))
     }
 }

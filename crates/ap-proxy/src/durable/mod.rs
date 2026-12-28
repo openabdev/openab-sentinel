@@ -34,7 +34,7 @@ use tokio::sync::oneshot;
 use backend::{segment_name, SinkBackend};
 use fs::StartupError;
 use record::Record;
-use writer::{Ack, Class, Job, Shared, WriterState};
+use writer::{Ack, AckTx, Class, Job, Shared, WriterState};
 pub use writer::{AppendError, Counters, ErrorClass, Health, Notice, Params};
 
 /// Sets the cancel flag of a job when the request future is dropped while it waits (a client
@@ -195,11 +195,45 @@ impl DurableSink {
             id: 0,
             rec,
             class: Class::Gating,
-            ack: Some(tx),
+            ack: Some(AckTx::Async(tx)),
             cancel: Arc::clone(&cancel),
             enq_ms: 0,
         }])?;
         self.await_ack(rx, cancel, job_id).await
+    }
+
+    /// Synchronously append a gating record and block until the writer thread has written and
+    /// `sync_data`'d (fsynced) it to disk, or `write_timeout` elapses (`#460` AC3).
+    pub fn append_gating_blocking(&self, rec: Record) -> Result<u64, AppendError> {
+        self.check(&rec)?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Ack>(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job_id = self.shared.enqueue_gating(vec![Job {
+            id: 0,
+            rec,
+            class: Class::Gating,
+            ack: Some(AckTx::Blocking(tx)),
+            cancel: Arc::clone(&cancel),
+            enq_ms: 0,
+        }])?;
+        let mut guard = CancelOnDrop {
+            flag: cancel,
+            armed: true,
+        };
+        let out = match rx.recv_timeout(self.shared.params.write_timeout) {
+            Ok(ack) => ack,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(AppendError::Gone),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.shared.mark_timed_out(job_id);
+                self.shared.count_timeout();
+                self.shared.set_last_error(ErrorClass::Timeout);
+                Err(AppendError::Timeout)
+            }
+        };
+        if out.is_ok() {
+            guard.armed = false;
+        }
+        out
     }
 
     /// Append two gating records (`approved`, then `forward_started`) as one pair: both slots are
@@ -227,7 +261,7 @@ impl DurableSink {
                 id: 0,
                 rec: second,
                 class: Class::Gating,
-                ack: Some(tx),
+                ack: Some(AckTx::Async(tx)),
                 cancel: Arc::clone(&cancel),
                 enq_ms: 0,
             },

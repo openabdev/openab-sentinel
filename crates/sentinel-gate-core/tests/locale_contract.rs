@@ -167,7 +167,9 @@ fn display_locale_allowlist_and_fallback() {
 
 #[tokio::test]
 async fn events_and_get_event_respect_locale_and_fallback_to_zh_hant() {
-    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let store = GateStore::new(
+        GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([PEER_A, PEER_B]),
+    );
     let now = OffsetDateTime::now_utc();
     let key = TestKey::generate();
     enroll(&store, &key, PEER_A, DEV_A, None, now);
@@ -211,7 +213,9 @@ async fn events_and_get_event_respect_locale_and_fallback_to_zh_hant() {
 
 #[tokio::test]
 async fn device_locale_update_requires_owner_auth_and_defaults_feed_when_query_omitted() {
-    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let store = GateStore::new(
+        GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([PEER_A, PEER_B]),
+    );
     let now = OffsetDateTime::now_utc();
     let key_a = TestKey::generate();
     let key_b = TestKey::generate();
@@ -265,7 +269,9 @@ async fn device_locale_update_requires_owner_auth_and_defaults_feed_when_query_o
 
 #[tokio::test]
 async fn ws_broadcast_localizes_per_connection_simultaneously() {
-    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let store = GateStore::new(
+        GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([PEER_A, PEER_B]),
+    );
     let now = OffsetDateTime::now_utc();
     let key_a = TestKey::generate();
     let key_b = TestKey::generate();
@@ -351,8 +357,12 @@ fn locale_never_alters_decision_signing_risk_or_pairing_preimage() {
     assert!(!d_pre.contains("locale"));
 
     // Enrolling with en vs zh-Hant vs invalid locale yields identical risk/decision acceptance
-    let store_zh = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
-    let store_en = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let store_zh = GateStore::new(
+        GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([PEER_A, PEER_B]),
+    );
+    let store_en = GateStore::new(
+        GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([PEER_A, PEER_B]),
+    );
     let key = TestKey::generate();
     enroll(&store_zh, &key, PEER_A, DEV_A, Some("zh-Hant"), now);
     enroll(&store_en, &key, PEER_A, DEV_A, Some("en"), now);

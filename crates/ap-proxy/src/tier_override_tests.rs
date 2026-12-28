@@ -229,36 +229,7 @@ impl TierOverrideBroadcaster for MockBroadcaster {
         Box::pin(async move {
             let a = apns.broadcast_tier_override(&notification, now).await;
             let f = fcm.broadcast_tier_override(&notification, now).await;
-            let mut attempted = std::collections::HashSet::new();
-            let mut sent = std::collections::HashSet::new();
-            let mut skipped = 0usize;
-            let mut failed = 0usize;
-            for (d, o) in &a {
-                attempted.insert(d.clone());
-                match o {
-                    sentinel_gate_core::ApnsSendOutcome::Sent { .. } => {
-                        sent.insert(d.clone());
-                    }
-                    sentinel_gate_core::ApnsSendOutcome::SkippedEnvMismatch { .. } => skipped += 1,
-                    _ => failed += 1,
-                }
-            }
-            for (d, o) in &f {
-                attempted.insert(d.clone());
-                match o {
-                    sentinel_gate_core::FcmSendOutcome::Sent { .. } => {
-                        sent.insert(d.clone());
-                    }
-                    _ => failed += 1,
-                }
-            }
-            BroadcastResult {
-                attempted_devices: attempted.len(),
-                sent_devices: sent.len(),
-                skipped,
-                failed,
-                unconfigured: false,
-            }
+            crate::apns_wiring::aggregate_broadcast_result(&a, &f)
         })
     }
 }
@@ -368,7 +339,10 @@ async fn tier_override_r2_end_to_end_ac1_ac2_ac3_ac4_and_integrity() {
     let fcm_dispatcher = Arc::new(FcmDispatcher::new(store.clone(), Some(fcm_cfg)).unwrap());
 
     let state = ApnsDaemonState::wire_from_env(&mut app, store.clone()).unwrap();
-    store.set_owner_identities(vec!["owner@example.com".to_string()]);
+    store.set_owner_identities(vec![
+        "owner@example.com".to_string(),
+        "owner@example".to_string(),
+    ]);
     store.set_tier_override_broadcaster(Arc::new(MockBroadcaster {
         apns: apns_dispatcher,
         fcm: fcm_dispatcher,
@@ -435,16 +409,49 @@ async fn tier_override_r2_end_to_end_ac1_ac2_ac3_ac4_and_integrity() {
     });
 
     let router = state.router();
-    let owner_peer = PeerIdentity {
-        tailnet_identity: "owner@example.com".to_string(),
-        node_id: Some("node-owner-1".to_string()),
-    };
+    // Construct owner_peer via real tailscaled WhoIs JSON -> verify_whois_enforce (PeerPrincipalKind::User).
+    let owner_whois = oab_tailnet_identity::parse_whois(
+        r#"{"Node":{"StableID":"node-owner-1","Name":"macbook.tailnet.ts.net.","Tags":[]},"UserProfile":{"LoginName":"owner@example.com"}}"#,
+    )
+    .expect("valid owner WhoIs");
+    let owner_policy = oab_tailnet_identity::BindingPolicy::new(
+        oab_tailnet_identity::WhoIsMode::Enforce,
+        false,
+        vec!["owner@example.com".to_string()],
+        Vec::<String>::new(),
+    );
+    let owner_peer = sentinel_gate_core::verify_whois_enforce(
+        "100.64.0.10".parse().unwrap(),
+        Some(&owner_whois),
+        &owner_policy,
+        None,
+    )
+    .expect("owner WhoIs verifies");
+    assert!(owner_peer.is_verified_user());
 
-    // === AC4 / B11-F1: Non-owner tagged direct-bind caller CANNOT self-pair or mutate overrides ===
-    let tag_peer = PeerIdentity {
-        tailnet_identity: "tag:agent-caller".to_string(),
-        node_id: Some("node-agent-1".to_string()),
-    };
+    // === AC4 / B11-F1 & Finding 2: Real WhoIs tagged caller (even with node_name colliding with owner)
+    // produces PeerPrincipalKind::Machine and CANNOT self-pair or mutate overrides ===
+    let tagged_whois = oab_tailnet_identity::parse_whois(
+        r#"{"Node":{"StableID":"node-agent-1","Name":"owner@example.com.tailnet.ts.net.","Tags":["tag:agent-caller"]},"UserProfile":{"LoginName":"owner@example.com"}}"#,
+    )
+    .expect("valid tagged WhoIs");
+    assert_eq!(tagged_whois.user, None, "tagged WhoIs must have user=None");
+    let tag_policy = oab_tailnet_identity::BindingPolicy::new(
+        oab_tailnet_identity::WhoIsMode::Enforce,
+        false,
+        Vec::<String>::new(),
+        vec!["tag:agent-caller".to_string()],
+    );
+    let tag_peer = sentinel_gate_core::verify_whois_enforce(
+        "100.64.0.20".parse().unwrap(),
+        Some(&tagged_whois),
+        &tag_policy,
+        None,
+    )
+    .expect("tagged caller passes tag WhoIs policy");
+    assert!(!tag_peer.is_verified_user());
+    assert_eq!(tag_peer.tailnet_identity, "owner@example");
+
     let pair_resp = router
         .clone()
         .oneshot(
@@ -459,10 +466,39 @@ async fn tier_override_r2_end_to_end_ac1_ac2_ac3_ac4_and_integrity() {
         .unwrap();
     assert_eq!(pair_resp.status(), StatusCode::FORBIDDEN);
 
-    let non_owner_peer = PeerIdentity {
-        tailnet_identity: "attacker@example.com".to_string(),
-        node_id: Some("node-attacker-1".to_string()),
-    };
+    let tag_put_body = build_signed_override_req(
+        "gate.example.test",
+        "dev-ios-1",
+        "pk_ios1",
+        &kp_ios,
+        "chg-tagged-machine-collision",
+        "comment",
+        Some(TierOverrideLevel::Orange),
+        false,
+        now,
+        None,
+    );
+    let tag_put_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/tier-overrides")
+                .header("content-type", "application/json")
+                .extension(tag_peer.clone())
+                .body(Body::from(serde_json::to_vec(&tag_put_body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tag_put_resp.status(),
+        StatusCode::FORBIDDEN,
+        "tagged machine principal colliding with owner string must be rejected on PUT"
+    );
+
+    let non_owner_peer =
+        PeerIdentity::new("attacker@example.com", Some("node-attacker-1".to_string()));
     let non_owner_pair = router
         .clone()
         .oneshot(
@@ -906,6 +942,396 @@ async fn tier_override_r2_end_to_end_ac1_ac2_ac3_ac4_and_integrity() {
     let cfg_reloaded = ap_core::config::load(&reloaded_toml).unwrap();
     let restarted = PolicyStore::new(policy_path.clone(), cfg_reloaded, &reloaded_toml);
     assert!(restarted.current().is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn aggregate_broadcast_result_enforces_per_device_accounting_invariant() {
+    use sentinel_gate_core::{ApnsSendOutcome, FcmSendOutcome};
+
+    // Dual-registered device: APNs Sent + FCM FailedTransient -> counted once as sent (not failed!)
+    let res = crate::apns_wiring::aggregate_broadcast_result(
+        &[
+            (
+                "dev-dual".into(),
+                ApnsSendOutcome::Sent {
+                    status: 200,
+                    apns_id: None,
+                    attempts: 1,
+                },
+            ),
+            (
+                "dev-both-fail".into(),
+                ApnsSendOutcome::FailedTransient {
+                    last_status: Some(503),
+                    last_error: "unavailable".into(),
+                    attempts: 1,
+                },
+            ),
+            (
+                "dev-skip".into(),
+                ApnsSendOutcome::SkippedEnvMismatch {
+                    configured: "production",
+                    device_env: Some("sandbox".into()),
+                },
+            ),
+        ],
+        &[
+            (
+                "dev-dual".into(),
+                FcmSendOutcome::FailedTransient {
+                    last_status: Some(503),
+                    last_error: "unavailable".into(),
+                    attempts: 1,
+                },
+            ),
+            (
+                "dev-both-fail".into(),
+                FcmSendOutcome::FailedPermanent {
+                    status: 400,
+                    reason: Some("invalid".into()),
+                    attempts: 1,
+                },
+            ),
+        ],
+    );
+    assert_eq!(res.attempted_devices, 3);
+    assert_eq!(res.sent_devices, 1);
+    assert_eq!(res.failed, 1);
+    assert_eq!(res.skipped, 1);
+    assert_eq!(
+        res.attempted_devices,
+        res.sent_devices + res.skipped + res.failed
+    );
+    assert!(!res.unconfigured);
+    assert!(!res.audit_failed);
+}
+
+#[test]
+fn parse_owner_identities_strips_tags_and_normalizes() {
+    let parsed = crate::apns_wiring::parse_owner_identities(Some(
+        " Alice@Example.COM , tag:agent-caller , , bob@example.com ",
+    ));
+    assert_eq!(parsed, vec!["alice@example.com", "bob@example.com"]);
+    assert!(crate::apns_wiring::parse_owner_identities(None).is_empty());
+}
+
+#[tokio::test]
+async fn durable_sink_fsync_fault_injection_and_broadcast_audit_recovery_on_replay() {
+    use crate::durable::fault::{MemFs, SyncAct};
+    use crate::durable::DurableSink;
+
+    let dir = std::env::temp_dir().join(format!(
+        "sentinel-tier-override-durable-r3-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let policy_path = dir.join("policy.toml");
+    let toml_text = minimal_policy_toml("");
+    std::fs::write(&policy_path, &toml_text).unwrap();
+    let cfg = ap_core::config::load(&toml_text).unwrap();
+
+    // Part A: Real DurableSink fault injection (SyncAct::Err(EIO)) -> 503 and zero state change!
+    let mem_fs = MemFs::new();
+    let mut params = crate::durable::writer_tests::params();
+    params.write_timeout = Duration::from_secs(2);
+    let sink = DurableSink::start(Box::new(mem_fs.clone()), params.clone(), Arc::new(|_| {}))
+        .expect("durable sink starts");
+
+    let mut app = PtApp::new(
+        policy_path.clone(),
+        cfg,
+        &toml_text,
+        crate::audit_sink::AuditSink::new(Box::new(std::io::sink())),
+        reqwest::Client::new(),
+    );
+    crate::passthrough::PtApp::set_durable(&mut app, Arc::clone(&sink));
+
+    let gate_cfg = GateConfig::new("gate.example.test", "Sentinel Test")
+        .with_expected_origin("https://gate.example.test")
+        .with_owner_identities(["owner@example.com"]);
+    let store = GateStore::new(gate_cfg);
+    let state = ApnsDaemonState::wire_from_env(&mut app, store.clone()).unwrap();
+    store.set_owner_identities(vec!["owner@example.com".to_string()]);
+
+    let now = OffsetDateTime::now_utc();
+    let (kp, pub_b64) = gen_p256_key();
+    enroll_device(
+        &store,
+        "owner@example.com",
+        "dev-1",
+        "pk_1",
+        &kp,
+        &pub_b64,
+        now,
+    );
+    let owner_peer = PeerIdentity::new("owner@example.com", Some("node-1".to_string()));
+    let router = state.router();
+
+    // Script EIO on sync_data in the real DurableSink backend!
+    mem_fs.script_sync([SyncAct::Err(libc::EIO)]);
+    let req_fail = build_signed_override_req(
+        "gate.example.test",
+        "dev-1",
+        "pk_1",
+        &kp,
+        "chg-durable-eio",
+        "comment",
+        Some(TierOverrideLevel::Orange),
+        false,
+        now,
+        None,
+    );
+    let resp_fail = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/tier-overrides")
+                .header("content-type", "application/json")
+                .extension(owner_peer.clone())
+                .body(Body::from(serde_json::to_vec(&req_fail).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_fail.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "real DurableSink sync_data EIO must fail closed with 503"
+    );
+    assert_eq!(
+        app.policy
+            .current()
+            .unwrap()
+            .snap
+            .tier_overrides()
+            .effective_tier("comment"),
+        ap_core::config::TierLevel::Green,
+        "failed DurableSink commit must leave live policy unchanged"
+    );
+    assert!(
+        !dir.join("policy.toml.tier_overrides.json").exists(),
+        "failed DurableSink commit must not create sidecar file"
+    );
+
+    // Part B: Real FsBackend DurableSink on disk + broadcast-audit failure recovery on replay!
+    let audit_dir = dir.join("durable-audit");
+    std::fs::create_dir_all(&audit_dir).unwrap();
+    let fs_backend =
+        crate::durable::fs::FsBackend::open(audit_dir.to_str().unwrap()).expect("FsBackend opens");
+    let real_fs_sink = DurableSink::start(Box::new(fs_backend), params.clone(), Arc::new(|_| {}))
+        .expect("real FsBackend DurableSink starts");
+
+    let cfg_fs = ap_core::config::load(&toml_text).unwrap();
+    let mut app_fs = PtApp::new(
+        policy_path.clone(),
+        cfg_fs,
+        &toml_text,
+        crate::audit_sink::AuditSink::new(Box::new(std::io::sink())),
+        reqwest::Client::new(),
+    );
+    crate::passthrough::PtApp::set_durable(&mut app_fs, Arc::clone(&real_fs_sink));
+    let store_fs = GateStore::new(
+        GateConfig::new("gate.example.test", "Sentinel Test")
+            .with_expected_origin("https://gate.example.test")
+            .with_owner_identities(["owner@example.com"]),
+    );
+    let state_fs = ApnsDaemonState::wire_from_env(&mut app_fs, store_fs.clone()).unwrap();
+    store_fs.set_owner_identities(vec!["owner@example.com".to_string()]);
+    enroll_device(
+        &store_fs,
+        "owner@example.com",
+        "dev-1",
+        "pk_1",
+        &kp,
+        &pub_b64,
+        now,
+    );
+
+    // Succeed gating write, verify fsynced segment file on disk contains tier_override_changed!
+    let req_ok = build_signed_override_req(
+        "gate.example.test",
+        "dev-1",
+        "pk_1",
+        &kp,
+        "chg-fs-durable-1",
+        "comment",
+        Some(TierOverrideLevel::Orange),
+        false,
+        now,
+        None,
+    );
+    let resp_ok = state_fs
+        .router()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/tier-overrides")
+                .header("content-type", "application/json")
+                .extension(owner_peer.clone())
+                .body(Body::from(serde_json::to_vec(&req_ok).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+    let seg_contents: String = std::fs::read_dir(&audit_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+    assert!(
+        seg_contents.contains(r#""kind":"tier_override_change""#),
+        "FsBackend durable segment must contain tier_override_change record"
+    );
+    assert!(
+        seg_contents.contains(r#""event":"tier_override_changed""#),
+        "FsBackend durable segment must contain tier_override_changed event"
+    );
+    assert!(
+        seg_contents.contains(r#""event":"tier_override_broadcast""#),
+        "FsBackend durable segment must contain tier_override_broadcast receipt"
+    );
+
+    // Part C: Broadcast-audit failure AFTER gating commit + push succeeded -> 200 OK with
+    // broadcast.audit_failed == true, and idempotent replay recovers the receipt!
+    struct ToggleAuditControl {
+        inner: Arc<dyn sentinel_gate_core::TierOverrideControl>,
+        fail_broadcast_audit: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl sentinel_gate_core::TierOverrideControl for ToggleAuditControl {
+        fn status(
+            &self,
+        ) -> Result<sentinel_gate_core::TierOverridesResponse, sentinel_gate_core::GateError>
+        {
+            self.inner.status()
+        }
+        fn apply_override_atomic(
+            &self,
+            category: &str,
+            target_tier: TierOverrideLevel,
+            reset_to_default: bool,
+            authorize_downgrade: sentinel_gate_core::DowngradeAuthorizer<'_>,
+            build_audit: sentinel_gate_core::TierOverrideAuditBuilder<'_>,
+        ) -> Result<sentinel_gate_core::AppliedTierOverride, sentinel_gate_core::GateError>
+        {
+            self.inner.apply_override_atomic(
+                category,
+                target_tier,
+                reset_to_default,
+                authorize_downgrade,
+                build_audit,
+            )
+        }
+        fn record_override_audit(
+            &self,
+            rec: &sentinel_gate_core::TierOverrideAuditInput,
+        ) -> Result<(), sentinel_gate_core::GateError> {
+            if rec.event == "tier_override_broadcast"
+                && self.fail_broadcast_audit.load(Ordering::SeqCst)
+            {
+                return Err(sentinel_gate_core::GateError::service_unavailable(
+                    "injected broadcast audit failure",
+                ));
+            }
+            self.inner.record_override_audit(rec)
+        }
+    }
+
+    let fail_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let orig_ctrl = store_fs.tier_override_control().unwrap();
+    store_fs.set_tier_override_control(Arc::new(ToggleAuditControl {
+        inner: orig_ctrl,
+        fail_broadcast_audit: Arc::clone(&fail_flag),
+    }));
+
+    let req_bcast_fail = build_signed_override_req(
+        "gate.example.test",
+        "dev-1",
+        "pk_1",
+        &kp,
+        "chg-bcast-audit-recover",
+        "label",
+        Some(TierOverrideLevel::Orange),
+        false,
+        now,
+        None,
+    );
+    let r1 = state_fs
+        .router()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/tier-overrides")
+                .header("content-type", "application/json")
+                .extension(owner_peer.clone())
+                .body(Body::from(serde_json::to_vec(&req_bcast_fail).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r1.status(),
+        StatusCode::OK,
+        "post-push broadcast-audit failure must not return 500/503 after mutation+push succeeded"
+    );
+    let b1: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(r1.into_body(), 65536).await.unwrap())
+            .unwrap();
+    assert_eq!(
+        b1["broadcast"]["audit_failed"], true,
+        "broadcast.audit_failed must explicitly surface the receipt persistence failure"
+    );
+
+    // Recover audit sink and send idempotent replay -> pending receipt is retried and persisted!
+    fail_flag.store(false, Ordering::SeqCst);
+    let r2 = state_fs
+        .router()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/tier-overrides")
+                .header("content-type", "application/json")
+                .extension(owner_peer.clone())
+                .body(Body::from(serde_json::to_vec(&req_bcast_fail).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let b2: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(r2.into_body(), 65536).await.unwrap())
+            .unwrap();
+    assert_eq!(
+        b2["broadcast"]["audit_failed"], false,
+        "replay must recover the pending broadcast receipt and clear audit_failed"
+    );
+
+    let seg_after: String = std::fs::read_dir(&audit_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+    assert!(
+        seg_after.contains("chg-bcast-audit-recover")
+            && seg_after.contains(r#""event":"tier_override_broadcast""#),
+        "recovered broadcast receipt must be persisted durably on disk"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -101,7 +101,7 @@ struct EnrollParams<'a> {
 }
 
 fn gate_config() -> GateConfig {
-    GateConfig::new(RP_ID, "Sentinel Gate")
+    GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, "bob@example.com"])
 }
 
 fn enroll(store: &GateStore, key: &TestKey, params: EnrollParams<'_>, now: OffsetDateTime) {

@@ -23,7 +23,7 @@ pub use apns::{
     APNS_TOKEN_MIN_LEN, DEFAULT_BASE_BACKOFF, DEFAULT_MAX_RETRIES, DEFAULT_REQUEST_TIMEOUT,
     MAX_APNS_RETRIES,
 };
-pub use auth::{verify_whois_enforce, PeerIdentity};
+pub use auth::{require_verified_user_peer, verify_whois_enforce, PeerIdentity, PeerPrincipalKind};
 pub use crypto::{
     canonical_autopilot_preimage, canonical_decision_preimage, canonical_pairing_preimage,
     canonical_passkey_register_preimage, canonical_tier_override_preimage,
