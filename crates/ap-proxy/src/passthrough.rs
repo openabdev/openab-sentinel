@@ -99,6 +99,17 @@ pub struct PtApp {
     /// Bounded per-identity coalescer for `identity_cap` owner notifications. Audit records
     /// remain per-event; only owner notifications are throttled.
     pub(crate) cap_notify_limiter: Arc<std::sync::Mutex<CapNotifyLimiter>>,
+    /// Startup `[direct_bind]` snapshot captured from the initial config so startup overlap
+    /// banners and [`BoundTagOverrideTracker`] seeding use the exact same snapshot (`#290`).
+    startup_direct_bind: Option<ap_core::config::DirectBind>,
+    /// Last-known-good active `[direct_bind].require_tag_nodes` bindings maintained in memory
+    /// and updated only on valid policy reloads so per-admission bypass auditing never performs
+    /// synchronous disk I/O or silently drops audits on a corrupt/unreadable policy file (`#290`).
+    bound_tag_bindings: Arc<
+        std::sync::RwLock<
+            std::collections::BTreeMap<String, Vec<crate::apns_wiring::BoundNodeTarget>>,
+        >,
+    >,
     #[cfg(any(test, feature = "matrix-upstream"))]
     pub(crate) pause: pause::Pause,
 }
@@ -406,11 +417,12 @@ impl PtApp {
     /// is missing or disabled, or the normalized allowlist (`require_users` and `require_tags`)
     /// is empty (preventing `binding_decision` from treating an empty policy as `no-binding`).
     ///
-    /// Note: `direct_bind.require_tag_nodes` is enforced on the `[direct_bind]` listener only and
-    /// is **not** inherited here (because [`oab_tailnet_identity::BindingPolicy`] models only
-    /// `require_users` and `require_tags`). Deployments using `require_tag_nodes` without
-    /// `require_users`/`require_tags` must set `SENTINEL_APNS_REQUIRE_USERS` or
-    /// `SENTINEL_APNS_REQUIRE_TAGS` explicitly for the APNs listener.
+    /// Note: `direct_bind.require_tag_nodes` is enforced on the `[direct_bind]` listener only;
+    /// bound tags are stripped from inherited APNs `require_tags` by default (`#290`). Deployments
+    /// using `require_tag_nodes` without other `require_users`/`require_tags` entries must set
+    /// `SENTINEL_APNS_REQUIRE_USERS` or `SENTINEL_APNS_REQUIRE_TAGS` explicitly (overlapping
+    /// `SENTINEL_APNS_REQUIRE_TAGS` overrides leave a loud startup, reload, and per-admission audit
+    /// trail).
     pub fn direct_bind_policy_source(self: &Arc<Self>) -> crate::apns_wiring::BindingPolicySource {
         let result_src = self.direct_bind_policy_result_source();
         Arc::new(move || (result_src)().ok())
@@ -450,16 +462,17 @@ impl PtApp {
             }
             // Defense in depth: even if a config bypassed validation, never let a tag bound
             // by `require_tag_nodes` be admitted via legacy tag-only `require_tags`.
+            // Uses the shared `oab_tailnet_identity::normalize_tag` helper (#290).
             let bound_tags: std::collections::HashSet<String> = d
                 .require_tag_nodes
                 .iter()
-                .map(|b| b.tag.trim().to_ascii_lowercase())
+                .map(|b| oab_tailnet_identity::normalize_tag(&b.tag))
                 .filter(|t| !t.is_empty())
                 .collect();
             let effective_tags = d
                 .require_tags
                 .iter()
-                .filter(|t| !bound_tags.contains(&t.trim().to_ascii_lowercase()));
+                .filter(|t| !bound_tags.contains(&oab_tailnet_identity::normalize_tag(t)));
             let policy = oab_tailnet_identity::BindingPolicy::new(
                 oab_tailnet_identity::WhoIsMode::Enforce,
                 true,
@@ -478,6 +491,71 @@ impl PtApp {
         })
     }
 
+    /// In-memory resolver returning the last-known-good active `[direct_bind].require_tag_nodes`
+    /// bindings grouped by normalized tag (`oab_tailnet_identity::normalize_tag`), used for
+    /// per-admission APNs bound-tag override auditing (`#290`).
+    ///
+    /// Reads only from the in-memory snapshot seeded at startup and refreshed by the policy reload
+    /// hook on valid reloads — never performs synchronous disk I/O per admission and retains the
+    /// last-known-good bindings if a subsequent disk reload fails.
+    pub fn bound_tag_bindings_source(
+        self: &Arc<Self>,
+    ) -> crate::apns_wiring::BoundTagBindingsSource {
+        let bindings = Arc::clone(&self.bound_tag_bindings);
+        Arc::new(move || {
+            bindings
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        })
+    }
+
+    /// Installs a policy-reload watcher that detects newly introduced overlaps between static
+    /// `SENTINEL_APNS_REQUIRE_TAGS` and `[direct_bind].require_tag_nodes` on `policy.toml`
+    /// reloads, emitting a loud WARN banner and a structured audit record (`#290`).
+    ///
+    /// Seeds [`crate::apns_wiring::BoundTagOverrideTracker`] from the exact startup policy snapshot
+    /// used for the startup banner and reconciles any reload that already landed before hook
+    /// registration.
+    pub fn watch_apns_bound_tag_overrides(
+        &self,
+        env_tags: &[String],
+        audit: Option<crate::apns_wiring::ApnsEnforceAuditSink>,
+        on_warning: Option<crate::apns_wiring::BoundTagWarningSink>,
+    ) {
+        let tracker = Arc::new(crate::apns_wiring::BoundTagOverrideTracker::new(
+            env_tags,
+            self.startup_direct_bind.as_ref(),
+        ));
+        let handle_loaded: Arc<dyn Fn(&crate::policy_store::Loaded) + Send + Sync> =
+            Arc::new(move |loaded: &crate::policy_store::Loaded| {
+                let new_overlaps = tracker.diff_reload(loaded.cfg.direct_bind.as_ref());
+                if new_overlaps.is_empty() {
+                    return;
+                }
+                let banner = crate::apns_wiring::format_bound_tag_override_reload_banner(
+                    &new_overlaps,
+                    loaded.generation,
+                );
+                match on_warning.as_ref() {
+                    Some(cb) => cb(&banner),
+                    None => eprintln!("{banner}"),
+                }
+                crate::apns_wiring::emit_bound_tag_override_reload_audit(
+                    audit.as_ref(),
+                    loaded.generation,
+                    &new_overlaps,
+                );
+            });
+        self.policy
+            .add_policy_reloaded_hook(Arc::clone(&handle_loaded));
+        if let Some(cached) = self.policy.cached_loaded() {
+            if cached.generation > 1 {
+                handle_loaded(&cached);
+            }
+        }
+    }
+
     pub(crate) fn build(
         policy_path: std::path::PathBuf,
         cfg: Config,
@@ -487,8 +565,21 @@ impl PtApp {
         held_client: reqwest::Client,
         limits: hold::Limits,
     ) -> Arc<PtApp> {
+        let startup_direct_bind = cfg.direct_bind.clone();
+        let bound_tag_bindings = Arc::new(std::sync::RwLock::new(
+            crate::apns_wiring::active_bound_tags(startup_direct_bind.as_ref()),
+        ));
+        let policy = PolicyStore::new(policy_path, cfg, policy_text);
+        let bindings_slot = Arc::clone(&bound_tag_bindings);
+        policy.add_policy_reloaded_hook(Arc::new(move |loaded| {
+            let next = crate::apns_wiring::active_bound_tags(loaded.cfg.direct_bind.as_ref());
+            let mut guard = bindings_slot
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = next;
+        }));
         Arc::new(PtApp {
-            policy: PolicyStore::new(policy_path, cfg, policy_text),
+            policy,
             audit,
             client,
             held_client,
@@ -509,6 +600,8 @@ impl PtApp {
                 CAP_NOTIFY_COOLDOWN,
                 CAP_NOTIFY_MAX_IDENTITIES,
             ))),
+            startup_direct_bind,
+            bound_tag_bindings,
             #[cfg(any(test, feature = "matrix-upstream"))]
             pause: pause::Pause::new(),
         })

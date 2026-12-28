@@ -14,6 +14,7 @@ use ap_core::config::{self, AutopilotMaxTier, Config};
 use ap_core::policy::Snapshot;
 
 type OverrideReplacedHook = Arc<dyn Fn(AutopilotModeChangeRec) + Send + Sync>;
+type PolicyReloadedHook = Arc<dyn Fn(&Loaded) + Send + Sync>;
 
 fn tier_str(tier: AutopilotMaxTier) -> &'static str {
     match tier {
@@ -44,6 +45,7 @@ pub(crate) struct PolicyStore {
     slot: RwLock<Option<Loaded>>,
     generation: AtomicU64,
     on_override_replaced: RwLock<Option<OverrideReplacedHook>>,
+    on_policy_reloaded: RwLock<Vec<PolicyReloadedHook>>,
 }
 
 impl PolicyStore {
@@ -63,6 +65,7 @@ impl PolicyStore {
             slot: RwLock::new(Some(loaded)),
             generation: AtomicU64::new(1),
             on_override_replaced: RwLock::new(None),
+            on_policy_reloaded: RwLock::new(Vec::new()),
         }
     }
 
@@ -72,6 +75,20 @@ impl PolicyStore {
         if let Ok(mut guard) = self.on_override_replaced.write() {
             *guard = Some(hook);
         }
+    }
+
+    /// Registers a hook invoked whenever a disk reload parses a new valid policy snapshot (`#290`).
+    ///
+    /// Multiple hooks may be registered and are invoked in registration order.
+    pub(crate) fn add_policy_reloaded_hook(&self, hook: PolicyReloadedHook) {
+        if let Ok(mut guard) = self.on_policy_reloaded.write() {
+            guard.push(hook);
+        }
+    }
+
+    /// Returns the currently cached in-memory policy snapshot without reading disk.
+    pub(crate) fn cached_loaded(&self) -> Option<Loaded> {
+        self.slot.read().ok().and_then(|guard| guard.clone())
     }
 
     /// The policy in force now. `None` means the caller answers 503.
@@ -129,6 +146,16 @@ impl PolicyStore {
                 if let Some(hook) = hook_guard.as_ref() {
                     hook(rec);
                 }
+            }
+        }
+        if let Some(ref next) = loaded {
+            let hooks: Vec<PolicyReloadedHook> = self
+                .on_policy_reloaded
+                .read()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            for hook in hooks {
+                hook(next);
             }
         }
         loaded

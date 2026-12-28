@@ -647,7 +647,10 @@ a passthrough-only config has no per-UID rules"
                     eprintln!("{message}");
                     policy_src
                 }
-                ApnsPolicyResolution::StaticOverride { message } => {
+                ApnsPolicyResolution::StaticOverride { warning, message } => {
+                    if let Some(w) = warning {
+                        eprintln!("{w}");
+                    }
                     eprintln!("{message}");
                     None
                 }
@@ -704,16 +707,29 @@ a passthrough-only config has no per-UID rules"
                 policy_source,
                 self_id,
             ),
-            None => apns_wiring::ApnsWhoIsEnforce::new(
-                whois,
-                oab_tailnet_identity::BindingPolicy::new(
-                    oab_tailnet_identity::WhoIsMode::Enforce,
-                    true,
-                    apns_listen.require_users,
-                    apns_listen.require_tags,
-                ),
-                self_id,
-            ),
+            None => {
+                if !apns_listen.require_tags.is_empty() {
+                    app.watch_apns_bound_tag_overrides(
+                        &apns_listen.require_tags,
+                        Some(Arc::clone(&apns_audit)),
+                        None,
+                    );
+                }
+                let mut e = apns_wiring::ApnsWhoIsEnforce::new(
+                    whois,
+                    oab_tailnet_identity::BindingPolicy::new(
+                        oab_tailnet_identity::WhoIsMode::Enforce,
+                        true,
+                        apns_listen.require_users,
+                        apns_listen.require_tags.clone(),
+                    ),
+                    self_id,
+                );
+                if !apns_listen.require_tags.is_empty() {
+                    e = e.with_env_override_bound_tags(app.bound_tag_bindings_source());
+                }
+                e
+            }
         }
         .with_audit_sink(apns_audit);
         let apns_router = apns_state.router_with_whois_enforce(enforce);
@@ -891,6 +907,7 @@ enum ApnsPolicyResolution {
         message: &'static str,
     },
     StaticOverride {
+        warning: Option<String>,
         message: &'static str,
     },
     Reject {
@@ -905,7 +922,12 @@ fn resolve_apns_policy_mode(
     has_inheritable_policy: bool,
 ) -> ApnsPolicyResolution {
     if !apns_listen.require_users.is_empty() || !apns_listen.require_tags.is_empty() {
+        let overrides =
+            apns_wiring::find_bound_tag_overrides(&apns_listen.require_tags, direct_cfg);
+        let warning = (!overrides.is_empty())
+            .then(|| apns_wiring::format_bound_tag_override_startup_banner(&overrides));
         return ApnsPolicyResolution::StaticOverride {
+            warning,
             message: "auth-proxy: APNs listener using static SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS allowlist snapshot (restart required after allowlist changes)",
         };
     }
