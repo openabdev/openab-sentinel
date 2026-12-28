@@ -1074,9 +1074,12 @@ impl GateStore {
     /// Records a device's `last_acked_seq` and `last_seen_at` solely for retention floor
     /// protection and observability (never gates delivery semantics).
     pub fn record_device_ack(&self, device_id: &str, last_acked_seq: u64, now: OffsetDateTime) {
-        let _ = self
+        if let Err(e) = self
             .sync_log
-            .record_device_ack(device_id, last_acked_seq, now);
+            .record_device_ack(device_id, last_acked_seq, now)
+        {
+            eprintln!("sentinel-gate-core: failed to record device ack in sync log: {e}");
+        }
     }
 
     /// Executes an atomic `snapshot(N) + subscribe(N+1)` (or `replay + subscribe`) handshake
@@ -2107,27 +2110,27 @@ impl GateStore {
             return false;
         }
         Self::refresh_expiry_and_broadcast(&mut guard, cursor, OffsetDateTime::now_utc());
-        let Some(event) = guard.events.get_mut(&cursor) else {
+        let Some(event) = guard.events.get(&cursor) else {
             return false;
         };
         if event.status != EventStatus::Pending {
             return false;
         }
-        event.status = EventStatus::Approved;
+        let mut updated = event.clone();
+        updated.status = EventStatus::Approved;
         // Hold-only retention (#274): clear decoded payload immediately on autopilot decision.
-        event.payload = None;
-        event.autopilot_deadline_at = None;
+        updated.payload = None;
+        updated.autopilot_deadline_at = None;
         let marker = status_marker.trim();
-        if !marker.is_empty() && !event.title.contains(marker) {
-            if event.title.trim().is_empty() {
-                event.title = marker.to_string();
+        if !marker.is_empty() && !updated.title.contains(marker) {
+            if updated.title.trim().is_empty() {
+                updated.title = marker.to_string();
             } else {
-                event.title = format!("{}（{}）", event.title, marker);
+                updated.title = format!("{}（{}）", updated.title, marker);
             }
         }
-        let updated = event.clone();
         let now = OffsetDateTime::now_utc();
-        if let Ok(env) = guard.sync_log.append(
+        let env = match guard.sync_log.append(
             &updated.id,
             SyncEventKind::Transition,
             "approved",
@@ -2135,8 +2138,19 @@ impl GateStore {
             &updated,
             now,
         ) {
-            guard.next_cursor = env.seq.saturating_add(1);
+            Ok(env) => env,
+            Err(e) => {
+                eprintln!(
+                    "sentinel-gate-core: failed to commit autopilot approval for '{}' to sync log: {e}",
+                    updated.id
+                );
+                return false;
+            }
+        };
+        if let Some(event_mut) = guard.events.get_mut(&cursor) {
+            *event_mut = updated.clone();
         }
+        guard.next_cursor = env.seq.saturating_add(1);
         let _ = guard.tx.send(updated);
         true
     }
@@ -2149,17 +2163,17 @@ impl GateStore {
         let Some(&cursor) = guard.event_cursors.get(event_id) else {
             return false;
         };
-        let Some(event) = guard.events.get_mut(&cursor) else {
+        let now = OffsetDateTime::now_utc();
+        Self::refresh_expiry_and_broadcast(&mut guard, cursor, now);
+        let Some(event) = guard.events.get(&cursor) else {
             return false;
         };
-        Self::refresh_expiry(event, OffsetDateTime::now_utc());
         if event.status != EventStatus::Pending || event.autopilot_deadline_at.is_none() {
             return false;
         }
-        event.autopilot_deadline_at = None;
-        let updated = event.clone();
-        let now = OffsetDateTime::now_utc();
-        if let Ok(env) = guard.sync_log.append(
+        let mut updated = event.clone();
+        updated.autopilot_deadline_at = None;
+        let env = match guard.sync_log.append(
             &updated.id,
             SyncEventKind::Updated,
             "pending",
@@ -2167,8 +2181,19 @@ impl GateStore {
             &updated,
             now,
         ) {
-            guard.next_cursor = env.seq.saturating_add(1);
+            Ok(env) => env,
+            Err(e) => {
+                eprintln!(
+                    "sentinel-gate-core: failed to commit autopilot deadline clear for '{}' to sync log: {e}",
+                    updated.id
+                );
+                return false;
+            }
+        };
+        if let Some(event_mut) = guard.events.get_mut(&cursor) {
+            *event_mut = updated.clone();
         }
+        guard.next_cursor = env.seq.saturating_add(1);
         let _ = guard.tx.send(updated);
         true
     }
@@ -2191,35 +2216,35 @@ impl GateStore {
             return false;
         }
         Self::refresh_expiry_and_broadcast(&mut guard, cursor, OffsetDateTime::now_utc());
-        let Some(event) = guard.events.get_mut(&cursor) else {
+        let Some(event) = guard.events.get(&cursor) else {
             return false;
         };
         if event.status != EventStatus::Pending {
             return false;
         }
+        let mut updated = event.clone();
         let mut changed = false;
         if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
-            if event.title != t {
-                event.title = t;
+            if updated.title != t {
+                updated.title = t;
                 changed = true;
             }
         }
         if let Some(v) = visibility.filter(|s| !s.trim().is_empty()) {
-            if event.visibility.as_deref() != Some(v.as_str()) {
-                event.visibility = Some(v);
+            if updated.visibility.as_deref() != Some(v.as_str()) {
+                updated.visibility = Some(v);
                 changed = true;
             }
         }
         if let Some(login) = github_login.filter(|s| !s.trim().is_empty()) {
-            if event.github_login.as_deref() != Some(login.as_str()) {
-                event.github_login = Some(login);
+            if updated.github_login.as_deref() != Some(login.as_str()) {
+                updated.github_login = Some(login);
                 changed = true;
             }
         }
         if changed {
-            let updated = event.clone();
             let now = OffsetDateTime::now_utc();
-            if let Ok(env) = guard.sync_log.append(
+            let env = match guard.sync_log.append(
                 &updated.id,
                 SyncEventKind::Updated,
                 "pending",
@@ -2227,8 +2252,19 @@ impl GateStore {
                 &updated,
                 now,
             ) {
-                guard.next_cursor = env.seq.saturating_add(1);
+                Ok(env) => env,
+                Err(e) => {
+                    eprintln!(
+                        "sentinel-gate-core: failed to commit display metadata update for '{}' to sync log: {e}",
+                        updated.id
+                    );
+                    return false;
+                }
+            };
+            if let Some(event_mut) = guard.events.get_mut(&cursor) {
+                *event_mut = updated.clone();
             }
+            guard.next_cursor = env.seq.saturating_add(1);
             let _ = guard.tx.send(updated);
         }
         changed
@@ -2258,10 +2294,14 @@ impl GateStore {
         let mut out = Vec::new();
         let mut max_cursor = after;
         let mut transitioned = Vec::new();
-        for event in guard.events.values_mut() {
-            if Self::refresh_expiry(event, now) {
-                transitioned.push(event.clone());
+        for event in guard.events.values() {
+            let mut candidate = event.clone();
+            if Self::refresh_expiry(&mut candidate, now) {
+                transitioned.push((event.cursor, candidate));
             }
+        }
+        Self::commit_expired_transitions(&mut guard, transitioned, now);
+        for event in guard.events.values() {
             if event.cursor > max_cursor {
                 max_cursor = event.cursor;
             }
@@ -2275,8 +2315,47 @@ impl GateStore {
             }
             out.push(event.clone());
         }
-        Self::broadcast_expired_transitions(&mut guard, transitioned, now);
         (rx, out, max_cursor)
+    }
+
+    /// Lists events with `cursor > since` (if provided) and optional `status` filter,
+    /// returning both the matching events and the SQLite [`SyncStreamMeta`] (`epoch`,
+    /// `latest_seq`, `oldest_retained_seq`) captured under the **same write lock** after
+    /// committing any newly expired pending events.
+    ///
+    /// This guarantees that REST response bodies and sync headers (`x-sentinel-latest-cursor`,
+    /// `x-sentinel-sync-epoch`, `x-sentinel-sync-seq`, `x-sentinel-oldest-retained-seq`)
+    /// always reflect the exact same atomic state point.
+    pub fn list_events_with_sync_meta(
+        &self,
+        since: Option<u64>,
+        status: Option<EventStatus>,
+        now: OffsetDateTime,
+    ) -> (Vec<GateEvent>, SyncStreamMeta) {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        let after = since.unwrap_or(0);
+        let mut transitioned = Vec::new();
+        for event in guard.events.values() {
+            let mut candidate = event.clone();
+            if Self::refresh_expiry(&mut candidate, now) {
+                transitioned.push((event.cursor, candidate));
+            }
+        }
+        Self::commit_expired_transitions(&mut guard, transitioned, now);
+        let sync_meta = guard.sync_log.meta().expect("sync log meta read failed");
+        let mut out = Vec::new();
+        for event in guard.events.values() {
+            if event.cursor <= after {
+                continue;
+            }
+            if let Some(filter) = status {
+                if event.status != filter {
+                    continue;
+                }
+            }
+            out.push(event.clone());
+        }
+        (out, sync_meta)
     }
 
     /// Lists events with `cursor > since` (if provided) and optional `status` filter,
@@ -2288,31 +2367,8 @@ impl GateStore {
         status: Option<EventStatus>,
         now: OffsetDateTime,
     ) -> (Vec<GateEvent>, u64) {
-        let mut guard = self.inner.write().expect("store lock poisoned");
-        let after = since.unwrap_or(0);
-        let latest_cursor = guard
-            .sync_log
-            .meta()
-            .map(|m| m.latest_seq)
-            .unwrap_or_else(|_| guard.next_cursor.saturating_sub(1));
-        let mut out = Vec::new();
-        let mut transitioned = Vec::new();
-        for event in guard.events.values_mut() {
-            if Self::refresh_expiry(event, now) {
-                transitioned.push(event.clone());
-            }
-            if event.cursor <= after {
-                continue;
-            }
-            if let Some(filter) = status {
-                if event.status != filter {
-                    continue;
-                }
-            }
-            out.push(event.clone());
-        }
-        Self::broadcast_expired_transitions(&mut guard, transitioned, now);
-        (out, latest_cursor)
+        let (events, meta) = self.list_events_with_sync_meta(since, status, now);
+        (events, meta.latest_seq)
     }
 
     /// Lists events with `cursor > since` (if provided) and optional `status` filter.
@@ -2656,14 +2712,44 @@ impl GateStore {
             DecisionKind::Approve => EventStatus::Approved,
             DecisionKind::Deny => EventStatus::Denied,
         };
-        event.status = new_status;
-        event.resolved_decision = Some(req.decision);
-        event.resolved_decision_id = Some(req.decision_id.clone());
-        event.resolved_at = Some(resolved_at.clone());
+        let mut updated_event = event.clone();
+        updated_event.status = new_status;
+        updated_event.resolved_decision = Some(req.decision);
+        updated_event.resolved_decision_id = Some(req.decision_id.clone());
+        updated_event.resolved_at = Some(resolved_at.clone());
         // Hold-only retention (#274): clear decoded payload immediately once decided.
-        event.payload = None;
-        event.autopilot_deadline_at = None;
-        let updated_event = event.clone();
+        updated_event.payload = None;
+        updated_event.autopilot_deadline_at = None;
+
+        let status_str = match new_status {
+            EventStatus::Approved => "approved",
+            EventStatus::Denied => "denied",
+            EventStatus::Expired => "expired",
+            EventStatus::Pending => "pending",
+        };
+        // Commit SQLite sync log BEFORE mutating in-memory state or recording decision replay.
+        let env = guard
+            .sync_log
+            .append(
+                &updated_event.id,
+                SyncEventKind::Transition,
+                status_str,
+                true,
+                &updated_event,
+                now,
+            )
+            .map_err(|e| {
+                eprintln!(
+                    "sentinel-gate-core: failed to commit decision '{}' for '{}' to sync log: {e}",
+                    req.decision_id, req.event_id
+                );
+                GateError::internal_error("failed to persist decision to sync log")
+            })?;
+
+        if let Some(event_mut) = guard.events.get_mut(&cursor) {
+            *event_mut = updated_event.clone();
+        }
+        guard.next_cursor = env.seq.saturating_add(1);
 
         // Echoed unauthenticated client claim (not cryptographically verified in v1).
         let outcome = DecisionOutcome {
@@ -2692,22 +2778,6 @@ impl GateStore {
                 outcome: outcome.clone(),
             },
         );
-        let status_str = match new_status {
-            EventStatus::Approved => "approved",
-            EventStatus::Denied => "denied",
-            EventStatus::Expired => "expired",
-            EventStatus::Pending => "pending",
-        };
-        if let Ok(env) = guard.sync_log.append(
-            &updated_event.id,
-            SyncEventKind::Transition,
-            status_str,
-            true,
-            &updated_event,
-            now,
-        ) {
-            guard.next_cursor = env.seq.saturating_add(1);
-        }
         let _ = guard.tx.send(updated_event);
 
         Self::push_audit(
@@ -4057,21 +4127,32 @@ impl GateStore {
 
     fn sweep_expired_payloads_locked(inner: &RwLock<StoreInner>, now: OffsetDateTime) -> usize {
         let mut guard = inner.write().expect("store lock poisoned");
-        let mut purged = 0usize;
         let mut transitioned = Vec::new();
-        for event in guard.events.values_mut() {
+        for event in guard.events.values() {
             let had_payload = event.payload.is_some();
-            if Self::refresh_expiry(event, now) {
-                transitioned.push(event.clone());
+            let mut candidate = event.clone();
+            if Self::refresh_expiry(&mut candidate, now) {
+                transitioned.push((event.cursor, candidate, had_payload));
             }
-            if event.status == EventStatus::Expired && event.payload.is_some() {
-                event.payload = None;
-            }
-            if had_payload && event.status == EventStatus::Expired && event.payload.is_none() {
+        }
+        let mut purged = 0usize;
+        let to_commit: Vec<(u64, GateEvent)> = transitioned
+            .iter()
+            .map(|(c, ev, _)| (*c, ev.clone()))
+            .collect();
+        let committed_cursors = Self::commit_expired_transitions(&mut guard, to_commit, now);
+        for (cursor, _, had_payload) in transitioned {
+            if had_payload && committed_cursors.contains(&cursor) {
                 purged += 1;
             }
         }
-        Self::broadcast_expired_transitions(&mut guard, transitioned, now);
+        // Also clear stale payload bytes on any already-expired event.
+        for event in guard.events.values_mut() {
+            if event.status == EventStatus::Expired && event.payload.is_some() {
+                event.payload = None;
+                purged += 1;
+            }
+        }
         purged
     }
 
@@ -4116,15 +4197,15 @@ impl GateStore {
         }
     }
 
-    /// Refreshes expiry for a single event under `guard` and broadcasts once if it
-    /// transitioned from `Pending` to `Expired`.
+    /// Refreshes expiry for a single event under `guard`, committing to the SQLite sync log
+    /// **before** updating in-memory state and broadcasting once if it transitioned.
     fn refresh_expiry_and_broadcast(guard: &mut StoreInner, cursor: u64, now: OffsetDateTime) {
-        let transitioned = guard
-            .events
-            .get_mut(&cursor)
-            .and_then(|event| Self::refresh_expiry(event, now).then(|| event.clone()));
-        if let Some(event) = transitioned {
-            if let Ok(env) = guard.sync_log.append(
+        let candidate = guard.events.get(&cursor).and_then(|event| {
+            let mut next = event.clone();
+            Self::refresh_expiry(&mut next, now).then_some(next)
+        });
+        if let Some(event) = candidate {
+            match guard.sync_log.append(
                 &event.id,
                 SyncEventKind::Transition,
                 "expired",
@@ -4132,20 +4213,33 @@ impl GateStore {
                 &event,
                 now,
             ) {
-                guard.next_cursor = env.seq.saturating_add(1);
+                Ok(env) => {
+                    if let Some(event_mut) = guard.events.get_mut(&cursor) {
+                        *event_mut = event.clone();
+                    }
+                    guard.next_cursor = env.seq.saturating_add(1);
+                    let _ = guard.tx.send(event);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "sentinel-gate-core: failed to commit expiry transition for '{}' to sync log: {e}",
+                        event.id
+                    );
+                }
             }
-            let _ = guard.tx.send(event);
         }
     }
 
-    /// Broadcasts events that transitioned from `Pending` to `Expired` under the store lock.
-    fn broadcast_expired_transitions(
+    /// Commits expired transitions to SQLite **before** updating in-memory state and broadcasting.
+    /// Returns the list of event cursors that committed successfully.
+    fn commit_expired_transitions(
         guard: &mut StoreInner,
-        transitioned: Vec<GateEvent>,
+        transitioned: Vec<(u64, GateEvent)>,
         now: OffsetDateTime,
-    ) {
-        for event in transitioned {
-            if let Ok(env) = guard.sync_log.append(
+    ) -> Vec<u64> {
+        let mut committed = Vec::new();
+        for (cursor, event) in transitioned {
+            match guard.sync_log.append(
                 &event.id,
                 SyncEventKind::Transition,
                 "expired",
@@ -4153,10 +4247,23 @@ impl GateStore {
                 &event,
                 now,
             ) {
-                guard.next_cursor = env.seq.saturating_add(1);
+                Ok(env) => {
+                    if let Some(event_mut) = guard.events.get_mut(&cursor) {
+                        *event_mut = event.clone();
+                    }
+                    guard.next_cursor = env.seq.saturating_add(1);
+                    let _ = guard.tx.send(event);
+                    committed.push(cursor);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "sentinel-gate-core: failed to commit expiry transition for '{}' to sync log: {e}",
+                        event.id
+                    );
+                }
             }
-            let _ = guard.tx.send(event);
         }
+        committed
     }
 
     #[allow(clippy::too_many_arguments)]

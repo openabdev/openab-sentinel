@@ -11,6 +11,7 @@ use axum::Extension;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
+use http_body_util::BodyExt;
 use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 use sentinel_gate_core::{
@@ -786,4 +787,115 @@ async fn cold_start_issue_420_boundary_sequence_delivers_transition_n_plus_1() {
     }
 
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rest_events_body_and_sync_headers_are_atomic_under_concurrent_writes() {
+    let store = make_store();
+    let key = Arc::new(TestKey::generate());
+    enroll_device(&store, "dev-b4", &key);
+    let expected_epoch = store.sync_epoch();
+
+    let writer_store = store.clone();
+    let writer_key = Arc::clone(&key);
+    let writer = tokio::spawn(async move {
+        let now = OffsetDateTime::now_utc();
+        for i in 1..=80u64 {
+            let id = format!("b4-ev-{i}");
+            writer_store
+                .publish_event_atomic(sample_event(&id, now + Duration::minutes(10)), now)
+                .unwrap();
+            if i % 2 == 0 {
+                let dec_id = format!("b4-dec-{i}");
+                writer_store
+                    .submit_decision(
+                        &make_decision(
+                            "dev-b4",
+                            &writer_key,
+                            &id,
+                            &dec_id,
+                            DecisionKind::Approve,
+                            now,
+                        ),
+                        ALICE,
+                        now,
+                    )
+                    .unwrap();
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let mut last_seen_sync_seq = 0u64;
+    for _ in 0..80 {
+        let app = build_router(store.clone()).layer(Extension(PeerIdentity::new(ALICE, None)));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/events?status=pending")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let latest_cursor: u64 = resp
+            .headers()
+            .get(sentinel_gate_core::HEADER_LATEST_CURSOR)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let sync_seq: u64 = resp
+            .headers()
+            .get(HEADER_SYNC_SEQ)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let sync_epoch = resp
+            .headers()
+            .get(HEADER_SYNC_EPOCH)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let oldest_retained: u64 = resp
+            .headers()
+            .get(HEADER_OLDEST_RETAINED_SEQ)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        assert_eq!(sync_epoch, expected_epoch);
+        assert_eq!(
+            latest_cursor, sync_seq,
+            "HEADER_LATEST_CURSOR and HEADER_SYNC_SEQ must match atomically"
+        );
+        assert!(
+            sync_seq >= last_seen_sync_seq,
+            "sync_seq must be monotonically non-decreasing"
+        );
+        last_seen_sync_seq = sync_seq;
+        assert_eq!(oldest_retained, 1);
+
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let events: Vec<GateEvent> = serde_json::from_slice(&body).unwrap();
+        for ev in &events {
+            assert_eq!(ev.status, EventStatus::Pending);
+            assert!(
+                ev.cursor <= sync_seq,
+                "returned event cursor {} exceeded atomic sync_seq {sync_seq}",
+                ev.cursor
+            );
+        }
+    }
+
+    writer.await.unwrap();
 }

@@ -482,15 +482,13 @@ async fn list_events(
         now,
     )?;
     let locale = resolve_display_locale(&store, &device_id, query.locale.as_deref());
-    let (events, latest_cursor) =
-        store.list_events_with_latest_cursor(query.since, query.status, now);
-    let sync_meta = store.sync_meta();
+    let (events, sync_meta) = store.list_events_with_sync_meta(query.since, query.status, now);
     let events: Vec<_> = events
         .into_iter()
         .map(|ev| store.localize_event(ev, locale))
         .collect();
     let mut resp = (StatusCode::OK, Json(events)).into_response();
-    if let Ok(val) = latest_cursor.to_string().parse() {
+    if let Ok(val) = sync_meta.latest_seq.to_string().parse() {
         resp.headers_mut().insert(HEADER_LATEST_CURSOR, val);
     }
     if let Ok(val) = store.instance_id().parse() {
