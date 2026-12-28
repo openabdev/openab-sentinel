@@ -108,6 +108,7 @@ flowchart LR
 | [docs/runbooks/muse-stage2.md](docs/runbooks/muse-stage2.md) | Stage 2 gated passthrough operations (`hold`, Telegram buttons, `hold_mode = "async"`) |
 | [docs/runbooks/muse-key-rotation.md](docs/runbooks/muse-key-rotation.md) | Caller key rotation runbook |
 | [docs/runbooks/netfilter-selfcheck.md](docs/runbooks/netfilter-selfcheck.md) | Per-UID netfilter rules, `netcheck`, and `netprobe` |
+| [docs/runbooks/pre-deploy-device-checklist.md](docs/runbooks/pre-deploy-device-checklist.md) | Standard pre-deploy real-device push E2E checklist (Android FCM + iOS APNs, 4 scenarios via `tests/device/push_e2e.py`) |
 | [docs/recipes/kiro-cli.md](docs/recipes/kiro-cli.md) | Per-upstream credential scope recipe (Kiro CLI) |
 | [docs/design/](docs/design/) | Architecture & design docs (`phase1.md`, `credsd-lessons.md`, `muse-gated-passthrough.md`, `muse-async-poll.md`, `durable-audit.md`, `runtime-split.md`, `webauthn-approval.md`) |
 | [docs/status/phase1.md](docs/status/phase1.md) | Phase 1 implementation status |
