@@ -1915,10 +1915,13 @@ impl GateStore {
         let Some(&cursor) = guard.event_cursors.get(event_id) else {
             return false;
         };
+        if !guard.events.contains_key(&cursor) {
+            return false;
+        }
+        Self::refresh_expiry_and_broadcast(&mut guard, cursor, OffsetDateTime::now_utc());
         let Some(event) = guard.events.get_mut(&cursor) else {
             return false;
         };
-        Self::refresh_expiry(event, OffsetDateTime::now_utc());
         if event.status != EventStatus::Pending {
             return false;
         }
@@ -1952,10 +1955,13 @@ impl GateStore {
         let Some(&cursor) = guard.event_cursors.get(event_id) else {
             return false;
         };
+        if !guard.events.contains_key(&cursor) {
+            return false;
+        }
+        Self::refresh_expiry_and_broadcast(&mut guard, cursor, OffsetDateTime::now_utc());
         let Some(event) = guard.events.get_mut(&cursor) else {
             return false;
         };
-        Self::refresh_expiry(event, OffsetDateTime::now_utc());
         if event.status != EventStatus::Pending {
             return false;
         }
@@ -2008,8 +2014,11 @@ impl GateStore {
         let after = since.unwrap_or(0);
         let mut out = Vec::new();
         let mut max_cursor = after;
+        let mut transitioned = Vec::new();
         for event in guard.events.values_mut() {
-            Self::refresh_expiry(event, now);
+            if Self::refresh_expiry(event, now) {
+                transitioned.push(event.clone());
+            }
             if event.cursor > max_cursor {
                 max_cursor = event.cursor;
             }
@@ -2023,6 +2032,7 @@ impl GateStore {
             }
             out.push(event.clone());
         }
+        Self::broadcast_expired_transitions(&guard, transitioned);
         (rx, out, max_cursor)
     }
 
@@ -2039,8 +2049,11 @@ impl GateStore {
         let after = since.unwrap_or(0);
         let latest_cursor = guard.next_cursor.saturating_sub(1);
         let mut out = Vec::new();
+        let mut transitioned = Vec::new();
         for event in guard.events.values_mut() {
-            Self::refresh_expiry(event, now);
+            if Self::refresh_expiry(event, now) {
+                transitioned.push(event.clone());
+            }
             if event.cursor <= after {
                 continue;
             }
@@ -2051,6 +2064,7 @@ impl GateStore {
             }
             out.push(event.clone());
         }
+        Self::broadcast_expired_transitions(&guard, transitioned);
         (out, latest_cursor)
     }
 
@@ -2071,12 +2085,17 @@ impl GateStore {
                 "event '{event_id}' not found"
             )));
         };
-        let event = guard
+        if !guard.events.contains_key(&cursor) {
+            return Err(GateError::event_not_found(format!(
+                "event '{event_id}' not found"
+            )));
+        }
+        Self::refresh_expiry_and_broadcast(&mut guard, cursor, now);
+        guard
             .events
-            .get_mut(&cursor)
-            .ok_or_else(|| GateError::event_not_found(format!("event '{event_id}' not found")))?;
-        Self::refresh_expiry(event, now);
-        Ok(event.clone())
+            .get(&cursor)
+            .cloned()
+            .ok_or_else(|| GateError::event_not_found(format!("event '{event_id}' not found")))
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<GateEvent> {
@@ -2334,13 +2353,19 @@ impl GateStore {
             )));
         }
 
+        if !guard.events.contains_key(&cursor) {
+            return Err(GateError::event_not_found(format!(
+                "event '{}' not found",
+                req.event_id
+            )));
+        }
+        Self::refresh_expiry_and_broadcast(&mut guard, cursor, now);
         let Some(event) = guard.events.get_mut(&cursor) else {
             return Err(GateError::event_not_found(format!(
                 "event '{}' not found",
                 req.event_id
             )));
         };
-        Self::refresh_expiry(event, now);
 
         if event.status == EventStatus::Expired {
             Self::push_audit(
@@ -3768,22 +3793,18 @@ impl GateStore {
         let mut purged = 0usize;
         let mut transitioned = Vec::new();
         for event in guard.events.values_mut() {
-            let was_pending = event.status == EventStatus::Pending;
             let had_payload = event.payload.is_some();
-            Self::refresh_expiry(event, now);
+            if Self::refresh_expiry(event, now) {
+                transitioned.push(event.clone());
+            }
             if event.status == EventStatus::Expired && event.payload.is_some() {
                 event.payload = None;
             }
             if had_payload && event.status == EventStatus::Expired && event.payload.is_none() {
                 purged += 1;
             }
-            if was_pending && event.status == EventStatus::Expired {
-                transitioned.push(event.clone());
-            }
         }
-        for event in transitioned {
-            let _ = guard.tx.send(event);
-        }
+        Self::broadcast_expired_transitions(&guard, transitioned);
         purged
     }
 
@@ -3810,16 +3831,39 @@ impl GateStore {
 
     /// Expires a pending event once `now > expiry`, or immediately if `expiry`
     /// cannot be parsed as RFC 3339 (fail-closed aging).
-    fn refresh_expiry(event: &mut GateEvent, now: OffsetDateTime) {
+    /// Returns `true` iff the event transitioned from `Pending` to `Expired`.
+    fn refresh_expiry(event: &mut GateEvent, now: OffsetDateTime) -> bool {
         if event.status == EventStatus::Pending {
             match parse_rfc3339(&event.expiry) {
-                Ok(exp) if now <= exp => {}
+                Ok(exp) if now <= exp => false,
                 Ok(_) | Err(_) => {
                     event.status = EventStatus::Expired;
                     // Hold-only retention (#274): clear decoded payload immediately on expiry.
                     event.payload = None;
+                    true
                 }
             }
+        } else {
+            false
+        }
+    }
+
+    /// Refreshes expiry for a single event under `guard` and broadcasts once if it
+    /// transitioned from `Pending` to `Expired`.
+    fn refresh_expiry_and_broadcast(guard: &mut StoreInner, cursor: u64, now: OffsetDateTime) {
+        let transitioned = guard
+            .events
+            .get_mut(&cursor)
+            .and_then(|event| Self::refresh_expiry(event, now).then(|| event.clone()));
+        if let Some(event) = transitioned {
+            let _ = guard.tx.send(event);
+        }
+    }
+
+    /// Broadcasts events that transitioned from `Pending` to `Expired` under the store lock.
+    fn broadcast_expired_transitions(guard: &StoreInner, transitioned: Vec<GateEvent>) {
+        for event in transitioned {
+            let _ = guard.tx.send(event);
         }
     }
 

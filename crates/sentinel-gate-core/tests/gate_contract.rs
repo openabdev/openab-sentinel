@@ -899,6 +899,19 @@ async fn ws_atomic_catchup_no_duplicates_and_revoke_terminates_stream() {
         Some("private".to_string()),
         Some("late-actor-login".to_string()),
     ));
+    // update_event_display_metadata triggered the first Pending -> Expired transition,
+    // so WS receives that single Expired status frame (without the rejected metadata update).
+    let msg_exp_done = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("ws should deliver expired transition triggered by display-metadata check")
+        .unwrap()
+        .unwrap();
+    let evt_exp_done: GateEvent = serde_json::from_str(&msg_exp_done.into_text().unwrap()).unwrap();
+    assert_eq!(evt_exp_done.id, "evt_expired_meta");
+    assert_eq!(evt_exp_done.cursor, p_exp.event.cursor);
+    assert_eq!(evt_exp_done.status, EventStatus::Expired);
+    assert_ne!(evt_exp_done.title, "Should not broadcast");
+    assert!(evt_exp_done.github_login.is_none());
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(120), ws.next())
             .await
@@ -1151,6 +1164,140 @@ async fn ws_forwards_all_non_pending_status_transitions_without_cursor_regressio
             .await
             .is_err(),
         "replay must not send extra frames or resurrect decided cards"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn ws_forwards_non_sweep_expiry_transition_exactly_once() {
+    let store = make_store();
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+    enroll_alice(&store, &key);
+
+    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let url = format!("ws://{addr}/api/v1/events/stream");
+    let (mut ws, _) = connect_async(&url).await.expect("ws connect");
+
+    let p = store
+        .publish_event_atomic(
+            sample_event_input(
+                "evt_non_sweep_exp",
+                now + Duration::seconds(30),
+                RiskLevel::Orange,
+            ),
+            now,
+        )
+        .unwrap();
+    let pending_msg = ws.next().await.unwrap().unwrap();
+    let pending_evt: GateEvent = serde_json::from_str(&pending_msg.into_text().unwrap()).unwrap();
+    assert_eq!(pending_evt.id, "evt_non_sweep_exp");
+    assert_eq!(pending_evt.cursor, p.event.cursor);
+    assert_eq!(pending_evt.status, EventStatus::Pending);
+
+    // Trigger Pending -> Expired on a NON-sweep path (get_event) first.
+    let expired_at = now + Duration::seconds(60);
+    let fetched = store.get_event("evt_non_sweep_exp", expired_at).unwrap();
+    assert_eq!(fetched.status, EventStatus::Expired);
+
+    // Connected subscriber must still receive exactly one `expired` frame.
+    let msg_exp = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("ws should deliver non-sweep expired transition")
+        .unwrap()
+        .unwrap();
+    let val_exp: serde_json::Value = serde_json::from_str(&msg_exp.into_text().unwrap()).unwrap();
+    assert_eq!(val_exp["id"], json!("evt_non_sweep_exp"));
+    assert_eq!(val_exp["cursor"], json!(p.event.cursor));
+    assert_eq!(val_exp["status"], json!("expired"));
+
+    // Subsequent REST touches, second subscribe, and sweep must not re-broadcast.
+    let _ = store.get_event("evt_non_sweep_exp", expired_at).unwrap();
+    let _ = store.list_events(None, None, expired_at);
+    let _ = store.subscribe_and_snapshot(None, None, expired_at);
+    assert_eq!(store.sweep_expired_payloads_at(expired_at), 0);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(120), ws.next())
+            .await
+            .is_err(),
+        "already-expired event must not emit duplicate frames on WS"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn ws_since_cursor_skips_terminal_transition_for_unseen_pending() {
+    let store = make_store();
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+    enroll_alice(&store, &key);
+
+    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Publish event at cursor C1; connect with ?since=C1 so Pending frame for C1 is never sent.
+    let p_ap = store
+        .publish_event_atomic(
+            sample_event_input(
+                "evt_unseen_ap",
+                now + Duration::minutes(10),
+                RiskLevel::Orange,
+            ),
+            now,
+        )
+        .unwrap();
+    let url_ap = format!(
+        "ws://{addr}/api/v1/events/stream?since={}",
+        p_ap.event.cursor
+    );
+    let (mut ws_ap, _) = connect_async(&url_ap).await.expect("ws connect");
+
+    assert!(store.resolve_autopilot_event("evt_unseen_ap", "已由 autopilot 放行"));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(150), ws_ap.next())
+            .await
+            .is_err(),
+        "subscriber that never received Pending for C1 must not receive Approved transition"
+    );
+
+    // Same negative check for expiry transition on an unseen event C2.
+    let p_exp = store
+        .publish_event_atomic(
+            sample_event_input(
+                "evt_unseen_exp",
+                now + Duration::seconds(30),
+                RiskLevel::Orange,
+            ),
+            now,
+        )
+        .unwrap();
+    let url_exp = format!(
+        "ws://{addr}/api/v1/events/stream?since={}",
+        p_exp.event.cursor
+    );
+    let (mut ws_exp, _) = connect_async(&url_exp).await.expect("ws connect");
+
+    let expired = store
+        .get_event("evt_unseen_exp", now + Duration::seconds(60))
+        .unwrap();
+    assert_eq!(expired.status, EventStatus::Expired);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(150), ws_exp.next())
+            .await
+            .is_err(),
+        "subscriber that never received Pending for C2 must not receive Expired transition"
     );
 
     server.abort();
