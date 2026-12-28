@@ -5477,6 +5477,12 @@ decision = "hold"
             ),
             (
                 "POST",
+                "/github/repos/org/repo/issues;x=1",
+                br#"{"title":"New issue"}"#,
+                sentinel_gate_core::RiskLevel::Red,
+            ),
+            (
+                "POST",
                 "/github/repos/org/repo/issues/1/comments",
                 br#"{"body":"hi"}"#,
                 sentinel_gate_core::RiskLevel::None,
@@ -5496,6 +5502,15 @@ decision = "hold"
             let id = accepted["request_id"].as_str().unwrap().to_string();
             let ev = store.get_event(&id, now).expect("gate event stored");
             assert_eq!(ev.risk, expected_risk, "{method} {path}");
+            // CardDisplay carries no risk/tier field; clients render directly from the
+            // wire-serialized GateEvent.risk value. Pin the serialized field here too.
+            let wire_ev = serde_json::to_value(&ev).expect("serialize GateEvent");
+            let expected_wire_risk =
+                serde_json::to_value(expected_risk).expect("serialize RiskLevel");
+            assert_eq!(
+                wire_ev["risk"], expected_wire_risk,
+                "wire GateEvent.risk for {method} {path}"
+            );
             let _ = f.app.hold.deny(&id, "test-cleanup");
         }
     }

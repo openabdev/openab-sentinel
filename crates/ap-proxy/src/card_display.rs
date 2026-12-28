@@ -2442,6 +2442,85 @@ mod tests {
         assert_eq!(b.title, "GraphQL batch: createIssue, mergePullRequest");
         assert_eq!(q.title, "");
 
+        // Batched mutation titles exceeding MAX_DISPLAY_TITLE_CHARS truncate with an ellipsis.
+        let long_fields = (0..10)
+            .map(|i| format!("veryLongMutationName{i}(input:{{}}) {{ clientMutationId }}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let long_batched = format!(r#"{{"query":"mutation {{ {long_fields} }}"}}"#);
+        let lb = build_card_display(
+            "POST",
+            "/graphql",
+            Some(long_batched.as_bytes()),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(!lb.mapped);
+        assert_eq!(lb.action, "POST graphql");
+        assert!(lb.title.starts_with("GraphQL batch: veryLongMutationName0"));
+        assert!(lb.title.ends_with('…'));
+        assert_eq!(lb.title.chars().count(), MAX_DISPLAY_TITLE_CHARS + 1);
+
+        // Exact boundary (== MAX_DISPLAY_TITLE_CHARS): must NOT truncate and must have no ellipsis.
+        let prefix = "GraphQL batch: ";
+        let op_a = "alphaOp";
+        let exact_op_b_len = MAX_DISPLAY_TITLE_CHARS - prefix.len() - op_a.len() - ", ".len();
+        let op_b_exact = "b".repeat(exact_op_b_len);
+        let exact_expected = format!("{prefix}{op_a}, {op_b_exact}");
+        assert_eq!(exact_expected.chars().count(), MAX_DISPLAY_TITLE_CHARS);
+        let exact_doc = format!(
+            r#"{{"query":"mutation {{ {op_a}(input:{{}}) {{ clientMutationId }} {op_b_exact}(input:{{}}) {{ clientMutationId }} }}"}}"#
+        );
+        let exact_card = build_card_display(
+            "POST",
+            "/graphql",
+            Some(exact_doc.as_bytes()),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(!exact_card.mapped);
+        assert_eq!(exact_card.action, "POST graphql");
+        assert_eq!(exact_card.title, exact_expected);
+        assert!(!exact_card.title.ends_with('…'));
+
+        // Off-by-one boundary (== MAX_DISPLAY_TITLE_CHARS + 1): must truncate with trailing ellipsis.
+        let op_b_over = "b".repeat(exact_op_b_len + 1);
+        let over_full = format!("{prefix}{op_a}, {op_b_over}");
+        assert_eq!(over_full.chars().count(), MAX_DISPLAY_TITLE_CHARS + 1);
+        let over_doc = format!(
+            r#"{{"query":"mutation {{ {op_a}(input:{{}}) {{ clientMutationId }} {op_b_over}(input:{{}}) {{ clientMutationId }} }}"}}"#
+        );
+        let over_card = build_card_display(
+            "POST",
+            "/graphql",
+            Some(over_doc.as_bytes()),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(!over_card.mapped);
+        assert_eq!(over_card.action, "POST graphql");
+        assert_eq!(over_card.title, format!("{exact_expected}…"));
+        assert!(over_card.title.ends_with('…'));
+        assert_eq!(over_card.title.chars().count(), MAX_DISPLAY_TITLE_CHARS + 1);
+
+        // A single unknown mutation keeps the empty-title fallback.
+        let unknown_single =
+            br#"{"query":"mutation { totallyUnknownOp(input:{}) { clientMutationId } }"}"#;
+        let u = build_card_display(
+            "POST",
+            "/graphql",
+            Some(unknown_single),
+            "api.example.test",
+            None,
+            None,
+        );
+        assert!(!u.mapped);
+        assert_eq!(u.action, "POST graphql");
+        assert_eq!(u.title, "");
+
         // closePullRequest / closeIssue / reopenPullRequest / reopenIssue use the
         // closed state-transition verbs (#293) and preserve the concrete operation name in title.
         let close_pr = br#"{"query":"mutation { closePullRequest(input:{pullRequestId:\"PR_1\"}) { clientMutationId } }"}"#;
