@@ -566,4 +566,143 @@ class SyncProtocolTest {
         assertEquals("inst-abc", snap.instanceId)
         assertFalse(snap.events.isEmpty())
     }
+
+    @Test
+    fun lateRestSnapshotCannotOverwriteActiveSyncStateOrRollBackSeq() {
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val epoch = state.resetFor(endpoint)
+
+        // Apply authoritative sync snapshot at seq=10 with evt_10.
+        assertTrue(
+            state.applySyncSnapshot(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                snapshotEpoch = "ep-1",
+                snapshotSeq = 10L,
+                pending = listOf(makeEvent("evt_10", cursor = 10L))
+            )
+        )
+        // Apply live sync event at seq=11 adding evt_11.
+        assertEquals(
+            SyncApplyResult.Applied,
+            state.applySyncEvent(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                eventEpoch = "ep-1",
+                seq = 11L,
+                eventId = "evt_11",
+                kind = SyncEventKind.CREATED,
+                payload = makeEvent("evt_11", cursor = 11L, status = EventStatus.PENDING)
+            )
+        )
+        assertEquals(listOf("evt_10", "evt_11"), state.currentEvents.map { it.id })
+        assertEquals(11L, state.currentLastSeenSeq)
+
+        // Inject a stale late REST response carrying an older/different card set.
+        val restAccepted = state.reconcileSnapshotIfActive(
+            endpoint = endpoint,
+            epoch = epoch,
+            isDemoMode = false,
+            snapshot = listOf(makeEvent("stale_rest_9", cursor = 9L)),
+            snapshotStartSeq = 0L,
+            previousCursor = 9L,
+            latestCursor = 9L,
+            instanceId = "inst-old"
+        )
+        assertFalse("Late REST reconcile must be rejected while sync protocol is active", restAccepted)
+        assertEquals(listOf("evt_10", "evt_11"), state.currentEvents.map { it.id })
+        assertEquals("ep-1", state.currentSyncEpoch)
+        assertEquals(11L, state.currentLastSeenSeq)
+    }
+
+    @Test
+    fun unknownEventStatusIsStrictAndNeverFailsOpenToPending() {
+        assertEquals(EventStatus.UNKNOWN, EventStatus.fromWire("cancelled"))
+        assertEquals(EventStatus.UNKNOWN, EventStatus.fromWire("future_terminal"))
+        assertEquals(EventStatus.UNKNOWN, EventStatus.fromWire(""))
+        assertEquals(EventStatus.PENDING, EventStatus.fromWire("pending"))
+        assertEquals(EventStatus.SUPERSEDED, EventStatus.fromWire("SUPERSEDED"))
+
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val epoch = state.resetFor(endpoint)
+
+        // Snapshot containing an unknown-status card must drop it fail-closed.
+        assertTrue(
+            state.applySyncSnapshot(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                snapshotEpoch = "ep-1",
+                snapshotSeq = 10L,
+                pending = listOf(
+                    makeEvent("evt_good", cursor = 10L, status = EventStatus.PENDING),
+                    makeEvent("evt_unknown", cursor = 10L, status = EventStatus.UNKNOWN)
+                )
+            )
+        )
+        assertEquals(listOf("evt_good"), state.currentEvents.map { it.id })
+
+        // Transitioning an existing pending card to an unknown status removes it fail-closed.
+        val parsedUnknown = GateEvent.fromJson(JSONObject(eventJsonObj("evt_good", 11L, "cancelled")))
+        assertEquals(EventStatus.UNKNOWN, parsedUnknown.status)
+        assertEquals(
+            SyncApplyResult.Applied,
+            state.applySyncEvent(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                eventEpoch = "ep-1",
+                seq = 11L,
+                eventId = "evt_good",
+                kind = SyncEventKind.TRANSITION,
+                payload = parsedUnknown
+            )
+        )
+        assertTrue(state.currentEvents.isEmpty())
+        assertEquals(11L, state.currentLastSeenSeq)
+    }
+
+    @Test
+    fun socketWithAutoAckDisabledDefersAckUntilExplicitSendAckAfterApply() {
+        val transport = SyncScriptedTransport()
+        val warnings = mutableListOf<String>()
+        val snapshots = mutableListOf<ServerSyncMessage.Snapshot>()
+        val events = mutableListOf<ServerSyncMessage.Event>()
+
+        val socket = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate.example.com",
+            autoAck = false,
+            onSyncSnapshot = { snapshots.add(it) },
+            onSyncEvent = { events.add(it) },
+            onProtocolWarning = { warnings.add(it) },
+            scheduler = SyncManualScheduler()
+        )
+
+        socket.connect()
+        val (ws, listener) = transport.sockets[0]
+        listener.onOpen(ws, ok101())
+        assertHelloFrame(ws.sentMessages[0], null, 0L)
+
+        // Snapshot delivered -> NO Ack yet until caller applies & calls sendAck.
+        listener.onMessage(ws, snapshotFrame("ep-1", 20L, pendingJson = listOf(eventJsonObj("e20", 20L))))
+        assertEquals(1, snapshots.size)
+        assertEquals(1, ws.sentMessages.size)
+        assertTrue(socket.sendAck(20L))
+        assertAckFrame(ws.sentMessages[1], 20L)
+
+        // Event with unknown status triggers warning and defers Ack.
+        listener.onMessage(ws, eventFrame("ep-1", 21L, "e20", "transition", "cancelled"))
+        assertEquals(1, events.size)
+        assertEquals(1, warnings.size)
+        assertEquals(2, ws.sentMessages.size)
+        assertTrue(socket.sendAck(21L))
+        assertAckFrame(ws.sentMessages[2], 21L)
+
+        socket.shutdown()
+    }
 }

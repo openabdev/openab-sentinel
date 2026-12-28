@@ -65,6 +65,7 @@ class EventFeedSocket(
     private val onReconnectExhausted: () -> Unit = {},
     private val onAuthFailure: () -> Unit = {},
     private val locale: String? = null,
+    private val autoAck: Boolean = true,
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
 ) {
     companion object {
@@ -206,6 +207,19 @@ class EventFeedSocket(
             syncEpoch = epoch?.trim()?.takeIf { it.isNotEmpty() }
             lastSeenSeq = seq.coerceAtLeast(0L)
         }
+    }
+
+    /**
+     * Sends a `ClientSyncMessage.Ack` frame for [seq] on the currently open WebSocket.
+     * Callers using `autoAck = false` invoke this strictly AFTER applying and persisting
+     * the corresponding `Snapshot` or `Event`.
+     */
+    fun sendAck(seq: Long): Boolean {
+        val activeSocket = synchronized(lock) {
+            if (stopped) return false
+            socket
+        } ?: return false
+        return activeSocket.send(ClientSyncMessage.Ack(seq.coerceAtLeast(0L)).toWireJson())
     }
 
     /**
@@ -375,8 +389,13 @@ class EventFeedSocket(
                 val seq = message.snapshotSeq.coerceAtLeast(0L)
                 syncEpoch = message.epoch
                 lastSeenSeq = seq
+                if (message.pending.any { it.status == com.ttmuse.sentinel.model.EventStatus.UNKNOWN }) {
+                    onProtocolWarning("Sync snapshot contained event(s) with unknown status; dropped fail-closed")
+                }
                 onSyncSnapshot(message)
-                webSocket.send(ClientSyncMessage.Ack(seq).toWireJson())
+                if (autoAck) {
+                    webSocket.send(ClientSyncMessage.Ack(seq).toWireJson())
+                }
             }
             is ServerSyncMessage.Event -> {
                 if (syncEpoch == null || message.epoch != syncEpoch) {
@@ -397,9 +416,14 @@ class EventFeedSocket(
                     )
                     return
                 }
+                if (message.payload.status == com.ttmuse.sentinel.model.EventStatus.UNKNOWN) {
+                    onProtocolWarning("Unknown event status for ${message.eventId}; dropping fail-closed")
+                }
                 lastSeenSeq = message.seq
                 onSyncEvent(message)
-                webSocket.send(ClientSyncMessage.Ack(message.seq).toWireJson())
+                if (autoAck) {
+                    webSocket.send(ClientSyncMessage.Ack(message.seq).toWireJson())
+                }
             }
             is ServerSyncMessage.ReplayComplete -> {
                 if (syncEpoch != null && message.epoch != syncEpoch) {

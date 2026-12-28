@@ -127,6 +127,7 @@ class LiveFeedState {
     val currentSyncEpoch: String? get() = syncEpoch
     val currentLastSeenSeq: Long get() = lastSeenSeq
     val isSyncCaughtUp: Boolean get() = syncCaughtUp
+    val isSyncActive: Boolean get() = syncCaughtUp || syncEpoch != null
 
     fun isKnownExpired(eventId: String): Boolean =
         eventId in expiredEventIds
@@ -297,7 +298,8 @@ class LiveFeedState {
                 events.add(payload)
             }
         } else {
-            // Terminal transition (approved/denied/expired/superseded): remove card or clean no-op if unseen.
+            // Terminal or unknown status (approved/denied/expired/superseded/unknown):
+            // remove card or clean no-op if unseen; never render as actionable pending.
             events.removeAll { it.id == effectiveId && it.source != EventSource.LOCAL_SIMULATED }
             eventLiveSeq.remove(effectiveId)
             if (payload.status == EventStatus.EXPIRED || payload.isExpired(nowEpochMs)) {
@@ -306,7 +308,7 @@ class LiveFeedState {
                 if (existing != null) {
                     retainExpired(existing, nowEpochMs)
                 }
-            } else if (kind == SyncEventKind.TRANSITION) {
+            } else if (kind == SyncEventKind.TRANSITION || payload.status == EventStatus.UNKNOWN) {
                 decidedIds.add(effectiveId)
             }
         }
@@ -415,6 +417,11 @@ class LiveFeedState {
         onCursorRegressed: (Long) -> Unit = {}
     ): Boolean {
         if (isDemoMode || epoch != activeEpoch || activeEndpoint != endpoint) {
+            return false
+        }
+        // B5-F1: Once sync protocol state is active, ignore legacy REST snapshot writes so
+        // late REST responses can never overwrite sync state or roll back lastSeenSeq.
+        if (isSyncActive) {
             return false
         }
         val normalizedInstanceId = instanceId?.trim()?.takeIf { it.isNotEmpty() }

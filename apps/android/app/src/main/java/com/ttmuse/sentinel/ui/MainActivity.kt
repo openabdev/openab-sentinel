@@ -339,6 +339,15 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         if (store.demoModeEnabled) return
         val profile = store.getActiveProfile() ?: return
         if (!profile.isPaired) return
+        // B5-F1: When sync protocol is active, do not issue a parallel REST reconcile write
+        // that can race against WS sync state; let the sync socket reconnect with Hello.
+        val socket = eventSocket
+        if (socket != null) {
+            if (!wsConnected) {
+                socket.resetReconnectBudgetAndReconnect()
+            }
+            return
+        }
         val sessionEpoch = liveFeedState.currentEpoch
         val snapshotStartSeq = liveFeedState.markSnapshotStart()
         resyncJob?.cancel()
@@ -1329,44 +1338,13 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     private fun startLiveFeed(profile: EndpointProfile, sessionEpoch: Long) {
         if (store.demoModeEnabled || isFeedAuthBlocked()) return
-        val activeGate = sessionRouter.activeGateClient()
         val activeFeed = sessionRouter.activeFeedTransport()
 
-        val initialSnapshotStartSeq = liveFeedState.markSnapshotStart()
-        catchUpJob = scope.launch(Dispatchers.IO) {
-            try {
-                val caughtUp = activeGate.listEventsSnapshot(
-                    endpointRaw = profile.endpoint,
-                    since = null,
-                    status = EventStatus.PENDING,
-                    locale = store.appLanguage.wireValue
-                )
-                withContext(Dispatchers.Main) {
-                    reconcileSnapshot(
-                        snapshot = caughtUp.events,
-                        endpoint = profile.endpoint,
-                        sessionEpoch = sessionEpoch,
-                        snapshotStartSeq = initialSnapshotStartSeq,
-                        latestCursor = caughtUp.latestCursor,
-                        instanceId = caughtUp.instanceId
-                    )
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w("SentinelWS", "Initial catch-up failed", e)
-                withContext(Dispatchers.Main) {
-                    if (!store.demoModeEnabled && liveFeedState.currentEpoch == sessionEpoch) {
-                        initialCatchUpFailed = true
-                        if (wsConnected) {
-                            newCardTracker.markSeededIfUnseeded()
-                        }
-                        wsLastError = lctx().getString(R.string.status_catchup_error, e.message ?: "")
-                        updateConnectionIndicator()
-                    }
-                }
-            }
-        }
+        // B5-F1: Under ?protocol=sync, the WebSocket Hello handshake is the single authoritative
+        // source of truth for snapshots and replays. Do not launch a competing REST catch-up job
+        // that could overwrite sync state out of order.
+        catchUpJob?.cancel()
+        catchUpJob = null
 
         activeTransportEndpoint = profile.endpoint.trim()
         wsConnected = false
@@ -1383,6 +1361,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             initialSyncEpoch = profile.syncEpoch,
             initialLastSeenSeq = profile.lastSeenSeq,
             locale = store.appLanguage.wireValue,
+            autoAck = false,
             onSyncSnapshot = { snapshot ->
                 runOnUiThread { applySyncSnapshot(snapshot, profile.endpoint, sessionEpoch) }
             },
@@ -1396,32 +1375,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 runOnUiThread { mergeEvents(listOf(evt), profile.endpoint, sessionEpoch) }
             },
             onResyncRequested = { _ ->
-                val resyncSnapshotStartSeq = liveFeedState.markSnapshotStart()
-                resyncJob?.cancel()
-                resyncJob = scope.launch(Dispatchers.IO) {
-                    runCatching {
-                        sessionRouter.activeGateClient()
-                            .listEventsSnapshot(
-                                profile.endpoint,
-                                since = null,
-                                status = EventStatus.PENDING,
-                                locale = store.appLanguage.wireValue
-                            )
-                    }.onSuccess { snap ->
-                        withContext(Dispatchers.Main) {
-                            reconcileSnapshot(
-                                snapshot = snap.events,
-                                endpoint = profile.endpoint,
-                                sessionEpoch = sessionEpoch,
-                                snapshotStartSeq = resyncSnapshotStartSeq,
-                                latestCursor = snap.latestCursor,
-                                instanceId = snap.instanceId
-                            )
-                        }
-                    }.onFailure { err ->
-                        Log.w("SentinelWS", "REST resync failed", err)
-                    }
-                }
+                // B5-F1: Force an authoritative sync protocol Snapshot instead of legacy REST reconcile.
+                eventSocket?.forceSyncSnapshotReconnect()
             },
             onStateChange = { connected ->
                 runOnUiThread {
@@ -1528,6 +1483,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             }
         )
         if (accepted) {
+            eventSocket?.sendAck(snapshot.snapshotSeq)
             val reconciledPendingIds = liveFeedState.currentEvents.mapTo(mutableSetOf()) { it.id }
             ApprovalNotifier.removedEventIds(previousPendingIds, reconciledPendingIds).forEach { dismissedId ->
                 ApprovalNotifier.cancelNotification(this, dismissedId)
@@ -1565,6 +1521,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             )
         ) {
             is SyncApplyResult.Applied -> {
+                eventSocket?.sendAck(envelope.seq)
                 if (envelope.payload.status != EventStatus.PENDING || envelope.payload.isExpired()) {
                     ApprovalNotifier.cancelNotification(this, envelope.eventId)
                 }
@@ -1647,7 +1604,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         isWakeupResync: Boolean = false
     ) {
         val activeProfile = store.getActiveProfile()
-        if (store.demoModeEnabled || activeProfile?.endpoint != endpoint) {
+        if (store.demoModeEnabled || activeProfile?.endpoint != endpoint || liveFeedState.isSyncActive) {
             return
         }
         val previousPendingIds = liveFeedState.currentEvents.mapTo(mutableSetOf()) { it.id }

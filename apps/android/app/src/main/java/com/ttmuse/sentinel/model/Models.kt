@@ -50,11 +50,17 @@ enum class EventStatus(val wireValue: String) {
     APPROVED("approved"),
     DENIED("denied"),
     EXPIRED("expired"),
-    SUPERSEDED("superseded");
+    SUPERSEDED("superseded"),
+    UNKNOWN("unknown");
 
     companion object {
+        /**
+         * Strictly parses a wire event status. Unrecognized values map to [UNKNOWN]
+         * (never failing open to [PENDING]) so future terminal statuses can never
+         * render as actionable pending cards.
+         */
         fun fromWire(value: String): EventStatus =
-            entries.firstOrNull { it.wireValue == value.lowercase() } ?: PENDING
+            entries.firstOrNull { it != UNKNOWN && it.wireValue == value.trim().lowercase() } ?: UNKNOWN
     }
 }
 
