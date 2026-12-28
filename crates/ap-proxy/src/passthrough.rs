@@ -92,10 +92,15 @@ pub struct PtApp {
     /// Bounds concurrent background dry-run enrichment lookups so callers cannot exhaust
     /// the proxy's upstream budget.
     pub(crate) enrichment_slots: Arc<tokio::sync::Semaphore>,
-    /// Tracks `(route_name, pr_key)` pairs with an in-flight enrichment lookup to coalesce
+    /// Tracks `(route_name, pr_key)` pairs with an in-flight dry-run enrichment lookup to coalesce
     /// duplicate requests for the same PR.
     pub(crate) enrichment_inflight:
         Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
+    /// Tracks `(route_name, target_key)` pairs with an in-flight hold-path enrichment lookup so
+    /// concurrent holds on the same target share a single upstream request (`#481`).
+    pub(crate) enrichment_hold_inflight: Arc<std::sync::Mutex<github_enrich::HoldInflightMap>>,
+    /// Short-TTL per-target enrichment cache for hold-path lookups (`#481`).
+    pub(crate) enrichment_cache: Arc<std::sync::Mutex<github_enrich::EnrichmentCacheMap>>,
     /// Bounded per-identity coalescer for `identity_cap` owner notifications. Audit records
     /// remain per-event; only owner notifications are throttled.
     pub(crate) cap_notify_limiter: Arc<std::sync::Mutex<CapNotifyLimiter>>,
@@ -596,6 +601,10 @@ impl PtApp {
             enrichment_tokens_generation: std::sync::atomic::AtomicU64::new(0),
             enrichment_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENRICHMENTS)),
             enrichment_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            enrichment_hold_inflight: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            enrichment_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             cap_notify_limiter: Arc::new(std::sync::Mutex::new(CapNotifyLimiter::new(
                 CAP_NOTIFY_COOLDOWN,
                 CAP_NOTIFY_MAX_IDENTITIES,

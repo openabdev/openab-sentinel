@@ -274,7 +274,7 @@ fn announce(
         let text = if github_route {
             // Run acting-identity resolution concurrently with card enrichment so methods that
             // fetch PR/issue details (PATCH, PUT) do not delay github_login behind enrichment I/O.
-            let enrich_fut = super::github_enrich::enrich_card(
+            let enrich_fut = super::github_enrich::enrich_card_budgeted(
                 &app,
                 &route_clone,
                 &req_method,
@@ -302,7 +302,13 @@ fn announce(
                 }
             }
             let visibility = crate::card_display::visibility_from_bool(card.repo_private);
-            let updated_title = crate::card_display::enriched_card_title(&route_clone, &card);
+            let updated_title = crate::card_display::enriched_card_title_for_request(
+                &route_clone,
+                &card,
+                &req_method,
+                &req_path,
+                Some(&req_body),
+            );
             let formatted = card.format_notification_text_for_route(&route_clone);
             // Store the enriched enforcement card BEFORE publishing display metadata so
             // displayed pin state can never lead approval enforcement state (B11-F3).
