@@ -128,6 +128,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     @Volatile
     private var catchUpJob: Job? = null
     private var resyncJob: Job? = null
+    private var restRefreshGeneration: Long = 0L
     private var expiryTickerJob: Job? = null
     private var eventSocket: EventFeedSocket? = null
     private var networkMonitor: NetworkRecoveryMonitor? = null
@@ -347,6 +348,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         }
         val sessionEpoch = liveFeedState.currentEpoch
         val snapshotStartSeq = liveFeedState.markSnapshotStart()
+        val refreshGeneration = ++restRefreshGeneration
         resyncJob?.cancel()
         resyncJob = scope.launch(Dispatchers.IO) {
             runCatching {
@@ -359,6 +361,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     )
             }.onSuccess { snap ->
                 withContext(Dispatchers.Main) {
+                    if (refreshGeneration != restRefreshGeneration) return@withContext
                     reconcileSnapshot(
                         snapshot = snap.events,
                         endpoint = profile.endpoint,
@@ -383,6 +386,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         settingsDialogHandle = null
         catchUpJob?.cancel()
         catchUpJob = null
+        restRefreshGeneration += 1L
         resyncJob?.cancel()
         resyncJob = null
         expiryTickerJob?.cancel()
@@ -1263,6 +1267,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private fun refreshMode() {
         catchUpJob?.cancel()
         catchUpJob = null
+        restRefreshGeneration += 1L
         resyncJob?.cancel()
         resyncJob = null
         disconnectEventFeed()
@@ -1365,8 +1370,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             onEvent = { evt ->
                 runOnUiThread { mergeEvents(listOf(evt), profile.endpoint, sessionEpoch) }
             },
-            onResyncRequested = { _ ->
-                eventSocket?.requestResync(forceSnapshot = true)
+            onResyncRequested = { _, generation ->
+                eventSocket?.requestResync(forceSnapshot = true, expectedGeneration = generation)
             },
             onStateChange = { connected ->
                 runOnUiThread {
@@ -1433,6 +1438,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                         // Invalidate the live-feed epoch FIRST so any in-flight catch-up or
                         // snapshot callback captured under `sessionEpoch` cannot overwrite UI.
                         liveFeedState.resetFor(null)
+                        restRefreshGeneration += 1L
                         resyncJob?.cancel()
                         catchUpJob?.cancel()
                         eventSocket?.disconnect()
@@ -1507,7 +1513,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             }
             is SyncTransitionOutcome.RequestResync -> {
                 Log.w("SentinelWS", outcome.reason)
-                eventSocket?.requestResync(forceSnapshot = outcome.forceSnapshot)
+                eventSocket?.requestResync(forceSnapshot = outcome.forceSnapshot, expectedGeneration = generation)
             }
             is SyncTransitionOutcome.Ignored, is SyncTransitionOutcome.Inactive -> Unit
         }

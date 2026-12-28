@@ -194,7 +194,7 @@ class EventFeedSocketTest {
             initialCursor = 5L,
             // Simulate async UI dispatch: event is queued, cursor NOT yet accepted.
             onEvent = { evt -> pendingUiQueue.add(evt) },
-            onResyncRequested = { resyncCursors.add(it) },
+            onResyncRequested = { cursor, _ -> resyncCursors.add(cursor) },
             reconnectDelayMillis = { 0L },
             scheduler = scheduler
         )
@@ -243,7 +243,7 @@ class EventFeedSocketTest {
                 delivered.add(evt)
                 feed.updateCursor(evt.cursor)
             },
-            onResyncRequested = { resyncCursors.add(it) },
+            onResyncRequested = { cursor, _ -> resyncCursors.add(cursor) },
             onProtocolWarning = { warnings.add(it) },
             reconnectDelayMillis = { 0L },
             scheduler = scheduler
@@ -295,7 +295,7 @@ class EventFeedSocketTest {
                 events.add(evt)
                 feed.updateCursor(evt.cursor)
             },
-            onResyncRequested = { resyncCursors.add(it) },
+            onResyncRequested = { cursor, _ -> resyncCursors.add(cursor) },
             onStateChange = { stateChanges.add(it) },
             onTransportError = { errors.add(it) },
             onDisconnectDetail = { details.add(it) },
@@ -349,7 +349,7 @@ class EventFeedSocketTest {
             baseUrl = "https://gate.example.com",
             initialCursor = 0L,
             onEvent = {},
-            onResyncRequested = { resyncCursors.add(it) },
+            onResyncRequested = { cursor, _ -> resyncCursors.add(cursor) },
             reconnectDelayMillis = { 0L },
             scheduler = scheduler
         )
@@ -385,7 +385,7 @@ class EventFeedSocketTest {
             baseUrl = "https://gate.example.com",
             initialCursor = 7L,
             onEvent = {},
-            onResyncRequested = { resyncCursors.add(it) },
+            onResyncRequested = { cursor, _ -> resyncCursors.add(cursor) },
             reconnectDelayMillis = { 0L },
             scheduler = scheduler
         )
@@ -430,7 +430,7 @@ class EventFeedSocketTest {
             feedTransport = transport,
             baseUrl = "https://gate.example.com",
             onEvent = {},
-            onResyncRequested = {},
+            onResyncRequested = { _, _ -> },
             onStateChange = { stateChanges.add(it) },
             onDisconnectDetail = { details.add(it) },
             reconnectDelayMillis = { 0L },
@@ -472,7 +472,7 @@ class EventFeedSocketTest {
             baseUrl = "https://gate.example.com",
             initialCursor = 9L,
             onEvent = {},
-            onResyncRequested = { resyncCursors.add(it) },
+            onResyncRequested = { cursor, _ -> resyncCursors.add(cursor) },
             onProtocolWarning = { warnings.add(it) },
             scheduler = ManualScheduledExecutor()
         )
@@ -499,7 +499,7 @@ class EventFeedSocketTest {
             baseUrl = "https://gate.example.com",
             initialCursor = 50L,
             onEvent = {},
-            onResyncRequested = { resyncCursors.add(it) },
+            onResyncRequested = { cursor, _ -> resyncCursors.add(cursor) },
             reconnectDelayMillis = { 0L },
             scheduler = scheduler
         )
@@ -532,7 +532,7 @@ class EventFeedSocketTest {
             feedTransport = transport,
             baseUrl = "https://gate-a.example.test",
             onEvent = {},
-            onResyncRequested = {},
+            onResyncRequested = { _, _ -> },
             reconnectDelayMillis = { 1_000L },
             maxReconnectAttempts = 2,
             onReconnectExhausted = { exhaustedCount += 1 },
@@ -590,7 +590,7 @@ class EventFeedSocketTest {
             feedTransport = transport,
             baseUrl = "https://gate-a.example.test",
             onEvent = {},
-            onResyncRequested = {},
+            onResyncRequested = { _, _ -> },
             reconnectDelayMillis = { 0L },
             maxReconnectAttempts = 1,
             onReconnectExhausted = { exhaustedCount += 1 },
@@ -639,7 +639,7 @@ class EventFeedSocketTest {
             baseUrl = "https://gate-a.example.test",
             initialCursor = 11L,
             onEvent = {},
-            onResyncRequested = { resyncCursors.add(it) },
+            onResyncRequested = { cursor, _ -> resyncCursors.add(cursor) },
             reconnectDelayMillis = { 1_000L },
             maxReconnectAttempts = 1,
             scheduler = scheduler
@@ -701,7 +701,7 @@ class EventFeedSocketTest {
             feedTransport = transport,
             baseUrl = "https://gate-a.example.test",
             onEvent = {},
-            onResyncRequested = {},
+            onResyncRequested = { _, _ -> },
             reconnectDelayMillis = { 0L },
             maxReconnectAttempts = 1,
             scheduler = capturingScheduler
@@ -795,7 +795,7 @@ class EventFeedSocketTest {
             initialCursor = 42L,
             helloProvider = { ClientSyncMessage.Hello(epoch = "epoch-alpha", lastSeenSeq = 17L) },
             onEvent = {},
-            onResyncRequested = { resyncCursors.add(it) },
+            onResyncRequested = { cursor, _ -> resyncCursors.add(cursor) },
             reconnectDelayMillis = { 0L },
             scheduler = scheduler
         )
@@ -823,7 +823,7 @@ class EventFeedSocketTest {
             baseUrl = "https://gate.example.com",
             initialCursor = 7L,
             onEvent = {},
-            onResyncRequested = {},
+            onResyncRequested = { _, _ -> },
             onStateChange = { stateChanges.add(it) },
             onPairingRejected = { code, detail -> rejected.add(code to detail) },
             reconnectDelayMillis = { 0L },

@@ -52,7 +52,7 @@ class EventFeedSocket(
     },
     private val onSyncMessage: (message: ServerSyncMessage, generation: Long) -> Unit = { _, _ -> },
     private val onEvent: (GateEvent) -> Unit = {},
-    private val onResyncRequested: (lastCursor: Long) -> Unit = {},
+    private val onResyncRequested: (lastCursor: Long, generation: Long) -> Unit = { _, _ -> },
     private val onStateChange: (connected: Boolean) -> Unit = {},
     private val onTransportError: (Throwable) -> Unit = {},
     private val onDisconnectDetail: (detail: String) -> Unit = {},
@@ -119,6 +119,10 @@ class EventFeedSocket(
 
     private var socketGeneration = 0L
     private var forceSnapshotNextOpen = false
+    private var pendingForcedSnapshotGen: Long? = null
+
+    val currentGeneration: Long
+        get() = synchronized(lock) { socketGeneration }
     private var reconnectAttempt = 0
     private var exhaustedNotified = false
     private var authFailed = false
@@ -153,21 +157,27 @@ class EventFeedSocket(
     }
 
     /**
-     * Reconnects immediately for resync. When [forceSnapshot] is `true`, arms a one-shot
-     * transport flag so the next open sends `Hello(epoch = null, last_seen_seq = 0)` without
-     * mutating `LiveFeedState` early (state updates only when the authoritative `Snapshot` commits).
+     * Reconnects immediately for resync when [expectedGeneration] matches the active socket
+     * generation (B5-F1). Stale callbacks from superseded generations are ignored without tearing
+     * down the healthy socket or arming [forceSnapshotNextOpen].
+     *
+     * When [forceSnapshot] is `true`, arms a transport flag so the next open sends
+     * `Hello(epoch = null, last_seen_seq = 0)` without mutating `LiveFeedState` early (state
+     * updates only when the authoritative `Snapshot` commits).
      */
-    fun requestResync(forceSnapshot: Boolean = true) {
+    fun requestResync(forceSnapshot: Boolean = true, expectedGeneration: Long): Boolean {
         synchronized(lock) {
+            if (expectedGeneration != socketGeneration) return false
             if (forceSnapshot) {
                 forceSnapshotNextOpen = true
             }
-            if (stopped || authFailed) return
+            if (stopped || authFailed) return false
             reconnectAttempt = 0
             exhaustedNotified = false
             reconnectFuture?.cancel(false)
             reconnectFuture = null
             openSocketLocked()
+            return true
         }
     }
 
@@ -192,14 +202,14 @@ class EventFeedSocket(
     }
 
     /**
-     * Sends a [ClientSyncMessage] on the currently open WebSocket.
-     * When [expectedGeneration] is provided, drops the send if the socket has already
-     * rotated to a newer generation so stale callbacks never send frames on a new session.
+     * Sends a [ClientSyncMessage] on the currently open WebSocket only when [expectedGeneration]
+     * matches the active socket generation, preventing stale callbacks from cross-talking on a
+     * newer session.
      */
-    fun sendSyncMessage(message: ClientSyncMessage, expectedGeneration: Long? = null): Boolean {
+    fun sendSyncMessage(message: ClientSyncMessage, expectedGeneration: Long): Boolean {
         val activeSocket = synchronized(lock) {
             if (stopped) return false
-            if (expectedGeneration != null && expectedGeneration != socketGeneration) return false
+            if (expectedGeneration != socketGeneration) return false
             socket
         } ?: return false
         return activeSocket.send(message.toWireJson())
@@ -209,7 +219,7 @@ class EventFeedSocket(
      * Sends a `ClientSyncMessage.Ack` frame for [seq] strictly AFTER `LiveFeedState` has
      * committed and persisted the corresponding `Snapshot` or `Event`.
      */
-    fun sendAck(seq: Long, expectedGeneration: Long? = null): Boolean =
+    fun sendAck(seq: Long, expectedGeneration: Long): Boolean =
         sendSyncMessage(ClientSyncMessage.Ack(seq.coerceAtLeast(0L)), expectedGeneration)
 
     /**
@@ -233,6 +243,7 @@ class EventFeedSocket(
             stopped = true
             socketGeneration += 1L
             forceSnapshotNextOpen = false
+            pendingForcedSnapshotGen = null
             exhaustedNotified = false
             reconnectFuture?.cancel(false)
             reconnectFuture = null
@@ -259,21 +270,40 @@ class EventFeedSocket(
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val helloJson: String
+                val usedForcedSnapshot: Boolean
                 synchronized(lock) {
                     if (stopped || gen != socketGeneration) return
                     reconnectAttempt = 0
                     exhaustedNotified = false
                     reconnectFuture?.cancel(false)
                     reconnectFuture = null
-                    val hello = if (forceSnapshotNextOpen) {
+                    usedForcedSnapshot = forceSnapshotNextOpen
+                    val hello = if (usedForcedSnapshot) {
                         forceSnapshotNextOpen = false
+                        pendingForcedSnapshotGen = gen
                         ClientSyncMessage.Hello(epoch = null, lastSeenSeq = 0L)
                     } else {
                         helloProvider()
                     }
                     helloJson = hello.toWireJson()
                 }
-                webSocket.send(helloJson)
+                // B11-F2 twin parity (#453): keep forced-snapshot intent alive if Hello send fails
+                // or the socket drops before an authoritative Snapshot arrives on this generation.
+                val sent = try {
+                    webSocket.send(helloJson)
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!sent && usedForcedSnapshot) {
+                    synchronized(lock) {
+                        if (!stopped && gen == socketGeneration) {
+                            forceSnapshotNextOpen = true
+                            if (pendingForcedSnapshotGen == gen) {
+                                pendingForcedSnapshotGen = null
+                            }
+                        }
+                    }
+                }
                 onStateChange(true)
             }
 
@@ -285,11 +315,19 @@ class EventFeedSocket(
                 try {
                     val obj = JSONObject(text)
                     if (ServerSyncMessage.isSyncFrame(obj)) {
-                        onSyncMessage(ServerSyncMessage.fromJson(obj), gen)
+                        val decoded = ServerSyncMessage.fromJson(obj)
+                        if (decoded is ServerSyncMessage.Snapshot) {
+                            synchronized(lock) {
+                                if (pendingForcedSnapshotGen == gen) {
+                                    pendingForcedSnapshotGen = null
+                                }
+                            }
+                        }
+                        onSyncMessage(decoded, gen)
                         return
                     }
                     if (obj.optString("type") == "resync") {
-                        onResyncRequested(currentCursor)
+                        onResyncRequested(currentCursor, gen)
                         return
                     }
                     val event = GateEvent.fromJson(obj)
@@ -297,7 +335,7 @@ class EventFeedSocket(
                 } catch (e: Exception) {
                     val detail = e.message?.takeIf { it.isNotBlank() } ?: e::class.simpleName.orEmpty()
                     onProtocolWarning("Malformed WS frame ignored; requesting resync ($detail)")
-                    onResyncRequested(currentCursor)
+                    onResyncRequested(currentCursor, gen)
                 }
             }
 
@@ -305,6 +343,10 @@ class EventFeedSocket(
                 val shouldNotify = synchronized(lock) {
                     if (stopped || gen != socketGeneration) return
                     socket = null
+                    if (pendingForcedSnapshotGen == gen) {
+                        forceSnapshotNextOpen = true
+                        pendingForcedSnapshotGen = null
+                    }
                     true
                 }
                 if (shouldNotify) {
@@ -324,8 +366,12 @@ class EventFeedSocket(
                         stopped = true
                         socketGeneration += 1L
                         forceSnapshotNextOpen = false
+                        pendingForcedSnapshotGen = null
                         reconnectFuture?.cancel(false)
                         reconnectFuture = null
+                    } else if (pendingForcedSnapshotGen == gen) {
+                        forceSnapshotNextOpen = true
+                        pendingForcedSnapshotGen = null
                     }
                     true
                 }
