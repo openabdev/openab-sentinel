@@ -130,6 +130,55 @@ pub const DEFAULT_APNS_DISPATCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Environment variable configuring the durable JSON file path for enrolled devices/pairings.
 pub const DEVICE_STORE_PATH_ENV: &str = "SENTINEL_DEVICE_STORE_PATH";
 
+/// Optional environment variable explicitly scoping production hold-event publishing to a single
+/// normalized `tailnet_identity` (highest precedence over single-user `require_users` inference).
+pub const PUBLISH_IDENTITY_ENV: &str = "SENTINEL_APNS_PUBLISH_IDENTITY";
+
+/// Parses an optional publish identity value, trimming whitespace and normalizing to lowercase.
+/// Returns `None` when unset or whitespace-only.
+pub fn parse_publish_identity(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sentinel_gate_core::normalize_sync_identity)
+}
+
+/// Reads [`PUBLISH_IDENTITY_ENV`] from the process environment.
+pub fn publish_identity_from_env() -> Option<String> {
+    let raw = std::env::var(PUBLISH_IDENTITY_ENV).ok();
+    parse_publish_identity(raw.as_deref())
+}
+
+/// Dynamic resolver returning the scoped `tailnet_identity` for production hold-event publishing.
+pub type PublishIdentitySource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// Extracts a unique normalized `tailnet_identity` when `users` contains exactly one distinct
+/// non-empty user identity; returns `None` when empty or ambiguous (multiple distinct users).
+pub fn single_user_publish_identity<S: AsRef<str>>(users: &[S]) -> Option<String> {
+    let mut unique: Option<String> = None;
+    for raw in users {
+        let trimmed = raw.as_ref().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = sentinel_gate_core::normalize_sync_identity(trimmed);
+        match unique.as_deref() {
+            None => unique = Some(norm),
+            Some(prev) if prev == norm => {}
+            Some(_) => return None,
+        }
+    }
+    unique
+}
+
+/// Extracts a unique normalized `tailnet_identity` from a [`BindingPolicy`] when it allows
+/// exactly one user identity and no tag-based peers.
+pub fn single_user_publish_identity_from_policy(policy: &BindingPolicy) -> Option<String> {
+    if !policy.require_tags.is_empty() {
+        return None;
+    }
+    single_user_publish_identity(&policy.require_users)
+}
+
 /// Reads [`DEVICE_STORE_PATH_ENV`] from the process environment.
 ///
 /// Returns `None` when unset or whitespace-only (in-memory fallback).
@@ -834,6 +883,7 @@ pub struct ApnsDaemonState {
     dispatch_timeout: Duration,
     hold_map: Arc<Mutex<HoldMap>>,
     lagged_skipped_total: Arc<AtomicU64>,
+    publish_identity: Arc<Mutex<Option<PublishIdentitySource>>>,
 }
 
 /// Formats the redacted gate decision log line.
@@ -870,6 +920,10 @@ impl ApnsDaemonState {
             eprintln!("sentinel-gate-core: FCM push enabled");
         }
         let dispatcher = Arc::new(ApnsDispatcher::new(store.clone(), cfg)?);
+        let publish_identity_source = publish_identity_from_env().map(|id| {
+            let src: PublishIdentitySource = Arc::new(move || Some(id.clone()));
+            src
+        });
         Ok(Self {
             store,
             dispatcher,
@@ -877,6 +931,7 @@ impl ApnsDaemonState {
             dispatch_timeout: DEFAULT_APNS_DISPATCH_TIMEOUT,
             hold_map: Arc::new(Mutex::new(HoldMap::default())),
             lagged_skipped_total: Arc::new(AtomicU64::new(0)),
+            publish_identity: Arc::new(Mutex::new(publish_identity_source)),
         })
     }
 
@@ -895,6 +950,7 @@ impl ApnsDaemonState {
             dispatch_timeout,
             hold_map: Arc::new(Mutex::new(HoldMap::default())),
             lagged_skipped_total: Arc::new(AtomicU64::new(0)),
+            publish_identity: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -907,7 +963,46 @@ impl ApnsDaemonState {
             dispatch_timeout: DEFAULT_APNS_DISPATCH_TIMEOUT,
             hold_map: Arc::new(Mutex::new(HoldMap::default())),
             lagged_skipped_total: Arc::new(AtomicU64::new(0)),
+            publish_identity: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Configures a static scoped `tailnet_identity` for events published via [`Self::publish`].
+    pub fn with_publish_identity(self, identity: impl Into<String>) -> Self {
+        self.set_publish_identity(Some(identity.into()));
+        self
+    }
+
+    /// Updates (or clears) the static scoped `tailnet_identity` used by [`Self::publish`].
+    pub fn set_publish_identity(&self, identity: Option<String>) {
+        let source = parse_publish_identity(identity.as_deref()).map(|id| {
+            let src: PublishIdentitySource = Arc::new(move || Some(id.clone()));
+            src
+        });
+        self.set_publish_identity_source(source);
+    }
+
+    /// Updates (or clears) the dynamic scoped `tailnet_identity` resolver used by [`Self::publish`].
+    pub fn set_publish_identity_source(&self, source: Option<PublishIdentitySource>) {
+        let mut guard = match self.publish_identity.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = source;
+    }
+
+    /// Returns the currently resolved scoped `tailnet_identity` for publishing, if configured.
+    pub fn resolved_publish_identity(&self) -> Option<String> {
+        let source = {
+            let guard = match self.publish_identity.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.clone()
+        };
+        source
+            .and_then(|src| (src)())
+            .and_then(|raw| parse_publish_identity(Some(&raw)))
     }
 
     /// Whether an APNs HTTP/2 sender is configured and enabled.
@@ -966,6 +1061,15 @@ impl ApnsDaemonState {
         let state = Arc::new(Self::from_env(store.clone())?);
         crate::passthrough::PtApp::set_apns(app, Arc::clone(&state));
         let weak_app = Arc::downgrade(app);
+        if state.resolved_publish_identity().is_none() {
+            let weak_for_publish = weak_app.clone();
+            state.set_publish_identity_source(Some(Arc::new(move || {
+                weak_for_publish
+                    .upgrade()
+                    .and_then(|a| (a.direct_bind_policy_source())())
+                    .and_then(|p| single_user_publish_identity_from_policy(&p))
+            })));
+        }
         app.policy.set_override_replaced_hook(Arc::new(move |rec| {
             if let Some(a) = weak_app.upgrade() {
                 let _ = a.audit.try_write_autopilot_mode_change(&rec);
@@ -1536,7 +1640,24 @@ impl ApnsDaemonState {
         })
     }
 
+    /// Persists `input` to `GateStore` synchronously, scoped to `tailnet_identity` (`#438`),
+    /// and returns immediately (`#163`).
+    pub fn publish_for_identity(
+        &self,
+        tailnet_identity: &str,
+        input: PublishEventInput,
+        now: OffsetDateTime,
+    ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
+        self.publish_inner(Some(tailnet_identity), input, now)
+    }
+
     /// Persists `input` to `GateStore` synchronously and returns immediately (`#163`).
+    ///
+    /// When a scoped `tailnet_identity` is configured (via `SENTINEL_APNS_PUBLISH_IDENTITY`,
+    /// single-user `SENTINEL_APNS_REQUIRE_USERS`, or single-user inherited `[direct_bind]`),
+    /// publishes strictly into that identity's sync stream (`publish_event_atomic_for_identity`)
+    /// so events never fall back to the unscoped `"default"` bucket when multiple identities
+    /// are enrolled (`#438`).
     ///
     /// If APNs is enabled, the event is `Pending`, and at least one device requires a wakeup
     /// push (no live WebSocket session), spawns an asynchronous background dispatch wrapped in
@@ -1546,7 +1667,22 @@ impl ApnsDaemonState {
         input: PublishEventInput,
         now: OffsetDateTime,
     ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
-        let published = self.store.publish_event_atomic(input, now)?;
+        let scoped_identity = self.resolved_publish_identity();
+        self.publish_inner(scoped_identity.as_deref(), input, now)
+    }
+
+    fn publish_inner(
+        &self,
+        explicit_identity: Option<&str>,
+        input: PublishEventInput,
+        now: OffsetDateTime,
+    ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
+        let published = match explicit_identity {
+            Some(identity) => self
+                .store
+                .publish_event_atomic_for_identity(identity, input, now)?,
+            None => self.store.publish_event_atomic(input, now)?,
+        };
 
         let _ = crate::fcm_wiring::spawn_fcm_dispatch(
             &self.fcm_dispatcher,
@@ -5207,5 +5343,231 @@ paths = ["/api/"]
         assert!(state.mapped_hold_id(&held_deny.id).is_none());
         assert_eq!(deny_logs.len(), 1);
         assert!(deny_logs[0].contains("decision_id=dec_owner_deny_392"));
+    }
+
+    fn enroll_identity_device(
+        store: &GateStore,
+        identity: &str,
+        device_id: &str,
+        key_id: &str,
+        apns_token: &str,
+        now: OffsetDateTime,
+    ) {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let pub_x963_b64 = STANDARD.encode(pair.public_key().as_ref());
+        let challenge = store.issue_pairing_challenge(identity, now).unwrap();
+        let preimage =
+            canonical_pairing_preimage(RP_ID, identity, device_id, key_id, &challenge.challenge)
+                .unwrap();
+        let sig = pair.sign(&rng, preimage.as_bytes()).unwrap();
+        let req = PairingCompleteRequest {
+            device_id: device_id.to_string(),
+            key_id: key_id.to_string(),
+            public_key_x963_b64: pub_x963_b64,
+            challenge: challenge.challenge,
+            challenge_signature_der_b64: STANDARD.encode(sig.as_ref()),
+            passkey_credential_id: None,
+            apns_token: Some(apns_token.to_string()),
+            apns_environment: Some("sandbox".to_string()),
+            fcm_token: None,
+            locale: None,
+            simulated: false,
+        };
+        store.enroll_device(&req, identity, now).unwrap();
+    }
+
+    #[test]
+    fn single_user_publish_identity_inference_handles_single_dup_multi_and_tags() {
+        assert_eq!(
+            super::single_user_publish_identity(&["  Alice@Example.TS.Net  "]),
+            Some("alice@example.ts.net".to_string())
+        );
+        assert_eq!(
+            super::single_user_publish_identity(&[
+                "alice@example.ts.net",
+                "ALICE@EXAMPLE.TS.NET",
+                ""
+            ]),
+            Some("alice@example.ts.net".to_string())
+        );
+        assert_eq!(
+            super::single_user_publish_identity(&["alice@example.ts.net", "bob@example.ts.net"]),
+            None
+        );
+        assert_eq!(super::single_user_publish_identity::<&str>(&[]), None);
+
+        let single_user_policy = oab_tailnet_identity::BindingPolicy::new(
+            oab_tailnet_identity::WhoIsMode::Enforce,
+            true,
+            vec!["Alice@Example.TS.Net".to_string()],
+            Vec::<String>::new(),
+        );
+        assert_eq!(
+            super::single_user_publish_identity_from_policy(&single_user_policy),
+            Some("alice@example.ts.net".to_string())
+        );
+
+        let mixed_tag_policy = oab_tailnet_identity::BindingPolicy::new(
+            oab_tailnet_identity::WhoIsMode::Enforce,
+            true,
+            vec!["alice@example.ts.net".to_string()],
+            vec!["tag:phone".to_string()],
+        );
+        assert_eq!(
+            super::single_user_publish_identity_from_policy(&mixed_tag_policy),
+            None
+        );
+    }
+
+    #[test]
+    fn production_publish_path_scopes_to_configured_identity_with_zero_cross_tenant_leakage() {
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel"));
+        let now = OffsetDateTime::now_utc();
+        const BOB: &str = "bob@example.ts.net";
+        const TOKEN_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        enroll_identity_device(&store, ALICE, "dev-alice-438", "key-a-438", TOKEN_A, now);
+        enroll_identity_device(&store, BOB, "dev-bob-438", "key-b-438", TOKEN_B, now);
+
+        // Production state configured with Alice's scoped tailnet_identity.
+        let state = ApnsDaemonState::disabled(store.clone())
+            .with_publish_identity("  Alice@Example.TS.Net  ");
+        assert_eq!(
+            state.resolved_publish_identity().as_deref(),
+            Some(ALICE),
+            "configured publish identity must normalize to lowercase"
+        );
+
+        let (published, handle) = state
+            .publish_hold_event(
+                "evt-prod-438-1".to_string(),
+                "api.github.com".to_string(),
+                "POST /repos/org/repo/issues/1/comments".to_string(),
+                "sha256:438".to_string(),
+                Duration::from_secs(300),
+                now,
+            )
+            .expect("scoped production publish must succeed");
+        assert!(handle.is_none());
+        assert_eq!(published.event.cursor, 1);
+
+        // Push wakeups MUST be scoped strictly to Alice's device (zero leakage to Bob).
+        assert_eq!(published.should_send_apns.get("dev-alice-438"), Some(&true));
+        assert!(!published.should_send_apns.contains_key("dev-bob-438"));
+        assert_eq!(published.should_send_fcm.get("dev-alice-438"), Some(&true));
+        assert!(!published.should_send_fcm.contains_key("dev-bob-438"));
+
+        // Alice sees the event on her scoped sync stream (not lost in the "default" bucket).
+        let (alice_events, alice_meta) =
+            store.list_events_with_sync_meta_for_identity(ALICE, None, None, now);
+        assert_eq!(alice_events.len(), 1);
+        assert_eq!(alice_events[0].id, "evt-prod-438-1");
+        assert_eq!(alice_meta.latest_seq, 1);
+
+        // Bob sees ZERO events and cross-tenant lookup fails closed.
+        let (bob_events, bob_meta) =
+            store.list_events_with_sync_meta_for_identity(BOB, None, None, now);
+        assert!(bob_events.is_empty());
+        assert_eq!(bob_meta.latest_seq, 0);
+        assert!(store
+            .get_event_for_identity(BOB, "evt-prod-438-1", now)
+            .is_err());
+
+        // Nothing landed in the unscoped "default" bucket.
+        assert_eq!(
+            store
+                .sync_meta_for_identity(sentinel_gate_core::DEFAULT_SYNC_IDENTITY)
+                .latest_seq,
+            0
+        );
+    }
+
+    #[test]
+    fn wire_from_env_derives_publish_identity_from_single_user_direct_bind() {
+        let policy_path =
+            std::env::temp_dir().join(format!("ap-wire-438-policy-{}.toml", std::process::id()));
+        let policy_text = format!(
+            r#"
+version = 1
+
+[listen]
+proxy = "127.0.0.1:8443"
+
+[passthrough]
+public_authority = "127.0.0.1:8443"
+body_read_secs = 5
+hold_secs = 600
+
+[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.1:8444"
+cert_dir = "/tmp/direct-bind-test-certs"
+whois_mode = "enforce"
+require_users = ["{ALICE}"]
+require_tags = []
+
+[[identity]]
+name = "agent"
+caller_key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[[route]]
+name = "api"
+host = "example.com"
+port = 443
+mode = "passthrough"
+
+[[grant]]
+identity = "agent"
+route = "api"
+methods = ["POST"]
+paths = ["/"]
+"#
+        );
+        std::fs::write(&policy_path, &policy_text).unwrap();
+        let cfg = ap_core::config::load(&policy_text).unwrap();
+        let mut app = crate::passthrough::PtApp::new(
+            policy_path.clone(),
+            cfg,
+            &policy_text,
+            crate::audit_sink::AuditSink::new(Box::new(std::io::sink())),
+            reqwest::Client::new(),
+        );
+
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel"));
+        let now = OffsetDateTime::now_utc();
+        const BOB: &str = "bob@example.ts.net";
+        const TOKEN_B: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        enroll_identity_device(&store, ALICE, "dev-alice-db", "key-a-db", TOKEN_A, now);
+        enroll_identity_device(&store, BOB, "dev-bob-db", "key-b-db", TOKEN_B, now);
+
+        let apns = ApnsDaemonState::wire_from_env(&mut app, store.clone()).unwrap();
+        assert_eq!(apns.resolved_publish_identity().as_deref(), Some(ALICE));
+
+        let (published, _) = apns
+            .publish_hold_event(
+                "evt-wire-438-1".to_string(),
+                "api.github.com".to_string(),
+                "POST /repos/org/repo/issues/2/comments".to_string(),
+                "sha256:wire438".to_string(),
+                Duration::from_secs(300),
+                now,
+            )
+            .unwrap();
+        assert_eq!(published.event.cursor, 1);
+        assert_eq!(
+            store.latest_seq_for_identity(ALICE),
+            1,
+            "event must land in Alice's stream even with Bob enrolled"
+        );
+        assert_eq!(store.latest_seq_for_identity(BOB), 0);
+        assert_eq!(
+            store.latest_seq_for_identity(sentinel_gate_core::DEFAULT_SYNC_IDENTITY),
+            0
+        );
+        let _ = std::fs::remove_file(&policy_path);
     }
 }

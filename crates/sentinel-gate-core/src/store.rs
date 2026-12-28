@@ -2186,13 +2186,13 @@ impl GateStore {
         }
         guard.events.insert(internal_key, event.clone());
 
-        // Atomic APNs/FCM suppression decision per active enrolled device of the owning identity.
+        // Atomic APNs/FCM suppression decision strictly scoped to active enrolled devices of
+        // `owner_identity` (zero cross-tenant wakeup leakage, even if unscoped publish fell back
+        // to `DEFAULT_SYNC_IDENTITY` when multiple identities are registered).
         let mut should_send_apns = BTreeMap::new();
         let mut should_send_fcm = BTreeMap::new();
         for device in guard.devices.values() {
-            if !device.revoked
-                && (explicit_identity.is_none() || device.tailnet_identity == owner_identity)
-            {
+            if !device.revoked && device.tailnet_identity == owner_identity {
                 let online = guard.active_ws.get(&device.device_id).copied().unwrap_or(0) > 0;
                 should_send_apns.insert(device.device_id.clone(), !online);
                 should_send_fcm.insert(device.device_id.clone(), !online);

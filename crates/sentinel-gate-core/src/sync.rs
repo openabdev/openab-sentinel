@@ -32,6 +32,7 @@
 //!   never gates delivery semantics. The client's `Hello { epoch, last_seen_seq }` is the
 //!   authoritative starting point for replay/snapshot decisions.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -227,13 +228,31 @@ pub struct DeviceSyncCursor {
     pub last_seen_at: i64,
 }
 
+/// Per-identity retention pruning metrics returned inside [`RetentionPruneReport::per_identity`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdentityRetentionReport {
+    pub stale_devices_removed: usize,
+    pub events_evicted: usize,
+    pub oldest_retained_seq: u64,
+    pub active_device_floor: Option<u64>,
+}
+
 /// Summary returned by [`SyncLog::prune_retention_for_identity`] / [`SyncLog::prune_retention`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RetentionPruneReport {
     pub stale_devices_removed: usize,
     pub events_evicted: usize,
+    /// Per-identity `oldest_retained_seq` when pruning a single identity (or when only one
+    /// identity exists in the log). For multi-identity [`SyncLog::prune_retention`] runs,
+    /// per-identity sequence spaces are independent so this is `0`; inspect
+    /// [`Self::per_identity`] or [`SyncLog::meta_for_identity`] instead.
     pub oldest_retained_seq: u64,
+    /// Per-identity `active_device_floor` when pruning a single identity (or when only one
+    /// identity exists in the log). For multi-identity [`SyncLog::prune_retention`] runs,
+    /// this is `None`; inspect [`Self::per_identity`] instead.
     pub active_device_floor: Option<u64>,
+    /// Per-identity retention metrics keyed by normalized `identity`.
+    pub per_identity: BTreeMap<String, IdentityRetentionReport>,
 }
 
 /// Metadata snapshot of an identity's sync stream read atomically under the log lock.
@@ -342,12 +361,13 @@ CREATE INDEX IF NOT EXISTS idx_sync_events_terminal_created
     ON sync_events(identity, is_terminal, created_at, identity_seq);
 
 CREATE TABLE IF NOT EXISTS sync_current (
-    event_id TEXT PRIMARY KEY,
     identity TEXT NOT NULL,
+    event_id TEXT NOT NULL,
     latest_seq INTEGER NOT NULL,
     status TEXT NOT NULL,
     is_terminal INTEGER NOT NULL,
-    payload_json TEXT NOT NULL
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (identity, event_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_sync_current_identity_pending
@@ -370,8 +390,48 @@ fn generate_epoch() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn migrate_sync_current_composite_pk(conn: &mut Connection) -> Result<(), SyncError> {
+    let pk_cols: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(sync_current)")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(5)?, r.get::<_, String>(1)?)))?;
+        rows.filter_map(|r| match r {
+            Ok((pk, name)) if pk > 0 => Some(Ok((pk, name))),
+            Ok(_) => None,
+            Err(e) => Some(Err(e)),
+        })
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut sorted_pk = pk_cols;
+    sorted_pk.sort_by_key(|(pk, _)| *pk);
+    let pk_names: Vec<&str> = sorted_pk.iter().map(|(_, n)| n.as_str()).collect();
+    if pk_names == ["identity", "event_id"] {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE sync_current_v2 (
+            identity TEXT NOT NULL,
+            event_id TEXT NOT NULL,
+            latest_seq INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            is_terminal INTEGER NOT NULL,
+            payload_json TEXT NOT NULL,
+            PRIMARY KEY (identity, event_id)
+        );
+        INSERT INTO sync_current_v2 (identity, event_id, latest_seq, status, is_terminal, payload_json)
+            SELECT identity, event_id, latest_seq, status, is_terminal, payload_json FROM sync_current;
+        DROP TABLE sync_current;
+        ALTER TABLE sync_current_v2 RENAME TO sync_current;
+        CREATE INDEX IF NOT EXISTS idx_sync_current_identity_pending
+            ON sync_current(identity, is_terminal, latest_seq);",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn init_connection(conn: &mut Connection) -> Result<(), SyncError> {
     conn.execute_batch(SCHEMA_SQL)?;
+    migrate_sync_current_composite_pk(conn)?;
     let existing: Option<String> = conn
         .query_row("SELECT stream_epoch FROM sync_meta WHERE id = 1", [], |r| {
             r.get(0)
@@ -624,15 +684,14 @@ where
             params![tx_seq_i64, norm_id, id_seq_i64, event_id, kind.as_str(), status, is_term_int, created_at, payload_json],
         )?;
         tx.execute(
-            "INSERT INTO sync_current (event_id, identity, latest_seq, status, is_terminal, payload_json)
+            "INSERT INTO sync_current (identity, event_id, latest_seq, status, is_terminal, payload_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(event_id) DO UPDATE SET
-                identity = excluded.identity,
+             ON CONFLICT(identity, event_id) DO UPDATE SET
                 latest_seq = excluded.latest_seq,
                 status = excluded.status,
                 is_terminal = excluded.is_terminal,
                 payload_json = excluded.payload_json",
-            params![event_id, norm_id, id_seq_i64, status, is_term_int, payload_json],
+            params![norm_id, event_id, id_seq_i64, status, is_term_int, payload_json],
         )?;
         tx.execute(
             "UPDATE sync_meta SET next_tx_seq = ?1 WHERE id = 1",
@@ -726,15 +785,14 @@ where
             params![tx_seq_i64, norm_id, id_seq_i64, event_id, kind.as_str(), status, is_term_int, created_at, payload_json],
         )?;
         tx.execute(
-            "INSERT INTO sync_current (event_id, identity, latest_seq, status, is_terminal, payload_json)
+            "INSERT INTO sync_current (identity, event_id, latest_seq, status, is_terminal, payload_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(event_id) DO UPDATE SET
-                identity = excluded.identity,
+             ON CONFLICT(identity, event_id) DO UPDATE SET
                 latest_seq = excluded.latest_seq,
                 status = excluded.status,
                 is_terminal = excluded.is_terminal,
                 payload_json = excluded.payload_json",
-            params![event_id, norm_id, id_seq_i64, status, is_term_int, payload_json],
+            params![norm_id, event_id, id_seq_i64, status, is_term_int, payload_json],
         )?;
         tx.execute(
             "UPDATE sync_meta SET next_tx_seq = ?1 WHERE id = 1",
@@ -1063,13 +1121,25 @@ where
         let norm_id = normalize_sync_identity(identity);
         let mut conn = self.inner.conn.lock().expect("sync log lock poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let report = prune_identity_locked(&tx, &norm_id, &self.inner.config, now)?;
+        let r = prune_identity_locked(&tx, &norm_id, &self.inner.config, now)?;
         tx.commit()?;
-        Ok(report)
+        let mut per_identity = BTreeMap::new();
+        per_identity.insert(norm_id, r.clone());
+        Ok(RetentionPruneReport {
+            stale_devices_removed: r.stale_devices_removed,
+            events_evicted: r.events_evicted,
+            oldest_retained_seq: r.oldest_retained_seq,
+            active_device_floor: r.active_device_floor,
+            per_identity,
+        })
     }
 
     /// Applies retention pruning independently across every identity in `sync_identities`.
     /// Pending events are **never** evicted.
+    ///
+    /// When multiple identities exist, their per-identity sequence spaces are independent;
+    /// `oldest_retained_seq` is set to `0` and `active_device_floor` to `None` on the top-level
+    /// summary, while exact per-identity metrics are populated in [`RetentionPruneReport::per_identity`].
     pub fn prune_retention(&self, now: OffsetDateTime) -> Result<RetentionPruneReport, SyncError> {
         let mut conn = self.inner.conn.lock().expect("sync log lock poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1079,18 +1149,17 @@ where
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
+        let single_identity = identities.len() == 1;
         let mut total = RetentionPruneReport::default();
         for id in identities {
             let r = prune_identity_locked(&tx, &id, &self.inner.config, now)?;
             total.stale_devices_removed += r.stale_devices_removed;
             total.events_evicted += r.events_evicted;
-            total.oldest_retained_seq = total.oldest_retained_seq.max(r.oldest_retained_seq);
-            total.active_device_floor = match (total.active_device_floor, r.active_device_floor) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
+            if single_identity {
+                total.oldest_retained_seq = r.oldest_retained_seq;
+                total.active_device_floor = r.active_device_floor;
+            }
+            total.per_identity.insert(id, r);
         }
         tx.commit()?;
         Ok(total)
@@ -1102,7 +1171,7 @@ fn prune_identity_locked(
     norm_id: &str,
     config: &SyncConfig,
     now: OffsetDateTime,
-) -> Result<RetentionPruneReport, SyncError> {
+) -> Result<IdentityRetentionReport, SyncError> {
     let now_ts = now.unix_timestamp();
     let stale_cutoff = now_ts.saturating_sub(config.device_stale_ttl_secs);
     let age_cutoff = now_ts.saturating_sub(config.retention_age_secs);
@@ -1121,7 +1190,7 @@ fn prune_identity_locked(
 
     let total_terminal_rows: i64 = tx.query_row(
         "SELECT COUNT(*) FROM sync_events e
-         JOIN sync_current c ON c.event_id = e.event_id
+         JOIN sync_current c ON c.identity = e.identity AND c.event_id = e.event_id
          WHERE e.identity = ?1 AND c.is_terminal = 1",
         params![norm_id],
         |r| r.get(0),
@@ -1133,7 +1202,7 @@ fn prune_identity_locked(
         let count_cutoff_seq: Option<i64> = tx
             .query_row(
                 "SELECT e.identity_seq FROM sync_events e
-                 JOIN sync_current c ON c.event_id = e.event_id
+                 JOIN sync_current c ON c.identity = e.identity AND c.event_id = e.event_id
                  WHERE e.identity = ?1 AND c.is_terminal = 1
                  ORDER BY e.identity_seq ASC
                  LIMIT 1 OFFSET ?2",
@@ -1145,7 +1214,7 @@ fn prune_identity_locked(
         if let Some(count_max_seq) = count_cutoff_seq {
             let first_pending_seq: Option<i64> = tx.query_row(
                 "SELECT MIN(e.identity_seq) FROM sync_events e
-                 JOIN sync_current c ON c.event_id = e.event_id
+                 JOIN sync_current c ON c.identity = e.identity AND c.event_id = e.event_id
                  WHERE e.identity = ?1 AND c.is_terminal = 0",
                 params![norm_id],
                 |r| r.get::<_, Option<i64>>(0),
@@ -1194,7 +1263,7 @@ fn prune_identity_locked(
     }
 
     let (_next_seq, evicted_through) = read_identity_meta_locked(tx, norm_id)?;
-    Ok(RetentionPruneReport {
+    Ok(IdentityRetentionReport {
         stale_devices_removed,
         events_evicted,
         oldest_retained_seq: evicted_through.saturating_add(1),

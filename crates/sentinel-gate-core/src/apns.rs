@@ -660,6 +660,22 @@ impl ApnsDispatcher {
         self.client.is_some()
     }
 
+    /// Atomically publishes an event scoped to `tailnet_identity` and dispatches wakeup-only
+    /// APNs pushes ONLY to active devices of that identity with a registered token and no live
+    /// WebSocket session.
+    pub async fn publish_and_notify_for_identity(
+        &self,
+        tailnet_identity: &str,
+        input: PublishEventInput,
+        now: OffsetDateTime,
+    ) -> Result<(PublishedEvent, Vec<(String, ApnsSendOutcome)>), GateError> {
+        let published =
+            self.store
+                .publish_event_atomic_for_identity(tailnet_identity, input, now)?;
+        let outcomes = self.notify_published(&published, now).await;
+        Ok((published, outcomes))
+    }
+
     /// Atomically publishes an event and dispatches wakeup-only APNs pushes ONLY to
     /// active devices with a registered token and no live WebSocket session.
     pub async fn publish_and_notify(

@@ -959,6 +959,22 @@ impl FcmDispatcher {
         self.client.is_some()
     }
 
+    /// Atomically publishes an event scoped to `tailnet_identity` and dispatches data-only FCM
+    /// wake-up pushes ONLY to active devices of that identity with a registered `fcm_token` and
+    /// no live WebSocket session.
+    pub async fn publish_and_notify_for_identity(
+        &self,
+        tailnet_identity: &str,
+        input: PublishEventInput,
+        now: OffsetDateTime,
+    ) -> Result<(PublishedEvent, Vec<(String, FcmSendOutcome)>), GateError> {
+        let published =
+            self.store
+                .publish_event_atomic_for_identity(tailnet_identity, input, now)?;
+        let outcomes = self.notify_published(&published, now).await;
+        Ok((published, outcomes))
+    }
+
     /// Atomically publishes an event and dispatches data-only FCM wake-up pushes ONLY to
     /// active devices with a registered `fcm_token` and no live WebSocket session.
     pub async fn publish_and_notify(

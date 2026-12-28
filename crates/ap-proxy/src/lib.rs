@@ -653,6 +653,26 @@ a passthrough-only config has no per-UID rules"
                 }
             }
         };
+        if apns_wiring::publish_identity_from_env().is_none() {
+            match enforce_policy_source {
+                Some(ref policy_source) => {
+                    let src = Arc::clone(policy_source);
+                    apns_state.set_publish_identity_source(Some(Arc::new(move || {
+                        (src)()
+                            .ok()
+                            .and_then(|p| apns_wiring::single_user_publish_identity_from_policy(&p))
+                    })));
+                }
+                None => {
+                    let static_id = if apns_listen.require_tags.is_empty() {
+                        apns_wiring::single_user_publish_identity(&apns_listen.require_users)
+                    } else {
+                        None
+                    };
+                    apns_state.set_publish_identity(static_id);
+                }
+            }
+        }
         let (whois, self_id) = match direct_setup.as_ref() {
             Some((_, dcfg)) => (Arc::clone(&dcfg.whois), Some(dcfg.self_id.clone())),
             None => {
