@@ -241,10 +241,43 @@ impl TierOverrides {
         &self.entries
     }
 
+    /// Returns the seeded default tier for a canonical category (`Green` when not explicitly seeded).
+    /// Returns `None` if `category` is not in [`CANONICAL_TIER_CATEGORIES`].
+    pub fn seeded_default_for(category: &str) -> Option<TierLevel> {
+        if !CANONICAL_TIER_CATEGORIES.contains(&category) {
+            return None;
+        }
+        Some(
+            Self::seeded_defaults()
+                .get(category)
+                .unwrap_or(TierLevel::Green),
+        )
+    }
+
+    /// Returns the effective tier for a canonical category (`Green` if not explicitly overridden).
+    pub fn effective_tier(&self, category: &str) -> TierLevel {
+        self.get(category).unwrap_or(TierLevel::Green)
+    }
+
     /// Return a copy with `category` overridden to `tier`.
     pub fn with_override(mut self, category: impl Into<String>, tier: TierLevel) -> Self {
         self.entries.insert(category.into(), tier);
         self
+    }
+
+    /// Return a copy with all entries in `overrides` applied on top of `self`.
+    /// Rejects any key not in [`CANONICAL_TIER_CATEGORIES`].
+    pub fn with_overrides_overlay(
+        mut self,
+        overrides: &BTreeMap<String, TierLevel>,
+    ) -> Result<Self, String> {
+        for (k, v) in overrides {
+            if !CANONICAL_TIER_CATEGORIES.contains(&k.as_str()) {
+                return Err(format!("unknown tier override category '{k}'"));
+            }
+            self.entries.insert(k.clone(), *v);
+        }
+        Ok(self)
     }
 }
 

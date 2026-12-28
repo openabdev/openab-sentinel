@@ -271,6 +271,40 @@ impl AutopilotModeChangeRec {
     }
 }
 
+/// Structured audit record emitted on every tier-override mutation or rejected downgrade attempt (`#460`).
+///
+/// Never carries raw secrets, tokens, signatures, or request bodies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TierOverrideChangeRec {
+    /// `"tier_override_changed"` when applied, or `"tier_override_rejected"` when denied.
+    pub event: &'static str,
+    pub tailnet_identity: String,
+    pub device_id: String,
+    pub change_id: String,
+    pub category: String,
+    pub old_tier: &'static str,
+    pub new_tier: &'static str,
+    /// `"upgrade"`, `"downgrade"`, or `"noop"`.
+    pub direction: &'static str,
+    pub biometric_verified: bool,
+    pub broadcast_push_count: usize,
+    pub policy_generation: u64,
+    /// `"applied"` or `"rejected"`.
+    pub outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub timestamp: String,
+}
+
+impl TierOverrideChangeRec {
+    /// Serialize as one JSON line with a trailing newline.
+    pub fn to_json_line(&self) -> String {
+        let mut line = serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string());
+        line.push('\n');
+        line
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

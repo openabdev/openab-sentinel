@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use ap_core::audit::{
-    AuditRec, AutopilotDecisionRec, AutopilotModeChangeRec, HoldRec, TierDecisionRec, WouldHoldRec,
+    AuditRec, AutopilotDecisionRec, AutopilotModeChangeRec, HoldRec, TierDecisionRec,
+    TierOverrideChangeRec, WouldHoldRec,
 };
 
 /// Standard output, locked for each write.
@@ -109,6 +110,11 @@ impl AuditSink {
     ///
     /// Callers MUST fail closed (do not leave the switch applied) when this returns `Err`.
     pub fn try_write_autopilot_mode_change(&self, rec: &AutopilotModeChangeRec) -> io::Result<()> {
+        self.try_write_line(&rec.to_json_line())
+    }
+
+    /// Write a structured tier-override change or rejection record (`#460`).
+    pub fn try_write_tier_override_change(&self, rec: &TierOverrideChangeRec) -> io::Result<()> {
         self.try_write_line(&rec.to_json_line())
     }
 

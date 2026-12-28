@@ -319,6 +319,13 @@ impl Snapshot {
         next
     }
 
+    /// Return a cloned snapshot with `tier_overrides` replaced in memory (`#460`).
+    pub fn with_tier_overrides(&self, tier_overrides: TierOverrides) -> Snapshot {
+        let mut next = self.clone();
+        next.tier_overrides = tier_overrides;
+        next
+    }
+
     /// Summary of grants with non-empty `autopilot_tiers` enabled in this snapshot.
     ///
     /// Contains no secrets, credentials, caller keys, or body values. Sorted deterministically

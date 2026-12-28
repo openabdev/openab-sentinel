@@ -782,7 +782,9 @@ const fn gate_route_policy(route: GateRoute) -> GateRoutePolicy {
         | GateRoute::GetEvent
         | GateRoute::SubmitDecision
         | GateRoute::GetAutopilotStatus
-        | GateRoute::SetAutopilotMode => GateRoutePolicy::Allow,
+        | GateRoute::SetAutopilotMode
+        | GateRoute::GetTierOverrides
+        | GateRoute::UpdateTierOverride => GateRoutePolicy::Allow,
     }
 }
 
@@ -2045,6 +2047,8 @@ decision = "hold"
             (Method::POST, "/api/v1/decisions"),
             (Method::GET, "/api/v1/autopilot"),
             (Method::POST, "/api/v1/autopilot"),
+            (Method::GET, "/api/v1/tier-overrides"),
+            (Method::PUT, "/api/v1/tier-overrides"),
         ];
         for (method, path) in allowed {
             assert!(

@@ -39,7 +39,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::crypto::{format_rfc3339, parse_rfc3339};
 use crate::error::GateError;
 use crate::store::{GateStore, PublishedEvent};
-use crate::types::{EventStatus, PublishEventInput};
+use crate::types::{EventStatus, PublishEventInput, TierDowngradePushAlert};
 
 /// Default Firebase Cloud Messaging HTTP v1 base endpoint.
 pub const FCM_DEFAULT_ENDPOINT: &str = "https://fcm.googleapis.com";
@@ -368,6 +368,68 @@ impl FcmWakeupPayload {
                 },
             },
         })
+    }
+}
+
+/// Zero-secret FCM HTTP v1 security alert payload broadcast to all registered Android devices (`#460`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FcmTierDowngradePayload {
+    pub message: FcmTierDowngradeMessage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FcmTierDowngradeMessage {
+    pub token: String,
+    pub notification: FcmNotificationBody,
+    pub data: FcmTierDowngradeData,
+    pub android: FcmAndroidConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FcmNotificationBody {
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FcmTierDowngradeData {
+    pub kind: String,
+    pub change_id: String,
+    pub category: String,
+    pub old_tier: String,
+    pub new_tier: String,
+    pub acting_device: String,
+}
+
+impl FcmTierDowngradePayload {
+    pub fn from_alert(token: impl Into<String>, alert: &TierDowngradePushAlert) -> Self {
+        Self {
+            message: FcmTierDowngradeMessage {
+                token: token.into(),
+                notification: FcmNotificationBody {
+                    title: "Sentinel Security Alert".to_string(),
+                    body: format!(
+                        "Action tier downgraded: {} ({} -> {}) by {}",
+                        alert.category,
+                        alert.old_tier.as_str(),
+                        alert.new_tier.as_str(),
+                        alert.acting_device_label
+                    ),
+                },
+                data: FcmTierDowngradeData {
+                    kind: "tier_downgrade".to_string(),
+                    change_id: alert.change_id.clone(),
+                    category: alert.category.clone(),
+                    old_tier: alert.old_tier.as_str().to_string(),
+                    new_tier: alert.new_tier.as_str().to_string(),
+                    acting_device: alert.acting_device_label.clone(),
+                },
+                android: FcmAndroidConfig {
+                    priority: "HIGH".to_string(),
+                    ttl: format!("{FCM_DEFAULT_TTL_SECS}s"),
+                },
+            },
+        }
     }
 }
 
@@ -915,6 +977,127 @@ impl FcmClient {
             attempts: total_attempts,
         }
     }
+
+    /// Sends a zero-secret tier-downgrade security alert push to `fcm_token` (`#460`).
+    pub async fn send_tier_downgrade(
+        &self,
+        fcm_token: &str,
+        alert: &TierDowngradePushAlert,
+    ) -> FcmSendOutcome {
+        let token = match validate_fcm_token(fcm_token) {
+            Ok(t) => t,
+            Err(_) => {
+                return FcmSendOutcome::FailedPermanent {
+                    status: 400,
+                    reason: Some("invalid_local_token".to_string()),
+                    attempts: 0,
+                };
+            }
+        };
+        let payload = FcmTierDowngradePayload::from_alert(token, alert);
+        let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+        let access_token = match self.acquire_access_token_at(now_unix).await {
+            Ok(t) => t,
+            Err(TokenFetchError::Transient {
+                last_status,
+                last_error,
+            }) => {
+                return FcmSendOutcome::FailedTransient {
+                    last_status,
+                    last_error,
+                    attempts: 0,
+                };
+            }
+            Err(TokenFetchError::Permanent { status, reason }) => {
+                return FcmSendOutcome::FailedPermanent {
+                    status,
+                    reason: Some(reason),
+                    attempts: 0,
+                };
+            }
+        };
+        let url = format!(
+            "{}/v1/projects/{}/messages:send",
+            self.endpoint, self.project_id
+        );
+        let body = match serde_json::to_vec(&payload) {
+            Ok(b) => b,
+            Err(_) => {
+                return FcmSendOutcome::FailedPermanent {
+                    status: 500,
+                    reason: Some("payload_encode_error".to_string()),
+                    attempts: 0,
+                };
+            }
+        };
+        let total_attempts = self.max_retries.saturating_add(1);
+        let mut last_status = None;
+        let mut last_error = String::new();
+        for attempt in 1..=total_attempts {
+            let res = self
+                .http
+                .post(&url)
+                .header("authorization", format!("Bearer {access_token}"))
+                .header("content-type", "application/json")
+                .body(body.clone())
+                .send()
+                .await;
+            match res {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let resp_bytes = resp.bytes().await.unwrap_or_default();
+                    if (200..300).contains(&status) {
+                        let message_name = serde_json::from_slice::<FcmSuccessBody>(&resp_bytes)
+                            .ok()
+                            .and_then(|b| b.name);
+                        return FcmSendOutcome::Sent {
+                            status,
+                            message_name,
+                            attempts: attempt,
+                        };
+                    }
+                    let (is_invalid, reason) = classify_fcm_error(status, &resp_bytes);
+                    if is_invalid {
+                        return FcmSendOutcome::InvalidToken {
+                            status,
+                            reason: Some(reason),
+                            attempts: attempt,
+                        };
+                    }
+                    if status == 429 || (500..600).contains(&status) {
+                        last_status = Some(status);
+                        last_error = reason;
+                    } else {
+                        return FcmSendOutcome::FailedPermanent {
+                            status,
+                            reason: Some(reason),
+                            attempts: attempt,
+                        };
+                    }
+                }
+                Err(err) => {
+                    last_status = None;
+                    last_error = if err.is_timeout() {
+                        "timeout".to_string()
+                    } else {
+                        "transport".to_string()
+                    };
+                }
+            }
+            if attempt < total_attempts {
+                let shift = (attempt - 1).min(6) as u32;
+                let delay = self.base_backoff.saturating_mul(1u32 << shift);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+        FcmSendOutcome::FailedTransient {
+            last_status,
+            last_error,
+            attempts: total_attempts,
+        }
+    }
 }
 
 /// Coordinates FCM wake-up pushes with `GateStore` presence suppression and token hygiene.
@@ -1041,6 +1224,44 @@ impl FcmDispatcher {
             results.push((device_id.clone(), outcome));
         }
 
+        results
+    }
+
+    /// Broadcasts a tier-downgrade security alert push to ALL active registered Android devices (`#460`).
+    pub async fn broadcast_tier_downgrade(
+        &self,
+        alert: &TierDowngradePushAlert,
+        now: OffsetDateTime,
+    ) -> Vec<(String, FcmSendOutcome)> {
+        let Some(ref client) = self.client else {
+            return Vec::new();
+        };
+        let mut results = Vec::new();
+        for device in self.store.active_devices_all() {
+            let Some(token) = device.fcm_token else {
+                continue;
+            };
+            let outcome = client.send_tier_downgrade(&token, alert).await;
+            let reason = match &outcome {
+                FcmSendOutcome::InvalidToken { reason, .. } => {
+                    self.store
+                        .invalidate_fcm_token(&device.device_id, &token, now);
+                    reason.clone()
+                }
+                FcmSendOutcome::FailedPermanent { reason, .. } => reason.clone(),
+                FcmSendOutcome::FailedTransient { last_error, .. } => Some(last_error.clone()),
+                FcmSendOutcome::Sent { .. } => None,
+            };
+            self.store.record_fcm_audit(
+                now,
+                &device.tailnet_identity,
+                &device.device_id,
+                &alert.change_id,
+                outcome.audit_outcome(),
+                reason.as_deref(),
+            );
+            results.push((device.device_id.clone(), outcome));
+        }
         results
     }
 }
