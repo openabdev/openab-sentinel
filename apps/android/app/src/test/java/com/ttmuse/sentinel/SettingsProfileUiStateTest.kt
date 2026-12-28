@@ -929,4 +929,50 @@ class SettingsProfileUiStateTest {
         assertEquals("—", formatAppVersion(null, 1))
         assertEquals("—", formatAppVersion("   ", 1))
     }
+
+    @Test
+    fun singleEndpointActionsShowsRepairUnpairAndLocalDeleteWhenPaired() {
+        val state = SettingsProfileUiState(
+            profiles = listOf(profileA),
+            activeEndpoint = profileA.endpoint,
+            keyInfo = keyInfoA
+        )
+        val actions = state.singleEndpointActions(profileA)
+        assertTrue("Re-pair must be enabled when paired and idle", actions.repairEnabled)
+        assertTrue("Unpair entry must be reachable when paired", actions.showUnpair)
+        assertTrue("Unpair must be enabled when paired and idle", actions.unpairEnabled)
+        assertTrue("Local-delete expander must be reachable", actions.showLocalDeleteExpander)
+        assertTrue("Local-delete expander must be enabled when idle", actions.localDeleteEnabled)
+    }
+
+    @Test
+    fun singleEndpointActionsDisablesControlsWhileUnpairing() {
+        val state = SettingsProfileUiState(
+            profiles = listOf(profileA),
+            activeEndpoint = profileA.endpoint,
+            keyInfo = keyInfoA
+        ).withUnpairStarted(profileA.endpoint)
+        val actions = state.singleEndpointActions(profileA)
+        assertFalse(actions.repairEnabled)
+        assertTrue(actions.showUnpair)
+        assertFalse(actions.unpairEnabled)
+        assertTrue(actions.showLocalDeleteExpander)
+        assertFalse(actions.localDeleteEnabled)
+    }
+
+    @Test
+    fun singleEndpointActionsHidesUnpairWhenUnpairedAfter403() {
+        val unpaired = profileA.copy(deviceId = null, keyId = null, keyAlias = null)
+        val state = SettingsProfileUiState(
+            profiles = listOf(unpaired),
+            activeEndpoint = unpaired.endpoint,
+            keyInfo = null
+        )
+        val actions = state.singleEndpointActions(unpaired)
+        assertTrue("Re-pair must stay enabled after 403", actions.repairEnabled)
+        assertFalse("Unpair should be hidden once already unpaired", actions.showUnpair)
+        assertFalse(actions.unpairEnabled)
+        assertTrue("Local-delete expander remains reachable for retired endpoint", actions.showLocalDeleteExpander)
+        assertTrue(actions.localDeleteEnabled)
+    }
 }

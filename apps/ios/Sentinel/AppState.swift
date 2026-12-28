@@ -41,6 +41,7 @@ final class AppState: ObservableObject {
         static let pendingRevoke = "sentinel.pending_revoke"
         static let pendingRevokeReason = "sentinel.pending_revoke_reason"
         static let cursorState = "sentinel.cursor_state"
+        static let repairKeyID = "sentinel.repair_key_id"
     }
 
     private struct PersistedCursorState: Codable, Equatable {
@@ -611,6 +612,10 @@ final class AppState: ObservableObject {
         !isDemoMode && activePairedDeviceId != nil
     }
 
+    var hasSavedEndpoint: Bool {
+        !endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     init(
         signingService: SigningServiceProtocol? = nil,
         pairingClient: PairingClientProtocol? = nil,
@@ -734,14 +739,23 @@ final class AppState: ObservableObject {
                 self.statusBannerIsError = true
             }
         } else if let orphanKey = resolvedKeyStore.peekExistingKeyInfo() {
-            // R3-F2: Orphan key exists without any pairing record (e.g. crash between enroll and complete,
-            // or prior revoke succeeded while local key deletion failed). Expose explicit cleanup recovery.
-            let reason = "偵測到未綁定的本機金鑰（\(orphanKey.keyID)），簽章已鎖定，請先清除本機金鑰後再重新配對。"
-            self.pairingState = .pendingLocalCleanup(keyId: orphanKey.keyID, reason: reason)
-            self.identityStatus.deviceLayerEnrolledKey = false
-            self.identityStatus.deviceLayerTailnetConnected = false
-            self.statusBanner = reason
-            self.statusBannerIsError = true
+            if userDefaults.string(forKey: DefaultsKeys.repairKeyID) == orphanKey.keyID {
+                // Non-destructive 403 repair preserved this key; keep app in unpaired repair state.
+                self.pairingState = .unpaired
+                self.identityStatus.deviceLayerEnrolledKey = false
+                self.identityStatus.deviceLayerTailnetConnected = false
+                self.statusBanner = "配對已失效（HTTP 403），請點擊「重新配對」。"
+                self.statusBannerIsError = true
+            } else {
+                // R3-F2: Orphan key exists without any pairing record (e.g. crash between enroll and complete,
+                // or prior revoke succeeded while local key deletion failed). Expose explicit cleanup recovery.
+                let reason = "偵測到未綁定的本機金鑰（\(orphanKey.keyID)），簽章已鎖定，請先清除本機金鑰後再重新配對。"
+                self.pairingState = .pendingLocalCleanup(keyId: orphanKey.keyID, reason: reason)
+                self.identityStatus.deviceLayerEnrolledKey = false
+                self.identityStatus.deviceLayerTailnetConnected = false
+                self.statusBanner = reason
+                self.statusBannerIsError = true
+            }
         }
 
         self.events = Self.sampleEvents()
@@ -980,7 +994,14 @@ final class AppState: ObservableObject {
         let capturedClient = pairingClient
         pairingState = .pairing
         do {
-            let result = try await capturedClient.pair(endpoint: trimmed, deviceName: deviceName)
+            let result: PairingResult
+            if let repairKeyId = userDefaults.string(forKey: DefaultsKeys.repairKeyID),
+               !repairKeyId.isEmpty,
+               keyStore.peekExistingKeyInfo()?.keyID == repairKeyId {
+                result = try await capturedClient.repairExistingKey(endpoint: trimmed, deviceName: deviceName)
+            } else {
+                result = try await capturedClient.pair(endpoint: trimmed, deviceName: deviceName)
+            }
             guard profileGeneration == capturedGeneration else { return }
             let record = PairingRecord(
                 deviceId: result.profile.deviceId,
@@ -1154,6 +1175,7 @@ final class AppState: ObservableObject {
         userDefaults.set(record.pairedAt.timeIntervalSince1970, forKey: DefaultsKeys.pairedAt)
         userDefaults.removeObject(forKey: DefaultsKeys.pendingRevoke)
         userDefaults.removeObject(forKey: DefaultsKeys.pendingRevokeReason)
+        userDefaults.removeObject(forKey: DefaultsKeys.repairKeyID)
     }
 
     private func persistPendingRevoke(_ record: PairingRecord, reason: String) {
@@ -1163,6 +1185,7 @@ final class AppState: ObservableObject {
         userDefaults.set(record.pairedAt.timeIntervalSince1970, forKey: DefaultsKeys.pairedAt)
         userDefaults.set(true, forKey: DefaultsKeys.pendingRevoke)
         userDefaults.set(reason, forKey: DefaultsKeys.pendingRevokeReason)
+        userDefaults.removeObject(forKey: DefaultsKeys.repairKeyID)
     }
 
     private func persistedCursorState(for endpointRaw: String) -> PersistedCursorState? {
@@ -1241,6 +1264,7 @@ final class AppState: ObservableObject {
         userDefaults.removeObject(forKey: DefaultsKeys.pairedAt)
         userDefaults.removeObject(forKey: DefaultsKeys.pendingRevoke)
         userDefaults.removeObject(forKey: DefaultsKeys.pendingRevokeReason)
+        userDefaults.removeObject(forKey: DefaultsKeys.repairKeyID)
     }
 
     static func sampleEvents() -> [GateEvent] {
@@ -1388,6 +1412,32 @@ final class AppState: ObservableObject {
         passkeyState = .expired
         isAuthenticated = false
         setStatusBanner(PasskeyError.sessionExpired.localizedDescription(for: appLanguage), isError: true)
+    }
+
+    func handlePairingRejected(detail: String) {
+        disconnectEventFeed()
+        let preservedKeyId = keyStore.peekExistingKeyInfo()?.keyID
+        // Clear stale pairing credentials while preserving `endpoint` and the local hardware key
+        // so the user can immediately re-pair non-destructively with one tap.
+        clearPairingRecord()
+        if let preservedKeyId {
+            userDefaults.set(preservedKeyId, forKey: DefaultsKeys.repairKeyID)
+        }
+        passkeySessionStore.clearSession()
+        passkeySession = nil
+        if let localSigning = signingService as? LocalAuthSigningService {
+            signingService = localSigning.withPairing(
+                deviceId: LocalAuthSigningService.unpairedDeviceID,
+                rpId: LocalAuthSigningService.defaultRPID,
+                expectedKeyId: nil
+            )
+        }
+        identityStatus.deviceLayerEnrolledKey = false
+        identityStatus.deviceLayerTailnetConnected = false
+        pairingState = .unpaired
+        isAuthenticated = false
+        wsDisconnectDetail = detail
+        setStatusBanner("配對已失效（HTTP 403），請點擊「重新配對」。", isError: true)
     }
 
     func handlePasskeyCredentialLost(_ reason: String) {
@@ -1913,6 +1963,18 @@ final class AppState: ObservableObject {
                         return
                     }
                     self.handleFeedSessionExpired()
+                }
+            },
+            onPairingRejected: { [weak self] _, detail in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          !self.isDemoMode,
+                          self.profileGeneration == capturedGeneration,
+                          let createdSocket = weakSocket,
+                          self.eventSocket === createdSocket else {
+                        return
+                    }
+                    self.handlePairingRejected(detail: detail)
                 }
             },
             onReconnectExhausted: { [weak self] in

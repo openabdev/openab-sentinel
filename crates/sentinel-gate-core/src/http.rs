@@ -522,6 +522,17 @@ struct StreamQuery {
     locale: Option<String>,
 }
 
+/// Maps a `GateError` code on WebSocket handshake rejection to a static, secret-free reason.
+fn ws_rejection_log_reason(code: &str) -> &'static str {
+    match code {
+        "untrusted_peer" => "peer is not permitted by allowlist",
+        "unenrolled_device" => "peer is not enrolled in any active device profile",
+        "device_revoked" => "enrolled device for this peer has been revoked",
+        "simulated_rejected" => "simulated request rejected",
+        _ => "forbidden",
+    }
+}
+
 async fn events_stream(
     State(store): State<GateStore>,
     peer: Option<Extension<PeerIdentity>>,
@@ -529,16 +540,32 @@ async fn events_stream(
     query: Result<Query<StreamQuery>, axum::extract::rejection::QueryRejection>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, GateError> {
-    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0)).inspect_err(|err| {
+        if err.status == StatusCode::FORBIDDEN {
+            eprintln!(
+                "libnearpush: ws handshake rejected status={} code={} reason={}",
+                err.status.as_u16(),
+                err.code,
+                ws_rejection_log_reason(err.code)
+            );
+        }
+    })?;
     let Query(query) =
         query.map_err(|err| GateError::invalid_request(format!("invalid query params: {err}")))?;
     let bearer = extract_bearer_token(&headers);
     let now = OffsetDateTime::now_utc();
-    let (device_id, session_hash) = store.check_peer_feed_access_with_session(
-        &peer.tailnet_identity,
-        bearer.as_deref(),
-        now,
-    )?;
+    let (device_id, session_hash) = store
+        .check_peer_feed_access_with_session(&peer.tailnet_identity, bearer.as_deref(), now)
+        .inspect_err(|err| {
+            if err.status == StatusCode::FORBIDDEN {
+                eprintln!(
+                    "libnearpush: ws handshake rejected status={} code={} reason={}",
+                    err.status.as_u16(),
+                    err.code,
+                    ws_rejection_log_reason(err.code)
+                );
+            }
+        })?;
     let since = query.since;
     let locale = resolve_display_locale(&store, &device_id, query.locale.as_deref());
     Ok(ws

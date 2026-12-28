@@ -72,6 +72,7 @@ class ProfileStore(
         const val PREFS_DEMO = "com.ttmuse.sentinel.demo"
 
         private const val KEY_PROFILES = "profiles_json"
+        private const val KEY_PENDING_CLEANUP_ALIASES = "pending_cleanup_aliases_json"
         private const val KEY_ACTIVE_ENDPOINT = "active_endpoint"
         private const val KEY_THEME = "theme_id"
         private const val KEY_SWAP_SWIPE = "swap_swipe_direction"
@@ -176,6 +177,74 @@ class ProfileStore(
         prefs.putString(KEY_PROFILES, map.toString())
         if (activeEndpoint == key) {
             activeEndpoint = listProfiles().firstOrNull()?.endpoint
+        }
+    }
+
+    /**
+     * Clears stale pairing credentials for [endpointRaw] (e.g. after HTTP 403 WS rejection)
+     * while preserving the saved endpoint URL and metadata so one-tap re-pairing works without
+     * re-entering the endpoint. Any existing `keyAlias` is recorded in [pendingCleanupAliases]
+     * so it is deleted once the replacement profile is saved (never orphaned).
+     */
+    fun clearPairingKeepEndpoint(endpointRaw: String): EndpointProfile? {
+        val existing = getProfile(endpointRaw) ?: return null
+        val key = normalizeKey(endpointRaw)
+        existing.keyAlias?.trim()?.takeIf { it.isNotEmpty() }?.let { alias ->
+            addPendingCleanupAlias(key, alias)
+        }
+        val cleared = existing.copy(
+            deviceId = null,
+            keyId = null,
+            keyAlias = null,
+            tailnetIdentity = null,
+            lastCursor = 0L,
+            lastInstanceId = null
+        )
+        saveProfile(cleared)
+        activeEndpoint = cleared.endpoint
+        return cleared
+    }
+
+    fun getPendingCleanupAliases(endpointRaw: String): List<String> {
+        val key = normalizeKey(endpointRaw)
+        val map = loadPendingCleanupObject()
+        val arr = map.optJSONArray(key) ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val alias = arr.optString(i).trim()
+                if (alias.isNotEmpty()) add(alias)
+            }
+        }
+    }
+
+    fun clearPendingCleanupAliases(endpointRaw: String, removedAliases: Collection<String>) {
+        if (removedAliases.isEmpty()) return
+        val key = normalizeKey(endpointRaw)
+        val remaining = getPendingCleanupAliases(key).filterNot { it in removedAliases }
+        val map = loadPendingCleanupObject()
+        if (remaining.isEmpty()) {
+            map.remove(key)
+        } else {
+            map.put(key, org.json.JSONArray(remaining))
+        }
+        prefs.putString(KEY_PENDING_CLEANUP_ALIASES, map.toString())
+    }
+
+    private fun addPendingCleanupAlias(normalizedEndpoint: String, alias: String) {
+        val map = loadPendingCleanupObject()
+        val current = getPendingCleanupAliases(normalizedEndpoint).toMutableSet()
+        if (current.add(alias)) {
+            map.put(normalizedEndpoint, org.json.JSONArray(current.toList()))
+            prefs.putString(KEY_PENDING_CLEANUP_ALIASES, map.toString())
+        }
+    }
+
+    private fun loadPendingCleanupObject(): JSONObject {
+        val raw = prefs.getString(KEY_PENDING_CLEANUP_ALIASES) ?: return JSONObject()
+        return try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            JSONObject()
         }
     }
 

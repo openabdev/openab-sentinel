@@ -560,3 +560,35 @@ fun removeLocalProfileOnly(
     store.removeProfile(profile.endpoint)
     return UnpairResult.Success(profile.endpoint)
 }
+
+/**
+ * Deletes [previousAlias] and any aliases queued in [ProfileStore.getPendingCleanupAliases]
+ * for [endpoint], skipping [activeAlias] so the newly paired working key is never deleted.
+ * Aliases whose `deleteKey()` succeeds are removed from the pending cleanup queue; failures
+ * stay queued for retry on the next successful re-pair.
+ */
+fun cleanupPendingKeyAliases(
+    endpoint: String,
+    activeAlias: String?,
+    previousAlias: String?,
+    store: ProfileStore,
+    keyStoreProvider: KeyStoreProvider
+): List<String> {
+    val candidates = linkedSetOf<String>()
+    previousAlias?.trim()?.takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
+    candidates.addAll(store.getPendingCleanupAliases(endpoint))
+    if (!activeAlias.isNullOrBlank()) {
+        candidates.remove(activeAlias)
+    }
+    val deleted = mutableListOf<String>()
+    for (alias in candidates) {
+        val ok = runCatching { keyStoreProvider.forAlias(alias).deleteKey() }.isSuccess
+        if (ok) {
+            deleted.add(alias)
+        }
+    }
+    if (deleted.isNotEmpty()) {
+        store.clearPendingCleanupAliases(endpoint, deleted)
+    }
+    return deleted
+}

@@ -5,7 +5,12 @@ import com.ttmuse.sentinel.model.ConnectionPhase
 import com.ttmuse.sentinel.model.ConnectionStatusFormatter
 import com.ttmuse.sentinel.model.ConnectionStatusSnapshot
 import com.ttmuse.sentinel.model.ConnectionTransportMode
+import com.ttmuse.sentinel.model.EndpointProfile
+import com.ttmuse.sentinel.store.InMemoryPreferencesStore
+import com.ttmuse.sentinel.store.ProfileStore
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -266,5 +271,98 @@ class ConnectionStatusTest {
         )
         assertEquals(ConnectionPhase.DISCONNECTED, resolved.phase)
         assertEquals("APNs unavailable on this platform", resolved.lastError)
+    }
+
+    @Test
+    fun `pairing rejected 403 clears connecting state and lands on NO_PROFILE indicator`() {
+        val prefs = InMemoryPreferencesStore()
+        val store = ProfileStore(prefs)
+        val endpoint = "https://gate-a.example.test"
+        store.saveProfile(
+            EndpointProfile(
+                endpoint = endpoint,
+                rpId = "gate-a.example.test",
+                rpName = "Gate A",
+                deviceId = "dev-1",
+                keyId = "key-1",
+                keyAlias = "alias-1"
+            )
+        )
+        store.activeEndpoint = endpoint
+
+        // Step 1: onFailure(403) invokes onDisconnectDetail then onStateChange(false) first,
+        // which leaves wsConnecting = true and paints the indicator amber (reconnecting).
+        val midFailure = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode = false,
+            isPaired = store.getActiveProfile()?.isPaired == true,
+            keyPresent = true,
+            transportMode = ConnectionTransportMode.WEBSOCKET,
+            transportBoundToActiveEndpoint = true,
+            wsConnected = false,
+            wsConnecting = true,
+            wsHasConnectedInSession = false,
+            wsReconnectExhausted = false,
+            wsDisconnectDetail = "HTTP 403 Forbidden"
+        )
+        assertEquals(ConnectionPhase.RECONNECTING, midFailure.phase)
+        assertEquals(
+            ConnectionIndicatorTone.AMBER,
+            ConnectionStatusFormatter.present(
+                ConnectionStatusSnapshot(
+                    phase = midFailure.phase,
+                    transportMode = ConnectionTransportMode.WEBSOCKET,
+                    endpointUrl = endpoint,
+                    lastError = midFailure.lastError
+                )
+            ).tone
+        )
+
+        // Step 2: onPairingRejected clears wsConnecting/transport binding and clears pairing creds
+        // while keeping the endpoint URL saved for one-tap re-pairing.
+        val cleared = store.clearPairingKeepEndpoint(endpoint)
+        assertNotNull(cleared)
+        assertFalse(store.getActiveProfile()?.isPaired == true)
+
+        val afterRejection = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode = false,
+            isPaired = store.getActiveProfile()?.isPaired == true,
+            keyPresent = true,
+            transportMode = ConnectionTransportMode.WEBSOCKET,
+            transportBoundToActiveEndpoint = false,
+            wsConnected = false,
+            wsConnecting = false,
+            wsHasConnectedInSession = false,
+            wsReconnectExhausted = false,
+            wsDisconnectDetail = "HTTP 403 Forbidden"
+        )
+        assertEquals(ConnectionPhase.NO_PROFILE, afterRejection.phase)
+        val presented = ConnectionStatusFormatter.present(
+            ConnectionStatusSnapshot(
+                phase = afterRejection.phase,
+                transportMode = ConnectionTransportMode.WEBSOCKET,
+                endpointUrl = endpoint,
+                lastError = afterRejection.lastError
+            )
+        )
+        assertEquals(ConnectionIndicatorTone.GREY, presented.tone)
+        assertEquals("Not paired", presented.chipText)
+    }
+
+    @Test
+    fun `pairing rejected flags never resolve to connecting or connected even if still paired`() {
+        val resolved = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode = false,
+            isPaired = true,
+            keyPresent = true,
+            transportMode = ConnectionTransportMode.WEBSOCKET,
+            transportBoundToActiveEndpoint = false,
+            wsConnected = false,
+            wsConnecting = false,
+            wsHasConnectedInSession = false,
+            wsReconnectExhausted = false,
+            wsDisconnectDetail = "HTTP 403 Forbidden"
+        )
+        assertEquals(ConnectionPhase.DISCONNECTED, resolved.phase)
+        assertEquals("HTTP 403 Forbidden", resolved.lastError)
     }
 }
