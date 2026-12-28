@@ -96,7 +96,8 @@ pub fn effective_pending_window(configured_secs: u64) -> Duration {
 ///   (both REST endpoints and GraphQL operations/mutations not on an explicit positive list).
 /// - **Green (`RiskLevel::None`)**: explicitly allowlisted routine low-risk actions only
 ///   (GitHub issue/PR create & edit, comments, comment edits, labels, reactions; Discord
-///   channel messages; and matching allowlisted GraphQL mutations).
+///   channel messages; and allowlisted Green GraphQL mutations — `createIssue`, `updateIssue`,
+///   `createPullRequest`, and `updatePullRequest` remain Orange).
 /// - **Orange (`RiskLevel::Orange`)**: explicitly allowlisted moderate-risk actions only
 ///   (REST and GraphQL positive lists).
 ///
