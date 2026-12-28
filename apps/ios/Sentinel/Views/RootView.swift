@@ -587,23 +587,19 @@ private struct InlineExpandedCardView: View {
 
     private var cardBackground: Color {
         isExpired
-            ? Color(red: 0.102, green: 0.114, blue: 0.137)
-            : SentinelShellPalette.surface
+            ? palette.appBackground
+            : palette.surfaceBackground
     }
 
     private var cardBorderColor: Color {
         isExpired
-            ? Color(red: 0.216, green: 0.255, blue: 0.318)
-            : Color(red: 0.165, green: 0.192, blue: 0.251)
+            ? palette.divider
+            : palette.surfaceBorder
     }
 
     private var accentBarColor: Color {
-        if isExpired { return Color(red: 0.420, green: 0.447, blue: 0.502) }
-        switch event.risk {
-        case .red: return Color(red: 0.937, green: 0.267, blue: 0.267)
-        case .orange: return Color(red: 0.961, green: 0.620, blue: 0.043)
-        case .none: return Color(red: 0.133, green: 0.773, blue: 0.369)
-        }
+        if isExpired { return palette.textMuted }
+        return SentinelSemanticColors.riskColor(event.risk, isDark: isDark)
     }
 
     private var leftSwipeDecision: DecisionKind {
@@ -678,29 +674,34 @@ private struct InlineExpandedCardView: View {
             HStack(spacing: 8) {
                 Text("Sentinel Gate")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.textSecondary)
 
                 if isExpired {
                     Text(L10n.t("detail_expired_label", appState.appLanguage))
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(Color(red: 0.898, green: 0.906, blue: 0.922))
+                        .foregroundStyle(palette.badgeText)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(Capsule().fill(Color.gray.opacity(0.28)))
+                        .background(Capsule().fill(palette.badgeBackground))
                 } else if appState.isDemoMode || event.id.hasPrefix("evt_demo_") {
                     Text(L10n.t("detail_demo_badge", appState.appLanguage))
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(SentinelSemanticColors.warningText(isDark: isDark))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.orange.opacity(0.16)))
+                        .background(
+                            Capsule().fill(
+                                SentinelSemanticColors.riskColor(.orange, isDark: isDark)
+                                    .opacity(isDark ? 0.18 : 0.12)
+                            )
+                        )
                 }
 
                 Spacer(minLength: 4)
 
                 Label(event.caller, systemImage: "person")
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(isExpired ? Color.gray : Color(red: 0.576, green: 0.773, blue: 0.992))
+                    .foregroundStyle(isExpired ? palette.textMuted : palette.primary)
                     .lineLimit(1)
             }
             .padding(.horizontal, 14)
@@ -712,16 +713,16 @@ private struct InlineExpandedCardView: View {
     private var expiredBanner: some View {
         HStack(spacing: 8) {
             Image(systemName: "clock.badge.exclamationmark")
-                .foregroundStyle(.red)
+                .foregroundStyle(SentinelSemanticColors.statusErrorText(isDark: isDark))
             Text(L10n.t("detail_expired_banner", appState.appLanguage))
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.red)
+                .foregroundStyle(SentinelSemanticColors.statusErrorText(isDark: isDark))
             Spacer()
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity)
-        .background(Color.red.opacity(0.14))
+        .background(SentinelSemanticColors.deny.opacity(isDark ? 0.16 : 0.10))
         .accessibilityIdentifier("detailExpiredBanner")
     }
 
@@ -730,31 +731,36 @@ private struct InlineExpandedCardView: View {
             if event.isReasonMissing {
                 Text(L10n.t("detail_reason_missing", appState.appLanguage))
                     .font(.subheadline.weight(.bold))
-                    .foregroundStyle(Color(red: 0.988, green: 0.827, blue: 0.302))
+                    .foregroundStyle(SentinelSemanticColors.warningText(isDark: isDark))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.orange.opacity(0.12))
+                    .background(
+                        SentinelSemanticColors.riskColor(.orange, isDark: isDark)
+                            .opacity(isDark ? 0.14 : 0.10)
+                    )
                     .overlay(alignment: .leading) {
-                        Rectangle().fill(Color.orange).frame(width: 3)
+                        Rectangle()
+                            .fill(SentinelSemanticColors.riskColor(.orange, isDark: isDark))
+                            .frame(width: 3)
                     }
             } else {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(L10n.t("detail_reason_label", appState.appLanguage))
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.textSecondary)
                     Text(verbatim: "「\(event.reason.trimmingCharacters(in: .whitespacesAndNewlines))」")
                         .font(.subheadline)
                         .italic()
-                        .foregroundStyle(SentinelShellPalette.primaryText)
+                        .foregroundStyle(palette.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.gray.opacity(0.10))
+                .background(palette.appBackground)
                 .overlay(alignment: .leading) {
-                    Rectangle().fill(Color.gray.opacity(0.55)).frame(width: 3)
+                    Rectangle().fill(palette.surfaceBorder).frame(width: 3)
                 }
             }
         }
@@ -764,23 +770,26 @@ private struct InlineExpandedCardView: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(L10n.t("detail_section_scan", appState.appLanguage))
                 .font(.caption.weight(.bold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.textSecondary)
 
             if event.scan.hits.isEmpty {
                 HStack {
                     Text(L10n.t("detail_scan_none", appState.appLanguage))
+                        .foregroundStyle(palette.textPrimary)
                     Spacer()
-                    Text("×0").monospacedDigit().foregroundStyle(.secondary)
+                    Text("×0").monospacedDigit().foregroundStyle(palette.textSecondary)
                 }
                 .font(.subheadline)
             } else {
                 ForEach(event.scan.hits.keys.sorted(), id: \.self) { category in
                     HStack {
                         Text(category.replacingOccurrences(of: "_", with: " "))
+                            .foregroundStyle(palette.textPrimary)
                         Spacer()
                         Text("×\(event.scan.hits[category] ?? 0)")
                             .monospacedDigit()
                             .fontWeight(.semibold)
+                            .foregroundStyle(palette.textPrimary)
                     }
                     .font(.subheadline)
                 }
@@ -794,7 +803,7 @@ private struct InlineExpandedCardView: View {
                         .fontWeight(.bold)
                 }
                 .font(.caption)
-                .foregroundStyle(.red)
+                .foregroundStyle(SentinelSemanticColors.statusErrorText(isDark: isDark))
             }
         }
         .padding(.top, 6)
@@ -806,7 +815,7 @@ private struct InlineExpandedCardView: View {
     private var payloadHeader: some View {
         Text(L10n.t("detail_payload_heading", appState.appLanguage))
             .font(.caption.weight(.bold))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(palette.textSecondary)
             .padding(.top, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
             .overlay(alignment: .top) {
@@ -818,17 +827,17 @@ private struct InlineExpandedCardView: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(L10n.t("detail_section_summary", appState.appLanguage))
                 .font(.caption.weight(.bold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.textSecondary)
                 .padding(.bottom, 2)
             LabeledContent(L10n.t("detail_label_id", appState.appLanguage), value: event.id)
             LabeledContent(L10n.t("detail_label_risk", appState.appLanguage), value: L10n.riskLabel(event.risk, appState.appLanguage))
             Text(expiryDisplayText)
                 .font(.caption)
-                .foregroundStyle(isExpired ? Color.gray : Color.secondary)
+                .foregroundStyle(isExpired ? palette.textMuted : palette.textSecondary)
                 .accessibilityIdentifier("detailExpiryText")
         }
         .font(.caption)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(palette.textSecondary)
         .padding(.top, 6)
         .overlay(alignment: .top) {
             Rectangle().fill(cardBorderColor).frame(height: 0.5)
@@ -841,29 +850,29 @@ private struct InlineExpandedCardView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(event.action)
                         .font(.title.weight(.heavy))
-                        .foregroundStyle(isExpired ? Color(red: 0.82, green: 0.84, blue: 0.86) : .white)
+                        .foregroundStyle(isExpired ? palette.textMuted : palette.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
 
                     HStack(spacing: 6) {
                         Text(event.target)
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(palette.textSecondary)
                         if let visibilityLabel = L10n.visibilityLabel(event.visibility, appState.appLanguage) {
                             Text("· \(visibilityLabel)")
                                 .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(palette.textSecondary)
                         }
                     }
 
                     Text(event.title)
                         .font(.headline.weight(.bold))
-                        .foregroundStyle(isExpired ? Color(red: 0.82, green: 0.84, blue: 0.86) : .white)
+                        .foregroundStyle(isExpired ? palette.textMuted : palette.textPrimary)
                         .padding(.top, 4)
                         .fixedSize(horizontal: false, vertical: true)
 
                     Text(expiryDisplayText)
                         .font(.caption)
-                        .foregroundStyle(isExpired ? Color.gray : Color.secondary)
+                        .foregroundStyle(isExpired ? palette.textMuted : palette.textSecondary)
                         .padding(.top, 2)
                 }
 
@@ -878,15 +887,15 @@ private struct InlineExpandedCardView: View {
                     if payload.truncated {
                         Text(L10n.t("detail_payload_truncated", appState.appLanguage))
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(SentinelSemanticColors.warningText(isDark: isDark))
                     }
                 } else {
                     Text(L10n.f("detail_payload_ref", appState.appLanguage, event.bodyRef ?? "none"))
                         .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.textSecondary)
                     Text(L10n.t("detail_payload_empty", appState.appLanguage))
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.textSecondary)
                 }
 
                 metadataSection
@@ -903,7 +912,7 @@ private struct InlineExpandedCardView: View {
             if let feedback = cardState.swipeFeedback {
                 Text(feedback)
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(Color(red: 0.988, green: 0.647, blue: 0.647))
+                    .foregroundStyle(SentinelSemanticColors.statusErrorText(isDark: isDark))
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 4)
             }
@@ -914,11 +923,11 @@ private struct InlineExpandedCardView: View {
                 } label: {
                     Text(cardState.isSigning ? L10n.t("detail_verifying", appState.appLanguage) : "✓")
                         .font(.subheadline.weight(.bold))
-                        .foregroundStyle(isExpired || cardState.isSigning ? Color(red: 0.612, green: 0.639, blue: 0.686) : .white)
+                        .foregroundStyle(isExpired || cardState.isSigning ? palette.textMuted : .white)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .background(
                             RoundedRectangle(cornerRadius: 10)
-                                .fill(isExpired || cardState.isSigning ? Color(red: 0.216, green: 0.255, blue: 0.318) : Color(red: 0.086, green: 0.639, blue: 0.290))
+                                .fill(isExpired || cardState.isSigning ? palette.selectedSurface : SentinelSemanticColors.approve)
                         )
                 }
                 .buttonStyle(.plain)
@@ -931,11 +940,11 @@ private struct InlineExpandedCardView: View {
                 } label: {
                     Text("✗")
                         .font(.subheadline.weight(.bold))
-                        .foregroundStyle(isExpired || cardState.isSigning ? Color(red: 0.612, green: 0.639, blue: 0.686) : .white)
+                        .foregroundStyle(isExpired || cardState.isSigning ? palette.textMuted : .white)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .background(
                             RoundedRectangle(cornerRadius: 10)
-                                .fill(isExpired || cardState.isSigning ? Color(red: 0.216, green: 0.255, blue: 0.318) : Color(red: 0.863, green: 0.149, blue: 0.149))
+                                .fill(isExpired || cardState.isSigning ? palette.selectedSurface : SentinelSemanticColors.deny)
                         )
                 }
                 .buttonStyle(.plain)
@@ -950,10 +959,10 @@ private struct InlineExpandedCardView: View {
                         .font(.subheadline.weight(.bold))
                         .padding(.horizontal, 14)
                         .frame(minHeight: 44)
-                        .foregroundStyle(Color(red: 0.898, green: 0.906, blue: 0.922))
+                        .foregroundStyle(palette.textPrimary)
                         .background(
                             RoundedRectangle(cornerRadius: 10)
-                                .fill(Color(red: 0.122, green: 0.141, blue: 0.188))
+                                .fill(palette.selectedSurface)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 10)
@@ -982,6 +991,10 @@ private struct InlineExpandedCardView: View {
         let isRight = cardState.dragOffsetX > 0
         let intendedDecision = isRight ? rightSwipeDecision : leftSwipeDecision
         let lockedAttempt = isLocked && intendedDecision == .approve
+        let stampRisk: GateEvent.RiskLevel = lockedAttempt
+            ? .orange
+            : (intendedDecision == .approve ? .none : .red)
+        let stampColor = SentinelSemanticColors.riskColor(stampRisk, isDark: isDark)
 
         return Group {
             if !isExpired && absDx > 16 {
@@ -991,28 +1004,16 @@ private struct InlineExpandedCardView: View {
                         : (intendedDecision == .approve ? "✓" : "✗")
                 )
                 .font(.headline.weight(.heavy))
-                .foregroundStyle(
-                    lockedAttempt
-                        ? Color(red: 0.988, green: 0.827, blue: 0.302)
-                        : (intendedDecision == .approve
-                            ? Color(red: 0.525, green: 0.937, blue: 0.675)
-                            : Color(red: 0.988, green: 0.647, blue: 0.647))
-                )
+                .foregroundStyle(SentinelSemanticColors.riskTextColor(stampRisk, isDark: isDark))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .background(
                     RoundedRectangle(cornerRadius: 8)
-                        .fill(
-                            (lockedAttempt ? Color.orange : (intendedDecision == .approve ? Color.green : Color.red))
-                                .opacity(0.22)
-                        )
+                        .fill(stampColor.opacity(isDark ? 0.22 : 0.16))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 8)
-                        .stroke(
-                            lockedAttempt ? Color.orange : (intendedDecision == .approve ? Color.green : Color.red),
-                            lineWidth: 2
-                        )
+                        .stroke(stampColor, lineWidth: 2)
                 )
                 .rotationEffect(.degrees(isRight ? 8 : -8))
                 .opacity(alpha)
@@ -1099,7 +1100,7 @@ private struct InlineExpandedCardView: View {
             let threshold = max(85, cardWidth * 0.26)
 
             ZStack {
-                SentinelShellPalette.background.opacity(0.92)
+                palette.appBackground.opacity(0.92)
                     .ignoresSafeArea(edges: .bottom)
 
                 VStack(spacing: 0) {
@@ -1132,7 +1133,7 @@ private struct InlineExpandedCardView: View {
                 }
                 .saturation(isExpired ? 0 : 1)
                 .opacity(isExpired ? 0.82 : 1)
-                .shadow(color: .black.opacity(isExpired ? 0 : 0.32), radius: 16, x: 0, y: 8)
+                .shadow(color: .black.opacity(isExpired ? 0 : (isDark ? 0.32 : 0.12)), radius: 16, x: 0, y: 8)
                 .padding(.horizontal, 12)
                 .padding(.top, 6)
                 .padding(.bottom, 8)
