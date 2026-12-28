@@ -89,16 +89,29 @@ class MockAndroidRunner(pe.CommandRunner):
         post_notif_on_trigger: bool = True,
         post_notif_in_foreground: bool = False,
         leak_event_id_in_notif: bool = False,
+        fcm_audit_line: Optional[str] = None,
+        prove_screen_locked: bool = True,
+        gate_http_status: int = 200,
     ) -> None:
         self.now = 0.0
         self.fg_pkg = pe.DEFAULT_ANDROID_PKG
         self.running = True
+        self.screen_locked = False
+        self.prove_screen_locked = prove_screen_locked
+        self.gate_http_status = gate_http_status
         self.notifications: list[str] = []
         self.commands: list[list[str]] = []
         self.post_notif_on_trigger = post_notif_on_trigger
         self.post_notif_in_foreground = post_notif_in_foreground
         self.leak_event_id_in_notif = leak_event_id_in_notif
+        self.fcm_audit_line = fcm_audit_line
+        self.last_event_id: Optional[str] = None
         self._seq = 0
+
+    def http_get_json(self, url: str, *, timeout: float = 10.0) -> tuple[int, Any]:
+        if self.gate_http_status == 200:
+            return 200, {"event_id": self.last_event_id or "ev-gate"}
+        return self.gate_http_status, None
 
     def sleep(self, sec: float) -> None:
         self.now += sec
@@ -130,6 +143,16 @@ class MockAndroidRunner(pe.CommandRunner):
         if "KEYCODE_HOME" in joined:
             self.fg_pkg = "com.android.launcher"
             return pe.CommandResult(0, "", "")
+        if "KEYCODE_SLEEP" in joined:
+            self.screen_locked = True
+            return pe.CommandResult(0, "", "")
+        if "KEYCODE_WAKEUP" in joined:
+            self.screen_locked = False
+            return pe.CommandResult(0, "", "")
+        if "dumpsys power" in joined:
+            if self.screen_locked and self.prove_screen_locked:
+                return pe.CommandResult(0, "  mWakefulness=Asleep\n  Display Power: state=OFF\n", "")
+            return pe.CommandResult(0, "  mWakefulness=Awake\n  Display Power: state=ON\n", "")
         if "monkey -p com.android.settings" in joined:
             self.fg_pkg = "com.android.settings"
             return pe.CommandResult(0, "", "")
@@ -152,12 +175,20 @@ class MockAndroidRunner(pe.CommandRunner):
         if cmd_list[0] == "mock-trigger":
             scenario = (env_overrides or {}).get("SENTINEL_E2E_SCENARIO", "unknown")
             event_id = f"ev-android-{scenario}"
+            self.last_event_id = event_id
             if scenario == "foreground":
                 if self.post_notif_in_foreground:
                     self._add_notif(event_id)
             elif self.post_notif_on_trigger:
                 self._add_notif(event_id)
             return pe.CommandResult(0, json.dumps({"event_id": event_id}), "")
+        if cmd_list[0] == "mock-audit":
+            if self.fcm_audit_line is not None:
+                line = self.fcm_audit_line.replace("{event_id}", self.last_event_id or "")
+                return pe.CommandResult(0, line, "")
+            return pe.CommandResult(
+                0, f"auth-proxy: fcm wakeup sent event_id={self.last_event_id} status=200\n", ""
+            )
         if cmd_list[0] == "mock-verify":
             return pe.CommandResult(0, "ok", "")
         return pe.CommandResult(0, "", "")
@@ -171,15 +202,29 @@ class MockIOSRunner(pe.CommandRunner):
         *,
         audit_outcome: str = "sent",
         audit_reason: Optional[str] = None,
+        audit_stdout: Optional[str] = None,
+        bg_running: bool = True,
+        gate_http_status: int = 200,
     ) -> None:
         self.now = 0.0
         self.running = True
+        self.bg_running = bg_running
+        self.gate_http_status = gate_http_status
         self.audit_outcome = audit_outcome
         self.audit_reason = audit_reason
+        self.audit_stdout = audit_stdout
         self.last_event_id: Optional[str] = None
         self.commands: list[list[str]] = []
+        self.sleep_calls = 0
+        self.audit_calls = 0
+
+    def http_get_json(self, url: str, *, timeout: float = 10.0) -> tuple[int, Any]:
+        if self.gate_http_status == 200:
+            return 200, {"event_id": self.last_event_id or "ev-gate"}
+        return self.gate_http_status, None
 
     def sleep(self, sec: float) -> None:
+        self.sleep_calls += 1
         self.now += sec
 
     def run(
@@ -194,9 +239,24 @@ class MockIOSRunner(pe.CommandRunner):
         joined = " ".join(cmd_list)
 
         if "info processes" in joined:
-            return pe.CommandResult(
-                0, SAMPLE_IOS_PROCS_RUNNING if self.running else SAMPLE_IOS_PROCS_STOPPED, ""
-            )
+            procs: list[dict[str, Any]] = []
+            if self.bg_running:
+                procs.append(
+                    {
+                        "processIdentifier": 412,
+                        "bundleIdentifier": "com.apple.Preferences",
+                        "executable": "/Applications/Preferences.app/Preferences",
+                    }
+                )
+            if self.running:
+                procs.append(
+                    {
+                        "processIdentifier": 891,
+                        "bundleIdentifier": "com.ttmuse.sentinel",
+                        "executable": "/private/var/containers/Bundle/Application/UUID/Sentinel.app/Sentinel",
+                    }
+                )
+            return pe.CommandResult(0, json.dumps({"result": {"runningProcesses": procs}}), "")
         if "process terminate" in joined:
             self.running = False
             return pe.CommandResult(0, "", "")
@@ -209,6 +269,10 @@ class MockIOSRunner(pe.CommandRunner):
             self.last_event_id = f"ev-ios-{scenario}"
             return pe.CommandResult(0, json.dumps({"event_id": self.last_event_id}), "")
         if cmd_list[0] == "mock-audit":
+            self.audit_calls += 1
+            if self.audit_stdout is not None:
+                text = self.audit_stdout.replace("{event_id}", self.last_event_id or "")
+                return pe.CommandResult(0, text, "")
             if self.audit_outcome == "timeout":
                 return pe.CommandResult(0, "", "")
             row: dict[str, Any] = {
@@ -220,6 +284,10 @@ class MockIOSRunner(pe.CommandRunner):
             if self.audit_reason:
                 row["reason"] = self.audit_reason
             return pe.CommandResult(0, json.dumps(row) + "\n", "")
+        if cmd_list[0] == "mock-ios-lock":
+            return pe.CommandResult(0, "locked", "")
+        if cmd_list[0] == "mock-ios-notify-check":
+            return pe.CommandResult(0, "ok", "")
         if cmd_list[0] == "mock-verify":
             return pe.CommandResult(0, "ok", "")
         return pe.CommandResult(0, "", "")
@@ -303,6 +371,7 @@ class ScenarioOrchestrationTests(unittest.TestCase):
             scenarios=pe.ALL_SCENARIOS,
             android_serial="FAKE_SERIAL_01",
             trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
             verify_card_cmd="mock-verify",
             timeout_secs=3.0,
             poll_interval_secs=0.5,
@@ -324,6 +393,8 @@ class ScenarioOrchestrationTests(unittest.TestCase):
             platforms=("android",),
             scenarios=("background",),
             trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
+            verify_card_cmd="mock-verify",
             timeout_secs=2.0,
             poll_interval_secs=0.5,
         )
@@ -349,6 +420,8 @@ class ScenarioOrchestrationTests(unittest.TestCase):
             platforms=("android",),
             scenarios=("background",),
             trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
+            verify_card_cmd="mock-verify",
             timeout_secs=2.0,
             poll_interval_secs=0.5,
         )
@@ -362,6 +435,9 @@ class ScenarioOrchestrationTests(unittest.TestCase):
             platforms=("ios",),
             scenarios=pe.ALL_SCENARIOS,
             ios_udid="FAKE-IOS-UDID-0001",
+            ios_device_id="dev-ios-1",
+            ios_lock_cmd="mock-ios-lock",
+            ios_notify_check_cmd="mock-ios-notify-check",
             trigger_cmd="mock-trigger",
             server_audit_cmd="mock-audit",
             verify_card_cmd="mock-verify",
@@ -388,6 +464,545 @@ class ScenarioOrchestrationTests(unittest.TestCase):
         results = pe.PushE2ERunner(cfg, cmd=mock, clock=lambda: mock.now, sleeper=mock.sleep).run_all()
         self.assertEqual(results[0].status, "FAIL")
         self.assertIn("skipped_no_token", results[0].detail)
+
+
+class PushAuditParser465Tests(unittest.TestCase):
+    """F1: Validate exact #465 server stderr/journalctl & audit.jsonl parsing with zero false positives."""
+
+    def test_parse_live_465_apns_and_fcm_journalctl_lines(self) -> None:
+        raw = "\n".join(
+            [
+                "Dec 28 19:00:01 host auth-proxy[1234]: auth-proxy: apns wakeup sent event_id=ev-465 device_id=dev-ios-1 status=200",
+                "sentinel-gate-core: apns wakeup skipped_no_token event_id=ev-465 device_id=dev-ios-2 reason=missing_apns_token",
+                'auth-proxy: apns wakeup skipped_env_mismatch event_id=ev-465 device_id=dev-ios-3 configured=production device_env=Some("sandbox")',
+                "auth-proxy: apns wakeup unregistered event_id=ev-465 device_id=dev-ios-4 status=410",
+                "auth-proxy: apns wakeup failed_permanent event_id=ev-465 device_id=dev-ios-5 status=400",
+                "auth-proxy: apns wakeup failed_transient event_id=ev-465 device_id=dev-ios-6 status=Some(503)",
+                "auth-proxy: apns wakeup dispatch timed out event_id=ev-465 timeout_ms=5000",
+                "auth-proxy: fcm wakeup sent event_id=ev-465 status=200",
+                "sentinel-gate-core: fcm wakeup skipped_no_token event_id=ev-465 device_id=dev-and-2 reason=missing_fcm_token",
+                "auth-proxy: fcm wakeup invalid_token event_id=ev-465 status=404",
+                "auth-proxy: fcm wakeup failed_permanent event_id=ev-465 status=403",
+                "auth-proxy: fcm wakeup failed_transient event_id=ev-465 status=Some(500)",
+                "auth-proxy: fcm wakeup dispatch timed out event_id=ev-465 timeout_ms=4000",
+            ]
+        )
+        recs = pe.parse_push_audit_records(raw, event_id="ev-465")
+        self.assertEqual(len(recs), 13)
+
+        apns_by_outcome = {r.outcome: r for r in recs if r.platform == "apns"}
+        self.assertEqual(apns_by_outcome["sent"].status, 200)
+        self.assertEqual(apns_by_outcome["sent"].device_id, "dev-ios-1")
+        self.assertTrue(pe.is_push_audit_sent_ok(apns_by_outcome["sent"]))
+
+        self.assertEqual(apns_by_outcome["skipped_no_token"].reason, "missing_apns_token")
+        self.assertIn("configured=production", apns_by_outcome["skipped_env_mismatch"].reason or "")
+        self.assertEqual(apns_by_outcome["unregistered"].status, 410)
+        self.assertEqual(apns_by_outcome["failed_permanent"].status, 400)
+        self.assertEqual(apns_by_outcome["failed_transient"].status, 503)
+        self.assertEqual(apns_by_outcome["failed_timeout"].reason, "timeout_ms=5000")
+
+        fcm_by_outcome = {r.outcome: r for r in recs if r.platform == "fcm"}
+        self.assertEqual(fcm_by_outcome["sent"].status, 200)
+        self.assertTrue(pe.is_push_audit_sent_ok(fcm_by_outcome["sent"]))
+        self.assertEqual(fcm_by_outcome["skipped_no_token"].reason, "missing_fcm_token")
+        self.assertEqual(fcm_by_outcome["invalid_token"].status, 404)
+        self.assertEqual(fcm_by_outcome["failed_permanent"].status, 403)
+        self.assertEqual(fcm_by_outcome["failed_transient"].status, 500)
+        self.assertEqual(fcm_by_outcome["failed_timeout"].reason, "timeout_ms=4000")
+
+    def test_parse_real_audit_jsonl_and_ignore_non_push_records(self) -> None:
+        raw = "\n".join(
+            [
+                '{"timestamp":"2026-12-28T19:00:00Z","kind":"device_enroll","device_id":"dev-1","event_id":"ev-j1","outcome":"sent","reason":null}',
+                '{"timestamp":"2026-12-28T19:00:01Z","kind":"apns_push","device_id":"dev-1","event_id":"ev-j1","outcome":"sent","reason":null}',
+                '{"timestamp":"2026-12-28T19:00:02Z","kind":"fcm_push","device_id":"dev-2","event_id":"ev-j1","outcome":"invalid_token","reason":"UNREGISTERED"}',
+            ]
+        )
+        recs = pe.parse_push_audit_records(raw, event_id="ev-j1")
+        self.assertEqual(len(recs), 2)
+        self.assertEqual(recs[0].platform, "apns")
+        self.assertTrue(pe.is_push_audit_sent_ok(recs[0]))
+        self.assertEqual(recs[1].platform, "fcm")
+        self.assertEqual(recs[1].outcome, "invalid_token")
+        self.assertTrue(pe.is_push_audit_terminal_failure(recs[1]))
+
+    def test_no_false_positives_on_non_2xx_prose_or_missing_event_id(self) -> None:
+        raw = "\n".join(
+            [
+                "auth-proxy: apns wakeup sent event_id=ev-fp device_id=dev-1 status=500",
+                "info: apns certificate was sent to key store event_id=ev-fp",
+                "auth-proxy: apns wakeup sent device_id=dev-other status=200",
+            ]
+        )
+        recs = pe.parse_push_audit_records(raw, event_id="ev-fp")
+        # Only the status=500 line matches ev-fp, and it MUST NOT be treated as sent_ok.
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0].status, 500)
+        self.assertFalse(pe.is_push_audit_sent_ok(recs[0]))
+        self.assertTrue(pe.is_push_audit_terminal_failure(recs[0]))
+
+
+class FailClosedAndFailFastTests(unittest.TestCase):
+    """F2 & F3: Verify zero fail-open paths and immediate fail-fast on terminal audit failures."""
+
+    def test_missing_trigger_cmd_fails_closed(self) -> None:
+        and_mock = MockAndroidRunner()
+        and_cfg = pe.RunConfig(
+            platforms=("android",),
+            scenarios=("background",),
+            server_audit_cmd="mock-audit",
+            verify_card_cmd="mock-verify",
+        )
+        and_res = pe.PushE2ERunner(and_cfg, cmd=and_mock, clock=lambda: and_mock.now, sleeper=and_mock.sleep).run_all()
+        self.assertEqual(and_res[0].status, "FAIL")
+        self.assertIn("trigger", and_res[0].detail.lower())
+
+        ios_mock = MockIOSRunner()
+        ios_cfg = pe.RunConfig(
+            platforms=("ios",),
+            scenarios=("background",),
+            ios_udid="FAKE-IOS-UDID-0001",
+            server_audit_cmd="mock-audit",
+            verify_card_cmd="mock-verify",
+        )
+        ios_res = pe.PushE2ERunner(ios_cfg, cmd=ios_mock, clock=lambda: ios_mock.now, sleeper=ios_mock.sleep).run_all()
+        self.assertEqual(ios_res[0].status, "FAIL")
+        self.assertIn("trigger", ios_res[0].detail.lower())
+
+    def test_missing_verify_card_and_gate_url_fails_closed(self) -> None:
+        and_mock = MockAndroidRunner()
+        and_cfg = pe.RunConfig(
+            platforms=("android",),
+            scenarios=("background",),
+            trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
+            timeout_secs=2.0,
+            poll_interval_secs=0.5,
+        )
+        and_res = pe.PushE2ERunner(and_cfg, cmd=and_mock, clock=lambda: and_mock.now, sleeper=and_mock.sleep).run_all()
+        self.assertEqual(and_res[0].status, "FAIL")
+        self.assertIn("verify-card-cmd", and_res[0].detail)
+
+        ios_mock = MockIOSRunner()
+        ios_cfg = pe.RunConfig(
+            platforms=("ios",),
+            scenarios=("background",),
+            ios_udid="FAKE-IOS-UDID-0001",
+            ios_notify_check_cmd="mock-ios-notify-check",
+            trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
+            timeout_secs=2.0,
+            poll_interval_secs=0.5,
+        )
+        ios_res = pe.PushE2ERunner(ios_cfg, cmd=ios_mock, clock=lambda: ios_mock.now, sleeper=ios_mock.sleep).run_all()
+        self.assertEqual(ios_res[0].status, "FAIL")
+        self.assertIn("verify-card-cmd", ios_res[0].detail)
+
+    def test_android_background_and_locked_require_fcm_server_audit(self) -> None:
+        for scenario in ("background", "locked"):
+            mock = MockAndroidRunner()
+            cfg = pe.RunConfig(
+                platforms=("android",),
+                scenarios=(scenario,),
+                trigger_cmd="mock-trigger",
+                verify_card_cmd="mock-verify",
+                timeout_secs=2.0,
+                poll_interval_secs=0.5,
+            )
+            res = pe.PushE2ERunner(cfg, cmd=mock, clock=lambda: mock.now, sleeper=mock.sleep).run_all()
+            self.assertEqual(res[0].status, "FAIL", f"{scenario} must fail closed without server_audit_cmd")
+            self.assertIn("server-audit-cmd", res[0].detail)
+
+            mock_skip = MockAndroidRunner(
+                fcm_audit_line="sentinel-gate-core: fcm wakeup skipped_no_token event_id={event_id} device_id=dev-1 reason=missing_fcm_token\n"
+            )
+            cfg_skip = pe.RunConfig(
+                platforms=("android",),
+                scenarios=(scenario,),
+                trigger_cmd="mock-trigger",
+                server_audit_cmd="mock-audit",
+                verify_card_cmd="mock-verify",
+                timeout_secs=5.0,
+                poll_interval_secs=0.5,
+            )
+            res_skip = pe.PushE2ERunner(cfg_skip, cmd=mock_skip, clock=lambda: mock_skip.now, sleeper=mock_skip.sleep).run_all()
+            self.assertEqual(res_skip[0].status, "FAIL", f"{scenario} must fail when FCM audit is skipped")
+            self.assertIn("skipped_no_token", res_skip[0].detail)
+
+    def test_ios_foreground_fails_closed_without_notify_check(self) -> None:
+        mock = MockIOSRunner()
+        cfg = pe.RunConfig(
+            platforms=("ios",),
+            scenarios=("foreground",),
+            ios_udid="FAKE-IOS-UDID-0001",
+            trigger_cmd="mock-trigger",
+            verify_card_cmd="mock-verify",
+            foreground_settle_secs=0.5,
+        )
+        res = pe.PushE2ERunner(cfg, cmd=mock, clock=lambda: mock.now, sleeper=mock.sleep).run_all()
+        self.assertEqual(res[0].status, "FAIL")
+        self.assertIn("ios-notify-check-cmd", res[0].detail)
+
+    def test_poll_server_push_audit_fails_fast_on_attempt_1(self) -> None:
+        cases = [
+            (
+                "unregistered",
+                "auth-proxy: apns wakeup unregistered event_id={event_id} device_id=dev-1 status=410\n",
+                ("unregistered", "410"),
+            ),
+            (
+                "failed_permanent",
+                "auth-proxy: apns wakeup failed_permanent event_id={event_id} device_id=dev-1 status=400\n",
+                ("failed_permanent", "400"),
+            ),
+            (
+                "failed_transient",
+                "auth-proxy: apns wakeup failed_transient event_id={event_id} device_id=dev-1 status=Some(503)\n",
+                ("failed_transient", "503"),
+            ),
+            (
+                "non_2xx_sent",
+                "auth-proxy: apns wakeup sent event_id={event_id} device_id=dev-1 status=500\n",
+                ("sent", "500"),
+            ),
+            (
+                "dispatch_timeout",
+                "auth-proxy: apns wakeup dispatch timed out event_id={event_id} timeout_ms=5000\n",
+                ("failed_timeout", "timeout_ms=5000"),
+            ),
+        ]
+        for label, line, expected_tokens in cases:
+            with self.subTest(case=label):
+                mock = MockIOSRunner(audit_stdout=line)
+                cfg = pe.RunConfig(
+                    platforms=("ios",),
+                    scenarios=("background",),
+                    ios_udid="FAKE-IOS-UDID-0001",
+                    trigger_cmd="mock-trigger",
+                    server_audit_cmd="mock-audit",
+                    verify_card_cmd="mock-verify",
+                    timeout_secs=30.0,
+                    poll_interval_secs=1.0,
+                )
+                res = pe.PushE2ERunner(cfg, cmd=mock, clock=lambda: mock.now, sleeper=mock.sleep).run_all()
+                self.assertEqual(res[0].status, "FAIL")
+                self.assertEqual(mock.audit_calls, 1, f"{label} must fail fast on attempt 1")
+                self.assertEqual(mock.sleep_calls, 0, f"{label} must not sleep before failing")
+                self.assertEqual(mock.now, 0.0, f"{label} must not loop to timeout")
+                for tok in expected_tokens:
+                    self.assertIn(tok, res[0].detail)
+
+    def test_fcm_invalid_token_fails_fast_on_attempt_1(self) -> None:
+        class _CountingAndroidMock(MockAndroidRunner):
+            def __init__(self) -> None:
+                super().__init__(
+                    fcm_audit_line="auth-proxy: fcm wakeup invalid_token event_id={event_id} status=404\n"
+                )
+                self.audit_calls = 0
+                self.sleep_calls = 0
+
+            def sleep(self, sec: float) -> None:
+                self.sleep_calls += 1
+                super().sleep(sec)
+
+            def run(self, argv: Sequence[str], *, timeout: float = 30.0, env_overrides=None) -> pe.CommandResult:
+                if argv and argv[0] == "mock-audit":
+                    self.audit_calls += 1
+                return super().run(argv, timeout=timeout, env_overrides=env_overrides)
+
+        mock = _CountingAndroidMock()
+        cfg = pe.RunConfig(
+            platforms=("android",),
+            scenarios=("background",),
+            trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
+            verify_card_cmd="mock-verify",
+            timeout_secs=30.0,
+            poll_interval_secs=1.0,
+        )
+        res = pe.PushE2ERunner(cfg, cmd=mock, clock=lambda: mock.now, sleeper=mock.sleep).run_all()
+        self.assertEqual(res[0].status, "FAIL")
+        self.assertEqual(mock.audit_calls, 1)
+        self.assertEqual(mock.sleep_calls, 0)
+        self.assertIn("invalid_token", res[0].detail)
+        self.assertIn("404", res[0].detail)
+
+
+class Round2FailClosedRegressionTests(unittest.TestCase):
+    """B11-F1..F4 regression tests from PR #479 Round 1 review."""
+
+    def test_b11_f1_gate_url_200_without_verify_card_cmd_fails_closed(self) -> None:
+        # Android: gate_url returns HTTP 200, but --verify-card-cmd is absent -> MUST FAIL
+        and_mock = MockAndroidRunner(gate_http_status=200)
+        and_cfg = pe.RunConfig(
+            platforms=("android",),
+            scenarios=("background",),
+            gate_url="http://127.0.0.1:8444",
+            trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
+            verify_card_cmd=None,
+            timeout_secs=2.0,
+            poll_interval_secs=0.5,
+        )
+        and_res = pe.PushE2ERunner(
+            and_cfg, cmd=and_mock, clock=lambda: and_mock.now, sleeper=and_mock.sleep
+        ).run_all()
+        self.assertEqual(and_res[0].status, "FAIL")
+        self.assertTrue(and_res[0].checks.get("server_card_exists"))
+        self.assertFalse(and_res[0].checks.get("card_verified"))
+        self.assertIn("verify-card-cmd", and_res[0].detail)
+
+        # iOS: gate_url returns HTTP 200, APNs sent + device notify ok, but --verify-card-cmd absent -> MUST FAIL
+        ios_mock = MockIOSRunner(
+            audit_stdout="auth-proxy: apns wakeup sent event_id={event_id} device_id=dev-ios-1 status=200\n",
+            gate_http_status=200,
+        )
+        ios_cfg = pe.RunConfig(
+            platforms=("ios",),
+            scenarios=("background",),
+            ios_udid="FAKE-IOS-UDID-0001",
+            ios_notify_check_cmd="mock-ios-notify-check",
+            gate_url="http://127.0.0.1:8444",
+            trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
+            verify_card_cmd=None,
+            timeout_secs=2.0,
+            poll_interval_secs=0.5,
+        )
+        ios_res = pe.PushE2ERunner(
+            ios_cfg, cmd=ios_mock, clock=lambda: ios_mock.now, sleeper=ios_mock.sleep
+        ).run_all()
+        self.assertEqual(ios_res[0].status, "FAIL")
+        self.assertTrue(ios_res[0].checks.get("server_card_exists"))
+        self.assertFalse(ios_res[0].checks.get("card_verified"))
+        self.assertIn("verify-card-cmd", ios_res[0].detail)
+
+    def test_b11_f2_ios_delivery_scenarios_fail_without_notify_check_even_on_apns_sent_200(self) -> None:
+        for scenario in ("background", "locked", "killed"):
+            with self.subTest(scenario=scenario):
+                mock = MockIOSRunner(
+                    audit_stdout="auth-proxy: apns wakeup sent event_id={event_id} device_id=dev-ios-1 status=200\n"
+                )
+                cfg = pe.RunConfig(
+                    platforms=("ios",),
+                    scenarios=(scenario,),
+                    ios_udid="FAKE-IOS-UDID-0001",
+                    ios_lock_cmd="mock-ios-lock",
+                    ios_notify_check_cmd=None,
+                    trigger_cmd="mock-trigger",
+                    server_audit_cmd="mock-audit",
+                    verify_card_cmd="mock-verify",
+                    timeout_secs=2.0,
+                    poll_interval_secs=0.5,
+                )
+                res = pe.PushE2ERunner(cfg, cmd=mock, clock=lambda: mock.now, sleeper=mock.sleep).run_all()
+                self.assertEqual(res[0].status, "FAIL", f"ios/{scenario} must never PASS without device notify check")
+                self.assertTrue(res[0].checks.get("apns_audit_ok"))
+                self.assertFalse(res[0].checks.get("device_notify_check_ok"))
+                self.assertIn("ios-notify-check-cmd", res[0].detail)
+
+    def test_b11_f3_arrangement_state_proof_fails_closed(self) -> None:
+        # Android locked fails if dumpsys power shows Awake
+        and_mock = MockAndroidRunner(prove_screen_locked=False)
+        and_cfg = pe.RunConfig(
+            platforms=("android",),
+            scenarios=("locked",),
+            trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
+            verify_card_cmd="mock-verify",
+        )
+        and_res = pe.PushE2ERunner(
+            and_cfg, cmd=and_mock, clock=lambda: and_mock.now, sleeper=and_mock.sleep
+        ).run_all()
+        self.assertEqual(and_res[0].status, "FAIL")
+        self.assertIs(and_res[0].checks.get("screen_locked_proven"), False)
+        self.assertIn("locked/asleep", and_res[0].detail)
+
+        # iOS locked fails if ios_lock_cmd is missing
+        ios_lock_mock = MockIOSRunner()
+        ios_lock_cfg = pe.RunConfig(
+            platforms=("ios",),
+            scenarios=("locked",),
+            ios_udid="FAKE-IOS-UDID-0001",
+            ios_lock_cmd=None,
+            ios_notify_check_cmd="mock-ios-notify-check",
+            trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
+            verify_card_cmd="mock-verify",
+        )
+        ios_lock_res = pe.PushE2ERunner(
+            ios_lock_cfg, cmd=ios_lock_mock, clock=lambda: ios_lock_mock.now, sleeper=ios_lock_mock.sleep
+        ).run_all()
+        self.assertEqual(ios_lock_res[0].status, "FAIL")
+        self.assertIn("ios-lock-cmd", ios_lock_res[0].detail)
+
+        # iOS background fails if backgrounding app is not observed running
+        ios_bg_mock = MockIOSRunner(bg_running=False)
+        ios_bg_cfg = pe.RunConfig(
+            platforms=("ios",),
+            scenarios=("background",),
+            ios_udid="FAKE-IOS-UDID-0001",
+            ios_notify_check_cmd="mock-ios-notify-check",
+            trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
+            verify_card_cmd="mock-verify",
+        )
+        ios_bg_res = pe.PushE2ERunner(
+            ios_bg_cfg, cmd=ios_bg_mock, clock=lambda: ios_bg_mock.now, sleeper=ios_bg_mock.sleep
+        ).run_all()
+        self.assertEqual(ios_bg_res[0].status, "FAIL")
+        self.assertIn("backgrounding app", ios_bg_res[0].detail)
+
+    def test_b11_f4_audit_device_id_filter_rejects_other_device_sent(self) -> None:
+        # Another device's sent=200 must NOT satisfy target device; target device unregistered fails fast
+        multi_dev_log = (
+            "auth-proxy: apns wakeup sent event_id={event_id} device_id=dev-ios-other status=200\n"
+            "auth-proxy: apns wakeup unregistered event_id={event_id} device_id=dev-ios-target status=410\n"
+        )
+        mock = MockIOSRunner(audit_stdout=multi_dev_log)
+        cfg = pe.RunConfig(
+            platforms=("ios",),
+            scenarios=("background",),
+            ios_udid="FAKE-IOS-UDID-0001",
+            ios_device_id="dev-ios-target",
+            ios_notify_check_cmd="mock-ios-notify-check",
+            trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
+            verify_card_cmd="mock-verify",
+            timeout_secs=10.0,
+            poll_interval_secs=1.0,
+        )
+        res = pe.PushE2ERunner(cfg, cmd=mock, clock=lambda: mock.now, sleeper=mock.sleep).run_all()
+        self.assertEqual(res[0].status, "FAIL")
+        self.assertTrue(res[0].checks.get("apns_audit_device_id_filtered"))
+        self.assertEqual(mock.audit_calls, 1)
+        self.assertEqual(mock.sleep_calls, 0)
+        self.assertIn("unregistered", res[0].detail)
+
+        # Only other device sent -> target device times out and FAILS
+        other_only_log = "auth-proxy: apns wakeup sent event_id={event_id} device_id=dev-ios-other status=200\n"
+        mock2 = MockIOSRunner(audit_stdout=other_only_log)
+        cfg2 = pe.RunConfig(
+            platforms=("ios",),
+            scenarios=("background",),
+            ios_udid="FAKE-IOS-UDID-0001",
+            ios_device_id="dev-ios-target",
+            ios_notify_check_cmd="mock-ios-notify-check",
+            trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
+            verify_card_cmd="mock-verify",
+            timeout_secs=2.0,
+            poll_interval_secs=1.0,
+        )
+        res2 = pe.PushE2ERunner(cfg2, cmd=mock2, clock=lambda: mock2.now, sleeper=mock2.sleep).run_all()
+        self.assertEqual(res2[0].status, "FAIL")
+        self.assertIn("timed out", res2[0].detail)
+
+        # Android FCM audit.jsonl with android_device_id set ignores other device's sent
+        and_mock = MockAndroidRunner(
+            fcm_audit_line='{"kind":"fcm_push","event_id":"{event_id}","device_id":"dev-and-other","outcome":"sent"}\n'
+        )
+        and_cfg = pe.RunConfig(
+            platforms=("android",),
+            scenarios=("background",),
+            android_device_id="dev-and-target",
+            trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
+            verify_card_cmd="mock-verify",
+            timeout_secs=2.0,
+            poll_interval_secs=1.0,
+        )
+        and_res = pe.PushE2ERunner(
+            and_cfg, cmd=and_mock, clock=lambda: and_mock.now, sleeper=and_mock.sleep
+        ).run_all()
+        self.assertEqual(and_res[0].status, "FAIL")
+        self.assertTrue(and_res[0].checks.get("fcm_audit_device_id_filtered"))
+        self.assertIn("timed out", and_res[0].detail)
+
+
+class Round3UnparseableStatusFailClosedTests(unittest.TestCase):
+    """R3 regression tests: present-but-unparseable JSON status values must fail closed."""
+
+    def test_unparseable_wrapper_and_non_numeric_json_status_fails_closed(self) -> None:
+        invalid_statuses = [
+            "Some(503)",
+            "Some(200)",
+            "Ok(200)",
+            "abc",
+            "",
+            "   ",
+            "-200",
+            "200ms",
+            True,
+            False,
+            200.0,
+            {"code": 200},
+            [200],
+        ]
+        for bad_status in invalid_statuses:
+            with self.subTest(status=bad_status):
+                raw = json.dumps(
+                    {
+                        "kind": "apns_push",
+                        "event_id": "ev-r3",
+                        "device_id": "dev-1",
+                        "outcome": "sent",
+                        "status": bad_status,
+                    }
+                )
+                recs = pe.parse_push_audit_records(raw, event_id="ev-r3")
+                self.assertEqual(len(recs), 1)
+                self.assertIsNone(recs[0].status)
+                self.assertTrue(recs[0].status_invalid)
+                self.assertFalse(pe.is_push_audit_sent_ok(recs[0]))
+                self.assertTrue(pe.is_push_audit_terminal_failure(recs[0]))
+                self.assertIn("status=invalid", pe._format_audit_failure(recs[0]))
+
+    def test_absent_null_and_valid_numeric_json_status_preserved(self) -> None:
+        ok_cases = [
+            {"kind": "apns_push", "event_id": "ev-r3-ok", "outcome": "sent"},
+            {"kind": "apns_push", "event_id": "ev-r3-ok", "outcome": "sent", "status": None},
+            {"kind": "apns_push", "event_id": "ev-r3-ok", "outcome": "sent", "status": 200},
+            {"kind": "apns_push", "event_id": "ev-r3-ok", "outcome": "sent", "status": "200"},
+        ]
+        for payload in ok_cases:
+            with self.subTest(payload=payload):
+                recs = pe.parse_push_audit_records(json.dumps(payload), event_id="ev-r3-ok")
+                self.assertEqual(len(recs), 1)
+                self.assertFalse(recs[0].status_invalid)
+                self.assertTrue(pe.is_push_audit_sent_ok(recs[0]))
+                self.assertFalse(pe.is_push_audit_terminal_failure(recs[0]))
+
+        for bad_code in (503, "503"):
+            with self.subTest(status=bad_code):
+                payload = {"kind": "fcm_push", "event_id": "ev-r3-err", "outcome": "sent", "status": bad_code}
+                recs = pe.parse_push_audit_records(json.dumps(payload), event_id="ev-r3-err")
+                self.assertEqual(len(recs), 1)
+                self.assertEqual(recs[0].status, 503)
+                self.assertFalse(recs[0].status_invalid)
+                self.assertFalse(pe.is_push_audit_sent_ok(recs[0]))
+                self.assertTrue(pe.is_push_audit_terminal_failure(recs[0]))
+
+    def test_poll_server_push_audit_fails_fast_on_unparseable_status(self) -> None:
+        and_mock = MockAndroidRunner(
+            fcm_audit_line='{"kind":"fcm_push","event_id":"{event_id}","outcome":"sent","status":"Some(503)"}\n'
+        )
+        and_cfg = pe.RunConfig(
+            platforms=("android",),
+            scenarios=("background",),
+            trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
+            verify_card_cmd="mock-verify",
+            timeout_secs=30.0,
+            poll_interval_secs=1.0,
+        )
+        res = pe.PushE2ERunner(
+            and_cfg, cmd=and_mock, clock=lambda: and_mock.now, sleeper=and_mock.sleep
+        ).run_all()
+        self.assertEqual(res[0].status, "FAIL")
+        self.assertIn("status=invalid", res[0].detail)
+        self.assertLess(res[0].duration_secs, 5.0)
 
 
 class CLITests(unittest.TestCase):
