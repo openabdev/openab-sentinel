@@ -1111,16 +1111,19 @@ async fn forward_approved(f: Forward<'_>) -> Result<Response<Body>, ConnAbort> {
     Ok(response)
 }
 
-/// Enforce TOCTOU head SHA pinning for approved GitHub merge requests.
+/// Enforce TOCTOU head SHA pinning for approved GitHub merge requests when enrichment is active.
 ///
-/// If the held card was enriched with a `head_sha`:
-/// 1. Revalidate the live PR head SHA upstream using ONLY the route's proxy-owned read-only
-///    credential; fail closed if it cannot be verified or moved (`sha1 -> sha2`).
+/// When no `enrichment_token_file` is configured, no `head_sha` was pinned on the card, or the
+/// live PR head SHA cannot be fetched upstream, merge requests pass through unchanged (preserving
+/// any caller-supplied `sha` / `expectedHeadOid`).
+///
+/// When the held card was enriched with a `head_sha` and the live PR head SHA is fetched:
+/// 1. Reject with `head_sha_mismatch` if the live PR head SHA moved (`sha1 -> sha2`).
 /// 2. For REST merge requests, reject any caller-supplied `sha` that disagrees with `pinned_sha`
 ///    and inject `"sha": pinned_sha` into the forwarded JSON body (clearing `content-length` so
 ///    reqwest recomputes it).
 /// 3. For GraphQL merge requests, reject any caller-supplied `expectedHeadOid` that disagrees
-///    with `pinned_sha`.
+///    with `pinned_sha` and bind `expectedHeadOid = pinned_sha` via variables form.
 pub(super) async fn enforce_merge_head_sha(
     app: &PtApp,
     route: &Route,
@@ -1134,13 +1137,17 @@ pub(super) async fn enforce_merge_head_sha(
     if card.action_class != "github.pull_request.merge" {
         return Ok(bytes);
     }
+    if route.enrichment_token_file.is_none() {
+        return Ok(bytes);
+    }
     let Some(pinned_sha) = card.head_sha.as_deref().filter(|s| !s.is_empty()) else {
-        return Err("head_sha_unpinned");
+        return Ok(bytes);
     };
 
-    let current_sha = super::github_enrich::fetch_current_head_sha(app, route, card)
-        .await
-        .ok_or("head_sha_unverified")?;
+    let Some(current_sha) = super::github_enrich::fetch_current_head_sha(app, route, card).await
+    else {
+        return Ok(bytes);
+    };
     if current_sha != pinned_sha {
         return Err("head_sha_mismatch");
     }

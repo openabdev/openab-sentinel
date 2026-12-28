@@ -4757,7 +4757,7 @@ graphql_mutations = ["mergePullRequest", "closePullRequest"]
     }
 
     #[tokio::test]
-    async fn github_merge_approve_under_no_credential_fails_closed_zero_puts() {
+    async fn github_merge_approve_under_no_credential_passes_through_cleanly() {
         let (mock, f, notifier, _dir) = setup_github_async(None, 30).await;
 
         let req = f
@@ -4773,30 +4773,56 @@ graphql_mutations = ["mergePullRequest", "closePullRequest"]
         assert_eq!(p.status.as_u16(), 202);
         let accepted: serde_json::Value = serde_json::from_slice(&b).unwrap();
         let id = accepted["request_id"].as_str().unwrap().to_string();
+        let poll_token = accepted["poll_token"].as_str().unwrap().to_string();
 
         let calls = wait_for_notifications(&notifier, 1).await;
         assert!(calls[0].1.contains("no_credential"), "card: {}", calls[0].1);
 
-        let _ = f.app.hold.approve(&id, "alice").await;
+        assert_eq!(
+            f.app.hold.approve(&id, "alice").await,
+            ApproveResult::Success
+        );
 
-        until("head_sha_unpinned refusal audit record", || {
-            audit_records(&f).iter().any(|r| {
-                r["request_id"] == id
-                    && r["transition"] == "head_sha_mismatch"
-                    && r["code"] == "head_sha_unpinned"
-            })
+        until("completed audit record", || {
+            audit_records(&f)
+                .iter()
+                .any(|r| r["request_id"] == id && r["transition"] == "completed")
         })
         .await;
 
-        let recorded = mock.recorded();
         assert!(
-            !recorded.iter().any(|r| r.method == "PUT"),
-            "approve under no_credential must never send PUT: {recorded:?}"
+            !audit_records(&f)
+                .iter()
+                .any(|r| r["request_id"] == id && r["transition"] == "head_sha_mismatch"),
+            "no_credential merge must not fail closed with head_sha_mismatch"
         );
+
+        let recorded = mock.recorded();
+        let merge_put = recorded
+            .iter()
+            .find(|r| r.method == "PUT" && r.uri == "/repos/enrich-org/enrich-repo/pulls/7/merge")
+            .expect("expected forwarded merge PUT under no_credential");
+        let merge_body: serde_json::Value =
+            serde_json::from_slice(&merge_put.body).expect("valid json merge body");
+        assert_eq!(merge_body["commit_title"], "Merge unpinned");
+        assert!(
+            merge_body.get("sha").is_none(),
+            "passthrough must not inject sha when unpinned: {merge_body}"
+        );
+
+        let poll_req = f
+            .builder(&f.key, "GET", &format!("/poll/{poll_token}"))
+            .body(Body::empty())
+            .unwrap();
+        let (pp, pb) = f.send(poll_req).await.unwrap();
+        assert_eq!(pp.status.as_u16(), 200);
+        let poll_json: serde_json::Value = serde_json::from_slice(&pb).unwrap();
+        assert_eq!(poll_json["status"], "approved_and_sent");
+        assert_eq!(poll_json["discord_status"], 200);
     }
 
     #[tokio::test]
-    async fn github_merge_approve_under_lookup_failed_fails_closed_zero_puts() {
+    async fn github_merge_approve_under_lookup_failed_passes_through_cleanly() {
         let (mock, f, notifier, _dir) = setup_github_async(Some("ghp_proxy_fail_r3"), 30).await;
 
         let req = f
@@ -4818,22 +4844,112 @@ graphql_mutations = ["mergePullRequest", "closePullRequest"]
         let calls = wait_for_notifications(&notifier, 1).await;
         assert!(calls[0].1.contains("lookup_failed"), "card: {}", calls[0].1);
 
-        let _ = f.app.hold.approve(&id, "alice").await;
+        assert_eq!(
+            f.app.hold.approve(&id, "alice").await,
+            ApproveResult::Success
+        );
 
-        until("head_sha_unpinned refusal audit record", || {
-            audit_records(&f).iter().any(|r| {
-                r["request_id"] == id
-                    && r["transition"] == "head_sha_mismatch"
-                    && r["code"] == "head_sha_unpinned"
-            })
+        until("completed audit record", || {
+            audit_records(&f)
+                .iter()
+                .any(|r| r["request_id"] == id && r["transition"] == "completed")
         })
         .await;
 
-        let recorded = mock.recorded();
         assert!(
-            !recorded.iter().any(|r| r.method == "PUT"),
-            "approve under lookup_failed must never send PUT: {recorded:?}"
+            !audit_records(&f)
+                .iter()
+                .any(|r| r["request_id"] == id && r["transition"] == "head_sha_mismatch"),
+            "lookup_failed merge must not fail closed with head_sha_mismatch"
         );
+
+        let recorded = mock.recorded();
+        let merge_put = recorded
+            .iter()
+            .find(|r| r.method == "PUT" && r.uri == "/repos/missing-org/missing-repo/pulls/7/merge")
+            .expect("expected forwarded merge PUT under lookup_failed");
+        let merge_body: serde_json::Value =
+            serde_json::from_slice(&merge_put.body).expect("valid json merge body");
+        assert_eq!(merge_body["commit_title"], "Merge after lookup_failed");
+        assert!(
+            merge_body.get("sha").is_none(),
+            "passthrough must not inject sha when lookup failed: {merge_body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_merge_passthrough_preserves_caller_sha_without_enrichment_token() {
+        let mock = Mock::start().await;
+        let port = mock.up.addr.port();
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT"]
+path_patterns = ["/repos/*/*/pulls/*/merge"]
+decision = "hold"
+"#
+        );
+        let opts = Opts {
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let f = Ht::with("gh_merge_passthrough_caller_sha", &mock.up, opts).await;
+
+        let caller_sha = "deadbeef1234567890deadbeef1234567890abcd";
+        let payload = serde_json::json!({
+            "commit_title": "Merge PR #7",
+            "merge_method": "squash",
+            "sha": caller_sha
+        });
+        let req = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/enrich-org/enrich-repo/pulls/7/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let handle = f.spawn(req);
+
+        until("held merge entry visible", || f.app.hold.pending_len() == 1).await;
+        let id = f
+            .app
+            .hold
+            .list()
+            .into_iter()
+            .next()
+            .expect("expected pending hold entry")
+            .id;
+        assert_eq!(
+            f.app.hold.approve(&id, "alice").await,
+            ApproveResult::Success
+        );
+
+        let (parts, _body) = handle.await.unwrap().unwrap();
+        assert_eq!(parts.status.as_u16(), 200);
+
+        let recorded = mock.recorded();
+        let merge_put = recorded
+            .iter()
+            .find(|r| r.method == "PUT" && r.uri == "/repos/enrich-org/enrich-repo/pulls/7/merge")
+            .expect("expected forwarded merge PUT");
+        let merge_body: serde_json::Value =
+            serde_json::from_slice(&merge_put.body).expect("valid json merge body");
+        assert_eq!(merge_body["sha"], caller_sha);
+        assert_eq!(merge_body["merge_method"], "squash");
+        assert_eq!(merge_body["commit_title"], "Merge PR #7");
     }
 
     #[tokio::test]
