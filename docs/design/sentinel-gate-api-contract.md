@@ -288,6 +288,21 @@ Pairing enrollments, challenge rejections, APNs updates, revocations, decision a
 - Unreachable clients, unverified signatures, or expired events always fail closed.
 - Passkey/Face ID short-lived session bearer tokens (`session-bearer-v2`) and WebAuthn owner-presence ceremonies are specified in [§9](#9-extension-session-bearer-v2--passkey-owner-presence-layer-147) (real-device end-to-end Passkey verification against a live `<rp_id>` + AASA host remains pending before pilot delivery).
 
+### 8.1 APNs Listener Allowlist Precedence & Bound-Tag Override Contract (`#290`)
+
+> **Contract:** Bound is the default; explicit env override always leaves a loud audit trail.
+
+On the APNs tailnet listener (`SENTINEL_APNS_LISTEN`), peer allowlist resolution follows this strict precedence order (tags are normalized identically across startup, reload, and admission via the shared `oab_tailnet_identity::normalize_tag` helper):
+
+| Priority | Source | Bound-Tag (`[direct_bind].require_tag_nodes`) Behavior | Reload Behavior | Audit / Warning Trail |
+|---:|---|---|---|---|
+| 1 (Highest) | Explicit env override (`SENTINEL_APNS_REQUIRE_USERS` / `SENTINEL_APNS_REQUIRE_TAGS`, at least one non-empty entry) | **Operator escape hatch:** `SENTINEL_APNS_REQUIRE_TAGS` overrides bound-tag filtering and permits tag-only APNs admission without blocking or delaying startup. | Static startup snapshot for the allowlist; `policy.toml` reloads are still watched for newly overlapping `require_tag_nodes`. | **Silent** when no overlap with active `require_tag_nodes`. When overlapping: (a) loud startup WARN banner listing each overridden tag and its bound node(s); (b) loud reload WARN banner + `apns_bound_tag_override_reload` JSONL audit entry on newly introduced overlaps; (c) per-admission `apns_bound_tag_override_admit` JSONL audit entry (`source="env"`, `tag`, `bypassed_bindings`) on **every** tag-only bypass admission. |
+| 2 (Default) | Inherited `[direct_bind]` (`require_users`, `require_tags`) when both env vars are unset/empty | **Bound is the default:** any tag listed in `[direct_bind].require_tag_nodes` is stripped from inherited `require_tags` (never admitted tag-only). | Tracks live `policy.toml` reloads without restart; revocations and disabling `[direct_bind]` fail closed (`403 untrusted_peer`). | Startup warning if `require_tag_nodes` is present; fails closed (`exit 2`) at startup if no non-bound allowlist entries remain. |
+| 3 (Fallback) | Neither env override nor enabled non-empty `[direct_bind]` allowlist | Fails closed at startup (`exit 2`). | N/A | Startup error. |
+
+- **No startup delay or interactive confirmation:** an overlapping `SENTINEL_APNS_REQUIRE_TAGS` override logs the loud WARN banner and proceeds immediately.
+- **No false-positive noise:** setting `SENTINEL_APNS_REQUIRE_TAGS` to non-bound tags does not emit the override banner or bypass audit records, and requests from a peer that satisfies a bound tag's `require_tag_nodes` (`node_id` and optional `ip`) do not emit a bypass audit record.
+
 
 ## 9. Extension: `session-bearer-v2` — Passkey Owner-Presence Layer (`#147`)
 

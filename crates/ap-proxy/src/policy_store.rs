@@ -14,6 +14,7 @@ use ap_core::config::{self, AutopilotMaxTier, Config};
 use ap_core::policy::Snapshot;
 
 type OverrideReplacedHook = Arc<dyn Fn(AutopilotModeChangeRec) + Send + Sync>;
+type PolicyReloadedHook = Arc<dyn Fn(&Loaded) + Send + Sync>;
 
 fn tier_str(tier: AutopilotMaxTier) -> &'static str {
     match tier {
@@ -44,6 +45,7 @@ pub(crate) struct PolicyStore {
     slot: RwLock<Option<Loaded>>,
     generation: AtomicU64,
     on_override_replaced: RwLock<Option<OverrideReplacedHook>>,
+    on_policy_reloaded: RwLock<Option<PolicyReloadedHook>>,
 }
 
 impl PolicyStore {
@@ -63,6 +65,7 @@ impl PolicyStore {
             slot: RwLock::new(Some(loaded)),
             generation: AtomicU64::new(1),
             on_override_replaced: RwLock::new(None),
+            on_policy_reloaded: RwLock::new(None),
         }
     }
 
@@ -70,6 +73,13 @@ impl PolicyStore {
     /// override to a different mode (`#296`).
     pub(crate) fn set_override_replaced_hook(&self, hook: OverrideReplacedHook) {
         if let Ok(mut guard) = self.on_override_replaced.write() {
+            *guard = Some(hook);
+        }
+    }
+
+    /// Registers a hook invoked whenever a disk reload parses a new valid policy snapshot (`#290`).
+    pub(crate) fn set_policy_reloaded_hook(&self, hook: PolicyReloadedHook) {
+        if let Ok(mut guard) = self.on_policy_reloaded.write() {
             *guard = Some(hook);
         }
     }
@@ -128,6 +138,13 @@ impl PolicyStore {
             if let Ok(hook_guard) = self.on_override_replaced.read() {
                 if let Some(hook) = hook_guard.as_ref() {
                     hook(rec);
+                }
+            }
+        }
+        if let Some(ref next) = loaded {
+            if let Ok(hook_guard) = self.on_policy_reloaded.read() {
+                if let Some(hook) = hook_guard.as_ref() {
+                    hook(next);
                 }
             }
         }

@@ -320,6 +320,7 @@ fn apns_policy_static_override_when_explicit_env_set() {
     assert_eq!(
         decision,
         ApnsPolicyResolution::StaticOverride {
+            warning: None,
             message: "auth-proxy: APNs listener using static SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS allowlist snapshot (restart required after allowlist changes)",
         }
     );
@@ -352,6 +353,7 @@ fn apns_policy_static_override_when_only_require_tags_env_set() {
     assert_eq!(
         decision,
         ApnsPolicyResolution::StaticOverride {
+            warning: None,
             message: "auth-proxy: APNs listener using static SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS allowlist snapshot (restart required after allowlist changes)",
         }
     );
@@ -370,6 +372,7 @@ fn apns_policy_override_suppresses_warning_with_legacy_allowlist_and_tag_nodes()
     assert_eq!(
         decision,
         ApnsPolicyResolution::StaticOverride {
+            warning: None,
             message: "auth-proxy: APNs listener using static SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS allowlist snapshot (restart required after allowlist changes)",
         }
     );
@@ -383,6 +386,7 @@ fn apns_policy_override_without_direct_bind_does_not_reject() {
     assert_eq!(
         decision,
         ApnsPolicyResolution::StaticOverride {
+            warning: None,
             message: "auth-proxy: APNs listener using static SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS allowlist snapshot (restart required after allowlist changes)",
         }
     );
@@ -492,6 +496,89 @@ paths = ["/api/"]
         ApnsPolicyResolution::Reject {
             error: "auth-proxy: APNs listener does not inherit direct_bind.require_tag_nodes; set SENTINEL_APNS_REQUIRE_USERS or SENTINEL_APNS_REQUIRE_TAGS explicitly",
             exit_code: 2,
+        }
+    );
+}
+
+#[test]
+fn apns_policy_static_override_emits_loud_banner_only_on_bound_tag_overlap() {
+    // Non-overlapping SENTINEL_APNS_REQUIRE_TAGS -> no warning banner.
+    let apns_disjoint = apns_listen_env(vec![], vec!["tag:example-apns"]);
+    let mut direct_cfg = direct_bind_with_tag_nodes(
+        vec![],
+        vec![],
+        vec![
+            ("tag:example-device", "node-example-1"),
+            ("tag:example-device", "node-example-2"),
+        ],
+    );
+    direct_cfg.require_tag_nodes[0].ip = Some("100.64.0.10".parse().unwrap());
+
+    let disjoint = resolve_apns_policy_mode(&apns_disjoint, Some(&direct_cfg), false);
+    assert_eq!(
+        disjoint,
+        ApnsPolicyResolution::StaticOverride {
+            warning: None,
+            message: "auth-proxy: APNs listener using static SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS allowlist snapshot (restart required after allowlist changes)",
+        }
+    );
+
+    // Overlapping tag with mixed case & whitespace -> loud WARN banner listing tag & bound nodes,
+    // and startup is NOT blocked (still StaticOverride, never Reject).
+    let apns_overlap = apns_listen_env(vec![], vec!["  TAG:Example-Device  ", "tag:other"]);
+    let overlap = resolve_apns_policy_mode(&apns_overlap, Some(&direct_cfg), false);
+    match overlap {
+        ApnsPolicyResolution::StaticOverride { warning, message } => {
+            assert_eq!(
+                message,
+                "auth-proxy: APNs listener using static SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS allowlist snapshot (restart required after allowlist changes)"
+            );
+            let banner = warning.expect("overlapping bound tag must emit loud startup banner");
+            assert!(
+                banner.contains("WARNING"),
+                "banner must be loud WARN: {banner}"
+            );
+            assert!(
+                banner.contains("tag:example-device"),
+                "banner must list tag: {banner}"
+            );
+            assert!(
+                banner.contains("node-example-1 (100.64.0.10)"),
+                "banner must list bound node + ip: {banner}"
+            );
+            assert!(
+                banner.contains("node-example-2"),
+                "banner must list second bound node: {banner}"
+            );
+            assert!(
+                banner.contains("source=env"),
+                "banner must note source=env: {banner}"
+            );
+            assert!(
+                !banner.contains("tag:other"),
+                "banner must not list non-bound tag: {banner}"
+            );
+        }
+        other => panic!("expected StaticOverride with banner, got {other:?}"),
+    }
+
+    // Missing `tag:` prefix does NOT match `tag:example-device` (same normalization as BindingPolicy).
+    let apns_no_prefix = apns_listen_env(vec![], vec!["example-device"]);
+    assert_eq!(
+        resolve_apns_policy_mode(&apns_no_prefix, Some(&direct_cfg), false),
+        ApnsPolicyResolution::StaticOverride {
+            warning: None,
+            message: "auth-proxy: APNs listener using static SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS allowlist snapshot (restart required after allowlist changes)",
+        }
+    );
+
+    // Disabled [direct_bind] with overlapping require_tag_nodes -> inert, no warning.
+    direct_cfg.enabled = false;
+    assert_eq!(
+        resolve_apns_policy_mode(&apns_overlap, Some(&direct_cfg), false),
+        ApnsPolicyResolution::StaticOverride {
+            warning: None,
+            message: "auth-proxy: APNs listener using static SENTINEL_APNS_REQUIRE_USERS / SENTINEL_APNS_REQUIRE_TAGS allowlist snapshot (restart required after allowlist changes)",
         }
     );
 }

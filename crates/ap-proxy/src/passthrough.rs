@@ -385,16 +385,17 @@ impl PtApp {
             }
             // Defense in depth: even if a config bypassed validation, never let a tag bound
             // by `require_tag_nodes` be admitted via legacy tag-only `require_tags`.
+            // Uses the shared `oab_tailnet_identity::normalize_tag` helper (#290).
             let bound_tags: std::collections::HashSet<String> = d
                 .require_tag_nodes
                 .iter()
-                .map(|b| b.tag.trim().to_ascii_lowercase())
+                .map(|b| oab_tailnet_identity::normalize_tag(&b.tag))
                 .filter(|t| !t.is_empty())
                 .collect();
             let effective_tags = d
                 .require_tags
                 .iter()
-                .filter(|t| !bound_tags.contains(&t.trim().to_ascii_lowercase()));
+                .filter(|t| !bound_tags.contains(&oab_tailnet_identity::normalize_tag(t)));
             let policy = oab_tailnet_identity::BindingPolicy::new(
                 oab_tailnet_identity::WhoIsMode::Enforce,
                 true,
@@ -411,6 +412,60 @@ impl PtApp {
             }
             Ok(policy)
         })
+    }
+
+    /// Live resolver returning active `[direct_bind].require_tag_nodes` bindings grouped by
+    /// normalized tag (`oab_tailnet_identity::normalize_tag`), used for per-admission APNs
+    /// bound-tag override auditing (`#290`).
+    pub fn bound_tag_bindings_source(
+        self: &Arc<Self>,
+    ) -> crate::apns_wiring::BoundTagBindingsSource {
+        let app = Arc::clone(self);
+        Arc::new(move || {
+            app.policy
+                .current()
+                .map(|snap| crate::apns_wiring::active_bound_tags(snap.cfg.direct_bind.as_ref()))
+                .unwrap_or_default()
+        })
+    }
+
+    /// Installs a policy-reload watcher that detects newly introduced overlaps between static
+    /// `SENTINEL_APNS_REQUIRE_TAGS` and `[direct_bind].require_tag_nodes` on `policy.toml`
+    /// reloads, emitting a loud WARN banner and a structured audit record (`#290`).
+    pub fn watch_apns_bound_tag_overrides(
+        &self,
+        env_tags: &[String],
+        audit: Option<crate::apns_wiring::ApnsEnforceAuditSink>,
+        on_warning: Option<crate::apns_wiring::BoundTagWarningSink>,
+    ) {
+        let initial_direct = self
+            .policy
+            .current()
+            .and_then(|snap| snap.cfg.direct_bind.clone());
+        let tracker = Arc::new(crate::apns_wiring::BoundTagOverrideTracker::new(
+            env_tags,
+            initial_direct.as_ref(),
+        ));
+        self.policy
+            .set_policy_reloaded_hook(Arc::new(move |loaded| {
+                let new_overlaps = tracker.diff_reload(loaded.cfg.direct_bind.as_ref());
+                if new_overlaps.is_empty() {
+                    return;
+                }
+                let banner = crate::apns_wiring::format_bound_tag_override_reload_banner(
+                    &new_overlaps,
+                    loaded.generation,
+                );
+                match on_warning.as_ref() {
+                    Some(cb) => cb(&banner),
+                    None => eprintln!("{banner}"),
+                }
+                crate::apns_wiring::emit_bound_tag_override_reload_audit(
+                    audit.as_ref(),
+                    loaded.generation,
+                    &new_overlaps,
+                );
+            }));
     }
 
     pub(crate) fn build(

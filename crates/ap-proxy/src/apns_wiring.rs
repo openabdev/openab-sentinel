@@ -239,18 +239,31 @@ pub const WHOIS_ASYNC_MARGIN: Duration = Duration::from_millis(500);
 /// Leaving `SENTINEL_APNS_LISTEN` unset disables the listener cleanly so existing deployments
 /// are unaffected.
 ///
-/// **Allowlist precedence and reload behavior (`#175`):**
+/// **Allowlist precedence and bound-tag override contract (`#175`, `#290`):**
+///
+/// *Contract: bound is the default; explicit env override always leaves a loud audit trail.*
+///
 /// - Entries in `SENTINEL_APNS_REQUIRE_USERS` and `SENTINEL_APNS_REQUIRE_TAGS` are comma-split,
 ///   trimmed, and empty items are dropped; whitespace-only env vars are therefore treated as unset.
-/// - **Explicit env override (highest precedence):** If either `SENTINEL_APNS_REQUIRE_USERS` or
-///   `SENTINEL_APNS_REQUIRE_TAGS` yields at least one non-empty entry, those env values override
-///   `[direct_bind]` and are captured as a **static startup snapshot** (changes require restarting
-///   `auth-proxy`).
-/// - **Inherited `[direct_bind]` (fallback):** Only when both env vars are unset or empty/
+/// - **Explicit env override (highest precedence, operator escape hatch):** If either
+///   `SENTINEL_APNS_REQUIRE_USERS` or `SENTINEL_APNS_REQUIRE_TAGS` yields at least one non-empty
+///   entry, those env values override `[direct_bind]` (including bound-tag filtering from
+///   `[direct_bind].require_tag_nodes`) and are captured as a **static startup snapshot** (changes
+///   require restarting `auth-proxy`). Startup is never blocked or delayed, and no warning is
+///   emitted merely because the env var is non-empty; however, whenever `SENTINEL_APNS_REQUIRE_TAGS`
+///   overlaps active `[direct_bind].require_tag_nodes` (compared via the shared
+///   `oab_tailnet_identity::normalize_tag` helper):
+///   1. Startup emits a loud WARN banner listing each overridden tag and its bound node(s).
+///   2. `policy.toml` reloads that introduce new overlaps emit a loud WARN banner and a structured
+///      `apns_bound_tag_override_reload` audit record.
+///   3. Every APNs request admitted tag-only via the env override that bypasses a node binding
+///      emits a per-admission `apns_bound_tag_override_admit` audit record (`source="env"`,
+///      `tag`, `bypassed_bindings`).
+/// - **Inherited `[direct_bind]` (default fallback):** Only when both env vars are unset or empty/
 ///   whitespace-only does the listener inherit `[direct_bind]` from `policy.toml` via
-///   [`crate::passthrough::PtApp::direct_bind_policy_source`]. It tracks live policy reloads so
-///   revocations, clearing the allowlist to empty, and disabling `[direct_bind]` fail closed
-///   (`403 untrusted_peer`) without restarting `auth-proxy`.
+///   [`crate::passthrough::PtApp::direct_bind_policy_source`]. Tags bound in `require_tag_nodes`
+///   are filtered out of inherited `require_tags`, and live policy reloads take effect without
+///   restarting `auth-proxy`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApnsListenEnv {
     pub listen: SocketAddr,
@@ -504,6 +517,247 @@ pub type BindingPolicyResultSource =
 /// Sink callback receiving one JSONL audit line per APNs enforce rejection.
 pub type ApnsEnforceAuditSink = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Sink callback receiving a loud warning banner emitted on bound-tag override reload (`#290`).
+pub type BoundTagWarningSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// One bound node target from `[direct_bind].require_tag_nodes` (`#290`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub struct BoundNodeTarget {
+    pub node_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip: Option<std::net::Ipv4Addr>,
+}
+
+/// An overlap between `SENTINEL_APNS_REQUIRE_TAGS` and active `[direct_bind].require_tag_nodes`
+/// (`#290`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BoundTagOverride {
+    /// Tag normalized with `oab_tailnet_identity::normalize_tag`.
+    pub tag: String,
+    /// Deterministic sorted and deduplicated list of bound node targets for `tag`.
+    pub bound_nodes: Vec<BoundNodeTarget>,
+}
+
+/// Live (or static) resolver returning active `[direct_bind].require_tag_nodes` grouped by
+/// normalized tag (`oab_tailnet_identity::normalize_tag`) for per-admission env-override
+/// bypass auditing (`#290`).
+pub type BoundTagBindingsSource =
+    Arc<dyn Fn() -> std::collections::BTreeMap<String, Vec<BoundNodeTarget>> + Send + Sync>;
+
+/// Groups active `[direct_bind].require_tag_nodes` by normalized tag using the shared
+/// `oab_tailnet_identity::normalize_tag` helper (`#290`).
+///
+/// Returns an empty map when `[direct_bind]` is absent or disabled (`enabled = false`).
+pub fn active_bound_tags(
+    direct_bind: Option<&ap_core::config::DirectBind>,
+) -> std::collections::BTreeMap<String, Vec<BoundNodeTarget>> {
+    let mut map: std::collections::BTreeMap<String, Vec<BoundNodeTarget>> =
+        std::collections::BTreeMap::new();
+    let Some(d) = direct_bind.filter(|d| d.enabled) else {
+        return map;
+    };
+    for b in &d.require_tag_nodes {
+        let tag = oab_tailnet_identity::normalize_tag(&b.tag);
+        let node_id = b.node_id.trim();
+        if tag.is_empty() || node_id.is_empty() {
+            continue;
+        }
+        map.entry(tag).or_default().push(BoundNodeTarget {
+            node_id: node_id.to_string(),
+            ip: b.ip,
+        });
+    }
+    for nodes in map.values_mut() {
+        nodes.sort();
+        nodes.dedup();
+    }
+    map
+}
+
+/// Computes deterministic overlaps between `env_tags` (from `SENTINEL_APNS_REQUIRE_TAGS`) and
+/// active `[direct_bind].require_tag_nodes` using `oab_tailnet_identity::normalize_tag` on both
+/// sides (`#290`).
+pub fn find_bound_tag_overrides<S: AsRef<str>>(
+    env_tags: &[S],
+    direct_bind: Option<&ap_core::config::DirectBind>,
+) -> Vec<BoundTagOverride> {
+    let normalized_env: std::collections::BTreeSet<String> = env_tags
+        .iter()
+        .map(|t| oab_tailnet_identity::normalize_tag(t.as_ref()))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if normalized_env.is_empty() {
+        return Vec::new();
+    }
+    let mut bound = active_bound_tags(direct_bind);
+    let mut overrides = Vec::new();
+    for tag in normalized_env {
+        if let Some(bound_nodes) = bound.remove(&tag) {
+            overrides.push(BoundTagOverride { tag, bound_nodes });
+        }
+    }
+    overrides
+}
+
+fn format_bound_nodes(nodes: &[BoundNodeTarget]) -> String {
+    nodes
+        .iter()
+        .map(|n| match n.ip {
+            Some(ip) => format!("{} ({ip})", n.node_id),
+            None => n.node_id.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Formats the loud startup WARN banner emitted ONLY when `SENTINEL_APNS_REQUIRE_TAGS` overlaps
+/// active `[direct_bind].require_tag_nodes` (`#290`).
+pub fn format_bound_tag_override_startup_banner(overrides: &[BoundTagOverride]) -> String {
+    let mut out = String::from(
+        "auth-proxy: WARNING [SENTINEL_APNS_REQUIRE_TAGS BOUND-TAG OVERRIDE]:
+  SENTINEL_APNS_REQUIRE_TAGS overlaps [direct_bind].require_tag_nodes and allows tag-only APNs admission (source=env):
+",
+    );
+    for ov in overrides {
+        out.push_str(&format!(
+            "    - {} -> bound node(s): {}
+",
+            ov.tag,
+            format_bound_nodes(&ov.bound_nodes)
+        ));
+    }
+    out.push_str(
+        "  Every tag-only bypass admission will emit a per-admission audit record (event=apns_bound_tag_override_admit, source=env).",
+    );
+    out
+}
+
+/// Formats the loud policy-reload WARN banner emitted when a `policy.toml` reload introduces
+/// new overlaps between `SENTINEL_APNS_REQUIRE_TAGS` and `[direct_bind].require_tag_nodes`
+/// (`#290`).
+pub fn format_bound_tag_override_reload_banner(
+    overrides: &[BoundTagOverride],
+    policy_generation: u64,
+) -> String {
+    let mut out = format!(
+        "auth-proxy: WARNING [SENTINEL_APNS_REQUIRE_TAGS BOUND-TAG OVERRIDE ON POLICY RELOAD] (policy_generation={policy_generation}):
+  Newly overlapping [direct_bind].require_tag_nodes binding(s) detected for SENTINEL_APNS_REQUIRE_TAGS (source=env):
+"
+    );
+    for ov in overrides {
+        out.push_str(&format!(
+            "    - {} -> bound node(s): {}
+",
+            ov.tag,
+            format_bound_nodes(&ov.bound_nodes)
+        ));
+    }
+    out.push_str(
+        "  Subsequent tag-only bypass admissions will emit per-admission audit records (event=apns_bound_tag_override_admit, source=env).",
+    );
+    out
+}
+
+/// Emits one structured JSONL audit record when a `policy.toml` reload introduces new overlaps
+/// between `SENTINEL_APNS_REQUIRE_TAGS` and `[direct_bind].require_tag_nodes` (`#290`).
+pub fn emit_bound_tag_override_reload_audit(
+    audit: Option<&ApnsEnforceAuditSink>,
+    policy_generation: u64,
+    overrides: &[BoundTagOverride],
+) {
+    if overrides.is_empty() {
+        return;
+    }
+    let line = serde_json::json!({
+        "timestamp": format_rfc3339(OffsetDateTime::now_utc()),
+        "event": "apns_bound_tag_override_reload",
+        "source": "env",
+        "policy_generation": policy_generation,
+        "overrides": overrides,
+    })
+    .to_string();
+    match audit {
+        Some(sink) => sink(&line),
+        None => eprintln!("{line}"),
+    }
+}
+
+/// Tracks known overlaps between static `SENTINEL_APNS_REQUIRE_TAGS` and live
+/// `[direct_bind].require_tag_nodes` across `policy.toml` reloads (`#290`).
+pub struct BoundTagOverrideTracker {
+    env_tags: Vec<String>,
+    known: std::sync::Mutex<std::collections::BTreeMap<String, Vec<BoundNodeTarget>>>,
+}
+
+impl BoundTagOverrideTracker {
+    /// Initializes the tracker with the startup overlap snapshot so unchanged reloads do not
+    /// re-emit warnings for overlaps already reported at startup.
+    pub fn new<S: AsRef<str>>(
+        env_tags: &[S],
+        initial_direct_bind: Option<&ap_core::config::DirectBind>,
+    ) -> Self {
+        let normalized_env: Vec<String> = env_tags
+            .iter()
+            .map(|t| oab_tailnet_identity::normalize_tag(t.as_ref()))
+            .filter(|t| !t.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let initial: std::collections::BTreeMap<String, Vec<BoundNodeTarget>> =
+            find_bound_tag_overrides(&normalized_env, initial_direct_bind)
+                .into_iter()
+                .map(|ov| (ov.tag, ov.bound_nodes))
+                .collect();
+        Self {
+            env_tags: normalized_env,
+            known: std::sync::Mutex::new(initial),
+        }
+    }
+
+    /// Computes newly introduced overlaps (new overlapping tags or newly added bound node targets
+    /// for an already-overlapping tag) and updates the tracked snapshot.
+    pub fn diff_reload(
+        &self,
+        direct_bind: Option<&ap_core::config::DirectBind>,
+    ) -> Vec<BoundTagOverride> {
+        let current: std::collections::BTreeMap<String, Vec<BoundNodeTarget>> =
+            find_bound_tag_overrides(&self.env_tags, direct_bind)
+                .into_iter()
+                .map(|ov| (ov.tag, ov.bound_nodes))
+                .collect();
+        let mut guard = self
+            .known
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut newly_overlapping = Vec::new();
+        for (tag, current_nodes) in &current {
+            match guard.get(tag) {
+                None => {
+                    newly_overlapping.push(BoundTagOverride {
+                        tag: tag.clone(),
+                        bound_nodes: current_nodes.clone(),
+                    });
+                }
+                Some(prev_nodes) => {
+                    let added: Vec<BoundNodeTarget> = current_nodes
+                        .iter()
+                        .filter(|n| !prev_nodes.contains(n))
+                        .cloned()
+                        .collect();
+                    if !added.is_empty() {
+                        newly_overlapping.push(BoundTagOverride {
+                            tag: tag.clone(),
+                            bound_nodes: added,
+                        });
+                    }
+                }
+            }
+        }
+        *guard = current;
+        newly_overlapping
+    }
+}
+
 /// Dependencies for the `oab-tailnet-identity` `WhoIs` `Enforce` middleware wrapping the mounted
 /// `ApnsDaemonState::router()`.
 #[derive(Clone)]
@@ -522,6 +776,10 @@ pub struct ApnsWhoIsEnforce {
     /// Per-peer rate limiter shared across requests (`burst = 10`, `window = 60s`,
     /// `peers_cap = 1024`) to prevent rejection-audit flooding.
     pub audit_limiter: Arc<PreAuthAuditLimiter>,
+    /// When set, marks this enforcer as using an explicit `SENTINEL_APNS_REQUIRE_TAGS` env
+    /// override and supplies the current active `[direct_bind].require_tag_nodes` bindings so
+    /// every tag-only bypass admission emits a structured audit record (`#290`).
+    pub env_override_bound_tags: Option<BoundTagBindingsSource>,
 }
 
 impl ApnsWhoIsEnforce {
@@ -546,6 +804,7 @@ impl ApnsWhoIsEnforce {
             whois_timeout: WHOIS_TIMEOUT.saturating_add(WHOIS_ASYNC_MARGIN),
             audit: None,
             audit_limiter: Arc::new(PreAuthAuditLimiter::new()),
+            env_override_bound_tags: None,
         }
     }
 
@@ -565,12 +824,20 @@ impl ApnsWhoIsEnforce {
             whois_timeout: WHOIS_TIMEOUT.saturating_add(WHOIS_ASYNC_MARGIN),
             audit: None,
             audit_limiter: Arc::new(PreAuthAuditLimiter::new()),
+            env_override_bound_tags: None,
         }
     }
 
     /// Attaches a sink receiving one secret-free JSON line for every APNs enforce rejection.
     pub fn with_audit_sink(mut self, audit: ApnsEnforceAuditSink) -> Self {
         self.audit = Some(audit);
+        self
+    }
+
+    /// Attaches a live/static `[direct_bind].require_tag_nodes` source for per-admission
+    /// `SENTINEL_APNS_REQUIRE_TAGS` bound-tag override auditing (`#290`).
+    pub fn with_env_override_bound_tags(mut self, source: BoundTagBindingsSource) -> Self {
+        self.env_override_bound_tags = Some(source);
         self
     }
 
@@ -702,6 +969,115 @@ fn strip_identity_headers(headers: &mut http::HeaderMap) {
     }
 }
 
+fn peer_matches_bound_node(
+    peer_ip: std::net::IpAddr,
+    peer: &oab_tailnet_identity::PeerIdentity,
+    target: &BoundNodeTarget,
+) -> bool {
+    let Some(peer_node_id) = peer
+        .node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    if peer_node_id != target.node_id {
+        return false;
+    }
+    if let Some(expected_ip) = target.ip {
+        if peer_ip != std::net::IpAddr::V4(expected_ip) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Emits a per-admission structured JSONL audit record (NOT rate-limited) whenever an APNs request
+/// is admitted tag-only via `SENTINEL_APNS_REQUIRE_TAGS` and bypasses a `[direct_bind]`
+/// `require_tag_nodes` binding (`#290`).
+///
+/// Does not emit when the peer matched via `require_users`, matched an unbound tag, or satisfied
+/// a bound node target for the matched tag.
+fn audit_env_override_bound_tag_bypass(
+    audit: Option<&ApnsEnforceAuditSink>,
+    method: &http::Method,
+    raw_path: &str,
+    peer_ip: std::net::IpAddr,
+    peer: &oab_tailnet_identity::PeerIdentity,
+    policy: &BindingPolicy,
+    bound_tags: &std::collections::BTreeMap<String, Vec<BoundNodeTarget>>,
+) {
+    if bound_tags.is_empty() {
+        return;
+    }
+    if let Some(user) = peer.user.as_deref() {
+        let user_norm = oab_tailnet_identity::normalize_user(user);
+        if policy
+            .require_users
+            .iter()
+            .any(|u| oab_tailnet_identity::normalize_user(u) == user_norm)
+        {
+            return;
+        }
+    }
+    let env_tags: std::collections::BTreeSet<String> = policy
+        .require_tags
+        .iter()
+        .map(|t| oab_tailnet_identity::normalize_tag(t))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let matched_tags: std::collections::BTreeSet<String> = peer
+        .tags
+        .iter()
+        .map(|t| oab_tailnet_identity::normalize_tag(t))
+        .filter(|t| !t.is_empty() && env_tags.contains(t))
+        .collect();
+    if matched_tags.is_empty() {
+        return;
+    }
+
+    let mut bypassed: Vec<(&str, &Vec<BoundNodeTarget>)> = Vec::new();
+    for tag in &matched_tags {
+        match bound_tags.get(tag) {
+            None => {
+                // Admitted via an unbound tag — no node binding bypassed.
+                return;
+            }
+            Some(targets) => {
+                if targets
+                    .iter()
+                    .any(|target| peer_matches_bound_node(peer_ip, peer, target))
+                {
+                    // Peer satisfied the bound node requirement for this tag.
+                    return;
+                }
+                bypassed.push((tag.as_str(), targets));
+            }
+        }
+    }
+
+    for (tag, targets) in bypassed {
+        let line = serde_json::json!({
+            "timestamp": format_rfc3339(OffsetDateTime::now_utc()),
+            "event": "apns_bound_tag_override_admit",
+            "decision": "allow",
+            "source": "env",
+            "tag": tag,
+            "bypassed_bindings": targets,
+            "peer_ip": peer_ip.to_string(),
+            "peer_node_id": peer.node_id,
+            "method": method.as_str(),
+            "path": bounded_audit_path(raw_path),
+        })
+        .to_string();
+        match audit {
+            Some(sink) => sink(&line),
+            None => eprintln!("{line}"),
+        }
+    }
+}
+
 /// Axum middleware that verifies every incoming request via first-hand `oab-tailnet-identity`
 /// `WhoIs` lookup in strict `WhoIsMode::Enforce` before injecting `sentinel_gate_core::PeerIdentity`.
 ///
@@ -769,6 +1145,20 @@ async fn whois_enforce_middleware(
         enforce.self_id.as_ref(),
     ) {
         Ok(identity) => {
+            if let (Some(bound_src), Some(peer)) = (
+                enforce.env_override_bound_tags.as_ref(),
+                whois_peer.as_ref(),
+            ) {
+                audit_env_override_bound_tag_bypass(
+                    enforce.audit.as_ref(),
+                    &method,
+                    &raw_path,
+                    peer_ip,
+                    peer,
+                    &policy,
+                    &bound_src(),
+                );
+            }
             req.extensions_mut().insert(identity);
             next.run(req).await
         }
@@ -5902,6 +6292,497 @@ paths = ["/"]
         .expect("explicit identity must take highest precedence");
         assert_eq!((src_explicit)().as_deref(), Some("bob@example.ts.net"));
 
+        let _ = std::fs::remove_file(&policy_path);
+    }
+
+    #[test]
+    fn bound_tag_override_helpers_share_normalize_tag_semantics() {
+        let direct = ap_core::config::DirectBind {
+            enabled: true,
+            mode: Some(ap_core::config::DirectBindMode::Dual),
+            listen: Some("100.64.0.1:8444".parse().unwrap()),
+            cert_dir: Some("/nonexistent/certs".to_string()),
+            whois_mode: Some(ap_core::config::DirectWhoIsMode::Enforce),
+            require_users: vec![],
+            require_tags: vec![],
+            require_tag_nodes: vec![
+                ap_core::config::TagNodeBinding {
+                    tag: "  TAG:Alpha-Bot  ".to_string(),
+                    node_id: "node-b".to_string(),
+                    ip: None,
+                },
+                ap_core::config::TagNodeBinding {
+                    tag: "tag:alpha-bot".to_string(),
+                    node_id: "node-a".to_string(),
+                    ip: Some("100.64.0.10".parse().unwrap()),
+                },
+                ap_core::config::TagNodeBinding {
+                    tag: "tag:k-bot".to_string(),
+                    node_id: "node-k".to_string(),
+                    ip: None,
+                },
+            ],
+            public_authority: None,
+            tls_handshake_secs: 5,
+        };
+
+        // Case/whitespace normalization matches, duplicates deduplicate, Kelvin sign U+212A
+        // does NOT fold to ASCII `k` (matching `oab_tailnet_identity::normalize_tag`), and
+        // missing `tag:` prefix does NOT falsely match.
+        let overrides = super::find_bound_tag_overrides(
+            &[
+                "  tag:ALPHA-BOT ",
+                "TAG:alpha-bot",
+                "alpha-bot",
+                "tag:\u{212a}-bot",
+                "tag:unrelated",
+            ],
+            Some(&direct),
+        );
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0].tag, "tag:alpha-bot");
+        assert_eq!(
+            overrides[0].bound_nodes,
+            vec![
+                super::BoundNodeTarget {
+                    node_id: "node-a".to_string(),
+                    ip: Some("100.64.0.10".parse().unwrap()),
+                },
+                super::BoundNodeTarget {
+                    node_id: "node-b".to_string(),
+                    ip: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn bound_tag_override_tracker_diffs_reloads_without_spam() {
+        let make_direct = |bindings: Vec<(&str, &str)>| ap_core::config::DirectBind {
+            enabled: true,
+            mode: Some(ap_core::config::DirectBindMode::Dual),
+            listen: Some("100.64.0.1:8444".parse().unwrap()),
+            cert_dir: Some("/nonexistent/certs".to_string()),
+            whois_mode: Some(ap_core::config::DirectWhoIsMode::Enforce),
+            require_users: vec![],
+            require_tags: vec![],
+            require_tag_nodes: bindings
+                .into_iter()
+                .map(|(tag, node_id)| ap_core::config::TagNodeBinding {
+                    tag: tag.to_string(),
+                    node_id: node_id.to_string(),
+                    ip: None,
+                })
+                .collect(),
+            public_authority: None,
+            tls_handshake_secs: 5,
+        };
+
+        let initial = make_direct(vec![("tag:bound-a", "node-1")]);
+        let tracker = super::BoundTagOverrideTracker::new(
+            &["  TAG:Bound-A  ".to_string(), "tag:bound-b".to_string()],
+            Some(&initial),
+        );
+
+        // Unchanged reload -> no new overlaps.
+        assert!(tracker.diff_reload(Some(&initial)).is_empty());
+
+        // Adding a new overlapping bound tag -> reported once.
+        let added_tag = make_direct(vec![("tag:bound-a", "node-1"), ("TAG:BOUND-B", "node-2")]);
+        let diff1 = tracker.diff_reload(Some(&added_tag));
+        assert_eq!(diff1.len(), 1);
+        assert_eq!(diff1[0].tag, "tag:bound-b");
+        assert_eq!(
+            diff1[0].bound_nodes,
+            vec![super::BoundNodeTarget {
+                node_id: "node-2".to_string(),
+                ip: None,
+            }]
+        );
+
+        // Same config reloaded again -> no spam.
+        assert!(tracker.diff_reload(Some(&added_tag)).is_empty());
+
+        // Adding a second bound node to an already-overlapping tag -> reports the newly added node.
+        let added_node = make_direct(vec![
+            ("tag:bound-a", "node-1"),
+            ("tag:bound-b", "node-2"),
+            ("tag:bound-b", "node-3"),
+        ]);
+        let diff2 = tracker.diff_reload(Some(&added_node));
+        assert_eq!(diff2.len(), 1);
+        assert_eq!(diff2[0].tag, "tag:bound-b");
+        assert_eq!(
+            diff2[0].bound_nodes,
+            vec![super::BoundNodeTarget {
+                node_id: "node-3".to_string(),
+                ip: None,
+            }]
+        );
+
+        // Removing overlap then re-adding it later -> re-adding is reported.
+        let cleared = make_direct(vec![]);
+        assert!(tracker.diff_reload(Some(&cleared)).is_empty());
+        let readded = make_direct(vec![("tag:bound-a", "node-1")]);
+        let diff3 = tracker.diff_reload(Some(&readded));
+        assert_eq!(diff3.len(), 1);
+        assert_eq!(diff3[0].tag, "tag:bound-a");
+    }
+
+    #[test]
+    fn bound_tag_override_admission_audit_checks_ip_pin_and_user_match() {
+        use oab_tailnet_identity::{BindingPolicy, WhoIsMode};
+        let mut bound = std::collections::BTreeMap::new();
+        bound.insert(
+            "tag:pinned".to_string(),
+            vec![super::BoundNodeTarget {
+                node_id: "node-pinned".to_string(),
+                ip: Some("100.64.0.10".parse().unwrap()),
+            }],
+        );
+        let policy = BindingPolicy::new(
+            WhoIsMode::Enforce,
+            true,
+            vec!["alice@example.test"],
+            vec!["  TAG:Pinned  "],
+        );
+        let peer_pinned = oab_tailnet_identity::PeerIdentity {
+            ip: None,
+            node_id: Some("node-pinned".to_string()),
+            node_name: "pinned.tailnet.ts.net".to_string(),
+            user: None,
+            tags: vec!["tag:pinned".to_string()],
+        };
+
+        let records: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_cb = Arc::clone(&records);
+        let sink: super::ApnsEnforceAuditSink = Arc::new(move |line: &str| {
+            rec_cb.lock().unwrap().push(line.to_string());
+        });
+
+        // Matching node_id AND matching IP -> no bypass audit.
+        super::audit_env_override_bound_tag_bypass(
+            Some(&sink),
+            &http::Method::GET,
+            "/api/v1/events/feed",
+            "100.64.0.10".parse().unwrap(),
+            &peer_pinned,
+            &policy,
+            &bound,
+        );
+        assert!(records.lock().unwrap().is_empty());
+
+        // Matching node_id but WRONG IP -> bypasses the IP pin -> emits audit with node_id + ip.
+        super::audit_env_override_bound_tag_bypass(
+            Some(&sink),
+            &http::Method::GET,
+            "/api/v1/events/feed",
+            "100.64.0.77".parse().unwrap(),
+            &peer_pinned,
+            &policy,
+            &bound,
+        );
+        let lines = records.lock().unwrap();
+        assert_eq!(lines.len(), 1);
+        let v: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(v["event"], "apns_bound_tag_override_admit");
+        assert_eq!(v["source"], "env");
+        assert_eq!(v["tag"], "tag:pinned");
+        assert_eq!(v["bypassed_bindings"][0]["node_id"], "node-pinned");
+        assert_eq!(v["bypassed_bindings"][0]["ip"], "100.64.0.10");
+    }
+
+    #[tokio::test]
+    async fn apns_env_override_bound_tag_per_admission_and_reload_audit() {
+        use oab_tailnet_identity::{
+            BindingPolicy, CliFn, SelfIdentity, WhoIs, WhoIsConfig, WhoIsMode,
+        };
+        let policy_path = std::env::temp_dir().join(format!(
+            "sentinel-apns-bound-override-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let make_policy = |tag_nodes_toml: &str, extra_comment: &str| {
+            format!(
+                r#"version = 1
+{extra_comment}
+[listen]
+proxy = "127.0.0.1:8443"
+[passthrough]
+public_authority = "gate.example.test"
+body_read_secs = 1
+[direct_bind]
+enabled = true
+mode = "dual"
+listen = "100.64.0.1:8444"
+cert_dir = "/tmp/direct-bind-test-certs"
+whois_mode = "enforce"
+require_users = []
+require_tags = []
+{tag_nodes_toml}
+[[identity]]
+name = "muse-pilot"
+caller_key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+[[route]]
+name = "discord"
+host = "discord.example.test"
+port = 443
+mode = "passthrough"
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["GET"]
+paths = ["/api/"]
+"#
+            )
+        };
+
+        let initial_bindings = r#"
+[[direct_bind.require_tag_nodes]]
+tag = "tag:bound-a"
+node_id = "node-bound-1"
+"#;
+        let initial_text = make_policy(initial_bindings, "# gen 1");
+        std::fs::write(&policy_path, &initial_text).unwrap();
+        let cfg = ap_core::config::load(&initial_text).unwrap();
+        let app = crate::passthrough::PtApp::new(
+            policy_path.clone(),
+            cfg,
+            &initial_text,
+            crate::audit_sink::AuditSink::new(Box::new(std::io::sink())),
+            reqwest::Client::new(),
+        );
+
+        let audit_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let audit_lines_cb = Arc::clone(&audit_lines);
+        let audit_sink: super::ApnsEnforceAuditSink = Arc::new(move |line: &str| {
+            audit_lines_cb.lock().unwrap().push(line.to_string());
+        });
+
+        let reload_warnings: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let reload_warnings_cb = Arc::clone(&reload_warnings);
+
+        let env_tags = vec!["  TAG:Bound-A  ".to_string(), "tag:unbound-b".to_string()];
+        app.watch_apns_bound_tag_overrides(
+            &env_tags,
+            Some(Arc::clone(&audit_sink)),
+            Some(Arc::new(move |banner: &str| {
+                reload_warnings_cb.lock().unwrap().push(banner.to_string());
+            })),
+        );
+
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let apns_state = ApnsDaemonState::disabled(store);
+
+        let wrong_node_bound_a = json!({
+            "Node": {
+                "Name": "rogue-bot.tailnet.ts.net.",
+                "StableID": "node-other-99",
+                "Tags": ["TAG:bound-a"]
+            }
+        })
+        .to_string();
+        let right_node_bound_a = json!({
+            "Node": {
+                "Name": "legit-bot.tailnet.ts.net.",
+                "StableID": "node-bound-1",
+                "Tags": ["tag:bound-a"]
+            }
+        })
+        .to_string();
+        let unbound_b_peer = json!({
+            "Node": {
+                "Name": "helper-bot.tailnet.ts.net.",
+                "StableID": "node-helper-2",
+                "Tags": ["tag:unbound-b"]
+            }
+        })
+        .to_string();
+
+        let next_whois: Arc<Mutex<Result<String, String>>> =
+            Arc::new(Mutex::new(Ok(wrong_node_bound_a.clone())));
+        let cli_state = Arc::clone(&next_whois);
+        let cli: Arc<CliFn> = Arc::new(move |_args, _timeout| cli_state.lock().unwrap().clone());
+        let whois = Arc::new(WhoIs::with_config(
+            cli,
+            WhoIsConfig {
+                positive_ttl: Duration::ZERO,
+                negative_ttl: Duration::ZERO,
+                ..WhoIsConfig::default()
+            },
+        ));
+
+        let enforce = super::ApnsWhoIsEnforce::new(
+            whois,
+            BindingPolicy::new(
+                WhoIsMode::Enforce,
+                true,
+                Vec::<String>::new(),
+                env_tags.clone(),
+            ),
+            Some(SelfIdentity {
+                ips: vec!["100.64.0.99".parse().unwrap()],
+                node_id: Some("node-self-proxy".to_string()),
+            }),
+        )
+        .with_env_override_bound_tags(app.bound_tag_bindings_source())
+        .with_audit_sink(Arc::clone(&audit_sink));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let limits = super::ApnsListenerLimits {
+            max_connections: 8,
+            header_read: Duration::from_secs(5),
+        };
+        let router = apns_state.router_with_whois_enforce(enforce);
+        let server = tokio::spawn(super::serve_until(listener, router, limits, rx));
+
+        let send_get = || async {
+            let client = reqwest::Client::new();
+            client
+                .get(format!("http://{addr}/api/v1/events/feed"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        };
+
+        // 1. Wrong node with bound tag: admitted past WhoIs middleware TWICE (gets 403
+        //    unenrolled_device from gate handler, NOT untrusted_peer) and emits TWO separate
+        //    per-admission `apns_bound_tag_override_admit` audit records.
+        let s1 = send_get().await;
+        let s2 = send_get().await;
+        assert_eq!(s1, reqwest::StatusCode::FORBIDDEN);
+        assert_eq!(s2, reqwest::StatusCode::FORBIDDEN);
+        {
+            let lines = audit_lines.lock().unwrap();
+            let admits: Vec<serde_json::Value> = lines
+                .iter()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                .filter(|v| v["event"] == "apns_bound_tag_override_admit")
+                .collect();
+            assert_eq!(
+                admits.len(),
+                2,
+                "every bypassed admission must be audited: {lines:?}"
+            );
+            for rec in &admits {
+                assert_eq!(rec["decision"], "allow");
+                assert_eq!(rec["source"], "env");
+                assert_eq!(rec["tag"], "tag:bound-a");
+                assert_eq!(rec["peer_node_id"], "node-other-99");
+                assert_eq!(rec["bypassed_bindings"][0]["node_id"], "node-bound-1");
+            }
+        }
+
+        // 2. Right node matching the bound node -> NO bypass audit emitted.
+        *next_whois.lock().unwrap() = Ok(right_node_bound_a);
+        audit_lines.lock().unwrap().clear();
+        let _ = send_get().await;
+        assert!(
+            audit_lines.lock().unwrap().is_empty(),
+            "matching bound node must not emit bypass audit"
+        );
+
+        // 3. Unbound tag (`tag:unbound-b`) -> NO bypass audit emitted.
+        *next_whois.lock().unwrap() = Ok(unbound_b_peer.clone());
+        let _ = send_get().await;
+        assert!(
+            audit_lines.lock().unwrap().is_empty(),
+            "non-bound tag must not emit bypass audit"
+        );
+
+        // 4. Unchanged policy reload (comment only) -> NO reload warning or audit spam.
+        std::fs::write(
+            &policy_path,
+            make_policy(initial_bindings, "# gen 2 unchanged"),
+        )
+        .unwrap();
+        app.reload_tick();
+        assert!(
+            reload_warnings.lock().unwrap().is_empty(),
+            "unchanged reload must not spam warnings"
+        );
+        assert!(
+            audit_lines.lock().unwrap().is_empty(),
+            "unchanged reload must not emit reload audit"
+        );
+
+        // 5. Policy reload adds a new binding for `tag:unbound-b` -> reload emits loud banner +
+        //    `apns_bound_tag_override_reload` audit, and subsequent admission emits per-admission
+        //    `apns_bound_tag_override_admit` audit!
+        let expanded_bindings = r#"
+[[direct_bind.require_tag_nodes]]
+tag = "tag:bound-a"
+node_id = "node-bound-1"
+
+[[direct_bind.require_tag_nodes]]
+tag = "tag:unbound-b"
+node_id = "node-bound-2"
+"#;
+        std::fs::write(
+            &policy_path,
+            make_policy(expanded_bindings, "# gen 3 new overlap"),
+        )
+        .unwrap();
+        app.reload_tick();
+        {
+            let warns = reload_warnings.lock().unwrap();
+            assert_eq!(
+                warns.len(),
+                1,
+                "expected 1 reload warning banner: {warns:?}"
+            );
+            assert!(warns[0].contains("tag:unbound-b"));
+            assert!(warns[0].contains("node-bound-2"));
+            assert!(!warns[0].contains("tag:bound-a"));
+
+            let lines = audit_lines.lock().unwrap();
+            let reloads: Vec<serde_json::Value> = lines
+                .iter()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                .filter(|v| v["event"] == "apns_bound_tag_override_reload")
+                .collect();
+            assert_eq!(
+                reloads.len(),
+                1,
+                "expected 1 reload audit record: {lines:?}"
+            );
+            assert_eq!(reloads[0]["source"], "env");
+            assert_eq!(reloads[0]["overrides"][0]["tag"], "tag:unbound-b");
+            assert_eq!(
+                reloads[0]["overrides"][0]["bound_nodes"][0]["node_id"],
+                "node-bound-2"
+            );
+        }
+
+        // Now `node-helper-2` (with `tag:unbound-b`, wrong node_id) triggers per-admission audit!
+        audit_lines.lock().unwrap().clear();
+        let _ = send_get().await;
+        {
+            let lines = audit_lines.lock().unwrap();
+            let admits: Vec<serde_json::Value> = lines
+                .iter()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                .filter(|v| v["event"] == "apns_bound_tag_override_admit")
+                .collect();
+            assert_eq!(
+                admits.len(),
+                1,
+                "expected per-admission audit after reload: {lines:?}"
+            );
+            assert_eq!(admits[0]["source"], "env");
+            assert_eq!(admits[0]["tag"], "tag:unbound-b");
+            assert_eq!(admits[0]["bypassed_bindings"][0]["node_id"], "node-bound-2");
+        }
+
+        let _ = tx.send(true);
+        let _ = server.await;
         let _ = std::fs::remove_file(&policy_path);
     }
 }
