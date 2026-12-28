@@ -47,13 +47,14 @@ pub use http::{
     WS_IDLE_TIMEOUT, WS_PING_INTERVAL,
 };
 pub use store::{
-    AutopilotControl, GateConfig, GateStore, PublishedEvent, TierDowngradeBroadcaster,
-    TierOverrideControl, TierOverrideUpdateResult, WsPresenceGuard, BROADCAST_CAPACITY,
-    DEFAULT_EXPIRY_SWEEP_INTERVAL, DEVICE_STORE_SCHEMA_VERSION, MAX_AUDIT_RECORDS,
-    MAX_AUTOPILOT_CHANGES, MAX_DECISIONS, MAX_DEVICES_PER_IDENTITY, MAX_EVENTS,
-    MAX_PASSKEY_CHALLENGES_PER_DEVICE, MAX_PASSKEY_CREDENTIALS, MAX_PASSKEY_SESSIONS,
-    MAX_PENDING_CHALLENGES, MAX_TIER_OVERRIDE_CHANGES, PAIRING_CHALLENGE_TTL_SECS,
-    PASSKEY_CHALLENGE_RATE_WINDOW_SECS, PASSKEY_SESSION_TTL_SECS, PASSKEY_STEP_UP_MAX_AGE_SECS,
+    AppliedTierOverride, AutopilotControl, DowngradeAuthorizer, GateConfig, GateStore,
+    PublishedEvent, TierOverrideAuditBuilder, TierOverrideBroadcaster, TierOverrideControl,
+    TierOverrideUpdateResult, WsPresenceGuard, BROADCAST_CAPACITY, DEFAULT_EXPIRY_SWEEP_INTERVAL,
+    DEVICE_STORE_SCHEMA_VERSION, MAX_AUDIT_RECORDS, MAX_AUTOPILOT_CHANGES, MAX_DECISIONS,
+    MAX_DEVICES_PER_IDENTITY, MAX_EVENTS, MAX_PASSKEY_CHALLENGES_PER_DEVICE,
+    MAX_PASSKEY_CREDENTIALS, MAX_PASSKEY_SESSIONS, MAX_PENDING_CHALLENGES,
+    MAX_TIER_OVERRIDE_CHANGES, PAIRING_CHALLENGE_TTL_SECS, PASSKEY_CHALLENGE_RATE_WINDOW_SECS,
+    PASSKEY_SESSION_TTL_SECS, PASSKEY_STEP_UP_MAX_AGE_SECS,
 };
 pub use sync::{
     normalize_sync_identity, serialize_bounded_sync_message,
@@ -66,16 +67,17 @@ pub use sync::{
     SNAPSHOT_COMPACTION_TRUNCATION_SUFFIX,
 };
 pub use types::{
-    AuditRecord, AutopilotGrantScope, AutopilotMode, AutopilotStatusResponse, DecisionKind,
-    DecisionOutcome, DecodedPayload, DeviceProfile, DisplayLocale, EventStatus, GateEvent,
-    PairingCompleteRequest, PairingOptionsRequest, PairingOptionsResponse,
+    AuditRecord, AutopilotGrantScope, AutopilotMode, AutopilotStatusResponse, BroadcastResult,
+    DecisionKind, DecisionOutcome, DecodedPayload, DeviceProfile, DisplayLocale, EventStatus,
+    GateEvent, PairingCompleteRequest, PairingOptionsRequest, PairingOptionsResponse,
     PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest, PasskeyAuthOptionsResponse,
     PasskeyCredentialRecord, PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsRequest,
     PasskeyRegisterOptionsResponse, PasskeySessionResponse, PayloadField, PublishEventInput,
     RevokeDeviceResponse, RiskLevel, ScanSummary, SignedAutopilotToggleRequest,
-    SignedDecisionRequest, TierDowngradePushAlert, TierOverrideAuditInput, TierOverrideDirection,
-    TierOverrideEntry, TierOverrideLevel, TierOverridePasskeyAssertion, TierOverridesResponse,
-    UpdateApnsRequest, UpdateFcmRequest, UpdateLocaleRequest, UpdateTierOverrideRequest,
-    WellKnownConfig, ALLOWED_DISPLAY_LOCALES, CANONICAL_TIER_CATEGORIES, DEFAULT_DISPLAY_LOCALE,
-    MISSING_REASON_EN, MISSING_REASON_ZH_HANT, TIER_OVERRIDES_SCHEMA_VERSION,
+    SignedDecisionRequest, TierOverrideActionBinding, TierOverrideAuditInput,
+    TierOverrideDirection, TierOverrideEntry, TierOverrideLevel, TierOverridePasskeyAssertion,
+    TierOverridePushNotification, TierOverridesResponse, UpdateApnsRequest, UpdateFcmRequest,
+    UpdateLocaleRequest, UpdateTierOverrideRequest, WellKnownConfig, ALLOWED_DISPLAY_LOCALES,
+    CANONICAL_TIER_CATEGORIES, DEFAULT_DISPLAY_LOCALE, MISSING_REASON_EN, MISSING_REASON_ZH_HANT,
+    TIER_OVERRIDES_SCHEMA_VERSION,
 };

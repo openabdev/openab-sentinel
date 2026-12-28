@@ -39,7 +39,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::crypto::{format_rfc3339, parse_rfc3339};
 use crate::error::GateError;
 use crate::store::{GateStore, PublishedEvent};
-use crate::types::{EventStatus, PublishEventInput, TierDowngradePushAlert};
+use crate::types::{
+    EventStatus, PublishEventInput, TierOverrideDirection, TierOverridePushNotification,
+};
 
 /// Default Firebase Cloud Messaging HTTP v1 base endpoint.
 pub const FCM_DEFAULT_ENDPOINT: &str = "https://fcm.googleapis.com";
@@ -402,14 +404,33 @@ pub struct FcmTierDowngradeData {
 }
 
 impl FcmTierDowngradePayload {
-    pub fn from_alert(token: impl Into<String>, alert: &TierDowngradePushAlert) -> Self {
+    pub fn from_notification(
+        token: impl Into<String>,
+        alert: &TierOverridePushNotification,
+    ) -> Self {
+        let is_downgrade = alert.direction == TierOverrideDirection::Downgrade;
+        let title = if is_downgrade {
+            "Sentinel Security Alert"
+        } else {
+            "Sentinel Policy Update"
+        };
+        let verb = if is_downgrade {
+            "downgraded"
+        } else {
+            "updated"
+        };
+        let kind = if is_downgrade {
+            "tier_downgrade"
+        } else {
+            "tier_override_changed"
+        };
         Self {
             message: FcmTierDowngradeMessage {
                 token: token.into(),
                 notification: FcmNotificationBody {
-                    title: "Sentinel Security Alert".to_string(),
+                    title: title.to_string(),
                     body: format!(
-                        "Action tier downgraded: {} ({} -> {}) by {}",
+                        "Action tier {verb}: {} ({} -> {}) by {}",
                         alert.category,
                         alert.old_tier.as_str(),
                         alert.new_tier.as_str(),
@@ -417,7 +438,7 @@ impl FcmTierDowngradePayload {
                     ),
                 },
                 data: FcmTierDowngradeData {
-                    kind: "tier_downgrade".to_string(),
+                    kind: kind.to_string(),
                     change_id: alert.change_id.clone(),
                     category: alert.category.clone(),
                     old_tier: alert.old_tier.as_str().to_string(),
@@ -979,10 +1000,10 @@ impl FcmClient {
     }
 
     /// Sends a zero-secret tier-downgrade security alert push to `fcm_token` (`#460`).
-    pub async fn send_tier_downgrade(
+    pub async fn send_tier_override(
         &self,
         fcm_token: &str,
-        alert: &TierDowngradePushAlert,
+        alert: &TierOverridePushNotification,
     ) -> FcmSendOutcome {
         let token = match validate_fcm_token(fcm_token) {
             Ok(t) => t,
@@ -994,7 +1015,7 @@ impl FcmClient {
                 };
             }
         };
-        let payload = FcmTierDowngradePayload::from_alert(token, alert);
+        let payload = FcmTierDowngradePayload::from_notification(token, alert);
         let now_unix = OffsetDateTime::now_utc().unix_timestamp();
         let access_token = match self.acquire_access_token_at(now_unix).await {
             Ok(t) => t,
@@ -1228,9 +1249,9 @@ impl FcmDispatcher {
     }
 
     /// Broadcasts a tier-downgrade security alert push to ALL active registered Android devices (`#460`).
-    pub async fn broadcast_tier_downgrade(
+    pub async fn broadcast_tier_override(
         &self,
-        alert: &TierDowngradePushAlert,
+        alert: &TierOverridePushNotification,
         now: OffsetDateTime,
     ) -> Vec<(String, FcmSendOutcome)> {
         let Some(ref client) = self.client else {
@@ -1241,7 +1262,7 @@ impl FcmDispatcher {
             let Some(token) = device.fcm_token else {
                 continue;
             };
-            let outcome = client.send_tier_downgrade(&token, alert).await;
+            let outcome = client.send_tier_override(&token, alert).await;
             let reason = match &outcome {
                 FcmSendOutcome::InvalidToken { reason, .. } => {
                     self.store

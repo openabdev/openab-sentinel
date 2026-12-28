@@ -423,9 +423,10 @@ async fn passkey_auth_options(
 ) -> Result<impl IntoResponse, GateError> {
     let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
     let req: PasskeyAuthOptionsRequest = read_json_body(body, DEFAULT_JSON_MAX_BYTES).await?;
-    let resp = store.issue_passkey_auth_options(
+    let resp = store.issue_passkey_auth_options_with_binding(
         &req.device_id,
         &peer.tailnet_identity,
+        req.action_binding,
         OffsetDateTime::now_utc(),
     )?;
     Ok((StatusCode::OK, Json(resp)))
@@ -1380,28 +1381,31 @@ async fn get_tier_overrides(
 async fn update_tier_override(
     State(store): State<GateStore>,
     peer: Option<Extension<PeerIdentity>>,
-    headers: HeaderMap,
     body: Body,
 ) -> Result<impl IntoResponse, GateError> {
     let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
-    let bearer = extract_bearer_token(&headers);
     let req: UpdateTierOverrideRequest =
         read_json_body_no_dup_keys(body, DEFAULT_JSON_MAX_BYTES).await?;
     let now = OffsetDateTime::now_utc();
-    let mut result =
-        store.update_tier_override(&req, &peer.tailnet_identity, bearer.as_deref(), now)?;
+    let mut result = store.update_tier_override(&req, &peer.tailnet_identity, now)?;
     if !result.replayed {
-        if let Some(alert) = result.downgrade_alert.take() {
-            let push_count = if let Some(broadcaster) = store.tier_downgrade_broadcaster() {
-                broadcaster.broadcast_tier_downgrade(alert, now).await
+        if let Some(notification) = result.push_notification.take() {
+            let broadcast = if let Some(broadcaster) = store.tier_override_broadcaster() {
+                broadcaster.broadcast_tier_override(notification, now).await
             } else {
-                0
+                crate::types::BroadcastResult {
+                    unconfigured: true,
+                    ..Default::default()
+                }
             };
-            result.audit.broadcast_push_count = push_count;
-            result.response.broadcast_push_count = Some(push_count);
-        }
-        if let Some(ctrl) = store.tier_override_control() {
-            ctrl.record_override_audit(&result.audit)?;
+            result.response.broadcast = broadcast.clone();
+            if let Some(ctrl) = store.tier_override_control() {
+                let mut broadcast_audit = result.audit.clone();
+                broadcast_audit.event = "tier_override_broadcast".to_string();
+                broadcast_audit.outcome = "broadcast".to_string();
+                broadcast_audit.broadcast = broadcast;
+                ctrl.record_override_audit(&broadcast_audit)?;
+            }
         }
     }
     Ok((StatusCode::OK, Json(result.response)))

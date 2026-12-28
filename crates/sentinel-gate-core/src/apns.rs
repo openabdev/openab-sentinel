@@ -22,7 +22,9 @@ use time::OffsetDateTime;
 
 use crate::error::GateError;
 use crate::store::{GateStore, PublishedEvent};
-use crate::types::{EventStatus, PublishEventInput, TierDowngradePushAlert};
+use crate::types::{
+    EventStatus, PublishEventInput, TierOverrideDirection, TierOverridePushNotification,
+};
 
 /// Apple APNs production endpoint.
 pub const APNS_PRODUCTION_ENDPOINT: &str = "https://api.push.apple.com";
@@ -318,13 +320,29 @@ pub struct ApsAlertContent {
 }
 
 impl ApnsTierDowngradePayload {
-    pub fn from_alert(alert: &TierDowngradePushAlert) -> Self {
+    pub fn from_notification(alert: &TierOverridePushNotification) -> Self {
+        let is_downgrade = alert.direction == TierOverrideDirection::Downgrade;
+        let title = if is_downgrade {
+            "Sentinel Security Alert"
+        } else {
+            "Sentinel Policy Update"
+        };
+        let verb = if is_downgrade {
+            "downgraded"
+        } else {
+            "updated"
+        };
+        let kind = if is_downgrade {
+            "tier_downgrade"
+        } else {
+            "tier_override_changed"
+        };
         Self {
             aps: ApsAlertBody {
                 alert: ApsAlertContent {
-                    title: "Sentinel Security Alert".to_string(),
+                    title: title.to_string(),
                     body: format!(
-                        "Action tier downgraded: {} ({} -> {}) by {}",
+                        "Action tier {verb}: {} ({} -> {}) by {}",
                         alert.category,
                         alert.old_tier.as_str(),
                         alert.new_tier.as_str(),
@@ -333,7 +351,7 @@ impl ApnsTierDowngradePayload {
                 },
                 sound: "default".to_string(),
             },
-            kind: "tier_downgrade".to_string(),
+            kind: kind.to_string(),
             change_id: alert.change_id.clone(),
             category: alert.category.clone(),
             old_tier: alert.old_tier.as_str().to_string(),
@@ -683,10 +701,10 @@ impl ApnsClient {
     }
 
     /// Sends a zero-secret tier-downgrade security alert push to `device_token` (`#460`).
-    pub async fn send_tier_downgrade(
+    pub async fn send_tier_override(
         &self,
         device_token: &str,
-        alert: &TierDowngradePushAlert,
+        alert: &TierOverridePushNotification,
     ) -> ApnsSendOutcome {
         let token = match validate_apns_token(device_token) {
             Ok(t) => t,
@@ -711,7 +729,7 @@ impl ApnsClient {
         };
         let url = format!("{}/3/device/{token}", self.endpoint);
         let collapse_id = truncate_collapse_id(&alert.change_id);
-        let body = match serde_json::to_vec(&ApnsTierDowngradePayload::from_alert(alert)) {
+        let body = match serde_json::to_vec(&ApnsTierDowngradePayload::from_notification(alert)) {
             Ok(b) => b,
             Err(_) => {
                 return ApnsSendOutcome::FailedPermanent {
@@ -948,9 +966,9 @@ impl ApnsDispatcher {
     }
 
     /// Broadcasts a tier-downgrade security alert push to ALL active registered iOS devices (`#460`).
-    pub async fn broadcast_tier_downgrade(
+    pub async fn broadcast_tier_override(
         &self,
-        alert: &TierDowngradePushAlert,
+        alert: &TierOverridePushNotification,
         now: OffsetDateTime,
     ) -> Vec<(String, ApnsSendOutcome)> {
         let Some(ref client) = self.client else {
@@ -983,7 +1001,7 @@ impl ApnsDispatcher {
                 results.push((device.device_id.clone(), outcome));
                 continue;
             }
-            let outcome = client.send_tier_downgrade(&token, alert).await;
+            let outcome = client.send_tier_override(&token, alert).await;
             let reason = match &outcome {
                 ApnsSendOutcome::Unregistered { reason, .. } => {
                     self.store

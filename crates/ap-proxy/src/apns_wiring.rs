@@ -484,6 +484,7 @@ fn gate_tier_to_core(t: sentinel_gate_core::TierOverrideLevel) -> ap_core::confi
 
 fn build_tier_overrides_response(
     loaded: &crate::policy_store::Loaded,
+    broadcast: sentinel_gate_core::BroadcastResult,
 ) -> sentinel_gate_core::TierOverridesResponse {
     let overrides = loaded.snap.tier_overrides();
     let mut categories = Vec::with_capacity(ap_core::config::CANONICAL_TIER_CATEGORIES.len());
@@ -510,7 +511,44 @@ fn build_tier_overrides_response(
         categories,
         effective,
         seeded_defaults,
-        broadcast_push_count: None,
+        broadcast,
+    }
+}
+
+fn to_core_audit_rec(
+    rec: &sentinel_gate_core::TierOverrideAuditInput,
+) -> ap_core::audit::TierOverrideChangeRec {
+    let event = match rec.event.as_str() {
+        "tier_override_rejected" => "tier_override_rejected",
+        "tier_override_replayed" => "tier_override_replayed",
+        "tier_override_broadcast" => "tier_override_broadcast",
+        _ => "tier_override_changed",
+    };
+    let outcome = match rec.outcome.as_str() {
+        "rejected" => "rejected",
+        "replayed" => "replayed",
+        "broadcast" => "broadcast",
+        _ => "applied",
+    };
+    ap_core::audit::TierOverrideChangeRec {
+        event,
+        tailnet_identity: rec.tailnet_identity.clone(),
+        device_id: rec.device_id.clone(),
+        change_id: rec.change_id.clone(),
+        category: rec.category.clone(),
+        old_tier: rec.old_tier.as_str(),
+        new_tier: rec.new_tier.as_str(),
+        direction: rec.direction.as_str(),
+        biometric_verified: rec.biometric_verified,
+        broadcast_attempted_devices: rec.broadcast.attempted_devices,
+        broadcast_sent_devices: rec.broadcast.sent_devices,
+        broadcast_skipped: rec.broadcast.skipped,
+        broadcast_failed: rec.broadcast.failed,
+        broadcast_unconfigured: rec.broadcast.unconfigured,
+        policy_generation: rec.policy_generation,
+        outcome,
+        reason: rec.reason.clone(),
+        timestamp: rec.timestamp.clone(),
     }
 }
 
@@ -518,6 +556,7 @@ fn build_tier_overrides_response(
 /// `PolicyStore` and `AuditSink` (`#460`).
 struct PtAppTierOverrideControl {
     app: std::sync::Weak<crate::passthrough::PtApp>,
+    broadcast_unconfigured: bool,
 }
 
 impl sentinel_gate_core::TierOverrideControl for PtAppTierOverrideControl {
@@ -528,35 +567,74 @@ impl sentinel_gate_core::TierOverrideControl for PtAppTierOverrideControl {
         let Some(loaded) = app.policy.current() else {
             return Err(GateError::service_unavailable("policy unavailable"));
         };
-        Ok(build_tier_overrides_response(&loaded))
+        Ok(build_tier_overrides_response(
+            &loaded,
+            sentinel_gate_core::BroadcastResult {
+                unconfigured: self.broadcast_unconfigured,
+                ..Default::default()
+            },
+        ))
     }
 
-    fn apply_override(
+    fn apply_override_atomic(
         &self,
         category: &str,
-        new_tier: sentinel_gate_core::TierOverrideLevel,
+        target_tier: sentinel_gate_core::TierOverrideLevel,
         reset_to_default: bool,
-    ) -> Result<
-        (
-            sentinel_gate_core::TierOverrideLevel,
-            sentinel_gate_core::TierOverridesResponse,
-        ),
-        GateError,
-    > {
+        authorize_downgrade: sentinel_gate_core::DowngradeAuthorizer<'_>,
+        build_audit: sentinel_gate_core::TierOverrideAuditBuilder<'_>,
+    ) -> Result<sentinel_gate_core::AppliedTierOverride, GateError> {
         let Some(app) = self.app.upgrade() else {
             return Err(GateError::service_unavailable("proxy app unavailable"));
         };
-        let (old_core, _gen, _eff) = app
-            .policy
-            .set_tier_override(category, gate_tier_to_core(new_tier), reset_to_default)
-            .map_err(GateError::service_unavailable)?;
-        let Some(loaded) = app.policy.current() else {
-            return Err(GateError::service_unavailable("policy unavailable"));
+        let mut built_audit: Option<sentinel_gate_core::TierOverrideAuditInput> = None;
+        let res: Result<_, GateError> = app.policy.apply_tier_override_atomic(
+            category,
+            gate_tier_to_core(target_tier),
+            reset_to_default,
+            |old_core, new_core| {
+                authorize_downgrade(core_tier_to_gate(old_core), core_tier_to_gate(new_core))
+            },
+            |old_core, new_core, bio_ok, next_gen| {
+                let old_g = core_tier_to_gate(old_core);
+                let new_g = core_tier_to_gate(new_core);
+                let dir = sentinel_gate_core::TierOverrideDirection::classify(old_g, new_g);
+                let audit_in = build_audit(old_g, new_g, dir, bio_ok, next_gen);
+                let core_rec = to_core_audit_rec(&audit_in);
+                app.audit
+                    .try_write_tier_override_change(&core_rec)
+                    .map_err(|err| {
+                        GateError::service_unavailable(format!("audit sink write failed: {err}"))
+                    })?;
+                built_audit = Some(audit_in);
+                Ok(())
+            },
+            GateError::service_unavailable,
+        );
+        let (old_core, bio_ok, loaded) = res?;
+        let old_gate = core_tier_to_gate(old_core);
+        let eff_target = if reset_to_default {
+            sentinel_gate_core::TierOverrideLevel::seeded_default_for(category)
+                .unwrap_or(target_tier)
+        } else {
+            target_tier
         };
-        Ok((
-            core_tier_to_gate(old_core),
-            build_tier_overrides_response(&loaded),
-        ))
+        let dir = sentinel_gate_core::TierOverrideDirection::classify(old_gate, eff_target);
+        let audit = built_audit
+            .unwrap_or_else(|| build_audit(old_gate, eff_target, dir, bio_ok, loaded.generation));
+        Ok(sentinel_gate_core::AppliedTierOverride {
+            old_tier: old_gate,
+            direction: dir,
+            biometric_verified: bio_ok,
+            response: build_tier_overrides_response(
+                &loaded,
+                sentinel_gate_core::BroadcastResult {
+                    unconfigured: self.broadcast_unconfigured,
+                    ..Default::default()
+                },
+            ),
+            audit,
+        })
     }
 
     fn record_override_audit(
@@ -566,32 +644,7 @@ impl sentinel_gate_core::TierOverrideControl for PtAppTierOverrideControl {
         let Some(app) = self.app.upgrade() else {
             return Err(GateError::service_unavailable("proxy app unavailable"));
         };
-        let event = if rec.event == "tier_override_rejected" {
-            "tier_override_rejected"
-        } else {
-            "tier_override_changed"
-        };
-        let outcome = if rec.outcome == "rejected" {
-            "rejected"
-        } else {
-            "applied"
-        };
-        let audit_rec = ap_core::audit::TierOverrideChangeRec {
-            event,
-            tailnet_identity: rec.tailnet_identity.clone(),
-            device_id: rec.device_id.clone(),
-            change_id: rec.change_id.clone(),
-            category: rec.category.clone(),
-            old_tier: rec.old_tier.as_str(),
-            new_tier: rec.new_tier.as_str(),
-            direction: rec.direction.as_str(),
-            biometric_verified: rec.biometric_verified,
-            broadcast_push_count: rec.broadcast_push_count,
-            policy_generation: rec.policy_generation,
-            outcome,
-            reason: rec.reason.clone(),
-            timestamp: rec.timestamp.clone(),
-        };
+        let audit_rec = to_core_audit_rec(rec);
         app.audit
             .try_write_tier_override_change(&audit_rec)
             .map_err(|err| {
@@ -600,32 +653,70 @@ impl sentinel_gate_core::TierOverrideControl for PtAppTierOverrideControl {
     }
 }
 
-/// Async broadcaster dispatching APNs + FCM tier-downgrade alerts to ALL registered devices (`#460`).
-struct ApnsFcmTierDowngradeBroadcaster {
+/// Async broadcaster dispatching APNs + FCM tier-override notifications to ALL active registered
+/// owner devices on EVERY override change (`#460` AC2). Deduplicates device counts by `device_id`.
+struct ApnsFcmTierOverrideBroadcaster {
     apns: Arc<ApnsDispatcher>,
     fcm: Arc<sentinel_gate_core::FcmDispatcher>,
 }
 
-impl sentinel_gate_core::TierDowngradeBroadcaster for ApnsFcmTierDowngradeBroadcaster {
-    fn broadcast_tier_downgrade(
+impl sentinel_gate_core::TierOverrideBroadcaster for ApnsFcmTierOverrideBroadcaster {
+    fn broadcast_tier_override(
         &self,
-        alert: sentinel_gate_core::TierDowngradePushAlert,
+        notification: sentinel_gate_core::TierOverridePushNotification,
         now: OffsetDateTime,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send + '_>> {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = sentinel_gate_core::BroadcastResult> + Send + '_>,
+    > {
         let apns = Arc::clone(&self.apns);
         let fcm = Arc::clone(&self.fcm);
         Box::pin(async move {
-            let apns_results = apns.broadcast_tier_downgrade(&alert, now).await;
-            let fcm_results = fcm.broadcast_tier_downgrade(&alert, now).await;
-            let apns_sent = apns_results
-                .iter()
-                .filter(|(_, o)| matches!(o, ApnsSendOutcome::Sent { .. }))
-                .count();
-            let fcm_sent = fcm_results
-                .iter()
-                .filter(|(_, o)| matches!(o, sentinel_gate_core::FcmSendOutcome::Sent { .. }))
-                .count();
-            apns_sent + fcm_sent
+            let unconfigured = !apns.is_enabled() && !fcm.is_enabled();
+            if unconfigured {
+                return sentinel_gate_core::BroadcastResult {
+                    unconfigured: true,
+                    ..Default::default()
+                };
+            }
+            let apns_results = apns.broadcast_tier_override(&notification, now).await;
+            let fcm_results = fcm.broadcast_tier_override(&notification, now).await;
+
+            let mut attempted = std::collections::HashSet::new();
+            let mut sent = std::collections::HashSet::new();
+            let mut skipped = 0usize;
+            let mut failed = 0usize;
+
+            for (dev_id, outcome) in &apns_results {
+                attempted.insert(dev_id.clone());
+                match outcome {
+                    ApnsSendOutcome::Sent { .. } => {
+                        sent.insert(dev_id.clone());
+                    }
+                    ApnsSendOutcome::SkippedEnvMismatch { .. } => skipped += 1,
+                    ApnsSendOutcome::Unregistered { .. }
+                    | ApnsSendOutcome::FailedPermanent { .. }
+                    | ApnsSendOutcome::FailedTransient { .. } => failed += 1,
+                }
+            }
+            for (dev_id, outcome) in &fcm_results {
+                attempted.insert(dev_id.clone());
+                match outcome {
+                    sentinel_gate_core::FcmSendOutcome::Sent { .. } => {
+                        sent.insert(dev_id.clone());
+                    }
+                    sentinel_gate_core::FcmSendOutcome::InvalidToken { .. }
+                    | sentinel_gate_core::FcmSendOutcome::FailedPermanent { .. }
+                    | sentinel_gate_core::FcmSendOutcome::FailedTransient { .. } => failed += 1,
+                }
+            }
+
+            sentinel_gate_core::BroadcastResult {
+                attempted_devices: attempted.len(),
+                sent_devices: sent.len(),
+                skipped,
+                failed,
+                unconfigured: false,
+            }
         })
     }
 }
@@ -1681,13 +1772,23 @@ impl ApnsDaemonState {
         store.set_autopilot_control(Arc::new(PtAppAutopilotControl {
             app: Arc::downgrade(app),
         }));
+        let broadcast_unconfigured =
+            !state.dispatcher.is_enabled() && !state.fcm_dispatcher.is_enabled();
         store.set_tier_override_control(Arc::new(PtAppTierOverrideControl {
             app: Arc::downgrade(app),
+            broadcast_unconfigured,
         }));
-        store.set_tier_downgrade_broadcaster(Arc::new(ApnsFcmTierDowngradeBroadcaster {
+        store.set_tier_override_broadcaster(Arc::new(ApnsFcmTierOverrideBroadcaster {
             apns: Arc::clone(&state.dispatcher),
             fcm: Arc::clone(&state.fcm_dispatcher),
         }));
+        if let Some(ref explicit_users) = explicit {
+            store.set_owner_identities(vec![explicit_users.clone()]);
+        } else if let Some(listen) = apns_listen {
+            if !listen.require_users.is_empty() {
+                store.set_owner_identities(listen.require_users.clone());
+            }
+        }
         Ok(state)
     }
 

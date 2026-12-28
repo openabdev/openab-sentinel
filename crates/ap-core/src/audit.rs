@@ -276,7 +276,8 @@ impl AutopilotModeChangeRec {
 /// Never carries raw secrets, tokens, signatures, or request bodies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TierOverrideChangeRec {
-    /// `"tier_override_changed"` when applied, or `"tier_override_rejected"` when denied.
+    /// `"tier_override_changed"`, `"tier_override_rejected"`, `"tier_override_replayed"`,
+    /// or `"tier_override_broadcast"`.
     pub event: &'static str,
     pub tailnet_identity: String,
     pub device_id: String,
@@ -287,9 +288,13 @@ pub struct TierOverrideChangeRec {
     /// `"upgrade"`, `"downgrade"`, or `"noop"`.
     pub direction: &'static str,
     pub biometric_verified: bool,
-    pub broadcast_push_count: usize,
+    pub broadcast_attempted_devices: usize,
+    pub broadcast_sent_devices: usize,
+    pub broadcast_skipped: usize,
+    pub broadcast_failed: usize,
+    pub broadcast_unconfigured: bool,
     pub policy_generation: u64,
-    /// `"applied"` or `"rejected"`.
+    /// `"applied"`, `"rejected"`, `"replayed"`, or `"broadcast"`.
     pub outcome: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,

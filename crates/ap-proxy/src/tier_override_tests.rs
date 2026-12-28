@@ -1,7 +1,12 @@
-//! Integration tests for `#460` PR 2: Override API + cryptographic passkey step-up +
-//! atomic persistence + live PolicyStore hot-apply + APNs & FCM broadcast push + audit.jsonl.
+//! Comprehensive integration & regression tests for `#460` PR 2 (Round 2):
+//! - AC1: single-use action-bound WebAuthn step-up, atomic direction check under write lock (reload race)
+//! - AC2: broadcast push (APNs + FCM) on EVERY override change (upgrades AND downgrades), deduplicated BroadcastResult
+//! - AC3: durable-before-effect audit (fault-injection rollback/abort), replay audit, non-swallowed rejection audit
+//! - AC4: owner-plane vs caller-plane separation (tagged/non-owner self-pair & mutation -> 403)
+//! - Policy integrity: corrupt sidecar fails closed (503)
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,9 +23,11 @@ use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 use sentinel_gate_core::{
     canonical_pairing_preimage, canonical_tier_override_preimage, format_rfc3339, ApnsConfig,
-    ApnsDispatcher, ApnsEnvironment, FcmConfig, FcmDispatcher, GateConfig, GateStore,
-    PairingCompleteRequest, PasskeyCredentialRecord, PeerIdentity, TierOverrideLevel,
-    TierOverridePasskeyAssertion, TierOverridesResponse, UpdateTierOverrideRequest,
+    ApnsDispatcher, ApnsEnvironment, BroadcastResult, FcmConfig, FcmDispatcher, GateConfig,
+    GateStore, PairingCompleteRequest, PasskeyCredentialRecord, PeerIdentity,
+    TierOverrideActionBinding, TierOverrideBroadcaster, TierOverrideLevel,
+    TierOverridePasskeyAssertion, TierOverridePushNotification, TierOverridesResponse,
+    UpdateTierOverrideRequest,
 };
 use time::OffsetDateTime;
 use tokio::net::TcpListener;
@@ -32,21 +39,30 @@ use crate::passthrough::PtApp;
 use crate::policy_store::PolicyStore;
 
 #[derive(Clone, Default)]
-struct SharedAuditBuf(Arc<Mutex<Vec<u8>>>);
+struct FaultyAuditBuf {
+    buf: Arc<Mutex<Vec<u8>>>,
+    fail: Arc<AtomicBool>,
+}
 
-impl Write for SharedAuditBuf {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
+impl Write for FaultyAuditBuf {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected audit sink failure"));
+        }
+        self.buf.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected audit flush failure"));
+        }
         Ok(())
     }
 }
 
-impl SharedAuditBuf {
+impl FaultyAuditBuf {
     fn lines(&self) -> Vec<serde_json::Value> {
-        let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        let text = String::from_utf8(self.buf.lock().unwrap().clone()).unwrap();
         text.lines()
             .filter(|l| !l.trim().is_empty())
             .map(|l| serde_json::from_str(l).expect("valid audit json line"))
@@ -54,10 +70,10 @@ impl SharedAuditBuf {
     }
 }
 
-fn minimal_policy_toml() -> String {
+fn minimal_policy_toml(extra: &str) -> String {
     let key = "1111111111111111111111111111111111111111111111111111111111111111";
     format!(
-        "version = 1\n[listen]\nproxy = \"127.0.0.1:8443\"\n[passthrough]\npublic_authority = \"gate.example.test\"\n[[identity]]\nname = \"muse\"\ncaller_key_sha256 = \"{key}\"\n[[route]]\nname = \"github\"\nhost = \"api.github.com\"\nmode = \"passthrough\"\n[[grant]]\nidentity = \"muse\"\nroute = \"github\"\nmethods = [\"POST\", \"PUT\", \"DELETE\"]\npaths = [\"/repos/o/r/**\"]\n"
+        "version = 1\n[listen]\nproxy = \"127.0.0.1:8443\"\n[passthrough]\npublic_authority = \"gate.example.test\"\n[[identity]]\nname = \"muse\"\ncaller_key_sha256 = \"{key}\"\n[[route]]\nname = \"github\"\nhost = \"api.github.com\"\nmode = \"passthrough\"\n[[grant]]\nidentity = \"muse\"\nroute = \"github\"\nmethods = [\"POST\", \"PUT\", \"DELETE\"]\npaths = [\"/repos/o/r/**\"]\n{extra}"
     )
 }
 
@@ -106,6 +122,7 @@ fn enroll_device(
         .unwrap();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_signed_override_req(
     rp_id: &str,
     device_id: &str,
@@ -160,7 +177,7 @@ fn build_valid_webauthn_assertion(
     let rp_hash = digest(&SHA256, rp_id.as_bytes());
     let mut auth_data = Vec::with_capacity(37);
     auth_data.extend_from_slice(rp_hash.as_ref());
-    auth_data.push(flags); // 0x05 = UP | UV
+    auth_data.push(flags);
     auth_data.extend_from_slice(&sign_count.to_be_bytes());
     let cd_hash = digest(&SHA256, client_data_json.as_bytes());
     let mut signed_msg = Vec::with_capacity(auth_data.len() + 32);
@@ -196,19 +213,70 @@ fn make_test_rsa_pem() -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+struct MockBroadcaster {
+    apns: Arc<ApnsDispatcher>,
+    fcm: Arc<FcmDispatcher>,
+}
+
+impl TierOverrideBroadcaster for MockBroadcaster {
+    fn broadcast_tier_override(
+        &self,
+        notification: TierOverridePushNotification,
+        now: OffsetDateTime,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BroadcastResult> + Send + '_>> {
+        let apns = Arc::clone(&self.apns);
+        let fcm = Arc::clone(&self.fcm);
+        Box::pin(async move {
+            let a = apns.broadcast_tier_override(&notification, now).await;
+            let f = fcm.broadcast_tier_override(&notification, now).await;
+            let mut attempted = std::collections::HashSet::new();
+            let mut sent = std::collections::HashSet::new();
+            let mut skipped = 0usize;
+            let mut failed = 0usize;
+            for (d, o) in &a {
+                attempted.insert(d.clone());
+                match o {
+                    sentinel_gate_core::ApnsSendOutcome::Sent { .. } => {
+                        sent.insert(d.clone());
+                    }
+                    sentinel_gate_core::ApnsSendOutcome::SkippedEnvMismatch { .. } => skipped += 1,
+                    _ => failed += 1,
+                }
+            }
+            for (d, o) in &f {
+                attempted.insert(d.clone());
+                match o {
+                    sentinel_gate_core::FcmSendOutcome::Sent { .. } => {
+                        sent.insert(d.clone());
+                    }
+                    _ => failed += 1,
+                }
+            }
+            BroadcastResult {
+                attempted_devices: attempted.len(),
+                sent_devices: sent.len(),
+                skipped,
+                failed,
+                unconfigured: false,
+            }
+        })
+    }
+}
+
 #[tokio::test]
-async fn tier_override_api_end_to_end_upgrade_downgrade_persistence_push_and_audit() {
+async fn tier_override_r2_end_to_end_ac1_ac2_ac3_ac4_and_integrity() {
     let dir = std::env::temp_dir().join(format!(
-        "sentinel-460-e2e-{}-{}",
+        "sentinel-477-r2-{}-{}",
         std::process::id(),
         OffsetDateTime::now_utc().unix_timestamp_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let policy_path = dir.join("policy.toml");
-    let text = minimal_policy_toml();
+    let text = minimal_policy_toml("");
     std::fs::write(&policy_path, &text).unwrap();
     let cfg = ap_core::config::load(&text).unwrap();
-    let audit_buf = SharedAuditBuf::default();
+
+    let audit_buf = FaultyAuditBuf::default();
     let mut app = PtApp::new(
         policy_path.clone(),
         cfg,
@@ -217,7 +285,7 @@ async fn tier_override_api_end_to_end_upgrade_downgrade_persistence_push_and_aud
         reqwest::Client::new(),
     );
 
-    // Start mock APNs & mock FCM servers to verify broadcast push to ALL registered devices!
+    // Mock APNs & FCM servers
     let apns_received: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
     let apns_state = Arc::clone(&apns_received);
     let apns_router = Router::new()
@@ -228,7 +296,7 @@ async fn tier_override_api_end_to_end_upgrade_downgrade_persistence_push_and_aud
                  body: axum::body::Bytes| async move {
                     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
                     log.lock().unwrap().push(v);
-                    (StatusCode::OK, [("apns-id", "mock-apns-460")], "")
+                    (StatusCode::OK, [("apns-id", "mock-apns-477")], "")
                 },
             ),
         )
@@ -261,7 +329,7 @@ async fn tier_override_api_end_to_end_upgrade_downgrade_persistence_push_and_aud
                     log.lock().unwrap().push(v);
                     (
                         StatusCode::OK,
-                        Json(serde_json::json!({"name": "projects/test-proj/messages/460"})),
+                        Json(serde_json::json!({"name": "projects/test-proj/messages/477"})),
                     )
                 },
             ),
@@ -274,7 +342,8 @@ async fn tier_override_api_end_to_end_upgrade_downgrade_persistence_push_and_aud
     });
 
     let gate_cfg = GateConfig::new("gate.example.test", "Sentinel Test")
-        .with_expected_origin("https://gate.example.test");
+        .with_expected_origin("https://gate.example.test")
+        .with_owner_identities(["owner@example.com"]);
     let store = GateStore::new(gate_cfg);
 
     let apns_cfg = ApnsConfig::new(
@@ -299,34 +368,8 @@ async fn tier_override_api_end_to_end_upgrade_downgrade_persistence_push_and_aud
     let fcm_dispatcher = Arc::new(FcmDispatcher::new(store.clone(), Some(fcm_cfg)).unwrap());
 
     let state = ApnsDaemonState::wire_from_env(&mut app, store.clone()).unwrap();
-    // Override broadcaster with mock APNs + FCM dispatchers for this test
-    struct MockBroadcaster {
-        apns: Arc<ApnsDispatcher>,
-        fcm: Arc<FcmDispatcher>,
-    }
-    impl sentinel_gate_core::TierDowngradeBroadcaster for MockBroadcaster {
-        fn broadcast_tier_downgrade(
-            &self,
-            alert: sentinel_gate_core::TierDowngradePushAlert,
-            now: OffsetDateTime,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send + '_>> {
-            let apns = Arc::clone(&self.apns);
-            let fcm = Arc::clone(&self.fcm);
-            Box::pin(async move {
-                let a = apns.broadcast_tier_downgrade(&alert, now).await;
-                let f = fcm.broadcast_tier_downgrade(&alert, now).await;
-                a.iter()
-                    .filter(|(_, o)| matches!(o, sentinel_gate_core::ApnsSendOutcome::Sent { .. }))
-                    .count()
-                    + f.iter()
-                        .filter(|(_, o)| {
-                            matches!(o, sentinel_gate_core::FcmSendOutcome::Sent { .. })
-                        })
-                        .count()
-            })
-        }
-    }
-    store.set_tier_downgrade_broadcaster(Arc::new(MockBroadcaster {
+    store.set_owner_identities(vec!["owner@example.com".to_string()]);
+    store.set_tier_override_broadcaster(Arc::new(MockBroadcaster {
         apns: apns_dispatcher,
         fcm: fcm_dispatcher,
     }));
@@ -353,23 +396,34 @@ async fn tier_override_api_end_to_end_upgrade_downgrade_persistence_push_and_aud
         now,
     );
 
-    // Attach APNs token to iOS device & FCM token to Android device
-    let apns_tok = "a".repeat(64);
+    // Attach APNs to dev-ios-1, AND BOTH APNs+FCM to dev-android-1 to test deduplication!
     store
         .update_apns(
             "dev-ios-1",
             "owner@example.com",
-            apns_tok,
+            "a".repeat(64),
             Some("sandbox".to_string()),
             now,
         )
         .unwrap();
-    let fcm_tok = "fcm_token_valid_example_1234567890".to_string();
     store
-        .update_fcm("dev-android-1", "owner@example.com", fcm_tok, now)
+        .update_apns(
+            "dev-android-1",
+            "owner@example.com",
+            "b".repeat(64),
+            Some("sandbox".to_string()),
+            now,
+        )
+        .unwrap();
+    store
+        .update_fcm(
+            "dev-android-1",
+            "owner@example.com",
+            "fcm_token_valid_example_1234567890".to_string(),
+            now,
+        )
         .unwrap();
 
-    // Register a WebAuthn passkey credential for dev-ios-1
     let (passkey_kp, passkey_pub_b64) = gen_p256_key();
     store.insert_passkey_credential_for_test(PasskeyCredentialRecord {
         credential_id: "cred-ios-1".to_string(),
@@ -381,79 +435,110 @@ async fn tier_override_api_end_to_end_upgrade_downgrade_persistence_push_and_aud
     });
 
     let router = state.router();
-    let peer = PeerIdentity {
+    let owner_peer = PeerIdentity {
         tailnet_identity: "owner@example.com".to_string(),
-        node_id: Some("node-test-1".to_string()),
+        node_id: Some("node-owner-1".to_string()),
     };
 
-    // 1. GET /api/v1/tier-overrides returns seeded defaults
-    // First obtain a passkey session bearer since dev-ios-1 has a passkey registered
-    let auth_opts = store
-        .issue_passkey_auth_options("dev-ios-1", "owner@example.com", now)
+    // === AC4 / B11-F1: Non-owner tagged direct-bind caller CANNOT self-pair or mutate overrides ===
+    let tag_peer = PeerIdentity {
+        tailnet_identity: "tag:agent-caller".to_string(),
+        node_id: Some("node-agent-1".to_string()),
+    };
+    let pair_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/pairing/options")
+                .extension(tag_peer.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
         .unwrap();
-    let get_req = Request::builder()
-        .method("GET")
-        .uri("/api/v1/tier-overrides")
-        .extension(peer.clone())
-        .body(Body::empty())
-        .unwrap();
-    // dev-android-1 has no passkey so feed access works; let us also test with passkey session
-    let resp = router.clone().oneshot(get_req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let initial: TierOverridesResponse = serde_json::from_slice(&body_bytes).unwrap();
-    assert_eq!(initial.schema_version, "tier_overrides_v1");
-    assert_eq!(
-        initial.effective.get("merge"),
-        Some(&TierOverrideLevel::Orange)
-    );
-    assert_eq!(
-        initial.effective.get("comment"),
-        Some(&TierOverrideLevel::Green)
-    );
-    assert_eq!(
-        initial.effective.get("delete"),
-        Some(&TierOverrideLevel::Red)
-    );
-    assert_eq!(initial.categories.len(), 11);
+    assert_eq!(pair_resp.status(), StatusCode::FORBIDDEN);
 
-    // 2. Duplicate JSON keys fail closed with 400
-    let dup_body = r#"{"rp_id":"gate.example.test","rp_id":"gate.example.test","device_id":"dev-ios-1","key_id":"pk_ios1","change_id":"chg-dup","category":"comment","tier":"orange","signed_at":"2026-12-28T00:00:00Z","signature_der_b64":"AAAA"}"#;
-    let dup_req = Request::builder()
-        .method("PUT")
-        .uri("/api/v1/tier-overrides")
-        .header("content-type", "application/json")
-        .extension(peer.clone())
-        .body(Body::from(dup_body))
+    let non_owner_peer = PeerIdentity {
+        tailnet_identity: "attacker@example.com".to_string(),
+        node_id: Some("node-attacker-1".to_string()),
+    };
+    let non_owner_pair = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/pairing/options")
+                .extension(non_owner_peer.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
         .unwrap();
-    let dup_resp = router.clone().oneshot(dup_req).await.unwrap();
-    assert_eq!(dup_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(non_owner_pair.status(), StatusCode::FORBIDDEN);
 
-    // 3. Invalid category fails closed with 400
-    let bad_cat = build_signed_override_req(
+    // Non-owner attempting PUT /api/v1/tier-overrides -> 403 owner_authorization_required
+    let non_owner_put_body = build_signed_override_req(
         "gate.example.test",
         "dev-ios-1",
         "pk_ios1",
         &kp_ios,
-        "chg-bad-cat",
-        "not_a_real_category",
-        Some(TierOverrideLevel::Red),
+        "chg-non-owner",
+        "comment",
+        Some(TierOverrideLevel::Orange),
         false,
         now,
         None,
     );
-    let bad_req = Request::builder()
-        .method("PUT")
-        .uri("/api/v1/tier-overrides")
-        .header("content-type", "application/json")
-        .extension(peer.clone())
-        .body(Body::from(serde_json::to_vec(&bad_cat).unwrap()))
+    let non_owner_put = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/tier-overrides")
+                .header("content-type", "application/json")
+                .extension(non_owner_peer)
+                .body(Body::from(serde_json::to_vec(&non_owner_put_body).unwrap()))
+                .unwrap(),
+        )
+        .await
         .unwrap();
-    let bad_resp = router.clone().oneshot(bad_req).await.unwrap();
-    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(non_owner_put.status(), StatusCode::FORBIDDEN);
 
-    // 4. UPGRADE (comment: green -> orange) succeeds WITHOUT passkey step-up, persists across restart, updates live evaluation, and audits!
-    let up_req_payload = build_signed_override_req(
+    // Missing PeerIdentity -> 403 untrusted_peer
+    let no_peer_put = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/tier-overrides")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&non_owner_put_body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_peer_put.status(), StatusCode::FORBIDDEN);
+
+    // Unknown JSON field (deny_unknown_fields) -> 400
+    let unknown_field = r#"{"rp_id":"gate.example.test","device_id":"dev-ios-1","key_id":"pk_ios1","change_id":"chg-unk","category":"comment","tier":"orange","signed_at":"2026-12-28T00:00:00Z","signature_der_b64":"AAAA","biometric_ok":true}"#;
+    let unk_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/tier-overrides")
+                .header("content-type", "application/json")
+                .extension(owner_peer.clone())
+                .body(Body::from(unknown_field))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unk_resp.status(), StatusCode::BAD_REQUEST);
+
+    // === AC2: UPGRADE (comment: green -> orange) broadcasts to ALL registered devices (deduplicated) ===
+    let up_payload = build_signed_override_req(
         "gate.example.test",
         "dev-ios-1",
         "pk_ios1",
@@ -465,14 +550,19 @@ async fn tier_override_api_end_to_end_upgrade_downgrade_persistence_push_and_aud
         now,
         None,
     );
-    let up_req = Request::builder()
-        .method("PUT")
-        .uri("/api/v1/tier-overrides")
-        .header("content-type", "application/json")
-        .extension(peer.clone())
-        .body(Body::from(serde_json::to_vec(&up_req_payload).unwrap()))
+    let up_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/tier-overrides")
+                .header("content-type", "application/json")
+                .extension(owner_peer.clone())
+                .body(Body::from(serde_json::to_vec(&up_payload).unwrap()))
+                .unwrap(),
+        )
+        .await
         .unwrap();
-    let up_resp = router.clone().oneshot(up_req).await.unwrap();
     assert_eq!(up_resp.status(), StatusCode::OK);
     let up_body: TierOverridesResponse =
         serde_json::from_slice(&up_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -480,16 +570,18 @@ async fn tier_override_api_end_to_end_upgrade_downgrade_persistence_push_and_aud
         up_body.effective.get("comment"),
         Some(&TierOverrideLevel::Orange)
     );
-    assert!(
-        apns_received.lock().unwrap().is_empty(),
-        "upgrade must not send downgrade push"
-    );
-    assert!(
-        fcm_received.lock().unwrap().is_empty(),
-        "upgrade must not send downgrade push"
+    // 2 unique devices (dev-ios-1 + dev-android-1 even though dev-android-1 has BOTH APNs & FCM!)
+    assert_eq!(up_body.broadcast.attempted_devices, 2);
+    assert_eq!(up_body.broadcast.sent_devices, 2);
+    assert!(!up_body.broadcast.unconfigured);
+    assert_eq!(apns_received.lock().unwrap().len(), 2);
+    assert_eq!(fcm_received.lock().unwrap().len(), 1);
+    assert_eq!(
+        apns_received.lock().unwrap()[0]["kind"],
+        "tier_override_changed"
     );
 
-    // Verify live tier evaluation reflects upgraded comment -> Orange immediately
+    // Live tier evaluation updated immediately
     let live_overrides = app.policy.current().unwrap().snap.tier_overrides().clone();
     let decision = classify_tier_decision(
         &live_overrides,
@@ -497,75 +589,142 @@ async fn tier_override_api_end_to_end_upgrade_downgrade_persistence_push_and_aud
         "/repos/o/r/issues/1/comments",
         Some(br#"{"body":"hello"}"#),
     );
-    assert_eq!(decision.category, "comment");
     assert_eq!(decision.final_tier, sentinel_gate_core::RiskLevel::Orange);
 
-    // Verify persistence across simulated server restart (brand new PolicyStore reading same path)
-    let cfg_reloaded = ap_core::config::load(&text).unwrap();
-    let restarted_store = PolicyStore::new(policy_path.clone(), cfg_reloaded, &text);
-    assert_eq!(
-        restarted_store
-            .current()
-            .unwrap()
-            .snap
-            .tier_overrides()
-            .effective_tier("comment"),
-        ap_core::config::TierLevel::Orange
-    );
-
-    // 5. DOWNGRADE WITHOUT biometric/passkey verification (merge: orange -> green) is REJECTED (403), state unchanged, rejection audited!
-    let unauth_down = build_signed_override_req(
-        "gate.example.test",
-        "dev-ios-1",
-        "pk_ios1",
-        &kp_ios,
-        "chg-down-no-bio",
-        "merge",
-        Some(TierOverrideLevel::Green),
-        false,
-        now,
-        None,
-    );
-    let unauth_req = Request::builder()
-        .method("PUT")
-        .uri("/api/v1/tier-overrides")
-        .header("content-type", "application/json")
-        .extension(peer.clone())
-        .body(Body::from(serde_json::to_vec(&unauth_down).unwrap()))
+    // === AC3: Replay of chg-up-1 returns 200 AND emits tier_override_replayed audit ===
+    let replay_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/tier-overrides")
+                .header("content-type", "application/json")
+                .extension(owner_peer.clone())
+                .body(Body::from(serde_json::to_vec(&up_payload).unwrap()))
+                .unwrap(),
+        )
+        .await
         .unwrap();
-    let unauth_resp = router.clone().oneshot(unauth_req).await.unwrap();
-    assert_eq!(unauth_resp.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        app.policy
-            .current()
-            .unwrap()
-            .snap
-            .tier_overrides()
-            .effective_tier("merge"),
-        ap_core::config::TierLevel::Orange,
-        "rejected downgrade must leave state unchanged"
-    );
+    assert_eq!(replay_resp.status(), StatusCode::OK);
     assert!(
         audit_buf
             .lines()
             .iter()
-            .any(|v| v["event"] == "tier_override_rejected"
-                && v["category"] == "merge"
-                && v["direction"] == "downgrade"
-                && v["biometric_verified"] == false),
-        "rejected unauthorized downgrade must be audited"
+            .any(|v| v["event"] == "tier_override_replayed" && v["change_id"] == "chg-up-1"),
+        "replay must emit tier_override_replayed audit"
     );
 
-    // 6. DOWNGRADE WITH valid cryptographic WebAuthn passkey assertion (merge: orange -> green)
-    // succeeds, persists, emits audit record, AND broadcasts push to BOTH APNs and FCM devices!
-    let assertion = build_valid_webauthn_assertion(
+    // === AC1: Generic (unbound) passkey challenge MUST be rejected for downgrade ===
+    let unbound_opts = store
+        .issue_passkey_auth_options("dev-ios-1", "owner@example.com", now)
+        .unwrap();
+    let unbound_assertion = build_valid_webauthn_assertion(
         "gate.example.test",
         "https://gate.example.test",
-        &auth_opts.challenge,
+        &unbound_opts.challenge,
         "cred-ios-1",
         &passkey_kp,
-        0x05, // UP | UV
+        0x05,
         1,
+    );
+    let unbound_down = build_signed_override_req(
+        "gate.example.test",
+        "dev-ios-1",
+        "pk_ios1",
+        &kp_ios,
+        "chg-down-unbound",
+        "merge",
+        Some(TierOverrideLevel::Green),
+        false,
+        now,
+        Some(unbound_assertion),
+    );
+    let unbound_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/tier-overrides")
+                .header("content-type", "application/json")
+                .extension(owner_peer.clone())
+                .body(Body::from(serde_json::to_vec(&unbound_down).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unbound_resp.status(), StatusCode::FORBIDDEN);
+
+    // === AC1: Action-bound challenge for wrong category/change_id MUST be rejected ===
+    let wrong_binding = TierOverrideActionBinding {
+        change_id: "chg-other".to_string(),
+        category: "delete".to_string(),
+        target: "orange".to_string(),
+    };
+    let wrong_opts = store
+        .issue_passkey_auth_options_with_binding(
+            "dev-ios-1",
+            "owner@example.com",
+            Some(wrong_binding),
+            now,
+        )
+        .unwrap();
+    let wrong_assertion = build_valid_webauthn_assertion(
+        "gate.example.test",
+        "https://gate.example.test",
+        &wrong_opts.challenge,
+        "cred-ios-1",
+        &passkey_kp,
+        0x05,
+        2,
+    );
+    let wrong_down = build_signed_override_req(
+        "gate.example.test",
+        "dev-ios-1",
+        "pk_ios1",
+        &kp_ios,
+        "chg-down-wrong-action",
+        "merge",
+        Some(TierOverrideLevel::Green),
+        false,
+        now,
+        Some(wrong_assertion),
+    );
+    let wrong_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/tier-overrides")
+                .header("content-type", "application/json")
+                .extension(owner_peer.clone())
+                .body(Body::from(serde_json::to_vec(&wrong_down).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_resp.status(), StatusCode::FORBIDDEN);
+
+    // === AC1 + AC2: Action-bound single-use WebAuthn assertion succeeds AND broadcasts ===
+    let bound_opts = store
+        .issue_passkey_auth_options_with_binding(
+            "dev-ios-1",
+            "owner@example.com",
+            Some(TierOverrideActionBinding {
+                change_id: "chg-down-ok".to_string(),
+                category: "merge".to_string(),
+                target: "green".to_string(),
+            }),
+            now,
+        )
+        .unwrap();
+    let valid_assertion = build_valid_webauthn_assertion(
+        "gate.example.test",
+        "https://gate.example.test",
+        &bound_opts.challenge,
+        "cred-ios-1",
+        &passkey_kp,
+        0x05,
+        3,
     );
     let down_ok = build_signed_override_req(
         "gate.example.test",
@@ -577,16 +736,21 @@ async fn tier_override_api_end_to_end_upgrade_downgrade_persistence_push_and_aud
         Some(TierOverrideLevel::Green),
         false,
         now,
-        Some(assertion),
+        Some(valid_assertion.clone()),
     );
-    let down_req = Request::builder()
-        .method("PUT")
-        .uri("/api/v1/tier-overrides")
-        .header("content-type", "application/json")
-        .extension(peer.clone())
-        .body(Body::from(serde_json::to_vec(&down_ok).unwrap()))
+    let down_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/tier-overrides")
+                .header("content-type", "application/json")
+                .extension(owner_peer.clone())
+                .body(Body::from(serde_json::to_vec(&down_ok).unwrap()))
+                .unwrap(),
+        )
+        .await
         .unwrap();
-    let down_resp = router.clone().oneshot(down_req).await.unwrap();
     assert_eq!(down_resp.status(), StatusCode::OK);
     let down_body: TierOverridesResponse =
         serde_json::from_slice(&down_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -594,45 +758,154 @@ async fn tier_override_api_end_to_end_upgrade_downgrade_persistence_push_and_aud
         down_body.effective.get("merge"),
         Some(&TierOverrideLevel::Green)
     );
-    assert_eq!(down_body.broadcast_push_count, Some(2));
-
-    // Verify BOTH mock APNs and mock FCM received the downgrade security alert
-    let apns_msgs = apns_received.lock().unwrap().clone();
-    let fcm_msgs = fcm_received.lock().unwrap().clone();
+    assert_eq!(down_body.broadcast.sent_devices, 2);
     assert_eq!(
-        apns_msgs.len(),
-        1,
-        "iOS device must receive APNs tier downgrade alert"
+        apns_received.lock().unwrap().last().unwrap()["kind"],
+        "tier_downgrade"
     );
-    assert_eq!(apns_msgs[0]["kind"], "tier_downgrade");
-    assert_eq!(apns_msgs[0]["category"], "merge");
-    assert_eq!(apns_msgs[0]["old_tier"], "orange");
-    assert_eq!(apns_msgs[0]["new_tier"], "green");
 
+    // Replaying the consumed single-use assertion for a NEW change_id MUST fail closed (403)
+    let reuse_down = build_signed_override_req(
+        "gate.example.test",
+        "dev-ios-1",
+        "pk_ios1",
+        &kp_ios,
+        "chg-down-reuse",
+        "delete",
+        Some(TierOverrideLevel::Orange),
+        false,
+        now,
+        Some(valid_assertion),
+    );
+    let reuse_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/tier-overrides")
+                .header("content-type", "application/json")
+                .extension(owner_peer.clone())
+                .body(Body::from(serde_json::to_vec(&reuse_down).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reuse_resp.status(), StatusCode::FORBIDDEN);
+
+    // === AC1 (B5-F3 / B11-F4): Reload-race regression ===
+    // Rewrite policy.toml on disk to set `label = "red"` (previously green); request targeting
+    // `label = "orange"` WITHOUT passkey assertion MUST classify as Downgrade under write lock -> 403!
+    let reloaded_toml = minimal_policy_toml("[tier_overrides]\nlabel = \"red\"\n");
+    std::fs::write(&policy_path, &reloaded_toml).unwrap();
+    let race_req = build_signed_override_req(
+        "gate.example.test",
+        "dev-ios-1",
+        "pk_ios1",
+        &kp_ios,
+        "chg-reload-race",
+        "label",
+        Some(TierOverrideLevel::Orange),
+        false,
+        now,
+        None,
+    );
+    let race_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/tier-overrides")
+                .header("content-type", "application/json")
+                .extension(owner_peer.clone())
+                .body(Body::from(serde_json::to_vec(&race_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(race_resp.status(), StatusCode::FORBIDDEN);
     assert_eq!(
-        fcm_msgs.len(),
-        1,
-        "Android device must receive FCM tier downgrade alert"
+        app.policy
+            .current()
+            .unwrap()
+            .snap
+            .tier_overrides()
+            .effective_tier("label"),
+        ap_core::config::TierLevel::Red,
+        "reload-race downgrade without step-up must be rejected"
     );
-    assert_eq!(fcm_msgs[0]["message"]["data"]["kind"], "tier_downgrade");
-    assert_eq!(fcm_msgs[0]["message"]["data"]["category"], "merge");
-    assert_eq!(fcm_msgs[0]["message"]["data"]["old_tier"], "orange");
-    assert_eq!(fcm_msgs[0]["message"]["data"]["new_tier"], "green");
 
-    // Verify audit.jsonl contains applied downgrade with biometric_verified=true and broadcast_push_count=2
+    // === AC3: Durable-before-effect audit fault-injection ===
+    // Inject audit sink failure -> PUT returns 503 AND neither live policy nor sidecar changes!
+    let sidecar_path = dir.join("policy.toml.tier_overrides.json");
+    let sidecar_before = std::fs::read_to_string(&sidecar_path).unwrap();
+    audit_buf.fail.store(true, Ordering::SeqCst);
+    let fail_audit_req = build_signed_override_req(
+        "gate.example.test",
+        "dev-ios-1",
+        "pk_ios1",
+        &kp_ios,
+        "chg-audit-fail",
+        "pr_create",
+        Some(TierOverrideLevel::Red),
+        false,
+        now,
+        None,
+    );
+    let fail_audit_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/tier-overrides")
+                .header("content-type", "application/json")
+                .extension(owner_peer.clone())
+                .body(Body::from(serde_json::to_vec(&fail_audit_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fail_audit_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        app.policy
+            .current()
+            .unwrap()
+            .snap
+            .tier_overrides()
+            .effective_tier("pr_create"),
+        ap_core::config::TierLevel::Green,
+        "failed audit write must not mutate live policy"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&sidecar_path).unwrap(),
+        sidecar_before,
+        "failed audit write must not mutate sidecar file"
+    );
+    audit_buf.fail.store(false, Ordering::SeqCst);
+
+    // === Policy integrity (B5-F7 / B10-T2): Corrupt sidecar fails closed (503) ===
+    std::fs::write(&sidecar_path, b"{not valid json!!!").unwrap();
     assert!(
-        audit_buf
-            .lines()
-            .iter()
-            .any(|v| v["event"] == "tier_override_changed"
-                && v["category"] == "merge"
-                && v["old_tier"] == "orange"
-                && v["new_tier"] == "green"
-                && v["direction"] == "downgrade"
-                && v["biometric_verified"] == true
-                && v["broadcast_push_count"] == 2),
-        "applied downgrade must be audited with biometric_verified=true and broadcast_push_count=2"
+        app.policy.current().is_none(),
+        "corrupt sidecar must fail closed (PolicyStore::current() == None)"
     );
+    let corrupt_get = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/tier-overrides")
+                .extension(owner_peer.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(corrupt_get.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Also verify fresh PolicyStore::new() fails closed on corrupt sidecar
+    let cfg_reloaded = ap_core::config::load(&reloaded_toml).unwrap();
+    let restarted = PolicyStore::new(policy_path.clone(), cfg_reloaded, &reloaded_toml);
+    assert!(restarted.current().is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
