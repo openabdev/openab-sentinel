@@ -544,8 +544,8 @@ pub struct DirectBind {
     /// Optional allowlist of `(tag, node_id[, ip])` bindings for tagged tailnet nodes.
     /// Tags listed here must not overlap with `require_tags`, and are filtered out of inherited
     /// APNs `require_tags` by default. Bound is the default; an explicit `SENTINEL_APNS_REQUIRE_TAGS`
-    /// env override remains an operator escape hatch that leaves a loud startup/reload/per-admission
-    /// audit trail (`#290`).
+    /// env override of a bound tag remains an operator escape hatch that leaves a loud
+    /// startup/reload/per-admission audit trail (`#290`).
     #[serde(default)]
     pub require_tag_nodes: Vec<TagNodeBinding>,
     /// Optional exact `Host` authority expected on the direct-bind listener (e.g.
