@@ -1104,6 +1104,7 @@ fn lookup_static_collection(list: &[&'static str], segment: &str) -> Option<&'st
 /// collection (`[col]` or `[col, _]`), NEVER reading an object-name slot. For example:
 /// - `DELETE /repos/o/r/environments/secrets` (`["environments", "secrets"]`) -> `"environments"`
 /// - `DELETE /repos/o/r/environments/prod/secrets/MY_KEY` (`["environments", _, "secrets", _]`) -> `"secrets"`
+///
 /// Fails closed to `"resource"` for unrecognized structures.
 fn parse_repo_resource_type(rest: &[&str]) -> &'static str {
     let lower: Vec<String> = rest.iter().map(|s| s.to_ascii_lowercase()).collect();
