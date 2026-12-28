@@ -143,6 +143,21 @@ object ExpiryPolicy {
  *   undecided live WS events that arrived after the snapshot request began (B11 F1).
  */
 class LiveFeedState {
+    companion object {
+        /**
+         * Consecutive non-decreasing same-epoch authoritative WS snapshots with
+         * `snapshotSeq < lastSeenSeq` required during cold start (before the persisted
+         * cursor has ever been confirmed by the server in this session) to conclude that
+         * the on-disk persisted `lastSeenSeq` is corrupted above the server head and
+         * re-anchor to the authoritative WS snapshot (#466).
+         *
+         * Live-session anti-rollback is NEVER relaxed: once any server message confirms
+         * the session cursor (`hasUnconfirmedPersistedCursor == false`), same-epoch
+         * snapshot regressions are rejected indefinitely.
+         */
+        const val COLD_START_CORRUPT_CURSOR_RECOVERY_THRESHOLD: Int = 3
+    }
+
     private var activeEpoch: Long = 0L
     private var activeEndpoint: String? = null
     private val events = mutableListOf<GateEvent>()
@@ -157,6 +172,9 @@ class LiveFeedState {
     private var lastSeenSeq: Long = 0L
     private var syncCaughtUp: Boolean = false
     private var _needsColdStartSnapshot: Boolean = false
+    private var hasUnconfirmedPersistedCursor: Boolean = false
+    private var coldStartRegressionCount: Int = 0
+    private var lastColdStartRegressionSeq: Long? = null
     private val retiredEpochs = mutableSetOf<String>()
     private var _syncEpochGeneration: Long = 0L
     private val publishedCursor = AtomicReference(SyncCursorSnapshot())
@@ -174,6 +192,12 @@ class LiveFeedState {
 
     private fun publishCursorSnapshot() {
         publishedCursor.set(SyncCursorSnapshot(epoch = syncEpoch, lastSeenSeq = lastSeenSeq))
+    }
+
+    private fun markSessionCursorConfirmed() {
+        hasUnconfirmedPersistedCursor = false
+        coldStartRegressionCount = 0
+        lastColdStartRegressionSeq = null
     }
 
     fun isKnownExpired(eventId: String): Boolean =
@@ -244,12 +268,17 @@ class LiveFeedState {
         highestCursor = 0L
         lastKnownInstanceId = initialInstanceId?.trim()?.takeIf { it.isNotEmpty() }
         syncEpoch = initialSyncEpoch?.trim()?.takeIf { it.isNotEmpty() }
-        lastSeenSeq = initialLastSeenSeq.coerceAtLeast(0L)
+        // Parity with iOS LiveFeedState.reset (#466): a non-zero seq without a valid
+        // syncEpoch is meaningless and must be normalized to 0L.
+        lastSeenSeq = if (syncEpoch != null) initialLastSeenSeq.coerceAtLeast(0L) else 0L
         syncCaughtUp = false
         // Option A (#456): Cold start restoring a non-zero persisted cursor while the
         // in-memory pending deck is empty arms a forced initial Snapshot so still-pending
         // cards at seq <= lastSeenSeq are rehydrated without persisting card payloads.
         _needsColdStartSnapshot = (syncEpoch != null && lastSeenSeq > 0L)
+        hasUnconfirmedPersistedCursor = (syncEpoch != null && lastSeenSeq > 0L)
+        coldStartRegressionCount = 0
+        lastColdStartRegressionSeq = null
         retiredEpochs.clear()
         _syncEpochGeneration += 1L
         publishCursorSnapshot()
@@ -387,7 +416,13 @@ class LiveFeedState {
                 reason = "Sync snapshot missing epoch; forcing resync"
             )
         }
-        val normalizedSnapshotSeq = snapshotSeqRaw.coerceAtLeast(0L)
+        if (snapshotSeqRaw < 0L) {
+            return SyncTransitionOutcome.RequestResync(
+                forceSnapshot = true,
+                reason = "Sync snapshot has negative snapshot_seq=$snapshotSeqRaw; forcing resync"
+            )
+        }
+        val normalizedSnapshotSeq = snapshotSeqRaw
         // B11-F4 + B4 twin parity (#453): reject delayed REST snapshots from already-retired epochs
         // OR carrying an epoch transition raced against a newer committed epoch (e.g. A -> C via WS
         // while delayed REST carrying unseen epoch B arrives), while keeping authoritative WS
@@ -403,18 +438,44 @@ class LiveFeedState {
                 return SyncTransitionOutcome.Ignored
             }
         }
+        var coldStartRecoveryWarning: String? = null
         if (syncEpoch == snapshotEpoch) {
             if (isRestSnapshot) {
                 if (normalizedSnapshotSeq <= lastSeenSeq) {
                     return SyncTransitionOutcome.Ignored
                 }
             } else if (normalizedSnapshotSeq < lastSeenSeq) {
-                // B4-F1: Same-epoch WS snapshot regression must trigger forced-snapshot recovery
-                // (aligned with iOS #427/#453) instead of silently looping on stale Hello seq.
-                return SyncTransitionOutcome.RequestResync(
-                    forceSnapshot = true,
-                    reason = "snapshot_regression: same-epoch WS snapshot seq=$normalizedSnapshotSeq < lastSeenSeq=$lastSeenSeq"
-                )
+                // #466: If the cursor came only from local disk on cold start (never confirmed
+                // by any server message in this session) and the server delivers
+                // COLD_START_CORRUPT_CURSOR_RECOVERY_THRESHOLD consecutive non-decreasing
+                // authoritative WS snapshots in the same epoch with snapshotSeq < lastSeenSeq,
+                // re-anchor to the authoritative WS snapshot instead of looping forever.
+                // Live-session anti-rollback (hasUnconfirmedPersistedCursor == false) is NEVER
+                // relaxed and always returns RequestResync(forceSnapshot = true).
+                var recoveredFromCorruptPersistedCursor = false
+                if (hasUnconfirmedPersistedCursor) {
+                    val prevObserved = lastColdStartRegressionSeq
+                    if (prevObserved != null && normalizedSnapshotSeq < prevObserved) {
+                        // Server itself regressed/oscillated between retries: re-seed count = 1 from this new low.
+                        coldStartRegressionCount = 1
+                    } else {
+                        coldStartRegressionCount += 1
+                    }
+                    lastColdStartRegressionSeq = normalizedSnapshotSeq
+                    if (coldStartRegressionCount >= COLD_START_CORRUPT_CURSOR_RECOVERY_THRESHOLD) {
+                        recoveredFromCorruptPersistedCursor = true
+                        coldStartRecoveryWarning =
+                            "Recovered from corrupted persisted cursor in epoch=$snapshotEpoch (persisted=$lastSeenSeq -> snapshot=$normalizedSnapshotSeq)"
+                    }
+                }
+                if (!recoveredFromCorruptPersistedCursor) {
+                    // B4-F1: Same-epoch WS snapshot regression must trigger forced-snapshot recovery
+                    // (aligned with iOS #427/#453) instead of silently looping on stale Hello seq.
+                    return SyncTransitionOutcome.RequestResync(
+                        forceSnapshot = true,
+                        reason = "snapshot_regression: same-epoch WS snapshot seq=$normalizedSnapshotSeq < lastSeenSeq=$lastSeenSeq"
+                    )
+                }
             }
         }
         val previousSyncEpoch = syncEpoch
@@ -429,11 +490,14 @@ class LiveFeedState {
         if (previousSyncEpoch != snapshotEpoch) {
             _syncEpochGeneration += 1L
         }
-        val warning = if (pending.any { it.status == EventStatus.UNKNOWN }) {
+        val unknownWarning = if (pending.any { it.status == EventStatus.UNKNOWN }) {
             "Sync snapshot contained event(s) with unknown status; dropped fail-closed"
         } else {
             null
         }
+        val warning = listOfNotNull(coldStartRecoveryWarning, unknownWarning)
+            .takeIf { it.isNotEmpty() }
+            ?.joinToString("; ")
         val preservedLocalSimulated = events.filter { it.source == EventSource.LOCAL_SIMULATED }
         val replaced = LinkedHashMap<String, GateEvent>()
         var snapshotMaxCursor = 0L
@@ -457,6 +521,7 @@ class LiveFeedState {
         lastSeenSeq = normalizedSnapshotSeq
         syncCaughtUp = true
         _needsColdStartSnapshot = false
+        markSessionCursorConfirmed()
         publishCursorSnapshot()
         pruneRetainedExpired(nowEpochMs)
         return SyncTransitionOutcome.Applied(
@@ -471,8 +536,14 @@ class LiveFeedState {
         message: ServerSyncMessage.Event,
         nowEpochMs: Long
     ): SyncTransitionOutcome {
+        if (message.seq < 0L) {
+            return SyncTransitionOutcome.RequestResync(
+                forceSnapshot = true,
+                reason = "Sync event has negative seq=${message.seq}; forcing resync"
+            )
+        }
         val expectedEpoch = syncEpoch
-        if (expectedEpoch == null || message.epoch != expectedEpoch) {
+        if (expectedEpoch == null || message.epoch.trim() != expectedEpoch) {
             return SyncTransitionOutcome.RequestResync(
                 forceSnapshot = true,
                 reason = "Sync epoch mismatch (expected=${expectedEpoch ?: "none"}, got=${message.epoch}); forcing resync"
@@ -532,6 +603,7 @@ class LiveFeedState {
 
         lastSeenSeq = message.seq
         _needsColdStartSnapshot = false
+        markSessionCursorConfirmed()
         publishCursorSnapshot()
         pruneRetainedExpired(nowEpochMs)
         return SyncTransitionOutcome.Applied(
@@ -550,13 +622,19 @@ class LiveFeedState {
             forceSnapshot = true,
             reason = "ReplayComplete received before epoch established (got=${message.epoch}); forcing resync"
         )
-        if (message.epoch != expectedEpoch) {
+        if (message.latestSeq < 0L) {
+            return SyncTransitionOutcome.RequestResync(
+                forceSnapshot = true,
+                reason = "ReplayComplete has negative latest_seq=${message.latestSeq}; forcing resync"
+            )
+        }
+        if (message.epoch.trim() != expectedEpoch) {
             return SyncTransitionOutcome.RequestResync(
                 forceSnapshot = true,
                 reason = "ReplayComplete epoch mismatch (expected=$expectedEpoch, got=${message.epoch}); forcing resync"
             )
         }
-        val latestSeq = message.latestSeq.coerceAtLeast(0L)
+        val latestSeq = message.latestSeq
         // B11-3: Never silently fast-forward lastSeenSeq across missed events; force resync on gap.
         if (latestSeq > lastSeenSeq) {
             return SyncTransitionOutcome.RequestResync(
@@ -566,6 +644,9 @@ class LiveFeedState {
         }
         syncCaughtUp = true
         _needsColdStartSnapshot = false
+        if (latestSeq == lastSeenSeq) {
+            markSessionCursorConfirmed()
+        }
         publishCursorSnapshot()
         return SyncTransitionOutcome.Applied(
             persistCursor = SyncCursorSnapshot(epoch = expectedEpoch, lastSeenSeq = lastSeenSeq),

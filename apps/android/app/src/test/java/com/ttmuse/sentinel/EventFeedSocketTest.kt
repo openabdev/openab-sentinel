@@ -1526,4 +1526,68 @@ class EventFeedSocketTest {
 
         feed.shutdown()
     }
+
+    @Test
+    fun helloSendExceptionRetiresSocketNotifiesErrorAndRetriesHello() {
+        // #466 item 3: When webSocket.send(helloJson) throws a Throwable (catch (t: Throwable)
+        // path in EventFeedSocket), handleHelloSendFailure must forward that exact throwable,
+        // cancel the socket, advance generation, schedule reconnect, and retry the same Hello
+        // for both forced-snapshot and delta-Hello modes.
+        for (forceSnapshot in listOf(true, false)) {
+            val transport = ScriptedFeedTransport()
+            val scheduler = ManualScheduledExecutor()
+            val stateChanges = mutableListOf<Boolean>()
+            val transportErrors = mutableListOf<Throwable>()
+            val disconnectDetails = mutableListOf<String>()
+
+            val feed = EventFeedSocket(
+                feedTransport = transport,
+                baseUrl = "https://gate.example.com",
+                initialForceSnapshot = forceSnapshot,
+                helloProvider = { ClientSyncMessage.Hello(epoch = "ep-1", lastSeenSeq = 17L) },
+                onStateChange = { stateChanges.add(it) },
+                onTransportError = { transportErrors.add(it) },
+                onDisconnectDetail = { disconnectDetails.add(it) },
+                reconnectDelayMillis = { 1_000L },
+                scheduler = scheduler
+            )
+
+            feed.connect()
+            val (ws1, listener1) = transport.openedSockets[0]
+            val gen1 = feed.currentGeneration
+            val thrown = IllegalStateException("simulated webSocket.send failure (force=$forceSnapshot)")
+            ws1.onSend = { throw thrown }
+
+            listener1.onOpen(ws1, ok101Response())
+
+            assertEquals(1, ws1.sentTexts.size)
+            if (forceSnapshot) {
+                assertHelloFrame(ws1.sentTexts[0], null, 0L)
+            } else {
+                assertHelloFrame(ws1.sentTexts[0], "ep-1", 17L)
+            }
+            assertTrue(ws1.cancelled)
+            assertTrue(feed.currentGeneration > gen1)
+            assertEquals(listOf(false), stateChanges)
+            assertEquals(1, transportErrors.size)
+            assertEquals(thrown, transportErrors[0])
+            assertEquals(1, disconnectDetails.size)
+            assertEquals(1, scheduler.pendingCount())
+            assertEquals(1, feed.syncResyncAttempts)
+
+            // Scheduled retry opens ws2 and sends the expected Hello cleanly.
+            assertTrue(scheduler.runNext())
+            val (ws2, listener2) = transport.openedSockets[1]
+            listener2.onOpen(ws2, ok101Response())
+            assertEquals(1, ws2.sentTexts.size)
+            if (forceSnapshot) {
+                assertHelloFrame(ws2.sentTexts[0], null, 0L)
+            } else {
+                assertHelloFrame(ws2.sentTexts[0], "ep-1", 17L)
+            }
+            assertEquals(listOf(false, true), stateChanges)
+
+            feed.shutdown()
+        }
+    }
 }

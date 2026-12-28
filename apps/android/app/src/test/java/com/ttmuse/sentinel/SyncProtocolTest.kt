@@ -1403,7 +1403,21 @@ class SyncProtocolTest {
         // the circuit breaker to low-frequency retry instead of looping synchronously at 0ms.
         val state = LiveFeedState()
         val endpoint = "https://gate.example.com"
-        val sessionEpoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 25L)
+        val sessionEpoch = state.resetFor(endpoint)
+        assertTrue(
+            state.applySyncMessage(
+                endpoint = endpoint,
+                epoch = sessionEpoch,
+                isDemoMode = false,
+                message = ServerSyncMessage.Snapshot(
+                    epoch = "ep-1",
+                    snapshotSeq = 25L,
+                    oldestRetainedSeq = 1L,
+                    reason = SnapshotReason.INITIAL,
+                    pending = emptyList()
+                )
+            ) is SyncTransitionOutcome.Applied
+        )
         val transport = SyncScriptedTransport()
         val scheduler = SyncManualScheduler()
         var exhaustedCount = 0
@@ -1852,11 +1866,15 @@ class SyncProtocolTest {
         state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 0L)
         assertFalse(state.needsColdStartSnapshot)
 
-        // Missing or blank epoch even with seq>0 -> disarmed.
+        // Missing or blank epoch even with seq>0 -> disarmed AND lastSeenSeq normalized to 0L (iOS parity #466).
         state.resetFor(endpoint, initialSyncEpoch = null, initialLastSeenSeq = 12L)
         assertFalse(state.needsColdStartSnapshot)
+        assertEquals(0L, state.currentLastSeenSeq)
+        assertEquals(SyncCursorSnapshot(null, 0L), state.syncCursorSnapshot)
         state.resetFor(endpoint, initialSyncEpoch = "   ", initialLastSeenSeq = 12L)
         assertFalse(state.needsColdStartSnapshot)
+        assertEquals(0L, state.currentLastSeenSeq)
+        assertEquals(SyncCursorSnapshot(null, 0L), state.syncCursorSnapshot)
 
         // Persisted non-empty epoch with seq>0 -> armed.
         state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 12L)
@@ -2160,5 +2178,475 @@ class SyncProtocolTest {
         listener.onOpen(ws, ok101())
         assertHelloFrame(ws.sentMessages[0], "ep-1", 20L)
         socket.shutdown()
+    }
+
+    @Test
+    fun resetForNormalizesNullOrBlankEpochAndClampsNegativeLastSeenSeq() {
+        // #466 items 2 & 3: Negative initialLastSeenSeq must clamp to 0L (both with and without
+        // a valid syncEpoch), and null/blank syncEpoch must always normalize lastSeenSeq to 0L
+        // for parity with iOS LiveFeedState.reset.
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+
+        state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = -5L)
+        assertEquals("ep-1", state.currentSyncEpoch)
+        assertEquals(0L, state.currentLastSeenSeq)
+        assertEquals(SyncCursorSnapshot("ep-1", 0L), state.syncCursorSnapshot)
+        assertFalse(state.needsColdStartSnapshot)
+
+        state.resetFor(endpoint, initialSyncEpoch = null, initialLastSeenSeq = -10L)
+        assertEquals(null, state.currentSyncEpoch)
+        assertEquals(0L, state.currentLastSeenSeq)
+        assertEquals(SyncCursorSnapshot(null, 0L), state.syncCursorSnapshot)
+        assertFalse(state.needsColdStartSnapshot)
+
+        state.resetFor(endpoint, initialSyncEpoch = "   ", initialLastSeenSeq = 99L)
+        assertEquals(null, state.currentSyncEpoch)
+        assertEquals(0L, state.currentLastSeenSeq)
+        assertEquals(SyncCursorSnapshot(null, 0L), state.syncCursorSnapshot)
+        assertFalse(state.needsColdStartSnapshot)
+    }
+
+    @Test
+    fun coldStartCorruptedPersistedCursorRecoversAfterConsecutiveAuthoritativeWsSnapshots() {
+        // #466 item 1: When cold-starting with a corrupted persisted lastSeenSeq above the
+        // server's snapshotSeq in the same epoch, the first (threshold - 1) WS snapshots
+        // still request resync, and the threshold-th consecutive non-decreasing authoritative
+        // WS snapshot re-anchors the cursor. Once confirmed, live-session anti-rollback is
+        // strictly enforced indefinitely.
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val epoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 100L)
+        assertTrue(state.needsColdStartSnapshot)
+
+        // Attempt 1 (seq=40 < 100): rejected -> RequestResync(forceSnapshot = true).
+        val r1 = state.applySyncMessage(
+            endpoint, epoch, false,
+            ServerSyncMessage.Snapshot("ep-1", 40L, 1L, SnapshotReason.INITIAL, listOf(makeEvent("evt_40", 40L)))
+        )
+        assertTrue(r1 is SyncTransitionOutcome.RequestResync)
+        assertTrue((r1 as SyncTransitionOutcome.RequestResync).forceSnapshot)
+        assertEquals(100L, state.currentLastSeenSeq)
+        assertTrue(state.needsColdStartSnapshot)
+
+        // Attempt 2 (seq=40 < 100): still rejected (transient stale replica cannot rewind).
+        val r2 = state.applySyncMessage(
+            endpoint, epoch, false,
+            ServerSyncMessage.Snapshot("ep-1", 40L, 1L, SnapshotReason.INITIAL, listOf(makeEvent("evt_40", 40L)))
+        )
+        assertTrue(r2 is SyncTransitionOutcome.RequestResync)
+        assertEquals(100L, state.currentLastSeenSeq)
+        assertTrue(state.needsColdStartSnapshot)
+
+        // Attempt 3 (seq=42 >= 40, still < 100): threshold reached -> recovers & re-anchors!
+        val r3 = state.applySyncMessage(
+            endpoint, epoch, false,
+            ServerSyncMessage.Snapshot("ep-1", 42L, 1L, SnapshotReason.INITIAL, listOf(makeEvent("evt_42", 42L)))
+        )
+        assertTrue(r3 is SyncTransitionOutcome.Applied)
+        val applied = r3 as SyncTransitionOutcome.Applied
+        assertEquals(SyncCursorSnapshot("ep-1", 42L), applied.persistCursor)
+        assertEquals(42L, applied.ackSeq)
+        assertTrue(applied.deckReplaced)
+        assertTrue(applied.warning?.contains("Recovered from corrupted persisted cursor") == true)
+        assertEquals(42L, state.currentLastSeenSeq)
+        assertEquals(SyncCursorSnapshot("ep-1", 42L), state.syncCursorSnapshot)
+        assertEquals(listOf("evt_42"), state.currentEvents.map { it.id })
+        assertFalse(state.needsColdStartSnapshot)
+
+        // Post-recovery live-session anti-rollback: even 5 consecutive regressed snapshots
+        // (seq=30 < 42) MUST be rejected indefinitely without rewinding.
+        repeat(5) {
+            val reg = state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Snapshot("ep-1", 30L, 1L, SnapshotReason.REQUESTED, emptyList())
+            )
+            assertTrue(reg is SyncTransitionOutcome.RequestResync)
+            assertTrue((reg as SyncTransitionOutcome.RequestResync).forceSnapshot)
+            assertEquals(42L, state.currentLastSeenSeq)
+            assertEquals(listOf("evt_42"), state.currentEvents.map { it.id })
+        }
+    }
+
+    @Test
+    fun coldStartCorruptedPersistedCursorOscillatingSnapshotsAndStaleRestNeverRecover() {
+        // #466 item 1: Oscillating/decreasing WS snapshots (40 -> 30 -> 40 -> 30) must re-seed
+        // the consecutive counter to 1 on each new low and NEVER trigger recovery; stale REST
+        // snapshots must remain Ignored and never contribute to cold-start recovery.
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val epoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 100L)
+
+        // Stale REST snapshots are strictly Ignored and do not advance cold-start recovery count.
+        repeat(5) {
+            val restOutcome = state.applyRestSnapshot(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                syncEpoch = "ep-1",
+                syncSeq = 40L,
+                pending = listOf(makeEvent("evt_rest", 40L))
+            )
+            assertEquals(SyncTransitionOutcome.Ignored, restOutcome)
+            assertEquals(100L, state.currentLastSeenSeq)
+            assertTrue(state.needsColdStartSnapshot)
+        }
+
+        // Oscillating WS snapshots: 40 (count=1), 30 (resets to 1), 40 (count=2), 30 (resets to 1).
+        for (seq in listOf(40L, 30L, 40L, 30L)) {
+            val outcome = state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Snapshot("ep-1", seq, 1L, SnapshotReason.INITIAL, emptyList())
+            )
+            assertTrue(outcome is SyncTransitionOutcome.RequestResync)
+            assertEquals(100L, state.currentLastSeenSeq)
+        }
+    }
+
+    @Test
+    fun coldStartCorruptedPersistedCursorCoordinatorRecoversBeforeCircuitBreaker() {
+        // #466 item 1 end-to-end: Cold-start coordinator with corrupted persisted seq=100
+        // against a healthy server at seq=12 recovers on the 3rd forced-snapshot handshake
+        // (1s + 2s backoff) without tripping the circuit breaker, then sends warm delta Hello.
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 100L)
+        val transport = SyncScriptedTransport()
+        val scheduler = SyncManualScheduler()
+        var exhaustedCount = 0
+
+        val socket = wireCoordinator(
+            state = state,
+            endpoint = endpoint,
+            sessionEpoch = sessionEpoch,
+            transport = transport,
+            scheduler = scheduler,
+            initialForceSnapshot = state.needsColdStartSnapshot && state.currentEvents.isEmpty(),
+            reconnectDelayMillis = EventFeedSocket::defaultReconnectDelayMillis,
+            maxSyncResyncAttempts = 5,
+            lowFrequencyRetryDelayMillis = 45_000L,
+            onReconnectExhausted = { exhaustedCount += 1 }
+        )
+
+        socket.connect()
+        // Attempts 0 and 1: forced Hello(null, 0) -> Snapshot(ep-1, 12) -> RequestResync (1s, 2s).
+        for (i in 0 until 2) {
+            val (ws, listener) = transport.sockets[i]
+            listener.onOpen(ws, ok101())
+            assertHelloFrame(ws.sentMessages[0], null, 0L)
+            listener.onMessage(ws, snapshotFrame("ep-1", 12L, pendingJson = listOf(eventJsonObj("evt_12", 12L))))
+            assertEquals(i + 1, socket.syncResyncAttempts)
+            assertTrue(scheduler.runNext())
+        }
+
+        // Attempt 2 (3rd consecutive consistent snapshot): recovers, re-anchors to 12, resets backoff.
+        val (ws3, listener3) = transport.sockets[2]
+        listener3.onOpen(ws3, ok101())
+        assertHelloFrame(ws3.sentMessages[0], null, 0L)
+        listener3.onMessage(ws3, snapshotFrame("ep-1", 12L, pendingJson = listOf(eventJsonObj("evt_12", 12L))))
+        assertEquals(0, exhaustedCount)
+        assertEquals(0, socket.syncResyncAttempts)
+        assertEquals(listOf(1_000L, 2_000L), scheduler.scheduledDelaysMs)
+        assertEquals(SyncCursorSnapshot("ep-1", 12L), state.syncCursorSnapshot)
+        assertEquals(listOf("evt_12"), state.currentEvents.map { it.id })
+        assertFalse(state.needsColdStartSnapshot)
+
+        // Subsequent warm reconnect uses normal delta Hello("ep-1", 12).
+        listener3.onClosed(ws3, 1001, "idle")
+        assertTrue(scheduler.runNext())
+        val (ws4, listener4) = transport.sockets[3]
+        listener4.onOpen(ws4, ok101())
+        assertHelloFrame(ws4.sentMessages[0], "ep-1", 12L)
+
+        socket.shutdown()
+    }
+
+    @Test
+    fun malformedNegativeSeqAndBlankEpochFramesFailClosedWithoutDrivingRecovery() {
+        // #468 R2 Finding 1 (B11 F1): Wire decode (ServerSyncMessage.fromJson) MUST reject
+        // negative seq fields and blank/whitespace epochs on all sync frame types, and
+        // LiveFeedState ingress MUST fail-closed on malformed frames without advancing the
+        // cold-start recovery counter or confirming session state.
+        val malformedPayloads = listOf(
+            // Negative sequence fields
+            "{\"type\":\"snapshot\",\"epoch\":\"ep-1\",\"snapshot_seq\":-1,\"oldest_retained_seq\":0,\"reason\":\"initial\",\"pending\":[]}",
+            "{\"type\":\"snapshot\",\"epoch\":\"ep-1\",\"snapshot_seq\":0,\"oldest_retained_seq\":-1,\"reason\":\"initial\",\"pending\":[]}",
+            "{\"type\":\"event\",\"epoch\":\"ep-1\",\"seq\":-1,\"event_id\":\"evt_1\",\"kind\":\"created\",\"payload\":${eventJsonObj("evt_1", 1L)}}",
+            "{\"type\":\"replay_complete\",\"epoch\":\"ep-1\",\"latest_seq\":-1}",
+            "{\"type\":\"gap\",\"epoch\":\"ep-1\",\"expected_seq\":-1,\"received_seq\":1}",
+            "{\"type\":\"gap\",\"epoch\":\"ep-1\",\"expected_seq\":1,\"received_seq\":-1}",
+            // Blank / whitespace epochs
+            "{\"type\":\"snapshot\",\"epoch\":\"   \",\"snapshot_seq\":10,\"oldest_retained_seq\":0,\"reason\":\"initial\",\"pending\":[]}",
+            "{\"type\":\"event\",\"epoch\":\"\",\"seq\":1,\"event_id\":\"evt_1\",\"kind\":\"created\",\"payload\":${eventJsonObj("evt_1", 1L)}}",
+            "{\"type\":\"replay_complete\",\"epoch\":\"  \\t \",\"latest_seq\":10}",
+            "{\"type\":\"gap\",\"epoch\":\"   \",\"expected_seq\":1,\"received_seq\":2}"
+        )
+        for (raw in malformedPayloads) {
+            var threw = false
+            try {
+                ServerSyncMessage.fromJson(JSONObject(raw))
+            } catch (_: IllegalArgumentException) {
+                threw = true
+            }
+            assertTrue("Expected IllegalArgumentException for malformed frame: $raw", threw)
+        }
+
+        // Direct LiveFeedState ingress: 5 negative-seq snapshots MUST NOT re-anchor 100 -> 0.
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val epoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 100L)
+        repeat(5) {
+            val out = state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Snapshot("ep-1", -1L, 0L, SnapshotReason.INITIAL, emptyList())
+            )
+            assertTrue(out is SyncTransitionOutcome.RequestResync)
+            assertTrue((out as SyncTransitionOutcome.RequestResync).forceSnapshot)
+            assertEquals("ep-1", state.currentSyncEpoch)
+            assertEquals(100L, state.currentLastSeenSeq)
+            assertTrue(state.needsColdStartSnapshot)
+        }
+
+        // Direct LiveFeedState ingress: blank/whitespace epoch MUST NOT transition epoch or confirm state.
+        repeat(5) {
+            val out = state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Snapshot("   ", 40L, 0L, SnapshotReason.INITIAL, emptyList())
+            )
+            assertTrue(out is SyncTransitionOutcome.RequestResync)
+            assertTrue((out as SyncTransitionOutcome.RequestResync).forceSnapshot)
+            assertEquals("ep-1", state.currentSyncEpoch)
+            assertEquals(100L, state.currentLastSeenSeq)
+            assertTrue(state.needsColdStartSnapshot)
+        }
+
+        // Malformed frames interleaved after 2 valid regressed snapshots MUST NOT trigger recovery,
+        // while the 3rd valid regressed snapshot still recovers cleanly.
+        assertTrue(
+            state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Snapshot("ep-1", 40L, 1L, SnapshotReason.INITIAL, emptyList())
+            ) is SyncTransitionOutcome.RequestResync
+        )
+        assertTrue(
+            state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Snapshot("ep-1", 40L, 1L, SnapshotReason.INITIAL, emptyList())
+            ) is SyncTransitionOutcome.RequestResync
+        )
+        assertTrue(
+            state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Snapshot("ep-1", -1L, 0L, SnapshotReason.INITIAL, emptyList())
+            ) is SyncTransitionOutcome.RequestResync
+        )
+        assertTrue(
+            state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Snapshot("   ", 40L, 0L, SnapshotReason.INITIAL, emptyList())
+            ) is SyncTransitionOutcome.RequestResync
+        )
+        assertEquals(100L, state.currentLastSeenSeq)
+        val recovered = state.applySyncMessage(
+            endpoint, epoch, false,
+            ServerSyncMessage.Snapshot("ep-1", 40L, 1L, SnapshotReason.INITIAL, listOf(makeEvent("evt_40", 40L)))
+        )
+        assertTrue(recovered is SyncTransitionOutcome.Applied)
+        assertEquals(40L, state.currentLastSeenSeq)
+    }
+
+    @Test
+    fun coldStartPartialRecoveryCountClearedOnEpochSwitchAndRetiredEpochRollback() {
+        // #468 R2 Finding 1 (B11 F1 + B4 residual lock): Partial recovery count (2) in ep-1
+        // followed by an epoch switch to ep-2 clears unconfirmed state & counter permanently;
+        // neither ep-2 nor a subsequent WS rollback to ep-1 can re-enter the cold-start branch.
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val epoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 100L)
+
+        repeat(2) {
+            assertTrue(
+                state.applySyncMessage(
+                    endpoint, epoch, false,
+                    ServerSyncMessage.Snapshot("ep-1", 40L, 1L, SnapshotReason.INITIAL, emptyList())
+                ) is SyncTransitionOutcome.RequestResync
+            )
+        }
+        assertEquals(100L, state.currentLastSeenSeq)
+
+        // Epoch switch to ep-2 applies immediately and confirms the session cursor.
+        val switched = state.applySyncMessage(
+            endpoint, epoch, false,
+            ServerSyncMessage.Snapshot("ep-2", 5L, 1L, SnapshotReason.EPOCH_MISMATCH, emptyList())
+        )
+        assertTrue(switched is SyncTransitionOutcome.Applied)
+        assertEquals("ep-2", state.currentSyncEpoch)
+        assertEquals(5L, state.currentLastSeenSeq)
+        assertFalse(state.needsColdStartSnapshot)
+
+        // Regressions in ep-2 are rejected indefinitely (no carry-over from partial ep-1 count).
+        repeat(5) {
+            assertTrue(
+                state.applySyncMessage(
+                    endpoint, epoch, false,
+                    ServerSyncMessage.Snapshot("ep-2", 2L, 1L, SnapshotReason.REQUESTED, emptyList())
+                ) is SyncTransitionOutcome.RequestResync
+            )
+            assertEquals(5L, state.currentLastSeenSeq)
+        }
+
+        // Even if server rolls back to ep-1 via WS Snapshot, regressions in ep-1 remain rejected indefinitely.
+        val rolledBackToEp1 = state.applySyncMessage(
+            endpoint, epoch, false,
+            ServerSyncMessage.Snapshot("ep-1", 10L, 1L, SnapshotReason.EPOCH_MISMATCH, emptyList())
+        )
+        assertTrue(rolledBackToEp1 is SyncTransitionOutcome.Applied)
+        assertEquals("ep-1", state.currentSyncEpoch)
+        assertEquals(10L, state.currentLastSeenSeq)
+        repeat(5) {
+            assertTrue(
+                state.applySyncMessage(
+                    endpoint, epoch, false,
+                    ServerSyncMessage.Snapshot("ep-1", 4L, 1L, SnapshotReason.REQUESTED, emptyList())
+                ) is SyncTransitionOutcome.RequestResync
+            )
+            assertEquals(10L, state.currentLastSeenSeq)
+        }
+    }
+
+    @Test
+    fun coldStartOscillationReseedAndInterleavedStaleRestSequenceSemantics() {
+        // #468 R2 Finding 2 (B5 F1): Verify exact new-low re-seed semantics:
+        // (a) 40 -> 40 -> 30 re-seeds count = 1 on 30 without recovering;
+        // (b) 40 -> 30 -> 40 -> 50 recovers on the exact 4th sample (50);
+        // (c) stale REST snapshots interleaved between WS regressions do not disturb WS count.
+        val endpoint = "https://gate.example.com"
+
+        // (a) 40 -> 40 -> 30 must NOT recover on 30.
+        run {
+            val state = LiveFeedState()
+            val epoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 100L)
+            for (seq in listOf(40L, 40L, 30L)) {
+                val out = state.applySyncMessage(
+                    endpoint, epoch, false,
+                    ServerSyncMessage.Snapshot("ep-1", seq, 1L, SnapshotReason.INITIAL, emptyList())
+                )
+                assertTrue("Expected RequestResync for seq=$seq", out is SyncTransitionOutcome.RequestResync)
+                assertEquals(100L, state.currentLastSeenSeq)
+            }
+        }
+
+        // (b) 40 -> 30 -> 40 -> 50: recovers on exact 4th sample (50).
+        run {
+            val state = LiveFeedState()
+            val epoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 100L)
+            for (seq in listOf(40L, 30L, 40L)) {
+                val out = state.applySyncMessage(
+                    endpoint, epoch, false,
+                    ServerSyncMessage.Snapshot("ep-1", seq, 1L, SnapshotReason.INITIAL, emptyList())
+                )
+                assertTrue("Expected RequestResync before threshold for seq=$seq", out is SyncTransitionOutcome.RequestResync)
+                assertEquals(100L, state.currentLastSeenSeq)
+            }
+            val recovered = state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Snapshot("ep-1", 50L, 1L, SnapshotReason.INITIAL, listOf(makeEvent("evt_50", 50L)))
+            )
+            assertTrue(recovered is SyncTransitionOutcome.Applied)
+            assertEquals(50L, state.currentLastSeenSeq)
+            assertEquals(listOf("evt_50"), state.currentEvents.map { it.id })
+        }
+
+        // (c) Stale REST interleaved between WS regressions does not disturb WS count.
+        run {
+            val state = LiveFeedState()
+            val epoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 100L)
+            assertTrue(
+                state.applySyncMessage(
+                    endpoint, epoch, false,
+                    ServerSyncMessage.Snapshot("ep-1", 40L, 1L, SnapshotReason.INITIAL, emptyList())
+                ) is SyncTransitionOutcome.RequestResync
+            )
+            assertEquals(
+                SyncTransitionOutcome.Ignored,
+                state.applyRestSnapshot(endpoint, epoch, false, "ep-1", 40L, emptyList())
+            )
+            assertTrue(
+                state.applySyncMessage(
+                    endpoint, epoch, false,
+                    ServerSyncMessage.Snapshot("ep-1", 40L, 1L, SnapshotReason.INITIAL, emptyList())
+                ) is SyncTransitionOutcome.RequestResync
+            )
+            assertEquals(
+                SyncTransitionOutcome.Ignored,
+                state.applyRestSnapshot(endpoint, epoch, false, "ep-1", 30L, emptyList())
+            )
+            val recovered = state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Snapshot("ep-1", 40L, 1L, SnapshotReason.INITIAL, listOf(makeEvent("evt_40", 40L)))
+            )
+            assertTrue(recovered is SyncTransitionOutcome.Applied)
+            assertEquals(40L, state.currentLastSeenSeq)
+        }
+    }
+
+    @Test
+    fun replayCompleteBoundaryLatestSeqLessThanVsEqualLastSeenSeq() {
+        // #468 R2 Finding 3 (B5 F2):
+        // - ReplayComplete(latestSeq < lastSeenSeq) keeps cursor unconfirmed (cold-start recovery remains available).
+        // - ReplayComplete(latestSeq == lastSeenSeq) confirms session cursor (locks live-session anti-rollback).
+        val endpoint = "https://gate.example.com"
+
+        // Case 1: latestSeq < lastSeenSeq -> cursor stays unconfirmed.
+        run {
+            val state = LiveFeedState()
+            val epoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 100L)
+            val rc = state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.ReplayComplete(epoch = "ep-1", latestSeq = 42L)
+            )
+            assertTrue(rc is SyncTransitionOutcome.Applied)
+            assertFalse(state.needsColdStartSnapshot)
+            assertEquals(100L, state.currentLastSeenSeq)
+
+            // 3 consecutive authoritative WS snapshots at 42 still recover because cursor was unconfirmed.
+            repeat(2) {
+                assertTrue(
+                    state.applySyncMessage(
+                        endpoint, epoch, false,
+                        ServerSyncMessage.Snapshot("ep-1", 42L, 1L, SnapshotReason.REQUESTED, emptyList())
+                    ) is SyncTransitionOutcome.RequestResync
+                )
+            }
+            val recovered = state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Snapshot("ep-1", 42L, 1L, SnapshotReason.REQUESTED, listOf(makeEvent("evt_42", 42L)))
+            )
+            assertTrue(recovered is SyncTransitionOutcome.Applied)
+            assertEquals(42L, state.currentLastSeenSeq)
+        }
+
+        // Case 2: latestSeq == lastSeenSeq -> cursor is confirmed; regressions rejected indefinitely.
+        run {
+            val state = LiveFeedState()
+            val epoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 100L)
+            val rc = state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.ReplayComplete(epoch = "ep-1", latestSeq = 100L)
+            )
+            assertTrue(rc is SyncTransitionOutcome.Applied)
+            assertFalse(state.needsColdStartSnapshot)
+            assertEquals(100L, state.currentLastSeenSeq)
+
+            repeat(5) {
+                assertTrue(
+                    state.applySyncMessage(
+                        endpoint, epoch, false,
+                        ServerSyncMessage.Snapshot("ep-1", 42L, 1L, SnapshotReason.REQUESTED, emptyList())
+                    ) is SyncTransitionOutcome.RequestResync
+                )
+                assertEquals(100L, state.currentLastSeenSeq)
+            }
+        }
     }
 }
