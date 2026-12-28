@@ -1455,3 +1455,195 @@ fn unscoped_publish_with_multiple_identities_does_not_leak_push_wakeups() {
     assert_eq!(scoped.should_send_fcm.get("dev-alice"), Some(&true));
     assert!(!scoped.should_send_fcm.contains_key("dev-bob"));
 }
+
+#[test]
+fn max_legal_snapshot_compacts_under_server_wire_cap_preserving_decision_critical_fields() {
+    use sentinel_gate_core::{
+        serialize_bounded_sync_message, DecodedPayload, PayloadField, SyncSnapshot,
+        MAX_SYNC_SNAPSHOT_FRAME_BYTES, SNAPSHOT_COMPACTION_TRUNCATION_SUFFIX,
+    };
+
+    const MAX_LEGAL_PENDING_CARDS: usize = 1_024;
+    // Near-512 KiB detail payload per card (~256 KiB body -> ~262 MiB uncompacted snapshot across 1,024 cards).
+    let huge_body = "A".repeat(256 * 1024);
+    let now = OffsetDateTime::now_utc();
+    let expiry = sentinel_gate_core::format_rfc3339(now + Duration::minutes(5));
+
+    let pending: Vec<GateEvent> = (0..MAX_LEGAL_PENDING_CARDS)
+        .map(|i| GateEvent {
+            id: format!("evt-max-{i:04}"),
+            cursor: (i as u64) + 1,
+            caller: format!("agent-{i}@example.ts.net"),
+            target: format!("openabdev/openab-sentinel#{}", 1000 + i),
+            action: "POST /repos/openabdev/openab-sentinel/issues".to_string(),
+            title: format!("Open issue #{i} on openab-sentinel"),
+            payload_ref: format!("sha256:ref-{i:04}"),
+            reason: format!("Automated security remediation #{i}"),
+            risk: if i % 3 == 0 {
+                RiskLevel::Red
+            } else if i % 2 == 0 {
+                RiskLevel::Orange
+            } else {
+                RiskLevel::None
+            },
+            scan: ScanSummary::default(),
+            expiry: expiry.clone(),
+            status: EventStatus::Pending,
+            resolved_decision: None,
+            resolved_decision_id: None,
+            resolved_at: None,
+            visibility: Some("private".to_string()),
+            raw_action: Some("POST /repos/openabdev/openab-sentinel/issues".to_string()),
+            github_login: Some("chaodu-agent".to_string()),
+            payload: Some(DecodedPayload {
+                kind: "issue_create".to_string(),
+                preview: Some(format!("Issue preview #{i}")),
+                fields: vec![PayloadField {
+                    label: "Body".to_string(),
+                    value: huge_body.clone(),
+                }],
+                truncated: false,
+            }),
+            autopilot_deadline_at: None,
+        })
+        .collect();
+
+    let snapshot = SyncSnapshot {
+        epoch: "ep-max-legal".to_string(),
+        snapshot_seq: MAX_LEGAL_PENDING_CARDS as u64,
+        oldest_retained_seq: 1,
+        reason: SnapshotReason::Initial,
+        pending: pending.clone(),
+    };
+
+    let json = serialize_bounded_sync_message(ServerSyncMessage::Snapshot(snapshot))
+        .expect("bounded snapshot serialization must succeed");
+
+    // 1. Wire size MUST stay strictly <= MAX_SYNC_SNAPSHOT_FRAME_BYTES (4 MiB), well under 8 MiB client cap.
+    assert!(
+        json.len() <= MAX_SYNC_SNAPSHOT_FRAME_BYTES,
+        "serialized snapshot {} bytes exceeded MAX_SYNC_SNAPSHOT_FRAME_BYTES ({})",
+        json.len(),
+        MAX_SYNC_SNAPSHOT_FRAME_BYTES
+    );
+
+    // Deserialize back and verify all 1,024 cards and every decision-critical field are intact.
+    let decoded: ServerSyncMessage<GateEvent> = serde_json::from_str(&json)
+        .expect("compacted snapshot must be valid ServerSyncMessage JSON");
+    let decoded_snapshot = match decoded {
+        ServerSyncMessage::Snapshot(s) => s,
+        other => panic!("expected Snapshot, got {other:?}"),
+    };
+    assert_eq!(decoded_snapshot.epoch, "ep-max-legal");
+    assert_eq!(
+        decoded_snapshot.snapshot_seq,
+        MAX_LEGAL_PENDING_CARDS as u64
+    );
+    assert_eq!(decoded_snapshot.pending.len(), MAX_LEGAL_PENDING_CARDS);
+
+    for (orig, got) in pending.iter().zip(decoded_snapshot.pending.iter()) {
+        // 2. Every decision-critical field must be 100% intact and untruncated.
+        assert_eq!(got.id, orig.id);
+        assert_eq!(got.cursor, orig.cursor);
+        assert_eq!(got.caller, orig.caller);
+        assert_eq!(got.target, orig.target);
+        assert_eq!(got.action, orig.action);
+        assert_eq!(got.title, orig.title);
+        assert_eq!(got.payload_ref, orig.payload_ref);
+        assert_eq!(got.reason, orig.reason);
+        assert_eq!(got.risk, orig.risk);
+        assert_eq!(got.scan, orig.scan);
+        assert_eq!(got.expiry, orig.expiry);
+        assert_eq!(got.status, orig.status);
+        assert_eq!(got.visibility, orig.visibility);
+        assert_eq!(got.raw_action, orig.raw_action);
+        assert_eq!(got.github_login, orig.github_login);
+        assert_eq!(got.autopilot_deadline_at, orig.autopilot_deadline_at);
+
+        // 3. Compacted cards MUST carry explicit truncation indicator.
+        let payload = got
+            .payload
+            .as_ref()
+            .expect("payload stub must remain present");
+        assert!(
+            payload.truncated,
+            "compacted card {} must have payload.truncated == true",
+            got.id
+        );
+        if let Some(first_field) = payload.fields.first() {
+            assert!(
+                first_field
+                    .value
+                    .ends_with(SNAPSHOT_COMPACTION_TRUNCATION_SUFFIX),
+                "truncated field value should end with compaction suffix"
+            );
+        }
+    }
+}
+
+#[test]
+fn normal_sized_snapshot_is_not_truncated_by_wire_cap() {
+    use sentinel_gate_core::{
+        serialize_bounded_sync_message, DecodedPayload, PayloadField, SyncSnapshot,
+        MAX_SYNC_SNAPSHOT_FRAME_BYTES,
+    };
+
+    let now = OffsetDateTime::now_utc();
+    let expiry = sentinel_gate_core::format_rfc3339(now + Duration::minutes(5));
+    let evt = GateEvent {
+        id: "evt-normal-1".to_string(),
+        cursor: 1,
+        caller: "agent@example.ts.net".to_string(),
+        target: "openabdev/openab-sentinel#457".to_string(),
+        action: "POST /repos/openabdev/openab-sentinel/issues/457/comments".to_string(),
+        title: "Comment on PR #457".to_string(),
+        payload_ref: "sha256:normal-1".to_string(),
+        reason: "Routine status update".to_string(),
+        risk: RiskLevel::None,
+        scan: ScanSummary::default(),
+        expiry,
+        status: EventStatus::Pending,
+        resolved_decision: None,
+        resolved_decision_id: None,
+        resolved_at: None,
+        visibility: Some("private".to_string()),
+        raw_action: Some("POST /repos/openabdev/openab-sentinel/issues/457/comments".to_string()),
+        github_login: Some("chaodu-agent".to_string()),
+        payload: Some(DecodedPayload {
+            kind: "comment".to_string(),
+            preview: Some("LGTM".to_string()),
+            fields: vec![PayloadField {
+                label: "Comment".to_string(),
+                value: "Looks good to merge once CI is green.".to_string(),
+            }],
+            truncated: false,
+        }),
+        autopilot_deadline_at: None,
+    };
+
+    let snapshot = SyncSnapshot {
+        epoch: "ep-normal".to_string(),
+        snapshot_seq: 1,
+        oldest_retained_seq: 1,
+        reason: SnapshotReason::Initial,
+        pending: vec![evt.clone()],
+    };
+
+    let json = serialize_bounded_sync_message(ServerSyncMessage::Snapshot(snapshot))
+        .expect("normal snapshot serialization must succeed");
+    assert!(json.len() <= MAX_SYNC_SNAPSHOT_FRAME_BYTES);
+
+    let decoded: ServerSyncMessage<GateEvent> = serde_json::from_str(&json).unwrap();
+    let decoded_snapshot = match decoded {
+        ServerSyncMessage::Snapshot(s) => s,
+        other => panic!("expected Snapshot, got {other:?}"),
+    };
+    assert_eq!(decoded_snapshot.pending.len(), 1);
+    let payload = decoded_snapshot.pending[0].payload.as_ref().unwrap();
+    assert!(!payload.truncated, "normal snapshot must not set truncated");
+    assert_eq!(payload.fields.len(), 1);
+    assert_eq!(
+        payload.fields[0].value,
+        "Looks good to merge once CI is green."
+    );
+}

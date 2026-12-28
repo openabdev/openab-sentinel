@@ -52,12 +52,14 @@ pub use store::{
     PASSKEY_SESSION_TTL_SECS,
 };
 pub use sync::{
-    normalize_sync_identity, ClientSyncMessage, DeviceSyncCursor, IdentityRetentionReport,
-    RetentionPruneReport, ServerSyncMessage, SnapshotReason, SyncBroadcastItem, SyncConfig,
-    SyncError, SyncEventEnvelope, SyncEventKind, SyncHandshake, SyncLog, SyncSnapshot,
-    SyncStreamMeta, DEFAULT_DEVICE_STALE_TTL_SECS, DEFAULT_RETENTION_AGE_SECS,
-    DEFAULT_RETENTION_MIN_EVENTS, DEFAULT_SNAPSHOT_GAP_THRESHOLD, DEFAULT_SYNC_BROADCAST_CAPACITY,
-    DEFAULT_SYNC_IDENTITY,
+    normalize_sync_identity, serialize_bounded_sync_message,
+    serialize_bounded_sync_message_with_limit, ClientSyncMessage, DeviceSyncCursor,
+    IdentityRetentionReport, RetentionPruneReport, ServerSyncMessage, SnapshotReason,
+    SyncBroadcastItem, SyncConfig, SyncError, SyncEventEnvelope, SyncEventKind, SyncHandshake,
+    SyncLog, SyncSnapshot, SyncStreamMeta, DEFAULT_DEVICE_STALE_TTL_SECS,
+    DEFAULT_RETENTION_AGE_SECS, DEFAULT_RETENTION_MIN_EVENTS, DEFAULT_SNAPSHOT_GAP_THRESHOLD,
+    DEFAULT_SYNC_BROADCAST_CAPACITY, DEFAULT_SYNC_IDENTITY, MAX_SYNC_SNAPSHOT_FRAME_BYTES,
+    SNAPSHOT_COMPACTION_TRUNCATION_SUFFIX,
 };
 pub use types::{
     AuditRecord, AutopilotGrantScope, AutopilotMode, AutopilotStatusResponse, DecisionKind,

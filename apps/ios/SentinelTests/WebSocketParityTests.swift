@@ -1003,8 +1003,9 @@ final class WebSocketParityTests: XCTestCase {
         scheduled.removeFirst()()
         XCTAssertEqual(transport.opened.count, 2)
 
-        // Succeed on open -> retry budget must reset to full 2 retries
+        // Open alone must not reset retry budget; authoritative progress (valid event) resets to full 2 retries.
         transport.opened[1].listener.onOpen(nil)
+        transport.opened[1].listener.onMessage(#"{"id":"evt-reset-1","cursor":1,"caller":"agent","target":"repo","action":"POST /x","title":"Test","payload_ref":"ref","reason":"ok","risk":"none","scan":{"hits":{},"escalated":false},"expiry":"2099-01-01T00:00:00Z","status":"pending"}"#)
         XCTAssertEqual(exhaustedCount, 0)
 
         // Now 2 more retries must still be scheduled before exhausting on the 3rd failure

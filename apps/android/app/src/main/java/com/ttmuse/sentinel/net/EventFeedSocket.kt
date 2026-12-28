@@ -75,11 +75,20 @@ class EventFeedSocket(
         const val DEFAULT_LOW_FREQUENCY_RETRY_DELAY_MILLIS = 45_000L
 
         /**
-         * Pre-decode incoming WebSocket frame byte-size ceiling (4 MiB).
-         * Provides ~2x headroom above `maxSnapshotPendingCount = 1_024` full event cards
-         * while failing closed before JSON decode on oversized or hostile frames (`#455`).
+         * Pre-JSON-parse incoming WebSocket frame byte-size ceiling (8 MiB = `8_388_608` bytes).
+         *
+         * Paired contract with server `MAX_SYNC_SNAPSHOT_FRAME_BYTES = 4 MiB` (`2x` headroom):
+         * - Server worst-case legal pending count is `max_held_total = 1_024` (`ap-core/src/config.rs`).
+         * - Decision-critical envelopes are `1_024 x ~2 KiB ~= 2 MiB`, leaving `~2 MiB` for
+         *   non-critical detail fields before server-side snapshot compaction caps every legal
+         *   `ServerSyncMessage::Snapshot` frame strictly `<= 4 MiB` — safely under this `8 MiB` cap.
+         *
+         * Note on OkHttp transport limitation (`Refs #455`): OkHttp buffers and UTF-8-decodes the
+         * raw WebSocket frame before invoking `WebSocketListener.onMessage`, so Android enforces a
+         * **pre-JSON-parse** bound here (whereas iOS enforces true transport-layer pre-allocation
+         * via `URLSessionWebSocketTask.maximumMessageSize`).
          */
-        const val MAX_INCOMING_FRAME_BYTES: Int = 4 * 1024 * 1024
+        const val MAX_INCOMING_FRAME_BYTES: Int = 8 * 1024 * 1024
 
         /**
          * Computes the UTF-8 byte length of [text], short-circuiting as soon as it exceeds [limit]
@@ -222,20 +231,21 @@ class EventFeedSocket(
                 pendingForcedSnapshotGen = null
             }
             consecutiveSyncResyncs = 0
-            exhaustedNotified = false
+            resetReconnectBackoffLocked()
             return true
         }
     }
 
     /**
      * Records authoritative sync progress (`Event` or `ReplayComplete` committed on `LiveFeedState`)
-     * for [expectedGeneration], resetting the consecutive sync resync backoff counter (B11-F1).
+     * for [expectedGeneration], resetting the consecutive sync resync backoff counter (B11-F1)
+     * and transport reconnect backoff.
      */
     fun recordSyncProgress(expectedGeneration: Long): Boolean {
         synchronized(lock) {
             if (stopped || expectedGeneration != socketGeneration) return false
             consecutiveSyncResyncs = 0
-            exhaustedNotified = false
+            resetReconnectBackoffLocked()
             return true
         }
     }
@@ -390,10 +400,10 @@ class EventFeedSocket(
                 val usedForcedSnapshot: Boolean
                 synchronized(lock) {
                     if (stopped || gen != socketGeneration) return
-                    reconnectAttempt = 0
-                    if (consecutiveSyncResyncs == 0) {
-                        exhaustedNotified = false
-                    }
+                    // Do NOT reset reconnectAttempt / exhaustedNotified on transport open alone:
+                    // only authoritative sync progress (Snapshot / contiguous Event / ReplayComplete
+                    // or valid legacy GateEvent) may reset backoff, preventing 1s reconnect storms
+                    // on deterministic oversized-frame loops.
                     reconnectFuture?.cancel(false)
                     reconnectFuture = null
                     usedForcedSnapshot = forceSnapshotNextOpen
@@ -430,7 +440,9 @@ class EventFeedSocket(
                 val limit = maxIncomingFrameBytes.coerceAtLeast(1)
                 val frameBytes = utf8ByteLength(text, limit)
                 if (frameBytes > limit) {
-                    handleOversizedFrame(webSocket, gen, frameBytes, limit)
+                    // utf8ByteLength short-circuits once > limit without scanning the full string,
+                    // so pass exactByteCount = null rather than reporting a truncated lower bound.
+                    handleOversizedFrame(webSocket, gen, exactByteCount = null, limit = limit)
                     return
                 }
                 handleTextMessage(gen, text)
@@ -439,7 +451,7 @@ class EventFeedSocket(
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                 val limit = maxIncomingFrameBytes.coerceAtLeast(1)
                 if (bytes.size > limit) {
-                    handleOversizedFrame(webSocket, gen, bytes.size, limit)
+                    handleOversizedFrame(webSocket, gen, exactByteCount = bytes.size, limit = limit)
                     return
                 }
                 handleTextMessage(gen, bytes.utf8())
@@ -522,7 +534,7 @@ class EventFeedSocket(
     private fun handleOversizedFrame(
         webSocket: WebSocket,
         expectedGen: Long,
-        byteCount: Int,
+        exactByteCount: Int?,
         limit: Int
     ) {
         val nextGen: Long
@@ -531,11 +543,21 @@ class EventFeedSocket(
             nextGen = ++socketGeneration
             socket = null
         }
-        val warning = "Oversized WS frame rejected pre-decode ($byteCount bytes > $limit byte limit)"
+        val sizeDetail = if (exactByteCount != null) {
+            "$exactByteCount bytes > $limit byte limit"
+        } else {
+            "> $limit byte limit"
+        }
+        val warning = "Oversized WS frame rejected pre-decode ($sizeDetail)"
         onProtocolWarning(warning)
         webSocket.close(1009, "frame_too_large")
         onStateChange(false)
         scheduleReconnect(nextGen)
+    }
+
+    private fun resetReconnectBackoffLocked() {
+        reconnectAttempt = 0
+        exhaustedNotified = false
     }
 
     private fun handleTextMessage(gen: Long, text: String) {
@@ -557,6 +579,11 @@ class EventFeedSocket(
                 return
             }
             val event = GateEvent.fromJson(obj)
+            synchronized(lock) {
+                if (!stopped && gen == socketGeneration) {
+                    resetReconnectBackoffLocked()
+                }
+            }
             onEvent(event)
         } catch (e: Exception) {
             val detail = e.message?.takeIf { it.isNotBlank() } ?: e::class.simpleName.orEmpty()

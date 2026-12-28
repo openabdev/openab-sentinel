@@ -971,8 +971,60 @@ class EventFeedSocketTest {
         assertEquals("https://primary.example.com", state.currentEndpointProfile?.endpoint)
     }
     @Test
-    fun defaultMaxIncomingFrameBytesConstantIs4MiB() {
-        assertEquals(4 * 1024 * 1024, EventFeedSocket.MAX_INCOMING_FRAME_BYTES)
+    fun defaultMaxIncomingFrameBytesConstantIs8MiB() {
+        assertEquals(8 * 1024 * 1024, EventFeedSocket.MAX_INCOMING_FRAME_BYTES)
+    }
+
+    @Test
+    fun oversizedFrameLoopAdvancesBackoffAcrossReconnectOpensWithout1sStorm() {
+        val validSnapshot = "{\"type\":\"snapshot\",\"epoch\":\"ep-1\",\"snapshot_seq\":5,\"oldest_retained_seq\":1,\"reason\":\"initial\",\"pending\":[]}"
+        val exactLimit = validSnapshot.toByteArray(Charsets.UTF_8).size
+        val oversizedSnapshot = "$validSnapshot "
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        val warnings = mutableListOf<String>()
+        val snapshots = mutableListOf<com.ttmuse.sentinel.net.ServerSyncMessage.Snapshot>()
+
+        val socket = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate.example.com",
+            onSyncSnapshot = { snapshots.add(it) },
+            onProtocolWarning = { warnings.add(it) },
+            maxIncomingFrameBytes = exactLimit,
+            scheduler = scheduler
+        )
+        socket.connect()
+
+        // 1st cycle: open -> oversized frame -> scheduled reconnect must use attempt 0 (1_000ms).
+        val (ws0, listener0) = transport.openedSockets[0]
+        listener0.onOpen(ws0, ok101Response())
+        listener0.onMessage(ws0, oversizedSnapshot)
+        assertEquals(listOf(1_000L), scheduler.scheduledDelaysMillis)
+        assertEquals(1009, ws0.closedCode)
+        assertTrue(warnings[0].contains("> $exactLimit byte limit"))
+
+        // Fire scheduled reconnect -> 2nd socket opens -> oversized frame again.
+        // onOpen MUST NOT reset reconnectAttempt, so the 2nd delay must progress to 2_000ms.
+        assertTrue(scheduler.runNext())
+        assertEquals(2, transport.openedSockets.size)
+        val (ws1, listener1) = transport.openedSockets[1]
+        listener1.onOpen(ws1, ok101Response())
+        listener1.onMessage(ws1, oversizedSnapshot)
+        assertEquals(listOf(1_000L, 2_000L), scheduler.scheduledDelaysMillis)
+
+        // Fire 2nd reconnect -> 3rd socket opens -> authoritative Snapshot arrives -> backoff resets!
+        assertTrue(scheduler.runNext())
+        assertEquals(3, transport.openedSockets.size)
+        val (ws2, listener2) = transport.openedSockets[2]
+        listener2.onOpen(ws2, ok101Response())
+        listener2.onMessage(ws2, validSnapshot)
+        assertEquals(1, snapshots.size)
+
+        // Subsequent oversized frame after authoritative progress starts fresh at 1_000ms.
+        listener2.onMessage(ws2, oversizedSnapshot)
+        assertEquals(listOf(1_000L, 2_000L, 1_000L), scheduler.scheduledDelaysMillis)
+
+        socket.shutdown()
     }
 
     @Test

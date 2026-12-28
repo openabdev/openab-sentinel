@@ -39,6 +39,24 @@ protocol EventFeedTransport: AnyObject {
         request: URLRequest,
         listener: EventFeedSocketListener
     ) -> EventFeedWebSocketHandle
+
+    func openWebSocket(
+        request: URLRequest,
+        listener: EventFeedSocketListener,
+        maximumMessageSize: Int
+    ) -> EventFeedWebSocketHandle
+}
+
+extension EventFeedTransport {
+    func openWebSocket(
+        request: URLRequest,
+        listener: EventFeedSocketListener,
+        maximumMessageSize: Int
+    ) -> EventFeedWebSocketHandle {
+        let handle = openWebSocket(request: request, listener: listener)
+        handle.maximumMessageSize = max(1, maximumMessageSize)
+        return handle
+    }
 }
 
 private final class URLSessionWebSocketHandle: EventFeedWebSocketHandle {
@@ -154,12 +172,31 @@ final class URLSessionWebSocketTransport: EventFeedTransport {
         self.maximumMessageSize = max(1, maximumMessageSize)
     }
 
+    /// Creates and configures a `URLSessionWebSocketTask` with `maximumMessageSize` set
+    /// prior to `resume()`. Exposed internally so unit tests can verify task configuration
+    /// hermetically without opening a live socket.
+    internal func makeWebSocketTask(
+        request: URLRequest,
+        maximumMessageSize: Int
+    ) -> URLSessionWebSocketTask {
+        let task = session.webSocketTask(with: request)
+        task.maximumMessageSize = max(1, maximumMessageSize)
+        return task
+    }
+
     func openWebSocket(
         request: URLRequest,
         listener: EventFeedSocketListener
     ) -> EventFeedWebSocketHandle {
-        let task = session.webSocketTask(with: request)
-        task.maximumMessageSize = maximumMessageSize
+        openWebSocket(request: request, listener: listener, maximumMessageSize: maximumMessageSize)
+    }
+
+    func openWebSocket(
+        request: URLRequest,
+        listener: EventFeedSocketListener,
+        maximumMessageSize: Int
+    ) -> EventFeedWebSocketHandle {
+        let task = makeWebSocketTask(request: request, maximumMessageSize: maximumMessageSize)
         router.register(taskIdentifier: task.taskIdentifier, listener: listener)
         let handle = URLSessionWebSocketHandle(task: task)
         handle.resume()
@@ -192,10 +229,16 @@ final class EventFeedSocket {
     private let onDisconnectDetail: (_ detail: String) -> Void
     static let defaultMaxReconnectAttempts = 5
     static let defaultMaxSyncResyncAttempts = 5
-    /// Pre-decode incoming WebSocket frame byte-size ceiling (4 MiB).
-    /// Provides ~2x headroom above `maxSnapshotPendingCount = 1_024` full event cards
-    /// while failing closed before JSON decode on oversized or hostile frames (`#455`).
-    static let maxIncomingFrameBytes: Int = 4 * 1024 * 1024
+    /// Pre-decode incoming WebSocket frame byte-size ceiling (8 MiB = `8_388_608` bytes).
+    ///
+    /// Paired contract with server `MAX_SYNC_SNAPSHOT_FRAME_BYTES = 4 MiB` (`2x` headroom):
+    /// - Server worst-case legal pending count is `max_held_total = 1_024` (`ap-core/src/config.rs`).
+    /// - Decision-critical envelopes are `1_024 x ~2 KiB ~= 2 MiB`, leaving `~2 MiB` for
+    ///   non-critical detail fields before server-side snapshot compaction caps every legal
+    ///   `ServerSyncMessage::Snapshot` frame strictly `<= 4 MiB` — safely under this `8 MiB` cap.
+    /// - On iOS, this cap is enforced both at the transport layer (`URLSessionWebSocketTask.maximumMessageSize`,
+    ///   configured before `resume()`) and pre-decode in `receiveNext`/`handleMessage` (`Refs #455`).
+    static let maxIncomingFrameBytes: Int = 8 * 1024 * 1024
     /// Low-frequency retry interval used after the exponential backoff budget is spent
     /// so foregrounded sessions do not permanently stall if no path transition occurs.
     static let defaultLowFrequencyRetryInterval: TimeInterval = 45
@@ -524,17 +567,20 @@ final class EventFeedSocket {
     func recordSyncProgress() {
         lock.lock()
         consecutiveSyncResyncs = 0
+        reconnectAttempt = 0
         lock.unlock()
     }
 
     /// Confirms an authoritative `Snapshot` was applied, clearing forced-snapshot intent
     /// (`Hello(epoch: nil, last_seen_seq: 0)`), advancing `_snapshotCommitRevision` so late
-    /// `Hello` send-error completions cannot resurrect it (B11-F2), and resetting sync resync backoff.
+    /// `Hello` send-error completions cannot resurrect it (B11-F2 / B5-F1), and resetting
+    /// consecutive sync resync backoff and transport reconnect backoff.
     func confirmSnapshotReceived() {
         lock.lock()
         _forceSnapshotNextOpen = false
         _snapshotCommitRevision &+= 1
         consecutiveSyncResyncs = 0
+        reconnectAttempt = 0
         lock.unlock()
     }
 
@@ -677,8 +723,11 @@ final class EventFeedSocket {
             }
         )
 
-        let handle = feedTransport.openWebSocket(request: request, listener: listener)
-        handle.maximumMessageSize = maxIncomingFrameBytes
+        let handle = feedTransport.openWebSocket(
+            request: request,
+            listener: listener,
+            maximumMessageSize: maxIncomingFrameBytes
+        )
         activeHandle = handle
         receiveNext(handle: handle, generation: generation)
         return previous
@@ -725,7 +774,9 @@ final class EventFeedSocket {
             lock.unlock()
             return
         }
-        reconnectAttempt = 0
+        // Do NOT reset reconnectAttempt on transport open alone: only authoritative progress
+        // (confirmSnapshotReceived / recordSyncProgress / valid legacy GateEvent) may reset
+        // backoff, preventing 1s reconnect storms on transport-level EMSGSIZE failure loops.
         let shouldResync = needsResyncOnOpen
         needsResyncOnOpen = false
         let cursor = _lastCursor
@@ -892,6 +943,7 @@ final class EventFeedSocket {
             lock.unlock()
             return
         }
+        reconnectAttempt = 0
         if let onEventWithGeneration {
             onEventWithGeneration(event, generation)
         } else {

@@ -623,7 +623,7 @@ async fn send_sync_msg(
     msg: ServerSyncMessage<crate::types::GateEvent>,
 ) -> bool {
     let localized = store.localize_sync_message(msg, locale);
-    match serde_json::to_string(&localized) {
+    match crate::sync::serialize_bounded_sync_message(localized) {
         Ok(json) => socket.send(Message::Text(json.into())).await.is_ok(),
         Err(_) => false,
     }

@@ -49,6 +49,7 @@ private final class SyncRecordingTransport: EventFeedTransport {
         let request: URLRequest
         let listener: EventFeedSocketListener
         let handle: SyncRecordingWebSocketHandle
+        let openedWithMaxMessageSize: Int?
     }
 
     private(set) var opened: [OpenedSocket] = []
@@ -58,7 +59,18 @@ private final class SyncRecordingTransport: EventFeedTransport {
         listener: EventFeedSocketListener
     ) -> EventFeedWebSocketHandle {
         let handle = SyncRecordingWebSocketHandle()
-        opened.append(OpenedSocket(request: request, listener: listener, handle: handle))
+        opened.append(OpenedSocket(request: request, listener: listener, handle: handle, openedWithMaxMessageSize: nil))
+        return handle
+    }
+
+    func openWebSocket(
+        request: URLRequest,
+        listener: EventFeedSocketListener,
+        maximumMessageSize: Int
+    ) -> EventFeedWebSocketHandle {
+        let handle = SyncRecordingWebSocketHandle()
+        handle.maximumMessageSize = maximumMessageSize
+        opened.append(OpenedSocket(request: request, listener: listener, handle: handle, openedWithMaxMessageSize: maximumMessageSize))
         return handle
     }
 }
@@ -2808,27 +2820,27 @@ final class SyncProtocolTests: XCTestCase {
     // MARK: - #455 Pre-Decode WebSocket Frame Byte-Size Ceiling
 
     func testMaxIncomingFrameBytesConstantAndTransportTaskConfiguration() throws {
-        XCTAssertEqual(EventFeedSocket.maxIncomingFrameBytes, 4 * 1024 * 1024)
+        XCTAssertEqual(EventFeedSocket.maxIncomingFrameBytes, 8 * 1024 * 1024)
 
-        // Verify URLSessionWebSocketTransport configures URLSessionWebSocketTask.maximumMessageSize.
+        // Hermetic check (no network I/O, no task.resume()): verify URLSessionWebSocketTransport
+        // sets URLSessionWebSocketTask.maximumMessageSize BEFORE resume().
         let config = URLSessionConfiguration.ephemeral
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
         let transport = URLSessionWebSocketTransport(session: session)
-        let request = URLRequest(url: try XCTUnwrap(URL(string: "wss://127.0.0.1:1/api/v1/events/stream?protocol=sync")))
-        let handle = transport.openWebSocket(
-            request: request,
-            listener: EventFeedSocketListener(
-                onOpen: { _ in },
-                onMessage: { _ in },
-                onClosed: { _, _ in },
-                onFailure: { _, _ in }
-            )
-        )
-        defer { handle.cancel(with: .normalClosure, reason: nil) }
-        XCTAssertEqual(handle.maximumMessageSize, EventFeedSocket.maxIncomingFrameBytes)
+        let request = URLRequest(url: try XCTUnwrap(URL(string: "wss://gate.example.com/api/v1/events/stream?protocol=sync")))
 
-        // Verify EventFeedSocket also propagates a custom limit to the opened handle.
+        let defaultTask = transport.makeWebSocketTask(
+            request: request,
+            maximumMessageSize: EventFeedSocket.maxIncomingFrameBytes
+        )
+        XCTAssertEqual(defaultTask.maximumMessageSize, 8 * 1024 * 1024)
+
+        let customTask = transport.makeWebSocketTask(request: request, maximumMessageSize: 256)
+        XCTAssertEqual(customTask.maximumMessageSize, 256)
+
+        // Verify EventFeedSocket passes custom limit into openWebSocket(request:listener:maximumMessageSize:)
+        // at open time (prior to resume).
         let mockTransport = SyncRecordingTransport()
         let customLimit = 256
         let socket = EventFeedSocket(
@@ -2843,7 +2855,112 @@ final class SyncProtocolTests: XCTestCase {
         )
         socket.connect()
         XCTAssertEqual(mockTransport.opened.count, 1)
+        XCTAssertEqual(mockTransport.opened[0].openedWithMaxMessageSize, customLimit)
         XCTAssertEqual(mockTransport.opened[0].handle.maximumMessageSize, customLimit)
+        socket.disconnect()
+    }
+
+    func testTransportSizeExceededFailureAdvancesBackoffAcrossOpensWithout1sStorm() {
+        let transport = SyncRecordingTransport()
+        var scheduledDelays: [TimeInterval] = []
+        var scheduledWorks: [() -> Void] = []
+        var transportErrors: [Error] = []
+        var receivedMessages: [ServerSyncMessage] = []
+
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: "https://gate.example.com",
+            useSyncProtocol: true,
+            pingInterval: 0,
+            onEvent: { _ in },
+            onSyncMessage: { message, _ in receivedMessages.append(message) },
+            onResyncRequested: { _ in },
+            onTransportError: { transportErrors.append($0) },
+            scheduleWork: { delay, work in
+                scheduledDelays.append(delay)
+                scheduledWorks.append(work)
+                return DispatchWorkItem {}
+            }
+        )
+
+        let emsgsizeError = NSError(domain: NSPOSIXErrorDomain, code: Int(EMSGSIZE))
+
+        // 1st cycle: connect -> open -> URLSessionWebSocketTask receive fails with EMSGSIZE -> handleFailure.
+        socket.connect()
+        XCTAssertEqual(transport.opened.count, 1)
+        transport.opened[0].listener.onOpen(nil)
+        transport.opened[0].handle.pendingReceive?(.failure(emsgsizeError))
+
+        XCTAssertEqual(transportErrors.count, 1)
+        XCTAssertEqual(scheduledDelays, [1.0], "First EMSGSIZE failure should schedule 1s backoff")
+
+        // Fire 1st reconnect -> 2nd socket opens -> EMSGSIZE failure again.
+        // handleOpen MUST NOT reset reconnectAttempt, so delay must progress to 2.0s.
+        scheduledWorks.removeFirst()()
+        XCTAssertEqual(transport.opened.count, 2)
+        transport.opened[1].listener.onOpen(nil)
+        transport.opened[1].handle.pendingReceive?(.failure(emsgsizeError))
+
+        XCTAssertEqual(transportErrors.count, 2)
+        XCTAssertEqual(scheduledDelays, [1.0, 2.0], "Second EMSGSIZE failure must advance backoff to 2s, not reset to 1s")
+
+        // Fire 2nd reconnect -> 3rd socket opens -> authoritative Snapshot applied -> confirmSnapshotReceived resets backoff.
+        scheduledWorks.removeFirst()()
+        XCTAssertEqual(transport.opened.count, 3)
+        transport.opened[2].listener.onOpen(nil)
+        let validSnapshot = #"{"type":"snapshot","epoch":"ep-1","snapshot_seq":1,"oldest_retained_seq":1,"reason":"initial","pending":[]}"#
+        transport.opened[2].listener.onMessage(validSnapshot)
+        XCTAssertEqual(receivedMessages.count, 1)
+        socket.confirmSnapshotReceived()
+
+        // Subsequent failure after authoritative progress resets back to 1.0s.
+        transport.opened[2].handle.pendingReceive?(.failure(emsgsizeError))
+        XCTAssertEqual(scheduledDelays, [1.0, 2.0, 1.0])
+
+        socket.disconnect()
+    }
+
+    func testReal8MiBBoundaryFrameAcceptedAndPlusOneRejected() {
+        let limit = EventFeedSocket.maxIncomingFrameBytes
+        XCTAssertEqual(limit, 8 * 1024 * 1024)
+
+        let base = #"{"type":"snapshot","epoch":"ep-8m","snapshot_seq":1,"oldest_retained_seq":1,"reason":"initial","pending":[]}"#
+        let paddingLen = limit - base.utf8.count
+        let exact8MiBFrame = base + String(repeating: " ", count: paddingLen)
+        XCTAssertEqual(exact8MiBFrame.utf8.count, limit)
+
+        let transport = SyncRecordingTransport()
+        var receivedMessages: [ServerSyncMessage] = []
+        var warnings: [String] = []
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: "https://gate.example.com",
+            useSyncProtocol: true,
+            pingInterval: 0,
+            onEvent: { _ in },
+            onSyncMessage: { message, _ in receivedMessages.append(message) },
+            onResyncRequested: { _ in },
+            onProtocolWarning: { warnings.append($0) },
+            scheduleWork: { _, _ in DispatchWorkItem {} }
+        )
+
+        socket.connect()
+        transport.opened[0].listener.onOpen(nil)
+
+        // Exact 8 MiB frame is accepted.
+        transport.opened[0].listener.onMessage(exact8MiBFrame)
+        XCTAssertEqual(receivedMessages.count, 1)
+        XCTAssertTrue(warnings.isEmpty)
+
+        // 8 MiB + 1 byte frame is rejected pre-decode.
+        let oversized8MiBFrame = exact8MiBFrame + " "
+        XCTAssertEqual(oversized8MiBFrame.utf8.count, limit + 1)
+        transport.opened[0].listener.onMessage(oversized8MiBFrame)
+        XCTAssertEqual(receivedMessages.count, 1)
+        XCTAssertEqual(warnings.count, 1)
+        XCTAssertTrue(warnings[0].contains("Oversized WS frame"))
+        XCTAssertEqual(transport.opened[0].handle.lastCancelCloseCode, .messageTooBig)
+
         socket.disconnect()
     }
 
