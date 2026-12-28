@@ -1391,7 +1391,10 @@ impl GitHubCard {
                 {
                     Some(title) => format!("\nTitle: {title}"),
                     None if (self.pr_number.is_some() || self.issue_number.is_some())
-                        && self.enrichment_status == "lookup_failed" =>
+                        && matches!(
+                            self.enrichment_status.as_str(),
+                            "lookup_failed" | "no_credential" | "resolved" | "partial"
+                        ) =>
                     {
                         format!("\nTitle: {unresolved}")
                     }
@@ -2488,6 +2491,20 @@ Reuses Discord gate.",
         assert!(
             failed_text.contains("Title: unresolved (lookup_failed)"),
             "{failed_text}"
+        );
+
+        comment_card.enrichment_status = "no_credential".to_string();
+        let nocred_text = comment_card.format_notification_text();
+        assert!(
+            nocred_text.contains("Title: unresolved (no_credential)"),
+            "{nocred_text}"
+        );
+
+        comment_card.enrichment_status = "resolved".to_string();
+        let missing_title_text = comment_card.format_notification_text();
+        assert!(
+            missing_title_text.contains("Title: unresolved (resolved)"),
+            "{missing_title_text}"
         );
     }
 }

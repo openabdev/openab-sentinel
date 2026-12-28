@@ -274,7 +274,7 @@ fn announce(
         let text = if github_route {
             // Run acting-identity resolution concurrently with card enrichment so methods that
             // fetch PR/issue details (PATCH, PUT) do not delay github_login behind enrichment I/O.
-            let enrich_fut = super::github_enrich::enrich_card(
+            let enrich_fut = super::github_enrich::enrich_card_budgeted(
                 &app,
                 &route_clone,
                 &req_method,

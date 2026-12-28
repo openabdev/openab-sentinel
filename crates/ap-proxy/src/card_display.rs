@@ -320,15 +320,28 @@ pub fn enriched_card_title_for_request(
     path: &str,
     body: Option<&[u8]>,
 ) -> Option<String> {
-    let lookup_failed = card.enrichment_status == "lookup_failed";
+    // Treat any attempted or credential-missing enrichable lookup that yielded no usable
+    // sanitized title as unavailable so cards show UNAVAILABLE_TITLE_LABEL instead of blank.
+    let title_unavailable = matches!(
+        card.enrichment_status.as_str(),
+        "lookup_failed" | "no_credential" | "resolved" | "partial"
+    );
     if card.action_class != "github.pull_request.merge" {
+        let method_upper = method.trim().to_ascii_uppercase();
+        // Body-supplied PATCH title always wins over enrichment (both on success and failure).
+        if method_upper == "PATCH" {
+            let json_body = body.and_then(|b| serde_json::from_slice::<Value>(b).ok());
+            if json_card_title_field(json_body.as_ref(), "title").is_some() {
+                return None;
+            }
+        }
+
         let sanitized = card
             .pr_title
             .as_deref()
             .map(sanitize_card_title)
             .filter(|s| !s.is_empty());
 
-        let method_upper = method.trim().to_ascii_uppercase();
         let clean_path = strip_query_and_fragment(path);
         let segs: Vec<&str> = clean_path
             .trim_start_matches('/')
@@ -345,7 +358,7 @@ pub fn enriched_card_title_for_request(
             if let Some(event) = extract_pr_review_event(body) {
                 return match sanitized {
                     Some(title) => Some(format_prefixed_card_title(&event, &title)),
-                    None if lookup_failed => {
+                    None if title_unavailable => {
                         Some(format_prefixed_card_title(&event, UNAVAILABLE_TITLE_LABEL))
                     }
                     None => None,
@@ -357,14 +370,7 @@ pub fn enriched_card_title_for_request(
             return Some(title);
         }
 
-        if lookup_failed {
-            // Do not overwrite a body-supplied PATCH title when upstream enrichment failed.
-            if method_upper == "PATCH" {
-                let json_body = body.and_then(|b| serde_json::from_slice::<Value>(b).ok());
-                if json_card_title_field(json_body.as_ref(), "title").is_some() {
-                    return None;
-                }
-            }
+        if title_unavailable {
             return Some(UNAVAILABLE_TITLE_LABEL.to_string());
         }
 
@@ -389,7 +395,7 @@ pub fn enriched_card_title_for_request(
     let base = sanitized_pr_title.unwrap_or_else(|| {
         if card.graphql_mutation.as_deref() == Some("mergePullRequest") {
             "GraphQL mergePullRequest".to_string()
-        } else if lookup_failed {
+        } else if title_unavailable {
             UNAVAILABLE_TITLE_LABEL.to_string()
         } else {
             String::new()
@@ -560,9 +566,8 @@ pub fn build_card_display_localized(
                 } else {
                     ""
                 };
-                let title = enriched
-                    .clone()
-                    .or_else(|| json_card_title_field(json_body.as_ref(), "title"))
+                let title = json_card_title_field(json_body.as_ref(), "title")
+                    .or_else(|| enriched.clone())
                     .unwrap_or_default();
                 Some((format!("{verb} issue #{n}{suffix}"), title))
             }
@@ -786,9 +791,8 @@ pub fn build_card_display_localized(
                 } else {
                     ""
                 };
-                let title = enriched
-                    .clone()
-                    .or_else(|| json_card_title_field(json_body.as_ref(), "title"))
+                let title = json_card_title_field(json_body.as_ref(), "title")
+                    .or_else(|| enriched.clone())
                     .unwrap_or_default();
                 Some((format!("{verb} PR #{n}{suffix}"), title))
             }
@@ -1092,7 +1096,7 @@ pub fn build_card_display_localized(
         let resource_type = parse_repo_resource_type(rest);
         return CardDisplay {
             action: format!("{method_upper} {resource_type}"),
-            title: String::new(),
+            title: enriched.unwrap_or_default(),
             target,
             raw_action,
             visibility,
@@ -1106,7 +1110,7 @@ pub fn build_card_display_localized(
     let payload = decode_request_payload(&method_upper, &segs, body, enriched.as_deref());
     CardDisplay {
         action: format!("{method_upper} {resource_type}"),
-        title: String::new(),
+        title: enriched.unwrap_or_default(),
         target: fallback_target.to_string(),
         raw_action,
         visibility,
@@ -4324,9 +4328,10 @@ mod tests {
             merge_card_title_for_card(&display.title, &route_no_token, &rest_unpinned),
             MERGE_UNPINNED_SHA_BADGE
         );
+        let expected_unpinned = format!("{UNAVAILABLE_TITLE_LABEL} · {MERGE_UNPINNED_SHA_BADGE}");
         assert_eq!(
             enriched_card_title(&route_no_token, &rest_unpinned).as_deref(),
-            Some(MERGE_UNPINNED_SHA_BADGE)
+            Some(expected_unpinned.as_str())
         );
 
         // Partial enrichment: pr_title resolved, but head_sha still None -> badge preserved
@@ -4442,7 +4447,19 @@ mod tests {
                 !applied.contains(MERGE_UNPINNED_SHA_BADGE),
                 "non-merge {method} {path} must not carry unpinned SHA badge"
             );
-            assert_eq!(enriched_card_title(&route_no_token, &card), card.pr_title);
+            let expected_enriched = if card.enrichment_status == "no_credential" {
+                Some(UNAVAILABLE_TITLE_LABEL.to_string())
+            } else {
+                card.pr_title.clone()
+            };
+            let actual_enriched = enriched_card_title(&route_no_token, &card);
+            assert_eq!(actual_enriched, expected_enriched);
+            if let Some(ref t) = actual_enriched {
+                assert!(
+                    !t.contains(MERGE_UNPINNED_SHA_BADGE),
+                    "non-merge {method} {path} enriched title must not carry unpinned SHA badge"
+                );
+            }
         }
     }
 
@@ -5158,5 +5175,183 @@ mod tests {
             .as_deref(),
             Some(UNAVAILABLE_TITLE_LABEL)
         );
+    }
+
+    #[test]
+    fn patch_body_title_always_wins_over_enrichment_481_r2() {
+        let route_with_token = test_github_route(Some("/etc/ap/github-token"));
+
+        // build_card_display: body-supplied title beats enriched old title for both issues & PRs
+        let issue_disp = build_card_display(
+            "PATCH",
+            "/repos/org/demo/issues/42",
+            Some(br#"{"title":"New issue title"}"#),
+            "api.github.com",
+            Some("Old issue title"),
+            None,
+        );
+        assert_eq!(issue_disp.title, "New issue title");
+
+        let pr_disp = build_card_display(
+            "PATCH",
+            "/repos/org/demo/pulls/42",
+            Some(br#"{"title":"New PR title"}"#),
+            "api.github.com",
+            Some("Old PR title"),
+            None,
+        );
+        assert_eq!(pr_disp.title, "New PR title");
+
+        // When PATCH body has no title, enriched title fills it
+        let issue_state_only = build_card_display(
+            "PATCH",
+            "/repos/org/demo/issues/42",
+            Some(br#"{"state":"closed"}"#),
+            "api.github.com",
+            Some("Existing issue title"),
+            None,
+        );
+        assert_eq!(issue_state_only.title, "Existing issue title");
+
+        // enriched_card_title_for_request: even on resolved enrichment, PATCH body title wins (returns None)
+        for path in ["/repos/org/demo/issues/42", "/repos/org/demo/pulls/42"] {
+            let mut card = ap_core::github::classify_card_base(
+                "PATCH",
+                path,
+                Some(br#"{"title":"New title from body"}"#),
+            );
+            card.enrichment_status = "resolved".to_string();
+            card.pr_title = Some("Old title from upstream".to_string());
+            assert_eq!(
+                enriched_card_title_for_request(
+                    &route_with_token,
+                    &card,
+                    "PATCH",
+                    path,
+                    Some(br#"{"title":"New title from body"}"#),
+                ),
+                None,
+                "PATCH body title must never be overwritten by resolved enrichment for {path}"
+            );
+            assert_eq!(
+                enriched_card_title_for_request(
+                    &route_with_token,
+                    &card,
+                    "PATCH",
+                    path,
+                    Some(br#"{"state":"closed"}"#),
+                )
+                .as_deref(),
+                Some("Old title from upstream"),
+                "PATCH without body title should use enriched title for {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn unusable_title_and_no_credential_render_fallback_481_r2() {
+        let route_with_token = test_github_route(Some("/etc/ap/github-token"));
+        let route_no_token = test_github_route(None);
+
+        // 1. Upstream resolved with author only (no title) -> fallback label
+        let mut author_only = ap_core::github::classify_card_base(
+            "POST",
+            "/repos/org/demo/issues/55/comments",
+            Some(br#"{"body":"hello"}"#),
+        );
+        author_only.enrichment_status = "resolved".to_string();
+        author_only.pr_author = Some("alice".to_string());
+        author_only.pr_title = None;
+        assert_eq!(
+            enriched_card_title_for_request(
+                &route_with_token,
+                &author_only,
+                "POST",
+                "/repos/org/demo/issues/55/comments",
+                Some(br#"{"body":"hello"}"#),
+            )
+            .as_deref(),
+            Some(UNAVAILABLE_TITLE_LABEL)
+        );
+
+        // 2. Upstream resolved with title that sanitizes to empty -> fallback label
+        let mut empty_sanitized = author_only.clone();
+        empty_sanitized.pr_title = Some("\u{200b}\u{202e}\n\t".to_string());
+        assert_eq!(
+            enriched_card_title_for_request(
+                &route_with_token,
+                &empty_sanitized,
+                "POST",
+                "/repos/org/demo/issues/55/comments",
+                Some(br#"{"body":"hello"}"#),
+            )
+            .as_deref(),
+            Some(UNAVAILABLE_TITLE_LABEL)
+        );
+
+        // 3. no_credential unified with lookup_failed -> fallback label
+        let nocred = ap_core::github::classify_card_base(
+            "POST",
+            "/repos/org/demo/issues/55/comments",
+            Some(br#"{"body":"hello"}"#),
+        );
+        assert_eq!(nocred.enrichment_status, "no_credential");
+        assert_eq!(
+            enriched_card_title_for_request(
+                &route_no_token,
+                &nocred,
+                "POST",
+                "/repos/org/demo/issues/55/comments",
+                Some(br#"{"body":"hello"}"#),
+            )
+            .as_deref(),
+            Some(UNAVAILABLE_TITLE_LABEL)
+        );
+
+        // 4. not_applicable route still returns None (no spurious fallback)
+        let not_app = ap_core::github::classify_card_base(
+            "DELETE",
+            "/repos/org/demo/git/refs/heads/feat",
+            None,
+        );
+        assert_eq!(not_app.enrichment_status, "not_applicable");
+        assert_eq!(
+            enriched_card_title_for_request(
+                &route_no_token,
+                &not_app,
+                "DELETE",
+                "/repos/org/demo/git/refs/heads/feat",
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn unmapped_numbered_routes_preserve_enriched_title_481_r2() {
+        for (method, path) in [
+            ("PUT", "/repos/org/demo/issues/42/lock"),
+            ("DELETE", "/repos/org/demo/issues/42/lock"),
+            ("POST", "/repos/org/demo/pulls/42/reviews/7/events"),
+            ("PUT", "/repos/org/demo/pulls/42/reviews/7/dismissals"),
+        ] {
+            let with_title = build_card_display(
+                method,
+                path,
+                None,
+                "api.github.com",
+                Some("Target title"),
+                None,
+            );
+            assert!(!with_title.mapped, "{method} {path} should stay unmapped");
+            assert_eq!(
+                with_title.title, "Target title",
+                "unmapped {method} {path} must preserve enriched title"
+            );
+
+            let without_title =
+                build_card_display(method, path, None, "api.github.com", None, None);
+            assert_eq!(without_title.title, "");
+        }
     }
 }

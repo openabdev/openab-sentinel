@@ -259,6 +259,57 @@ async fn serve(
                 .body(full(r#"{"title":"Too slow"}"#))
                 .unwrap());
         }
+        if p == "/repos/title481/demo/issues/480" {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(
+                    r#"{"user":{"login":"alice"},"repository":{"private":false}}"#,
+                ))
+                .unwrap());
+        }
+        if p == "/repos/title481/demo/issues/481" {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(
+                    r#"{"title":"\u200B\u202E\n\t","user":{"login":"alice"},"repository":{"private":false}}"#,
+                ))
+                .unwrap());
+        }
+        if p == "/repos/title481/demo/issues/482" {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(
+                    r#"{"title":"Coalesced issue #482","user":{"login":"alice"},"repository":{"private":false}}"#,
+                ))
+                .unwrap());
+        }
+        if p == "/repos/title481/demo/issues/483" || p == "/repos/title481/demo/pulls/483" {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(
+                    r#"{"title":"Stale upstream title #483","user":{"login":"alice"},"repository":{"private":false},"base":{"repo":{"private":false}}}"#,
+                ))
+                .unwrap());
+        }
+        if let Some(num_str) = p.strip_prefix("/repos/title481/demo/issues/") {
+            if let Ok(n) = num_str.parse::<u64>() {
+                if (600..620).contains(&n) {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    return Ok(hyper::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(full(
+                            r#"{"title":"Slow distinct","user":{"login":"alice"},"repository":{"private":false}}"#,
+                        ))
+                        .unwrap());
+                }
+            }
+        }
         if p.contains("/commits/") {
             return Ok(hyper::Response::builder()
                 .status(200)
@@ -7264,6 +7315,354 @@ decision = "hold"
         wait_title(
             &mut rx,
             &id_timeout,
+            crate::card_display::UNAVAILABLE_TITLE_LABEL,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn title_enrichment_r2_patch_unusable_unmapped_nocred_and_budget_481() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tok_dir = Scratch::new("title481_r2");
+        let tok_path = tok_dir.path().join("enrichment.tok");
+        std::fs::write(&tok_path, "ghp_title481_r2_token\n").unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mock = Mock::start().await;
+        let port = mock.up.addr.port();
+
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+enrichment_token_file = "{}"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT", "POST", "PATCH", "DELETE"]
+path_patterns = [
+    "/repos/*/*/issues/*",
+    "/repos/*/*/pulls/*",
+    "/repos/*/*/issues/*/comments",
+    "/repos/*/*/issues/*/labels",
+    "/repos/*/*/issues/*/lock",
+]
+decision = "hold"
+"#,
+            tok_path.display()
+        );
+        let opts = Opts {
+            limits: Limits {
+                hold: Duration::from_secs(30),
+                max_total: 32,
+                max_per_identity: 32,
+                cooldown: Duration::ZERO,
+            },
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f = Ht::with("title481_r2_hold", &mock.up, opts).await;
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: false,
+            require_passkey_session: false,
+        });
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+            .expect("attach GateStore");
+        apns.set_publish_identity(Some("alice@example.test".to_string()));
+        let mut rx = store.subscribe();
+
+        async fn wait_title(
+            rx: &mut tokio::sync::broadcast::Receiver<sentinel_gate_core::GateEvent>,
+            event_id: &str,
+            expected: &str,
+        ) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let ev = tokio::time::timeout_at(deadline, rx.recv())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("timed out waiting for {event_id} title {expected:?}")
+                    })
+                    .expect("broadcast closed");
+                if ev.id == event_id && ev.title == expected {
+                    return;
+                }
+            }
+        }
+
+        // 1. PATCH with body-supplied title MUST NOT be overwritten by successful enrichment.
+        for (path, new_title) in [
+            ("/github/repos/title481/demo/issues/483", "New issue title"),
+            ("/github/repos/title481/demo/pulls/483", "New PR title"),
+        ] {
+            let req = f
+                .builder(&f.key, "PATCH", path)
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"title":"{new_title}"}}"#)))
+                .unwrap();
+            let (p, b) = f.send(req).await.unwrap();
+            assert_eq!(p.status.as_u16(), 202);
+            let id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            // Wait for background enrichment to finish populating the enforcement card.
+            until("PATCH enrichment completed", || {
+                f.app
+                    .hold
+                    .view(&id)
+                    .and_then(|v| v.content)
+                    .and_then(|c| c.github_card)
+                    .is_some_and(|c| c.enrichment_status == "resolved")
+            })
+            .await;
+            let ev = store
+                .get_event(&id, time::OffsetDateTime::now_utc())
+                .expect("gate event exists");
+            assert_eq!(
+                ev.title, new_title,
+                "PATCH body title must win over enriched old title for {path}"
+            );
+            let _ = f.app.hold.deny(&id, "test");
+        }
+
+        // 2. Unusable titles: {"user":{"login":"alice"}} (missing title) and title sanitizing to
+        //    empty both render UNAVAILABLE_TITLE_LABEL instead of blank.
+        for num in [480, 481] {
+            let req = f
+                .builder(
+                    &f.key,
+                    "POST",
+                    &format!("/github/repos/title481/demo/issues/{num}/comments"),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"body":"hi"}"#))
+                .unwrap();
+            let (p, b) = f.send(req).await.unwrap();
+            assert_eq!(p.status.as_u16(), 202);
+            let id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            wait_title(&mut rx, &id, crate::card_display::UNAVAILABLE_TITLE_LABEL).await;
+            let _ = f.app.hold.deny(&id, "test");
+        }
+
+        // 3. Unmapped numbered route (PUT /issues/{n}/lock) receives enriched title.
+        let req = f
+            .builder(&f.key, "PUT", "/github/repos/title481/demo/issues/483/lock")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"lock_reason":"resolved"}"#))
+            .unwrap();
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let lock_id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_title(&mut rx, &lock_id, "Stale upstream title #483").await;
+        let _ = f.app.hold.deny(&lock_id, "test");
+
+        // 4a. Hold-path same-target budget: 6 concurrent + 2 follow-up holds on issue #482
+        //     all get the enriched title while making ONLY 1 upstream GET.
+        let mut same_target_ids = Vec::new();
+        for idx in 0..6 {
+            let path = if idx % 2 == 0 {
+                "/github/repos/title481/demo/issues/482/comments"
+            } else {
+                "/github/repos/title481/demo/issues/482/labels"
+            };
+            let body = if idx % 2 == 0 {
+                r#"{"body":"burst"}"#
+            } else {
+                r#"{"labels":["triage"]}"#
+            };
+            let req = f
+                .builder(&f.key, "POST", path)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let (p, b) = f.send(req).await.unwrap();
+            assert_eq!(p.status.as_u16(), 202);
+            same_target_ids.push(
+                serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        for id in &same_target_ids {
+            until("coalesced hold title resolved", || {
+                store
+                    .get_event(id, time::OffsetDateTime::now_utc())
+                    .is_ok_and(|e| e.title == "Coalesced issue #482")
+            })
+            .await;
+            let _ = f.app.hold.deny(id, "test");
+        }
+        // Two follow-up holds within the short-TTL cache window also hit cache (0 extra GETs).
+        for _ in 0..2 {
+            let req = f
+                .builder(
+                    &f.key,
+                    "POST",
+                    "/github/repos/title481/demo/issues/482/comments",
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"body":"cached"}"#))
+                .unwrap();
+            let (p, b) = f.send(req).await.unwrap();
+            assert_eq!(p.status.as_u16(), 202);
+            let id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            until("cached hold title resolved", || {
+                store
+                    .get_event(&id, time::OffsetDateTime::now_utc())
+                    .is_ok_and(|e| e.title == "Coalesced issue #482")
+            })
+            .await;
+            let _ = f.app.hold.deny(&id, "test");
+        }
+        let issue_482_gets = mock
+            .recorded()
+            .into_iter()
+            .filter(|r| r.method == "GET" && r.uri == "/repos/title481/demo/issues/482")
+            .count();
+        assert_eq!(
+            issue_482_gets, 1,
+            "8 repeated/concurrent same-target holds must coalesce/cache to 1 upstream GET"
+        );
+
+        // 4b. Distinct slow targets are capped by MAX_CONCURRENT_ENRICHMENTS; excess degrade gracefully.
+        let mut distinct_ids = Vec::new();
+        for num in 600..610 {
+            let req = f
+                .builder(
+                    &f.key,
+                    "POST",
+                    &format!("/github/repos/title481/demo/issues/{num}/comments"),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"body":"cap"}"#))
+                .unwrap();
+            let (p, b) = f.send(req).await.unwrap();
+            assert_eq!(p.status.as_u16(), 202);
+            distinct_ids.push(
+                serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        for id in &distinct_ids {
+            until("distinct hold enrichment finished", || {
+                f.app
+                    .hold
+                    .view(id)
+                    .and_then(|v| v.content)
+                    .and_then(|c| c.github_card)
+                    .is_some()
+                    && store
+                        .get_event(id, time::OffsetDateTime::now_utc())
+                        .is_ok_and(|e| !e.title.is_empty())
+            })
+            .await;
+            let _ = f.app.hold.deny(id, "test");
+        }
+        let distinct_gets = mock
+            .recorded()
+            .into_iter()
+            .filter(|r| r.method == "GET" && r.uri.starts_with("/repos/title481/demo/issues/60"))
+            .count();
+        assert!(
+            distinct_gets <= super::MAX_CONCURRENT_ENRICHMENTS,
+            "expected <= {} concurrent hold enrichment GETs, got {distinct_gets}",
+            super::MAX_CONCURRENT_ENRICHMENTS
+        );
+
+        // 5. no_credential path unified with 404/500 -> renders UNAVAILABLE_TITLE_LABEL.
+        let tail_nocred = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/repos/*/*/issues/*/comments"]
+decision = "hold"
+"#
+        );
+        let opts_nc = Opts {
+            tail: tail_nocred,
+            port: Some(if port >= u16::MAX - 1 {
+                port - 2
+            } else {
+                port + 2
+            }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f_nc = Ht::with("title481_r2_nocred", &mock.up, opts_nc).await;
+        let store_nc = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: false,
+            require_passkey_session: false,
+        });
+        let apns_nc =
+            crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f_nc.app, store_nc.clone())
+                .expect("attach GateStore");
+        apns_nc.set_publish_identity(Some("alice@example.test".to_string()));
+        let mut rx_nc = store_nc.subscribe();
+
+        let req = f_nc
+            .builder(
+                &f_nc.key,
+                "POST",
+                "/github/repos/title481/demo/issues/483/comments",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"body":"nocred"}"#))
+            .unwrap();
+        let (p, b) = f_nc.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let nc_id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_title(
+            &mut rx_nc,
+            &nc_id,
             crate::card_display::UNAVAILABLE_TITLE_LABEL,
         )
         .await;
