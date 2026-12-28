@@ -2031,46 +2031,30 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             prev.copy(updatingCategory = category, errorMessage = null)
         )
         scope.launch {
-            if (currentTier.isDowngradeTo(targetTier)) {
-                val auth = biometricGate.authorizeTierChange(category, currentTier, targetTier)
-                if (auth !is BiometricGateResult.Allowed || !auth.verified) {
-                    val msg = when {
-                        auth is BiometricGateResult.Denied -> auth.reason
-                        else -> "Biometric verification required to lower action tier."
-                    }
-                    settingsDialogHandle?.updateTierOverridesState(
-                        prev.copy(updatingCategory = null, errorMessage = msg)
-                    )
-                    return@launch
-                }
-            }
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val changeId = UUID.randomUUID().toString().lowercase()
-                    val signedAt = CanonicalPayloads.formatRfc3339UtcSeconds()
-                    val targetStr = if (resetToDefault) "default" else targetTier.wireValue
-                    val preimage = CanonicalPayloads.buildTierOverridePreimage(
+            val coordinator = com.ttmuse.sentinel.auth.TierOverrideMutationCoordinator(
+                biometricGate = biometricGate,
+                stepUpProvider = null
+            )
+            val result = runCatching {
+                val changeId = UUID.randomUUID().toString().lowercase()
+                val signedAt = CanonicalPayloads.formatRfc3339UtcSeconds()
+                withContext(Dispatchers.IO) {
+                    coordinator.submit(
+                        gateClient = sessionRouter.activeGateClient(),
+                        endpointRaw = profile.endpoint,
                         rpId = profile.rpId,
                         deviceId = profile.deviceId,
                         keyId = profile.keyId,
-                        changeId = changeId,
                         category = category,
-                        target = targetStr,
-                        signedAt = signedAt
-                    )
-                    val sigB64 = Base64.getEncoder().encodeToString(keyStoreForProfile(profile).sign(preimage))
-                    val req = UpdateTierOverrideRequest(
-                        rpId = profile.rpId,
-                        deviceId = profile.deviceId,
-                        keyId = profile.keyId,
-                        changeId = changeId,
-                        category = category,
-                        tier = if (resetToDefault) null else targetTier,
+                        currentTier = currentTier,
+                        targetTier = targetTier,
                         resetToDefault = resetToDefault,
+                        changeId = changeId,
                         signedAt = signedAt,
-                        signatureDerB64 = sigB64
+                        signPreimage = { preimage ->
+                            Base64.getEncoder().encodeToString(keyStoreForProfile(profile).sign(preimage))
+                        }
                     )
-                    sessionRouter.activeGateClient().updateTierOverride(profile.endpoint, req)
                 }
             }
             result.onSuccess { updated ->

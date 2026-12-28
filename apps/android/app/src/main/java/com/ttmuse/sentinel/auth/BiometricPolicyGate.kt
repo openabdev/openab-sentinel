@@ -7,7 +7,13 @@ import androidx.fragment.app.FragmentActivity
 import com.ttmuse.sentinel.model.BiometricPolicy
 import com.ttmuse.sentinel.model.DecisionKind
 import com.ttmuse.sentinel.model.RiskLevel
+import com.ttmuse.sentinel.model.TierOverrideActionBinding
 import com.ttmuse.sentinel.model.TierOverrideLevel
+import com.ttmuse.sentinel.model.TierOverridePasskeyAssertion
+import com.ttmuse.sentinel.model.TierOverridesResponse
+import com.ttmuse.sentinel.model.UpdateTierOverrideRequest
+import com.ttmuse.sentinel.crypto.CanonicalPayloads
+import com.ttmuse.sentinel.net.GateClient
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
@@ -182,4 +188,89 @@ class AndroidBiometricAuthenticator(
                 activity.runOnUiThread { biometricPrompt.cancelAuthentication() }
             }
         }
+}
+
+
+/**
+ * Provides a fresh, single-use, action-bound WebAuthn passkey assertion for tier downgrades (`#460` AC1/AC5).
+ */
+interface TierOverrideStepUpProvider {
+    suspend fun obtainActionBoundAssertion(
+        endpointRaw: String,
+        deviceId: String,
+        changeId: String,
+        category: String,
+        target: String
+    ): TierOverridePasskeyAssertion
+}
+
+/**
+ * Coordinates signed `PUT /api/v1/tier-overrides` mutations on Android (`#460` AC1/AC5).
+ * - Upgrades/no-ops sign and submit directly (no step-up prompt).
+ * - Downgrades enforce [BiometricPolicyGate.authorizeTierChange] AND obtain a fresh single-use,
+ *   action-bound WebAuthn assertion via [TierOverrideStepUpProvider] before submitting.
+ */
+class TierOverrideMutationCoordinator(
+    private val biometricGate: BiometricPolicyGate,
+    private val stepUpProvider: TierOverrideStepUpProvider?
+) {
+    suspend fun submit(
+        gateClient: GateClient,
+        endpointRaw: String,
+        rpId: String,
+        deviceId: String,
+        keyId: String,
+        category: String,
+        currentTier: TierOverrideLevel,
+        targetTier: TierOverrideLevel,
+        resetToDefault: Boolean,
+        changeId: String,
+        signedAt: String,
+        signPreimage: (ByteArray) -> String,
+        bearerToken: String? = null
+    ): TierOverridesResponse {
+        val targetStr = if (resetToDefault) "default" else targetTier.wireValue
+        val assertion: TierOverridePasskeyAssertion? = if (currentTier.isDowngradeTo(targetTier)) {
+            val auth = biometricGate.authorizeTierChange(category, currentTier, targetTier)
+            if (auth !is BiometricGateResult.Allowed || !auth.verified) {
+                val reason = (auth as? BiometricGateResult.Denied)?.reason
+                    ?: "Biometric verification required to lower action tier."
+                throw SecurityException(reason)
+            }
+            val provider = stepUpProvider
+                ?: throw SecurityException("Passkey step-up provider is not configured on this device.")
+            provider.obtainActionBoundAssertion(
+                endpointRaw = endpointRaw,
+                deviceId = deviceId,
+                changeId = changeId,
+                category = category,
+                target = targetStr
+            )
+        } else {
+            null
+        }
+        val preimage = CanonicalPayloads.buildTierOverridePreimage(
+            rpId = rpId,
+            deviceId = deviceId,
+            keyId = keyId,
+            changeId = changeId,
+            category = category,
+            target = targetStr,
+            signedAt = signedAt
+        )
+        val sigB64 = signPreimage(preimage)
+        val req = UpdateTierOverrideRequest(
+            rpId = rpId,
+            deviceId = deviceId,
+            keyId = keyId,
+            changeId = changeId,
+            category = category,
+            tier = if (resetToDefault) null else targetTier,
+            resetToDefault = resetToDefault,
+            signedAt = signedAt,
+            signatureDerB64 = sigB64,
+            passkeyAssertion = assertion
+        )
+        return gateClient.updateTierOverride(endpointRaw, req, bearerToken = bearerToken)
+    }
 }

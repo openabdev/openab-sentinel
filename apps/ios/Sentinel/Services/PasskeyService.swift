@@ -109,10 +109,28 @@ struct PasskeyCredentialRecord: Codable, Equatable {
 
 struct PasskeyAuthOptionsRequest: Codable, Equatable {
     let deviceId: String
+    let actionBinding: TierOverrideActionBinding?
+
+    init(deviceId: String, actionBinding: TierOverrideActionBinding? = nil) {
+        self.deviceId = deviceId
+        self.actionBinding = actionBinding
+    }
 
     enum CodingKeys: String, CodingKey {
         case deviceId = "device_id"
+        case actionBinding = "action_binding"
     }
+}
+
+/// Provides a fresh, single-use, action-bound WebAuthn passkey assertion for tier downgrades (`#460` AC1/AC5).
+protocol TierOverrideStepUpProviding {
+    func obtainActionBoundAssertion(
+        endpointRaw: String,
+        deviceId: String,
+        changeId: String,
+        category: String,
+        target: String
+    ) async throws -> TierOverridePasskeyAssertion
 }
 
 struct PasskeyAuthOptionsResponse: Codable, Equatable {
@@ -791,6 +809,55 @@ final class PasskeyClient: PasskeyClientProtocol {
             statusCode: statusCode,
             code: nil,
             message: HTTPURLResponse.localizedString(forStatusCode: statusCode)
+        )
+    }
+}
+
+
+extension PasskeyClient: TierOverrideStepUpProviding {
+    func obtainActionBoundAssertion(
+        endpointRaw: String,
+        deviceId: String,
+        changeId: String,
+        category: String,
+        target: String
+    ) async throws -> TierOverridePasskeyAssertion {
+        let baseURL = try PairingClient.validateBaseURL(endpointRaw)
+        guard let expectedHost = baseURL.host?.lowercased(), !expectedHost.isEmpty else {
+            throw PasskeyError.invalidEndpoint("Missing endpoint host")
+        }
+        let binding = TierOverrideActionBinding(
+            changeId: changeId,
+            category: category,
+            target: target
+        )
+        let options: PasskeyAuthOptionsResponse = try await sendJSON(
+            url: baseURL.appendingPathComponent("api/v1/passkey/auth/options"),
+            method: "POST",
+            body: PasskeyAuthOptionsRequest(deviceId: deviceId, actionBinding: binding),
+            expectedStatus: 200...200
+        )
+        guard options.deviceId == deviceId else {
+            throw PasskeyError.invalidResponse("Server device_id mismatch on auth/options")
+        }
+        guard !options.rpId.isEmpty, options.rpId.caseInsensitiveCompare(expectedHost) == .orderedSame else {
+            throw PasskeyError.rpIdMismatch("expected \(expectedHost), got \(options.rpId)")
+        }
+        guard let challengeData = Base64URL.decode(options.challenge) else {
+            throw PasskeyError.invalidResponse("Invalid base64url challenge")
+        }
+        let allowed = options.allowCredentials.compactMap(Base64URL.decode)
+        let assertion = try await authorizer.assertPasskey(
+            rpId: options.rpId,
+            challenge: challengeData,
+            allowedCredentialIds: allowed
+        )
+        return TierOverridePasskeyAssertion(
+            challenge: options.challenge,
+            credentialId: Base64URL.encode(assertion.credentialId),
+            clientDataJsonB64: Base64URL.encode(assertion.clientDataJSON),
+            authenticatorDataB64: Base64URL.encode(assertion.authenticatorData),
+            signatureB64: Base64URL.encode(assertion.signature)
         )
     }
 }

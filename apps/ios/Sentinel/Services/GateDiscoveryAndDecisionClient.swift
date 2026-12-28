@@ -186,13 +186,57 @@ struct TierOverrideEntry: Codable, Equatable, Identifiable {
     }
 }
 
+struct BroadcastResult: Codable, Equatable {
+    let attemptedDevices: Int
+    let sentDevices: Int
+    let skipped: Int
+    let failed: Int
+    let unconfigured: Bool
+
+    init(
+        attemptedDevices: Int = 0,
+        sentDevices: Int = 0,
+        skipped: Int = 0,
+        failed: Int = 0,
+        unconfigured: Bool = false
+    ) {
+        self.attemptedDevices = attemptedDevices
+        self.sentDevices = sentDevices
+        self.skipped = skipped
+        self.failed = failed
+        self.unconfigured = unconfigured
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case attemptedDevices = "attempted_devices"
+        case sentDevices = "sent_devices"
+        case skipped
+        case failed
+        case unconfigured
+    }
+}
+
+struct TierOverrideActionBinding: Codable, Equatable {
+    let changeId: String
+    let category: String
+    let target: String
+
+    enum CodingKeys: String, CodingKey {
+        case changeId = "change_id"
+        case category
+        case target
+    }
+}
+
 struct TierOverridesResponse: Codable, Equatable {
+    static let expectedSchemaVersion = "tier_overrides_v1"
+
     let schemaVersion: String
     let policyGeneration: UInt64
     let categories: [TierOverrideEntry]
     let effective: [String: TierOverrideLevel]
     let seededDefaults: [String: TierOverrideLevel]
-    let broadcastPushCount: Int?
+    let broadcast: BroadcastResult
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
@@ -200,7 +244,33 @@ struct TierOverridesResponse: Codable, Equatable {
         case categories
         case effective
         case seededDefaults = "seeded_defaults"
-        case broadcastPushCount = "broadcast_push_count"
+        case broadcast
+    }
+
+    init(
+        schemaVersion: String,
+        policyGeneration: UInt64,
+        categories: [TierOverrideEntry],
+        effective: [String: TierOverrideLevel],
+        seededDefaults: [String: TierOverrideLevel],
+        broadcast: BroadcastResult = BroadcastResult()
+    ) {
+        self.schemaVersion = schemaVersion
+        self.policyGeneration = policyGeneration
+        self.categories = categories
+        self.effective = effective
+        self.seededDefaults = seededDefaults
+        self.broadcast = broadcast
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decode(String.self, forKey: .schemaVersion)
+        self.policyGeneration = try c.decode(UInt64.self, forKey: .policyGeneration)
+        self.categories = try c.decode([TierOverrideEntry].self, forKey: .categories)
+        self.effective = try c.decode([String: TierOverrideLevel].self, forKey: .effective)
+        self.seededDefaults = try c.decode([String: TierOverrideLevel].self, forKey: .seededDefaults)
+        self.broadcast = try c.decodeIfPresent(BroadcastResult.self, forKey: .broadcast) ?? BroadcastResult()
     }
 }
 
@@ -616,7 +686,11 @@ final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtoc
         if let bearerToken, !bearerToken.isEmpty {
             req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
         }
-        return try await perform(req, expectedStatusCodes: 200...200)
+        let resp: TierOverridesResponse = try await perform(req, expectedStatusCodes: 200...200)
+        guard resp.schemaVersion == TierOverridesResponse.expectedSchemaVersion else {
+            throw PairingError.invalidResponse("Unsupported tier_overrides schema_version: \(resp.schemaVersion)")
+        }
+        return resp
     }
 
     func updateTierOverride(
@@ -634,7 +708,11 @@ final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtoc
             req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
         }
         req.httpBody = try encoder.encode(payload)
-        return try await perform(req, expectedStatusCodes: 200...200)
+        let resp: TierOverridesResponse = try await perform(req, expectedStatusCodes: 200...200)
+        guard resp.schemaVersion == TierOverridesResponse.expectedSchemaVersion else {
+            throw PairingError.invalidResponse("Unsupported tier_overrides schema_version: \(resp.schemaVersion)")
+        }
+        return resp
     }
 
     private func performWithResponse<T: Decodable>(

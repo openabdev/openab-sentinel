@@ -423,6 +423,7 @@ final class AppState: ObservableObject {
     @Published var tierOverridesIsLoading: Bool = false
     @Published var tierOverridesUpdatingCategory: String?
     @Published var tierOverridesErrorMessage: String?
+    private let tierOverrideStepUpProvider: TierOverrideStepUpProviding?
     @Published var identityStatus: IdentityLayerStatus = IdentityLayerStatus(
         deviceLayerTailnetConnected: false,
         deviceLayerEnrolledKey: false,
@@ -602,20 +603,22 @@ final class AppState: ObservableObject {
         tierOverridesErrorMessage = nil
         defer { tierOverridesUpdatingCategory = nil }
         do {
-            if currentTier.isDowngrade(to: targetTier) {
-                guard let localSigner = signingService as? LocalAuthSigningService else {
-                    throw SigningError.ownerPresenceDenied("Biometric signing service unavailable.")
-                }
-                let auth = try await localSigner.authenticateOwnerPresenceWithVerification(
-                    reason: "確認機主在場以將 \(category) 降級為 \(targetTier.displayLabel)（將通知所有已註冊裝置）"
-                )
-                guard auth.verified else {
-                    throw SigningError.ownerPresenceDenied("調低層級需要生物辨識驗證。")
-                }
-            }
             let changeId = UUID().uuidString.lowercased()
             let signedAt = DecisionCanonicalPayload.formatRFC3339UTCSeconds(nowProvider())
             let targetStr = resetToDefault ? "default" : targetTier.rawValue
+            var assertion: TierOverridePasskeyAssertion? = nil
+            if currentTier.isDowngrade(to: targetTier) {
+                guard let stepUp = tierOverrideStepUpProvider else {
+                    throw SigningError.ownerPresenceDenied("需要 Passkey 生物辨識驗證以調低層級。")
+                }
+                assertion = try await stepUp.obtainActionBoundAssertion(
+                    endpointRaw: trimmed,
+                    deviceId: record.deviceId,
+                    changeId: changeId,
+                    category: category,
+                    target: targetStr
+                )
+            }
             let preimage = try TierOverrideCanonicalPayload.buildPreimage(
                 rpId: record.rpId,
                 deviceId: record.deviceId,
@@ -636,7 +639,7 @@ final class AppState: ObservableObject {
                 resetToDefault: resetToDefault,
                 signedAt: signedAt,
                 signatureDerB64: sigData.base64EncodedString(),
-                passkeyAssertion: nil
+                passkeyAssertion: assertion
             )
             let updated = try await gateClient.updateTierOverride(
                 req,
@@ -737,6 +740,7 @@ final class AppState: ObservableObject {
         pairingClient: PairingClientProtocol? = nil,
         passkeyClient: PasskeyClientProtocol? = nil,
         passkeySessionStore: PasskeySessionStoring? = nil,
+        tierOverrideStepUpProvider: TierOverrideStepUpProviding? = nil,
         keyStore: DeviceKeyStoring? = nil,
         gateClient: GateDiscoveryAndDecisionClientProtocol = GateDiscoveryAndDecisionClient(),
         apnsService: APNsServiceProtocol? = nil,
@@ -757,6 +761,7 @@ final class AppState: ObservableObject {
         let resolvedSigning = signingService ?? LocalAuthSigningService(keyStore: resolvedKeyStore)
         self.signingService = resolvedSigning
         self.realPairingClient = pairingClient ?? PairingClient(keyStore: resolvedKeyStore)
+        self.tierOverrideStepUpProvider = tierOverrideStepUpProvider ?? (passkeyClient as? TierOverrideStepUpProviding)
         let resolvedPasskeyStore = passkeySessionStore ?? KeychainPasskeySessionStore()
         self.passkeySessionStore = resolvedPasskeyStore
         self.passkeyClient = passkeyClient ?? PasskeyClient(

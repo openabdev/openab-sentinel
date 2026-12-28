@@ -709,6 +709,64 @@ enum class TierOverrideLevel(val wireValue: String, val displayLabel: String, va
     }
 }
 
+data class BroadcastResult(
+    val attemptedDevices: Int = 0,
+    val sentDevices: Int = 0,
+    val skipped: Int = 0,
+    val failed: Int = 0,
+    val unconfigured: Boolean = false
+) {
+    companion object {
+        fun fromJson(obj: JSONObject?): BroadcastResult {
+            if (obj == null) return BroadcastResult()
+            return BroadcastResult(
+                attemptedDevices = obj.optInt("attempted_devices", 0),
+                sentDevices = obj.optInt("sent_devices", 0),
+                skipped = obj.optInt("skipped", 0),
+                failed = obj.optInt("failed", 0),
+                unconfigured = obj.optBoolean("unconfigured", false)
+            )
+        }
+    }
+}
+
+data class TierOverrideActionBinding(
+    val changeId: String,
+    val category: String,
+    val target: String
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("change_id", changeId)
+        .put("category", category)
+        .put("target", target)
+}
+
+data class PasskeyAuthOptionsResponse(
+    val rpId: String,
+    val deviceId: String,
+    val challenge: String,
+    val allowCredentials: List<String>,
+    val expiresAt: String
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): PasskeyAuthOptionsResponse {
+            val arr = obj.optJSONArray("allow_credentials")
+            val creds = if (arr == null) emptyList() else buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    add(arr.getString(i))
+                }
+            }
+            return PasskeyAuthOptionsResponse(
+                rpId = obj.getString("rp_id"),
+                deviceId = obj.getString("device_id"),
+                challenge = obj.getString("challenge"),
+                allowCredentials = creds,
+                expiresAt = obj.getString("expires_at")
+            )
+        }
+    }
+}
+
 data class TierOverrideEntry(
     val category: String,
     val effectiveTier: TierOverrideLevel,
@@ -717,10 +775,13 @@ data class TierOverrideEntry(
 ) {
     companion object {
         fun fromJson(obj: JSONObject): TierOverrideEntry {
-            val effective = TierOverrideLevel.fromWire(obj.optString("effective_tier", "green"))
-                ?: TierOverrideLevel.RED
-            val seeded = TierOverrideLevel.fromWire(obj.optString("seeded_default", "green"))
-                ?: TierOverrideLevel.RED
+            // B4-F2: Fail closed if effective_tier or seeded_default is missing or invalid.
+            val rawEffective = obj.optString("effective_tier", "")
+            val effective = TierOverrideLevel.fromWire(rawEffective)
+                ?: throw IllegalArgumentException("Missing or invalid effective_tier: '$rawEffective'")
+            val rawSeeded = obj.optString("seeded_default", "")
+            val seeded = TierOverrideLevel.fromWire(rawSeeded)
+                ?: throw IllegalArgumentException("Missing or invalid seeded_default: '$rawSeeded'")
             return TierOverrideEntry(
                 category = obj.getString("category"),
                 effectiveTier = effective,
@@ -737,10 +798,19 @@ data class TierOverridesResponse(
     val categories: List<TierOverrideEntry>,
     val effective: Map<String, TierOverrideLevel>,
     val seededDefaults: Map<String, TierOverrideLevel>,
-    val broadcastPushCount: Int? = null
+    val broadcast: BroadcastResult = BroadcastResult()
 ) {
     companion object {
+        const val EXPECTED_SCHEMA_VERSION = "tier_overrides_v1"
+
         fun fromJson(obj: JSONObject): TierOverridesResponse {
+            // B2-F3: Validate schema_version fail-closed.
+            val schemaVersion = obj.optString("schema_version", "")
+            if (schemaVersion != EXPECTED_SCHEMA_VERSION) {
+                throw IllegalArgumentException(
+                    "Unsupported tier_overrides schema_version: '$schemaVersion'"
+                )
+            }
             val catsArr = obj.optJSONArray("categories")
             val categories = if (catsArr == null) {
                 emptyList()
@@ -757,7 +827,9 @@ data class TierOverridesResponse(
                 val keys = effObj.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
-                    TierOverrideLevel.fromWire(effObj.optString(k, ""))?.let { effective[k] = it }
+                    val v = TierOverrideLevel.fromWire(effObj.optString(k, ""))
+                        ?: throw IllegalArgumentException("Invalid effective tier for category '$k'")
+                    effective[k] = v
                 }
             }
             val seeded = linkedMapOf<String, TierOverrideLevel>()
@@ -766,21 +838,18 @@ data class TierOverridesResponse(
                 val keys = seededObj.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
-                    TierOverrideLevel.fromWire(seededObj.optString(k, ""))?.let { seeded[k] = it }
+                    val v = TierOverrideLevel.fromWire(seededObj.optString(k, ""))
+                        ?: throw IllegalArgumentException("Invalid seeded_default tier for category '$k'")
+                    seeded[k] = v
                 }
             }
-            val broadcastCount = if (obj.has("broadcast_push_count") && !obj.isNull("broadcast_push_count")) {
-                obj.optInt("broadcast_push_count")
-            } else {
-                null
-            }
             return TierOverridesResponse(
-                schemaVersion = obj.optString("schema_version", "tier_overrides_v1"),
+                schemaVersion = schemaVersion,
                 policyGeneration = obj.optLong("policy_generation", 0L),
                 categories = categories,
                 effective = effective,
                 seededDefaults = seeded,
-                broadcastPushCount = broadcastCount
+                broadcast = BroadcastResult.fromJson(obj.optJSONObject("broadcast"))
             )
         }
     }
