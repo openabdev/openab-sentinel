@@ -114,6 +114,57 @@ final class CardExpansionTests: XCTestCase {
         XCTAssertEqual(state.dragOffsetX, 95)
     }
 
+    // MARK: - Payload collapse/expand default state tests (#480)
+
+    func testPayloadCollapsedByDefaultAndTogglesWithoutMutatingSwipeOrDecisionState() {
+        var state = InlineExpandedCardState(eventId: "evt_payload", isExpired: false)
+        XCTAssertFalse(state.isPayloadExpanded)
+
+        let initialGen = state.swipeGeneration
+        state.togglePayloadExpanded()
+        XCTAssertTrue(state.isPayloadExpanded)
+        XCTAssertFalse(state.isSigning)
+        XCTAssertEqual(state.dragOffsetX, 0)
+        XCTAssertFalse(state.isDraggingHorizontally)
+        XCTAssertNil(state.swipeFeedback)
+        XCTAssertEqual(state.swipeGeneration, initialGen)
+
+        state.togglePayloadExpanded()
+        XCTAssertFalse(state.isPayloadExpanded)
+        XCTAssertFalse(state.isSigning)
+        XCTAssertEqual(state.swipeGeneration, initialGen)
+    }
+
+    func testDirectEventSwitchResetsPayloadExpandedToCollapsed() {
+        var state = InlineExpandedCardState(eventId: "evt_a", isExpired: false)
+        state.togglePayloadExpanded()
+        XCTAssertTrue(state.isPayloadExpanded)
+
+        state.resetForEvent(id: "evt_b", isExpired: false)
+        XCTAssertEqual(state.activeEventId, "evt_b")
+        XCTAssertFalse(state.isPayloadExpanded)
+    }
+
+    func testSameEventUpdatePreservesPayloadExpandedState() {
+        var state = InlineExpandedCardState(eventId: "evt_same", isExpired: false)
+        state.togglePayloadExpanded()
+        XCTAssertTrue(state.isPayloadExpanded)
+
+        state.applySameEventUpdate(risk: .orange, isExpired: false)
+        XCTAssertTrue(state.isPayloadExpanded)
+
+        state.applySameEventUpdate(risk: .red, isExpired: false)
+        XCTAssertTrue(state.isPayloadExpanded)
+    }
+
+    func testExpandedPayloadFormattingPreservesFullUntruncatedLines() {
+        let longLines = (1...25).map { "line-\($0)-sha256-0123456789abcdef0123456789abcdef" }.joined(separator: "\n")
+        let rendered = DecodedPayload.quoteLinesForDisplay(longLines)
+        XCTAssertTrue(rendered.contains("│ line-1-sha256-0123456789abcdef0123456789abcdef"))
+        XCTAssertTrue(rendered.contains("│ line-25-sha256-0123456789abcdef0123456789abcdef"))
+        XCTAssertEqual(rendered.components(separatedBy: "\n").count, 25)
+    }
+
     // MARK: - Localization & HTML cleanup checks
 
     func testNativeExpandedCardStringsExistInBothLocales() {
@@ -131,6 +182,10 @@ final class CardExpansionTests: XCTestCase {
         XCTAssertFalse(L10n.t("detail_locked_swipe_feedback", .en).isEmpty)
         XCTAssertFalse(L10n.t("detail_removed_remotely_banner", .zhHant).isEmpty)
         XCTAssertFalse(L10n.t("detail_removed_remotely_banner", .en).isEmpty)
+        XCTAssertEqual(L10n.t("detail_payload_expand", .zhHant), "顯示 payload")
+        XCTAssertEqual(L10n.t("detail_payload_expand", .en), "Show payload")
+        XCTAssertEqual(L10n.t("detail_payload_collapse", .zhHant), "收合 payload")
+        XCTAssertEqual(L10n.t("detail_payload_collapse", .en), "Hide payload")
     }
 
     func testPlaceholderHTMLHasNoDeadExpansionCodeAndPreservesBilingualAndExpiredContracts() throws {

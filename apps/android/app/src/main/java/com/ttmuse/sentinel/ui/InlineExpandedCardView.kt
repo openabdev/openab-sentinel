@@ -8,6 +8,7 @@ import android.os.Handler
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.TextPaint
+import android.text.TextUtils
 import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
 import android.os.Looper
@@ -641,14 +642,73 @@ class InlineExpandedCardView(
             })
         }
 
-        // Decoded request payload (plain text only, untrusted input quote isolation) (#272)
+        // Decoded request payload (collapsed by default, #480; plain text only, quote-isolated, #272)
         bodyContent.addView(makeDivider(borderColor, medPad))
-        bodyContent.addView(TextView(context).apply {
+        val toggleLabelView = TextView(context).apply {
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(if (expired) secondaryText else primaryText)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val toggleChevronView = TextView(context).apply {
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(secondaryText)
+            setPadding(smallPad, 0, 0, 0)
+        }
+        val payloadContentContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            tag = "detailPayloadContent"
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val payloadToggleRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            tag = "detailPayloadToggleButton"
+            background = GradientDrawable().apply {
+                setColor(if (expired) surfaceColor else pal.appBackground)
+                setStroke((1 * density).toInt().coerceAtLeast(1), borderColor)
+                cornerRadius = 8f * density
+            }
+            setPadding(medPad, (10 * density).toInt(), medPad, (10 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = smallPad
+                bottomMargin = smallPad
+            }
+            addView(toggleLabelView)
+            addView(toggleChevronView)
+        }
+        fun applyPayloadExpandedUi(expanded: Boolean) {
+            val label = lctx.getString(
+                if (expanded) R.string.detail_payload_collapse else R.string.detail_payload_expand
+            )
+            toggleLabelView.text = label
+            toggleChevronView.text = if (expanded) "▴" else "▾"
+            payloadToggleRow.contentDescription = label
+            payloadContentContainer.visibility = if (expanded) View.VISIBLE else View.GONE
+        }
+        payloadToggleRow.setOnClickListener {
+            val expanded = state.togglePayloadExpanded()
+            applyPayloadExpandedUi(expanded)
+        }
+        bodyContent.addView(payloadToggleRow)
+
+        payloadContentContainer.addView(TextView(context).apply {
             text = lctx.getString(R.string.detail_payload_heading)
             textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(if (expired) secondaryText else pal.titleText)
-            setPadding(0, smallPad, 0, smallPad / 2)
+            setPadding(0, (2 * density).toInt(), 0, smallPad / 2)
         })
 
         val payload = evt.payload
@@ -682,10 +742,10 @@ class InlineExpandedCardView(
                     setTextColor(primaryText)
                     setTextIsSelectable(true)
                 })
-                bodyContent.addView(box)
+                payloadContentContainer.addView(box)
             }
             if (payload.truncated) {
-                bodyContent.addView(TextView(context).apply {
+                payloadContentContainer.addView(TextView(context).apply {
                     text = lctx.getString(R.string.detail_payload_truncated)
                     textSize = 11f
                     setTextColor(Color.parseColor(SemanticColors.warningTextHex(isDark)))
@@ -693,13 +753,15 @@ class InlineExpandedCardView(
                 })
             }
         } else {
-            bodyContent.addView(TextView(context).apply {
+            payloadContentContainer.addView(TextView(context).apply {
                 text = lctx.getString(R.string.detail_payload_empty)
                 textSize = 12f
                 setTextColor(secondaryText)
                 setPadding(0, 0, 0, smallPad)
             })
         }
+        applyPayloadExpandedUi(state.isPayloadExpanded)
+        bodyContent.addView(payloadContentContainer)
 
         // Metadata section
         bodyContent.addView(makeDivider(borderColor, medPad))

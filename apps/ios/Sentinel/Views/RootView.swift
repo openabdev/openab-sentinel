@@ -505,6 +505,7 @@ struct InlineExpandedCardState: Equatable {
     var isDraggingHorizontally: Bool = false
     var swipeFeedback: String? = nil
     var swipeGeneration: Int = 0
+    var isPayloadExpanded: Bool = false
 
     init(eventId: String, isExpired: Bool) {
         self.activeEventId = eventId
@@ -528,7 +529,12 @@ struct InlineExpandedCardState: Equatable {
         self.isExpired = isExpired
         isSigning = false
         swipeFeedback = nil
+        isPayloadExpanded = false
         resetDrag()
+    }
+
+    mutating func togglePayloadExpanded() {
+        isPayloadExpanded.toggle()
     }
 
     mutating func applySameEventUpdate(risk: GateEvent.RiskLevel, isExpired: Bool) {
@@ -817,15 +823,55 @@ private struct InlineExpandedCardView: View {
         }
     }
 
+    private var payloadToggleRow: some View {
+        let label = cardState.isPayloadExpanded
+            ? L10n.t("detail_payload_collapse", appState.appLanguage)
+            : L10n.t("detail_payload_expand", appState.appLanguage)
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    cardState.togglePayloadExpanded()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Text(label)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isExpired ? palette.textMuted : palette.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Image(systemName: cardState.isPayloadExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.textSecondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(palette.appBackground)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(cardBorderColor, lineWidth: 1)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("detailPayloadToggleButton")
+            .accessibilityLabel(label)
+            .accessibilityValue(cardState.isPayloadExpanded ? "expanded" : "collapsed")
+        }
+        .padding(.top, 8)
+        .overlay(alignment: .top) {
+            Rectangle().fill(cardBorderColor).frame(height: 0.5)
+        }
+    }
+
     private var payloadHeader: some View {
         Text(L10n.t("detail_payload_heading", appState.appLanguage))
             .font(.caption.weight(.bold))
             .foregroundStyle(palette.textSecondary)
-            .padding(.top, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .overlay(alignment: .top) {
-                Rectangle().fill(cardBorderColor).frame(height: 0.5)
-            }
     }
 
     private var metadataSection: some View {
@@ -885,24 +931,31 @@ private struct InlineExpandedCardView: View {
 
                 reasonSection
                 scanSection
-                payloadHeader
+                payloadToggleRow
 
-                if let payload = event.payload, !payload.fields.isEmpty {
-                    ForEach(Array(payload.fields.enumerated()), id: \.offset) { _, field in
-                        PayloadFieldRow(field: field)
+                if cardState.isPayloadExpanded {
+                    VStack(alignment: .leading, spacing: 10) {
+                        payloadHeader
+
+                        if let payload = event.payload, !payload.fields.isEmpty {
+                            ForEach(Array(payload.fields.enumerated()), id: \.offset) { _, field in
+                                PayloadFieldRow(field: field)
+                            }
+                            if payload.truncated {
+                                Text(L10n.t("detail_payload_truncated", appState.appLanguage))
+                                    .font(.caption)
+                                    .foregroundStyle(SentinelSemanticColors.warningText(isDark: isDark))
+                            }
+                        } else {
+                            Text(L10n.f("detail_payload_ref", appState.appLanguage, event.bodyRef ?? "none"))
+                                .font(.caption.monospaced())
+                                .foregroundStyle(palette.textSecondary)
+                            Text(L10n.t("detail_payload_empty", appState.appLanguage))
+                                .font(.footnote)
+                                .foregroundStyle(palette.textSecondary)
+                        }
                     }
-                    if payload.truncated {
-                        Text(L10n.t("detail_payload_truncated", appState.appLanguage))
-                            .font(.caption)
-                            .foregroundStyle(SentinelSemanticColors.warningText(isDark: isDark))
-                    }
-                } else {
-                    Text(L10n.f("detail_payload_ref", appState.appLanguage, event.bodyRef ?? "none"))
-                        .font(.caption.monospaced())
-                        .foregroundStyle(palette.textSecondary)
-                    Text(L10n.t("detail_payload_empty", appState.appLanguage))
-                        .font(.footnote)
-                        .foregroundStyle(palette.textSecondary)
+                    .accessibilityIdentifier("detailPayloadContent")
                 }
 
                 metadataSection

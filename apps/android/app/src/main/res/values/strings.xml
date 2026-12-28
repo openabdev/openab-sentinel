@@ -112,6 +112,8 @@
     <string name="detail_scan_hits">Scan Hits</string>
     <string name="detail_scan_escalated"> (Escalated)</string>
     <string name="detail_payload_heading">Request payload (untrusted input)</string>
+    <string name="detail_payload_expand">Show payload</string>
+    <string name="detail_payload_collapse">Hide payload</string>
     <string name="detail_payload_truncated">(Truncated by server)</string>
     <string name="detail_expired_banner">This request has expired</string>
     <string name="detail_expired_label">Expired</string>

@@ -149,6 +149,8 @@
 "detail_scan_escalated_label" = "Escalation";
 "detail_scan_escalated_value" = "Escalated";
 "detail_payload_heading" = "Request payload (untrusted input)";
+"detail_payload_expand" = "Show payload";
+"detail_payload_collapse" = "Hide payload";
 "detail_payload_truncated" = "(Truncated by server)";
 "detail_payload_ref" = "Ref: %@";
 "detail_payload_empty" = "No decoded request payload attached to this event.";

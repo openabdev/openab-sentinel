@@ -149,6 +149,8 @@
 "detail_scan_escalated_label" = "升級風險";
 "detail_scan_escalated_value" = "已升級";
 "detail_payload_heading" = "請求內容（未信任輸入）";
+"detail_payload_expand" = "顯示 payload";
+"detail_payload_collapse" = "收合 payload";
 "detail_payload_truncated" = "（伺服器已截斷超長內容）";
 "detail_payload_ref" = "引用：%@";
 "detail_payload_empty" = "此事件未附帶解碼後的請求內容。";
