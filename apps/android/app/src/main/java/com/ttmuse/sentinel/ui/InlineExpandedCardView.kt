@@ -780,17 +780,15 @@ class InlineExpandedCardView(
                         }
                     })
                     contentRow.addView(TextView(context).apply {
-                        text = SafeMarkdownRenderer.renderToSpannable(
-                            source = field.value,
-                            style = mdStyle,
-                            onLinkClick = { url -> onOpenMarkdownUrl(url) }
+                        SafeMarkdownRenderer.configureRenderedMarkdownTextView(
+                            textView = this,
+                            renderedText = SafeMarkdownRenderer.renderToSpannable(
+                                source = field.value,
+                                style = mdStyle,
+                                onLinkClick = { url -> onOpenMarkdownUrl(url) }
+                            ),
+                            primaryTextColor = primaryText
                         )
-                        textSize = 13f
-                        setTextColor(primaryText)
-                        setLineSpacing(0f, 1.15f)
-                        movementMethod = LinkMovementMethod.getInstance()
-                        highlightColor = Color.TRANSPARENT
-                        setTextIsSelectable(true)
                         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                     })
                     box.addView(contentRow)

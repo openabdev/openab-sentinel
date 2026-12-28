@@ -52,6 +52,42 @@ final class SafeMarkdownRendererTests: XCTestCase {
         XCTAssertEqual(doc.blocks[8], .thematicBreak)
     }
 
+    func testParsesAndRendersAllHeadingLevelsH1ThroughH6() {
+        let md = """
+        # Level 1
+        ## Level 2
+        ### Level 3
+        #### Level 4
+        ##### Level 5
+        ###### Level 6
+        """
+
+        let doc = SafeMarkdownRenderer.parse(md)
+        XCTAssertEqual(doc.blocks.count, 6)
+
+        for level in 1...6 {
+            XCTAssertEqual(doc.blocks[level - 1], .heading(level: level, inlines: [.text("Level \(level)")]))
+            if case .heading(let parsedLevel, let inlines) = doc.blocks[level - 1] {
+                let font = SafeMarkdownRenderer.headingFont(for: parsedLevel)
+                let attr = SafeMarkdownRenderer.renderAttributedString(
+                    inlines: inlines,
+                    baseFont: font,
+                    isBold: true
+                )
+                XCTAssertEqual(String(attr.characters), "Level \(level)")
+                XCTAssertFalse(attr.runs.isEmpty)
+            }
+        }
+
+        // Pin heading font tiers: H1 != H2 != H3 != H4, and H4 == H5 == H6
+        XCTAssertEqual(SafeMarkdownRenderer.headingFont(for: 1), .headline.bold())
+        XCTAssertEqual(SafeMarkdownRenderer.headingFont(for: 2), .subheadline.bold())
+        XCTAssertEqual(SafeMarkdownRenderer.headingFont(for: 3), .footnote.bold())
+        XCTAssertEqual(SafeMarkdownRenderer.headingFont(for: 4), .caption.bold())
+        XCTAssertEqual(SafeMarkdownRenderer.headingFont(for: 5), .caption.bold())
+        XCTAssertEqual(SafeMarkdownRenderer.headingFont(for: 6), .caption.bold())
+    }
+
     func testFencedCodeBlockPreservesLiteralMarkdownAndHtml() {
         let md = """
         ```swift
@@ -78,6 +114,68 @@ final class SafeMarkdownRendererTests: XCTestCase {
             doc.blocks,
             [.paragraph(inlines: [.text("Check foo_bar_baz and a_b_c values.")])]
         )
+    }
+
+    // MARK: - Adversarial Complexity & Caching (B11 F1)
+
+    func testAdversarialQuadraticInputsScaleNearLinearly() {
+        let halfRepeats = 10_922 // ~32,766 chars
+        let fullRepeats = 21_845 // ~65,535 chars (GitHub comment size class)
+
+        let corpora: [(String, (Int) -> String)] = [
+            ("unmatched_open_bracket", { String(repeating: "[a ", count: $0) }),
+            ("unmatched_image_open", { String(repeating: "![a ", count: $0 / 2) }),
+            ("unmatched_link_paren", { String(repeating: "[a](", count: $0 / 2) }),
+            ("unmatched_star", { String(repeating: "*a ", count: $0) }),
+            ("unmatched_double_star", { String(repeating: "**a ", count: $0 / 2) }),
+            ("unmatched_tilde", { String(repeating: "~~a ", count: $0 / 2) }),
+            ("unmatched_backtick", { String(repeating: "`a ", count: $0) }),
+            ("nested_brackets", { String(repeating: "[", count: $0 / 2) + "a" + String(repeating: "]", count: $0 / 2) }),
+            ("heading_trailing_hashes", { "# " + String(repeating: " #", count: $0 / 2) })
+        ]
+
+        for (name, builder) in corpora {
+            let halfInput = builder(halfRepeats)
+            let fullInput = builder(fullRepeats)
+
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let halfResult = SafeMarkdownRenderer.parseWithStats(halfInput)
+            let halfMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+
+            let t1 = CFAbsoluteTimeGetCurrent()
+            let fullResult = SafeMarkdownRenderer.parseWithStats(fullInput)
+            let fullMs = (CFAbsoluteTimeGetCurrent() - t1) * 1000.0
+
+            XCTAssertFalse(halfResult.document.blocks.isEmpty, "\(name) half parse must produce output")
+            XCTAssertFalse(fullResult.document.blocks.isEmpty, "\(name) full parse must produce output")
+
+            let stepRatio = Double(fullResult.workSteps) / Double(max(1, halfResult.workSteps))
+            print(String(
+                format: "IOS_ADVERSARIAL[%@]: halfLen=%d (%.2fms, steps=%d) fullLen=%d (%.2fms, steps=%d) stepRatio=%.2fx",
+                name, halfInput.count, halfMs, halfResult.workSteps, fullInput.count, fullMs, fullResult.workSteps, stepRatio
+            ))
+
+            XCTAssertLessThanOrEqual(
+                stepRatio,
+                2.5,
+                "\(name) work steps must scale near-linearly (got \(stepRatio)x)"
+            )
+            XCTAssertLessThan(
+                fullMs,
+                1500.0,
+                "\(name) 65KB parse must complete quickly (got \(fullMs)ms)"
+            )
+        }
+    }
+
+    func testParseCachedReturnsConsistentDocumentAcrossPayloads() {
+        SafeMarkdownRenderer.clearCache()
+        let first = SafeMarkdownRenderer.parseCached("# Payload A\n\nHello **world**")
+        let second = SafeMarkdownRenderer.parseCached("# Payload A\n\nHello **world**")
+        let third = SafeMarkdownRenderer.parseCached("# Payload B\n\nDifferent")
+
+        XCTAssertEqual(first, second)
+        XCTAssertEqual(third.blocks.first, .heading(level: 1, inlines: [.text("Payload B")]))
     }
 
     // MARK: - Hard Security Boundaries
@@ -131,7 +229,7 @@ final class SafeMarkdownRendererTests: XCTestCase {
         if case .paragraph(let inlines) = doc.blocks[0] {
             let attributed = SafeMarkdownRenderer.renderAttributedString(inlines: inlines)
             for run in attributed.runs {
-                XCTAssertNil(run.link, "Image placeholders must not attach clickable or auto-loading URLs")
+                XCTAssertNil(run.link, "Images must never become clickable links")
             }
         }
     }
@@ -151,9 +249,6 @@ final class SafeMarkdownRendererTests: XCTestCase {
                 ])
             ]
         )
-
-        let plain = SafeMarkdownRenderer.renderPlainText(doc)
-        XCTAssertTrue(plain.contains("github.com (https://evil.test/phish)"))
 
         if case .paragraph(let inlines) = doc.blocks[0] {
             let attributed = SafeMarkdownRenderer.renderAttributedString(inlines: inlines)

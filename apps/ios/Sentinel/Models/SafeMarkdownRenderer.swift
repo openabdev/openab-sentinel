@@ -43,6 +43,14 @@ struct SafeMarkdownDocument: Equatable {
 ///   host, rejecting `javascript:`, `file:`, `data:`, `tel:`, `sms:`, `mailto:`, etc.
 /// - Clickable links ALWAYS reveal their destination URL visibly when anchor text differs
 ///   from the destination URL so deceptive link text cannot hide phishing targets.
+/// - Parsing is linear / work-bounded (pre-indexed bracket/delimiter lookup + bounded
+///   recursion depth + operation budget proportional to input length) so adversarial
+///   untrusted payloads cannot stall the UI thread.
+///
+/// Explicit non-goals for `#487`/`#488`:
+/// - Markdown tables (`| col |`) and GFM task lists (`- [x]`) are intentionally out of
+///   scope and tracked in a follow-up issue. The Raw toggle preserves full fidelity with
+///   zero information loss.
 enum SafeMarkdownRenderer {
     private static let markdownFieldLabels: Set<String> = [
         "comment",
@@ -50,6 +58,38 @@ enum SafeMarkdownRenderer {
         "review body",
         "review comment"
     ]
+
+    private static let maxInlineDepth = 16
+
+    private final class CachedDocument: NSObject {
+        let document: SafeMarkdownDocument
+        init(_ document: SafeMarkdownDocument) {
+            self.document = document
+        }
+    }
+
+    private static let documentCache: NSCache<NSString, CachedDocument> = {
+        let cache = NSCache<NSString, CachedDocument>()
+        cache.countLimit = 32
+        return cache
+    }()
+
+    /// Returns a cached `SafeMarkdownDocument` for `source`, parsing once per distinct payload
+    /// so SwiftUI view re-layouts do not re-parse on every render pass.
+    static func parseCached(_ source: String) -> SafeMarkdownDocument {
+        let key = source as NSString
+        if let cached = documentCache.object(forKey: key) {
+            return cached.document
+        }
+        let parsed = parse(source)
+        documentCache.setObject(CachedDocument(parsed), forKey: key)
+        return parsed
+    }
+
+    /// Clears the parsed document cache (for unit tests).
+    static func clearCache() {
+        documentCache.removeAllObjects()
+    }
 
     /// Returns `true` only for detail-view payload fields that carry user/agent prose
     /// (`comment` / `body` fields). Non-body metadata fields (`Title`, `Labels`, `State`,
@@ -61,6 +101,16 @@ enum SafeMarkdownRenderer {
         }
         let normalized = fieldLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return markdownFieldLabels.contains(normalized)
+    }
+
+    /// Returns the native SwiftUI `Font` for a heading level (`1...6`).
+    static func headingFont(for level: Int) -> Font {
+        switch level {
+        case 1: return .headline.bold()
+        case 2: return .subheadline.bold()
+        case 3: return .footnote.bold()
+        default: return .caption.bold()
+        }
     }
 
     /// Strictly validates a Markdown link destination URL.
@@ -93,23 +143,29 @@ enum SafeMarkdownRenderer {
     /// Formats a safe, non-loading image placeholder string.
     static func formatImagePlaceholder(alt: String, url: String) -> String {
         let cleanAlt = alt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanUrl = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleanAlt.isEmpty {
-            return "[Image: (\(cleanUrl))]"
+        let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch (cleanAlt.isEmpty, cleanURL.isEmpty) {
+        case (false, false):
+            return "[Image: \(cleanAlt) (\(cleanURL))]"
+        case (false, true):
+            return "[Image: \(cleanAlt)]"
+        case (true, false):
+            return "[Image: (\(cleanURL))]"
+        case (true, true):
+            return "[Image]"
         }
-        return "[Image: \(cleanAlt) (\(cleanUrl))]"
     }
 
-    /// Formats a clickable link display string that visibly reveals the destination URL
-    /// whenever the anchor label does not already match the URL.
+    /// Formats a clickable link label so the destination URL is always visibly disclosed
+    /// unless the anchor text already matches the destination URL.
     static func formatVisibleLinkText(label: String, url: URL) -> String {
         let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let dest = url.absoluteString
         if cleanLabel.isEmpty {
             return dest
         }
-        if cleanLabel.lowercased() == dest.lowercased() {
-            return cleanLabel
+        if cleanLabel.caseInsensitiveCompare(dest) == .orderedSame {
+            return dest
         }
         return "\(cleanLabel) (\(dest))"
     }
@@ -117,12 +173,20 @@ enum SafeMarkdownRenderer {
     // MARK: - Block Parser
 
     static func parse(_ source: String) -> SafeMarkdownDocument {
+        parseWithStats(source).document
+    }
+
+    /// Parses `source` and returns both the AST and total work steps executed
+    /// (used by adversarial complexity tests to verify near-linear scaling).
+    static func parseWithStats(_ source: String) -> (document: SafeMarkdownDocument, workSteps: Int) {
         let normalized = source
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        let lines = normalized.components(separatedBy: "\n")
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+
         var blocks: [SafeMarkdownBlock] = []
         var index = 0
+        var totalWorkSteps = lines.count
 
         while index < lines.count {
             let line = lines[index]
@@ -152,7 +216,9 @@ enum SafeMarkdownRenderer {
 
             // 2. ATX Heading (# .. ######)
             if let heading = parseHeading(trimmed) {
-                blocks.append(.heading(level: heading.level, inlines: parseInlines(heading.text)))
+                let (inlines, steps) = parseInlinesWithStats(heading.text)
+                totalWorkSteps += steps
+                blocks.append(.heading(level: heading.level, inlines: inlines))
                 index += 1
                 continue
             }
@@ -177,20 +243,26 @@ enum SafeMarkdownRenderer {
                     quoteLines.append(content)
                     index += 1
                 }
-                blocks.append(.blockquote(inlines: parseInlines(quoteLines.joined(separator: "\n"))))
+                let (inlines, steps) = parseInlinesWithStats(quoteLines.joined(separator: "\n"))
+                totalWorkSteps += steps
+                blocks.append(.blockquote(inlines: inlines))
                 continue
             }
 
             // 5. Bullet list item (- / * / + followed by space)
             if let bullet = parseBulletItem(line) {
-                blocks.append(.bulletItem(indent: bullet.indent, inlines: parseInlines(bullet.text)))
+                let (inlines, steps) = parseInlinesWithStats(bullet.text)
+                totalWorkSteps += steps
+                blocks.append(.bulletItem(indent: bullet.indent, inlines: inlines))
                 index += 1
                 continue
             }
 
             // 6. Numbered list item (1. / 2) followed by space)
             if let numbered = parseNumberedItem(line) {
-                blocks.append(.numberedItem(number: numbered.number, indent: numbered.indent, inlines: parseInlines(numbered.text)))
+                let (inlines, steps) = parseInlinesWithStats(numbered.text)
+                totalWorkSteps += steps
+                blocks.append(.numberedItem(number: numbered.number, indent: numbered.indent, inlines: inlines))
                 index += 1
                 continue
             }
@@ -213,10 +285,12 @@ enum SafeMarkdownRenderer {
                 paraLines.append(nextLine)
                 index += 1
             }
-            blocks.append(.paragraph(inlines: parseInlines(paraLines.joined(separator: "\n"))))
+            let (inlines, steps) = parseInlinesWithStats(paraLines.joined(separator: "\n"))
+            totalWorkSteps += steps
+            blocks.append(.paragraph(inlines: inlines))
         }
 
-        return SafeMarkdownDocument(blocks: blocks)
+        return (SafeMarkdownDocument(blocks: blocks), totalWorkSteps)
     }
 
     private struct FenceStart {
@@ -244,28 +318,49 @@ enum SafeMarkdownRenderer {
     }
 
     private static func parseHeading(_ trimmed: String) -> (level: Int, text: String)? {
-        let hashes = trimmed.prefix(while: { $0 == "#" }).count
+        let chars = Array(trimmed)
+        var hashes = 0
+        while hashes < chars.count && chars[hashes] == "#" {
+            hashes += 1
+        }
         guard hashes >= 1 && hashes <= 6 else { return nil }
-        let afterHashes = trimmed.dropFirst(hashes)
-        guard afterHashes.first == " " || afterHashes.first == "\t" else { return nil }
-        var text = String(afterHashes).trimmingCharacters(in: .whitespaces)
-        // Strip optional closing ### sequence if preceded by whitespace
-        while text.hasSuffix("#") {
-            let withoutTrailing = text.dropLast(text.reversed().prefix(while: { $0 == "#" }).count)
-            if withoutTrailing.isEmpty || withoutTrailing.last == " " || withoutTrailing.last == "\t" {
-                text = String(withoutTrailing).trimmingCharacters(in: .whitespaces)
+        guard hashes < chars.count && (chars[hashes] == " " || chars[hashes] == "\t") else { return nil }
+        // Single-pass O(n) trim of optional closing ### sequences preceded by whitespace
+        var start = hashes
+        var end = chars.count
+        while start < end && (chars[start] == " " || chars[start] == "\t") { start += 1 }
+        while end > start && (chars[end - 1] == " " || chars[end - 1] == "\t") { end -= 1 }
+        while end > start && chars[end - 1] == "#" {
+            var candidateEnd = end
+            while candidateEnd > start && chars[candidateEnd - 1] == "#" {
+                candidateEnd -= 1
+            }
+            if candidateEnd == start || chars[candidateEnd - 1] == " " || chars[candidateEnd - 1] == "\t" {
+                end = candidateEnd
+                while end > start && (chars[end - 1] == " " || chars[end - 1] == "\t") {
+                    end -= 1
+                }
             } else {
                 break
             }
         }
-        return (hashes, text)
+        return (hashes, String(chars[start..<end]))
     }
 
     private static func isThematicBreak(_ trimmed: String) -> Bool {
-        let compact = trimmed.filter { $0 != " " && $0 != "\t" }
-        guard compact.count >= 3, let first = compact.first else { return false }
-        guard first == "-" || first == "*" || first == "_" else { return false }
-        return compact.allSatisfy { $0 == first }
+        var marker: Character?
+        var count = 0
+        for ch in trimmed {
+            if ch == " " || ch == "\t" { continue }
+            if let m = marker {
+                if ch != m { return false }
+            } else {
+                guard ch == "-" || ch == "*" || ch == "_" else { return false }
+                marker = ch
+            }
+            count += 1
+        }
+        return count >= 3
     }
 
     private static func parseBulletItem(_ line: String) -> (indent: Int, text: String)? {
@@ -295,13 +390,162 @@ enum SafeMarkdownRenderer {
         return ("\(digits)\(delim)", min(indent, 4), text)
     }
 
-    // MARK: - Inline Parser
+    // MARK: - Linear / Work-Bounded Inline Parser
+
+    /// Precomputed O(n) index of matching brackets, parentheses, backtick runs, and
+    /// closing delimiter positions so inline parsing never rescans the tail of the input.
+    private struct InlineIndex {
+        let matchingCloseBracket: [Int]
+        let matchingCloseParen: [Int]
+        let tickRunsByLength: [Int: [Int]]
+        let tripleStar: [Int]
+        let doubleStar: [Int]
+        let doubleUnder: [Int]
+        let doubleTilde: [Int]
+        let singleStar: [Int]
+        let singleUnder: [Int]
+
+        init(_ chars: [Character]) {
+            let n = chars.count
+            var closeBracket = [Int](repeating: -1, count: n)
+            var closeParen = [Int](repeating: -1, count: n)
+            var bracketStack: [Int] = []
+            var parenStack: [Int] = []
+            var ticks: [Int: [Int]] = [:]
+            var tripleStar: [Int] = []
+            var doubleStar: [Int] = []
+            var doubleUnder: [Int] = []
+            var doubleTilde: [Int] = []
+            var singleStar: [Int] = []
+            var singleUnder: [Int] = []
+
+            var i = 0
+            while i < n {
+                let ch = chars[i]
+                switch ch {
+                case "\n":
+                    bracketStack.removeAll(keepingCapacity: true)
+                    parenStack.removeAll(keepingCapacity: true)
+                case "[":
+                    bracketStack.append(i)
+                case "]":
+                    if let open = bracketStack.popLast() {
+                        closeBracket[open] = i
+                    }
+                case "(":
+                    parenStack.append(i)
+                case ")":
+                    if let open = parenStack.popLast() {
+                        closeParen[open] = i
+                    }
+                case "`":
+                    var run = 1
+                    while i + run < n && chars[i + run] == "`" {
+                        run += 1
+                    }
+                    ticks[run, default: []].append(i)
+                    i += run
+                    continue
+                case "*":
+                    if i + 2 < n && chars[i + 1] == "*" && chars[i + 2] == "*" {
+                        tripleStar.append(i)
+                    }
+                    if i + 1 < n && chars[i + 1] == "*" {
+                        doubleStar.append(i)
+                    }
+                    if i > 0 && !chars[i - 1].isWhitespace {
+                        singleStar.append(i)
+                    }
+                case "_":
+                    if i + 1 < n && chars[i + 1] == "_" && SafeMarkdownRenderer.isWordBoundaryAfter(chars, indexAfter: i + 2) {
+                        doubleUnder.append(i)
+                    }
+                    if i > 0 && !chars[i - 1].isWhitespace && SafeMarkdownRenderer.isWordBoundaryAfter(chars, indexAfter: i + 1) {
+                        singleUnder.append(i)
+                    }
+                case "~":
+                    if i + 1 < n && chars[i + 1] == "~" {
+                        doubleTilde.append(i)
+                    }
+                default:
+                    break
+                }
+                i += 1
+            }
+
+            self.matchingCloseBracket = closeBracket
+            self.matchingCloseParen = closeParen
+            self.tickRunsByLength = ticks
+            self.tripleStar = tripleStar
+            self.doubleStar = doubleStar
+            self.doubleUnder = doubleUnder
+            self.doubleTilde = doubleTilde
+            self.singleStar = singleStar
+            self.singleUnder = singleUnder
+        }
+
+        func firstInSorted(_ list: [Int], minInclusive: Int, maxInclusive: Int) -> Int? {
+            guard !list.isEmpty, minInclusive <= maxInclusive else { return nil }
+            guard let last = list.last, last >= minInclusive else { return nil }
+            var lo = 0
+            var hi = list.count
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if list[mid] < minInclusive {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            guard lo < list.count, list[lo] <= maxInclusive else { return nil }
+            return list[lo]
+        }
+
+        func findClosingTicks(from start: Int, count: Int, rangeEnd: Int) -> Int? {
+            guard let list = tickRunsByLength[count] else { return nil }
+            return firstInSorted(list, minInclusive: start, maxInclusive: rangeEnd - count)
+        }
+    }
 
     static func parseInlines(_ input: String) -> [SafeMarkdownInline] {
+        parseInlinesWithStats(input).inlines
+    }
+
+    private static func parseInlinesWithStats(_ input: String) -> (inlines: [SafeMarkdownInline], workSteps: Int) {
+        let chars = Array(input)
+        guard !chars.isEmpty else { return ([], 0) }
+        let index = InlineIndex(chars)
+        var budget = max(4096, chars.count * 16)
+        var workSteps = chars.count
+        let inlines = parseInlinesRange(
+            chars,
+            rangeStart: 0,
+            rangeEnd: chars.count,
+            index: index,
+            depth: 0,
+            budget: &budget,
+            workSteps: &workSteps
+        )
+        return (inlines, workSteps)
+    }
+
+    private static func parseInlinesRange(
+        _ chars: [Character],
+        rangeStart: Int,
+        rangeEnd: Int,
+        index: InlineIndex,
+        depth: Int,
+        budget: inout Int,
+        workSteps: inout Int
+    ) -> [SafeMarkdownInline] {
+        guard rangeStart < rangeEnd else { return [] }
+        if depth >= maxInlineDepth || budget <= 0 {
+            return [.text(String(chars[rangeStart..<rangeEnd]))]
+        }
+
         var result: [SafeMarkdownInline] = []
         var buffer = ""
-        let chars = Array(input)
-        var i = 0
+        var i = rangeStart
 
         func flushBuffer() {
             if !buffer.isEmpty {
@@ -310,16 +554,23 @@ enum SafeMarkdownRenderer {
             }
         }
 
-        while i < chars.count {
+        while i < rangeEnd {
+            if budget <= 0 {
+                buffer.append(contentsOf: chars[i..<rangeEnd])
+                break
+            }
+            budget -= 1
+            workSteps += 1
+
             let ch = chars[i]
 
             // 1. Inline code (`...`)
             if ch == "`" {
                 var tickCount = 0
-                while i + tickCount < chars.count && chars[i + tickCount] == "`" {
+                while i + tickCount < rangeEnd && chars[i + tickCount] == "`" {
                     tickCount += 1
                 }
-                if let closeIdx = findClosingTicks(chars, from: i + tickCount, count: tickCount) {
+                if let closeIdx = index.findClosingTicks(from: i + tickCount, count: tickCount, rangeEnd: rangeEnd) {
                     flushBuffer()
                     let codeContent = String(chars[(i + tickCount)..<closeIdx])
                     result.append(.code(codeContent))
@@ -329,8 +580,8 @@ enum SafeMarkdownRenderer {
             }
 
             // 2. Image: ![alt](url) -> NEVER auto-loads, renders as inspectable placeholder
-            if ch == "!" && i + 1 < chars.count && chars[i + 1] == "[" {
-                if let parsed = parseBracketParen(chars, openBracketIndex: i + 1) {
+            if ch == "!" && i + 1 < rangeEnd && chars[i + 1] == "[" {
+                if let parsed = parseBracketParen(chars, openBracketIndex: i + 1, rangeEnd: rangeEnd, index: index) {
                     flushBuffer()
                     result.append(.image(alt: parsed.label, url: parsed.target))
                     i = parsed.nextIndex
@@ -340,7 +591,7 @@ enum SafeMarkdownRenderer {
 
             // 3. Link: [label](url) -> strictly validated http/https; unsafe schemes stay literal
             if ch == "[" {
-                if let parsed = parseBracketParen(chars, openBracketIndex: i) {
+                if let parsed = parseBracketParen(chars, openBracketIndex: i, rangeEnd: rangeEnd, index: index) {
                     if let validURL = validatedLinkURL(parsed.target) {
                         flushBuffer()
                         result.append(.link(label: parsed.label, url: validURL))
@@ -356,35 +607,59 @@ enum SafeMarkdownRenderer {
             }
 
             // 4. Bold+Italic (***text***)
-            if ch == "*" && i + 2 < chars.count && chars[i + 1] == "*" && chars[i + 2] == "*" {
-                if let closeIdx = findClosingDelimiter(chars, from: i + 3, delimiter: "***") {
+            if ch == "*" && i + 2 < rangeEnd && chars[i + 1] == "*" && chars[i + 2] == "*" {
+                if let closeIdx = index.firstInSorted(index.tripleStar, minInclusive: i + 4, maxInclusive: rangeEnd - 3) {
                     flushBuffer()
-                    let inner = String(chars[(i + 3)..<closeIdx])
-                    result.append(.boldItalic(parseInlines(inner)))
+                    let children = parseInlinesRange(
+                        chars,
+                        rangeStart: i + 3,
+                        rangeEnd: closeIdx,
+                        index: index,
+                        depth: depth + 1,
+                        budget: &budget,
+                        workSteps: &workSteps
+                    )
+                    result.append(.boldItalic(children))
                     i = closeIdx + 3
                     continue
                 }
             }
 
             // 5. Bold (**text** or __text__)
-            if (ch == "*" || ch == "_") && i + 1 < chars.count && chars[i + 1] == ch {
-                let delim = String([ch, ch])
+            if (ch == "*" || ch == "_") && i + 1 < rangeEnd && chars[i + 1] == ch {
                 let canOpen = ch == "*" || isWordBoundaryBefore(chars, index: i)
-                if canOpen, let closeIdx = findClosingDelimiter(chars, from: i + 2, delimiter: delim, requireWordBoundaryAfter: ch == "_") {
+                let list = ch == "*" ? index.doubleStar : index.doubleUnder
+                if canOpen, let closeIdx = index.firstInSorted(list, minInclusive: i + 3, maxInclusive: rangeEnd - 2) {
                     flushBuffer()
-                    let inner = String(chars[(i + 2)..<closeIdx])
-                    result.append(.bold(parseInlines(inner)))
+                    let children = parseInlinesRange(
+                        chars,
+                        rangeStart: i + 2,
+                        rangeEnd: closeIdx,
+                        index: index,
+                        depth: depth + 1,
+                        budget: &budget,
+                        workSteps: &workSteps
+                    )
+                    result.append(.bold(children))
                     i = closeIdx + 2
                     continue
                 }
             }
 
             // 6. Strikethrough (~~text~~)
-            if ch == "~" && i + 1 < chars.count && chars[i + 1] == "~" {
-                if let closeIdx = findClosingDelimiter(chars, from: i + 2, delimiter: "~~") {
+            if ch == "~" && i + 1 < rangeEnd && chars[i + 1] == "~" {
+                if let closeIdx = index.firstInSorted(index.doubleTilde, minInclusive: i + 3, maxInclusive: rangeEnd - 2) {
                     flushBuffer()
-                    let inner = String(chars[(i + 2)..<closeIdx])
-                    result.append(.strikethrough(parseInlines(inner)))
+                    let children = parseInlinesRange(
+                        chars,
+                        rangeStart: i + 2,
+                        rangeEnd: closeIdx,
+                        index: index,
+                        depth: depth + 1,
+                        budget: &budget,
+                        workSteps: &workSteps
+                    )
+                    result.append(.strikethrough(children))
                     i = closeIdx + 2
                     continue
                 }
@@ -392,12 +667,21 @@ enum SafeMarkdownRenderer {
 
             // 7. Italic (*text* or _text_)
             if ch == "*" || ch == "_" {
-                let canOpen = (i + 1 < chars.count && !chars[i + 1].isWhitespace)
+                let canOpen = (i + 1 < rangeEnd && !chars[i + 1].isWhitespace)
                     && (ch == "*" || isWordBoundaryBefore(chars, index: i))
-                if canOpen, let closeIdx = findClosingSingleDelimiter(chars, from: i + 1, marker: ch, requireWordBoundaryAfter: ch == "_") {
+                let list = ch == "*" ? index.singleStar : index.singleUnder
+                if canOpen, let closeIdx = index.firstInSorted(list, minInclusive: i + 2, maxInclusive: rangeEnd - 1) {
                     flushBuffer()
-                    let inner = String(chars[(i + 1)..<closeIdx])
-                    result.append(.italic(parseInlines(inner)))
+                    let children = parseInlinesRange(
+                        chars,
+                        rangeStart: i + 1,
+                        rangeEnd: closeIdx,
+                        index: index,
+                        depth: depth + 1,
+                        budget: &budget,
+                        workSteps: &workSteps
+                    )
+                    result.append(.italic(children))
                     i = closeIdx + 1
                     continue
                 }
@@ -411,99 +695,22 @@ enum SafeMarkdownRenderer {
         return result
     }
 
-    private static func findClosingTicks(_ chars: [Character], from start: Int, count: Int) -> Int? {
-        var j = start
-        while j < chars.count {
-            if chars[j] == "`" {
-                var run = 0
-                while j + run < chars.count && chars[j + run] == "`" {
-                    run += 1
-                }
-                if run == count {
-                    return j
-                }
-                j += run
-                continue
-            }
-            j += 1
-        }
-        return nil
-    }
-
     private static func parseBracketParen(
         _ chars: [Character],
-        openBracketIndex: Int
+        openBracketIndex: Int,
+        rangeEnd: Int,
+        index: InlineIndex
     ) -> (label: String, target: String, nextIndex: Int)? {
-        guard openBracketIndex < chars.count && chars[openBracketIndex] == "[" else { return nil }
-        var j = openBracketIndex + 1
-        var depth = 1
-        while j < chars.count && depth > 0 {
-            if chars[j] == "\n" { return nil }
-            if chars[j] == "[" { depth += 1 }
-            else if chars[j] == "]" { depth -= 1 }
-            if depth > 0 { j += 1 }
-        }
-        guard depth == 0, j + 1 < chars.count, chars[j + 1] == "(" else { return nil }
-        let label = String(chars[(openBracketIndex + 1)..<j])
-
-        var k = j + 2
-        var parenDepth = 1
-        while k < chars.count && parenDepth > 0 {
-            if chars[k] == "\n" { return nil }
-            if chars[k] == "(" { parenDepth += 1 }
-            else if chars[k] == ")" { parenDepth -= 1 }
-            if parenDepth > 0 { k += 1 }
-        }
-        guard parenDepth == 0 else { return nil }
-        let target = String(chars[(j + 2)..<k]).trimmingCharacters(in: .whitespaces)
-        return (label, target, k + 1)
-    }
-
-    private static func findClosingDelimiter(
-        _ chars: [Character],
-        from start: Int,
-        delimiter: String,
-        requireWordBoundaryAfter: Bool = false
-    ) -> Int? {
-        let delimChars = Array(delimiter)
-        let len = delimChars.count
-        var j = start
-        while j + len <= chars.count {
-            var matched = true
-            for k in 0..<len {
-                if chars[j + k] != delimChars[k] {
-                    matched = false
-                    break
-                }
-            }
-            if matched && j > start {
-                let afterOk = !requireWordBoundaryAfter || isWordBoundaryAfter(chars, indexAfter: j + len)
-                if afterOk {
-                    return j
-                }
-            }
-            j += 1
-        }
-        return nil
-    }
-
-    private static func findClosingSingleDelimiter(
-        _ chars: [Character],
-        from start: Int,
-        marker: Character,
-        requireWordBoundaryAfter: Bool
-    ) -> Int? {
-        var j = start
-        while j < chars.count {
-            if chars[j] == marker && j > start && !chars[j - 1].isWhitespace {
-                let afterOk = !requireWordBoundaryAfter || isWordBoundaryAfter(chars, indexAfter: j + 1)
-                if afterOk {
-                    return j
-                }
-            }
-            j += 1
-        }
-        return nil
+        guard openBracketIndex < rangeEnd, chars[openBracketIndex] == "[" else { return nil }
+        let closeBracket = index.matchingCloseBracket[openBracketIndex]
+        guard closeBracket >= 0, closeBracket < rangeEnd else { return nil }
+        let openParen = closeBracket + 1
+        guard openParen < rangeEnd, chars[openParen] == "(" else { return nil }
+        let closeParen = index.matchingCloseParen[openParen]
+        guard closeParen >= 0, closeParen < rangeEnd else { return nil }
+        let label = String(chars[(openBracketIndex + 1)..<closeBracket])
+        let target = String(chars[(openParen + 1)..<closeParen]).trimmingCharacters(in: .whitespaces)
+        return (label, target, closeParen + 1)
     }
 
     private static func isWordBoundaryBefore(_ chars: [Character], index: Int) -> Bool {

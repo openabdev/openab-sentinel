@@ -1340,7 +1340,7 @@ private struct SafeMarkdownContentView: View {
     }
 
     var body: some View {
-        let document = SafeMarkdownRenderer.parse(source)
+        let document = SafeMarkdownRenderer.parseCached(source)
         VStack(alignment: .leading, spacing: 6) {
             ForEach(Array(document.blocks.enumerated()), id: \.offset) { _, block in
                 blockView(block)
@@ -1354,14 +1354,7 @@ private struct SafeMarkdownContentView: View {
     private func blockView(_ block: SafeMarkdownBlock) -> some View {
         switch block {
         case .heading(let level, let inlines):
-            let headingFont: Font = {
-                switch level {
-                case 1: return .headline.bold()
-                case 2: return .subheadline.bold()
-                case 3: return .footnote.bold()
-                default: return .caption.bold()
-                }
-            }()
+            let headingFont = SafeMarkdownRenderer.headingFont(for: level)
             Text(SafeMarkdownRenderer.renderAttributedString(
                 inlines: inlines,
                 baseFont: headingFont,

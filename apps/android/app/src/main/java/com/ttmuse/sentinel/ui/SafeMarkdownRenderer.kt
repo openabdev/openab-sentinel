@@ -1,11 +1,16 @@
 package com.ttmuse.sentinel.ui
 
 import android.content.Intent
+import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
+import android.text.Selection
+import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextPaint
+import android.text.method.ArrowKeyMovementMethod
+import android.text.method.MovementMethod
 import android.text.style.BackgroundColorSpan
 import android.text.style.ClickableSpan
 import android.text.style.ForegroundColorSpan
@@ -14,7 +19,9 @@ import android.text.style.RelativeSizeSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
+import android.view.MotionEvent
 import android.view.View
+import android.widget.TextView
 import java.net.URI
 
 /**
@@ -66,6 +73,106 @@ data class SafeMarkdownStyle(
 )
 
 /**
+ * Pure-Kotlin representation of a single span emitted by [SafeMarkdownRenderer.renderToSpanModel]
+ * and applied verbatim to [SpannableStringBuilder] by [SafeMarkdownRenderer.renderToSpannable].
+ * Keeping this model explicit lets JVM unit tests verify exact rendered text, span ranges,
+ * heading scales, code/quote/list styling, and link click callbacks without Android framework stubs.
+ */
+sealed class RenderedMarkdownSpan {
+    abstract val start: Int
+    abstract val end: Int
+
+    data class Style(override val start: Int, override val end: Int, val typefaceStyle: Int) : RenderedMarkdownSpan()
+    data class RelativeSize(override val start: Int, override val end: Int, val proportion: Float) : RenderedMarkdownSpan()
+    data class Monospace(override val start: Int, override val end: Int) : RenderedMarkdownSpan()
+    data class BackgroundColor(override val start: Int, override val end: Int, val color: Int) : RenderedMarkdownSpan()
+    data class ForegroundColor(override val start: Int, override val end: Int, val color: Int) : RenderedMarkdownSpan()
+    data class Strikethrough(override val start: Int, override val end: Int) : RenderedMarkdownSpan()
+    data class LeadingMargin(override val start: Int, override val end: Int, val first: Int, val rest: Int) : RenderedMarkdownSpan()
+    data class ClickableLink(
+        override val start: Int,
+        override val end: Int,
+        val url: String,
+        val linkColor: Int,
+        val onClick: (String) -> Unit
+    ) : RenderedMarkdownSpan()
+}
+
+/**
+ * Pure-Kotlin rendered text + spans produced by [SafeMarkdownRenderer.renderToSpanModel].
+ */
+data class RenderedMarkdownText(
+    val text: String,
+    val spans: List<RenderedMarkdownSpan>
+)
+
+/**
+ * Minimal abstraction over [TextView] configuration so unit tests can verify that
+ * [SafeMarkdownRenderer.configureRenderedMarkdownTextView] always enables text selection
+ * BEFORE installing [SelectableLinkMovementMethod] (preventing AOSP `setTextIsSelectable(true)`
+ * from clobbering link clicks with plain [ArrowKeyMovementMethod]).
+ */
+internal interface MarkdownTextViewHost {
+    var textValue: CharSequence
+    var textSizeSp: Float
+    var primaryTextColor: Int
+    var lineSpacingAdd: Float
+    var lineSpacingMult: Float
+    var highlightColorValue: Int
+    var linksClickableValue: Boolean
+    var movementMethodValue: MovementMethod?
+    fun setTextIsSelectableFlag(selectable: Boolean)
+}
+
+/**
+ * MovementMethod that preserves full text selection (long-press copy / selection handles via
+ * [ArrowKeyMovementMethod]) while also dispatching single-tap clicks on [ClickableSpan]s.
+ */
+class SelectableLinkMovementMethod : ArrowKeyMovementMethod() {
+
+    override fun onTouchEvent(widget: TextView, buffer: Spannable, event: MotionEvent): Boolean {
+        if (event.action == MotionEvent.ACTION_UP) {
+            val layout = widget.layout
+            if (layout != null) {
+                val x = event.x - widget.totalPaddingLeft + widget.scrollX
+                val y = (event.y - widget.totalPaddingTop + widget.scrollY).toInt()
+                val line = layout.getLineForVertical(y)
+                val withinBounds = x >= layout.getLineLeft(line) && x <= layout.getLineRight(line)
+                val offset = layout.getOffsetForHorizontal(line, x)
+                val links = buffer.getSpans(offset, offset, ClickableSpan::class.java)
+                val handled = dispatchClickableSpanAtOffset(
+                    selectionStart = Selection.getSelectionStart(buffer),
+                    selectionEnd = Selection.getSelectionEnd(buffer),
+                    isWithinLineHorizontalBounds = withinBounds,
+                    spansAtOffset = links.map { span -> { span.onClick(widget) } }
+                )
+                if (handled) {
+                    return true
+                }
+            }
+        }
+        return super.onTouchEvent(widget, buffer, event)
+    }
+
+    companion object {
+        val instance: SelectableLinkMovementMethod by lazy { SelectableLinkMovementMethod() }
+
+        internal fun dispatchClickableSpanAtOffset(
+            selectionStart: Int,
+            selectionEnd: Int,
+            isWithinLineHorizontalBounds: Boolean,
+            spansAtOffset: List<() -> Unit>
+        ): Boolean {
+            if (selectionStart != selectionEnd) return false
+            if (!isWithinLineHorizontalBounds) return false
+            val first = spansAtOffset.firstOrNull() ?: return false
+            first()
+            return true
+        }
+    }
+}
+
+/**
  * Deterministic, zero-network, zero-WebView, zero-`Html.fromHtml` native Markdown parser
  * and renderer for untrusted detail-view payload `comment` / `body` fields (`#487`).
  *
@@ -78,6 +185,14 @@ data class SafeMarkdownStyle(
  *   host, rejecting `javascript:`, `file:`, `data:`, `tel:`, `sms:`, `mailto:`, etc.
  * - Clickable links ALWAYS reveal their destination URL visibly when anchor text differs
  *   from the destination URL so deceptive link text cannot hide phishing targets.
+ * - Parsing is linear / work-bounded (pre-indexed bracket/delimiter lookup + bounded
+ *   recursion depth + operation budget proportional to input length) so adversarial
+ *   untrusted payloads cannot stall the UI thread.
+ *
+ * Explicit non-goals for `#487`/`#488`:
+ * - Markdown tables (`| col |`) and GFM task lists (`- [x]`) are intentionally out of
+ *   scope and tracked in a follow-up issue. The Raw toggle preserves full fidelity with
+ *   zero information loss.
  */
 object SafeMarkdownRenderer {
 
@@ -87,6 +202,107 @@ object SafeMarkdownRenderer {
         "review body",
         "review comment"
     )
+
+    private const val MAX_INLINE_DEPTH = 16
+    private const val MAX_CACHE_ENTRIES = 32
+
+    private val documentCacheLock = Any()
+    private val documentCache = object : LinkedHashMap<String, SafeMarkdownDocument>(
+        MAX_CACHE_ENTRIES,
+        0.75f,
+        true
+    ) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SafeMarkdownDocument>?): Boolean {
+            return size > MAX_CACHE_ENTRIES
+        }
+    }
+
+    /**
+     * Returns a cached [SafeMarkdownDocument] for [source], parsing once per distinct payload
+     * so Android view re-renders do not re-parse on every layout pass.
+     */
+    fun parseCached(source: String): SafeMarkdownDocument {
+        synchronized(documentCacheLock) {
+            documentCache[source]?.let { return it }
+        }
+        val parsed = parse(source)
+        synchronized(documentCacheLock) {
+            documentCache[source] = parsed
+        }
+        return parsed
+    }
+
+    /**
+     * Clears the parsed document cache (for unit tests).
+     */
+    fun clearCache() {
+        synchronized(documentCacheLock) {
+            documentCache.clear()
+        }
+    }
+
+    /**
+     * Configures a [TextView] to display rendered Markdown with BOTH text selection and
+     * clickable [ClickableSpan] links.
+     *
+     * IMPORTANT: [TextView.setTextIsSelectable] internally replaces `movementMethod` with
+     * [ArrowKeyMovementMethod], so it MUST be called BEFORE setting
+     * [SelectableLinkMovementMethod.instance].
+     */
+    fun configureRenderedMarkdownTextView(
+        textView: TextView,
+        renderedText: CharSequence,
+        primaryTextColor: Int
+    ) {
+        applyRenderedMarkdownTextViewConfig(
+            host = object : MarkdownTextViewHost {
+                override var textValue: CharSequence
+                    get() = textView.text
+                    set(value) { textView.text = value }
+                override var textSizeSp: Float
+                    get() = textView.textSize
+                    set(value) { textView.textSize = value }
+                override var primaryTextColor: Int
+                    get() = textView.currentTextColor
+                    set(value) { textView.setTextColor(value) }
+                override var lineSpacingAdd: Float = 0f
+                override var lineSpacingMult: Float = 1.15f
+                override var highlightColorValue: Int
+                    get() = textView.highlightColor
+                    set(value) { textView.highlightColor = value }
+                override var linksClickableValue: Boolean
+                    get() = textView.linksClickable
+                    set(value) { textView.linksClickable = value }
+                override var movementMethodValue: MovementMethod?
+                    get() = textView.movementMethod
+                    set(value) { textView.movementMethod = value }
+                override fun setTextIsSelectableFlag(selectable: Boolean) {
+                    textView.setTextIsSelectable(selectable)
+                }
+            },
+            renderedText = renderedText,
+            primaryTextColor = primaryTextColor
+        )
+        textView.setLineSpacing(0f, 1.15f)
+    }
+
+    internal fun applyRenderedMarkdownTextViewConfig(
+        host: MarkdownTextViewHost,
+        renderedText: CharSequence,
+        primaryTextColor: Int
+    ) {
+        host.textValue = renderedText
+        host.textSizeSp = 13f
+        host.primaryTextColor = primaryTextColor
+        host.lineSpacingAdd = 0f
+        host.lineSpacingMult = 1.15f
+        host.highlightColorValue = Color.TRANSPARENT
+        // Must enable selection BEFORE installing SelectableLinkMovementMethod,
+        // because setTextIsSelectable(true) overwrites movementMethod with ArrowKeyMovementMethod.
+        host.setTextIsSelectableFlag(true)
+        host.linksClickableValue = true
+        host.movementMethodValue = SelectableLinkMovementMethod.instance
+    }
 
     /**
      * Returns `true` only for detail-view payload fields that carry user/agent prose
@@ -102,17 +318,25 @@ object SafeMarkdownRenderer {
     }
 
     /**
+     * Returns the [RelativeSizeSpan] scale factor for heading levels `1..6`.
+     */
+    fun headingScale(level: Int): Float = when (level) {
+        1 -> 1.30f
+        2 -> 1.18f
+        3 -> 1.08f
+        else -> 1.02f
+    }
+
+    /**
      * Strictly validates a Markdown link destination URL.
      * Allows ONLY `https://` or `http://` with a non-empty host and no control chars,
      * whitespace, or backslashes.
      */
-    fun validatedLinkUrl(raw: String?): String? {
-        if (raw.isNullOrEmpty()) return null
+    fun validatedLinkUrl(raw: String): String? {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return null
         for (ch in trimmed) {
-            val code = ch.code
-            if (code < 0x20 || code == 0x7F || ch.isWhitespace() || ch == '\\') {
+            if (ch.code < 0x20 || ch.code == 0x7F || ch.isWhitespace() || ch == '\\') {
                 return null
             }
         }
@@ -123,21 +347,17 @@ object SafeMarkdownRenderer {
         }
         val scheme = uri.scheme?.lowercase() ?: return null
         if (scheme != "https" && scheme != "http") return null
-        val host = uri.host
-        if (host.isNullOrEmpty()) return null
+        val host = uri.host ?: return null
+        if (host.isBlank()) return null
         return trimmed
     }
 
     /**
-     * Builds a safe external-browser [Intent] for a validated Markdown link URL.
-     * Returns `null` if the URL fails [validatedLinkUrl].
+     * Builds an `ACTION_VIEW` browser Intent ONLY for validated `http`/`https` URLs.
      */
-    fun buildExternalBrowserIntent(rawUrl: String?): Intent? {
-        val validUrl = validatedLinkUrl(rawUrl) ?: return null
-        return Intent(Intent.ACTION_VIEW, Uri.parse(validUrl)).apply {
-            addCategory(Intent.CATEGORY_BROWSABLE)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
+    fun buildExternalBrowserIntent(rawUrl: String): Intent? {
+        val valid = validatedLinkUrl(rawUrl) ?: return null
+        return Intent(Intent.ACTION_VIEW, Uri.parse(valid))
     }
 
     /**
@@ -146,31 +366,40 @@ object SafeMarkdownRenderer {
     fun formatImagePlaceholder(alt: String, url: String): String {
         val cleanAlt = alt.trim()
         val cleanUrl = url.trim()
-        return if (cleanAlt.isEmpty()) {
-            "[Image: ($cleanUrl)]"
-        } else {
-            "[Image: $cleanAlt ($cleanUrl)]"
+        return when {
+            cleanAlt.isNotEmpty() && cleanUrl.isNotEmpty() -> "[Image: $cleanAlt ($cleanUrl)]"
+            cleanAlt.isNotEmpty() -> "[Image: $cleanAlt]"
+            cleanUrl.isNotEmpty() -> "[Image: ($cleanUrl)]"
+            else -> "[Image]"
         }
     }
 
     /**
-     * Formats a clickable link display string that visibly reveals the destination URL
-     * whenever the anchor label does not already match the URL.
+     * Formats a clickable link label so the destination URL is always visibly disclosed
+     * unless the anchor text already matches the destination URL.
      */
     fun formatVisibleLinkText(label: String, url: String): String {
         val cleanLabel = label.trim()
         if (cleanLabel.isEmpty()) return url
-        if (cleanLabel.equals(url, ignoreCase = true)) return cleanLabel
+        if (cleanLabel.equals(url, ignoreCase = true)) return url
         return "$cleanLabel ($url)"
     }
 
     // MARK: - Block Parser
 
-    fun parse(source: String): SafeMarkdownDocument {
+    fun parse(source: String): SafeMarkdownDocument = parseWithStats(source).first
+
+    /**
+     * Parses [source] and returns both the AST and total work steps executed
+     * (used by adversarial complexity tests to verify near-linear scaling).
+     */
+    fun parseWithStats(source: String): Pair<SafeMarkdownDocument, Int> {
         val normalized = source.replace("\r\n", "\n").replace("\r", "\n")
         val lines = normalized.split("\n")
+
         val blocks = mutableListOf<SafeMarkdownBlock>()
         var index = 0
+        var totalWorkSteps = lines.size
 
         while (index < lines.size) {
             val line = lines[index]
@@ -202,7 +431,9 @@ object SafeMarkdownRenderer {
             // 2. ATX Heading (# .. ######)
             val heading = parseHeading(trimmed)
             if (heading != null) {
-                blocks.add(SafeMarkdownBlock.Heading(heading.first, parseInlines(heading.second)))
+                val (inlines, steps) = parseInlinesWithStats(heading.second)
+                totalWorkSteps += steps
+                blocks.add(SafeMarkdownBlock.Heading(heading.first, inlines))
                 index += 1
                 continue
             }
@@ -221,20 +452,22 @@ object SafeMarkdownRenderer {
                     val qTrimmed = lines[index].trim()
                     if (!qTrimmed.startsWith(">")) break
                     var content = qTrimmed.substring(1)
-                    if (content.startsWith(" ")) {
-                        content = content.substring(1)
-                    }
+                    if (content.startsWith(" ")) content = content.substring(1)
                     quoteLines.add(content)
                     index += 1
                 }
-                blocks.add(SafeMarkdownBlock.Blockquote(parseInlines(quoteLines.joinToString("\n"))))
+                val (inlines, steps) = parseInlinesWithStats(quoteLines.joinToString("\n"))
+                totalWorkSteps += steps
+                blocks.add(SafeMarkdownBlock.Blockquote(inlines))
                 continue
             }
 
             // 5. Bullet list item (- / * / + followed by space)
             val bullet = parseBulletItem(line)
             if (bullet != null) {
-                blocks.add(SafeMarkdownBlock.BulletItem(bullet.first, parseInlines(bullet.second)))
+                val (inlines, steps) = parseInlinesWithStats(bullet.second)
+                totalWorkSteps += steps
+                blocks.add(SafeMarkdownBlock.BulletItem(bullet.first, inlines))
                 index += 1
                 continue
             }
@@ -242,7 +475,9 @@ object SafeMarkdownRenderer {
             // 6. Numbered list item (1. / 2) followed by space)
             val numbered = parseNumberedItem(line)
             if (numbered != null) {
-                blocks.add(SafeMarkdownBlock.NumberedItem(numbered.first, numbered.second, parseInlines(numbered.third)))
+                val (inlines, steps) = parseInlinesWithStats(numbered.third)
+                totalWorkSteps += steps
+                blocks.add(SafeMarkdownBlock.NumberedItem(numbered.first, numbered.second, inlines))
                 index += 1
                 continue
             }
@@ -266,10 +501,12 @@ object SafeMarkdownRenderer {
                 paraLines.add(nextLine)
                 index += 1
             }
-            blocks.add(SafeMarkdownBlock.Paragraph(parseInlines(paraLines.joinToString("\n"))))
+            val (inlines, steps) = parseInlinesWithStats(paraLines.joinToString("\n"))
+            totalWorkSteps += steps
+            blocks.add(SafeMarkdownBlock.Paragraph(inlines))
         }
 
-        return SafeMarkdownDocument(blocks)
+        return SafeMarkdownDocument(blocks) to totalWorkSteps
     }
 
     private data class FenceStart(val marker: Char, val length: Int, val language: String?)
@@ -306,28 +543,43 @@ object SafeMarkdownRenderer {
         if (hashes >= trimmed.length) return null
         val after = trimmed[hashes]
         if (after != ' ' && after != '\t') return null
-        var text = trimmed.substring(hashes).trim()
-        while (text.endsWith("#")) {
-            var trailing = 0
-            while (trailing < text.length && text[text.length - 1 - trailing] == '#') {
-                trailing += 1
+
+        // Single-pass O(n) trim of optional closing ### sequences preceded by whitespace
+        var start = hashes
+        var end = trimmed.length
+        while (start < end && (trimmed[start] == ' ' || trimmed[start] == '\t')) start += 1
+        while (end > start && (trimmed[end - 1] == ' ' || trimmed[end - 1] == '\t')) end -= 1
+        while (end > start && trimmed[end - 1] == '#') {
+            var candidateEnd = end
+            while (candidateEnd > start && trimmed[candidateEnd - 1] == '#') {
+                candidateEnd -= 1
             }
-            val without = text.substring(0, text.length - trailing)
-            if (without.isEmpty() || without.last() == ' ' || without.last() == '\t') {
-                text = without.trim()
+            if (candidateEnd == start || trimmed[candidateEnd - 1] == ' ' || trimmed[candidateEnd - 1] == '\t') {
+                end = candidateEnd
+                while (end > start && (trimmed[end - 1] == ' ' || trimmed[end - 1] == '\t')) {
+                    end -= 1
+                }
             } else {
                 break
             }
         }
-        return hashes to text
+        return hashes to trimmed.substring(start, end)
     }
 
     private fun isThematicBreak(trimmed: String): Boolean {
-        val compact = trimmed.filter { it != ' ' && it != '\t' }
-        if (compact.length < 3) return false
-        val first = compact[0]
-        if (first != '-' && first != '*' && first != '_') return false
-        return compact.all { it == first }
+        var marker: Char? = null
+        var count = 0
+        for (ch in trimmed) {
+            if (ch == ' ' || ch == '\t') continue
+            if (marker != null) {
+                if (ch != marker) return false
+            } else {
+                if (ch != '-' && ch != '*' && ch != '_') return false
+                marker = ch
+            }
+            count += 1
+        }
+        return count >= 3
     }
 
     private fun parseBulletItem(line: String): Pair<Int, String>? {
@@ -373,12 +625,161 @@ object SafeMarkdownRenderer {
         return Triple(number, indent, text)
     }
 
-    // MARK: - Inline Parser
+    // MARK: - Linear / Work-Bounded Inline Parser
 
-    fun parseInlines(input: String): List<SafeMarkdownInline> {
+    /**
+     * Precomputed O(n) index of matching brackets, parentheses, backtick runs, and
+     * closing delimiter positions so inline parsing never rescans the tail of the input.
+     */
+    private class InlineIndex(input: String) {
+        val matchingCloseBracket = IntArray(input.length) { -1 }
+        val matchingCloseParen = IntArray(input.length) { -1 }
+        val tickRunsByLength = HashMap<Int, ArrayList<Int>>()
+        val tripleStar = ArrayList<Int>()
+        val doubleStar = ArrayList<Int>()
+        val doubleUnder = ArrayList<Int>()
+        val doubleTilde = ArrayList<Int>()
+        val singleStar = ArrayList<Int>()
+        val singleUnder = ArrayList<Int>()
+
+        init {
+            val n = input.length
+            var bracketList = IntArray(minOf(n, 64).coerceAtLeast(16))
+            var bracketTop = 0
+            var parenList = IntArray(minOf(n, 64).coerceAtLeast(16))
+            var parenTop = 0
+
+            var i = 0
+            while (i < n) {
+                when (input[i]) {
+                    '\n' -> {
+                        bracketTop = 0
+                        parenTop = 0
+                    }
+                    '[' -> {
+                        if (bracketTop == bracketList.size) {
+                            bracketList = bracketList.copyOf(bracketList.size * 2)
+                        }
+                        bracketList[bracketTop++] = i
+                    }
+                    ']' -> {
+                        if (bracketTop > 0) {
+                            val open = bracketList[--bracketTop]
+                            matchingCloseBracket[open] = i
+                        }
+                    }
+                    '(' -> {
+                        if (parenTop == parenList.size) {
+                            parenList = parenList.copyOf(parenList.size * 2)
+                        }
+                        parenList[parenTop++] = i
+                    }
+                    ')' -> {
+                        if (parenTop > 0) {
+                            val open = parenList[--parenTop]
+                            matchingCloseParen[open] = i
+                        }
+                    }
+                    '`' -> {
+                        var run = 1
+                        while (i + run < n && input[i + run] == '`') {
+                            run += 1
+                        }
+                        tickRunsByLength.getOrPut(run) { ArrayList() }.add(i)
+                        i += run
+                        continue
+                    }
+                    '*' -> {
+                        if (i + 2 < n && input[i + 1] == '*' && input[i + 2] == '*') {
+                            tripleStar.add(i)
+                        }
+                        if (i + 1 < n && input[i + 1] == '*') {
+                            doubleStar.add(i)
+                        }
+                        if (i > 0 && !input[i - 1].isWhitespace()) {
+                            singleStar.add(i)
+                        }
+                    }
+                    '_' -> {
+                        if (i + 1 < n && input[i + 1] == '_' && isWordBoundaryAfter(input, i + 2)) {
+                            doubleUnder.add(i)
+                        }
+                        if (i > 0 && !input[i - 1].isWhitespace() && isWordBoundaryAfter(input, i + 1)) {
+                            singleUnder.add(i)
+                        }
+                    }
+                    '~' -> {
+                        if (i + 1 < n && input[i + 1] == '~') {
+                            doubleTilde.add(i)
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+
+        fun firstInSorted(list: List<Int>, minInclusive: Int, maxInclusive: Int): Int? {
+            if (list.isEmpty() || minInclusive > maxInclusive) return null
+            if (list[list.size - 1] < minInclusive) return null
+            var lo = 0
+            var hi = list.size
+            while (lo < hi) {
+                val mid = lo + ((hi - lo) ushr 1)
+                if (list[mid] < minInclusive) {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            if (lo >= list.size) return null
+            val candidate = list[lo]
+            return if (candidate <= maxInclusive) candidate else null
+        }
+
+        fun findClosingTicks(start: Int, count: Int, rangeEnd: Int): Int? {
+            val list = tickRunsByLength[count] ?: return null
+            return firstInSorted(list, start, rangeEnd - count)
+        }
+    }
+
+    private class ParseWorkState(var budget: Int, var workSteps: Int)
+
+    fun parseInlines(input: String): List<SafeMarkdownInline> = parseInlinesWithStats(input).first
+
+    private fun parseInlinesWithStats(input: String): Pair<List<SafeMarkdownInline>, Int> {
+        if (input.isEmpty()) return emptyList<SafeMarkdownInline>() to 0
+        val index = InlineIndex(input)
+        val state = ParseWorkState(
+            budget = maxOf(4096, input.length * 16),
+            workSteps = input.length
+        )
+        val inlines = parseInlinesRange(
+            input = input,
+            rangeStart = 0,
+            rangeEnd = input.length,
+            index = index,
+            depth = 0,
+            state = state
+        )
+        return inlines to state.workSteps
+    }
+
+    private fun parseInlinesRange(
+        input: String,
+        rangeStart: Int,
+        rangeEnd: Int,
+        index: InlineIndex,
+        depth: Int,
+        state: ParseWorkState
+    ): List<SafeMarkdownInline> {
+        if (rangeStart >= rangeEnd) return emptyList()
+        if (depth >= MAX_INLINE_DEPTH || state.budget <= 0) {
+            return listOf(SafeMarkdownInline.Text(input.substring(rangeStart, rangeEnd)))
+        }
+
         val result = mutableListOf<SafeMarkdownInline>()
         val buffer = StringBuilder()
-        var i = 0
+        var i = rangeStart
 
         fun flushBuffer() {
             if (buffer.isNotEmpty()) {
@@ -387,16 +788,23 @@ object SafeMarkdownRenderer {
             }
         }
 
-        while (i < input.length) {
+        while (i < rangeEnd) {
+            if (state.budget <= 0) {
+                buffer.append(input, i, rangeEnd)
+                break
+            }
+            state.budget -= 1
+            state.workSteps += 1
+
             val ch = input[i]
 
             // 1. Inline code (`...`)
             if (ch == '`') {
                 var tickCount = 0
-                while (i + tickCount < input.length && input[i + tickCount] == '`') {
+                while (i + tickCount < rangeEnd && input[i + tickCount] == '`') {
                     tickCount += 1
                 }
-                val closeIdx = findClosingTicks(input, i + tickCount, tickCount)
+                val closeIdx = index.findClosingTicks(i + tickCount, tickCount, rangeEnd)
                 if (closeIdx != null) {
                     flushBuffer()
                     result.add(SafeMarkdownInline.Code(input.substring(i + tickCount, closeIdx)))
@@ -406,8 +814,8 @@ object SafeMarkdownRenderer {
             }
 
             // 2. Image: ![alt](url) -> NEVER auto-loads, renders as inspectable placeholder
-            if (ch == '!' && i + 1 < input.length && input[i + 1] == '[') {
-                val parsed = parseBracketParen(input, i + 1)
+            if (ch == '!' && i + 1 < rangeEnd && input[i + 1] == '[') {
+                val parsed = parseBracketParen(input, i + 1, rangeEnd, index)
                 if (parsed != null) {
                     flushBuffer()
                     result.add(SafeMarkdownInline.Image(parsed.label, parsed.target))
@@ -418,7 +826,7 @@ object SafeMarkdownRenderer {
 
             // 3. Link: [label](url) -> strictly validated http/https; unsafe schemes stay literal
             if (ch == '[') {
-                val parsed = parseBracketParen(input, i)
+                val parsed = parseBracketParen(input, i, rangeEnd, index)
                 if (parsed != null) {
                     val validUrl = validatedLinkUrl(parsed.target)
                     if (validUrl != null) {
@@ -436,39 +844,47 @@ object SafeMarkdownRenderer {
             }
 
             // 4. Bold+Italic (***text***)
-            if (ch == '*' && i + 2 < input.length && input[i + 1] == '*' && input[i + 2] == '*') {
-                val closeIdx = findClosingDelimiter(input, i + 3, "***")
+            if (ch == '*' && i + 2 < rangeEnd && input[i + 1] == '*' && input[i + 2] == '*') {
+                val closeIdx = index.firstInSorted(index.tripleStar, i + 4, rangeEnd - 3)
                 if (closeIdx != null) {
                     flushBuffer()
-                    result.add(SafeMarkdownInline.BoldItalic(parseInlines(input.substring(i + 3, closeIdx))))
+                    result.add(
+                        SafeMarkdownInline.BoldItalic(
+                            parseInlinesRange(input, i + 3, closeIdx, index, depth + 1, state)
+                        )
+                    )
                     i = closeIdx + 3
                     continue
                 }
             }
 
             // 5. Bold (**text** or __text__)
-            if ((ch == '*' || ch == '_') && i + 1 < input.length && input[i + 1] == ch) {
-                val delim = "$ch$ch"
+            if ((ch == '*' || ch == '_') && i + 1 < rangeEnd && input[i + 1] == ch) {
                 val canOpen = ch == '*' || isWordBoundaryBefore(input, i)
-                val closeIdx = if (canOpen) {
-                    findClosingDelimiter(input, i + 2, delim, requireWordBoundaryAfter = ch == '_')
-                } else {
-                    null
-                }
+                val list = if (ch == '*') index.doubleStar else index.doubleUnder
+                val closeIdx = if (canOpen) index.firstInSorted(list, i + 3, rangeEnd - 2) else null
                 if (closeIdx != null) {
                     flushBuffer()
-                    result.add(SafeMarkdownInline.Bold(parseInlines(input.substring(i + 2, closeIdx))))
+                    result.add(
+                        SafeMarkdownInline.Bold(
+                            parseInlinesRange(input, i + 2, closeIdx, index, depth + 1, state)
+                        )
+                    )
                     i = closeIdx + 2
                     continue
                 }
             }
 
             // 6. Strikethrough (~~text~~)
-            if (ch == '~' && i + 1 < input.length && input[i + 1] == '~') {
-                val closeIdx = findClosingDelimiter(input, i + 2, "~~")
+            if (ch == '~' && i + 1 < rangeEnd && input[i + 1] == '~') {
+                val closeIdx = index.firstInSorted(index.doubleTilde, i + 3, rangeEnd - 2)
                 if (closeIdx != null) {
                     flushBuffer()
-                    result.add(SafeMarkdownInline.Strikethrough(parseInlines(input.substring(i + 2, closeIdx))))
+                    result.add(
+                        SafeMarkdownInline.Strikethrough(
+                            parseInlinesRange(input, i + 2, closeIdx, index, depth + 1, state)
+                        )
+                    )
                     i = closeIdx + 2
                     continue
                 }
@@ -476,16 +892,17 @@ object SafeMarkdownRenderer {
 
             // 7. Italic (*text* or _text_)
             if (ch == '*' || ch == '_') {
-                val canOpen = (i + 1 < input.length && !input[i + 1].isWhitespace()) &&
+                val canOpen = (i + 1 < rangeEnd && !input[i + 1].isWhitespace()) &&
                     (ch == '*' || isWordBoundaryBefore(input, i))
-                val closeIdx = if (canOpen) {
-                    findClosingSingleDelimiter(input, i + 1, ch, requireWordBoundaryAfter = ch == '_')
-                } else {
-                    null
-                }
+                val list = if (ch == '*') index.singleStar else index.singleUnder
+                val closeIdx = if (canOpen) index.firstInSorted(list, i + 2, rangeEnd - 1) else null
                 if (closeIdx != null) {
                     flushBuffer()
-                    result.add(SafeMarkdownInline.Italic(parseInlines(input.substring(i + 1, closeIdx))))
+                    result.add(
+                        SafeMarkdownInline.Italic(
+                            parseInlinesRange(input, i + 1, closeIdx, index, depth + 1, state)
+                        )
+                    )
                     i = closeIdx + 1
                     continue
                 }
@@ -499,86 +916,24 @@ object SafeMarkdownRenderer {
         return result
     }
 
-    private fun findClosingTicks(input: String, start: Int, count: Int): Int? {
-        var j = start
-        while (j < input.length) {
-            if (input[j] == '`') {
-                var run = 0
-                while (j + run < input.length && input[j + run] == '`') {
-                    run += 1
-                }
-                if (run == count) return j
-                j += run
-                continue
-            }
-            j += 1
-        }
-        return null
-    }
-
     private data class BracketParen(val label: String, val target: String, val nextIndex: Int)
 
-    private fun parseBracketParen(input: String, openBracketIndex: Int): BracketParen? {
-        if (openBracketIndex >= input.length || input[openBracketIndex] != '[') return null
-        var j = openBracketIndex + 1
-        var depth = 1
-        while (j < input.length && depth > 0) {
-            val c = input[j]
-            if (c == '\n') return null
-            if (c == '[') depth += 1
-            else if (c == ']') depth -= 1
-            if (depth > 0) j += 1
-        }
-        if (depth != 0 || j + 1 >= input.length || input[j + 1] != '(') return null
-        val label = input.substring(openBracketIndex + 1, j)
-
-        var k = j + 2
-        var parenDepth = 1
-        while (k < input.length && parenDepth > 0) {
-            val c = input[k]
-            if (c == '\n') return null
-            if (c == '(') parenDepth += 1
-            else if (c == ')') parenDepth -= 1
-            if (parenDepth > 0) k += 1
-        }
-        if (parenDepth != 0) return null
-        val target = input.substring(j + 2, k).trim()
-        return BracketParen(label, target, k + 1)
-    }
-
-    private fun findClosingDelimiter(
+    private fun parseBracketParen(
         input: String,
-        start: Int,
-        delimiter: String,
-        requireWordBoundaryAfter: Boolean = false
-    ): Int? {
-        val len = delimiter.length
-        var j = start
-        while (j + len <= input.length) {
-            if (j > start && input.regionMatches(j, delimiter, 0, len)) {
-                val afterOk = !requireWordBoundaryAfter || isWordBoundaryAfter(input, j + len)
-                if (afterOk) return j
-            }
-            j += 1
-        }
-        return null
-    }
-
-    private fun findClosingSingleDelimiter(
-        input: String,
-        start: Int,
-        marker: Char,
-        requireWordBoundaryAfter: Boolean
-    ): Int? {
-        var j = start
-        while (j < input.length) {
-            if (input[j] == marker && j > start && !input[j - 1].isWhitespace()) {
-                val afterOk = !requireWordBoundaryAfter || isWordBoundaryAfter(input, j + 1)
-                if (afterOk) return j
-            }
-            j += 1
-        }
-        return null
+        openBracketIndex: Int,
+        rangeEnd: Int,
+        index: InlineIndex
+    ): BracketParen? {
+        if (openBracketIndex >= rangeEnd || input[openBracketIndex] != '[') return null
+        val closeBracket = index.matchingCloseBracket[openBracketIndex]
+        if (closeBracket < 0 || closeBracket >= rangeEnd) return null
+        val openParen = closeBracket + 1
+        if (openParen >= rangeEnd || input[openParen] != '(') return null
+        val closeParen = index.matchingCloseParen[openParen]
+        if (closeParen < 0 || closeParen >= rangeEnd) return null
+        val label = input.substring(openBracketIndex + 1, closeBracket)
+        val target = input.substring(openParen + 1, closeParen).trim()
+        return BracketParen(label, target, closeParen + 1)
     }
 
     private fun isWordBoundaryBefore(input: String, index: Int): Boolean {
@@ -624,13 +979,14 @@ object SafeMarkdownRenderer {
 
     // MARK: - Native Android SpannableStringBuilder Rendering (NO Html.fromHtml, NO WebView)
 
-    fun renderToSpannable(
+    fun renderToSpanModel(
         source: String,
         style: SafeMarkdownStyle,
         onLinkClick: (String) -> Unit
-    ): SpannableStringBuilder {
-        val doc = parse(source)
-        val out = SpannableStringBuilder()
+    ): RenderedMarkdownText {
+        val doc = parseCached(source)
+        val out = StringBuilder()
+        val spans = mutableListOf<RenderedMarkdownSpan>()
         val indentUnitPx = (12 * style.density).toInt().coerceAtLeast(8)
 
         doc.blocks.forEachIndexed { idx, block ->
@@ -647,140 +1003,113 @@ object SafeMarkdownRenderer {
             val blockStart = out.length
             when (block) {
                 is SafeMarkdownBlock.Heading -> {
-                    appendInlines(out, block.inlines, style, onLinkClick)
+                    appendInlinesToModel(out, spans, block.inlines, style, onLinkClick)
                     val blockEnd = out.length
-                    val scale = when (block.level) {
-                        1 -> 1.30f
-                        2 -> 1.18f
-                        3 -> 1.08f
-                        else -> 1.02f
-                    }
-                    out.setSpan(StyleSpan(Typeface.BOLD), blockStart, blockEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    out.setSpan(RelativeSizeSpan(scale), blockStart, blockEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    spans.add(RenderedMarkdownSpan.Style(blockStart, blockEnd, Typeface.BOLD))
+                    spans.add(RenderedMarkdownSpan.RelativeSize(blockStart, blockEnd, headingScale(block.level)))
                 }
 
                 is SafeMarkdownBlock.Paragraph -> {
-                    appendInlines(out, block.inlines, style, onLinkClick)
+                    appendInlinesToModel(out, spans, block.inlines, style, onLinkClick)
                 }
 
                 is SafeMarkdownBlock.CodeBlock -> {
                     if (!block.language.isNullOrBlank()) {
                         val langStart = out.length
                         out.append(block.language).append("\n")
-                        out.setSpan(
-                            ForegroundColorSpan(style.secondaryTextColor),
-                            langStart,
-                            out.length,
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                        )
-                        out.setSpan(
-                            RelativeSizeSpan(0.85f),
-                            langStart,
-                            out.length,
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                        )
+                        spans.add(RenderedMarkdownSpan.ForegroundColor(langStart, out.length, style.secondaryTextColor))
+                        spans.add(RenderedMarkdownSpan.RelativeSize(langStart, out.length, 0.85f))
                     }
                     val codeStart = out.length
                     out.append(block.code)
                     val codeEnd = out.length
-                    out.setSpan(TypefaceSpan("monospace"), codeStart, codeEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    out.setSpan(RelativeSizeSpan(0.92f), codeStart, codeEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    out.setSpan(
-                        BackgroundColorSpan(style.codeBackgroundColor),
-                        blockStart,
-                        codeEnd,
-                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
+                    spans.add(RenderedMarkdownSpan.Monospace(codeStart, codeEnd))
+                    spans.add(RenderedMarkdownSpan.RelativeSize(codeStart, codeEnd, 0.92f))
+                    spans.add(RenderedMarkdownSpan.BackgroundColor(blockStart, codeEnd, style.codeBackgroundColor))
                 }
 
                 is SafeMarkdownBlock.Blockquote -> {
                     val prefixStart = out.length
                     out.append("▎ ")
-                    out.setSpan(
-                        ForegroundColorSpan(style.quoteAccentColor),
-                        prefixStart,
-                        out.length,
-                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
+                    spans.add(RenderedMarkdownSpan.ForegroundColor(prefixStart, out.length, style.quoteAccentColor))
                     val textStart = out.length
-                    appendInlines(out, block.inlines, style, onLinkClick)
+                    appendInlinesToModel(out, spans, block.inlines, style, onLinkClick)
                     val blockEnd = out.length
-                    out.setSpan(StyleSpan(Typeface.ITALIC), textStart, blockEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    out.setSpan(
-                        ForegroundColorSpan(style.secondaryTextColor),
-                        textStart,
-                        blockEnd,
-                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
-                    out.setSpan(
-                        LeadingMarginSpan.Standard(indentUnitPx / 2, indentUnitPx),
-                        blockStart,
-                        blockEnd,
-                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
+                    spans.add(RenderedMarkdownSpan.Style(textStart, blockEnd, Typeface.ITALIC))
+                    spans.add(RenderedMarkdownSpan.ForegroundColor(textStart, blockEnd, style.secondaryTextColor))
+                    spans.add(RenderedMarkdownSpan.LeadingMargin(blockStart, blockEnd, indentUnitPx, indentUnitPx))
                 }
 
                 is SafeMarkdownBlock.BulletItem -> {
-                    val bulletGlyph = if (block.indent > 0) "◦ " else "• "
-                    val glyphStart = out.length
-                    out.append(bulletGlyph)
-                    out.setSpan(
-                        ForegroundColorSpan(style.secondaryTextColor),
-                        glyphStart,
-                        out.length,
-                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
-                    appendInlines(out, block.inlines, style, onLinkClick)
+                    val prefixStart = out.length
+                    out.append("• ")
+                    spans.add(RenderedMarkdownSpan.ForegroundColor(prefixStart, out.length, style.secondaryTextColor))
+                    appendInlinesToModel(out, spans, block.inlines, style, onLinkClick)
                     val blockEnd = out.length
                     val firstMargin = block.indent * indentUnitPx
                     val restMargin = firstMargin + indentUnitPx
-                    out.setSpan(
-                        LeadingMarginSpan.Standard(firstMargin, restMargin),
-                        blockStart,
-                        blockEnd,
-                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
+                    spans.add(RenderedMarkdownSpan.LeadingMargin(blockStart, blockEnd, firstMargin, restMargin))
                 }
 
                 is SafeMarkdownBlock.NumberedItem -> {
-                    val numStart = out.length
-                    out.append("${block.number} ")
-                    out.setSpan(StyleSpan(Typeface.BOLD), numStart, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    out.setSpan(
-                        ForegroundColorSpan(style.secondaryTextColor),
-                        numStart,
-                        out.length,
-                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
-                    appendInlines(out, block.inlines, style, onLinkClick)
+                    val prefixStart = out.length
+                    out.append(block.number).append(" ")
+                    spans.add(RenderedMarkdownSpan.ForegroundColor(prefixStart, out.length, style.secondaryTextColor))
+                    spans.add(RenderedMarkdownSpan.Style(prefixStart, out.length, Typeface.BOLD))
+                    appendInlinesToModel(out, spans, block.inlines, style, onLinkClick)
                     val blockEnd = out.length
                     val firstMargin = block.indent * indentUnitPx
                     val restMargin = firstMargin + indentUnitPx
-                    out.setSpan(
-                        LeadingMarginSpan.Standard(firstMargin, restMargin),
-                        blockStart,
-                        blockEnd,
-                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
+                    spans.add(RenderedMarkdownSpan.LeadingMargin(blockStart, blockEnd, firstMargin, restMargin))
                 }
 
                 is SafeMarkdownBlock.ThematicBreak -> {
                     out.append("──────────")
-                    out.setSpan(
-                        ForegroundColorSpan(style.secondaryTextColor),
-                        blockStart,
-                        out.length,
-                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
+                    spans.add(RenderedMarkdownSpan.ForegroundColor(blockStart, out.length, style.secondaryTextColor))
                 }
             }
         }
 
+        return RenderedMarkdownText(text = out.toString(), spans = spans)
+    }
+
+    fun renderToSpannable(
+        source: String,
+        style: SafeMarkdownStyle,
+        onLinkClick: (String) -> Unit
+    ): SpannableStringBuilder {
+        val model = renderToSpanModel(source, style, onLinkClick)
+        val out = SpannableStringBuilder(model.text)
+        for (span in model.spans) {
+            out.setSpan(toAndroidSpan(span), span.start, span.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
         return out
     }
 
-    private fun appendInlines(
-        out: SpannableStringBuilder,
+    internal fun toAndroidSpan(span: RenderedMarkdownSpan): Any = when (span) {
+        is RenderedMarkdownSpan.Style -> StyleSpan(span.typefaceStyle)
+        is RenderedMarkdownSpan.RelativeSize -> RelativeSizeSpan(span.proportion)
+        is RenderedMarkdownSpan.Monospace -> TypefaceSpan("monospace")
+        is RenderedMarkdownSpan.BackgroundColor -> BackgroundColorSpan(span.color)
+        is RenderedMarkdownSpan.ForegroundColor -> ForegroundColorSpan(span.color)
+        is RenderedMarkdownSpan.Strikethrough -> StrikethroughSpan()
+        is RenderedMarkdownSpan.LeadingMargin -> LeadingMarginSpan.Standard(span.first, span.rest)
+        is RenderedMarkdownSpan.ClickableLink -> object : ClickableSpan() {
+            override fun onClick(widget: View) {
+                span.onClick(span.url)
+            }
+
+            override fun updateDrawState(ds: TextPaint) {
+                super.updateDrawState(ds)
+                ds.color = span.linkColor
+                ds.isUnderlineText = true
+            }
+        }
+    }
+
+    private fun appendInlinesToModel(
+        out: StringBuilder,
+        spans: MutableList<RenderedMarkdownSpan>,
         inlines: List<SafeMarkdownInline>,
         style: SafeMarkdownStyle,
         onLinkClick: (String) -> Unit
@@ -793,34 +1122,34 @@ object SafeMarkdownRenderer {
 
                 is SafeMarkdownInline.Bold -> {
                     val start = out.length
-                    appendInlines(out, inline.children, style, onLinkClick)
-                    out.setSpan(StyleSpan(Typeface.BOLD), start, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    appendInlinesToModel(out, spans, inline.children, style, onLinkClick)
+                    spans.add(RenderedMarkdownSpan.Style(start, out.length, Typeface.BOLD))
                 }
 
                 is SafeMarkdownInline.Italic -> {
                     val start = out.length
-                    appendInlines(out, inline.children, style, onLinkClick)
-                    out.setSpan(StyleSpan(Typeface.ITALIC), start, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    appendInlinesToModel(out, spans, inline.children, style, onLinkClick)
+                    spans.add(RenderedMarkdownSpan.Style(start, out.length, Typeface.ITALIC))
                 }
 
                 is SafeMarkdownInline.BoldItalic -> {
                     val start = out.length
-                    appendInlines(out, inline.children, style, onLinkClick)
-                    out.setSpan(StyleSpan(Typeface.BOLD_ITALIC), start, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    appendInlinesToModel(out, spans, inline.children, style, onLinkClick)
+                    spans.add(RenderedMarkdownSpan.Style(start, out.length, Typeface.BOLD_ITALIC))
                 }
 
                 is SafeMarkdownInline.Strikethrough -> {
                     val start = out.length
-                    appendInlines(out, inline.children, style, onLinkClick)
-                    out.setSpan(StrikethroughSpan(), start, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    appendInlinesToModel(out, spans, inline.children, style, onLinkClick)
+                    spans.add(RenderedMarkdownSpan.Strikethrough(start, out.length))
                 }
 
                 is SafeMarkdownInline.Code -> {
                     val start = out.length
                     out.append(" ").append(inline.value).append(" ")
                     val end = out.length
-                    out.setSpan(TypefaceSpan("monospace"), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    out.setSpan(BackgroundColorSpan(style.codeBackgroundColor), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    spans.add(RenderedMarkdownSpan.Monospace(start, end))
+                    spans.add(RenderedMarkdownSpan.BackgroundColor(start, end, style.codeBackgroundColor))
                 }
 
                 is SafeMarkdownInline.Link -> {
@@ -830,21 +1159,14 @@ object SafeMarkdownRenderer {
                     val end = out.length
                     val safeUrl = validatedLinkUrl(inline.url)
                     if (safeUrl != null) {
-                        out.setSpan(
-                            object : ClickableSpan() {
-                                override fun onClick(widget: View) {
-                                    onLinkClick(safeUrl)
-                                }
-
-                                override fun updateDrawState(ds: TextPaint) {
-                                    super.updateDrawState(ds)
-                                    ds.color = style.linkColor
-                                    ds.isUnderlineText = true
-                                }
-                            },
-                            start,
-                            end,
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                        spans.add(
+                            RenderedMarkdownSpan.ClickableLink(
+                                start = start,
+                                end = end,
+                                url = safeUrl,
+                                linkColor = style.linkColor,
+                                onClick = onLinkClick
+                            )
                         )
                     }
                 }
@@ -853,9 +1175,9 @@ object SafeMarkdownRenderer {
                     val start = out.length
                     out.append(formatImagePlaceholder(inline.alt, inline.url))
                     val end = out.length
-                    out.setSpan(TypefaceSpan("monospace"), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    out.setSpan(ForegroundColorSpan(style.secondaryTextColor), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    out.setSpan(BackgroundColorSpan(style.codeBackgroundColor), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    spans.add(RenderedMarkdownSpan.Monospace(start, end))
+                    spans.add(RenderedMarkdownSpan.ForegroundColor(start, end, style.secondaryTextColor))
+                    spans.add(RenderedMarkdownSpan.BackgroundColor(start, end, style.codeBackgroundColor))
                 }
             }
         }
