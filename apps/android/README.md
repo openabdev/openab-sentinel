@@ -39,3 +39,7 @@ The **Android app maintainer / PR author** changing `SentinelBridge` or the card
 - **Per-endpoint key aliases**: Each paired endpoint uses its own deterministic Android Keystore alias. Re-pairing generates a `.pending.<nonce>` candidate alias and only switches after `/api/v1/pairing/complete` returns `201 Created`; failed re-pairs clean up the candidate alias and preserve the previous working key.
 - **Biometric gate (v1 trade-off)**: `BiometricPrompt` (`BIOMETRIC_STRONG`) is currently a UI-layer gate without a `CryptoObject` / `setUserAuthenticationRequired(true)` key binding, so a single enrolled EC P-256 key can serve #130's dynamic 4-tier policy.
 - **Demo Mode zero-egress**: When Demo Mode is active, `SentinelSessionRouter` routes all HTTP, pairing, and WebSocket calls through `DemoTransport`, which throws `DemoNetworkDisabledException` and increments `attemptCount`.
+
+## Pre-Deploy Device Verification
+
+Before shipping gate or mobile push changes, run the standard 4-scenario real-device push E2E checklist ([docs/runbooks/pre-deploy-device-checklist.md](../../docs/runbooks/pre-deploy-device-checklist.md)) using [`tests/device/push_e2e.py`](../../tests/device/push_e2e.py) (`background`, `locked`, `killed`, `foreground`).
