@@ -1357,6 +1357,22 @@ pending_window_secs = 10
                 .unwrap(),
             ),
             (
+                "duplicate operation names (Green first, mergePullRequest second)",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation Dup { addComment(input:{subjectId:"id",body:"a"}) { clientMutationId } } mutation Dup { mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#,
+                    "operationName": "Dup"
+                }))
+                .unwrap(),
+            ),
+            (
+                "duplicate operation names (mergePullRequest first, Green second)",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation Dup { mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } } mutation Dup { addComment(input:{subjectId:"id",body:"a"}) { clientMutationId } }"#,
+                    "operationName": "Dup"
+                }))
+                .unwrap(),
+            ),
+            (
                 "missing fragment definition",
                 gql(r#"mutation { ...MissingFrag }"#),
             ),
