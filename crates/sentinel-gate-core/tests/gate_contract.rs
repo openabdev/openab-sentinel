@@ -828,7 +828,7 @@ async fn ws_atomic_catchup_no_duplicates_and_revoke_terminates_stream() {
     let evt: GateEvent = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
     assert_eq!(evt.id, "evt_2");
 
-    // Online => atomic publish sets should_send_apns[DEVICE_ID] = false
+    // Online => atomic publish STILL sets should_send_apns[DEVICE_ID] = true (always push)
     let mut seen = HashSet::new();
     seen.insert(evt.id);
     let p3 = store
@@ -837,7 +837,7 @@ async fn ws_atomic_catchup_no_duplicates_and_revoke_terminates_stream() {
             now,
         )
         .unwrap();
-    assert_eq!(p3.should_send_apns.get(DEVICE_ID), Some(&false));
+    assert_eq!(p3.should_send_apns.get(DEVICE_ID), Some(&true));
 
     let msg3 = ws.next().await.unwrap().unwrap();
     let evt3: GateEvent = serde_json::from_str(&msg3.into_text().unwrap()).unwrap();

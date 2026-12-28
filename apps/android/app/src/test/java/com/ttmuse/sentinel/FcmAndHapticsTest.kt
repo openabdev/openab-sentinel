@@ -14,9 +14,19 @@ import com.ttmuse.sentinel.net.PairingClientProtocol
 import com.ttmuse.sentinel.net.PairingResult
 import com.ttmuse.sentinel.push.AppVisibility
 import com.ttmuse.sentinel.push.ApprovalNotifier
+import com.ttmuse.sentinel.push.BackgroundWsNotificationPolicy
+import com.ttmuse.sentinel.push.FcmPushStatus
+import com.ttmuse.sentinel.push.FcmRegistration
+import com.ttmuse.sentinel.push.FcmTokenSyncCoordinator
+import com.ttmuse.sentinel.push.InMemoryNotificationDedupStore
 import com.ttmuse.sentinel.push.NewCardTracker
+import com.ttmuse.sentinel.push.NotificationDedupTracker
 import com.ttmuse.sentinel.push.SentinelMessagingService
 import com.ttmuse.sentinel.push.VibrationPolicy
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.runTest
+import java.time.Instant
 import com.ttmuse.sentinel.store.InMemoryPreferencesStore
 import com.ttmuse.sentinel.store.ProfileStore
 import com.ttmuse.sentinel.store.UnpairResult
@@ -333,5 +343,564 @@ class FcmAndHapticsTest {
         val okResult = unpairSafely(profile.endpoint, store, okClient, InMemoryKeyStoreProvider())
         assertTrue(okResult is UnpairResult.Success)
         assertEquals(listOf("revoke", "clear"), order)
+    }
+
+    @Test
+    fun backgroundWsSelectsPendingUnexpiredEventsAndSuppressesInForeground() {
+        val nowMs = Instant.parse("2026-12-28T10:00:00Z").toEpochMilli()
+        val dedup = NotificationDedupTracker()
+        val liveEvent = sampleEvent("evt-bg-1").copy(expiry = "2026-12-28T10:05:00Z")
+        val expiredEvent = sampleEvent("evt-bg-expired").copy(expiry = "2026-12-28T09:59:00Z")
+        val approvedEvent = sampleEvent("evt-bg-approved", status = EventStatus.APPROVED)
+            .copy(expiry = "2026-12-28T10:05:00Z")
+
+        // Foreground suppresses local WS notifications completely (and does not consume dedup slots).
+        val fgResult = BackgroundWsNotificationPolicy.selectEventsToNotify(
+            newPending = listOf(liveEvent),
+            isForeground = true,
+            nowEpochMs = nowMs,
+            dedupTracker = dedup
+        )
+        assertTrue(fgResult.isEmpty())
+        assertFalse(dedup.hasClaimed("evt-bg-1"))
+
+        // Background selects only live pending event with remaining timeout.
+        val bgResult = BackgroundWsNotificationPolicy.selectEventsToNotify(
+            newPending = listOf(liveEvent, expiredEvent, approvedEvent),
+            isForeground = false,
+            nowEpochMs = nowMs,
+            dedupTracker = dedup
+        )
+        assertEquals(1, bgResult.size)
+        assertEquals("evt-bg-1", bgResult[0].eventId)
+        assertEquals(300_000L, bgResult[0].timeoutAfterMs)
+    }
+
+    @Test
+    fun dedupPreventsDoubleNotificationAcrossWsAndFcmInEitherOrder() {
+        val nowMs = Instant.parse("2026-12-28T10:00:00Z").toEpochMilli()
+        val dedup = NotificationDedupTracker()
+
+        // Order A: WS arrives first in background and posts successfully, then FCM arrives for the same event_id.
+        val wsEvt = sampleEvent("evt-race-a").copy(expiry = "2026-12-28T10:05:00Z")
+        val wsSelected = BackgroundWsNotificationPolicy.selectEventsToNotify(
+            newPending = listOf(wsEvt),
+            isForeground = false,
+            nowEpochMs = nowMs,
+            dedupTracker = dedup
+        )
+        assertEquals(1, wsSelected.size)
+        // Selection itself must NOT pre-consume the dedup claim before posting (B1).
+        assertFalse(dedup.hasClaimed("evt-race-a", nowMs))
+        val wsPosted = ApprovalNotifier.postWithDedup(
+            eventId = wsSelected[0].eventId,
+            dedupTracker = dedup,
+            nowEpochMs = nowMs,
+            hasPermission = { true },
+            postAction = { true }
+        )
+        assertTrue(wsPosted)
+
+        var fcmNotifyCountA = 0
+        SentinelMessagingService.handleWakeupData(
+            data = mapOf(
+                "type" to SentinelMessagingService.WAKEUP_TYPE,
+                "event_id" to "evt-race-a",
+                "expires_at" to "2026-12-28T10:05:00Z"
+            ),
+            isForeground = false,
+            nowEpochMs = nowMs,
+            dedupTracker = dedup,
+            onNotify = { _, _ -> fcmNotifyCountA += 1 },
+            onForegroundRefresh = {}
+        )
+        assertEquals("FCM must be suppressed after WS already notified evt-race-a", 0, fcmNotifyCountA)
+
+        // Order B: FCM arrives first in background, then WS arrives for the same event_id.
+        var fcmNotifyCountB = 0
+        SentinelMessagingService.handleWakeupData(
+            data = mapOf(
+                "type" to SentinelMessagingService.WAKEUP_TYPE,
+                "event_id" to "evt-race-b",
+                "expires_at" to "2026-12-28T10:05:00Z"
+            ),
+            isForeground = false,
+            nowEpochMs = nowMs,
+            dedupTracker = dedup,
+            onNotify = { _, _ -> fcmNotifyCountB += 1 },
+            onForegroundRefresh = {}
+        )
+        assertEquals(1, fcmNotifyCountB)
+
+        val wsEvtB = sampleEvent("evt-race-b").copy(expiry = "2026-12-28T10:05:00Z")
+        val wsSelectedB = BackgroundWsNotificationPolicy.selectEventsToNotify(
+            newPending = listOf(wsEvtB),
+            isForeground = false,
+            nowEpochMs = nowMs,
+            dedupTracker = dedup
+        )
+        assertTrue("WS local notify must be suppressed after FCM already notified evt-race-b", wsSelectedB.isEmpty())
+    }
+
+    @Test
+    fun foregroundFcmSuppressesRedundantRefreshWhenEventAlreadyVisible() {
+        var notifyCount = 0
+        var refreshCount = 0
+
+        // Event already visible in foreground -> neither notify nor redundant refresh.
+        SentinelMessagingService.handleWakeupData(
+            data = mapOf(
+                "type" to SentinelMessagingService.WAKEUP_TYPE,
+                "event_id" to "evt-already-shown"
+            ),
+            isForeground = true,
+            isEventAlreadyVisible = { it == "evt-already-shown" },
+            onNotify = { _, _ -> notifyCount += 1 },
+            onForegroundRefresh = { refreshCount += 1 }
+        )
+        assertEquals(0, notifyCount)
+        assertEquals(0, refreshCount)
+
+        // Event NOT yet visible in foreground -> still no notification, but triggers foreground refresh.
+        SentinelMessagingService.handleWakeupData(
+            data = mapOf(
+                "type" to SentinelMessagingService.WAKEUP_TYPE,
+                "event_id" to "evt-not-yet-shown"
+            ),
+            isForeground = true,
+            isEventAlreadyVisible = { it == "evt-already-shown" },
+            onNotify = { _, _ -> notifyCount += 1 },
+            onForegroundRefresh = { refreshCount += 1 }
+        )
+        assertEquals(0, notifyCount)
+        assertEquals(1, refreshCount)
+    }
+
+    @Test
+    fun fcmTokenSyncCoordinatorRetriesTransientFailuresAndSkipsAlreadySynced() = runTest {
+        val coordinator = FcmTokenSyncCoordinator()
+        var attempts = 0
+        val delays = mutableListOf<Long>()
+
+        // Fails twice with transient error, succeeds on 3rd attempt.
+        val ok = coordinator.uploadWithRetry(
+            endpoint = "https://gate.example.com",
+            deviceId = "android-1",
+            token = "fcm-tok-1",
+            maxAttempts = 3,
+            initialDelayMs = 100L,
+            delayFn = { delays.add(it) }
+        ) { _, _, _ ->
+            attempts += 1
+            if (attempts < 3) throw RuntimeException("transient network error")
+        }
+        assertTrue(ok)
+        assertEquals(3, attempts)
+        assertEquals(listOf(100L, 200L), delays)
+        assertTrue(coordinator.isSynced("https://gate.example.com", "android-1", "fcm-tok-1"))
+
+        // Subsequent call with same (endpoint, deviceId, token) is a no-op.
+        val deduped = coordinator.uploadWithRetry(
+            endpoint = "https://gate.example.com",
+            deviceId = "android-1",
+            token = "fcm-tok-1"
+        ) { _, _, _ ->
+            attempts += 1
+        }
+        assertTrue(deduped)
+        assertEquals(3, attempts)
+
+        // Rotated token triggers a new upload.
+        val rotated = coordinator.uploadWithRetry(
+            endpoint = "https://gate.example.com",
+            deviceId = "android-1",
+            token = "fcm-tok-2"
+        ) { _, _, _ ->
+            attempts += 1
+        }
+        assertTrue(rotated)
+        assertEquals(4, attempts)
+
+        // Permanent 4xx does not retry and does not mark synced.
+        coordinator.clearSynced()
+        var permAttempts = 0
+        val permOk = coordinator.uploadWithRetry(
+            endpoint = "https://gate.example.com",
+            deviceId = "android-1",
+            token = "fcm-tok-3",
+            maxAttempts = 3,
+            initialDelayMs = 100L,
+            delayFn = { delays.add(it) }
+        ) { _, _, _ ->
+            permAttempts += 1
+            throw GateHttpException(403, "forbidden", "forbidden")
+        }
+        assertFalse(permOk)
+        assertEquals(1, permAttempts)
+        assertFalse(coordinator.isSynced("https://gate.example.com", "android-1", "fcm-tok-3"))
+    }
+
+    @Test
+    fun missingPermissionDoesNotConsumeDedupClaim() {
+        val nowMs = Instant.parse("2026-12-28T10:00:00Z").toEpochMilli()
+        val dedup = NotificationDedupTracker()
+        var postCalls = 0
+
+        val firstAttempt = ApprovalNotifier.postWithDedup(
+            eventId = "evt-perm-1",
+            dedupTracker = dedup,
+            nowEpochMs = nowMs,
+            hasPermission = { false },
+            postAction = {
+                postCalls += 1
+                true
+            }
+        )
+        assertFalse(firstAttempt)
+        assertEquals(0, postCalls)
+        assertFalse("Missing permission must NOT consume dedup claim", dedup.hasClaimed("evt-perm-1", nowMs))
+
+        // Once permission is granted (or another channel retries), notification posts cleanly.
+        val secondAttempt = ApprovalNotifier.postWithDedup(
+            eventId = "evt-perm-1",
+            dedupTracker = dedup,
+            nowEpochMs = nowMs,
+            hasPermission = { true },
+            postAction = {
+                postCalls += 1
+                true
+            }
+        )
+        assertTrue(secondAttempt)
+        assertEquals(1, postCalls)
+        assertTrue(dedup.hasClaimed("evt-perm-1", nowMs))
+    }
+
+    @Test
+    fun notifyExceptionRollsBackDedupClaim() {
+        val nowMs = Instant.parse("2026-12-28T10:00:00Z").toEpochMilli()
+        val dedup = NotificationDedupTracker()
+        var loggedFailure = false
+
+        val failed = ApprovalNotifier.postWithDedup(
+            eventId = "evt-throw-1",
+            dedupTracker = dedup,
+            nowEpochMs = nowMs,
+            hasPermission = { true },
+            onPostFailure = { loggedFailure = true },
+            postAction = { throw SecurityException("POST_NOTIFICATIONS revoked mid-flight") }
+        )
+        assertFalse(failed)
+        assertTrue(loggedFailure)
+        assertFalse("Exception during notify() must roll back dedup claim", dedup.hasClaimed("evt-throw-1", nowMs))
+
+        // Subsequent FCM delivery can still notify because claim was rolled back.
+        var fcmPosted = 0
+        val retryOk = SentinelMessagingService.handleWakeupDataWithResult(
+            data = mapOf(
+                "type" to SentinelMessagingService.WAKEUP_TYPE,
+                "event_id" to "evt-throw-1",
+                "expires_at" to "2026-12-28T10:05:00Z"
+            ),
+            isForeground = false,
+            nowEpochMs = nowMs,
+            dedupTracker = dedup,
+            onNotify = { _, _, _ ->
+                fcmPosted += 1
+                true
+            },
+            onForegroundRefresh = {}
+        )
+        assertTrue(retryOk)
+        assertEquals(1, fcmPosted)
+        assertTrue(dedup.hasClaimed("evt-throw-1", nowMs))
+    }
+
+    @Test
+    fun dedupSurvivesProcessRestartViaPersistentStore() {
+        val nowMs = Instant.parse("2026-12-28T10:00:00Z").toEpochMilli()
+        val sharedStore = InMemoryNotificationDedupStore()
+
+        val trackerBeforeRestart = NotificationDedupTracker(store = sharedStore, nowEpochMs = nowMs)
+        assertTrue(trackerBeforeRestart.tryClaim("evt-persist-1", nowMs))
+
+        // Simulate process restart by instantiating a brand-new tracker over the same persistent store.
+        val trackerAfterRestart = NotificationDedupTracker(store = sharedStore, nowEpochMs = nowMs + 5_000L)
+        assertTrue(trackerAfterRestart.hasClaimed("evt-persist-1", nowMs + 5_000L))
+        assertFalse(trackerAfterRestart.tryClaim("evt-persist-1", nowMs + 5_000L))
+    }
+
+    @Test
+    fun dedupPrunesExpiredEntriesAndRespectsMaxEntries() {
+        val t0 = Instant.parse("2026-12-28T10:00:00Z").toEpochMilli()
+        val store = InMemoryNotificationDedupStore()
+        val tracker = NotificationDedupTracker(
+            maxEntries = 3,
+            ttlMs = 60_000L,
+            store = store,
+            nowEpochMs = t0
+        )
+
+        assertTrue(tracker.tryClaim("evt-1", t0))
+        assertTrue(tracker.tryClaim("evt-2", t0 + 1_000L))
+        assertTrue(tracker.tryClaim("evt-3", t0 + 2_000L))
+        assertTrue(tracker.tryClaim("evt-4", t0 + 3_000L))
+        // Bounded cap evicts oldest ("evt-1").
+        assertEquals(3, tracker.size(t0 + 3_000L))
+        assertFalse(tracker.hasClaimed("evt-1", t0 + 3_000L))
+        assertTrue(tracker.hasClaimed("evt-2", t0 + 3_000L))
+
+        // After TTL expires, remaining entries are pruned.
+        val afterTtl = t0 + 65_000L
+        assertEquals(0, tracker.size(afterTtl))
+        assertFalse(tracker.hasClaimed("evt-4", afterTtl))
+        assertTrue(tracker.tryClaim("evt-4", afterTtl))
+    }
+
+    @Test
+    fun foregroundDisplayedCardClaimSuppressesSubsequentBackgroundFcm() {
+        val nowMs = Instant.parse("2026-12-28T10:00:00Z").toEpochMilli()
+        val sharedStore = InMemoryNotificationDedupStore()
+        val dedup = NotificationDedupTracker(store = sharedStore, nowEpochMs = nowMs)
+
+        // Card is displayed in foreground UI -> claimed persistently.
+        dedup.claimDisplayed(listOf("evt-fg-displayed-1"), nowMs)
+
+        // Later, app goes to background and delayed FCM arrives for the same event.
+        var fcmNotifyCount = 0
+        val posted = SentinelMessagingService.handleWakeupDataWithResult(
+            data = mapOf(
+                "type" to SentinelMessagingService.WAKEUP_TYPE,
+                "event_id" to "evt-fg-displayed-1",
+                "expires_at" to "2026-12-28T10:05:00Z"
+            ),
+            isForeground = false,
+            nowEpochMs = nowMs + 10_000L,
+            dedupTracker = dedup,
+            onNotify = { _, _, _ ->
+                fcmNotifyCount += 1
+                true
+            },
+            onForegroundRefresh = {}
+        )
+        assertFalse(posted)
+        assertEquals(0, fcmNotifyCount)
+    }
+
+    @Test
+    fun blankEventIdFailsClosedOrUsesDeterministicExpiryFallback() {
+        val nowMs = Instant.parse("2026-12-28T10:00:00Z").toEpochMilli()
+        val dedup = NotificationDedupTracker()
+
+        // Blank/null event_id with no fallback fails closed so dedup cannot be silently bypassed.
+        assertFalse(dedup.tryClaim(null, nowMs))
+        assertFalse(dedup.tryClaim("   ", nowMs))
+
+        // Legacy FCM missing event_id with expires_at uses deterministic fallback key: notifies once, suppresses duplicate.
+        var notifyCount = 0
+        val legacyData = mapOf(
+            "type" to SentinelMessagingService.WAKEUP_TYPE,
+            "event_id" to "   ",
+            "expires_at" to "2026-12-28T10:05:00Z"
+        )
+        assertTrue(
+            SentinelMessagingService.handleWakeupDataWithResult(
+                data = legacyData,
+                isForeground = false,
+                nowEpochMs = nowMs,
+                dedupTracker = dedup,
+                onNotify = { _, _, _ ->
+                    notifyCount += 1
+                    true
+                },
+                onForegroundRefresh = {}
+            )
+        )
+        assertFalse(
+            SentinelMessagingService.handleWakeupDataWithResult(
+                data = legacyData,
+                isForeground = false,
+                nowEpochMs = nowMs + 1_000L,
+                dedupTracker = dedup,
+                onNotify = { _, _, _ ->
+                    notifyCount += 1
+                    true
+                },
+                onForegroundRefresh = {}
+            )
+        )
+        assertEquals(1, notifyCount)
+    }
+
+    @Test
+    fun onNewTokenRoutesThroughCoordinatorWithRetry() = runTest {
+        val coordinator = FcmTokenSyncCoordinator()
+        var attempts = 0
+        val client = object : PairingClientProtocol {
+            override fun pair(endpointRaw: String, deviceName: String?, simulated: Boolean): PairingResult {
+                throw UnsupportedOperationException()
+            }
+
+            override fun revokeDevice(endpointRaw: String, deviceId: String) {
+                throw UnsupportedOperationException()
+            }
+
+            override fun updateFcmToken(endpointRaw: String, deviceId: String, fcmToken: String) {
+                attempts += 1
+                if (attempts == 1) throw RuntimeException("transient disconnect")
+            }
+        }
+
+        val ok = SentinelMessagingService.handleNewToken(
+            endpoint = "https://gate.example.com",
+            deviceId = "android-rot-1",
+            token = "fcm-rotated-tok",
+            pairingClient = client,
+            coordinator = coordinator,
+            maxAttempts = 3,
+            initialDelayMs = 10L,
+            delayFn = {}
+        )
+        assertTrue(ok)
+        assertEquals(2, attempts)
+        assertTrue(coordinator.isSynced("https://gate.example.com", "android-rot-1", "fcm-rotated-tok"))
+    }
+
+    @Test
+    fun coordinatorSingleFlightAndGenerationGuardSuppressesStaleUpload() = runTest {
+        val coordinator = FcmTokenSyncCoordinator()
+        val oldUploadStarted = CompletableDeferred<Unit>()
+        val allowOldUploadFinish = CompletableDeferred<Unit>()
+
+        val oldJob = async {
+            coordinator.uploadWithRetry(
+                endpoint = "https://gate.example.com",
+                deviceId = "android-1",
+                token = "fcm-tok-old",
+                maxAttempts = 2,
+                initialDelayMs = 0L
+            ) { _, _, _ ->
+                oldUploadStarted.complete(Unit)
+                allowOldUploadFinish.await()
+            }
+        }
+
+        oldUploadStarted.await()
+
+        // Concurrent duplicate for same key is single-flight suppressed.
+        var dupCalls = 0
+        val dupResult = coordinator.uploadWithRetry(
+            endpoint = "https://gate.example.com",
+            deviceId = "android-1",
+            token = "fcm-tok-old"
+        ) { _, _, _ -> dupCalls += 1 }
+        assertFalse(dupResult)
+        assertEquals(0, dupCalls)
+
+        // Newer token supersedes old generation and succeeds.
+        val newOk = coordinator.uploadWithRetry(
+            endpoint = "https://gate.example.com",
+            deviceId = "android-1",
+            token = "fcm-tok-new",
+            force = true
+        ) { _, _, _ -> }
+        assertTrue(newOk)
+        assertTrue(coordinator.isSynced("https://gate.example.com", "android-1", "fcm-tok-new"))
+
+        // Now let old upload finish; generation guard must prevent it from clobbering lastSynced.
+        allowOldUploadFinish.complete(Unit)
+        assertFalse(oldJob.await())
+        assertTrue(coordinator.isSynced("https://gate.example.com", "android-1", "fcm-tok-new"))
+        assertFalse(coordinator.isSynced("https://gate.example.com", "android-1", "fcm-tok-old"))
+
+        // Explicit invalidation clears synced state.
+        coordinator.clearSynced()
+        assertFalse(coordinator.isSynced("https://gate.example.com", "android-1", "fcm-tok-new"))
+    }
+
+    @Test
+    fun fcmPushStatusReportsMissingConfigSyncedAndPending() {
+        val coordinator = FcmTokenSyncCoordinator()
+        assertEquals(
+            FcmPushStatus.MISSING_FIREBASE_CONFIG,
+            FcmRegistration.pushStatus(
+                firebaseConfigured = false,
+                endpoint = "https://gate.example.com",
+                deviceId = "android-1",
+                coordinator = coordinator
+            )
+        )
+        assertEquals(
+            FcmPushStatus.CONFIGURED_PENDING,
+            FcmRegistration.pushStatus(
+                firebaseConfigured = true,
+                endpoint = "https://gate.example.com",
+                deviceId = "android-1",
+                coordinator = coordinator
+            )
+        )
+        coordinator.markSynced("https://gate.example.com", "android-1", "tok-1")
+        assertEquals(
+            FcmPushStatus.CONFIGURED_SYNCED,
+            FcmRegistration.pushStatus(
+                firebaseConfigured = true,
+                endpoint = "https://gate.example.com",
+                deviceId = "android-1",
+                coordinator = coordinator
+            )
+        )
+    }
+
+    @Test
+    fun backgroundReconnectSnapshotRoutesNewPendingThroughLocalNotificationDedup() {
+        val nowMs = Instant.parse("2026-12-28T10:00:00Z").toEpochMilli()
+        val tracker = NewCardTracker()
+        val dedup = NotificationDedupTracker()
+
+        // Initial seed while connected.
+        val existing = sampleEvent("evt-snap-old").copy(expiry = "2026-12-28T10:05:00Z")
+        tracker.seedFromSnapshot(listOf(existing))
+
+        // Background reconnect snapshot brings both existing + a newly created pending event.
+        val arrived = sampleEvent("evt-snap-new", cursor = 2L).copy(expiry = "2026-12-28T10:05:00Z")
+        val newPending = tracker.reconcileWakeupSnapshot(listOf(existing, arrived))
+        assertEquals(listOf("evt-snap-new"), newPending.map { it.id })
+
+        val toNotify = BackgroundWsNotificationPolicy.selectEventsToNotify(
+            newPending = newPending,
+            isForeground = false,
+            nowEpochMs = nowMs,
+            dedupTracker = dedup
+        )
+        assertEquals(1, toNotify.size)
+        assertEquals("evt-snap-new", toNotify[0].eventId)
+
+        val posted = ApprovalNotifier.postWithDedup(
+            eventId = toNotify[0].eventId,
+            dedupTracker = dedup,
+            nowEpochMs = nowMs,
+            hasPermission = { true },
+            postAction = { true }
+        )
+        assertTrue(posted)
+
+        // Subsequent FCM for evt-snap-new is suppressed by shared dedup.
+        var fcmNotifyCount = 0
+        SentinelMessagingService.handleWakeupDataWithResult(
+            data = mapOf(
+                "type" to SentinelMessagingService.WAKEUP_TYPE,
+                "event_id" to "evt-snap-new",
+                "expires_at" to "2026-12-28T10:05:00Z"
+            ),
+            isForeground = false,
+            nowEpochMs = nowMs + 1_000L,
+            dedupTracker = dedup,
+            onNotify = { _, _, _ ->
+                fcmNotifyCount += 1
+                true
+            },
+            onForegroundRefresh = {}
+        )
+        assertEquals(0, fcmNotifyCount)
     }
 }

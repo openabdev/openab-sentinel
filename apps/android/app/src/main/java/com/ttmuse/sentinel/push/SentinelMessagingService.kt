@@ -7,7 +7,9 @@ import com.ttmuse.sentinel.crypto.AndroidKeyStoreProvider
 import com.ttmuse.sentinel.net.GateHttpException
 import com.ttmuse.sentinel.net.OkHttpTransport
 import com.ttmuse.sentinel.net.PairingClient
+import com.ttmuse.sentinel.net.PairingClientProtocol
 import com.ttmuse.sentinel.store.ProfileStore
+import kotlinx.coroutines.runBlocking
 import java.util.concurrent.Executors
 
 /**
@@ -26,7 +28,7 @@ class SentinelMessagingService : FirebaseMessagingService() {
         super.onNewToken(token)
         if (token.isBlank()) return
         if (!FcmRegistration.isFirebaseConfigured(applicationContext)) {
-            Log.d(TAG, "Firebase not configured; skipping rotated FCM token upload")
+            Log.w(TAG, "Firebase not configured; skipping rotated FCM token upload")
             return
         }
         val store = ProfileStore.fromContext(applicationContext)
@@ -35,15 +37,22 @@ class SentinelMessagingService : FirebaseMessagingService() {
         val deviceId = profile.deviceId?.takeIf { it.isNotBlank() } ?: return
 
         uploadExecutor.execute {
-            runCatching {
+            runBlocking {
                 val client = PairingClient(
                     transport = OkHttpTransport(),
                     keyStoreProvider = AndroidKeyStoreProvider()
                 )
-                client.updateFcmToken(profile.endpoint, deviceId, token)
-            }.onFailure { err ->
-                val detail = if (err is GateHttpException) " (HTTP ${err.statusCode})" else ""
-                Log.w(TAG, "Failed to upload rotated FCM token$detail")
+                handleNewToken(
+                    endpoint = profile.endpoint,
+                    deviceId = deviceId,
+                    token = token,
+                    pairingClient = client,
+                    coordinator = FcmRegistration.coordinator,
+                    onFailureLog = { err ->
+                        val detail = if (err is GateHttpException) " (HTTP ${err.statusCode})" else ""
+                        Log.w(TAG, "Failed to upload rotated FCM token$detail")
+                    }
+                )
             }
         }
     }
@@ -54,15 +63,25 @@ class SentinelMessagingService : FirebaseMessagingService() {
             Log.d(TAG, "Firebase not configured; ignoring FCM message")
             return
         }
-        handleWakeupData(
+        ApprovalNotifier.ensurePersistentDedup(applicationContext)
+        handleWakeupDataWithResult(
             data = message.data,
             isForeground = AppVisibility.isInForeground,
-            onNotify = { eventId, timeoutAfterMs ->
-                ApprovalNotifier.showWakeupNotification(
-                    applicationContext,
-                    eventId,
-                    timeoutAfterMs = timeoutAfterMs
+            isEventAlreadyVisible = { eventId ->
+                AppVisibility.isEventVisibleInForeground?.invoke(eventId) == true
+            },
+            dedupTracker = ApprovalNotifier.dedupTracker,
+            onNotify = { eventId, timeoutAfterMs, fallbackKey ->
+                val posted = ApprovalNotifier.showWakeupNotification(
+                    context = applicationContext,
+                    eventId = eventId,
+                    timeoutAfterMs = timeoutAfterMs,
+                    fallbackKey = fallbackKey
                 )
+                if (!posted) {
+                    Log.w(TAG, "FCM wake-up notification was not posted")
+                }
+                posted
             },
             onForegroundRefresh = {
                 // Wake-up resync reconciles any new pending card and pulses once if genuinely new.
@@ -88,38 +107,134 @@ class SentinelMessagingService : FirebaseMessagingService() {
         fun isWakeupMessage(type: String?): Boolean = type == WAKEUP_TYPE
 
         /**
-         * Routes parsed FCM data payload without requiring Android runtime dependencies (#252).
-         *
-         * Preserves exact `onMessageReceived` semantics:
-         * - Missing/unknown `type` fails closed (neither notify nor foreground refresh).
-         * - Foreground state triggers [onForegroundRefresh] and never [onNotify].
-         * - Background state drops expired or malformed/blank `expires_at`, posts live
-         *   wake-ups with `remainingMs`, and posts legacy wake-ups without `expires_at`
-         *   using `timeoutAfterMs = null`.
+         * Routes rotated FCM tokens through [FcmTokenSyncCoordinator] with bounded retries and
+         * monotonic generation guards (#465).
+         */
+        internal suspend fun handleNewToken(
+            endpoint: String,
+            deviceId: String,
+            token: String,
+            pairingClient: PairingClientProtocol,
+            coordinator: FcmTokenSyncCoordinator = FcmRegistration.coordinator,
+            maxAttempts: Int = 3,
+            initialDelayMs: Long = 1_000L,
+            delayFn: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
+            onFailureLog: (Throwable) -> Unit = {}
+        ): Boolean {
+            return coordinator.uploadWithRetry(
+                endpoint = endpoint,
+                deviceId = deviceId,
+                token = token,
+                force = true,
+                maxAttempts = maxAttempts,
+                initialDelayMs = initialDelayMs,
+                delayFn = delayFn,
+                onFailureLog = onFailureLog,
+                uploader = { ep, devId, tok ->
+                    pairingClient.updateFcmToken(ep, devId, tok)
+                }
+            )
+        }
+
+        /**
+         * Derives a deterministic fallback dedup key for legacy FCM payloads missing `event_id`
+         * when `expires_at` is present; returns `null` (fail-closed in [NotificationDedupTracker])
+         * when both `event_id` and `expires_at` are absent/blank (#465).
+         */
+        internal fun fallbackDedupKey(data: Map<String, String>): String? {
+            val expiresAt = data["expires_at"]?.trim().orEmpty()
+            return if (expiresAt.isNotEmpty()) "legacy_fcm_exp:$expiresAt" else null
+        }
+
+        /**
+         * Routes parsed FCM data payload with explicit notification-post success checking and
+         * rollback-on-failure semantics (#465 B1).
+         */
+        internal fun handleWakeupDataWithResult(
+            data: Map<String, String>,
+            isForeground: Boolean,
+            nowEpochMs: Long = System.currentTimeMillis(),
+            isEventAlreadyVisible: (String) -> Boolean = { false },
+            dedupTracker: NotificationDedupTracker? = null,
+            hasPermission: () -> Boolean = { true },
+            onNotify: (eventId: String?, timeoutAfterMs: Long?, fallbackKey: String?) -> Boolean,
+            onForegroundRefresh: () -> Unit,
+            onNonWakeup: () -> Unit = {},
+            onExpiredOrInvalid: () -> Unit = {}
+        ): Boolean {
+            if (!isWakeupMessage(data["type"])) {
+                onNonWakeup()
+                return false
+            }
+
+            val eventId = data["event_id"]
+            if (isForeground) {
+                val trimmedId = eventId?.trim()
+                if (!trimmedId.isNullOrEmpty() && isEventAlreadyVisible(trimmedId)) {
+                    return false
+                }
+                onForegroundRefresh()
+                return false
+            }
+
+            val expiryDecision = ApprovalNotifier.resolveWakeupExpiry(data["expires_at"], nowEpochMs)
+            return when (expiryDecision) {
+                is WakeupExpiryDecision.Drop -> {
+                    onExpiredOrInvalid()
+                    false
+                }
+                is WakeupExpiryDecision.Post -> {
+                    val fallbackKey = fallbackDedupKey(data)
+                    if (dedupTracker == null) {
+                        if (!hasPermission()) return false
+                        runCatching { onNotify(eventId, expiryDecision.timeoutAfterMs, fallbackKey) }
+                            .getOrDefault(false)
+                    } else if (dedupTracker === ApprovalNotifier.dedupTracker) {
+                        // Production path: showWakeupNotification itself performs postWithDedup atomically.
+                        runCatching { onNotify(eventId, expiryDecision.timeoutAfterMs, fallbackKey) }
+                            .getOrDefault(false)
+                    } else {
+                        ApprovalNotifier.postWithDedup(
+                            eventId = eventId,
+                            dedupTracker = dedupTracker,
+                            nowEpochMs = nowEpochMs,
+                            fallbackKey = fallbackKey,
+                            hasPermission = hasPermission,
+                            postAction = { onNotify(eventId, expiryDecision.timeoutAfterMs, fallbackKey) }
+                        )
+                    }
+                }
+            }
+        }
+
+        /**
+         * Compatibility overload for unit tests that supply a `Unit`-returning [onNotify] callback.
          */
         internal fun handleWakeupData(
             data: Map<String, String>,
             isForeground: Boolean,
             nowEpochMs: Long = System.currentTimeMillis(),
+            isEventAlreadyVisible: (String) -> Boolean = { false },
+            dedupTracker: NotificationDedupTracker? = null,
             onNotify: (eventId: String?, timeoutAfterMs: Long?) -> Unit,
             onForegroundRefresh: () -> Unit,
             onNonWakeup: () -> Unit = {},
             onExpiredOrInvalid: () -> Unit = {}
         ) {
-            if (!isWakeupMessage(data["type"])) {
-                onNonWakeup()
-                return
-            }
-
-            if (isForeground) {
-                onForegroundRefresh()
-                return
-            }
-
-            when (val expiryDecision = ApprovalNotifier.resolveWakeupExpiry(data["expires_at"], nowEpochMs)) {
-                is WakeupExpiryDecision.Drop -> onExpiredOrInvalid()
-                is WakeupExpiryDecision.Post -> onNotify(data["event_id"], expiryDecision.timeoutAfterMs)
-            }
+            handleWakeupDataWithResult(
+                data = data,
+                isForeground = isForeground,
+                nowEpochMs = nowEpochMs,
+                isEventAlreadyVisible = isEventAlreadyVisible,
+                dedupTracker = dedupTracker,
+                onNotify = { eventId, timeoutAfterMs, _ ->
+                    onNotify(eventId, timeoutAfterMs)
+                    true
+                },
+                onForegroundRefresh = onForegroundRefresh,
+                onNonWakeup = onNonWakeup,
+                onExpiredOrInvalid = onExpiredOrInvalid
+            )
         }
     }
 }

@@ -13,13 +13,22 @@ object AppVisibility {
     var onForegroundWakeup: (() -> Unit)? = null
         private set
 
+    @Volatile
+    var isEventVisibleInForeground: ((String) -> Boolean)? = null
+        private set
+
     val isInForeground: Boolean
         get() = activeOwner != null
 
     @Synchronized
-    fun enterForeground(owner: Any, onWakeup: (() -> Unit)? = null) {
+    fun enterForeground(
+        owner: Any,
+        isEventVisible: ((String) -> Boolean)? = null,
+        onWakeup: (() -> Unit)? = null
+    ) {
         activeOwner = owner
         onForegroundWakeup = onWakeup
+        isEventVisibleInForeground = isEventVisible
     }
 
     @Synchronized
@@ -27,6 +36,7 @@ object AppVisibility {
         if (activeOwner === owner) {
             activeOwner = null
             onForegroundWakeup = null
+            isEventVisibleInForeground = null
         }
     }
 
@@ -34,5 +44,6 @@ object AppVisibility {
     fun reset() {
         activeOwner = null
         onForegroundWakeup = null
+        isEventVisibleInForeground = null
     }
 }

@@ -43,6 +43,10 @@
     <string name="settings_label_pairing_status">配對狀態</string>
     <string name="settings_label_device_id">裝置 ID</string>
     <string name="settings_label_rp_id">RP ID</string>
+    <string name="settings_label_push_status">推播 (FCM)</string>
+    <string name="settings_push_active">已啟用（已註冊）</string>
+    <string name="settings_push_pending">已設定（等待同步）</string>
+    <string name="settings_push_missing_config">未啟用 — 缺少 Firebase 設定</string>
     <string name="settings_label_version">版本</string>
     <string name="settings_status_paired">已配對</string>
     <string name="settings_status_unpaired">未配對</string>

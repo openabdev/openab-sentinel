@@ -708,15 +708,17 @@ impl GateConfig {
     }
 }
 
-/// Result of publishing an event atomically with per-device APNs suppression decisions.
+/// Result of publishing an event atomically with per-device push eligibility flags.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublishedEvent {
     pub event: GateEvent,
     /// Map of active `device_id` -> `should_send_apns` computed atomically under the write lock
-    /// when the event was inserted (`false` if that device has an active WebSocket).
+    /// when the event was inserted (always `true` for active devices of `owner_identity`;
+    /// clients deduplicate foreground/WS arrivals by `event_id`).
     pub should_send_apns: BTreeMap<String, bool>,
     /// Map of active `device_id` -> `should_send_fcm` computed atomically under the write lock
-    /// when the event was inserted (`false` if that device has an active WebSocket).
+    /// when the event was inserted (always `true` for active devices of `owner_identity`;
+    /// clients deduplicate foreground/WS arrivals by `event_id`).
     pub should_send_fcm: BTreeMap<String, bool>,
 }
 
@@ -2196,16 +2198,16 @@ impl GateStore {
         }
         guard.events.insert(internal_key, event.clone());
 
-        // Atomic APNs/FCM suppression decision strictly scoped to active enrolled devices of
+        // Atomic APNs/FCM push eligibility strictly scoped to active enrolled devices of
         // `owner_identity` (zero cross-tenant wakeup leakage, even if unscoped publish fell back
         // to `DEFAULT_SYNC_IDENTITY` when multiple identities are registered).
+        // Always push regardless of active WebSocket count; clients deduplicate in foreground.
         let mut should_send_apns = BTreeMap::new();
         let mut should_send_fcm = BTreeMap::new();
         for device in guard.devices.values() {
             if !device.revoked && device.tailnet_identity == owner_identity {
-                let online = guard.active_ws.get(&device.device_id).copied().unwrap_or(0) > 0;
-                should_send_apns.insert(device.device_id.clone(), !online);
-                should_send_fcm.insert(device.device_id.clone(), !online);
+                should_send_apns.insert(device.device_id.clone(), true);
+                should_send_fcm.insert(device.device_id.clone(), true);
             }
         }
 
@@ -2616,16 +2618,6 @@ impl GateStore {
                 && d.tailnet_identity == norm_id
                 && guard.active_ws.get(&d.device_id).copied().unwrap_or(0) > 0
         })
-    }
-
-    /// Presence policy helper: `true` if APNs push should be sent for `tailnet_identity`.
-    pub fn should_send_apns(&self, tailnet_identity: &str) -> bool {
-        !self.is_peer_online(tailnet_identity)
-    }
-
-    /// Presence policy helper: `true` if FCM push should be sent for `tailnet_identity`.
-    pub fn should_send_fcm(&self, tailnet_identity: &str) -> bool {
-        !self.is_peer_online(tailnet_identity)
     }
 
     /// Verifies and applies a signed decision. Fail-closed on every error condition.

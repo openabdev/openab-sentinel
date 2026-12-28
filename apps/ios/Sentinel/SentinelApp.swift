@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UserNotifications
 
 enum SentinelShellPalette {
     static let defaultDark = AppTheme.defaultTheme.darkPalette
@@ -31,10 +32,71 @@ extension EnvironmentValues {
     }
 }
 
-/// Forwards UIKit APNs callbacks into `APNsServiceProtocol` without performing any
-/// decision/signing work inside the push handler.
-final class SentinelAppDelegate: NSObject, UIApplicationDelegate {
+/// Pure policy deciding how incoming iOS notifications should be presented while
+/// Sentinel is active in the foreground (#464).
+///
+/// Now that the server always delivers APNs wake-ups (with `event_id`) regardless of
+/// active WebSocket sessions, foreground banners/sounds are suppressed whenever:
+/// - `event_id` is already present in `LiveFeedState` (preventing foreground double-ringing), or
+/// - `event_id` is missing/blank while in the foreground (fail-closed so legacy/blank
+///   notifications cannot bypass foreground dedup while the live feed is already visible).
+enum APNsForegroundPresentationPolicy {
+    static func extractEventId(
+        from userInfo: [AnyHashable: Any],
+        requestIdentifier: String? = nil
+    ) -> String? {
+        if let raw = userInfo["event_id"] as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        if let identifier = requestIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           identifier != WakeupNotificationBuilder.genericIdentifier,
+           identifier.hasPrefix(WakeupNotificationBuilder.eventIdentifierPrefix) {
+            let suffix = String(identifier.dropFirst(WakeupNotificationBuilder.eventIdentifierPrefix.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !suffix.isEmpty {
+                return suffix
+            }
+        }
+        return nil
+    }
+
+    static func presentationOptions(
+        userInfo: [AnyHashable: Any],
+        requestIdentifier: String? = nil,
+        isAppInForeground: Bool,
+        hasEventInLiveFeed: (String) -> Bool
+    ) -> UNNotificationPresentationOptions {
+        guard isAppInForeground else {
+            return [.banner, .sound]
+        }
+        guard let eventId = extractEventId(from: userInfo, requestIdentifier: requestIdentifier) else {
+            // Fail closed in foreground when event_id is missing/blank so dedup cannot be bypassed.
+            return []
+        }
+        if hasEventInLiveFeed(eventId) {
+            return []
+        }
+        return [.banner, .sound]
+    }
+}
+
+/// Forwards UIKit APNs and `UNUserNotificationCenterDelegate` callbacks into
+/// `APNsServiceProtocol` without performing any decision/signing work inside the push handler.
+final class SentinelAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     var apnsService: APNsServiceProtocol?
+    var isAppInForegroundProvider: (() -> Bool)?
+    var hasLiveFeedEventProvider: ((String) -> Bool)?
+
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
 
     func application(
         _ application: UIApplication,
@@ -55,6 +117,13 @@ final class SentinelAppDelegate: NSObject, UIApplicationDelegate {
         didReceiveRemoteNotification userInfo: [AnyHashable: Any],
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
+        // Short-circuit redundant foreground silent wake-ups when the event is already in LiveFeedState.
+        if isAppInForegroundProvider?() == true,
+           let eventId = APNsForegroundPresentationPolicy.extractEventId(from: userInfo),
+           hasLiveFeedEventProvider?(eventId) == true {
+            completionHandler(.noData)
+            return
+        }
         guard let apnsService else {
             completionHandler(.noData)
             return
@@ -63,6 +132,55 @@ final class SentinelAppDelegate: NSObject, UIApplicationDelegate {
             userInfo: userInfo,
             fetchCompletionHandler: completionHandler
         )
+    }
+
+    func foregroundPresentationOptions(
+        for userInfo: [AnyHashable: Any],
+        requestIdentifier: String? = nil
+    ) -> UNNotificationPresentationOptions {
+        let isForeground = isAppInForegroundProvider?() ?? false
+        return APNsForegroundPresentationPolicy.presentationOptions(
+            userInfo: userInfo,
+            requestIdentifier: requestIdentifier,
+            isAppInForeground: isForeground,
+            hasEventInLiveFeed: { eventId in
+                self.hasLiveFeedEventProvider?(eventId) ?? false
+            }
+        )
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        let userInfo = notification.request.content.userInfo
+        completionHandler(
+            foregroundPresentationOptions(
+                for: userInfo,
+                requestIdentifier: notification.request.identifier
+            )
+        )
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let userInfo = response.notification.request.content.userInfo
+        if let eventId = APNsForegroundPresentationPolicy.extractEventId(
+            from: userInfo,
+            requestIdentifier: response.notification.request.identifier
+        ) {
+            let payload = APNsWakePayload(
+                eventId: eventId,
+                action: (userInfo["action"] as? String) ?? "",
+                target: (userInfo["target"] as? String) ?? ""
+            )
+            apnsService?.handleNotificationTap(payload: payload)
+        }
+        completionHandler()
     }
 }
 
@@ -98,6 +216,12 @@ struct SentinelApp: App {
         #endif
         _appState = StateObject(wrappedValue: resolvedAppState)
         appDelegate.apnsService = resolvedAppState.apnsService
+        appDelegate.isAppInForegroundProvider = { [weak resolvedAppState] in
+            resolvedAppState?.isAppInForeground ?? false
+        }
+        appDelegate.hasLiveFeedEventProvider = { [weak resolvedAppState] eventId in
+            resolvedAppState?.liveFeedState.currentEvents.contains(where: { $0.id == eventId }) ?? false
+        }
     }
 
     var body: some Scene {
@@ -111,6 +235,12 @@ struct SentinelApp: App {
             }
             .task {
                 appDelegate.apnsService = appState.apnsService
+                appDelegate.isAppInForegroundProvider = { [weak appState] in
+                    appState?.isAppInForeground ?? false
+                }
+                appDelegate.hasLiveFeedEventProvider = { [weak appState] eventId in
+                    appState?.liveFeedState.currentEvents.contains(where: { $0.id == eventId }) ?? false
+                }
                 await appState.registerForPushIfNeeded()
             }
             .onChange(of: scenePhase) { _, newPhase in

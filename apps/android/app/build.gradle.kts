@@ -61,4 +61,26 @@ dependencies {
 
 if (file("google-services.json").exists()) {
     apply(plugin = "com.google.gms.google-services")
+} else {
+    logger.warn(
+        "WARNING: apps/android/app/google-services.json is missing — " +
+            "Firebase / FCM push notifications will be DISABLED in this build."
+    )
+    gradle.taskGraph.whenReady {
+        val isReleaseBuild = allTasks.any {
+            it.name.contains("Release", ignoreCase = true) &&
+                (it.name.contains("assemble", ignoreCase = true) ||
+                    it.name.contains("bundle", ignoreCase = true))
+        }
+        val allowMissingForRelease = providers
+            .gradleProperty("sentinel.allowMissingGoogleServices")
+            .map { it.equals("true", ignoreCase = true) }
+            .getOrElse(false)
+        if (isReleaseBuild && !allowMissingForRelease) {
+            throw GradleException(
+                "apps/android/app/google-services.json is required for Release builds " +
+                    "(pass -Psentinel.allowMissingGoogleServices=true to override)."
+            )
+        }
+    }
 }

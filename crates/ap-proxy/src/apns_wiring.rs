@@ -2087,9 +2087,49 @@ impl ApnsDaemonState {
     /// closed with an explicit configuration error and never falls back to the unscoped
     /// `DEFAULT_SYNC_IDENTITY` bucket (`#438`).
     ///
-    /// If APNs is enabled, the event is `Pending`, and at least one device requires a wakeup
-    /// push (no live WebSocket session), spawns an asynchronous background dispatch wrapped in
-    /// `self.dispatch_timeout`. Raw device tokens and keys are never logged.
+    /// Formats a secret-free log line for an APNs wake-up send outcome (never includes raw tokens).
+    pub(crate) fn format_apns_outcome_log(
+        event_id: &str,
+        device_id: &str,
+        outcome: &ApnsSendOutcome,
+    ) -> String {
+        match outcome {
+            ApnsSendOutcome::Sent { status, .. } => {
+                format!(
+                    "auth-proxy: apns wakeup sent event_id={event_id} device_id={device_id} status={status}"
+                )
+            }
+            ApnsSendOutcome::SkippedEnvMismatch {
+                configured,
+                device_env,
+            } => {
+                format!(
+                    "auth-proxy: apns wakeup skipped_env_mismatch event_id={event_id} device_id={device_id} configured={configured} device_env={device_env:?}"
+                )
+            }
+            ApnsSendOutcome::Unregistered { status, .. } => {
+                format!(
+                    "auth-proxy: apns wakeup unregistered event_id={event_id} device_id={device_id} status={status}"
+                )
+            }
+            ApnsSendOutcome::FailedPermanent { status, .. } => {
+                format!(
+                    "auth-proxy: apns wakeup failed_permanent event_id={event_id} device_id={device_id} status={status}"
+                )
+            }
+            ApnsSendOutcome::FailedTransient { last_status, .. } => {
+                format!(
+                    "auth-proxy: apns wakeup failed_transient event_id={event_id} device_id={device_id} status={last_status:?}"
+                )
+            }
+        }
+    }
+
+    /// Atomically persists a pending event and returns immediately.
+    ///
+    /// If APNs is enabled, the event is `Pending`, and at least one active device is eligible,
+    /// spawns an asynchronous background dispatch wrapped in `self.dispatch_timeout`. Raw device
+    /// tokens and keys are never logged.
     pub fn publish(
         &self,
         input: PublishEventInput,
@@ -2131,29 +2171,15 @@ impl ApnsDaemonState {
 
             match &res {
                 Ok(outcomes) => {
-                    for (_device_id, outcome) in outcomes {
-                        match outcome {
-                            ApnsSendOutcome::Sent { .. }
-                            | ApnsSendOutcome::SkippedEnvMismatch { .. } => {}
-                            ApnsSendOutcome::Unregistered { status, .. } => {
-                                eprintln!(
-                                    "auth-proxy: apns wakeup unregistered event_id={} status={status}",
-                                    published_for_task.event.id
-                                );
-                            }
-                            ApnsSendOutcome::FailedPermanent { status, .. } => {
-                                eprintln!(
-                                    "auth-proxy: apns wakeup failed_permanent event_id={} status={status}",
-                                    published_for_task.event.id
-                                );
-                            }
-                            ApnsSendOutcome::FailedTransient { last_status, .. } => {
-                                eprintln!(
-                                    "auth-proxy: apns wakeup failed_transient event_id={} status={last_status:?}",
-                                    published_for_task.event.id
-                                );
-                            }
-                        }
+                    for (device_id, outcome) in outcomes {
+                        eprintln!(
+                            "{}",
+                            Self::format_apns_outcome_log(
+                                &published_for_task.event.id,
+                                device_id,
+                                outcome
+                            )
+                        );
                     }
                 }
                 Err(_) => {
@@ -2575,7 +2601,10 @@ mod tests {
         assert_eq!(req.topic.as_deref(), Some("dev.openab.sentinel"));
 
         let payload: Value = serde_json::from_str(&req.body).unwrap();
-        assert_eq!(payload, json!({"aps": {"content-available": 1}}));
+        assert_eq!(
+            payload,
+            json!({"aps": {"content-available": 1}, "event_id": "evt_happy_159"})
+        );
         assert!(!req.body.contains("SENSITIVE_APPROVAL_TITLE_DO_NOT_PUSH"));
         assert!(!req.body.contains("secret"));
         assert!(!req.body.contains("api.github.com"));
@@ -7209,5 +7238,78 @@ node_id = "node-lkg-2"
         assert_eq!(after_valid["tag:bound-lkg"][0].node_id, "node-lkg-2");
 
         let _ = std::fs::remove_file(&policy_path);
+    }
+
+    #[test]
+    fn apns_outcome_log_formats_sent_and_env_mismatch_without_tokens() {
+        let sent_line = ApnsDaemonState::format_apns_outcome_log(
+            "evt-apns-log-1",
+            "ios-device-1",
+            &ApnsSendOutcome::Sent {
+                status: 200,
+                apns_id: Some("apns-uuid-1".to_string()),
+                attempts: 1,
+            },
+        );
+        assert_eq!(
+            sent_line,
+            "auth-proxy: apns wakeup sent event_id=evt-apns-log-1 device_id=ios-device-1 status=200"
+        );
+
+        let mismatch_line = ApnsDaemonState::format_apns_outcome_log(
+            "evt-apns-log-2",
+            "ios-device-2",
+            &ApnsSendOutcome::SkippedEnvMismatch {
+                configured: "production",
+                device_env: Some("sandbox".to_string()),
+            },
+        );
+        assert!(mismatch_line.contains("auth-proxy: apns wakeup skipped_env_mismatch"));
+        assert!(mismatch_line.contains("event_id=evt-apns-log-2"));
+        assert!(mismatch_line.contains("device_id=ios-device-2"));
+        assert!(mismatch_line.contains("configured=production"));
+        assert!(mismatch_line.contains("sandbox"));
+
+        let unreg_line = ApnsDaemonState::format_apns_outcome_log(
+            "evt-apns-log-3",
+            "ios-device-3",
+            &ApnsSendOutcome::Unregistered {
+                status: 410,
+                reason: Some("Unregistered".to_string()),
+                attempts: 1,
+            },
+        );
+        assert_eq!(
+            unreg_line,
+            "auth-proxy: apns wakeup unregistered event_id=evt-apns-log-3 device_id=ios-device-3 status=410"
+        );
+
+        let perm_line = ApnsDaemonState::format_apns_outcome_log(
+            "evt-apns-log-4",
+            "ios-device-4",
+            &ApnsSendOutcome::FailedPermanent {
+                status: 400,
+                reason: Some("BadDeviceToken".to_string()),
+                attempts: 1,
+            },
+        );
+        assert_eq!(
+            perm_line,
+            "auth-proxy: apns wakeup failed_permanent event_id=evt-apns-log-4 device_id=ios-device-4 status=400"
+        );
+
+        let transient_line = ApnsDaemonState::format_apns_outcome_log(
+            "evt-apns-log-5",
+            "ios-device-5",
+            &ApnsSendOutcome::FailedTransient {
+                last_status: Some(503),
+                attempts: 3,
+                last_error: "ServiceUnavailable".to_string(),
+            },
+        );
+        assert_eq!(
+            transient_line,
+            "auth-proxy: apns wakeup failed_transient event_id=evt-apns-log-5 device_id=ios-device-5 status=Some(503)"
+        );
     }
 }

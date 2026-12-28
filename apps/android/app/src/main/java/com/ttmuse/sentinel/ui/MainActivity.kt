@@ -2,6 +2,7 @@ package com.ttmuse.sentinel.ui
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -85,6 +86,7 @@ import com.ttmuse.sentinel.net.OkHttpFeedTransport
 import com.ttmuse.sentinel.net.OkHttpTransport
 import com.ttmuse.sentinel.push.AppVisibility
 import com.ttmuse.sentinel.push.ApprovalNotifier
+import com.ttmuse.sentinel.push.BackgroundWsNotificationPolicy
 import com.ttmuse.sentinel.push.FcmRegistration
 import com.ttmuse.sentinel.push.NewCardHaptics
 import com.ttmuse.sentinel.push.NewCardTracker
@@ -138,6 +140,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private var settingsDialogHandle: SettingsDialog.Handle? = null
     private var autopilotToggleInFlight: Boolean = false
     private var webViewReady = false
+    private var pendingOpenEventId: String? = null
 
     @Volatile
     private var currentWebViewUrl: String? = null
@@ -249,7 +252,51 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             }
         })
         configureWebView()
+        capturePendingNotificationEvent(intent)
         refreshMode()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        capturePendingNotificationEvent(intent)
+        tryOpenPendingNotificationEvent()
+    }
+
+    private fun capturePendingNotificationEvent(intent: Intent?) {
+        val eventId = intent?.getStringExtra(ApprovalNotifier.EXTRA_EVENT_ID)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return
+        pendingOpenEventId = eventId
+        intent.removeExtra(ApprovalNotifier.EXTRA_EVENT_ID)
+    }
+
+    private fun tryOpenPendingNotificationEvent() {
+        val eventId = pendingOpenEventId ?: return
+        if (openEventById(eventId)) {
+            pendingOpenEventId = null
+        }
+    }
+
+    private fun openEventById(eventId: String): Boolean {
+        val activeEvent = currentEvents().firstOrNull { it.id == eventId }
+        val retainedExpired = if (activeEvent == null && !store.demoModeEnabled) {
+            liveFeedState.retainedExpiredEvents.firstOrNull { it.id == eventId }
+        } else {
+            null
+        }
+        val event = activeEvent ?: retainedExpired ?: return false
+        expandedCardView.showEvent(
+            event = event,
+            isDemo = store.demoModeEnabled || isLocalSimulatedEvent(event),
+            language = store.appLanguage,
+            palette = currentPalette(),
+            isDark = currentIsDark(),
+            swapSwipeDirection = store.swapSwipeDirection,
+            forceExpired = retainedExpired != null
+        )
+        return true
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -304,11 +351,26 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     override fun onStart() {
         super.onStart()
         isForeground = true
-        AppVisibility.enterForeground(this) { runOnUiThread { requestGentleRefresh() } }
+        ApprovalNotifier.ensurePersistentDedup(this)
+        ApprovalNotifier.dedupTracker.claimDisplayed(
+            currentEvents().filter { it.status == EventStatus.PENDING }.map { it.id }
+        )
+        AppVisibility.enterForeground(
+            owner = this,
+            onWakeup = { runOnUiThread { requestGentleRefresh() } },
+            isEventVisible = { eventId -> currentEvents().any { it.id == eventId } }
+        )
         FcmRegistration.syncTokenIfAvailable(this, store, sessionRouter.activePairingClient(), scope)
         pruneExpiredEventsIfNeeded()
         ensureExpiryTicker()
         startNetworkMonitorIfNeeded()
+        tryOpenPendingNotificationEvent()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        FcmRegistration.syncTokenIfAvailable(this, store, sessionRouter.activePairingClient(), scope)
+        tryOpenPendingNotificationEvent()
     }
 
     override fun onStop() {
@@ -459,6 +521,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             return
         }
         val activeProfile = profile ?: return
+        FcmRegistration.syncTokenIfAvailable(this, store, sessionRouter.activePairingClient(), scope)
         if (wsConnected) return
 
         val endpoint = activeProfile.endpoint.trim()
@@ -1509,20 +1572,31 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     }
                     ApprovalNotifier.reconcileActiveNotifications(this, reconciledPendingIds)
                     initialCatchUpFailed = false
-                    newCardTracker.seedFromSnapshot(message.pending)
+                    if (AppVisibility.isInForeground) {
+                        newCardTracker.seedFromSnapshot(message.pending)
+                        ApprovalNotifier.ensurePersistentDedup(this)
+                        ApprovalNotifier.dedupTracker.claimDisplayed(
+                            liveFeedState.currentEvents
+                                .filter { it.status == EventStatus.PENDING }
+                                .map { it.id }
+                        )
+                    } else {
+                        val newPending = newCardTracker.reconcileWakeupSnapshot(message.pending)
+                        handleNewlyArrivedLiveEvents(newPending)
+                    }
                     pushStateToWebView()
                     ensureExpiryTicker()
+                    tryOpenPendingNotificationEvent()
                 } else if (message is ServerSyncMessage.Event) {
                     socket.recordSyncProgress(expectedGeneration = generation)
                     if (message.payload.status != EventStatus.PENDING || message.payload.isExpired()) {
                         ApprovalNotifier.cancelNotification(this, message.eventId)
                     }
                     val newPending = newCardTracker.onLiveEvents(listOf(message.payload))
-                    if (newPending.isNotEmpty() && AppVisibility.isInForeground) {
-                        NewCardHaptics.pulseNewCard(this)
-                    }
+                    handleNewlyArrivedLiveEvents(newPending)
                     pushStateToWebView()
                     ensureExpiryTicker()
+                    tryOpenPendingNotificationEvent()
                 } else {
                     socket.recordSyncProgress(expectedGeneration = generation)
                 }
@@ -1556,11 +1630,36 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 }
             }
             val newPending = newCardTracker.onLiveEvents(incoming)
-            if (newPending.isNotEmpty() && AppVisibility.isInForeground) {
-                NewCardHaptics.pulseNewCard(this)
-            }
+            handleNewlyArrivedLiveEvents(newPending)
             pushStateToWebView()
             ensureExpiryTicker()
+            tryOpenPendingNotificationEvent()
+        }
+    }
+
+    private fun handleNewlyArrivedLiveEvents(newPending: List<GateEvent>) {
+        if (newPending.isEmpty()) return
+        ApprovalNotifier.ensurePersistentDedup(this)
+        if (AppVisibility.isInForeground) {
+            ApprovalNotifier.dedupTracker.claimDisplayed(
+                newPending.filter { it.status == EventStatus.PENDING }.map { it.id }
+            )
+            NewCardHaptics.pulseNewCard(this)
+        } else {
+            val toNotify = BackgroundWsNotificationPolicy.selectEventsToNotify(
+                newPending = newPending,
+                isForeground = false
+            )
+            toNotify.forEach { item ->
+                val posted = ApprovalNotifier.showWakeupNotification(
+                    context = this,
+                    eventId = item.eventId,
+                    timeoutAfterMs = item.timeoutAfterMs
+                )
+                if (!posted) {
+                    Log.w("SentinelNotify", "Background WS local notification was not posted")
+                }
+            }
         }
     }
 
@@ -1619,16 +1718,21 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             }
             ApprovalNotifier.reconcileActiveNotifications(this, reconciledPendingIds)
             initialCatchUpFailed = false
-            if (isWakeupResync) {
+            if (isWakeupResync || !AppVisibility.isInForeground) {
                 val newPending = newCardTracker.reconcileWakeupSnapshot(snapshot)
-                if (newPending.isNotEmpty() && AppVisibility.isInForeground) {
-                    NewCardHaptics.pulseNewCard(this)
-                }
+                handleNewlyArrivedLiveEvents(newPending)
             } else {
                 newCardTracker.seedFromSnapshot(snapshot)
+                ApprovalNotifier.ensurePersistentDedup(this)
+                ApprovalNotifier.dedupTracker.claimDisplayed(
+                    liveFeedState.currentEvents
+                        .filter { it.status == EventStatus.PENDING }
+                        .map { it.id }
+                )
             }
             pushStateToWebView()
             ensureExpiryTicker()
+            tryOpenPendingNotificationEvent()
         }
     }
 
@@ -1902,22 +2006,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     override fun onOpenEvent(request: OpenEventBridgeRequest) {
         runOnUiThread {
-            val activeEvent = currentEvents().firstOrNull { it.id == request.id }
-            val retainedExpired = if (activeEvent == null && !store.demoModeEnabled) {
-                liveFeedState.retainedExpiredEvents.firstOrNull { it.id == request.id }
-            } else {
-                null
-            }
-            val event = activeEvent ?: retainedExpired ?: return@runOnUiThread
-            expandedCardView.showEvent(
-                event = event,
-                isDemo = store.demoModeEnabled || isLocalSimulatedEvent(event),
-                language = store.appLanguage,
-                palette = currentPalette(),
-                isDark = currentIsDark(),
-                swapSwipeDirection = store.swapSwipeDirection,
-                forceExpired = retainedExpired != null
-            )
+            openEventById(request.id)
         }
     }
 
@@ -2317,6 +2406,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     refreshOpenSettingsDialog()
                     when (result) {
                         is UnpairResult.Success -> {
+                            FcmRegistration.clearSyncedState()
                             ApprovalNotifier.cancelAllNotifications(this@MainActivity)
                             Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_unpaired), Toast.LENGTH_SHORT).show()
                             refreshMode()
@@ -2364,6 +2454,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     refreshOpenSettingsDialog()
                     when (result) {
                         is UnpairResult.Success -> {
+                            FcmRegistration.clearSyncedState()
                             ApprovalNotifier.cancelAllNotifications(this@MainActivity)
                             Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_removed_local_only), Toast.LENGTH_SHORT).show()
                             refreshMode()
