@@ -877,8 +877,8 @@ fn is_repo_admin_rest_action(method_upper: &str, segs: &[&str]) -> bool {
     }
     let sub = &rest[2..];
     match sub {
-        // Repository settings update: PATCH /repos/{owner}/{repo}
-        [] => method_upper == "PATCH",
+        // Repository settings update or root repository deletion: PATCH/DELETE /repos/{owner}/{repo}
+        [] => matches!(method_upper, "PATCH" | "DELETE"),
         // Branch protection: /repos/{owner}/{repo}/branches/{branch}/protection[/**]
         [branches, branch, protection, ..]
             if branches.eq_ignore_ascii_case("branches")
@@ -3204,14 +3204,44 @@ pending_window_secs = 10
         assert_eq!(gql_del_bp.final_tier, RiskLevel::Red);
         assert_eq!(rest_del_bp.category, "repo_settings");
         assert_eq!(gql_del_bp.category, "repo_settings");
+
+        // Dual-transport parity for root repository deletion (B11 R2-F1):
+        // Under `delete = "green"`, `repo_settings = "red"`, BOTH REST `DELETE /repos/{o}/{r}`
+        // and GraphQL `deleteRepository` evaluate BOTH categories and produce equal `Red` decisions.
+        let del_green_admin_red = TierOverrides::seeded_defaults()
+            .with_override("delete", TierLevel::Green)
+            .with_override("repo_settings", TierLevel::Red);
+        let rest_del_repo = classify_tier_decision(
+            &del_green_admin_red,
+            "DELETE",
+            "/repos/openabdev/openab-sentinel",
+            None,
+        );
+        let gql_del_repo = classify_tier_decision(
+            &del_green_admin_red,
+            "POST",
+            "/graphql",
+            Some(br#"{"query":"mutation { deleteRepository(input: {}) { clientMutationId } }"}"#),
+        );
+        assert_eq!(rest_del_repo.final_tier, RiskLevel::Red);
+        assert_eq!(gql_del_repo.final_tier, RiskLevel::Red);
+        assert_eq!(rest_del_repo, gql_del_repo);
     }
 
     #[test]
     fn b3_layer3_catches_json_unicode_escapes_and_second_private_key_block_and_asia_keys() {
         let overrides = TierOverrides::seeded_defaults();
 
-        // (a) JSON \uXXXX escape hiding a ghp_ token (`\u0067` == 'g').
-        let escaped_ghp = format!(r#"{{"body":"ghp_{}"}}"#, "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6");
+        // (a) Genuine JSON \uXXXX escape hiding a ghp_ token (`\u0067` == 'g').
+        let escaped_ghp = format!(
+            r#"{{"body":"\u0067hp_{}"}}"#,
+            "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6"
+        );
+        assert!(
+            !escaped_ghp.contains("ghp_"),
+            "raw JSON test payload must not contain literal 'ghp_': {escaped_ghp}"
+        );
+        assert!(escaped_ghp.contains(r"\u0067hp_"));
         let d_ghp = classify_tier_decision(
             &overrides,
             "POST",
@@ -3228,8 +3258,14 @@ pending_window_secs = 10
             d_ghp.scan_categories
         );
 
-        // (a2) JSON \uXXXX escape hiding an AWS ASIA temporary key (`\u0041` == 'A').
-        let escaped_asia = br#"{"body":"ASIA1234567890ABCDEF"}"#;
+        // (a2) Genuine JSON \uXXXX escape hiding an AWS ASIA temporary key (`\u0041` == 'A').
+        let escaped_asia = br#"{"body":"\u0041SIA1234567890ABCDEF"}"#;
+        let escaped_asia_str = std::str::from_utf8(escaped_asia).unwrap();
+        assert!(
+            !escaped_asia_str.contains("ASIA"),
+            "raw JSON test payload must not contain literal 'ASIA': {escaped_asia_str}"
+        );
+        assert!(escaped_asia_str.contains(r"\u0041SIA"));
         let d_asia = classify_tier_decision(
             &overrides,
             "POST",
