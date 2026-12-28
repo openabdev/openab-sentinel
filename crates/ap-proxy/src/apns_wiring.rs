@@ -2596,15 +2596,25 @@ mod tests {
         assert_eq!(captured.len(), 1);
         let req = &captured[0];
         assert_eq!(req.token, TOKEN_A);
-        assert_eq!(req.push_type.as_deref(), Some("background"));
-        assert_eq!(req.priority.as_deref(), Some("5"));
+        assert_eq!(req.push_type.as_deref(), Some("alert"));
+        assert_eq!(req.priority.as_deref(), Some("10"));
         assert_eq!(req.topic.as_deref(), Some("dev.openab.sentinel"));
 
         let payload: Value = serde_json::from_str(&req.body).unwrap();
         assert_eq!(
             payload,
-            json!({"aps": {"content-available": 1}, "event_id": "evt_happy_159"})
+            json!({
+                "aps": {
+                    "alert": {
+                        "title": "Sentinel",
+                        "body": "New approval request"
+                    },
+                    "sound": "default"
+                },
+                "event_id": "evt_happy_159"
+            })
         );
+        assert!(!req.body.contains("content-available"));
         assert!(!req.body.contains("SENSITIVE_APPROVAL_TITLE_DO_NOT_PUSH"));
         assert!(!req.body.contains("secret"));
         assert!(!req.body.contains("api.github.com"));

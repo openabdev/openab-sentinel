@@ -948,42 +948,49 @@ final class APNsServiceTests: XCTestCase {
         _ = await state.refreshPendingEvents()
         XCTAssertEqual(gateClient.fetchCalls.count, 1)
 
-        // Exact production APNs payload shape asserted in Rust `apns_contract.rs`
+        // Exact production APNs alert payload shape asserted in Rust `apns_contract.rs`
         let prodPayload: [AnyHashable: Any] = [
-            "aps": ["content-available": 1],
+            "aps": [
+                "alert": [
+                    "title": "Sentinel",
+                    "body": "New approval request"
+                ],
+                "sound": "default"
+            ],
             "event_id": "evt-prod-e2e-1"
         ]
 
-        // 1. Backgrounded: silent push wakes app, fetches pending event, schedules local notification with event_id in userInfo
-        gateClient.pendingEventsResult = .success([incoming])
+        // 1. Backgrounded: iOS presents the APNs alert banner directly ([.banner, .sound]);
+        // didReceiveRemoteNotification does NOT double-post a local wakeup notification.
         state.handleScenePhaseChanged(.background)
-        let bgExp = expectation(description: "background production silent push")
+        let bgOpts = delegate.foregroundPresentationOptions(for: prodPayload)
+        XCTAssertEqual(bgOpts, [.banner, .sound])
+
+        let bgExp = expectation(description: "background production alert push does not double-notify")
         var bgResult: UIBackgroundFetchResult?
         delegate.application(UIApplication.shared, didReceiveRemoteNotification: prodPayload) { result in
             bgResult = result
             bgExp.fulfill()
         }
         await fulfillment(of: [bgExp], timeout: 2.0)
+        XCTAssertEqual(bgResult, .noData)
+        XCTAssertEqual(scheduler.scheduled.count, 0, "Alert-type APNs push must never schedule a duplicate local notification")
 
-        XCTAssertEqual(bgResult, .newData)
-        XCTAssertEqual(gateClient.fetchCalls.count, 2)
-        XCTAssertEqual(scheduler.scheduled.count, 1)
-        let scheduled = scheduler.scheduled[0]
-        XCTAssertEqual(scheduled.identifier, "sentinel_event_evt-prod-e2e-1")
-        XCTAssertEqual(scheduled.content.userInfo["event_id"] as? String, "evt-prod-e2e-1")
-
-        // 2. Foregrounded: presenting that exact scheduled notification suppresses banner/sound ([])
+        // 2. Foregrounded BEFORE event is in LiveFeedState: banner + sound are presented
         state.handleScenePhaseChanged(.active)
         try? await Task.sleep(nanoseconds: 50_000_000)
-        let fgOpts = delegate.foregroundPresentationOptions(
-            for: scheduled.content.userInfo,
-            requestIdentifier: scheduled.identifier
-        )
-        XCTAssertTrue(fgOpts.isEmpty, "Real scheduled local notification must be suppressed in foreground once event is in LiveFeedState")
+        let fgBeforeFeedOpts = delegate.foregroundPresentationOptions(for: prodPayload)
+        XCTAssertEqual(fgBeforeFeedOpts, [.banner, .sound])
 
-        // 3. Foregrounded: a duplicate silent push with the exact production payload short-circuits without another fetch
+        // 3. Foregrounded AFTER event is in LiveFeedState: willPresent suppresses banner/sound ([])
+        gateClient.pendingEventsResult = .success([incoming])
+        _ = await state.refreshPendingEvents()
+        let fgAfterFeedOpts = delegate.foregroundPresentationOptions(for: prodPayload)
+        XCTAssertTrue(fgAfterFeedOpts.isEmpty, "Production APNs alert must be suppressed in foreground once event is in LiveFeedState")
+
+        // 4. Foregrounded: didReceiveRemoteNotification for alert push never triggers redundant fetch or duplicate local notification
         let fetchesBeforeDuplicate = gateClient.fetchCalls.count
-        let fgExp = expectation(description: "foreground duplicate silent push")
+        let fgExp = expectation(description: "foreground alert push no-op")
         var fgResult: UIBackgroundFetchResult?
         delegate.application(UIApplication.shared, didReceiveRemoteNotification: prodPayload) { result in
             fgResult = result
@@ -991,16 +998,13 @@ final class APNsServiceTests: XCTestCase {
         }
         await fulfillment(of: [fgExp], timeout: 2.0)
         XCTAssertEqual(fgResult, .noData)
-        XCTAssertEqual(gateClient.fetchCalls.count, fetchesBeforeDuplicate, "Duplicate foreground silent push must not trigger redundant fetch")
-        XCTAssertEqual(scheduler.scheduled.count, 1)
+        XCTAssertEqual(gateClient.fetchCalls.count, fetchesBeforeDuplicate)
+        XCTAssertEqual(scheduler.scheduled.count, 0)
 
-        // 4. Tap routing extracts event_id from the real scheduled notification content
+        // 5. Tap routing extracts top-level event_id from the production APNs alert userInfo
         var tappedEventId: String?
         service.onOpenEvent = { tappedEventId = $0 }
-        let extractedId = APNsForegroundPresentationPolicy.extractEventId(
-            from: scheduled.content.userInfo,
-            requestIdentifier: scheduled.identifier
-        )
+        let extractedId = APNsForegroundPresentationPolicy.extractEventId(from: prodPayload)
         XCTAssertEqual(extractedId, "evt-prod-e2e-1")
         if let extractedId {
             service.handleNotificationTap(payload: APNsWakePayload(eventId: extractedId, action: "", target: ""))
