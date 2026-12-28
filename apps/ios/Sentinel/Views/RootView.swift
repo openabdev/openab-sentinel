@@ -246,6 +246,7 @@ struct RootView: View {
                 .presentationDetents([.height(290), .medium])
                 .environment(\.sentinelPalette, palette)
                 .environment(\.sentinelIsDark, isDark)
+                .environment(\.colorScheme, isDark ? .dark : .light)
                 .preferredColorScheme(appState.appearanceMode.colorScheme)
         }
     }
@@ -255,16 +256,18 @@ struct RootView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(appState.isDemoMode ? "Demo" : L10n.t("app_name", appState.appLanguage))
                     .font(.title2.bold())
-                    .foregroundStyle(appState.isDemoMode ? .orange : .primary)
+                    .foregroundStyle(appState.isDemoMode ? SentinelSemanticColors.warningText(isDark: isDark) : palette.titleText)
                 Text(L10n.t(appState.isDemoMode ? "drawer_subtitle_demo" : "drawer_subtitle_live", appState.appLanguage))
                     .font(.caption)
-                    .foregroundStyle(appState.isDemoMode ? .orange.opacity(0.9) : .secondary)
+                    .foregroundStyle(appState.isDemoMode ? SentinelSemanticColors.warningText(isDark: isDark) : palette.textSecondary)
             }
             .padding(.horizontal, 20)
             .padding(.top, 20)
             .padding(.bottom, 16)
 
-            Divider()
+            Rectangle()
+                .fill(palette.divider)
+                .frame(height: 0.5)
 
             VStack(spacing: 4) {
                 ForEach(AppDestination.allCases) { destination in
@@ -282,17 +285,17 @@ struct RootView: View {
                             Spacer()
                             if isSelected {
                                 Circle()
-                                    .fill(Color.accentColor)
+                                    .fill(palette.primary)
                                     .frame(width: 6, height: 6)
                             }
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                        .foregroundStyle(isSelected ? palette.primary : palette.textPrimary)
                         .background(
                             RoundedRectangle(cornerRadius: 10)
-                                .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
+                                .fill(isSelected ? palette.selectedSurface : Color.clear)
                         )
                     }
                     .buttonStyle(.plain)
@@ -301,7 +304,9 @@ struct RootView: View {
             }
             .padding(12)
 
-            Divider()
+            Rectangle()
+                .fill(palette.divider)
+                .frame(height: 0.5)
                 .padding(.horizontal, 12)
 
             VStack(spacing: 4) {
@@ -322,7 +327,7 @@ struct RootView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .foregroundStyle(Color.primary)
+                        .foregroundStyle(palette.textPrimary)
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("drawerItem_simulateEvent")
@@ -341,23 +346,25 @@ struct RootView: View {
                                 .font(.body)
                             Text(L10n.themeName(appState.themeID, appState.appLanguage))
                                 .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(palette.textSecondary)
                         }
                         Spacer()
                         Image(systemName: "arrow.left.arrow.right")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(palette.textSecondary)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .foregroundStyle(Color.primary)
+                    .foregroundStyle(palette.textPrimary)
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("drawerItem_theme")
 
                 if appState.isDemoMode {
-                    Divider()
+                    Rectangle()
+                        .fill(palette.divider)
+                        .frame(height: 0.5)
                         .padding(.vertical, 8)
 
                     Button {
@@ -375,7 +382,7 @@ struct RootView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(SentinelSemanticColors.warningText(isDark: isDark))
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("drawerItem_exitDemo")
@@ -394,7 +401,7 @@ struct RootView: View {
                 .frame(width: 0.5)
                 .ignoresSafeArea()
         }
-        .shadow(color: Color.black.opacity(0.28), radius: 14, x: 4, y: 0)
+        .shadow(color: Color.black.opacity(isDark ? 0.28 : 0.14), radius: 14, x: 4, y: 0)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("drawerMenu")
         .accessibilityAction(.escape) {
@@ -410,7 +417,7 @@ struct RootView: View {
                 .foregroundStyle(isError ? .red : .green)
             Text(banner)
                 .font(.caption)
-                .foregroundStyle(.primary)
+                .foregroundStyle(palette.textPrimary)
                 .lineLimit(2)
             Spacer(minLength: 4)
             Button {

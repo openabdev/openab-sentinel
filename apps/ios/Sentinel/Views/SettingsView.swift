@@ -67,7 +67,7 @@ struct SettingsView: View {
                 .accessibilityIdentifier("settingsLanguagePicker")
                 Text(L10n.t("settings_language_hint", appState.appLanguage))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.textSecondary)
             }
             .listRowBackground(palette.surfaceBackground)
 
@@ -157,7 +157,7 @@ struct SettingsView: View {
                     .accessibilityIdentifier("settingsDemoRateStepper")
                     Text(L10n.t("settings_demo_active_note", appState.appLanguage))
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(SentinelSemanticColors.warningText(isDark: isDark))
                     Button(role: .destructive) {
                         appState.exitDemoMode()
                     } label: {
@@ -167,7 +167,7 @@ struct SettingsView: View {
                 } else {
                     Text(L10n.t("settings_demo_intro", appState.appLanguage))
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.textSecondary)
                     Button {
                         appState.enterDemoMode()
                     } label: {
@@ -209,7 +209,7 @@ struct SettingsView: View {
                 LabeledContent(L10n.t("settings_app_version", appState.appLanguage)) {
                     Text(AppVersionDisplay.formatted())
                         .font(.caption.monospaced())
-                        .foregroundStyle(SentinelShellPalette.secondaryText)
+                        .foregroundStyle(palette.textSecondary)
                         .accessibilityIdentifier("appVersionText")
                 }
 
@@ -260,14 +260,14 @@ struct SettingsView: View {
                 if case .pendingRevoke(_, let reason) = appState.pairingState {
                     Text(reason)
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(SentinelSemanticColors.warningText(isDark: isDark))
                         .accessibilityIdentifier("pendingRevokeReasonText")
                 }
 
                 if case .pendingLocalCleanup(_, let reason) = appState.pairingState {
                     Text(reason)
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(SentinelSemanticColors.warningText(isDark: isDark))
                         .accessibilityIdentifier("pendingLocalCleanupReasonText")
                 }
 
@@ -316,7 +316,7 @@ struct SettingsView: View {
 
                 Text(L10n.t("settings_theme_hint", appState.appLanguage))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.textSecondary)
 
                 Toggle(L10n.t("settings_swipe_swap", appState.appLanguage), isOn: $appState.swapSwipeDirection)
                 Text(
@@ -326,7 +326,7 @@ struct SettingsView: View {
                     )
                 )
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.textSecondary)
             }
             .listRowBackground(palette.surfaceBackground)
 
@@ -337,7 +337,7 @@ struct SettingsView: View {
                     } label: {
                         HStack {
                             Text(L10n.faceIDPolicyName(policy, appState.appLanguage))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(palette.textPrimary)
                             Spacer()
                             if appState.faceIDPolicy == policy {
                                 Image(systemName: "checkmark")
@@ -353,12 +353,12 @@ struct SettingsView: View {
 
                 Text(L10n.faceIDPolicyDescription(appState.faceIDPolicy, appState.appLanguage))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.textSecondary)
                     .accessibilityIdentifier("faceIDPolicyDescription")
 
                 Text(L10n.t("settings_faceid_reject_note", appState.appLanguage))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.textSecondary)
                     .accessibilityIdentifier("faceIDRejectBypassNote")
             }
             .listRowBackground(palette.surfaceBackground)
@@ -373,22 +373,22 @@ struct SettingsView: View {
 
                 Text(L10n.connectionModeDescription(appState.connectionMode, appState.appLanguage))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.textSecondary)
             }
             .listRowBackground(palette.surfaceBackground)
 
             Section(L10n.t("settings_section_identity", appState.appLanguage)) {
                 LabeledContent(L10n.t("settings_identity_device", appState.appLanguage)) {
                     Text(L10n.t(appState.identityStatus.deviceLayerTailnetConnected ? "settings_identity_paired" : "settings_identity_unpaired", appState.appLanguage))
-                        .foregroundStyle(appState.identityStatus.deviceLayerTailnetConnected ? .green : .secondary)
+                        .foregroundStyle(appState.identityStatus.deviceLayerTailnetConnected ? .green : palette.textSecondary)
                 }
                 LabeledContent(L10n.t("settings_identity_key", appState.appLanguage)) {
                     Text(L10n.t(appState.identityStatus.deviceLayerEnrolledKey ? "settings_identity_enrolled" : "settings_identity_not_enrolled", appState.appLanguage))
-                        .foregroundStyle(appState.identityStatus.deviceLayerEnrolledKey ? .green : .orange)
+                        .foregroundStyle(appState.identityStatus.deviceLayerEnrolledKey ? .green : SentinelSemanticColors.warningText(isDark: isDark))
                 }
                 LabeledContent(L10n.t("settings_identity_passkey", appState.appLanguage)) {
                     Text(L10n.t(appState.identityStatus.ownerPresencePasskeyEnrolled ? "settings_identity_enrolled" : "settings_identity_followup", appState.appLanguage))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.textSecondary)
                 }
                 LabeledContent(L10n.t("settings_identity_faceid", appState.appLanguage)) {
                     Text(L10n.t("settings_identity_faceid_real", appState.appLanguage))
@@ -397,7 +397,7 @@ struct SettingsView: View {
                 LabeledContent(L10n.t("settings_identity_apns", appState.appLanguage)) {
                     Text(appState.apnsService.currentTokenHex ?? L10n.t("settings_identity_followup", appState.appLanguage))
                         .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.textSecondary)
                 }
             }
             .listRowBackground(palette.surfaceBackground)
@@ -423,7 +423,7 @@ struct SettingsView: View {
 
                 Text(L10n.t("settings_icon_hint", appState.appLanguage))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.textSecondary)
             }
             .listRowBackground(palette.surfaceBackground)
 
@@ -434,14 +434,14 @@ struct SettingsView: View {
                             ? " · 記憶體覆寫，磁碟：\(status.diskMode.displayLabel)"
                             : ""
                         Text("\(status.mode.displayLabel) (gen \(status.policyGeneration)\(overrideNote))")
-                            .foregroundStyle(status.mode == .green ? .green : SentinelShellPalette.secondaryText)
+                            .foregroundStyle(status.mode == .green ? .green : palette.textSecondary)
                             .accessibilityIdentifier("autopilotModeText")
                     } else if appState.autopilotIsLoading {
                         ProgressView()
                             .controlSize(.small)
                     } else {
                         Text("尚未載入")
-                            .foregroundStyle(SentinelShellPalette.secondaryText)
+                            .foregroundStyle(palette.textSecondary)
                     }
                 }
 
@@ -449,12 +449,12 @@ struct SettingsView: View {
                     if status.activeScope.isEmpty {
                         Text("目前沒有啟用 autopilot_tiers 的授權規則。")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(palette.textSecondary)
                     } else {
                         ForEach(status.activeScope) { scope in
                             Text("• \(scope.identity) → \(scope.route) [\(scope.methods.joined(separator: ","))] \(scope.paths.joined(separator: ", "))")
                                 .font(.caption.monospaced())
-                                .foregroundStyle(SentinelShellPalette.secondaryText)
+                                .foregroundStyle(palette.textSecondary)
                         }
                     }
 
@@ -497,9 +497,9 @@ struct SettingsView: View {
 
                 Text(L10n.t("settings_autopilot_note", appState.appLanguage))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.textSecondary)
             }
-            .listRowBackground(SentinelShellPalette.surface)
+            .listRowBackground(palette.surfaceBackground)
 
             Section(L10n.t("settings_section_status_notes", appState.appLanguage)) {
                 Text(L10n.t("settings_notes_real", appState.appLanguage))
@@ -507,7 +507,7 @@ struct SettingsView: View {
                     .foregroundStyle(.green)
                 Text(L10n.t("settings_notes_followup", appState.appLanguage))
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(SentinelSemanticColors.warningText(isDark: isDark))
             }
             .listRowBackground(palette.surfaceBackground)
         }

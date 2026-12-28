@@ -70,7 +70,6 @@ final class SentinelAppDelegate: NSObject, UIApplicationDelegate {
 struct SentinelApp: App {
     @UIApplicationDelegateAdaptor(SentinelAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.colorScheme) private var systemColorScheme
     @StateObject private var appState: AppState
 
     init() {
@@ -101,25 +100,48 @@ struct SentinelApp: App {
         appDelegate.apnsService = resolvedAppState.apnsService
     }
 
-    private var effectiveIsDark: Bool {
-        appState.appearanceMode.isDark(systemIsDark: systemColorScheme == .dark)
-    }
-
-    private var effectivePalette: CanonicalPalette {
-        appState.appTheme.palette(isDark: effectiveIsDark)
-    }
-
     var body: some Scene {
         WindowGroup {
-            Group {
+            SentinelThemeRoot(appState: appState) {
                 if appState.isAuthenticated {
                     RootView(appState: appState)
                 } else {
                     LoginView(appState: appState)
                 }
             }
+            .task {
+                appDelegate.apnsService = appState.apnsService
+                await appState.registerForPushIfNeeded()
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                appState.handleScenePhaseChanged(newPhase)
+            }
+        }
+    }
+}
+
+/// Resolves theme palette and colorScheme inside `WindowGroup` so Follow System
+/// reads the live window/screen interface style rather than a stale `App`-level
+/// environment value, and avoids a 1-frame flash when switching back to `.system`.
+private struct SentinelThemeRoot<Content: View>: View {
+    @ObservedObject var appState: AppState
+    @Environment(\.colorScheme) private var colorScheme
+    @ViewBuilder let content: () -> Content
+
+    private var effectiveIsDark: Bool {
+        let systemIsDark = Self.systemInterfaceIsDark() ?? (colorScheme == .dark)
+        return appState.appearanceMode.isDark(systemIsDark: systemIsDark)
+    }
+
+    private var effectivePalette: CanonicalPalette {
+        appState.appTheme.palette(isDark: effectiveIsDark)
+    }
+
+    var body: some View {
+        content()
             .environment(\.sentinelPalette, effectivePalette)
             .environment(\.sentinelIsDark, effectiveIsDark)
+            .environment(\.colorScheme, effectiveIsDark ? .dark : .light)
             .background(effectivePalette.appBackground.ignoresSafeArea())
             .tint(effectivePalette.primary)
             .preferredColorScheme(appState.appearanceMode.colorScheme)
@@ -132,17 +154,19 @@ struct SentinelApp: App {
             .onChange(of: appState.appearanceMode) { _, _ in
                 Self.configureShellAppearance(palette: effectivePalette, appearance: appState.appearanceMode)
             }
-            .onChange(of: systemColorScheme) { _, _ in
+            .onChange(of: colorScheme) { _, _ in
                 Self.configureShellAppearance(palette: effectivePalette, appearance: appState.appearanceMode)
             }
-            .task {
-                appDelegate.apnsService = appState.apnsService
-                await appState.registerForPushIfNeeded()
-            }
-            .onChange(of: scenePhase) { _, newPhase in
-                appState.handleScenePhaseChanged(newPhase)
-            }
+    }
+
+    private static func systemInterfaceIsDark() -> Bool? {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            let style = windowScene.screen.traitCollection.userInterfaceStyle
+            if style == .dark { return true }
+            if style == .light { return false }
         }
+        return nil
     }
 
     private static func configureShellAppearance(palette: CanonicalPalette, appearance: AppearanceMode) {
@@ -163,5 +187,12 @@ struct SentinelApp: App {
         navBar.compactAppearance = navAppearance
         navBar.tintColor = palette.uiPrimary
         navBar.overrideUserInterfaceStyle = appearance.uiUserInterfaceStyle
+
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                window.overrideUserInterfaceStyle = appearance.uiUserInterfaceStyle
+            }
+        }
     }
 }
