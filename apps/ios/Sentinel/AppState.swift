@@ -1920,12 +1920,14 @@ final class AppState: ObservableObject {
 
         let feedState = liveFeedState
         weak var weakSocket: EventFeedSocket?
+        let shouldForceInitialSnapshot = liveFeedState.needsColdStartSnapshot && liveFeedState.currentEvents.isEmpty
         let socket = EventFeedSocket(
             feedTransport: wsTransportFactory(),
             baseUrl: trimmedEndpoint,
             bearerToken: bearerToken,
             initialCursor: liveFeedState.highestCursor,
             useSyncProtocol: true,
+            initialForceSnapshot: shouldForceInitialSnapshot,
             helloProvider: { feedState.syncCursorSnapshot.helloMessage },
             locale: appLanguage.rawValue,
             onEvent: { _ in },

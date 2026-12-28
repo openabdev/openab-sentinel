@@ -235,6 +235,7 @@ final class EventFeedSocket {
         bearerToken: String? = nil,
         initialCursor: Int64 = 0,
         useSyncProtocol: Bool = false,
+        initialForceSnapshot: Bool = false,
         helloProvider: @escaping () -> ClientSyncMessage = { .hello(epoch: nil, lastSeenSeq: 0) },
         locale: String? = nil,
         pingInterval: TimeInterval = SentinelTransport.webSocketPingInterval,
@@ -264,6 +265,7 @@ final class EventFeedSocket {
         let trimmedLocale = locale?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.locale = (trimmedLocale?.isEmpty == false) ? trimmedLocale : nil
         self._lastCursor = max(0, initialCursor)
+        self._forceSnapshotNextOpen = initialForceSnapshot
         self.helloProvider = helloProvider
         self.pingInterval = pingInterval
         self.onEvent = onEvent

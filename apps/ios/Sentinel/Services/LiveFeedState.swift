@@ -19,6 +19,7 @@ final class LiveFeedState {
     private(set) var syncEpoch: String? = nil
     private(set) var lastSeenSeq: UInt64 = 0
     private(set) var syncCaughtUp: Bool = false
+    private(set) var needsColdStartSnapshot: Bool = false
     private(set) var currentEvents: [GateEvent] = []
 
     private let cursorSnapshotLock = NSLock()
@@ -158,6 +159,10 @@ final class LiveFeedState {
         syncEpoch = Self.normalizeInstanceId(initialSyncEpoch)
         lastSeenSeq = (syncEpoch != nil) ? initialLastSeenSeq : 0
         syncCaughtUp = false
+        // Option A (#456): Cold start restoring a non-zero persisted cursor while the
+        // in-memory pending deck is empty arms a forced initial Snapshot so still-pending
+        // cards at seq <= lastSeenSeq are rehydrated without persisting card payloads.
+        needsColdStartSnapshot = (syncEpoch != nil && lastSeenSeq > 0)
         currentEvents.removeAll()
         retainedExpiredCards.removeAll()
         decidedIds.removeAll()
@@ -241,6 +246,7 @@ final class LiveFeedState {
         syncEpoch = normalizedEpoch
         lastSeenSeq = snapshot.snapshotSeq
         syncCaughtUp = true
+        needsColdStartSnapshot = false
         highestCursor = Int64(clamping: snapshot.snapshotSeq)
         publishSyncCursorSnapshot()
         pruneRetainedExpired(now: now)
