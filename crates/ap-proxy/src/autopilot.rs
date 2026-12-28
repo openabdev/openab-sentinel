@@ -95,8 +95,8 @@ pub fn effective_pending_window(configured_secs: u64) -> Duration {
 ///   [`hold_risk_level`]), any `DELETE /repos/...`, and **any unclassified action shape**
 ///   (both REST endpoints and GraphQL operations/mutations not on an explicit positive list).
 /// - **Green (`RiskLevel::None`)**: explicitly allowlisted routine low-risk actions only
-///   (GitHub issue/PR comments, comment edits, labels, reactions; Discord channel messages;
-///   and matching allowlisted GraphQL mutations).
+///   (GitHub issue/PR create & edit, comments, comment edits, labels, reactions; Discord
+///   channel messages; and matching allowlisted GraphQL mutations).
 /// - **Orange (`RiskLevel::Orange`)**: explicitly allowlisted moderate-risk actions only
 ///   (REST and GraphQL positive lists).
 ///
@@ -208,6 +208,44 @@ fn is_allowlisted_green_action(method_upper: &str, segs: &[&str]) -> bool {
     let non_empty = |s: &str| !s.is_empty();
 
     match (method_upper, segs) {
+        // GitHub: create issue.
+        ("POST", [r, o, repo, issues])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && issues.eq_ignore_ascii_case("issues") =>
+        {
+            true
+        }
+        // GitHub: update issue.
+        ("PATCH", [r, o, repo, issues, num])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && issues.eq_ignore_ascii_case("issues")
+                && digits(num) =>
+        {
+            true
+        }
+        // GitHub: create pull request.
+        ("POST", [r, o, repo, pulls])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && pulls.eq_ignore_ascii_case("pulls") =>
+        {
+            true
+        }
+        // GitHub: update pull request.
+        ("PATCH", [r, o, repo, pulls, num])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && pulls.eq_ignore_ascii_case("pulls")
+                && digits(num) =>
+        {
+            true
+        }
         // GitHub: create issue / PR comment.
         ("POST", [r, o, repo, issues, num, comments])
             if r.eq_ignore_ascii_case("repos")
@@ -306,44 +344,6 @@ fn is_allowlisted_orange_action(method_upper: &str, segs: &[&str]) -> bool {
     let non_empty = |s: &str| !s.is_empty();
 
     match (method_upper, segs) {
-        // GitHub: create issue.
-        ("POST", [r, o, repo, issues])
-            if r.eq_ignore_ascii_case("repos")
-                && non_empty(o)
-                && non_empty(repo)
-                && issues.eq_ignore_ascii_case("issues") =>
-        {
-            true
-        }
-        // GitHub: update issue.
-        ("PATCH", [r, o, repo, issues, num])
-            if r.eq_ignore_ascii_case("repos")
-                && non_empty(o)
-                && non_empty(repo)
-                && issues.eq_ignore_ascii_case("issues")
-                && digits(num) =>
-        {
-            true
-        }
-        // GitHub: create pull request.
-        ("POST", [r, o, repo, pulls])
-            if r.eq_ignore_ascii_case("repos")
-                && non_empty(o)
-                && non_empty(repo)
-                && pulls.eq_ignore_ascii_case("pulls") =>
-        {
-            true
-        }
-        // GitHub: update pull request.
-        ("PATCH", [r, o, repo, pulls, num])
-            if r.eq_ignore_ascii_case("repos")
-                && non_empty(o)
-                && non_empty(repo)
-                && pulls.eq_ignore_ascii_case("pulls")
-                && digits(num) =>
-        {
-            true
-        }
         // GitHub: submit pull request review.
         ("POST", [r, o, repo, pulls, num, reviews])
             if r.eq_ignore_ascii_case("repos")
@@ -1033,23 +1033,44 @@ pending_window_secs = 10
             RiskLevel::None
         );
 
-        // Orange (RiskLevel::Orange): explicit positive-list moderate-risk actions only.
         assert_eq!(
-            classify_autopilot_risk("PATCH", "/repos/org/repo/pulls/42", Some(br#"{}"#)),
-            RiskLevel::Orange
+            classify_autopilot_risk("POST", "/repos/org/repo/issues", Some(br#"{}"#)),
+            RiskLevel::None
+        );
+        assert_eq!(
+            classify_autopilot_risk("PATCH", "/repos/org/repo/issues/1", Some(br#"{}"#)),
+            RiskLevel::None
         );
         assert_eq!(
             classify_autopilot_risk("POST", "/repos/org/repo/pulls", Some(br#"{}"#)),
+            RiskLevel::None
+        );
+        assert_eq!(
+            classify_autopilot_risk("PATCH", "/repos/org/repo/pulls/1", Some(br#"{}"#)),
+            RiskLevel::None
+        );
+
+        // Orange (RiskLevel::Orange): explicit positive-list moderate-risk actions only.
+        assert_eq!(
+            classify_autopilot_risk("POST", "/repos/org/repo/pulls/42/reviews", Some(br#"{}"#)),
             RiskLevel::Orange
         );
 
-        // Red (RiskLevel::Red): merge, delete, ambiguous encoding, malformed GraphQL.
+        // Red (RiskLevel::Red): merge, repo settings, delete, ambiguous encoding, malformed GraphQL.
         assert_eq!(
-            classify_autopilot_risk("PUT", "/repos/org/repo/pulls/42/merge", Some(br#"{}"#)),
+            classify_autopilot_risk("PUT", "/repos/org/repo/pulls/1/merge", Some(br#"{}"#)),
             RiskLevel::Red
         );
         assert_eq!(
             classify_autopilot_risk("POST", "/repos/org/repo/merges", Some(br#"{}"#)),
+            RiskLevel::Red
+        );
+        assert_eq!(
+            classify_autopilot_risk("PATCH", "/repos/org/repo", Some(br#"{}"#)),
+            RiskLevel::Red
+        );
+        assert_eq!(
+            classify_autopilot_risk("DELETE", "/repos/org/repo", None),
             RiskLevel::Red
         );
         assert_eq!(
@@ -1068,12 +1089,22 @@ pending_window_secs = 10
 
     #[test]
     fn classify_autopilot_risk_positive_list_orange_and_unclassified_holds() {
-        // Explicit Orange positive list.
+        // Issue and PR create/edit REST actions are Green.
         for (method, path) in [
             ("POST", "/repos/org/repo/issues"),
             ("PATCH", "/repos/org/repo/issues/12"),
             ("POST", "/repos/org/repo/pulls"),
             ("PATCH", "/repos/org/repo/pulls/42"),
+        ] {
+            assert_eq!(
+                classify_autopilot_risk(method, path, Some(br#"{}"#)),
+                RiskLevel::None,
+                "expected Green for {method} {path}"
+            );
+        }
+
+        // Explicit Orange positive list.
+        for (method, path) in [
             ("POST", "/repos/org/repo/pulls/42/reviews"),
             ("POST", "/repos/org/repo/pulls/42/requested_reviewers"),
             ("PATCH", "/repos/org/repo/pulls/comments/99"),
