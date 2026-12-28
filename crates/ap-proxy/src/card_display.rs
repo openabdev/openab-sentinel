@@ -933,6 +933,18 @@ pub fn build_card_display_localized(
                 Some((action, String::new()))
             }
 
+            // --- Commit Statuses (#463) ---
+            ("POST", ["statuses", sha]) => {
+                let action = if is_en {
+                    "Update commit status"
+                } else {
+                    "改 commit status"
+                };
+                let title =
+                    format_commit_status_title(sha, json_body.as_ref(), enriched.as_deref());
+                Some((action.to_string(), title))
+            }
+
             // --- Repository ---
             ("PATCH", []) => {
                 let action = if is_en {
@@ -1004,19 +1016,125 @@ pub fn build_card_display_localized(
     }
 }
 
+/// Returns `true` when a path segment looks like a raw opaque identifier or hash
+/// (numeric ID, hex commit SHA / digest, or UUID) rather than a human-readable resource noun.
+///
+/// Used by [`parse_resource_type`] so unmapped fallback card headlines never degrade to
+/// `METHOD <40-char-sha>` or `METHOD <numeric-id>` (`#463`).
+fn is_raw_id_or_hash(seg: &str) -> bool {
+    if seg.is_empty() {
+        return true;
+    }
+    if seg.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if seg.len() >= 7 && seg.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    if seg.len() == 36 {
+        let bytes = seg.as_bytes();
+        if bytes[8] == b'-'
+            && bytes[13] == b'-'
+            && bytes[18] == b'-'
+            && bytes[23] == b'-'
+            && bytes
+                .iter()
+                .enumerate()
+                .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Extract a concise resource type segment from a path slice for unmapped fallback titles.
-/// Always returns a non-empty token (e.g. `issues`, `check-runs`, `pulls`, or `resource`).
+/// Always returns a non-empty human-readable token (e.g. `issues`, `check-runs`, `pulls`,
+/// or `resource`) and never returns a raw numeric ID, hex SHA, or UUID (`#463`).
 fn parse_resource_type(segs: &[&str]) -> String {
     if segs.is_empty() {
         return "resource".to_string();
     }
-    let meaningful: Vec<&str> = segs
-        .iter()
-        .copied()
-        .filter(|s| !s.is_empty() && !s.bytes().all(|b| b.is_ascii_digit()))
-        .collect();
-    let chosen = meaningful.last().copied().unwrap_or(segs[0]);
-    sanitize_single_line(&percent_decode_utf8(chosen), MAX_REF_CHARS)
+    segs.iter()
+        .rev()
+        .map(|s| sanitize_single_line(&percent_decode_utf8(s), MAX_REF_CHARS))
+        .find(|s| !is_raw_id_or_hash(s))
+        .unwrap_or_else(|| "resource".to_string())
+}
+
+/// Shorten a hex commit SHA (>= 7 hex chars) to 7 chars, or sanitize a non-SHA ref up to 32 chars.
+fn short_commit_ref(raw_sha: &str) -> String {
+    let clean = sanitize_single_line(&percent_decode_utf8(raw_sha), 64);
+    if clean.len() >= 7 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        clean.chars().take(7).collect()
+    } else {
+        sanitize_single_line(&clean, 32)
+    }
+}
+
+/// Format a sanitized, bounded card-face title for `POST /repos/{owner}/{repo}/statuses/{sha}` (`#463`).
+///
+/// Includes status `context`, validated `state` (`error` | `failure` | `pending` | `success`),
+/// short commit SHA, and optional enriched PR/branch label while strictly respecting
+/// [`MAX_DISPLAY_TITLE_CHARS`] even when `context` is attacker-controlled and overlong.
+fn format_commit_status_title(
+    sha: &str,
+    json_body: Option<&Value>,
+    enriched: Option<&str>,
+) -> String {
+    let short_ref = short_commit_ref(sha);
+    let state = json_str_field(json_body, "state", 16)
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "error" | "failure" | "pending" | "success"));
+    let context = json_card_title_field(json_body, "context");
+    let prefix = enriched
+        .map(sanitize_card_title)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{s} · "))
+        .unwrap_or_default();
+    let sha_suffix = if short_ref.is_empty() {
+        String::new()
+    } else {
+        format!(" ({short_ref})")
+    };
+
+    let combined = match (context, state) {
+        (Some(ctx), Some(st)) => {
+            let tail = format!(": {st}{sha_suffix}");
+            let reserved = prefix.chars().count() + tail.chars().count();
+            if reserved + 2 >= MAX_DISPLAY_TITLE_CHARS {
+                format!("{prefix}{st}{sha_suffix}")
+            } else {
+                let budget = MAX_DISPLAY_TITLE_CHARS - reserved - 1;
+                let bounded_ctx = sanitize_single_line(&ctx, budget);
+                format!("{prefix}{bounded_ctx}{tail}")
+            }
+        }
+        (None, Some(st)) => format!("{prefix}{st}{sha_suffix}"),
+        (Some(ctx), None) => {
+            let reserved = prefix.chars().count() + sha_suffix.chars().count();
+            if reserved + 2 >= MAX_DISPLAY_TITLE_CHARS {
+                format!("{prefix}commit {short_ref}")
+            } else {
+                let budget = MAX_DISPLAY_TITLE_CHARS - reserved - 1;
+                let bounded_ctx = sanitize_single_line(&ctx, budget);
+                format!("{prefix}{bounded_ctx}{sha_suffix}")
+            }
+        }
+        (None, None) => {
+            if short_ref.is_empty() {
+                prefix.trim_end_matches(" · ").to_string()
+            } else {
+                format!("{prefix}commit {short_ref}")
+            }
+        }
+    };
+
+    if combined.chars().count() <= MAX_DISPLAY_TITLE_CHARS {
+        combined
+    } else {
+        sanitize_single_line(&combined, MAX_DISPLAY_TITLE_CHARS.saturating_sub(1))
+    }
 }
 
 /// Map `POST /graphql` mutations using `ap-core`'s AST-based GraphQL parser.
@@ -1679,11 +1797,90 @@ fn decode_request_payload_inner(
                 }
             }
 
+            // 6. Commit status (`POST /repos/{o}/{r}/statuses/{sha}`, `#463`)
+            ("POST", ["statuses", sha]) => {
+                if let Some(obj) = json_body.as_ref().and_then(|v| v.as_object()) {
+                    let mut fields = Vec::new();
+                    let mut truncated = false;
+                    let mut preview = None;
+
+                    let state = obj
+                        .get("state")
+                        .and_then(|v| v.as_str())
+                        .map(|s| sanitize_single_line(s, 32))
+                        .filter(|s| !s.is_empty());
+                    let context = obj
+                        .get("context")
+                        .and_then(|v| v.as_str())
+                        .map(|s| sanitize_single_line(s, MAX_REF_CHARS))
+                        .filter(|s| !s.is_empty());
+
+                    if let Some(ref st) = state {
+                        fields.push(PayloadField {
+                            label: "State".to_string(),
+                            value: st.clone(),
+                        });
+                    }
+                    if let Some(ref ctx) = context {
+                        fields.push(PayloadField {
+                            label: "Context".to_string(),
+                            value: ctx.clone(),
+                        });
+                    }
+                    if let Some(desc) = obj.get("description").and_then(|v| v.as_str()) {
+                        let s = sanitize_single_line(desc, MAX_PAYLOAD_PREVIEW_CHARS);
+                        if !s.is_empty() {
+                            preview = Some(s);
+                        }
+                        push_multiline_field(&mut fields, &mut truncated, "Description", desc);
+                    }
+                    if let Some(url) = obj.get("target_url").and_then(|v| v.as_str()) {
+                        let s = sanitize_single_line(url, MAX_PAYLOAD_FIELD_BYTES);
+                        if !s.is_empty() {
+                            fields.push(PayloadField {
+                                label: "Target URL".to_string(),
+                                value: s,
+                            });
+                        }
+                    }
+                    let clean_sha = sanitize_single_line(&percent_decode_utf8(sha), 64);
+                    if !clean_sha.is_empty() {
+                        fields.push(PayloadField {
+                            label: "Commit".to_string(),
+                            value: clean_sha,
+                        });
+                    }
+                    if preview.is_none() {
+                        preview = match (context.as_deref(), state.as_deref()) {
+                            (Some(c), Some(s)) => Some(sanitize_single_line(
+                                &format!("{c}: {s}"),
+                                MAX_PAYLOAD_PREVIEW_CHARS,
+                            )),
+                            (Some(c), None) => {
+                                Some(sanitize_single_line(c, MAX_PAYLOAD_PREVIEW_CHARS))
+                            }
+                            (None, Some(s)) => {
+                                Some(sanitize_single_line(s, MAX_PAYLOAD_PREVIEW_CHARS))
+                            }
+                            (None, None) => None,
+                        };
+                    }
+                    if !fields.is_empty() {
+                        return Some(DecodedPayload {
+                            kind: "commit_status".to_string(),
+                            preview,
+                            fields,
+                            truncated,
+                        });
+                    }
+                }
+            }
+
             _ => {}
         }
     }
 
-    // 6. Fallback: pretty-printed JSON or safe raw UTF-8 text when body is non-empty
+    // 7. Fallback: pretty-printed JSON or safe raw UTF-8 text when body is non-empty
     let raw_bytes = body?;
     if raw_bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return None;
@@ -2472,6 +2669,11 @@ mod tests {
                 "POST",
                 "/repos/org/demo-repo/actions/workflows/ci.yml/dispatches",
                 None,
+            ),
+            (
+                "POST",
+                "/repos/org/demo-repo/statuses/4d4d7fa1234567890abcdef1234567890abcdef0",
+                Some(br#"{"state":"success","context":"OpenAB PR Review"}"#),
             ),
             ("PATCH", "/repos/org/demo-repo", None),
             ("DELETE", "/repos/org/demo-repo", None),
@@ -3682,6 +3884,14 @@ mod tests {
             },
             Case {
                 method: "POST",
+                path: "/repos/org/demo/statuses/4d4d7fa1234567890abcdef1234567890abcdef0",
+                body: Some(br#"{"state":"success","context":"OpenAB PR Review"}"#),
+                want_zh: "改 commit status",
+                want_en: "Update commit status",
+                want_mapped: true,
+            },
+            Case {
+                method: "POST",
                 path: "/repos/org/demo/unknown-op",
                 body: None,
                 want_zh: "POST unknown-op",
@@ -3947,5 +4157,240 @@ mod tests {
         );
         assert!(overlong_title.ends_with(&format!(" · {MERGE_UNPINNED_SHA_BADGE}")));
         assert_eq!(overlong_title.matches(MERGE_UNPINNED_SHA_BADGE).count(), 1);
+    }
+
+    #[test]
+    fn maps_post_commit_status_with_context_state_and_short_sha() {
+        let sha = "4d4d7fa1234567890abcdef1234567890abcdef0";
+        let path = format!("/repos/openabdev/openab-sentinel/statuses/{sha}");
+        let body = br#"{"state":"success","context":"OpenAB PR Review","description":"PR #457 review passed","target_url":"https://github.com/openabdev/openab-sentinel/pull/457"}"#;
+
+        let zh = build_card_display_localized(
+            "POST",
+            &path,
+            Some(body),
+            "api.github.com",
+            None,
+            Some(false),
+            DisplayLocale::ZhHant,
+        );
+        assert!(zh.mapped);
+        assert_eq!(zh.target, "openabdev/openab-sentinel");
+        assert_eq!(zh.action, "改 commit status");
+        assert_eq!(zh.title, "OpenAB PR Review: success (4d4d7fa)");
+        assert_closed_verb_grammar(&zh.action);
+        assert_not_vague(&zh.action);
+
+        let en = build_card_display_localized(
+            "POST",
+            &path,
+            Some(body),
+            "api.github.com",
+            None,
+            Some(false),
+            DisplayLocale::En,
+        );
+        assert!(en.mapped);
+        assert_eq!(en.action, "Update commit status");
+        assert_eq!(en.title, "OpenAB PR Review: success (4d4d7fa)");
+        assert!(ALLOWED_ACTION_VERBS_EN.contains(&en.action.split_whitespace().next().unwrap()));
+
+        let payload = zh.payload.expect("commit status payload decoded");
+        assert_eq!(payload.kind, "commit_status");
+        assert_eq!(payload.preview.as_deref(), Some("PR #457 review passed"));
+        assert!(payload
+            .fields
+            .iter()
+            .any(|f| f.label == "State" && f.value == "success"));
+        assert!(payload
+            .fields
+            .iter()
+            .any(|f| f.label == "Context" && f.value == "OpenAB PR Review"));
+        assert!(payload
+            .fields
+            .iter()
+            .any(|f| f.label == "Commit" && f.value == sha));
+
+        // Enriched PR/branch label is included alongside context + state + short SHA
+        let with_enriched = build_card_display(
+            "POST",
+            &path,
+            Some(body),
+            "api.github.com",
+            Some("PR #457"),
+            Some(false),
+        );
+        assert_eq!(
+            with_enriched.title,
+            "PR #457 · OpenAB PR Review: success (4d4d7fa)"
+        );
+
+        // Case-insensitive valid states normalize to lowercase
+        for state in ["ERROR", "Failure", "pending", "SUCCESS"] {
+            let b = format!(r#"{{"state":"{state}","context":"ci/test"}}"#);
+            let d = build_card_display(
+                "POST",
+                &path,
+                Some(b.as_bytes()),
+                "api.github.com",
+                None,
+                None,
+            );
+            assert!(d.mapped);
+            assert_eq!(
+                d.title,
+                format!("ci/test: {} (4d4d7fa)", state.to_ascii_lowercase())
+            );
+        }
+    }
+
+    #[test]
+    fn commit_status_missing_malformed_and_partial_json_fallbacks() {
+        let sha = "4d4d7fa1234567890abcdef1234567890abcdef0";
+        let path = format!("/repos/org/demo/statuses/{sha}");
+
+        let state_only = build_card_display(
+            "POST",
+            &path,
+            Some(br#"{"state":"failure"}"#),
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(state_only.mapped);
+        assert_eq!(state_only.action, "改 commit status");
+        assert_eq!(state_only.title, "failure (4d4d7fa)");
+
+        let context_only = build_card_display(
+            "POST",
+            &path,
+            Some(br#"{"context":"ci/lint"}"#),
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(context_only.mapped);
+        assert_eq!(context_only.title, "ci/lint (4d4d7fa)");
+
+        let spoofed_state = build_card_display(
+            "POST",
+            &path,
+            Some(br#"{"state":"approved; rm -rf /","context":"ci/lint"}"#),
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(spoofed_state.mapped);
+        assert_eq!(spoofed_state.title, "ci/lint (4d4d7fa)");
+
+        for bad_body in [None, Some(b"".as_slice()), Some(b"{not-json".as_slice())] {
+            let d = build_card_display("POST", &path, bad_body, "api.github.com", None, None);
+            assert!(d.mapped);
+            assert_eq!(d.action, "改 commit status");
+            assert_eq!(d.title, "commit 4d4d7fa");
+            assert!(!d.action.contains(sha));
+        }
+    }
+
+    #[test]
+    fn commit_status_sanitizes_and_bounds_attacker_controlled_context() {
+        let sha = "4d4d7fa1234567890abcdef1234567890abcdef0";
+        let path = format!("/repos/org/demo/statuses/{sha}");
+
+        // Control chars, newlines, and bidi/zero-width format chars stripped
+        let dirty = r#"{"state":"success","context":"OpenAB\u0000\n\t\u202e\u200bPR Review"}"#;
+        let d = build_card_display(
+            "POST",
+            &path,
+            Some(dirty.as_bytes()),
+            "api.github.com",
+            None,
+            None,
+        );
+        assert_eq!(d.title, "OpenAB PR Review: success (4d4d7fa)");
+
+        // Banned vague string in context falls back cleanly without blanking state + short SHA
+        let vague = "{\"state\":\"success\",\"context\":\"調整設定\"}".as_bytes();
+        let dv = build_card_display("POST", &path, Some(vague), "api.github.com", None, None);
+        assert_eq!(dv.title, "success (4d4d7fa)");
+
+        // Overlong context stays strictly within MAX_DISPLAY_TITLE_CHARS while preserving state + short SHA
+        let overlong = format!(r#"{{"state":"success","context":"{}"}}"#, "A".repeat(200));
+        let dol = build_card_display(
+            "POST",
+            &path,
+            Some(overlong.as_bytes()),
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(
+            dol.title.chars().count() <= MAX_DISPLAY_TITLE_CHARS,
+            "commit status title exceeded MAX_DISPLAY_TITLE_CHARS: {} ({})",
+            dol.title.chars().count(),
+            dol.title
+        );
+        assert!(
+            dol.title.ends_with(": success (4d4d7fa)"),
+            "overlong context must not truncate state/short_sha: {}",
+            dol.title
+        );
+    }
+
+    #[test]
+    fn unmapped_routes_never_fall_back_to_raw_hash_uuid_or_numeric_id() {
+        let sha1 = "4d4d7fa1234567890abcdef1234567890abcdef0";
+        let sha256 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let uuid = "deadbeef-1234-5678-90ab-cdef12345678";
+
+        let cases = [
+            (
+                "POST",
+                format!("/repos/org/demo/git/commits/{sha1}"),
+                "POST commits",
+                "org/demo",
+            ),
+            (
+                "DELETE",
+                format!("/repos/org/demo/deployments/{uuid}"),
+                "DELETE deployments",
+                "org/demo",
+            ),
+            (
+                "POST",
+                format!("/repos/org/demo/git/blobs/{sha256}"),
+                "POST blobs",
+                "org/demo",
+            ),
+            (
+                "POST",
+                format!("/repos/org/demo/{sha1}"),
+                "POST resource",
+                "org/demo",
+            ),
+            (
+                "DELETE",
+                "/123456789".to_string(),
+                "DELETE resource",
+                "api.github.com",
+            ),
+            (
+                "POST",
+                format!("/%34{}", &sha1[1..]),
+                "POST resource",
+                "api.github.com",
+            ),
+        ];
+
+        for (method, path, want_action, want_target) in cases {
+            let d = build_card_display(method, &path, None, "api.github.com", None, None);
+            assert!(!d.mapped, "{method} {path} should remain unmapped");
+            assert_eq!(d.action, want_action, "mismatch for {method} {path}");
+            assert_eq!(d.target, want_target, "target mismatch for {method} {path}");
+            assert!(!d.action.contains(sha1));
+            assert!(!d.action.contains(sha256));
+            assert!(!d.action.contains(uuid));
+            assert_not_vague(&d.action);
+        }
     }
 }
