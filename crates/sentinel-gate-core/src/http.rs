@@ -58,11 +58,6 @@ const PLACEHOLDER_SPA_HTML: &str = r#"<!doctype html>
 </body>
 </html>"#;
 
-/// Builds the Axum router mounting all frozen v1 Sentinel Gate endpoints.
-///
-/// Callers must attach a `PeerIdentity` request extension via their tailnet
-/// `oab-tailnet-identity` WhoIs Enforce middleware. Requests without a verified
-/// `PeerIdentity` fail closed with `403 untrusted_peer` on all `/api/v1/*` routes.
 /// Neutral inventory of every HTTP route mounted by [`build_router`].
 ///
 /// Each variant corresponds to a single `(method, path)` handler. Callers such as
@@ -95,6 +90,15 @@ pub enum GateRoute {
 
 impl GateRoute {
     /// Complete ordered list of every route mounted by [`build_router`].
+    ///
+    /// Hardening note: `ALL` is hand-maintained because `std::mem::variant_count` is unstable
+    /// and keeping the plain enum avoids macro indirection for rustdoc/navigation.
+    /// `gate_route_catalog_has_unique_method_path_pairs` guards against duplicate entries in
+    /// `ALL`, and exhaustive matches in `method()`, `path()`, `build_router()`, and `ap-proxy`'s
+    /// `gate_route_policy()` fail to compile when a variant is added. Neither the compiler nor
+    /// the catalog test checks that every variant is present in `ALL`, so adding a variant
+    /// requires updating `ALL` manually. If route churn increases, generating both the enum and
+    /// `ALL` from a `macro_rules!` table would enforce completeness at compile time.
     pub const ALL: &'static [GateRoute] = &[
         Self::SpaIndex,
         Self::WellKnown,
@@ -167,6 +171,11 @@ impl GateRoute {
     }
 }
 
+/// Builds the Axum router mounting all frozen v1 Sentinel Gate endpoints.
+///
+/// Callers must attach a `PeerIdentity` request extension via their tailnet
+/// `oab-tailnet-identity` WhoIs Enforce middleware. Requests without a verified
+/// `PeerIdentity` fail closed with `403 untrusted_peer` on all `/api/v1/*` routes.
 pub fn build_router(store: GateStore) -> Router {
     let mut router = Router::new();
     for &route in GateRoute::ALL {

@@ -817,6 +817,21 @@ fn matches_gate_route_pattern(pattern: &str, path: &str) -> bool {
 /// Rejects percent-encoding (`%`), backslashes (`\`), double slashes (`//`), control bytes,
 /// whitespace, and dot-segment traversal so non-allowlisted paths can never bypass caller-key auth.
 pub(crate) fn is_gate_route(method: &Method, path: &str) -> bool {
+    is_gate_route_with(
+        GateRoute::ALL
+            .iter()
+            .map(|&route| (route.method(), route.path(), gate_route_policy(route))),
+        method,
+        path,
+    )
+}
+
+/// Evaluates `method`/`path` against route policies; any matching `Deny` is an immediate fail-closed veto regardless of ordering.
+fn is_gate_route_with<'a>(
+    routes: impl IntoIterator<Item = (Method, &'a str, GateRoutePolicy)>,
+    method: &Method,
+    path: &str,
+) -> bool {
     if !path.starts_with('/') {
         return false;
     }
@@ -830,9 +845,9 @@ pub(crate) fn is_gate_route(method: &Method, path: &str) -> bool {
         return false;
     }
     let mut allowed = false;
-    for &route in GateRoute::ALL {
-        if route.method() == *method && matches_gate_route_pattern(route.path(), path) {
-            match gate_route_policy(route) {
+    for (route_method, pattern, policy) in routes {
+        if route_method == *method && matches_gate_route_pattern(pattern, path) {
+            match policy {
                 GateRoutePolicy::Deny => return false,
                 GateRoutePolicy::Allow => allowed = true,
             }
@@ -2069,6 +2084,47 @@ decision = "hold"
                 "expected {method} {path} to be DENIED"
             );
         }
+    }
+
+    #[test]
+    fn gate_route_policy_deny_wins_over_allow_for_overlapping_patterns() {
+        let allow_then_deny = [
+            (
+                Method::GET,
+                "/api/v1/events/{event_id}",
+                GateRoutePolicy::Allow,
+            ),
+            (Method::GET, "/api/v1/events/stream", GateRoutePolicy::Deny),
+        ];
+        assert!(!is_gate_route_with(
+            allow_then_deny.clone(),
+            &Method::GET,
+            "/api/v1/events/stream"
+        ));
+        assert!(is_gate_route_with(
+            allow_then_deny,
+            &Method::GET,
+            "/api/v1/events/evt-123"
+        ));
+
+        let deny_then_allow = [
+            (Method::GET, "/api/v1/events/stream", GateRoutePolicy::Deny),
+            (
+                Method::GET,
+                "/api/v1/events/{event_id}",
+                GateRoutePolicy::Allow,
+            ),
+        ];
+        assert!(!is_gate_route_with(
+            deny_then_allow.clone(),
+            &Method::GET,
+            "/api/v1/events/stream"
+        ));
+        assert!(is_gate_route_with(
+            deny_then_allow,
+            &Method::GET,
+            "/api/v1/events/evt-123"
+        ));
     }
 
     #[tokio::test]
