@@ -453,6 +453,7 @@ struct RootView: View {
 }
 
 struct DemoModeBanner: View {
+    @Environment(\.sentinelIsDark) private var isDark
     var language: AppLanguage = .default
     let onExit: () -> Void
 
@@ -467,7 +468,7 @@ struct DemoModeBanner: View {
 
             Text(L10n.t("demo_banner_text", language))
                 .font(.caption.weight(.medium))
-                .foregroundStyle(.orange)
+                .foregroundStyle(SentinelSemanticColors.warningText(isDark: isDark))
                 .lineLimit(1)
 
             Spacer(minLength: 4)

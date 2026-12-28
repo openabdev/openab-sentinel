@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Sentinel
 
@@ -325,5 +326,86 @@ final class AppThemeTests: XCTestCase {
         let headerMetaCss = try extractSection(from: iosHtml, startMarker: ".header-row .meta-line {", endMarker: "}")
         XCTAssertTrue(headerMetaCss.contains("min-width: 0;"))
         XCTAssertTrue(headerMetaCss.contains("text-overflow: ellipsis;"))
+    }
+
+    func testSiblingTierBadgesAndStatusPillsMeetWCAGAAContrastInLightAndDarkModes() throws {
+        let root = repoRootURL()
+        let iosHtml = try String(
+            contentsOf: root.appendingPathComponent("apps/ios/Sentinel/Resources/placeholder-card.html"),
+            encoding: .utf8
+        )
+
+        let lightVars = try extractSection(from: iosHtml, startMarker: "body[data-mode=\"light\"] {", endMarker: "}")
+        XCTAssertTrue(lightVars.contains("--orange-text: #92400e;"), "Light orange text must be #92400e for >= 4.5:1 on --orange-bg")
+        XCTAssertTrue(lightVars.contains("--red-text: #b91c1c;"))
+        XCTAssertTrue(lightVars.contains("--green-text: #166534;"))
+
+        // Defensive prefers-color-scheme: light fallback prevents pre-JS pale-on-light flash
+        XCTAssertTrue(iosHtml.contains("@media (prefers-color-scheme: light)"), "Missing prefers-color-scheme: light fallback")
+        XCTAssertTrue(iosHtml.contains("body:not([data-mode=\"dark\"]) .autopilot-countdown"), "Missing light media fallback for autopilot countdown")
+
+        // Expired section heading must use adaptive --muted rather than hardcoded pale #9ca3af
+        let expiredHeadingCss = try extractSection(from: iosHtml, startMarker: ".expired-section-heading {", endMarker: "}")
+        XCTAssertTrue(expiredHeadingCss.contains("color: var(--muted);"))
+        XCTAssertFalse(expiredHeadingCss.contains("#9ca3af"))
+
+        // Discard swipe stamp must define a dark-ink Light-mode override
+        let lightDiscardCss = try extractSection(
+            from: iosHtml,
+            startMarker: "body[data-mode=\"light\"] .swipe-stamp.discard {",
+            endMarker: "}"
+        )
+        XCTAssertTrue(lightDiscardCss.contains("color: #374151;"))
+
+        func rgb(_ hex: UInt32) -> (Double, Double, Double) {
+            (Double((hex >> 16) & 0xFF), Double((hex >> 8) & 0xFF), Double(hex & 0xFF))
+        }
+        func composite(fg: (Double, Double, Double), alpha: Double, bg: (Double, Double, Double)) -> (Double, Double, Double) {
+            (
+                fg.0 * alpha + bg.0 * (1.0 - alpha),
+                fg.1 * alpha + bg.1 * (1.0 - alpha),
+                fg.2 * alpha + bg.2 * (1.0 - alpha)
+            )
+        }
+        func luminance(_ c: (Double, Double, Double)) -> Double {
+            func ch(_ v: Double) -> Double {
+                let s = v / 255.0
+                return s <= 0.03928 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * ch(c.0) + 0.7152 * ch(c.1) + 0.0722 * ch(c.2)
+        }
+        func contrast(_ a: (Double, Double, Double), _ b: (Double, Double, Double)) -> Double {
+            let la = luminance(a)
+            let lb = luminance(b)
+            return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+        }
+
+        // Verify all 3 semantic tier badges/pills (green, orange, red) achieve WCAG AA (>= 4.5:1)
+        // across all 6 canonical themes in BOTH Light and Dark modes.
+        for theme in AppTheme.allCases {
+            let lightSurface = rgb(theme.lightPalette.surfaceBackgroundHex)
+            let lightGreenBg = composite(fg: rgb(0x16A34A), alpha: 0.14, bg: lightSurface)
+            let lightOrangeBg = composite(fg: rgb(0xD97706), alpha: 0.14, bg: lightSurface)
+            let lightRedBg = composite(fg: rgb(0xDC2626), alpha: 0.14, bg: lightSurface)
+            let lightDiscardBg = composite(fg: rgb(0x6B7280), alpha: 0.16, bg: lightSurface)
+
+            XCTAssertGreaterThanOrEqual(contrast(rgb(0x166534), lightGreenBg), 4.5, "\(theme.rawValue).light green badge < 4.5:1")
+            XCTAssertGreaterThanOrEqual(contrast(rgb(0x92400E), lightOrangeBg), 4.5, "\(theme.rawValue).light orange badge < 4.5:1")
+            XCTAssertGreaterThanOrEqual(contrast(rgb(0xB91C1C), lightRedBg), 4.5, "\(theme.rawValue).light red badge < 4.5:1")
+            XCTAssertGreaterThanOrEqual(contrast(rgb(0x374151), lightDiscardBg), 4.5, "\(theme.rawValue).light discard stamp < 4.5:1")
+
+            let darkSurface = rgb(theme.darkPalette.surfaceBackgroundHex)
+            let darkGreenBg = composite(fg: rgb(0x22C55E), alpha: 0.18, bg: darkSurface)
+            let darkOrangeBg = composite(fg: rgb(0xF59E0B), alpha: 0.18, bg: darkSurface)
+            let darkRedBg = composite(fg: rgb(0xEF4444), alpha: 0.22, bg: darkSurface)
+
+            XCTAssertGreaterThanOrEqual(contrast(rgb(0x86EFAC), darkGreenBg), 4.5, "\(theme.rawValue).dark green badge < 4.5:1")
+            XCTAssertGreaterThanOrEqual(contrast(rgb(0xFCD34D), darkOrangeBg), 4.5, "\(theme.rawValue).dark orange badge < 4.5:1")
+            XCTAssertGreaterThanOrEqual(contrast(rgb(0xFCA5A5), darkRedBg), 4.5, "\(theme.rawValue).dark red badge < 4.5:1")
+        }
+
+        // Verify SwiftUI semantic color tokens stay aligned with WebView --orange-text
+        XCTAssertEqual(SentinelSemanticColors.riskTextColor(.orange, isDark: false), Color(hex: 0x92400E))
+        XCTAssertEqual(SentinelSemanticColors.warningText(isDark: false), Color(hex: 0x92400E))
     }
 }
