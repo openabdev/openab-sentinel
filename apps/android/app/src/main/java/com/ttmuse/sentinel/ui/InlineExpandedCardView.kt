@@ -1,0 +1,943 @@
+package com.ttmuse.sentinel.ui
+
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.animation.DecelerateInterpolator
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import com.ttmuse.sentinel.R
+import com.ttmuse.sentinel.model.AppLanguage
+import com.ttmuse.sentinel.model.CanonicalPalette
+import com.ttmuse.sentinel.model.DecisionKind
+import com.ttmuse.sentinel.model.DecodedPayload
+import com.ttmuse.sentinel.model.GateEvent
+import com.ttmuse.sentinel.model.RiskLevel
+import com.ttmuse.sentinel.model.SemanticColors
+import kotlin.math.abs
+
+/**
+ * In-place expanding card overlay matching iOS `InlineExpandedCardView` (`#328` / `#331`).
+ *
+ * Security invariant (`#274` R1 B11 F3): full caller-supplied `payload.fields` renders
+ * natively here and never enters the WebView JS context.
+ *
+ * Layout:
+ * - Near-full available height inside the main cards container (WebView stays mounted underneath).
+ * - Full payload scrolls inside the expanded body.
+ * - `✓` / `✗` / Collapse action bar stays pinned at the bottom throughout the scroll.
+ * - Horizontal swipe acts on the whole expanded card, honoring `swapSwipeDirection`,
+ *   red-card approve lock, and expired-card inertness.
+ */
+class InlineExpandedCardView(
+    context: Context,
+    private val onDecision: (GateEvent, DecisionKind) -> Unit,
+    private val onCollapse: () -> Unit,
+    private val onExpired: (GateEvent) -> Unit
+) : FrameLayout(context) {
+
+    private val density = context.resources.displayMetrics.density
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var currentEvent: GateEvent? = null
+    private var cardState: InlineExpandedCardState? = null
+    private var isDemoEvent: Boolean = false
+    private var language: AppLanguage = AppLanguage.DEFAULT
+    private var palette: CanonicalPalette? = null
+    private var isDark: Boolean = true
+    private var swapSwipeDirection: Boolean = false
+
+    private val cardContainer: FrameLayout
+    private val cardInner: LinearLayout
+    private val accentBar: View
+    private val headerBadge: TextView
+    private val headerCaller: TextView
+    private val headerBrand: TextView
+    private val expiredBanner: TextView
+    private val bodyScroll: ScrollView
+    private val bodyContent: LinearLayout
+    private val actionBar: LinearLayout
+    private val swipeFeedbackText: TextView
+    private val approveBtn: Button
+    private val denyBtn: Button
+    private val collapseBtn: Button
+    private val stampView: TextView
+
+    private var downRawX = 0f
+    private var downRawY = 0f
+    private var pendingSwipeRunnable: Runnable? = null
+
+    private val expiryTicker = object : Runnable {
+        override fun run() {
+            val evt = currentEvent ?: return
+            val state = cardState ?: return
+            if (state.isExpired) return
+            if (evt.isExpired()) {
+                markExpiredInert(notifyCallback = true)
+            } else {
+                mainHandler.postDelayed(this, 1000L)
+            }
+        }
+    }
+
+    init {
+        layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+        isClickable = true
+        isFocusable = true
+
+        val cardMarginH = (12 * density).toInt()
+        val cardMarginV = (10 * density).toInt()
+
+        cardContainer = FrameLayout(context).apply {
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT).apply {
+                setMargins(cardMarginH, cardMarginV, cardMarginH, cardMarginV)
+            }
+            elevation = 8f * density
+            clipToOutline = true
+        }
+
+        val horizontalRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+        }
+
+        accentBar = View(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                (4 * density).toInt().coerceAtLeast(3),
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        horizontalRow.addView(accentBar)
+
+        cardInner = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        }
+
+        // Header bar
+        val header = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                (14 * density).toInt(),
+                (12 * density).toInt(),
+                (14 * density).toInt(),
+                (8 * density).toInt()
+            )
+        }
+        headerBrand = TextView(context).apply {
+            text = "Sentinel Gate"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        header.addView(headerBrand)
+
+        headerBadge = TextView(context).apply {
+            textSize = 10f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding((7 * density).toInt(), (2 * density).toInt(), (7 * density).toInt(), (2 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = (8 * density).toInt()
+            }
+            visibility = View.GONE
+        }
+        header.addView(headerBadge)
+
+        val headerSpacer = View(context).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+        header.addView(headerSpacer)
+
+        headerCaller = TextView(context).apply {
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+        }
+        header.addView(headerCaller)
+        cardInner.addView(header)
+
+        // Expired banner (shown when expired)
+        expiredBanner = TextView(context).apply {
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding((14 * density).toInt(), (8 * density).toInt(), (14 * density).toInt(), (8 * density).toInt())
+            visibility = View.GONE
+            contentDescription = "detailExpiredBanner"
+        }
+        cardInner.addView(expiredBanner)
+
+        // Scrollable detail body
+        bodyContent = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                (14 * density).toInt(),
+                (6 * density).toInt(),
+                (14 * density).toInt(),
+                (14 * density).toInt()
+            )
+        }
+        bodyScroll = ScrollView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            isFillViewport = false
+            contentDescription = "expandedCardScrollView"
+            addView(bodyContent)
+        }
+        cardInner.addView(bodyScroll)
+
+        // Pinned sticky bottom action bar
+        actionBar = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                (14 * density).toInt(),
+                (10 * density).toInt(),
+                (14 * density).toInt(),
+                (12 * density).toInt()
+            )
+        }
+
+        swipeFeedbackText = TextView(context).apply {
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding((4 * density).toInt(), 0, (4 * density).toInt(), (6 * density).toInt())
+            visibility = View.GONE
+        }
+        actionBar.addView(swipeFeedbackText)
+
+        val btnRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val btnHeight = (44 * density).toInt()
+        val btnGap = (8 * density).toInt()
+
+        approveBtn = Button(context).apply {
+            text = "✓"
+            textSize = 18f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, btnHeight, 1f).apply {
+                marginEnd = btnGap / 2
+            }
+            setOnClickListener { triggerDecision(DecisionKind.APPROVE) }
+        }
+        btnRow.addView(approveBtn)
+
+        denyBtn = Button(context).apply {
+            text = "✗"
+            textSize = 18f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, btnHeight, 1f).apply {
+                marginStart = btnGap / 2
+                marginEnd = btnGap
+            }
+            setOnClickListener { triggerDecision(DecisionKind.DENY) }
+        }
+        btnRow.addView(denyBtn)
+
+        collapseBtn = Button(context).apply {
+            textSize = 14f
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding((16 * density).toInt(), 0, (16 * density).toInt(), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                btnHeight
+            )
+            setOnClickListener {
+                cancelPendingSwipe()
+                onCollapse()
+            }
+        }
+        btnRow.addView(collapseBtn)
+
+        actionBar.addView(btnRow)
+        cardInner.addView(actionBar)
+        horizontalRow.addView(cardInner)
+        cardContainer.addView(horizontalRow)
+
+        // Swipe stamp overlay
+        stampView = TextView(context).apply {
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding((12 * density).toInt(), (6 * density).toInt(), (12 * density).toInt(), (6 * density).toInt())
+            visibility = View.GONE
+            alpha = 0f
+            layoutParams = LayoutParams(
+                LayoutParams.WRAP_CONTENT,
+                LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START
+            ).apply {
+                topMargin = (20 * density).toInt()
+                marginStart = (18 * density).toInt()
+                marginEnd = (18 * density).toInt()
+            }
+        }
+        cardContainer.addView(stampView)
+
+        addView(cardContainer)
+    }
+
+    fun isShowingEvent(): Boolean = currentEvent != null
+
+    fun activeEventId(): String? = currentEvent?.id
+
+    fun showEvent(
+        event: GateEvent,
+        isDemo: Boolean,
+        language: AppLanguage,
+        palette: CanonicalPalette,
+        isDark: Boolean,
+        swapSwipeDirection: Boolean,
+        forceExpired: Boolean = false
+    ) {
+        cancelPendingSwipe()
+        val prev = cardState
+        val expiredNow = InlineExpandedCardPolicy.initialExpiredState(
+            eventIsExpired = event.isExpired(),
+            forceExpired = forceExpired
+        )
+        if (prev == null || prev.activeEventId != event.id) {
+            cardState = InlineExpandedCardState(activeEventId = event.id, isExpired = expiredNow)
+            bodyScroll.scrollTo(0, 0)
+        } else {
+            prev.applySameEventUpdate(risk = event.risk, isExpired = expiredNow)
+        }
+        currentEvent = event
+        this.isDemoEvent = isDemo
+        this.language = language
+        this.palette = palette
+        this.isDark = isDark
+        this.swapSwipeDirection = swapSwipeDirection
+        cardContainer.translationX = cardState?.dragOffsetX ?: 0f
+        cardContainer.rotation = 0f
+        stampView.visibility = View.GONE
+        visibility = View.VISIBLE
+        render()
+        restartExpiryTicker()
+    }
+
+    fun refreshAppearance(
+        language: AppLanguage,
+        palette: CanonicalPalette,
+        isDark: Boolean,
+        swapSwipeDirection: Boolean
+    ) {
+        this.language = language
+        this.palette = palette
+        this.isDark = isDark
+        this.swapSwipeDirection = swapSwipeDirection
+        if (currentEvent != null) {
+            render()
+        }
+    }
+
+    fun finishDecision(eventStillPending: Boolean, expiredNow: Boolean) {
+        val state = cardState ?: return
+        state.finishDecision(eventStillPending = eventStillPending, expiredNow = expiredNow)
+        if (expiredNow) {
+            animateSnapBack()
+            render()
+        } else if (eventStillPending) {
+            animateSnapBack()
+            render()
+        }
+    }
+
+    fun markActiveEventExpiredIfMatches(eventId: String) {
+        if (currentEvent?.id == eventId) {
+            markExpiredInert(notifyCallback = false)
+        }
+    }
+
+    fun clearAndHide() {
+        cancelPendingSwipe()
+        mainHandler.removeCallbacks(expiryTicker)
+        currentEvent = null
+        cardState = null
+        cardContainer.animate().cancel()
+        cardContainer.translationX = 0f
+        cardContainer.rotation = 0f
+        stampView.visibility = View.GONE
+        visibility = View.GONE
+    }
+
+    override fun onDetachedFromWindow() {
+        cancelPendingSwipe()
+        mainHandler.removeCallbacks(expiryTicker)
+        super.onDetachedFromWindow()
+    }
+
+    private fun cancelPendingSwipe() {
+        pendingSwipeRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSwipeRunnable = null
+    }
+
+    private fun restartExpiryTicker() {
+        mainHandler.removeCallbacks(expiryTicker)
+        val evt = currentEvent ?: return
+        val state = cardState ?: return
+        if (state.isExpired) return
+        if (evt.parseExpiryEpochMs() != null) {
+            mainHandler.postDelayed(expiryTicker, 1000L)
+        }
+    }
+
+    private fun markExpiredInert(notifyCallback: Boolean) {
+        val evt = currentEvent ?: return
+        val state = cardState ?: return
+        if (state.isExpired) return
+        cancelPendingSwipe()
+        state.markExpired()
+        mainHandler.removeCallbacks(expiryTicker)
+        animateSnapBack()
+        render()
+        if (notifyCallback) {
+            onExpired(evt)
+        }
+    }
+
+    private fun triggerDecision(decision: DecisionKind) {
+        val evt = currentEvent ?: return
+        val state = cardState ?: return
+        if (state.isExpired || evt.isExpired()) {
+            markExpiredInert(notifyCallback = true)
+            return
+        }
+        if (state.isSigning) return
+        state.isSigning = true
+        updateActionButtons()
+        onDecision(evt, decision)
+    }
+
+    private fun render() {
+        val evt = currentEvent ?: return
+        val state = cardState ?: return
+        val pal = palette ?: return
+        val lctx = AppLocalizer.contextFor(context, language)
+        val expired = state.isExpired
+
+        val backdropColor = Color.argb(
+            235,
+            Color.red(pal.appBackground),
+            Color.green(pal.appBackground),
+            Color.blue(pal.appBackground)
+        )
+        setBackgroundColor(backdropColor)
+
+        val surfaceColor = if (expired) {
+            if (isDark) Color.parseColor("#1A1D23") else Color.parseColor("#E5E7EB")
+        } else {
+            pal.surfaceBackground
+        }
+        val borderColor = if (expired) {
+            if (isDark) Color.parseColor("#374151") else Color.parseColor("#9CA3AF")
+        } else {
+            pal.surfaceBorder
+        }
+        val accentColor = if (expired) {
+            Color.parseColor("#6B7280")
+        } else {
+            Color.parseColor(SemanticColors.riskColorHex(evt.risk, isDark))
+        }
+        val primaryText = if (expired) {
+            if (isDark) Color.parseColor("#D1D5DB") else Color.parseColor("#4B5563")
+        } else {
+            pal.textPrimary
+        }
+        val secondaryText = if (expired) {
+            if (isDark) Color.parseColor("#9CA3AF") else Color.parseColor("#6B7280")
+        } else {
+            pal.textSecondary
+        }
+
+        cardContainer.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 16f * density
+            setColor(surfaceColor)
+            setStroke((1 * density).toInt().coerceAtLeast(1), borderColor)
+        }
+        accentBar.setBackgroundColor(accentColor)
+        cardInner.setBackgroundColor(surfaceColor)
+
+        headerBrand.setTextColor(secondaryText)
+        headerCaller.text = evt.caller
+        headerCaller.setTextColor(if (expired) secondaryText else pal.primary)
+
+        if (expired) {
+            headerBadge.visibility = View.VISIBLE
+            headerBadge.text = lctx.getString(R.string.detail_expired_label)
+            headerBadge.setTextColor(if (isDark) Color.parseColor("#E5E7EB") else Color.parseColor("#374151"))
+            headerBadge.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * density
+                setColor(if (isDark) Color.argb(72, 156, 163, 175) else Color.argb(72, 107, 114, 128))
+            }
+        } else if (isDemoEvent) {
+            headerBadge.visibility = View.VISIBLE
+            headerBadge.text = lctx.getString(R.string.detail_demo_badge)
+            headerBadge.setTextColor(Color.parseColor(SemanticColors.warningTextHex(isDark)))
+            headerBadge.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * density
+                setColor(Color.argb(40, 245, 158, 11))
+            }
+        } else {
+            headerBadge.visibility = View.GONE
+        }
+
+        expiredBanner.text = lctx.getString(R.string.detail_expired_banner)
+        expiredBanner.setTextColor(Color.parseColor(SemanticColors.errorTextHex(isDark)))
+        expiredBanner.setBackgroundColor(Color.parseColor(SemanticColors.expiredBannerBgHex(isDark)))
+        expiredBanner.visibility = if (expired) View.VISIBLE else View.GONE
+
+        // Rebuild scrollable detail body
+        bodyContent.removeAllViews()
+        val smallPad = (8 * density).toInt()
+        val medPad = (12 * density).toInt()
+
+        bodyContent.addView(TextView(context).apply {
+            text = "${evt.action}  •  ${AppLocalizer.riskLabel(lctx, evt.risk)}"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(if (expired) secondaryText else Color.parseColor(SemanticColors.riskTextHex(evt.risk, isDark)))
+        })
+
+        if (evt.title.isNotBlank()) {
+            bodyContent.addView(TextView(context).apply {
+                text = evt.title
+                textSize = 20f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(primaryText)
+                setPadding(0, smallPad / 2, 0, smallPad / 2)
+            })
+        }
+
+        val visibilityLabel = when (evt.visibility?.trim()?.lowercase()) {
+            "private", "私人 repo" -> lctx.getString(R.string.detail_visibility_private)
+            "public", "公開 repo" -> lctx.getString(R.string.detail_visibility_public)
+            else -> null
+        }
+        val targetLine = if (visibilityLabel != null) "${evt.target} · $visibilityLabel" else evt.target
+        bodyContent.addView(TextView(context).apply {
+            text = targetLine
+            textSize = 13f
+            setTextColor(secondaryText)
+            setPadding(0, 0, 0, smallPad)
+        })
+
+        // Reason section
+        val trimmedReason = evt.reason.trim()
+        if (trimmedReason.isEmpty() || trimmedReason == "未提供理由") {
+            bodyContent.addView(TextView(context).apply {
+                text = lctx.getString(R.string.detail_reason_missing)
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor(SemanticColors.warningTextHex(isDark)))
+                setBackgroundColor(Color.argb(30, 245, 158, 11))
+                setPadding(smallPad, smallPad, smallPad, smallPad)
+            })
+        } else {
+            bodyContent.addView(TextView(context).apply {
+                text = lctx.getString(R.string.detail_reason_label, trimmedReason)
+                textSize = 14f
+                setTextColor(primaryText)
+                setBackgroundColor(if (isDark) Color.argb(24, 148, 163, 184) else Color.argb(14, 15, 23, 42))
+                setPadding(smallPad, smallPad, smallPad, smallPad)
+            })
+        }
+
+        // Scan section (always rendered, mirroring iOS scanSection)
+        bodyContent.addView(makeDivider(borderColor, medPad))
+        bodyContent.addView(TextView(context).apply {
+            text = lctx.getString(R.string.detail_section_scan)
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(secondaryText)
+            setPadding(0, smallPad, 0, smallPad / 2)
+        })
+        if (evt.scan.hits.isEmpty()) {
+            val noneRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                contentDescription = "scan-none"
+                setPadding(0, (2 * density).toInt(), 0, (2 * density).toInt())
+            }
+            noneRow.addView(TextView(context).apply {
+                text = lctx.getString(R.string.detail_scan_none)
+                textSize = 13f
+                setTextColor(primaryText)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            noneRow.addView(TextView(context).apply {
+                text = "×0"
+                textSize = 13f
+                typeface = Typeface.MONOSPACE
+                setTextColor(secondaryText)
+            })
+            bodyContent.addView(noneRow)
+        } else {
+            evt.scan.hits.toSortedMap().forEach { (category, count) ->
+                val hitRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, (2 * density).toInt(), 0, (2 * density).toInt())
+                }
+                hitRow.addView(TextView(context).apply {
+                    text = category.replace('_', ' ')
+                    textSize = 13f
+                    setTextColor(primaryText)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                hitRow.addView(TextView(context).apply {
+                    text = "×$count"
+                    textSize = 13f
+                    typeface = Typeface.MONOSPACE
+                    setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                    setTextColor(if (expired) secondaryText else Color.parseColor(SemanticColors.errorTextHex(isDark)))
+                })
+                bodyContent.addView(hitRow)
+            }
+        }
+        if (evt.scan.escalated) {
+            bodyContent.addView(TextView(context).apply {
+                text = lctx.getString(R.string.detail_scan_escalated).trim()
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(if (expired) secondaryText else Color.parseColor(SemanticColors.errorTextHex(isDark)))
+                setPadding(0, (4 * density).toInt(), 0, 0)
+            })
+        }
+
+        // Decoded request payload (plain text only, untrusted input quote isolation) (#272)
+        bodyContent.addView(makeDivider(borderColor, medPad))
+        bodyContent.addView(TextView(context).apply {
+            text = lctx.getString(R.string.detail_payload_heading)
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(if (expired) secondaryText else pal.titleText)
+            setPadding(0, smallPad, 0, smallPad / 2)
+        })
+
+        val payload = evt.payload
+        if (payload != null && payload.fields.isNotEmpty()) {
+            payload.fields.forEach { field ->
+                val isJson = payload.kind == "json_fallback"
+                val box = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = GradientDrawable().apply {
+                        setColor(if (expired) surfaceColor else pal.appBackground)
+                        setStroke((1 * density).toInt().coerceAtLeast(1), borderColor)
+                        cornerRadius = 8f * density
+                    }
+                    setPadding(smallPad, smallPad, smallPad, smallPad)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = smallPad }
+                }
+                box.addView(TextView(context).apply {
+                    text = field.label
+                    textSize = 11f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(secondaryText)
+                    setPadding(0, 0, 0, (4 * density).toInt())
+                })
+                box.addView(TextView(context).apply {
+                    text = DecodedPayload.quoteLinesForDisplay(field.value)
+                    textSize = if (isJson) 12f else 13f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(primaryText)
+                    setTextIsSelectable(true)
+                })
+                bodyContent.addView(box)
+            }
+            if (payload.truncated) {
+                bodyContent.addView(TextView(context).apply {
+                    text = lctx.getString(R.string.detail_payload_truncated)
+                    textSize = 11f
+                    setTextColor(Color.parseColor(SemanticColors.warningTextHex(isDark)))
+                    setPadding(0, 0, 0, smallPad)
+                })
+            }
+        } else {
+            bodyContent.addView(TextView(context).apply {
+                text = lctx.getString(R.string.detail_payload_empty)
+                textSize = 12f
+                setTextColor(secondaryText)
+                setPadding(0, 0, 0, smallPad)
+            })
+        }
+
+        // Metadata section
+        bodyContent.addView(makeDivider(borderColor, medPad))
+        val ghIdentity = evt.githubLogin?.trim()?.takeIf { it.isNotEmpty() }
+            ?: lctx.getString(R.string.detail_github_unknown)
+        bodyContent.addView(metaLine(lctx.getString(R.string.detail_label_caller), evt.caller, secondaryText))
+        bodyContent.addView(metaLine(lctx.getString(R.string.detail_label_github), ghIdentity, secondaryText))
+        if (!evt.rawAction.isNullOrBlank()) {
+            bodyContent.addView(metaLine(lctx.getString(R.string.detail_label_request), evt.rawAction, secondaryText))
+        }
+        bodyContent.addView(metaLine(lctx.getString(R.string.detail_label_event_id), evt.id, secondaryText))
+        val expiryText = if (expired) lctx.getString(R.string.detail_expired_label) else evt.expiry
+        bodyContent.addView(metaLine(lctx.getString(R.string.detail_label_expires), expiryText, secondaryText))
+
+        // Action bar theme
+        actionBar.background = GradientDrawable().apply {
+            setColor(surfaceColor)
+        }
+        actionBar.setPadding(
+            (14 * density).toInt(),
+            (10 * density).toInt(),
+            (14 * density).toInt(),
+            (12 * density).toInt()
+        )
+        // Top border divider via foreground padding line
+        swipeFeedbackText.text = state.swipeFeedback.orEmpty()
+        swipeFeedbackText.setTextColor(Color.parseColor(SemanticColors.errorTextHex(isDark)))
+        swipeFeedbackText.visibility = if (state.swipeFeedback.isNullOrBlank()) View.GONE else View.VISIBLE
+
+        collapseBtn.text = lctx.getString(R.string.action_collapse)
+        collapseBtn.setTextColor(primaryText)
+        collapseBtn.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 10f * density
+            setColor(if (isDark) Color.parseColor("#1F2430") else Color.parseColor("#F3F4F6"))
+            setStroke((1 * density).toInt().coerceAtLeast(1), borderColor)
+        }
+        updateActionButtons()
+    }
+
+    private fun updateActionButtons() {
+        val state = cardState ?: return
+        val lctx = AppLocalizer.contextFor(context, language)
+        val disabled = state.isExpired || state.isSigning
+        val disabledBg = if (isDark) Color.parseColor("#374151") else Color.parseColor("#D1D5DB")
+        val disabledFg = if (isDark) Color.parseColor("#9CA3AF") else Color.parseColor("#6B7280")
+
+        approveBtn.text = if (state.isSigning) lctx.getString(R.string.detail_verifying) else "✓"
+        approveBtn.contentDescription = lctx.getString(R.string.detail_cd_approve)
+        approveBtn.isEnabled = !disabled
+        approveBtn.setTextColor(if (disabled) disabledFg else Color.WHITE)
+        approveBtn.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 10f * density
+            setColor(if (disabled) disabledBg else Color.parseColor(SemanticColors.APPROVE_BUTTON_HEX))
+        }
+
+        denyBtn.text = "✗"
+        denyBtn.contentDescription = lctx.getString(R.string.detail_cd_deny)
+        denyBtn.isEnabled = !disabled
+        denyBtn.setTextColor(if (disabled) disabledFg else Color.WHITE)
+        denyBtn.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 10f * density
+            setColor(if (disabled) disabledBg else Color.parseColor(SemanticColors.DENY_BUTTON_HEX))
+        }
+    }
+
+    private fun makeDivider(color: Int, topMarginPx: Int): View = View(context).apply {
+        setBackgroundColor(color)
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            (1 * density).toInt().coerceAtLeast(1)
+        ).apply {
+            topMargin = topMarginPx
+            bottomMargin = (4 * density).toInt()
+        }
+    }
+
+    private fun metaLine(label: String, value: String, color: Int): TextView = TextView(context).apply {
+        text = "$label: $value"
+        textSize = 12f
+        setTextColor(color)
+        setPadding(0, (2 * density).toInt(), 0, (2 * density).toInt())
+    }
+
+    // Whole-card horizontal swipe handling (does not interfere with vertical payload scrolling)
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        val state = cardState ?: return super.onInterceptTouchEvent(ev)
+        if (state.isExpired || state.isSigning) return super.onInterceptTouchEvent(ev)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downRawX = ev.rawX
+                downRawY = ev.rawY
+                state.isDraggingHorizontally = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = ev.rawX - downRawX
+                val dy = ev.rawY - downRawY
+                if (InlineExpandedCardPolicy.isHorizontalSwipeStart(dx, dy, touchSlop)) {
+                    state.isDraggingHorizontally = true
+                    state.swipeFeedback = null
+                    swipeFeedbackText.visibility = View.GONE
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                state.isDraggingHorizontally = false
+            }
+        }
+        return super.onInterceptTouchEvent(ev)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val evt = currentEvent ?: return true
+        val state = cardState ?: return true
+        if (state.isExpired || state.isSigning) return true
+
+        val lctx = AppLocalizer.contextFor(context, language)
+        val isLocked = evt.risk == RiskLevel.RED
+
+        when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+                val dx = event.rawX - downRawX
+                val dy = event.rawY - downRawY
+                if (!state.isDraggingHorizontally) {
+                    if (!InlineExpandedCardPolicy.isHorizontalSwipeStart(dx, dy, touchSlop)) {
+                        return true
+                    }
+                    state.isDraggingHorizontally = true
+                    state.swipeFeedback = null
+                    swipeFeedbackText.visibility = View.GONE
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                }
+                val intendedDecision = if (dx > 0f) {
+                    InlineExpandedCardPolicy.rightSwipeDecision(swapSwipeDirection)
+                } else {
+                    InlineExpandedCardPolicy.leftSwipeDecision(swapSwipeDirection)
+                }
+                val offset = InlineExpandedCardPolicy.clampedDragOffset(dx, isLocked, intendedDecision, density)
+                state.dragOffsetX = offset
+                cardContainer.translationX = offset
+                cardContainer.rotation = (offset / cardContainer.width.coerceAtLeast(1)) * 4f
+                updateSwipeStamp(offset, isLocked, intendedDecision, lctx)
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (!state.isDraggingHorizontally) {
+                    animateSnapBack()
+                    return true
+                }
+                val dx = event.rawX - downRawX
+                val intendedDecision = if (dx > 0f) {
+                    InlineExpandedCardPolicy.rightSwipeDecision(swapSwipeDirection)
+                } else {
+                    InlineExpandedCardPolicy.leftSwipeDecision(swapSwipeDirection)
+                }
+                if (isLocked && intendedDecision == DecisionKind.APPROVE) {
+                    state.resetDrag()
+                    state.swipeFeedback = lctx.getString(R.string.detail_locked_swipe_feedback)
+                    swipeFeedbackText.text = state.swipeFeedback
+                    swipeFeedbackText.visibility = View.VISIBLE
+                    animateSnapBack()
+                    return true
+                }
+                val cardWidth = cardContainer.width.toFloat().coerceAtLeast(1f)
+                val threshold = InlineExpandedCardPolicy.swipeThresholdPx(cardWidth, density)
+                if (abs(dx) >= threshold && !state.isExpired && !evt.isExpired()) {
+                    val targetId = evt.id
+                    val generation = state.beginSwipeDecision()
+                    val exitX = (if (dx > 0f) 1f else -1f) * cardWidth * 1.25f
+                    cardContainer.animate()
+                        .translationX(exitX)
+                        .setDuration(180L)
+                        .setInterpolator(DecelerateInterpolator())
+                        .start()
+                    val runnable = Runnable {
+                        pendingSwipeRunnable = null
+                        val current = currentEvent
+                        val st = cardState
+                        if (current == null || st == null || !st.shouldExecuteDelayedDecision(targetId, generation)) {
+                            animateSnapBack()
+                            return@Runnable
+                        }
+                        if (current.isExpired()) {
+                            markExpiredInert(notifyCallback = true)
+                            return@Runnable
+                        }
+                        triggerDecision(intendedDecision)
+                    }
+                    pendingSwipeRunnable = runnable
+                    mainHandler.postDelayed(runnable, 180L)
+                } else {
+                    state.resetDrag()
+                    animateSnapBack()
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    private fun updateSwipeStamp(
+        dragOffsetX: Float,
+        isLocked: Boolean,
+        intendedDecision: DecisionKind,
+        lctx: Context
+    ) {
+        if (!InlineExpandedCardPolicy.shouldShowSwipeStamp(dragOffsetX, cardState?.isExpired == true, density)) {
+            stampView.visibility = View.GONE
+            return
+        }
+        val isRight = dragOffsetX > 0f
+        val lockedAttempt = isLocked && intendedDecision == DecisionKind.APPROVE
+        val accentHex = when {
+            lockedAttempt -> SemanticColors.riskColorHex(RiskLevel.ORANGE, isDark)
+            intendedDecision == DecisionKind.APPROVE -> SemanticColors.APPROVE_BUTTON_HEX
+            else -> SemanticColors.DENY_BUTTON_HEX
+        }
+        val accentColor = Color.parseColor(accentHex)
+        stampView.text = when {
+            lockedAttempt -> lctx.getString(R.string.risk_red)
+            intendedDecision == DecisionKind.APPROVE -> "✓"
+            else -> "✗"
+        }
+        stampView.setTextColor(accentColor)
+        stampView.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 8f * density
+            setColor(Color.argb(56, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)))
+            setStroke((2 * density).toInt().coerceAtLeast(2), accentColor)
+        }
+        stampView.layoutParams = (stampView.layoutParams as LayoutParams).apply {
+            gravity = Gravity.TOP or (if (isRight) Gravity.END else Gravity.START)
+        }
+        stampView.rotation = if (isRight) 8f else -8f
+        stampView.alpha = InlineExpandedCardPolicy.swipeStampAlpha(dragOffsetX, density)
+        stampView.visibility = View.VISIBLE
+    }
+
+    private fun animateSnapBack() {
+        stampView.visibility = View.GONE
+        cardContainer.animate()
+            .translationX(0f)
+            .rotation(0f)
+            .setDuration(220L)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+    }
+}
