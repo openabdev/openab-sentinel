@@ -22,20 +22,29 @@ struct DecisionOutcomeResponse: Codable, Equatable {
 }
 
 /// Snapshot payload returned by `GET /api/v1/events?status=pending` along with optional
-/// server-authoritative cursor metadata headers (`#198`, matching Android PR #199).
+/// server-authoritative cursor and sync metadata headers (`#198`, `#422`).
 struct EventsSnapshot: Equatable {
     let events: [GateEvent]
     let latestCursor: Int64?
     let instanceId: String?
+    let syncEpoch: String?
+    let syncSeq: UInt64?
+    let oldestRetainedSeq: UInt64?
 
     init(
         events: [GateEvent],
         latestCursor: Int64? = nil,
-        instanceId: String? = nil
+        instanceId: String? = nil,
+        syncEpoch: String? = nil,
+        syncSeq: UInt64? = nil,
+        oldestRetainedSeq: UInt64? = nil
     ) {
         self.events = events
         self.latestCursor = latestCursor
         self.instanceId = instanceId
+        self.syncEpoch = syncEpoch
+        self.syncSeq = syncSeq
+        self.oldestRetainedSeq = oldestRetainedSeq
     }
 }
 
@@ -223,6 +232,9 @@ enum AutopilotCanonicalPayload {
 final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtocol {
     static let latestCursorHeader = "x-sentinel-latest-cursor"
     static let instanceIdHeader = "x-sentinel-instance-id"
+    static let syncEpochHeader = "x-sentinel-sync-epoch"
+    static let syncSeqHeader = "x-sentinel-sync-seq"
+    static let oldestRetainedSeqHeader = "x-sentinel-oldest-retained-seq"
 
     static func parseLatestCursorHeader(_ raw: String?) -> Int64? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -233,6 +245,28 @@ final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtoc
             return nil
         }
         return value
+    }
+
+    static func parseSyncSeqHeader(_ raw: String?) -> UInt64? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let value = UInt64(trimmed) else {
+            return nil
+        }
+        return value
+    }
+
+    static func parseSyncEpochHeader(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    static func parseOldestRetainedSeqHeader(_ raw: String?) -> UInt64? {
+        parseSyncSeqHeader(raw)
     }
 
     static func parseInstanceIdHeader(_ raw: String?) -> String? {
@@ -326,10 +360,22 @@ final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtoc
         let instanceId = Self.parseInstanceIdHeader(
             http.value(forHTTPHeaderField: Self.instanceIdHeader)
         )
+        let syncEpoch = Self.parseSyncEpochHeader(
+            http.value(forHTTPHeaderField: Self.syncEpochHeader)
+        )
+        let syncSeq = Self.parseSyncSeqHeader(
+            http.value(forHTTPHeaderField: Self.syncSeqHeader)
+        )
+        let oldestRetainedSeq = Self.parseOldestRetainedSeqHeader(
+            http.value(forHTTPHeaderField: Self.oldestRetainedSeqHeader)
+        )
         return EventsSnapshot(
             events: events,
             latestCursor: latestCursor,
-            instanceId: instanceId
+            instanceId: instanceId,
+            syncEpoch: syncEpoch,
+            syncSeq: syncSeq,
+            oldestRetainedSeq: oldestRetainedSeq
         )
     }
 

@@ -48,11 +48,29 @@ final class AppState: ObservableObject {
         let endpoint: String
         let lastCursor: Int64
         let lastInstanceId: String?
+        let syncEpoch: String?
+        let lastSeenSeq: UInt64?
 
         enum CodingKeys: String, CodingKey {
             case endpoint
             case lastCursor = "last_cursor"
             case lastInstanceId = "last_instance_id"
+            case syncEpoch = "sync_epoch"
+            case lastSeenSeq = "last_seen_seq"
+        }
+
+        init(
+            endpoint: String,
+            lastCursor: Int64,
+            lastInstanceId: String?,
+            syncEpoch: String? = nil,
+            lastSeenSeq: UInt64? = nil
+        ) {
+            self.endpoint = endpoint
+            self.lastCursor = lastCursor
+            self.lastInstanceId = lastInstanceId
+            self.syncEpoch = syncEpoch
+            self.lastSeenSeq = lastSeenSeq
         }
     }
 
@@ -1208,7 +1226,9 @@ final class AppState: ObservableObject {
         let updated = PersistedCursorState(
             endpoint: normalized,
             lastCursor: cursor,
-            lastInstanceId: existing?.lastInstanceId
+            lastInstanceId: existing?.lastInstanceId,
+            syncEpoch: existing?.syncEpoch,
+            lastSeenSeq: existing?.lastSeenSeq
         )
         if let data = try? JSONEncoder().encode(updated) {
             userDefaults.set(data, forKey: DefaultsKeys.cursorState)
@@ -1229,7 +1249,31 @@ final class AppState: ObservableObject {
         let updated = PersistedCursorState(
             endpoint: normalized,
             lastCursor: normalizedCursor,
-            lastInstanceId: normalizedInstanceId
+            lastInstanceId: normalizedInstanceId,
+            syncEpoch: existing?.syncEpoch,
+            lastSeenSeq: existing?.lastSeenSeq
+        )
+        if updated != existing,
+           let data = try? JSONEncoder().encode(updated) {
+            userDefaults.set(data, forKey: DefaultsKeys.cursorState)
+        }
+    }
+
+    private func persistSyncCursor(
+        endpoint endpointRaw: String,
+        syncEpoch: String,
+        lastSeenSeq: UInt64
+    ) {
+        let normalized = endpointRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedEpoch = syncEpoch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty, !normalizedEpoch.isEmpty else { return }
+        let existing = persistedCursorState(for: normalized)
+        let updated = PersistedCursorState(
+            endpoint: normalized,
+            lastCursor: max(existing?.lastCursor ?? 0, Int64(clamping: lastSeenSeq)),
+            lastInstanceId: existing?.lastInstanceId,
+            syncEpoch: normalizedEpoch,
+            lastSeenSeq: lastSeenSeq
         )
         if updated != existing,
            let data = try? JSONEncoder().encode(updated) {
@@ -1832,22 +1876,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Computes the effective WS `?since=` cursor for connecting or reconnecting `EventFeedSocket`.
-    /// When there are currently-pending events with positive cursors, clamps `since` to
-    /// `min(lastCursor, minPendingCursor - 1)` so server `handle_ws` replays those pending cards
-    /// into `sent_display_meta` and forwards their live approve/deny/expire transitions (#420).
-    /// When there are no pending events, returns `max(0, lastCursor)` unchanged (preserving #395 AC3).
-    nonisolated static func effectiveWsSinceCursor(lastCursor: Int64, pendingEvents: [GateEvent]) -> Int64 {
-        let clampedLast = max(0, lastCursor)
-        guard let minPendingCursor = pendingEvents
-            .filter({ $0.status == .pending && $0.cursor > 0 })
-            .map(\.cursor)
-            .min() else {
-            return clampedLast
-        }
-        return min(clampedLast, minPendingCursor - 1)
-    }
-
     func connectEventFeedIfNeeded(resyncOnOpen: Bool = false) {
         guard !isDemoMode,
               activePairedDeviceId != nil,
@@ -1877,7 +1905,9 @@ final class AppState: ObservableObject {
                 endpoint: trimmedEndpoint,
                 epoch: capturedGeneration,
                 initialCursor: persisted?.lastCursor ?? 0,
-                initialInstanceId: persisted?.lastInstanceId
+                initialInstanceId: persisted?.lastInstanceId,
+                initialSyncEpoch: persisted?.syncEpoch,
+                initialLastSeenSeq: persisted?.lastSeenSeq ?? 0
             )
             newCardTracker.reset()
             retainedExpiredCards = []
@@ -1888,10 +1918,10 @@ final class AppState: ObservableObject {
             feedTransport: wsTransportFactory(),
             baseUrl: trimmedEndpoint,
             bearerToken: bearerToken,
-            initialCursor: Self.effectiveWsSinceCursor(
-                lastCursor: liveFeedState.highestCursor,
-                pendingEvents: liveFeedState.currentEvents
-            ),
+            initialCursor: liveFeedState.highestCursor,
+            useSyncProtocol: true,
+            initialSyncEpoch: liveFeedState.syncEpoch,
+            initialLastSeenSeq: liveFeedState.lastSeenSeq,
             locale: appLanguage.rawValue,
             onEvent: { _ in },
             onEventWithGeneration: { [weak self] event, socketGen in
@@ -1906,6 +1936,25 @@ final class AppState: ObservableObject {
                         return
                     }
                     self.mergeLiveEvents([event], endpoint: trimmedEndpoint, epoch: capturedGeneration)
+                }
+            },
+            onSyncMessage: { [weak self] message, socketGen in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          !self.isDemoMode,
+                          self.profileGeneration == capturedGeneration,
+                          let createdSocket = weakSocket,
+                          let activeSocket = self.eventSocket,
+                          activeSocket === createdSocket,
+                          activeSocket.isCurrentGeneration(socketGen) else {
+                        return
+                    }
+                    self.handleSyncMessage(
+                        message,
+                        endpoint: trimmedEndpoint,
+                        epoch: capturedGeneration,
+                        socket: activeSocket
+                    )
                 }
             },
             onResyncRequested: { [weak self] _ in
@@ -2134,6 +2183,71 @@ final class AppState: ObservableObject {
         networkPathMonitor.cancel()
     }
 
+    func handleSyncMessage(
+        _ message: ServerSyncMessage,
+        endpoint: String,
+        epoch: UInt64,
+        socket: EventFeedSocket?
+    ) {
+        guard !isDemoMode, epoch == profileGeneration else { return }
+        if liveFeedState.activeEndpoint != endpoint || liveFeedState.activeEpoch != epoch {
+            let persisted = persistedCursorState(for: endpoint)
+            liveFeedState.reset(
+                endpoint: endpoint,
+                epoch: epoch,
+                initialCursor: persisted?.lastCursor ?? 0,
+                initialInstanceId: persisted?.lastInstanceId,
+                initialSyncEpoch: persisted?.syncEpoch,
+                initialLastSeenSeq: persisted?.lastSeenSeq ?? 0
+            )
+            newCardTracker.reset()
+            retainedExpiredCards = []
+        }
+        let now = nowProvider()
+        var acceptedPending: [GateEvent] = []
+        let result = liveFeedState.applySyncMessage(
+            endpoint: endpoint,
+            epoch: epoch,
+            isDemoMode: isDemoMode,
+            message: message,
+            now: now,
+            onCursorPersisted: { [weak self] syncEpoch, lastSeenSeq in
+                self?.persistSyncCursor(
+                    endpoint: endpoint,
+                    syncEpoch: syncEpoch,
+                    lastSeenSeq: lastSeenSeq
+                )
+                socket?.updateSyncCursor(epoch: syncEpoch, lastSeenSeq: lastSeenSeq)
+            },
+            onAck: { seq in
+                socket?.sendSyncMessage(.ack(seq: seq))
+            },
+            onAcceptedPending: { acceptedPending = $0 }
+        )
+        switch result {
+        case .snapshotApplied:
+            events = liveFeedState.currentEvents
+            syncRetainedExpiredFromLiveFeed()
+            reconcileSelectedEventForDetail(removedNotice: true)
+            ensureExpiryTicker()
+            let newlyArrived = newCardTracker.reconcileWakeupSnapshot(events, now: now)
+            triggerNewCardHapticsIfNeeded(for: newlyArrived)
+        case .eventApplied:
+            events = liveFeedState.currentEvents
+            syncRetainedExpiredFromLiveFeed()
+            reconcileSelectedEventForDetail(removedNotice: false)
+            ensureExpiryTicker()
+            if !acceptedPending.isEmpty {
+                let newlyArrived = newCardTracker.onLiveEvents(acceptedPending, now: now)
+                triggerNewCardHapticsIfNeeded(for: newlyArrived)
+            }
+        case .duplicateIgnored, .replayComplete, .ignoredInactive:
+            break
+        case .resyncRequired(_, let forceSnapshot):
+            socket?.requestSyncResync(forceSnapshot: forceSnapshot)
+        }
+    }
+
     func mergeLiveEvents(_ incoming: [GateEvent], endpoint: String, epoch: UInt64) {
         guard !isDemoMode, epoch == profileGeneration else { return }
         if liveFeedState.activeEndpoint != endpoint || liveFeedState.activeEpoch != epoch {
@@ -2142,7 +2256,9 @@ final class AppState: ObservableObject {
                 endpoint: endpoint,
                 epoch: epoch,
                 initialCursor: persisted?.lastCursor ?? 0,
-                initialInstanceId: persisted?.lastInstanceId
+                initialInstanceId: persisted?.lastInstanceId,
+                initialSyncEpoch: persisted?.syncEpoch,
+                initialLastSeenSeq: persisted?.lastSeenSeq ?? 0
             )
             newCardTracker.reset()
             retainedExpiredCards = []
@@ -2165,12 +2281,7 @@ final class AppState: ObservableObject {
         )
         if accepted {
             events = liveFeedState.currentEvents
-            eventSocket?.setCursor(
-                Self.effectiveWsSinceCursor(
-                    lastCursor: liveFeedState.highestCursor,
-                    pendingEvents: liveFeedState.currentEvents
-                )
-            )
+            eventSocket?.setCursor(liveFeedState.highestCursor)
             syncRetainedExpiredFromLiveFeed()
             reconcileSelectedEventForDetail(removedNotice: false)
             ensureExpiryTicker()
@@ -2196,7 +2307,9 @@ final class AppState: ObservableObject {
                 endpoint: trimmedEndpoint,
                 epoch: capturedGeneration,
                 initialCursor: persisted?.lastCursor ?? 0,
-                initialInstanceId: persisted?.lastInstanceId
+                initialInstanceId: persisted?.lastInstanceId,
+                initialSyncEpoch: persisted?.syncEpoch,
+                initialLastSeenSeq: persisted?.lastSeenSeq ?? 0
             )
             newCardTracker.reset()
             retainedExpiredCards = []
@@ -2213,7 +2326,6 @@ final class AppState: ObservableObject {
             guard profileGeneration == capturedGeneration else { return .noData }
             let previousIds = Set(events.map(\.id))
             let now = nowProvider()
-            var didReconnectForPending = false
             let accepted = liveFeedState.reconcileSnapshotIfActive(
                 endpoint: trimmedEndpoint,
                 epoch: capturedGeneration,
@@ -2231,19 +2343,11 @@ final class AppState: ObservableObject {
                         cursor: cursor,
                         instanceId: snapshot.instanceId
                     )
-                    didReconnectForPending = self.eventSocket?.ensureCursorCoversPending(
-                        latestCursor: cursor,
-                        pendingEvents: self.liveFeedState.currentEvents
-                    ) ?? false
+                    self.eventSocket?.setCursor(cursor)
                 },
                 onCursorRegressed: { [weak self] resetCursor in
-                    guard let self, !didReconnectForPending else { return }
-                    self.eventSocket?.resetCursorAndReconnect(
-                        Self.effectiveWsSinceCursor(
-                            lastCursor: resetCursor,
-                            pendingEvents: self.liveFeedState.currentEvents
-                        )
-                    )
+                    guard let self else { return }
+                    self.eventSocket?.resetCursorAndReconnect(resetCursor)
                 }
             )
             guard accepted else { return .noData }
