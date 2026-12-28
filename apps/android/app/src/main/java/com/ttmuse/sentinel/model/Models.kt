@@ -211,7 +211,8 @@ data class GateEvent(
     val rawAction: String? = null,
     val githubLogin: String? = null,
     val payload: DecodedPayload? = null,
-    val source: EventSource = EventSource.LIVE
+    val source: EventSource = EventSource.LIVE,
+    val autopilotDeadlineAt: String? = null
 ) {
     val isLocalSimulated: Boolean
         get() = source == EventSource.LOCAL_SIMULATED
@@ -224,6 +225,26 @@ data class GateEvent(
      * Supports lowercase `t`/`z` and colonless timezone offsets (e.g. `+0000`, `-0500`).
      */
     fun parseExpiryEpochMs(): Long? = parseRfc3339EpochMs(expiry)
+
+    /**
+     * Parses optional server-provided RFC 3339 [autopilotDeadlineAt] into epoch milliseconds,
+     * or null if absent/blank/invalid.
+     */
+    fun parseAutopilotDeadlineEpochMs(): Long? =
+        autopilotDeadlineAt?.takeIf { it.isNotBlank() }?.let { parseRfc3339EpochMs(it) }
+
+    /**
+     * Returns remaining Autopilot pending-window seconds anchored strictly to the server-provided
+     * [autopilotDeadlineAt] deadline (never negative), or null when the event is not `PENDING`
+     * or lacks a valid deadline.
+     */
+    fun autopilotRemainingSeconds(nowEpochMs: Long = System.currentTimeMillis()): Int? {
+        if (status != EventStatus.PENDING || risk != RiskLevel.NONE) return null
+        val deadlineMs = parseAutopilotDeadlineEpochMs() ?: return null
+        val diffMs = deadlineMs - nowEpochMs
+        if (diffMs <= 0L) return 0
+        return kotlin.math.ceil(diffMs / 1000.0).toInt()
+    }
 
     /**
      * Returns true when this hold card is expired by explicit status, missing/unparseable [expiry],
@@ -254,6 +275,7 @@ data class GateEvent(
             if (!rawAction.isNullOrBlank()) put("raw_action", rawAction)
             if (!githubLogin.isNullOrBlank()) put("github_login", githubLogin)
             if (payload != null) put("payload", payload.toSpaPreviewJson())
+            if (!autopilotDeadlineAt.isNullOrBlank()) put("autopilot_deadline_at", autopilotDeadlineAt)
         }
 
     companion object {
@@ -273,7 +295,8 @@ data class GateEvent(
             visibility = if (obj.isNull("visibility")) null else obj.optString("visibility").takeIf { it.isNotBlank() },
             rawAction = if (obj.isNull("raw_action")) null else obj.optString("raw_action").takeIf { it.isNotBlank() },
             githubLogin = if (obj.isNull("github_login")) null else obj.optString("github_login").takeIf { it.isNotBlank() },
-            payload = if (obj.isNull("payload")) null else DecodedPayload.fromJson(obj.optJSONObject("payload"))
+            payload = if (obj.isNull("payload")) null else DecodedPayload.fromJson(obj.optJSONObject("payload")),
+            autopilotDeadlineAt = if (obj.isNull("autopilot_deadline_at")) null else obj.optString("autopilot_deadline_at").takeIf { it.isNotBlank() }
         )
 
         fun listToSpaJson(events: List<GateEvent>): JSONArray {
