@@ -61,6 +61,8 @@ final class LiveFeedState {
 
     private var decidedIds: Set<String> = []
     private(set) var expiredEventIds: Set<String> = []
+    private var retiredEpochs: Set<String> = []
+    private(set) var syncEpochGeneration: UInt64 = 0
     private var liveSeq: Int64 = 0
     private var eventLiveSeq: [String: Int64] = [:]
 
@@ -160,6 +162,8 @@ final class LiveFeedState {
         retainedExpiredCards.removeAll()
         decidedIds.removeAll()
         expiredEventIds.removeAll()
+        retiredEpochs.removeAll()
+        syncEpochGeneration &+= 1
         liveSeq = 0
         eventLiveSeq.removeAll()
         publishSyncCursorSnapshot()
@@ -196,12 +200,22 @@ final class LiveFeedState {
         }
 
         let preservedSimulated = currentEvents.filter(\.isLocalSimulated)
-        let epochChanged = syncEpoch != nil && syncEpoch != normalizedEpoch
+        let previousEpoch = syncEpoch
+        let epochChanged = previousEpoch != nil && previousEpoch != normalizedEpoch
         if epochChanged {
+            if let previousEpoch {
+                retiredEpochs.insert(previousEpoch)
+            }
             // Clear all per-epoch tombstones and retained expired cards together (B5-F1).
             decidedIds.removeAll()
             expiredEventIds.removeAll()
             retainedExpiredCards.removeAll()
+        }
+        // Authoritative WS snapshot (or accepted epoch transition) activates normalizedEpoch,
+        // so remove it from retiredEpochs if the server legitimately rolled back/restored.
+        retiredEpochs.remove(normalizedEpoch)
+        if previousEpoch != normalizedEpoch {
+            syncEpochGeneration &+= 1
         }
 
         var nextLive: [GateEvent] = []
@@ -541,6 +555,7 @@ final class LiveFeedState {
         syncEpoch headerEpoch: String?,
         syncSeq headerSeq: UInt64?,
         oldestRetainedSeq: UInt64? = nil,
+        expectedSyncEpochGeneration: UInt64? = nil,
         snapshot: [GateEvent],
         snapshotStartSeq: Int64? = nil,
         previousCursor: Int64? = nil,
@@ -557,14 +572,32 @@ final class LiveFeedState {
 
         if let normalizedEpoch = Self.normalizeInstanceId(headerEpoch),
            let headerSeq {
-            if let existingEpoch = syncEpoch, existingEpoch == normalizedEpoch {
-                if headerSeq <= lastSeenSeq {
+            if let existingEpoch = syncEpoch {
+                if existingEpoch == normalizedEpoch {
+                    if headerSeq <= lastSeenSeq {
+                        return .staleIgnored(
+                            currentEpoch: existingEpoch,
+                            currentSeq: lastSeenSeq,
+                            receivedSeq: headerSeq
+                        )
+                    }
+                } else if retiredEpochs.contains(normalizedEpoch)
+                    || (expectedSyncEpochGeneration != nil && expectedSyncEpochGeneration != syncEpochGeneration) {
+                    // B11-F1: reject delayed REST responses carrying an already-retired epoch or
+                    // an epoch transition raced against a newer committed epoch. Authoritative WS
+                    // applySyncSnapshot still accepts legitimate server rollbacks/restores.
                     return .staleIgnored(
                         currentEpoch: existingEpoch,
                         currentSeq: lastSeenSeq,
                         receivedSeq: headerSeq
                     )
                 }
+            } else if retiredEpochs.contains(normalizedEpoch) {
+                return .staleIgnored(
+                    currentEpoch: normalizedEpoch,
+                    currentSeq: lastSeenSeq,
+                    receivedSeq: headerSeq
+                )
             }
             let reason: SnapshotReason = (syncEpoch == nil)
                 ? .initial

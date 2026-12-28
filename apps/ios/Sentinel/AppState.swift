@@ -2230,7 +2230,7 @@ final class AppState: ObservableObject {
         )
         switch result {
         case .snapshotApplied:
-            socket?.recordSyncProgress()
+            socket?.confirmSnapshotReceived()
             events = liveFeedState.currentEvents
             syncRetainedExpiredFromLiveFeed()
             reconcileSelectedEventForDetail(removedNotice: true)
@@ -2333,6 +2333,7 @@ final class AppState: ObservableObject {
         }
         let snapshotStartSeq = liveFeedState.markSnapshotStart()
         let previousCursor = liveFeedState.highestCursor
+        let capturedSyncEpochGeneration = liveFeedState.syncEpochGeneration
         let bearerToken = passkeySession?.sessionToken
         do {
             let snapshot = try await gateClient.fetchPendingEventsSnapshot(
@@ -2350,6 +2351,7 @@ final class AppState: ObservableObject {
                 syncEpoch: snapshot.syncEpoch,
                 syncSeq: snapshot.syncSeq,
                 oldestRetainedSeq: snapshot.oldestRetainedSeq,
+                expectedSyncEpochGeneration: capturedSyncEpochGeneration,
                 snapshot: snapshot.events,
                 snapshotStartSeq: snapshotStartSeq,
                 previousCursor: previousCursor,

@@ -476,7 +476,11 @@ final class EventFeedSocket {
         sendSyncMessage(message, on: handle)
     }
 
-    private func sendSyncMessage(_ message: ClientSyncMessage, on handle: EventFeedWebSocketHandle) {
+    private func sendSyncMessage(
+        _ message: ClientSyncMessage,
+        on handle: EventFeedWebSocketHandle,
+        onFailure: ((Error) -> Void)? = nil
+    ) {
         guard let data = try? encoder.encode(message),
               let text = String(data: data, encoding: .utf8) else {
             return
@@ -484,6 +488,7 @@ final class EventFeedSocket {
         handle.send(.string(text)) { error in
             if let error {
                 Self.logger.warning("WS sync send failed: \(error.localizedDescription, privacy: .public)")
+                onFailure?(error)
             }
         }
     }
@@ -492,6 +497,15 @@ final class EventFeedSocket {
     /// (`Snapshot` or `Event` applied) so future isolated gaps start from the first backoff step.
     func recordSyncProgress() {
         lock.lock()
+        consecutiveSyncResyncs = 0
+        lock.unlock()
+    }
+
+    /// Confirms an authoritative `Snapshot` was applied, clearing both forced-snapshot intent
+    /// (B11-F2 / B5-F1) and consecutive sync resync backoff.
+    func confirmSnapshotReceived() {
+        lock.lock()
+        _forceSnapshotNextOpen = false
         consecutiveSyncResyncs = 0
         lock.unlock()
     }
@@ -673,7 +687,6 @@ final class EventFeedSocket {
         let handle = activeHandle
         let sendHello = useSyncProtocol
         let forceSnapshot = _forceSnapshotNextOpen
-        _forceSnapshotNextOpen = false
         schedulePingLocked(generation: generation)
         lock.unlock()
 
@@ -682,7 +695,14 @@ final class EventFeedSocket {
             let hello: ClientSyncMessage = forceSnapshot
                 ? .hello(epoch: nil, lastSeenSeq: 0)
                 : helloProvider()
-            sendSyncMessage(hello, on: handle)
+            // Keep forced-snapshot intent armed until an authoritative Snapshot commits
+            // via confirmSnapshotReceived() (B11-F2 / B5-F1), and defensively re-arm on send error.
+            sendSyncMessage(hello, on: handle) { [weak self] _ in
+                guard let self, forceSnapshot else { return }
+                self.lock.lock()
+                self._forceSnapshotNextOpen = true
+                self.lock.unlock()
+            }
         }
         // In sync protocol mode, Hello handles catch-up/resync; never trigger legacy REST refresh (B10-F1, B5-F3).
         if shouldResync && !sendHello {
