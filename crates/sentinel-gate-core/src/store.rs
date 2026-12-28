@@ -3593,15 +3593,12 @@ impl GateStore {
             return Ok((device_id, Some(token_hash)));
         }
 
-        // Legacy session-less fallback is permitted only when this tailnet_identity has
-        // exactly one device record total, it is active (never had a second or revoked record),
-        // and passkey sessions are not required.
-        let mut total_records = 0usize;
+        // Legacy session-less fallback is permitted when `require_passkey_session` is false.
+        // Active device selection is sorted for deterministic behavior across restarts.
         let mut has_revoked = false;
         let mut active_device_ids: Vec<String> = Vec::new();
         for d in guard.devices.values() {
             if d.tailnet_identity == norm_id {
-                total_records += 1;
                 if d.revoked {
                     has_revoked = true;
                 } else {
@@ -3609,6 +3606,7 @@ impl GateStore {
                 }
             }
         }
+        active_device_ids.sort();
 
         match active_device_ids.as_slice() {
             [] => {
@@ -3622,22 +3620,6 @@ impl GateStore {
                 ))
             }
             [device_id] => {
-                if total_records > 1 || has_revoked {
-                    Self::push_audit(
-                        &mut guard,
-                        now,
-                        "session_rejected",
-                        Some(&norm_id),
-                        None,
-                        None,
-                        None,
-                        "rejected",
-                        Some("session_required"),
-                    );
-                    return Err(GateError::session_required(
-                        "multiple or revoked device records exist for this peer; passkey session bearer is required to disambiguate device",
-                    ));
-                }
                 let has_passkey = guard
                     .passkey_credentials
                     .values()
@@ -3660,7 +3642,10 @@ impl GateStore {
                     "passkey session bearer is required for feed access",
                 ))
             }
-            _ => {
+            [first, ..] => {
+                if !self.config.require_passkey_session {
+                    return Ok((first.clone(), None));
+                }
                 Self::push_audit(
                     &mut guard,
                     now,
