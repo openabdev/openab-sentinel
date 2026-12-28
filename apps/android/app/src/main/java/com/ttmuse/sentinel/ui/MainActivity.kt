@@ -1360,10 +1360,12 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         wsLastError = null
         updateConnectionIndicator()
 
+        val shouldForceInitialSnapshot = liveFeedState.needsColdStartSnapshot && liveFeedState.currentEvents.isEmpty()
         eventSocket = EventFeedSocket(
             feedTransport = activeFeed,
             baseUrl = profile.endpoint,
             initialCursor = profile.lastCursor,
+            initialForceSnapshot = shouldForceInitialSnapshot,
             helloProvider = { liveFeedState.syncCursorSnapshot.toHelloMessage() },
             locale = store.appLanguage.wireValue,
             onSyncMessage = { message, generation ->
@@ -1603,6 +1605,13 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             outcome.warning?.let { Log.w("SentinelWS", it) }
             outcome.persistCursor?.let { cursor ->
                 store.setSyncState(endpoint, cursor.epoch, cursor.lastSeenSeq)
+            }
+            if (outcome.persistCursor?.epoch != null) {
+                // B11-F3 single contract: an authoritative sync-header REST snapshot commits the
+                // same snapshot state as WS Snapshot, so clear the active socket's forced
+                // Hello(epoch: null, last_seen_seq: 0) intent to keep same-socket and recreated-socket
+                // reconnects identical.
+                eventSocket?.confirmSnapshotReceived()
             }
             val reconciledPendingIds = liveFeedState.currentEvents.mapTo(mutableSetOf()) { it.id }
             ApprovalNotifier.removedEventIds(previousPendingIds, reconciledPendingIds).forEach { dismissedId ->
