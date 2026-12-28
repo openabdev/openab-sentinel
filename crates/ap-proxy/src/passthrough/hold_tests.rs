@@ -381,6 +381,55 @@ async fn serve(
             ))
             .unwrap());
     }
+    if parts.method == hyper::Method::GET
+        && parts.uri.path() == "/repos/enrich-unverified/enrich-repo/pulls/7"
+    {
+        static UNVERIFIED_HITS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let hit = UNVERIFIED_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if hit == 0 {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(
+                    r#"{"title":"Pinned Unverified PR","user":{"login":"pahud"},"head":{"sha":"3333333333333333333333333333333333333333"},"changed_files":1,"additions":2,"deletions":0,"body":"Test"}"#,
+                ))
+                .unwrap());
+        }
+        return Ok(hyper::Response::builder()
+            .status(503)
+            .header("content-type", "application/json")
+            .body(full(r#"{"message":"upstream unavailable"}"#))
+            .unwrap());
+    }
+    if parts.method == hyper::Method::GET
+        && parts
+            .uri
+            .path()
+            .starts_with("/repos/enrich-unverified/enrich-repo/commits/")
+        && parts.uri.path().ends_with("/status")
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(r#"{"state":"success","total_count":1}"#))
+            .unwrap());
+    }
+    if parts.method == hyper::Method::GET
+        && parts
+            .uri
+            .path()
+            .starts_with("/repos/enrich-unverified/enrich-repo/commits/")
+        && parts.uri.path().ends_with("/check-runs")
+    {
+        return Ok(hyper::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(full(
+                r#"{"total_count":1,"check_runs":[{"status":"completed","conclusion":"success"}]}"#,
+            ))
+            .unwrap());
+    }
     if parts.method == hyper::Method::GET && parts.uri.path() == "/user" {
         return Ok(hyper::Response::builder()
             .status(200)
@@ -4950,6 +4999,105 @@ decision = "hold"
         assert_eq!(merge_body["sha"], caller_sha);
         assert_eq!(merge_body["merge_method"], "squash");
         assert_eq!(merge_body["commit_title"], "Merge PR #7");
+    }
+
+    #[tokio::test]
+    async fn github_merge_pinned_head_sha_revalidation_failure_fails_closed_409() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let proxy_tok = "ghp_proxy_pinned_unverified";
+        let mock = Mock::start().await;
+        let dir = Scratch::new("gh_merge_pinned_unverified");
+        let tok_path = dir.path().join("github-readonly-token");
+        std::fs::write(&tok_path, format!("{proxy_tok}\n")).unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let port = mock.up.addr.port();
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+enrichment_token_file = "{}"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT"]
+path_patterns = ["/repos/*/*/pulls/*/merge"]
+decision = "hold"
+"#,
+            tok_path.display()
+        );
+        let opts = Opts {
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let f = Ht::with("gh_merge_pinned_unverified", &mock.up, opts).await;
+
+        let req = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/enrich-unverified/enrich-repo/pulls/7/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"commit_title":"Merge pinned PR #7"}"#))
+            .unwrap();
+        let handle = f.spawn(req);
+
+        until("held merge entry visible", || f.app.hold.pending_len() == 1).await;
+        let id = f
+            .app
+            .hold
+            .list()
+            .into_iter()
+            .next()
+            .expect("expected pending hold entry")
+            .id;
+
+        until("github_card pinned with head_sha", || {
+            f.app
+                .hold
+                .view(&id)
+                .and_then(|v| v.content)
+                .and_then(|c| c.github_card)
+                .is_some_and(|card| {
+                    card.enrichment_status == "resolved"
+                        && card.head_sha.as_deref()
+                            == Some("3333333333333333333333333333333333333333")
+                })
+        })
+        .await;
+
+        // Revalidation GET now returns 503 -> fetch_current_head_sha returns None -> must fail closed 409!
+        let _ = f.app.hold.approve(&id, "alice").await;
+
+        let (parts, body) = handle.await.unwrap().unwrap();
+        assert_eq!(parts.status.as_u16(), 409);
+        let resp_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(resp_json["error"], "head_sha_mismatch");
+
+        until("head_sha_unverified audit record", || {
+            audit_records(&f).iter().any(|r| {
+                r["request_id"] == id
+                    && r["transition"] == "head_sha_mismatch"
+                    && r["code"] == "head_sha_unverified"
+                    && r["status"] == 409
+            })
+        })
+        .await;
+
+        let recorded = mock.recorded();
+        assert!(
+            !recorded.iter().any(|r| r.method == "PUT"),
+            "pinned merge whose live head SHA cannot be revalidated must never send PUT: {recorded:?}"
+        );
     }
 
     #[tokio::test]

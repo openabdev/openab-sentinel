@@ -1111,19 +1111,21 @@ async fn forward_approved(f: Forward<'_>) -> Result<Response<Body>, ConnAbort> {
     Ok(response)
 }
 
-/// Enforce TOCTOU head SHA pinning for approved GitHub merge requests when enrichment is active.
+/// Enforce TOCTOU head SHA pinning for approved GitHub merge requests when the card is pinned.
 ///
-/// When no `enrichment_token_file` is configured, no `head_sha` was pinned on the card, or the
-/// live PR head SHA cannot be fetched upstream, merge requests pass through unchanged (preserving
-/// any caller-supplied `sha` / `expectedHeadOid`).
-///
-/// When the held card was enriched with a `head_sha` and the live PR head SHA is fetched:
-/// 1. Reject with `head_sha_mismatch` if the live PR head SHA moved (`sha1 -> sha2`).
-/// 2. For REST merge requests, reject any caller-supplied `sha` that disagrees with `pinned_sha`
-///    and inject `"sha": pinned_sha` into the forwarded JSON body (clearing `content-length` so
-///    reqwest recomputes it).
-/// 3. For GraphQL merge requests, reject any caller-supplied `expectedHeadOid` that disagrees
-///    with `pinned_sha` and bind `expectedHeadOid = pinned_sha` via variables form.
+/// The boundary is strictly whether `card.head_sha` was pinned:
+/// - When `route.enrichment_token_file` is `None` or `card.head_sha` is `None`/empty (never
+///   pinned), merge requests pass through unchanged (preserving any caller-supplied `sha` /
+///   `expectedHeadOid`).
+/// - When `card.head_sha` IS pinned (`Some(pinned_sha)`):
+///   1. Revalidate the live PR head SHA upstream using only the route's proxy-owned read-only
+///      credential; fail closed with `head_sha_unverified` if revalidation fails, or
+///      `head_sha_mismatch` if the live PR head SHA moved (`sha1 -> sha2`).
+///   2. For REST merge requests, reject any caller-supplied `sha` that disagrees with `pinned_sha`
+///      and inject `"sha": pinned_sha` into the forwarded JSON body (clearing `content-length` so
+///      reqwest recomputes it).
+///   3. For GraphQL merge requests, reject any caller-supplied `expectedHeadOid` that disagrees
+///      with `pinned_sha` and bind `expectedHeadOid = pinned_sha` via variables form.
 pub(super) async fn enforce_merge_head_sha(
     app: &PtApp,
     route: &Route,
@@ -1144,10 +1146,9 @@ pub(super) async fn enforce_merge_head_sha(
         return Ok(bytes);
     };
 
-    let Some(current_sha) = super::github_enrich::fetch_current_head_sha(app, route, card).await
-    else {
-        return Ok(bytes);
-    };
+    let current_sha = super::github_enrich::fetch_current_head_sha(app, route, card)
+        .await
+        .ok_or("head_sha_unverified")?;
     if current_sha != pinned_sha {
         return Err("head_sha_mismatch");
     }
@@ -1188,7 +1189,7 @@ pub(super) async fn enforce_merge_head_sha(
 
 fn refuse_head_sha_mismatch(app: &PtApp, trail: &Trail) -> Response<Body> {
     let mut resp = Response::new(Body::from(
-        r#"{"error":"head_sha_mismatch","message":"PR head SHA changed or could not be verified since approval card was rendered"}"#,
+        r#"{"error":"head_sha_mismatch","message":"Pinned PR head SHA changed or could not be revalidated since approval card was rendered"}"#,
     ));
     *resp.status_mut() = http::StatusCode::CONFLICT;
     resp.headers_mut().insert(
