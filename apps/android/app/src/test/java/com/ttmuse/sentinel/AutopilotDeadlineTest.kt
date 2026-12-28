@@ -85,6 +85,7 @@ class AutopilotDeadlineTest {
             if (it.exists()) it else File("apps/android/app/src/main/assets/placeholder-card.html")
         }
         val html = htmlFile.readText()
+        assertTrue(html.contains("<span class=\"autopilot-badge\">Autopilot "))
         assertTrue(html.contains("後自動放行 · 按拒絕可取消"))
         assertTrue(html.contains("autopilotRemainingSeconds"))
         assertTrue(html.contains("data-autopilot-countdown"))
