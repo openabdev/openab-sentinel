@@ -1734,4 +1734,172 @@ final class WebSocketParityTests: XCTestCase {
 
         socket.disconnect()
     }
+
+    // MARK: - WS ?since= pending-cursor fix (#420 / #391 / #394 / #395)
+
+    func testEffectiveWsSinceCursorClampsBelowPendingEvents() {
+        // Exact #420 sequence: REST catch-up fetches pending card 42 and advances lastCursor to 42.
+        XCTAssertEqual(
+            AppState.effectiveWsSinceCursor(
+                lastCursor: 42,
+                pendingEvents: [makeEvent(id: "evt-42", cursor: 42, status: .pending)]
+            ),
+            41
+        )
+
+        // Multiple pending cards -> clamp below the lowest positive pending cursor.
+        XCTAssertEqual(
+            AppState.effectiveWsSinceCursor(
+                lastCursor: 60,
+                pendingEvents: [
+                    makeEvent(id: "evt-52", cursor: 52, status: .pending),
+                    makeEvent(id: "evt-45", cursor: 45, status: .pending),
+                    makeEvent(id: "evt-60", cursor: 60, status: .pending),
+                ]
+            ),
+            44
+        )
+
+        // Boundary: minPendingCursor == 1 -> since == 0.
+        XCTAssertEqual(
+            AppState.effectiveWsSinceCursor(
+                lastCursor: 1,
+                pendingEvents: [makeEvent(id: "evt-1", cursor: 1, status: .pending)]
+            ),
+            0
+        )
+
+        // Empty pending -> preserve lastCursor unchanged (#395 AC3).
+        XCTAssertEqual(
+            AppState.effectiveWsSinceCursor(lastCursor: 99, pendingEvents: []),
+            99
+        )
+
+        // Non-pending or zero-cursor entries do not pull since backward.
+        XCTAssertEqual(
+            AppState.effectiveWsSinceCursor(
+                lastCursor: 99,
+                pendingEvents: [
+                    makeEvent(id: "evt-10", cursor: 10, status: .approved),
+                    makeEvent(id: "evt-11", cursor: 11, status: .expired),
+                    makeEvent(id: "evt-zero", cursor: 0, status: .pending),
+                ]
+            ),
+            99
+        )
+
+        // If lastCursor is already below minPendingCursor - 1, keep lastCursor.
+        XCTAssertEqual(
+            AppState.effectiveWsSinceCursor(
+                lastCursor: 10,
+                pendingEvents: [makeEvent(id: "evt-42", cursor: 42, status: .pending)]
+            ),
+            10
+        )
+
+        // Negative lastCursor clamps to 0.
+        XCTAssertEqual(
+            AppState.effectiveWsSinceCursor(lastCursor: -5, pendingEvents: []),
+            0
+        )
+    }
+
+    @MainActor
+    func testConnectEventFeedAfterRestCatchUpSendsCursorBelowPendingCard() async {
+        let suiteName = "sentinel.ws.since.pending.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set(ConnectionMode.websocket.rawValue, forKey: "sentinel.connection_mode")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let passkeyStore = InMemoryPasskeySessionStore()
+        passkeyStore.storedCredentialId = "cred-01"
+        passkeyStore.storedSession = PasskeySession(
+            sessionToken: "sess_bearer_420",
+            expiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)),
+            ttlSecs: 3600,
+            deviceId: "dev-test-01",
+            rpId: "gate.example.com"
+        )
+
+        let transport = FakeFeedTransport()
+        let stubGate = StubGateClient()
+        stubGate.pendingEvents = [makeEvent(id: "evt-42", cursor: 42, status: .pending)]
+
+        let appState = AppState(
+            passkeySessionStore: passkeyStore,
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: stubGate,
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+
+        // Step 1: Initial REST catch-up fetches pending card 42 and advances highestCursor to 42.
+        await appState.refreshPendingEvents()
+        XCTAssertEqual(appState.events.map(\.id), ["evt-42"])
+
+        // Step 2: Connecting EventFeedSocket must send ?since=41 (not 42).
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+        let components = URLComponents(url: transport.opened[0].request.url!, resolvingAgainstBaseURL: false)
+        let sinceValue = components?.queryItems?.first(where: { $0.name == "since" })?.value
+        XCTAssertEqual(sinceValue, "41")
+        XCTAssertEqual(appState.eventSocket?.lastCursor, 41)
+
+        // Step 3: Live terminal transition clears card 42 and un-clamps WS cursor to 43.
+        appState.mergeLiveEvents(
+            [makeEvent(id: "evt-42", cursor: 43, status: .approved)],
+            endpoint: sampleEndpoint,
+            epoch: appState.liveFeedState.activeEpoch
+        )
+        XCTAssertTrue(appState.events.isEmpty)
+        XCTAssertEqual(appState.eventSocket?.lastCursor, 43)
+
+        appState.disconnectEventFeed()
+    }
+
+    func testOfflineReconnectSnapshotEmptyClearsStalePendingCard() {
+        let feed = LiveFeedState()
+        let endpoint = "https://gate.example.com"
+        feed.reset(endpoint: endpoint, epoch: 1, initialCursor: 0)
+
+        // Device holds pending card 42 before going offline.
+        feed.mergeEventsIfActive(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            incoming: [makeEvent(id: "evt-42", cursor: 42, status: .pending)]
+        )
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-42"])
+
+        // On reconnect, REST catch-up snapshot returns [] (resolved while offline).
+        let startSeq = feed.markSnapshotStart()
+        var resetCursor: Int64?
+        let accepted = feed.reconcileSnapshotIfActive(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: [],
+            snapshotStartSeq: startSeq,
+            previousCursor: feed.highestCursor,
+            latestCursor: 43,
+            onCursorReset: { resetCursor = $0 }
+        )
+        XCTAssertTrue(accepted)
+        XCTAssertTrue(feed.currentEvents.isEmpty, "Stale pending card must be cleared by empty reconnect snapshot")
+        XCTAssertEqual(resetCursor, 43)
+
+        // Late non-pending transition for card 42 must not resurrect it.
+        feed.mergeEventsIfActive(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            incoming: [makeEvent(id: "evt-42", cursor: 44, status: .approved)]
+        )
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+    }
 }
