@@ -5630,6 +5630,98 @@ decision = "hold"
     }
 
     #[tokio::test]
+    async fn percent_encoded_zh_tw_sentinel_reason_round_trip() {
+        let mock = Mock::start().await;
+        let port = mock.up.addr.port();
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/repos/*/*/issues"]
+decision = "hold"
+"#
+        );
+
+        let opts = Opts {
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f = Ht::with("zh_tw_reason_round_trip", &mock.up, opts).await;
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: true,
+            require_passkey_session: false,
+        });
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+            .expect("attach GateStore");
+        apns.set_publish_identity(Some("alice@example.ts.net".to_string()));
+
+        // Exact output of deploy/agy/gh-gate encode_sentinel_reason() for:
+        // "修復 CI 逾時：支援 UTF-8 繁體中文（100% 通過）"
+        let encoded_reason = "%E4%BF%AE%E5%BE%A9 CI %E9%80%BE%E6%99%82%EF%BC%9A%E6%94%AF%E6%8F%B4 UTF-8 %E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87%EF%BC%88100%25 %E9%80%9A%E9%81%8E%EF%BC%89";
+        let expected_reason = "修復 CI 逾時：支援 UTF-8 繁體中文（100% 通過）";
+
+        let req = f
+            .builder(&f.key, "POST", "/github/repos/zh-org/zh-repo/issues")
+            .header("content-type", "application/json")
+            .header("x-sentinel-reason", encoded_reason)
+            .body(Body::from(r#"{"title":"UTF-8 reason e2e"}"#))
+            .unwrap();
+
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let accepted: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let id = accepted["request_id"].as_str().unwrap().to_string();
+
+        let now = time::OffsetDateTime::now_utc();
+        let ev = store.get_event(&id, now).expect("held GateEvent stored");
+        assert_eq!(ev.reason, expected_reason);
+
+        // Approve and verify x-sentinel-reason is stripped before forwarding upstream.
+        assert_eq!(
+            f.app.hold.approve(&id, "alice").await,
+            ApproveResult::Success
+        );
+        until("completed audit record", || {
+            audit_records(&f)
+                .iter()
+                .any(|r| r["request_id"] == id && r["transition"] == "completed")
+        })
+        .await;
+
+        let recorded = mock.recorded();
+        let issue_post = recorded
+            .iter()
+            .find(|r| r.method == "POST" && r.uri == "/repos/zh-org/zh-repo/issues")
+            .expect("forwarded issue POST");
+        assert!(
+            issue_post
+                .headers
+                .iter()
+                .all(|(k, _)| !k.eq_ignore_ascii_case("x-sentinel-reason")),
+            "x-sentinel-reason must be stripped before forwarding upstream"
+        );
+    }
+
+    #[tokio::test]
     async fn patch_and_post_hold_cards_both_populate_github_login() {
         use std::os::unix::fs::PermissionsExt;
 
