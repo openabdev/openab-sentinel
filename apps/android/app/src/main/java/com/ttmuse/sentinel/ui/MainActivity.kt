@@ -77,7 +77,7 @@ import com.ttmuse.sentinel.model.SignedDecisionRequest
 import com.ttmuse.sentinel.model.ThemeID
 import com.ttmuse.sentinel.net.EventFeedSocket
 import com.ttmuse.sentinel.net.ServerSyncMessage
-import com.ttmuse.sentinel.store.SyncApplyResult
+import com.ttmuse.sentinel.store.SyncTransitionOutcome
 import com.ttmuse.sentinel.net.GateHttpException
 import com.ttmuse.sentinel.net.NetworkRecoveryGate
 import com.ttmuse.sentinel.net.NetworkRecoveryMonitor
@@ -339,14 +339,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         if (store.demoModeEnabled) return
         val profile = store.getActiveProfile() ?: return
         if (!profile.isPaired) return
-        // B5-F1: When sync protocol is active, do not issue a parallel REST reconcile write
-        // that can race against WS sync state; let the sync socket reconnect with Hello.
+        // If WS is disconnected, kick reconnect promptly while also issuing a converged REST
+        // snapshot routed through LiveFeedState.applyRestSnapshot (monotonic (epoch, seq)).
         val socket = eventSocket
-        if (socket != null) {
-            if (!wsConnected) {
-                socket.resetReconnectBudgetAndReconnect()
-            }
-            return
+        if (socket != null && !wsConnected) {
+            socket.resetReconnectBudgetAndReconnect()
         }
         val sessionEpoch = liveFeedState.currentEpoch
         val snapshotStartSeq = liveFeedState.markSnapshotStart()
@@ -369,6 +366,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                         snapshotStartSeq = snapshotStartSeq,
                         latestCursor = snap.latestCursor,
                         instanceId = snap.instanceId,
+                        syncEpoch = snap.syncEpoch,
+                        syncSeq = snap.syncSeq,
                         isWakeupResync = true
                     )
                 }
@@ -1358,25 +1357,16 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             feedTransport = activeFeed,
             baseUrl = profile.endpoint,
             initialCursor = profile.lastCursor,
-            initialSyncEpoch = profile.syncEpoch,
-            initialLastSeenSeq = profile.lastSeenSeq,
+            helloProvider = { liveFeedState.syncCursorSnapshot.toHelloMessage() },
             locale = store.appLanguage.wireValue,
-            autoAck = false,
-            onSyncSnapshot = { snapshot ->
-                runOnUiThread { applySyncSnapshot(snapshot, profile.endpoint, sessionEpoch) }
-            },
-            onSyncEvent = { envelope ->
-                runOnUiThread { applySyncEvent(envelope, profile.endpoint, sessionEpoch) }
-            },
-            onReplayComplete = { replay ->
-                runOnUiThread { applyReplayComplete(replay, profile.endpoint, sessionEpoch) }
+            onSyncMessage = { message, generation ->
+                runOnUiThread { handleSyncMessage(message, generation, profile.endpoint, sessionEpoch) }
             },
             onEvent = { evt ->
                 runOnUiThread { mergeEvents(listOf(evt), profile.endpoint, sessionEpoch) }
             },
             onResyncRequested = { _ ->
-                // B5-F1: Force an authoritative sync protocol Snapshot instead of legacy REST reconcile.
-                eventSocket?.forceSyncSnapshotReconnect()
+                eventSocket?.requestResync(forceSnapshot = true)
             },
             onStateChange = { connected ->
                 runOnUiThread {
@@ -1461,8 +1451,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         ).also { it.connect() }
     }
 
-    private fun applySyncSnapshot(
-        snapshot: ServerSyncMessage.Snapshot,
+    private fun handleSyncMessage(
+        message: ServerSyncMessage,
+        generation: Long,
         endpoint: String,
         sessionEpoch: Long
     ) {
@@ -1470,102 +1461,55 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         if (store.demoModeEnabled || activeProfile?.endpoint != endpoint) {
             return
         }
-        val previousPendingIds = liveFeedState.currentEvents.mapTo(mutableSetOf()) { it.id }
-        val accepted = liveFeedState.applySyncSnapshot(
-            endpoint = endpoint,
-            epoch = sessionEpoch,
-            isDemoMode = store.demoModeEnabled,
-            snapshotEpoch = snapshot.epoch,
-            snapshotSeq = snapshot.snapshotSeq,
-            pending = snapshot.pending,
-            onSyncStateChanged = { syncEpoch, lastSeenSeq ->
-                store.setSyncState(endpoint, syncEpoch, lastSeenSeq)
-            }
-        )
-        if (accepted) {
-            eventSocket?.sendAck(snapshot.snapshotSeq)
-            val reconciledPendingIds = liveFeedState.currentEvents.mapTo(mutableSetOf()) { it.id }
-            ApprovalNotifier.removedEventIds(previousPendingIds, reconciledPendingIds).forEach { dismissedId ->
-                ApprovalNotifier.cancelNotification(this, dismissedId)
-            }
-            ApprovalNotifier.reconcileActiveNotifications(this, reconciledPendingIds)
-            initialCatchUpFailed = false
-            newCardTracker.seedFromSnapshot(snapshot.pending)
-            pushStateToWebView()
-            ensureExpiryTicker()
-        }
-    }
-
-    private fun applySyncEvent(
-        envelope: ServerSyncMessage.Event,
-        endpoint: String,
-        sessionEpoch: Long
-    ) {
-        val activeEndpoint = store.getActiveProfile()?.endpoint
-        if (store.demoModeEnabled || activeEndpoint != endpoint) {
-            return
+        val previousPendingIds = if (message is ServerSyncMessage.Snapshot) {
+            liveFeedState.currentEvents.mapTo(mutableSetOf()) { it.id }
+        } else {
+            emptySet()
         }
         when (
-            val result = liveFeedState.applySyncEvent(
+            val outcome = liveFeedState.applySyncMessage(
                 endpoint = endpoint,
                 epoch = sessionEpoch,
                 isDemoMode = store.demoModeEnabled,
-                eventEpoch = envelope.epoch,
-                seq = envelope.seq,
-                eventId = envelope.eventId,
-                kind = envelope.kind,
-                payload = envelope.payload,
-                onSyncStateChanged = { syncEpoch, lastSeenSeq ->
-                    store.setSyncState(endpoint, syncEpoch, lastSeenSeq)
-                }
+                message = message
             )
         ) {
-            is SyncApplyResult.Applied -> {
-                eventSocket?.sendAck(envelope.seq)
-                if (envelope.payload.status != EventStatus.PENDING || envelope.payload.isExpired()) {
-                    ApprovalNotifier.cancelNotification(this, envelope.eventId)
+            is SyncTransitionOutcome.Applied -> {
+                outcome.warning?.let { Log.w("SentinelWS", it) }
+                // Persist-before-Ack: commit cursor to ProfileStore before acknowledging to server.
+                outcome.persistCursor?.let { cursor ->
+                    store.setSyncState(endpoint, cursor.epoch, cursor.lastSeenSeq)
                 }
-                val newPending = newCardTracker.onLiveEvents(listOf(envelope.payload))
-                if (newPending.isNotEmpty() && AppVisibility.isInForeground) {
-                    NewCardHaptics.pulseNewCard(this)
+                outcome.ackSeq?.let { seq ->
+                    eventSocket?.sendAck(seq, expectedGeneration = generation)
                 }
-                pushStateToWebView()
-                ensureExpiryTicker()
+                if (outcome.deckReplaced && message is ServerSyncMessage.Snapshot) {
+                    val reconciledPendingIds = liveFeedState.currentEvents.mapTo(mutableSetOf()) { it.id }
+                    ApprovalNotifier.removedEventIds(previousPendingIds, reconciledPendingIds).forEach { dismissedId ->
+                        ApprovalNotifier.cancelNotification(this, dismissedId)
+                    }
+                    ApprovalNotifier.reconcileActiveNotifications(this, reconciledPendingIds)
+                    initialCatchUpFailed = false
+                    newCardTracker.seedFromSnapshot(message.pending)
+                    pushStateToWebView()
+                    ensureExpiryTicker()
+                } else if (message is ServerSyncMessage.Event) {
+                    if (message.payload.status != EventStatus.PENDING || message.payload.isExpired()) {
+                        ApprovalNotifier.cancelNotification(this, message.eventId)
+                    }
+                    val newPending = newCardTracker.onLiveEvents(listOf(message.payload))
+                    if (newPending.isNotEmpty() && AppVisibility.isInForeground) {
+                        NewCardHaptics.pulseNewCard(this)
+                    }
+                    pushStateToWebView()
+                    ensureExpiryTicker()
+                }
             }
-            is SyncApplyResult.Duplicate, is SyncApplyResult.Inactive -> Unit
-            is SyncApplyResult.EpochMismatch -> {
-                Log.w("SentinelWS", "Sync epoch mismatch in LiveFeedState; forcing snapshot resync")
-                eventSocket?.forceSyncSnapshotReconnect()
+            is SyncTransitionOutcome.RequestResync -> {
+                Log.w("SentinelWS", outcome.reason)
+                eventSocket?.requestResync(forceSnapshot = outcome.forceSnapshot)
             }
-            is SyncApplyResult.Gap -> {
-                Log.w("SentinelWS", "Sync seq gap in LiveFeedState (expected=${result.expectedSeq}, got=${result.receivedSeq}); forcing snapshot resync")
-                eventSocket?.forceSyncSnapshotReconnect()
-            }
-        }
-    }
-
-    private fun applyReplayComplete(
-        replay: ServerSyncMessage.ReplayComplete,
-        endpoint: String,
-        sessionEpoch: Long
-    ) {
-        val activeEndpoint = store.getActiveProfile()?.endpoint
-        if (store.demoModeEnabled || activeEndpoint != endpoint) {
-            return
-        }
-        val applied = liveFeedState.applyReplayComplete(
-            endpoint = endpoint,
-            epoch = sessionEpoch,
-            isDemoMode = store.demoModeEnabled,
-            eventEpoch = replay.epoch,
-            latestSeq = replay.latestSeq,
-            onSyncStateChanged = { syncEpoch, lastSeenSeq ->
-                store.setSyncState(endpoint, syncEpoch, lastSeenSeq)
-            }
-        )
-        if (!applied) {
-            Log.w("SentinelWS", "ReplayComplete rejected in LiveFeedState (epoch=${replay.epoch}, latestSeq=${replay.latestSeq}); forcing snapshot resync")
-            eventSocket?.forceSyncSnapshotReconnect()
+            is SyncTransitionOutcome.Ignored, is SyncTransitionOutcome.Inactive -> Unit
         }
     }
 
@@ -1605,18 +1549,22 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         snapshotStartSeq: Long,
         latestCursor: Long? = null,
         instanceId: String? = null,
+        syncEpoch: String? = null,
+        syncSeq: Long? = null,
         isWakeupResync: Boolean = false
     ) {
         val activeProfile = store.getActiveProfile()
-        if (store.demoModeEnabled || activeProfile?.endpoint != endpoint || liveFeedState.isSyncActive) {
+        if (store.demoModeEnabled || activeProfile?.endpoint != endpoint) {
             return
         }
         val previousPendingIds = liveFeedState.currentEvents.mapTo(mutableSetOf()) { it.id }
-        val accepted = liveFeedState.reconcileSnapshotIfActive(
+        val outcome = liveFeedState.applyRestSnapshot(
             endpoint = endpoint,
             epoch = sessionEpoch,
             isDemoMode = store.demoModeEnabled,
-            snapshot = snapshot,
+            syncEpoch = syncEpoch,
+            syncSeq = syncSeq,
+            pending = snapshot,
             snapshotStartSeq = snapshotStartSeq,
             previousCursor = activeProfile.lastCursor,
             latestCursor = latestCursor,
@@ -1629,7 +1577,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 eventSocket?.setCursor(resetCursor)
             }
         )
-        if (accepted) {
+        if (outcome is SyncTransitionOutcome.Applied) {
+            outcome.warning?.let { Log.w("SentinelWS", it) }
+            outcome.persistCursor?.let { cursor ->
+                store.setSyncState(endpoint, cursor.epoch, cursor.lastSeenSeq)
+            }
             val reconciledPendingIds = liveFeedState.currentEvents.mapTo(mutableSetOf()) { it.id }
             ApprovalNotifier.removedEventIds(previousPendingIds, reconciledPendingIds).forEach { dismissedId ->
                 ApprovalNotifier.cancelNotification(this, dismissedId)

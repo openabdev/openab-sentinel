@@ -3,6 +3,7 @@ package com.ttmuse.sentinel
 import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
+import com.ttmuse.sentinel.net.ClientSyncMessage
 import com.ttmuse.sentinel.net.EventFeedSocket
 import com.ttmuse.sentinel.net.EventFeedTransport
 import com.ttmuse.sentinel.net.NetworkRecoveryGate
@@ -792,8 +793,7 @@ class EventFeedSocketTest {
             feedTransport = transport,
             baseUrl = "https://gate.example.com",
             initialCursor = 42L,
-            initialSyncEpoch = "epoch-alpha",
-            initialLastSeenSeq = 17L,
+            helloProvider = { ClientSyncMessage.Hello(epoch = "epoch-alpha", lastSeenSeq = 17L) },
             onEvent = {},
             onResyncRequested = { resyncCursors.add(it) },
             reconnectDelayMillis = { 0L },
