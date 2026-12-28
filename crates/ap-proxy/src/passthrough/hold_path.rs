@@ -61,6 +61,8 @@ pub(super) struct Request<'a> {
     pub token_admitted: bool,
     /// Global `[autopilot]` config from the policy snapshot that held this request.
     pub autopilot: ap_core::config::Autopilot,
+    /// Layer 2 `[tier_overrides]` table from the exact policy snapshot that held this request.
+    pub tier_overrides: ap_core::config::TierOverrides,
     /// Matched hold grant metadata (or `None` on unmatched fail-closed holds).
     pub matched_hold_grant: Option<ap_core::policy::MatchedHoldGrant>,
 }
@@ -688,6 +690,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
         drain,
         token_admitted,
         autopilot,
+        tier_overrides,
         matched_hold_grant,
     } = r;
 
@@ -737,14 +740,17 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
     }
     let query = parts.uri.query().map(str::to_string);
-    // Compute the card's displayed risk tier via the same classifier that governs Autopilot
-    // so the approval card never shows a lower tier than the governing decision (#358).
-    let risk = crate::autopilot::classify_autopilot_risk_for_caller(
-        identity,
+    // Compute the card's displayed risk tier via the 3-layer Override Preference pipeline
+    // (#460) using the exact snapshot that admitted this hold. The structured
+    // `TierDecisionRec` is emitted immediately after admission so it carries the exact
+    // `request_id` (`held.id`) shared with `HoldRec` and `AutopilotDecisionRec`.
+    let tier_decision = crate::autopilot::classify_tier_decision(
+        &tier_overrides,
         parts.method.as_str(),
         rel,
         Some(&bytes),
     );
+    let risk = tier_decision.final_tier;
     let req = Arc::new(HeldRequest {
         method: parts.method.as_str().to_string(),
         route: route.name.clone(),
@@ -794,6 +800,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
             identity,
             autopilot,
             matched_hold_grant,
+            tier_decision,
         })
         .await);
     }
@@ -813,6 +820,14 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
         Admission::Refused(code) => return Ok(refuse(&app, &trail, code)),
         Admission::Held(h) => h,
     };
+    app.audit.write_tier_decision(&tier_decision.to_audit_rec(
+        &held.id,
+        identity,
+        &route.name,
+        parts.method.as_str(),
+        rel,
+        generation,
+    ));
     let autopilot_deadline_at = maybe_spawn_autopilot(
         &app,
         &held.id,

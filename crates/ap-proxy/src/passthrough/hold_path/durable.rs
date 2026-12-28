@@ -121,12 +121,13 @@ fn claim_policy_ok(
     ) else {
         return false;
     };
-    let risk = crate::autopilot::classify_autopilot_risk_for_caller(
-        identity,
+    let risk = crate::autopilot::classify_tier_decision(
+        live.snap.tier_overrides(),
         &req.method,
         &req.path,
         Some(&req.body),
-    );
+    )
+    .final_tier;
     crate::autopilot::evaluate_autopilot(risk, max_tier, g.allows_green, g.allows_orange)
         == crate::autopilot::AutopilotOutcome::AutoApprove
 }
@@ -634,10 +635,13 @@ pending_window_secs = 10
     }
 
     #[tokio::test]
-    async fn durable_claim_refuses_non_agy_daily_action_under_green() {
+    async fn durable_claim_refuses_unclassified_action_under_green() {
+        // Under #460, the #377 per-caller `agy` predicate is superseded by the 3-layer Override
+        // Preference pipeline, while unclassified writes (`other = "red"`) fail closed in durable
+        // claim under a `green` grant.
         for async_mode in [false, true] {
             let (app, sink, fs, _policy_path, _dir, req, guard) =
-                setup_for_caller("agent-a", "/repos/org/repo/issues", async_mode).await;
+                setup_for_caller("agent-a", "/repos/org/repo/releases", async_mode).await;
             let res = claim(
                 &app,
                 &sink,
@@ -651,7 +655,7 @@ pending_window_secs = 10
                 Err(Refusal::Policy {
                     after_persist: false
                 }),
-                "async_mode={async_mode}: non-agy daily issue create must be refused in durable claim under green"
+                "async_mode={async_mode}: unclassified release write must be refused in durable claim under green"
             );
             assert!(
                 !fs.records().iter().any(|r| {

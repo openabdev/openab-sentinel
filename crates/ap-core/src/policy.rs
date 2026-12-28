@@ -5,7 +5,7 @@
 
 use crate::config::{
     Autopilot, AutopilotGrantTier, AutopilotMaxTier, BodyOp, BodyPredicate, BodyValue, Config,
-    Decision, Grant, Route,
+    Decision, Grant, Route, TierOverrides,
 };
 use crate::error::Code;
 use graphql_parser::query::{parse_query, Definition, OperationDefinition, Selection};
@@ -249,6 +249,7 @@ pub struct Snapshot {
     /// Display-only channel labels. They take no part in routing, grants or approval.
     channel_labels: BTreeMap<String, String>,
     autopilot: Autopilot,
+    tier_overrides: TierOverrides,
 }
 
 impl Snapshot {
@@ -280,6 +281,7 @@ impl Snapshot {
             grant_ids,
             channel_labels,
             autopilot: cfg.autopilot.clone(),
+            tier_overrides: cfg.tier_overrides.clone(),
         }
     }
 
@@ -301,6 +303,11 @@ impl Snapshot {
     /// Convenience accessor for the global Autopilot maximum tier.
     pub fn autopilot_max_tier(&self) -> AutopilotMaxTier {
         self.autopilot.max_tier
+    }
+
+    /// The Layer 2 `[tier_overrides]` table in this policy snapshot (`#460`).
+    pub fn tier_overrides(&self) -> &TierOverrides {
+        &self.tier_overrides
     }
 
     /// Return a cloned snapshot with `autopilot.max_tier` overridden in memory.

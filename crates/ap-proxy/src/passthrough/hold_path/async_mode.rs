@@ -26,6 +26,7 @@ pub(super) struct Request<'a> {
     pub identity: &'a str,
     pub autopilot: ap_core::config::Autopilot,
     pub matched_hold_grant: Option<ap_core::policy::MatchedHoldGrant>,
+    pub tier_decision: crate::autopilot::TierDecision,
 }
 
 struct Drive {
@@ -62,6 +63,7 @@ pub(super) async fn run(r: Request<'_>) -> Response<Body> {
         identity,
         autopilot,
         matched_hold_grant,
+        tier_decision,
     } = r;
 
     // The `held` record is written first, under the table lock. A failed write refuses before any
@@ -96,6 +98,14 @@ pub(super) async fn run(r: Request<'_>) -> Response<Body> {
         Admission::Refused(code) => return refuse(&app, &trail, code),
         Admission::Held(h) => h,
     };
+    app.audit.write_tier_decision(&tier_decision.to_audit_rec(
+        &held.id,
+        identity,
+        &route.name,
+        &req.method,
+        &req.path,
+        req.generation,
+    ));
     let autopilot_deadline_at = maybe_spawn_autopilot(
         &app,
         &held.id,

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use ap_core::audit::{
-    AuditRec, AutopilotDecisionRec, AutopilotModeChangeRec, HoldRec, WouldHoldRec,
+    AuditRec, AutopilotDecisionRec, AutopilotModeChangeRec, HoldRec, TierDecisionRec, WouldHoldRec,
 };
 
 /// Standard output, locked for each write.
@@ -90,6 +90,11 @@ impl AuditSink {
 
     /// Write a dry-run would-hold event.
     pub fn write_would_hold(&self, rec: &WouldHoldRec) {
+        self.write_line(&rec.to_json_line());
+    }
+
+    /// Write a structured 3-layer tier-decision audit record (`#460`).
+    pub fn write_tier_decision(&self, rec: &TierDecisionRec) {
         self.write_line(&rec.to_json_line());
     }
 
