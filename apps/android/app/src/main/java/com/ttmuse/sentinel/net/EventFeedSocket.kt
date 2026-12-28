@@ -60,6 +60,7 @@ class EventFeedSocket(
     private val onProtocolWarning: (warning: String) -> Unit = {},
     private val reconnectDelayMillis: (attempt: Int) -> Long = ::defaultReconnectDelayMillis,
     private val maxReconnectAttempts: Int = DEFAULT_MAX_RECONNECT_ATTEMPTS,
+    private val maxSyncResyncAttempts: Int = DEFAULT_MAX_SYNC_RESYNC_ATTEMPTS,
     private val lowFrequencyRetryDelayMillis: Long = DEFAULT_LOW_FREQUENCY_RETRY_DELAY_MILLIS,
     private val onReconnectExhausted: () -> Unit = {},
     private val onAuthFailure: () -> Unit = {},
@@ -68,6 +69,7 @@ class EventFeedSocket(
 ) {
     companion object {
         const val DEFAULT_MAX_RECONNECT_ATTEMPTS = 5
+        const val DEFAULT_MAX_SYNC_RESYNC_ATTEMPTS = 5
         const val DEFAULT_LOW_FREQUENCY_RETRY_DELAY_MILLIS = 45_000L
 
         /**
@@ -123,7 +125,19 @@ class EventFeedSocket(
 
     val currentGeneration: Long
         get() = synchronized(lock) { socketGeneration }
+
+    val syncResyncAttempts: Int
+        get() = synchronized(lock) { consecutiveSyncResyncs }
+
+    /**
+     * Returns `true` iff the socket is active (not stopped) and [generation] matches the
+     * currently active socket generation (B11-F3 ingress fence).
+     */
+    fun isCurrentGeneration(generation: Long): Boolean =
+        synchronized(lock) { !stopped && socketGeneration == generation }
+
     private var reconnectAttempt = 0
+    private var consecutiveSyncResyncs = 0
     private var exhaustedNotified = false
     private var authFailed = false
     private var reconnectFuture: ScheduledFuture<*>? = null
@@ -133,6 +147,7 @@ class EventFeedSocket(
             stopped = false
             authFailed = false
             reconnectAttempt = 0
+            consecutiveSyncResyncs = 0
             exhaustedNotified = false
             reconnectFuture?.cancel(false)
             reconnectFuture = null
@@ -149,6 +164,7 @@ class EventFeedSocket(
         synchronized(lock) {
             if (stopped || authFailed) return
             reconnectAttempt = 0
+            consecutiveSyncResyncs = 0
             exhaustedNotified = false
             reconnectFuture?.cancel(false)
             reconnectFuture = null
@@ -157,28 +173,91 @@ class EventFeedSocket(
     }
 
     /**
-     * Reconnects immediately for resync when [expectedGeneration] matches the active socket
-     * generation (B5-F1). Stale callbacks from superseded generations are ignored without tearing
-     * down the healthy socket or arming [forceSnapshotNextOpen].
+     * Confirms an authoritative `Snapshot` was committed on `LiveFeedState` for [expectedGeneration],
+     * clearing both forced-snapshot intent (B11-F2) and consecutive sync resync backoff (B11-F1).
+     */
+    fun confirmSnapshotReceived(expectedGeneration: Long): Boolean {
+        synchronized(lock) {
+            if (stopped || expectedGeneration != socketGeneration) return false
+            forceSnapshotNextOpen = false
+            if (pendingForcedSnapshotGen == expectedGeneration) {
+                pendingForcedSnapshotGen = null
+            }
+            consecutiveSyncResyncs = 0
+            exhaustedNotified = false
+            return true
+        }
+    }
+
+    /**
+     * Records authoritative sync progress (`Event` or `ReplayComplete` committed on `LiveFeedState`)
+     * for [expectedGeneration], resetting the consecutive sync resync backoff counter (B11-F1).
+     */
+    fun recordSyncProgress(expectedGeneration: Long): Boolean {
+        synchronized(lock) {
+            if (stopped || expectedGeneration != socketGeneration) return false
+            consecutiveSyncResyncs = 0
+            exhaustedNotified = false
+            return true
+        }
+    }
+
+    /**
+     * Schedules a reconnect for resync with exponential backoff and a consecutive-failure circuit
+     * breaker (B11-F1, aligned with iOS `#453`) when [expectedGeneration] matches the active socket
+     * generation (B5-F1) — never a 0ms infinite reconnect loop. Stale callbacks from superseded
+     * generations are ignored without tearing down the healthy socket or arming [forceSnapshotNextOpen].
      *
      * When [forceSnapshot] is `true`, arms a transport flag so the next open sends
      * `Hello(epoch = null, last_seen_seq = 0)` without mutating `LiveFeedState` early (state
-     * updates only when the authoritative `Snapshot` commits).
+     * updates only when the authoritative `Snapshot` commits and calls [confirmSnapshotReceived]).
      */
     fun requestResync(forceSnapshot: Boolean = true, expectedGeneration: Long): Boolean {
+        var notifyExhausted = false
+        val previous: WebSocket?
         synchronized(lock) {
             if (expectedGeneration != socketGeneration) return false
-            if (forceSnapshot) {
+            if (forceSnapshot || pendingForcedSnapshotGen == expectedGeneration) {
                 forceSnapshotNextOpen = true
             }
+            pendingForcedSnapshotGen = null
             if (stopped || authFailed) return false
-            reconnectAttempt = 0
-            exhaustedNotified = false
             reconnectFuture?.cancel(false)
             reconnectFuture = null
-            openSocketLocked()
-            return true
+            previous = socket
+            socket = null
+            socketGeneration += 1L
+            val nextGen = socketGeneration
+
+            val attempt = consecutiveSyncResyncs
+            consecutiveSyncResyncs += 1
+            val limit = maxSyncResyncAttempts.coerceAtLeast(0)
+            val delayMs = if (attempt >= limit) {
+                if (!exhaustedNotified) {
+                    exhaustedNotified = true
+                    notifyExhausted = true
+                }
+                lowFrequencyRetryDelayMillis.coerceAtLeast(0L)
+            } else {
+                reconnectDelayMillis(attempt).coerceAtLeast(0L)
+            }
+            reconnectFuture = scheduler.schedule(
+                {
+                    synchronized(lock) {
+                        if (!stopped && !authFailed && nextGen == socketGeneration) {
+                            openSocketLocked()
+                        }
+                    }
+                },
+                delayMs,
+                TimeUnit.MILLISECONDS
+            )
         }
+        previous?.cancel()
+        if (notifyExhausted) {
+            onReconnectExhausted()
+        }
+        return true
     }
 
     /**
@@ -244,6 +323,7 @@ class EventFeedSocket(
             socketGeneration += 1L
             forceSnapshotNextOpen = false
             pendingForcedSnapshotGen = null
+            consecutiveSyncResyncs = 0
             exhaustedNotified = false
             reconnectFuture?.cancel(false)
             reconnectFuture = null
@@ -274,7 +354,9 @@ class EventFeedSocket(
                 synchronized(lock) {
                     if (stopped || gen != socketGeneration) return
                     reconnectAttempt = 0
-                    exhaustedNotified = false
+                    if (consecutiveSyncResyncs == 0) {
+                        exhaustedNotified = false
+                    }
                     reconnectFuture?.cancel(false)
                     reconnectFuture = null
                     usedForcedSnapshot = forceSnapshotNextOpen
@@ -316,13 +398,8 @@ class EventFeedSocket(
                     val obj = JSONObject(text)
                     if (ServerSyncMessage.isSyncFrame(obj)) {
                         val decoded = ServerSyncMessage.fromJson(obj)
-                        if (decoded is ServerSyncMessage.Snapshot) {
-                            synchronized(lock) {
-                                if (pendingForcedSnapshotGen == gen) {
-                                    pendingForcedSnapshotGen = null
-                                }
-                            }
-                        }
+                        // B11-F2: Do NOT clear pendingForcedSnapshotGen on WS decode; clear only
+                        // via confirmSnapshotReceived(gen) after authoritative LiveFeedState commit.
                         onSyncMessage(decoded, gen)
                         return
                     }

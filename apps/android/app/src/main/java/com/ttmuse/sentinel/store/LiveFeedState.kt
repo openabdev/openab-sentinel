@@ -157,9 +157,11 @@ class LiveFeedState {
     private var lastSeenSeq: Long = 0L
     private var syncCaughtUp: Boolean = false
     private val retiredEpochs = mutableSetOf<String>()
+    private var _syncEpochGeneration: Long = 0L
     private val publishedCursor = AtomicReference(SyncCursorSnapshot())
 
     val currentEpoch: Long get() = activeEpoch
+    val syncEpochGeneration: Long get() = _syncEpochGeneration
     val currentEvents: List<GateEvent> get() = events.toList()
     val retainedExpiredEvents: List<GateEvent> get() = retainedExpired.map { it.event }
     val displayEvents: List<GateEvent> get() = events + retainedExpired.map { it.event }
@@ -243,6 +245,7 @@ class LiveFeedState {
         lastSeenSeq = initialLastSeenSeq.coerceAtLeast(0L)
         syncCaughtUp = false
         retiredEpochs.clear()
+        _syncEpochGeneration += 1L
         publishCursorSnapshot()
         return activeEpoch
     }
@@ -315,6 +318,7 @@ class LiveFeedState {
         syncEpoch: String?,
         syncSeq: Long?,
         pending: List<GateEvent>,
+        expectedSyncEpochGeneration: Long? = null,
         snapshotStartSeq: Long = liveSeq,
         previousCursor: Long = highestCursor,
         latestCursor: Long? = null,
@@ -335,6 +339,7 @@ class LiveFeedState {
                 pending = pending,
                 isRestSnapshot = true,
                 shouldAck = false,
+                expectedSyncEpochGeneration = expectedSyncEpochGeneration,
                 nowEpochMs = nowEpochMs
             )
         }
@@ -365,6 +370,7 @@ class LiveFeedState {
         pending: List<GateEvent>,
         isRestSnapshot: Boolean,
         shouldAck: Boolean,
+        expectedSyncEpochGeneration: Long? = null,
         nowEpochMs: Long
     ): SyncTransitionOutcome {
         val snapshotEpoch = snapshotEpochRaw.trim()
@@ -375,10 +381,20 @@ class LiveFeedState {
             )
         }
         val normalizedSnapshotSeq = snapshotSeqRaw.coerceAtLeast(0L)
-        // B11-F1 twin parity (#453): reject delayed REST snapshots from already-retired epochs
-        // while keeping authoritative WS snapshots able to recover after a server rollback/restore.
-        if (isRestSnapshot && snapshotEpoch in retiredEpochs) {
-            return SyncTransitionOutcome.Ignored
+        // B11-F4 + B4 twin parity (#453): reject delayed REST snapshots from already-retired epochs
+        // OR carrying an epoch transition raced against a newer committed epoch (e.g. A -> C via WS
+        // while delayed REST carrying unseen epoch B arrives), while keeping authoritative WS
+        // snapshots able to recover after a server rollback/restore.
+        if (isRestSnapshot) {
+            if (snapshotEpoch in retiredEpochs) {
+                return SyncTransitionOutcome.Ignored
+            }
+            if (syncEpoch != null && syncEpoch != snapshotEpoch &&
+                expectedSyncEpochGeneration != null &&
+                expectedSyncEpochGeneration != _syncEpochGeneration
+            ) {
+                return SyncTransitionOutcome.Ignored
+            }
         }
         if (syncEpoch == snapshotEpoch) {
             if (isRestSnapshot) {
@@ -394,13 +410,17 @@ class LiveFeedState {
                 )
             }
         }
-        if (syncEpoch != null && syncEpoch != snapshotEpoch) {
-            retiredEpochs.add(syncEpoch!!)
-            retiredEpochs.remove(snapshotEpoch)
+        val previousSyncEpoch = syncEpoch
+        if (previousSyncEpoch != null && previousSyncEpoch != snapshotEpoch) {
+            retiredEpochs.add(previousSyncEpoch)
             // B4-F2: Three-way epoch-change cleanup aligned with iOS (#453).
             decidedIds.clear()
             expiredEventIds.clear()
             retainedExpired.clear()
+        }
+        retiredEpochs.remove(snapshotEpoch)
+        if (previousSyncEpoch != snapshotEpoch) {
+            _syncEpochGeneration += 1L
         }
         val warning = if (pending.any { it.status == EventStatus.UNKNOWN }) {
             "Sync snapshot contained event(s) with unknown status; dropped fail-closed"

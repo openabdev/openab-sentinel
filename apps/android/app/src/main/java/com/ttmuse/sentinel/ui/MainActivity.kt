@@ -348,6 +348,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         }
         val sessionEpoch = liveFeedState.currentEpoch
         val snapshotStartSeq = liveFeedState.markSnapshotStart()
+        val capturedSyncEpochGeneration = liveFeedState.syncEpochGeneration
         val refreshGeneration = ++restRefreshGeneration
         resyncJob?.cancel()
         resyncJob = scope.launch(Dispatchers.IO) {
@@ -371,6 +372,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                         instanceId = snap.instanceId,
                         syncEpoch = snap.syncEpoch,
                         syncSeq = snap.syncSeq,
+                        expectedSyncEpochGeneration = capturedSyncEpochGeneration,
                         isWakeupResync = true
                     )
                 }
@@ -1467,6 +1469,12 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         if (store.demoModeEnabled || activeProfile?.endpoint != endpoint) {
             return
         }
+        // B11-F3: Fence WS ingress by active socket generation BEFORE mutating LiveFeedState so
+        // queued frames from a superseded generation cannot overwrite newer state or bypass checks.
+        val socket = eventSocket
+        if (socket == null || !socket.isCurrentGeneration(generation)) {
+            return
+        }
         val previousPendingIds = if (message is ServerSyncMessage.Snapshot) {
             liveFeedState.currentEvents.mapTo(mutableSetOf()) { it.id }
         } else {
@@ -1487,9 +1495,12 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     store.setSyncState(endpoint, cursor.epoch, cursor.lastSeenSeq)
                 }
                 outcome.ackSeq?.let { seq ->
-                    eventSocket?.sendAck(seq, expectedGeneration = generation)
+                    socket.sendAck(seq, expectedGeneration = generation)
                 }
                 if (outcome.deckReplaced && message is ServerSyncMessage.Snapshot) {
+                    // B11-F2 + B11-F1: Clear forced-snapshot intent and sync resync backoff ONLY
+                    // after authoritative Main-thread LiveFeedState commit.
+                    socket.confirmSnapshotReceived(expectedGeneration = generation)
                     val reconciledPendingIds = liveFeedState.currentEvents.mapTo(mutableSetOf()) { it.id }
                     ApprovalNotifier.removedEventIds(previousPendingIds, reconciledPendingIds).forEach { dismissedId ->
                         ApprovalNotifier.cancelNotification(this, dismissedId)
@@ -1500,6 +1511,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     pushStateToWebView()
                     ensureExpiryTicker()
                 } else if (message is ServerSyncMessage.Event) {
+                    socket.recordSyncProgress(expectedGeneration = generation)
                     if (message.payload.status != EventStatus.PENDING || message.payload.isExpired()) {
                         ApprovalNotifier.cancelNotification(this, message.eventId)
                     }
@@ -1509,6 +1521,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     }
                     pushStateToWebView()
                     ensureExpiryTicker()
+                } else {
+                    socket.recordSyncProgress(expectedGeneration = generation)
                 }
             }
             is SyncTransitionOutcome.RequestResync -> {
@@ -1557,6 +1571,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         instanceId: String? = null,
         syncEpoch: String? = null,
         syncSeq: Long? = null,
+        expectedSyncEpochGeneration: Long? = null,
         isWakeupResync: Boolean = false
     ) {
         val activeProfile = store.getActiveProfile()
@@ -1571,6 +1586,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             syncEpoch = syncEpoch,
             syncSeq = syncSeq,
             pending = snapshot,
+            expectedSyncEpochGeneration = expectedSyncEpochGeneration,
             snapshotStartSeq = snapshotStartSeq,
             previousCursor = activeProfile.lastCursor,
             latestCursor = latestCursor,
