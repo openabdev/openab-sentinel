@@ -186,6 +186,20 @@ struct SyncResyncDiagnostic: Equatable {
     let count: Int
 }
 
+/// Immutable, thread-safe snapshot of `LiveFeedState`'s committed sync cursor (`#441`).
+/// Published synchronously on every committed state transition so `EventFeedSocket` can build
+/// `Hello` frames from any thread without holding a mutable shadow cursor or hopping to Main.
+struct SyncCursorSnapshot: Equatable, Sendable {
+    let epoch: String?
+    let lastSeenSeq: UInt64
+
+    static let initial = SyncCursorSnapshot(epoch: nil, lastSeenSeq: 0)
+
+    var helloMessage: ClientSyncMessage {
+        .hello(epoch: epoch, lastSeenSeq: epoch != nil ? lastSeenSeq : 0)
+    }
+}
+
 /// Result of applying a `ServerSyncMessage` to `LiveFeedState` (`#422`).
 enum SyncApplyResult: Equatable {
     case snapshotApplied(epoch: String, snapshotSeq: UInt64)
@@ -193,5 +207,13 @@ enum SyncApplyResult: Equatable {
     case duplicateIgnored(seq: UInt64)
     case replayComplete(epoch: String, latestSeq: UInt64)
     case resyncRequired(reason: SyncResyncReason, forceSnapshot: Bool)
+    case ignoredInactive
+}
+
+/// Result of converging a REST `GET /api/v1/events` snapshot through `LiveFeedState` (`#441`).
+enum RestSnapshotApplyResult: Equatable {
+    case applied(syncEpoch: String?, lastSeenSeq: UInt64?)
+    case staleIgnored(currentEpoch: String, currentSeq: UInt64, receivedSeq: UInt64)
+    case ignoredHeaderlessWhileSynced(currentEpoch: String, currentSeq: UInt64)
     case ignoredInactive
 }

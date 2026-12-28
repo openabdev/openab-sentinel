@@ -169,6 +169,7 @@ final class EventFeedSocket {
     private let onEvent: (GateEvent) -> Void
     private let onEventWithGeneration: ((_ event: GateEvent, _ generation: UInt64) -> Void)?
     private let onSyncMessage: ((_ message: ServerSyncMessage, _ generation: UInt64) -> Void)?
+    private let helloProvider: () -> ClientSyncMessage
     private let onResyncRequested: (_ lastCursor: Int64) -> Void
     private let onStateChange: (_ connected: Bool) -> Void
     private let onTransportError: (_ error: Error) -> Void
@@ -194,8 +195,6 @@ final class EventFeedSocket {
 
     private let lock = NSRecursiveLock()
     private var _lastCursor: Int64
-    private var _syncEpoch: String?
-    private var _lastSeenSeq: UInt64
     private var _forceSnapshotNextOpen = false
     private var _bearerToken: String?
     private let locale: String?
@@ -212,18 +211,6 @@ final class EventFeedSocket {
         lock.lock()
         defer { lock.unlock() }
         return _lastCursor
-    }
-
-    var syncEpoch: String? {
-        lock.lock()
-        defer { lock.unlock() }
-        return _syncEpoch
-    }
-
-    var lastSeenSeq: UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
-        return _lastSeenSeq
     }
 
     var isSyncProtocolEnabled: Bool {
@@ -248,8 +235,7 @@ final class EventFeedSocket {
         bearerToken: String? = nil,
         initialCursor: Int64 = 0,
         useSyncProtocol: Bool = false,
-        initialSyncEpoch: String? = nil,
-        initialLastSeenSeq: UInt64 = 0,
+        helloProvider: @escaping () -> ClientSyncMessage = { .hello(epoch: nil, lastSeenSeq: 0) },
         locale: String? = nil,
         pingInterval: TimeInterval = SentinelTransport.webSocketPingInterval,
         onEvent: @escaping (GateEvent) -> Void,
@@ -278,9 +264,7 @@ final class EventFeedSocket {
         let trimmedLocale = locale?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.locale = (trimmedLocale?.isEmpty == false) ? trimmedLocale : nil
         self._lastCursor = max(0, initialCursor)
-        let trimmedEpoch = initialSyncEpoch?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self._syncEpoch = (trimmedEpoch?.isEmpty == false) ? trimmedEpoch : nil
-        self._lastSeenSeq = (self._syncEpoch != nil) ? initialLastSeenSeq : 0
+        self.helloProvider = helloProvider
         self.pingInterval = pingInterval
         self.onEvent = onEvent
         self.onEventWithGeneration = onEventWithGeneration
@@ -481,16 +465,6 @@ final class EventFeedSocket {
         lock.unlock()
     }
 
-    /// Updates the persisted sync cursor used for subsequent `Hello` handshakes (`#422`).
-    func updateSyncCursor(epoch: String?, lastSeenSeq: UInt64) {
-        let trimmed = epoch?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
-        lock.lock()
-        _syncEpoch = normalized
-        _lastSeenSeq = (normalized != nil) ? lastSeenSeq : 0
-        lock.unlock()
-    }
-
     /// Sends a `ClientSyncMessage` (`Hello` or `Ack`) on the active socket if connected (`#422`).
     func sendSyncMessage(_ message: ClientSyncMessage) {
         lock.lock()
@@ -533,8 +507,6 @@ final class EventFeedSocket {
             return
         }
         if forceSnapshot {
-            _syncEpoch = nil
-            _lastSeenSeq = 0
             _forceSnapshotNextOpen = true
         }
         pingWorkItem?.cancel()
@@ -583,8 +555,6 @@ final class EventFeedSocket {
         lock.lock()
         _lastCursor = max(0, cursor)
         if useSyncProtocol {
-            _syncEpoch = nil
-            _lastSeenSeq = 0
             _forceSnapshotNextOpen = true
         }
         guard !stopped else {
@@ -702,15 +672,17 @@ final class EventFeedSocket {
         let cursor = _lastCursor
         let handle = activeHandle
         let sendHello = useSyncProtocol
-        let helloEpoch: String? = _forceSnapshotNextOpen ? nil : _syncEpoch
-        let helloSeq: UInt64 = _forceSnapshotNextOpen ? 0 : _lastSeenSeq
+        let forceSnapshot = _forceSnapshotNextOpen
         _forceSnapshotNextOpen = false
         schedulePingLocked(generation: generation)
         lock.unlock()
 
         onStateChange(true)
         if sendHello, let handle {
-            sendSyncMessage(.hello(epoch: helloEpoch, lastSeenSeq: helloSeq), on: handle)
+            let hello: ClientSyncMessage = forceSnapshot
+                ? .hello(epoch: nil, lastSeenSeq: 0)
+                : helloProvider()
+            sendSyncMessage(hello, on: handle)
         }
         // In sync protocol mode, Hello handles catch-up/resync; never trigger legacy REST refresh (B10-F1, B5-F3).
         if shouldResync && !sendHello {
