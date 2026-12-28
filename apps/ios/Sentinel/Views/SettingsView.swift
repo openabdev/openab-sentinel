@@ -380,11 +380,11 @@ struct SettingsView: View {
             Section(L10n.t("settings_section_identity", appState.appLanguage)) {
                 LabeledContent(L10n.t("settings_identity_device", appState.appLanguage)) {
                     Text(L10n.t(appState.identityStatus.deviceLayerTailnetConnected ? "settings_identity_paired" : "settings_identity_unpaired", appState.appLanguage))
-                        .foregroundStyle(appState.identityStatus.deviceLayerTailnetConnected ? .green : palette.textSecondary)
+                        .foregroundStyle(appState.identityStatus.deviceLayerTailnetConnected ? SentinelSemanticColors.riskTextColor(.none, isDark: isDark) : palette.textSecondary)
                 }
                 LabeledContent(L10n.t("settings_identity_key", appState.appLanguage)) {
                     Text(L10n.t(appState.identityStatus.deviceLayerEnrolledKey ? "settings_identity_enrolled" : "settings_identity_not_enrolled", appState.appLanguage))
-                        .foregroundStyle(appState.identityStatus.deviceLayerEnrolledKey ? .green : SentinelSemanticColors.warningText(isDark: isDark))
+                        .foregroundStyle(appState.identityStatus.deviceLayerEnrolledKey ? SentinelSemanticColors.riskTextColor(.none, isDark: isDark) : SentinelSemanticColors.warningText(isDark: isDark))
                 }
                 LabeledContent(L10n.t("settings_identity_passkey", appState.appLanguage)) {
                     Text(L10n.t(appState.identityStatus.ownerPresencePasskeyEnrolled ? "settings_identity_enrolled" : "settings_identity_followup", appState.appLanguage))
@@ -392,7 +392,7 @@ struct SettingsView: View {
                 }
                 LabeledContent(L10n.t("settings_identity_faceid", appState.appLanguage)) {
                     Text(L10n.t("settings_identity_faceid_real", appState.appLanguage))
-                        .foregroundStyle(.green)
+                        .foregroundStyle(SentinelSemanticColors.riskTextColor(.none, isDark: isDark))
                 }
                 LabeledContent(L10n.t("settings_identity_apns", appState.appLanguage)) {
                     Text(appState.apnsService.currentTokenHex ?? L10n.t("settings_identity_followup", appState.appLanguage))
@@ -434,7 +434,7 @@ struct SettingsView: View {
                             ? " · 記憶體覆寫，磁碟：\(status.diskMode.displayLabel)"
                             : ""
                         Text("\(status.mode.displayLabel) (gen \(status.policyGeneration)\(overrideNote))")
-                            .foregroundStyle(status.mode == .green ? .green : palette.textSecondary)
+                            .foregroundStyle(status.mode == .green ? SentinelSemanticColors.riskTextColor(.none, isDark: isDark) : palette.textSecondary)
                             .accessibilityIdentifier("autopilotModeText")
                     } else if appState.autopilotIsLoading {
                         ProgressView()
@@ -491,7 +491,7 @@ struct SettingsView: View {
                 if let err = appState.autopilotErrorMessage {
                     Text(err)
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(SentinelSemanticColors.statusErrorText(isDark: isDark))
                         .accessibilityIdentifier("autopilotErrorText")
                 }
 
@@ -504,7 +504,7 @@ struct SettingsView: View {
             Section(L10n.t("settings_section_status_notes", appState.appLanguage)) {
                 Text(L10n.t("settings_notes_real", appState.appLanguage))
                     .font(.caption)
-                    .foregroundStyle(.green)
+                    .foregroundStyle(SentinelSemanticColors.riskTextColor(.none, isDark: isDark))
                 Text(L10n.t("settings_notes_followup", appState.appLanguage))
                     .font(.caption)
                     .foregroundStyle(SentinelSemanticColors.warningText(isDark: isDark))
@@ -629,13 +629,13 @@ struct SettingsView: View {
         case .unpaired:
             return palette.textSecondary
         case .pairing:
-            return .yellow
+            return SentinelSemanticColors.warningText(isDark: isDark)
         case .paired:
-            return .green
+            return SentinelSemanticColors.riskTextColor(.none, isDark: isDark)
         case .pendingRevoke, .pendingLocalCleanup:
-            return .orange
+            return SentinelSemanticColors.warningText(isDark: isDark)
         case .failed:
-            return .red
+            return SentinelSemanticColors.statusErrorText(isDark: isDark)
         }
     }
 }
