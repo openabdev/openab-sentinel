@@ -5411,6 +5411,12 @@ decision = "hold"
         assert_eq!(ev.action, "合併 PR #42");
         assert_eq!(ev.target, "s4-org/s4-private");
         assert_eq!(ev.title, "S4 Private PR");
+        assert!(
+            !ev.title
+                .contains(crate::card_display::MERGE_UNPINNED_SHA_BADGE),
+            "pinned merge card must not display unpinned SHA badge: {}",
+            ev.title
+        );
         assert_eq!(ev.reason, "Fix retry backoff");
         assert_eq!(ev.visibility.as_deref(), Some("private"));
         assert_eq!(ev.github_login.as_deref(), Some("demo-actor-login"));
@@ -6440,5 +6446,407 @@ autopilot_tiers = ["green"]
                 .any(|l| l.contains("autopilot")),
             "muse-pilot held_id must never appear on an autopilot audit line: {audit_after_other}"
         );
+    }
+
+    #[tokio::test]
+    async fn merge_card_gate_event_shows_unpinned_sha_badge_only_for_unpinned_merges() {
+        let mock = Mock::start().await;
+        let port = mock.up.addr.port();
+        // No enrichment_token_file configured -> merge cards are unpinned passthrough.
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT", "POST"]
+path_patterns = ["/repos/*/*/pulls/*/merge", "/repos/*/*/issues/*/comments"]
+decision = "hold"
+"#
+        );
+        let opts = Opts {
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f = Ht::with("unpinned_merge_badge", &mock.up, opts).await;
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: true,
+            require_passkey_session: false,
+        });
+        let _apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+            .expect("attach GateStore");
+
+        // 1. Unpinned merge card (no_credential) -> GateEvent.title carries explicit badge
+        let merge_req = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/enrich-org/enrich-repo/pulls/7/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        let (p, b) = f.send(merge_req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let merge_id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let now = time::OffsetDateTime::now_utc();
+        let merge_ev = store.get_event(&merge_id, now).unwrap();
+        assert_eq!(merge_ev.action, "合併 PR #7");
+        assert_eq!(
+            merge_ev.title,
+            crate::card_display::MERGE_UNPINNED_SHA_BADGE
+        );
+
+        // 2. Non-merge card on the same route (no enrichment credential) -> NO unpinned badge
+        let comment_req = f
+            .builder(
+                &f.key,
+                "POST",
+                "/github/repos/enrich-org/enrich-repo/issues/7/comments",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"body":"hello"}"#))
+            .unwrap();
+        let (p2, b2) = f.send(comment_req).await.unwrap();
+        assert_eq!(p2.status.as_u16(), 202);
+        let comment_id = serde_json::from_slice::<serde_json::Value>(&b2).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let comment_ev = store.get_event(&comment_id, now).unwrap();
+        assert!(
+            !comment_ev
+                .title
+                .contains(crate::card_display::MERGE_UNPINNED_SHA_BADGE),
+            "non-merge card must not display unpinned SHA badge: {}",
+            comment_ev.title
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_removing_enrichment_token_file_clears_stale_token_and_agrees_with_enforcement()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tok_dir = Scratch::new("reload_rm_enrichment_tok");
+        let tok_path = tok_dir.path().join("enrichment.tok");
+        std::fs::write(&tok_path, "ghp_reload_test_token\n").unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mock = Mock::start().await;
+        let port = mock.up.addr.port();
+
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+enrichment_token_file = "{}"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT"]
+path_patterns = ["/repos/*/*/pulls/*/merge"]
+decision = "hold"
+"#,
+            tok_path.display()
+        );
+        let opts = Opts {
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f = Ht::with("reload_rm_enrichment", &mock.up, opts).await;
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: true,
+            require_passkey_session: false,
+        });
+        let _apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+            .expect("attach GateStore");
+
+        // Reload policy removing `enrichment_token_file` from the route.
+        let orig_policy = std::fs::read_to_string(&f.policy).unwrap();
+        let reloaded_policy: String = orig_policy
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("enrichment_token_file"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&f.policy, &reloaded_policy).unwrap();
+        f.app.reload_tick();
+
+        // Verify stale token is cleared and route has no enrichment credential.
+        let reloaded_route = f
+            .app
+            .policy
+            .current()
+            .unwrap()
+            .cfg
+            .routes
+            .iter()
+            .find(|r| r.name == "github")
+            .unwrap()
+            .clone();
+        assert!(reloaded_route.enrichment_token_file.is_none());
+        assert!(f.app.enrichment_token_for_route(&reloaded_route).is_none());
+
+        // Send a merge request after reload -> card must stay unpinned and display the badge.
+        let merge_req = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/enrich-org/enrich-repo/pulls/7/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        let (p, b) = f.send(merge_req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let merge_id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Give background enrichment task a chance to run (it must NOT use any stale token).
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let now = time::OffsetDateTime::now_utc();
+        let ev = store.get_event(&merge_id, now).unwrap();
+        assert_eq!(ev.title, crate::card_display::MERGE_UNPINNED_SHA_BADGE);
+
+        let view = f.app.hold.view(&merge_id).expect("pending hold view");
+        let card = view
+            .content
+            .expect("pending content")
+            .github_card
+            .expect("github card attached");
+        assert!(card.head_sha.is_none());
+        assert!(ap_core::github::merge_is_unpinned_passthrough(
+            &reloaded_route,
+            &card
+        ));
+
+        // Enforcement must agree: passthrough without injecting `sha`.
+        let mut headers = http::HeaderMap::new();
+        let body = bytes::Bytes::from_static(br#"{"merge_method":"squash"}"#);
+        let out = super::hold_path::enforce_merge_head_sha(
+            &f.app,
+            &reloaded_route,
+            Some(&card),
+            &mut headers,
+            body.clone(),
+        )
+        .await
+        .expect("unpinned passthrough must succeed");
+        assert_eq!(out, body);
+    }
+
+    #[tokio::test]
+    async fn whitespace_head_sha_treated_as_unpinned_by_both_badge_and_enforcement() {
+        let mock = Mock::start().await;
+        let f = Ht::new("ws_head_sha_shared_pred", &mock.up).await;
+
+        let route = ap_core::config::Route {
+            name: "github".to_string(),
+            host: "api.github.com".to_string(),
+            port: 443,
+            error_shape: ap_core::config::ErrorShape::default(),
+            surrogate_header: "authorization".to_string(),
+            credential_header: "authorization".to_string(),
+            credential_scheme: "Bearer".to_string(),
+            pass_headers: vec![],
+            mode: ap_core::config::RouteMode::Passthrough,
+            keep_auth_headers: vec![],
+            hold_mode: ap_core::config::HoldMode::Async,
+            async_hold_secs: 30,
+            dry_run: false,
+            enrichment_token_file: Some("/etc/ap/github-token".to_string()),
+        };
+        let mut card =
+            ap_core::github::classify_card_base("PUT", "/repos/org/demo/pulls/42/merge", None);
+        card.head_sha = Some("   \t ".to_string());
+        card.pr_title = Some("Whitespace SHA PR".to_string());
+
+        assert!(ap_core::github::merge_is_unpinned_passthrough(
+            &route, &card
+        ));
+        let title = crate::card_display::enriched_card_title(&route, &card).expect("title");
+        assert!(
+            title.contains(crate::card_display::MERGE_UNPINNED_SHA_BADGE),
+            "whitespace head_sha must display unpinned badge: {title}"
+        );
+
+        let mut headers = http::HeaderMap::new();
+        let body = bytes::Bytes::from_static(br#"{"merge_method":"squash"}"#);
+        let out = super::hold_path::enforce_merge_head_sha(
+            &f.app,
+            &route,
+            Some(&card),
+            &mut headers,
+            body.clone(),
+        )
+        .await
+        .expect("whitespace head_sha must pass through unpinned rather than failing closed");
+        assert_eq!(out, body);
+    }
+
+    #[tokio::test]
+    async fn pinned_display_metadata_update_never_leads_enforcement_card_storage() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tok_dir = Scratch::new("b11_f3_order");
+        let tok_path = tok_dir.path().join("enrichment.tok");
+        std::fs::write(&tok_path, "ghp_order_test_token\n").unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mock = Mock::start().await;
+        let port = mock.up.addr.port();
+        let pinned_sha = "abc123";
+
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+enrichment_token_file = "{}"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT"]
+path_patterns = ["/repos/*/*/pulls/*/merge"]
+decision = "hold"
+"#,
+            tok_path.display()
+        );
+        let opts = Opts {
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f = Ht::with("b11_f3_order_hold", &mock.up, opts).await;
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: true,
+            require_passkey_session: false,
+        });
+        let _apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+            .expect("attach GateStore");
+
+        // Subscribe BEFORE sending the request so we observe the display update on the exact
+        // broadcast tick it is published.
+        let mut rx = store.subscribe();
+
+        let merge_req = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/enrich-org/enrich-repo/pulls/7/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        let (p, b) = f.send(merge_req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let merge_id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let observed_pinned = loop {
+            let ev = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("timed out waiting for pinned display broadcast")
+                .expect("broadcast channel closed");
+            if ev.id == merge_id
+                && !ev
+                    .title
+                    .contains(crate::card_display::MERGE_UNPINNED_SHA_BADGE)
+            {
+                break ev;
+            }
+        };
+        assert_eq!(observed_pinned.title, "Ship Phase 2");
+
+        // IMMEDIATELY (no sleep/yield): the enforcement card in `app.hold` MUST already have
+        // `head_sha == Some(pinned_sha)` so an instant approval cannot bypass `#435` pinning.
+        let view = f.app.hold.view(&merge_id).expect("pending hold view");
+        let card = view
+            .content
+            .expect("pending content")
+            .github_card
+            .expect("enriched github card must be stored");
+        assert_eq!(card.head_sha.as_deref(), Some(pinned_sha));
+
+        // Prove enforcement immediately pins `sha` in the forwarded body using that card.
+        let route = f
+            .app
+            .policy
+            .current()
+            .unwrap()
+            .cfg
+            .routes
+            .iter()
+            .find(|r| r.name == "github")
+            .unwrap()
+            .clone();
+        let mut headers = http::HeaderMap::new();
+        let body = bytes::Bytes::from_static(br#"{"merge_method":"squash"}"#);
+        let pinned_bytes = super::hold_path::enforce_merge_head_sha(
+            &f.app,
+            &route,
+            Some(&card),
+            &mut headers,
+            body,
+        )
+        .await
+        .expect("pinned merge enforcement must succeed");
+        let parsed: serde_json::Value = serde_json::from_slice(&pinned_bytes).unwrap();
+        assert_eq!(parsed["sha"].as_str(), Some(pinned_sha));
     }
 }
