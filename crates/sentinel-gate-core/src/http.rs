@@ -1366,7 +1366,7 @@ async fn get_tier_overrides(
     peer: Option<Extension<PeerIdentity>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, GateError> {
-    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
     let bearer = extract_bearer_token(&headers);
     let now = OffsetDateTime::now_utc();
     let (_device_id, _session_hash) = store.check_peer_feed_access_with_session(

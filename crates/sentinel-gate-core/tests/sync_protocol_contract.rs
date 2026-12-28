@@ -682,7 +682,8 @@ async fn cold_start_issue_420_boundary_sequence_delivers_transition_n_plus_1() {
     enroll_device(&store, "pixel-10a", &key_b);
     let now = OffsetDateTime::now_utc();
 
-    let app = build_router(store.clone()).layer(Extension(PeerIdentity::new(ALICE, None)));
+    let app =
+        build_router(store.clone()).layer(Extension(PeerIdentity::new_verified_user(ALICE, None)));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -696,7 +697,8 @@ async fn cold_start_issue_420_boundary_sequence_delivers_transition_n_plus_1() {
     let seq_n = pub_ev.event.cursor;
 
     // 2. Device A (cold start) fetches pending via REST and observes epoch + seq N.
-    let app_rest = build_router(store.clone()).layer(Extension(PeerIdentity::new(ALICE, None)));
+    let app_rest =
+        build_router(store.clone()).layer(Extension(PeerIdentity::new_verified_user(ALICE, None)));
     let resp = app_rest
         .oneshot(
             Request::builder()
@@ -832,7 +834,8 @@ async fn rest_events_body_and_sync_headers_are_atomic_under_concurrent_writes() 
 
     let mut last_seen_sync_seq = 0u64;
     for _ in 0..80 {
-        let app = build_router(store.clone()).layer(Extension(PeerIdentity::new(ALICE, None)));
+        let app = build_router(store.clone())
+            .layer(Extension(PeerIdentity::new_verified_user(ALICE, None)));
         let resp = app
             .oneshot(
                 Request::builder()
@@ -951,7 +954,8 @@ async fn multi_identity_streams_are_strictly_contiguous_and_isolated() {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or(ALICE)
                 .to_string();
-            req.extensions_mut().insert(PeerIdentity::new(who, None));
+            req.extensions_mut()
+                .insert(PeerIdentity::new_verified_user(who, None));
             next.run(req).await
         },
     ));
@@ -1133,7 +1137,8 @@ async fn multi_identity_streams_are_strictly_contiguous_and_isolated() {
     );
 
     // Verify REST GET /api/v1/events and /api/v1/events/{id} isolation + headers.
-    let app_alice = build_router(store.clone()).layer(Extension(PeerIdentity::new(ALICE, None)));
+    let app_alice =
+        build_router(store.clone()).layer(Extension(PeerIdentity::new_verified_user(ALICE, None)));
     let resp_a = app_alice
         .oneshot(
             Request::builder()
@@ -1170,7 +1175,8 @@ async fn multi_identity_streams_are_strictly_contiguous_and_isolated() {
     assert_eq!(body_a[0].cursor, 2);
 
     // Bob cannot GET Alice's event a2 -> 404 event_not_found.
-    let app_bob = build_router(store.clone()).layer(Extension(PeerIdentity::new(BOB, None)));
+    let app_bob =
+        build_router(store.clone()).layer(Extension(PeerIdentity::new_verified_user(BOB, None)));
     let resp_cross = app_bob
         .oneshot(
             Request::builder()

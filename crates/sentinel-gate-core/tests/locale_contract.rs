@@ -177,7 +177,8 @@ async fn events_and_get_event_respect_locale_and_fallback_to_zh_hant() {
         .publish_event(sample_localized_event("evt-loc-1", now), now)
         .unwrap();
 
-    let app = build_router(store.clone()).layer(Extension(PeerIdentity::new(PEER_A, None)));
+    let app =
+        build_router(store.clone()).layer(Extension(PeerIdentity::new_verified_user(PEER_A, None)));
 
     // Omitted locale -> zh-Hant default
     let (status, val) = send_json(&app, "GET", "/api/v1/events", None).await;
@@ -226,7 +227,8 @@ async fn device_locale_update_requires_owner_auth_and_defaults_feed_when_query_o
         .unwrap();
 
     // Cross-peer overwrite attempt must be rejected with 403 device_identity_mismatch
-    let app_b = build_router(store.clone()).layer(Extension(PeerIdentity::new(PEER_B, None)));
+    let app_b =
+        build_router(store.clone()).layer(Extension(PeerIdentity::new_verified_user(PEER_B, None)));
     let (status, err) = send_json(
         &app_b,
         "PATCH",
@@ -239,7 +241,8 @@ async fn device_locale_update_requires_owner_auth_and_defaults_feed_when_query_o
     assert_eq!(store.device_locale(DEV_A), DisplayLocale::ZhHant);
 
     // Owner update succeeds
-    let app_a = build_router(store.clone()).layer(Extension(PeerIdentity::new(PEER_A, None)));
+    let app_a =
+        build_router(store.clone()).layer(Extension(PeerIdentity::new_verified_user(PEER_A, None)));
     let (status, profile) = send_json(
         &app_a,
         "PATCH",
@@ -282,7 +285,8 @@ async fn ws_broadcast_localizes_per_connection_simultaneously() {
     // Route both connections as PEER_A (per-connection ?locale overrides display rendering).
     let router = build_router(store.clone()).layer(axum::middleware::from_fn(
         |mut req: Request<Body>, next: axum::middleware::Next| async move {
-            req.extensions_mut().insert(PeerIdentity::new(PEER_A, None));
+            req.extensions_mut()
+                .insert(PeerIdentity::new_verified_user(PEER_A, None));
             next.run(req).await
         },
     ));

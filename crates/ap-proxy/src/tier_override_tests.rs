@@ -497,8 +497,10 @@ async fn tier_override_r2_end_to_end_ac1_ac2_ac3_ac4_and_integrity() {
         "tagged machine principal colliding with owner string must be rejected on PUT"
     );
 
-    let non_owner_peer =
-        PeerIdentity::new("attacker@example.com", Some("node-attacker-1".to_string()));
+    let non_owner_peer = PeerIdentity::new_verified_user(
+        "attacker@example.com",
+        Some("node-attacker-1".to_string()),
+    );
     let non_owner_pair = router
         .clone()
         .oneshot(
@@ -1069,7 +1071,8 @@ async fn durable_sink_fsync_fault_injection_and_broadcast_audit_recovery_on_repl
         &pub_b64,
         now,
     );
-    let owner_peer = PeerIdentity::new("owner@example.com", Some("node-1".to_string()));
+    let owner_peer =
+        PeerIdentity::new_verified_user("owner@example.com", Some("node-1".to_string()));
     let router = state.router();
 
     // Script EIO on sync_data in the real DurableSink backend!

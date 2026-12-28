@@ -50,7 +50,10 @@ fn make_store() -> GateStore {
 fn make_app(store: GateStore, peer: Option<&str>) -> Router {
     let mut router = build_router(store);
     if let Some(p) = peer {
-        router = router.layer(Extension(PeerIdentity::new(p, Some("node-1".to_string()))));
+        router = router.layer(Extension(PeerIdentity::new_verified_user(
+            p,
+            Some("node-1".to_string()),
+        )));
     }
     router
 }

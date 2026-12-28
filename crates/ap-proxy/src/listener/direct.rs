@@ -670,7 +670,10 @@ async fn handle_accepted_stream_with_permit(
                             )
                             .into_response());
                         }
-                        sentinel_gate_core::PeerIdentity::new(identity, peer.node_id.clone())
+                        sentinel_gate_core::PeerIdentity::new_machine(
+                            identity,
+                            peer.node_id.clone(),
+                        )
                     } else {
                         match sentinel_gate_core::verify_whois_enforce(
                             peer_ip,
@@ -3579,6 +3582,92 @@ paths = ["/api/"]
                     && l.contains("\"node_id\":\"nExampleNode123\"")
             }),
             "expected tag_node_matched allow audit with node_id, got:\n{lines}"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_bind_require_tag_nodes_machine_colliding_with_owner_rejected_on_owner_routes() {
+        // R4 regression test: a tagged machine allowed via `direct_bind.require_tag_nodes` whose
+        // `node_name` ("alice") collides with `GateConfig.owner_identities` MUST receive
+        // `PeerPrincipalKind::Machine` (via `PeerIdentity::new_machine`) and be rejected with
+        // `403 owner_authorization_required` on pairing, GET tier-overrides, and PUT tier-overrides.
+        let tag_nodes = r#"[[direct_bind.require_tag_nodes]]
+tag = "tag:agent-caller"
+node_id = "nAgentCollide1"
+"#;
+        let (mut app, _audit, _key, _scratch, _up) =
+            setup_app_with_tag_nodes(&[], &[], tag_nodes).await;
+        let store = sentinel_gate_core::GateStore::new(
+            sentinel_gate_core::GateConfig::new("sentinel.local", "Sentinel Gate")
+                .with_owner_identities(["alice"]),
+        );
+        let state = Arc::new(crate::apns_wiring::ApnsDaemonState::disabled(store));
+        PtApp::set_apns(&mut app, state);
+
+        let peer_addr: SocketAddr = "100.64.0.77:55201".parse().unwrap();
+
+        let run_req = |raw_req: String| {
+            let app = Arc::clone(&app);
+            async move {
+                let (server_cfg, client_cfg) = make_self_signed_tls();
+                let tls = Arc::new(std::sync::RwLock::new(Some(server_cfg)));
+                let whois = mock_whois(
+                    Ok(whois_json(
+                        "alice",
+                        "nAgentCollide1",
+                        None,
+                        &["tag:agent-caller"],
+                    )),
+                    Duration::ZERO,
+                );
+                let cfg = DirectListenerConfig {
+                    limits: PublicLimits {
+                        max_connections: 16,
+                        header_read: Duration::from_secs(2),
+                    },
+                    tls_handshake_timeout: Duration::from_secs(2),
+                    self_id: base_self_id(),
+                    whois,
+                    tls,
+                    preauth_audit: Arc::new(PreAuthAuditLimiter::new()),
+                };
+                run_one_direct(app, cfg, peer_addr, client_cfg, &raw_req).await
+            }
+        };
+
+        // 1. POST /api/v1/pairing/options -> 403 owner_authorization_required
+        let pair_req = format!(
+            "POST /api/v1/pairing/options HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let pair_resp = run_req(pair_req).await;
+        assert!(
+            pair_resp.starts_with("HTTP/1.1 403")
+                && pair_resp.contains("owner_authorization_required"),
+            "tagged machine colliding with owner must be rejected on pairing: {pair_resp}"
+        );
+
+        // 2. GET /api/v1/tier-overrides -> 403 owner_authorization_required
+        let get_req = format!(
+            "GET /api/v1/tier-overrides HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n"
+        );
+        let get_resp = run_req(get_req).await;
+        assert!(
+            get_resp.starts_with("HTTP/1.1 403")
+                && get_resp.contains("owner_authorization_required"),
+            "tagged machine colliding with owner must be rejected on GET /api/v1/tier-overrides: {get_resp}"
+        );
+
+        // 3. PUT /api/v1/tier-overrides -> 403 owner_authorization_required
+        let put_body = r#"{"rp_id":"sentinel.local","device_id":"dev-1","key_id":"pk_1","change_id":"chg-1","category":"comment","tier":"orange","signed_at":"2026-12-28T00:00:00Z","signature_der_b64":"AAAA"}"#;
+        let put_req = format!(
+            "PUT /api/v1/tier-overrides HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{put_body}",
+            put_body.len()
+        );
+        let put_resp = run_req(put_req).await;
+        assert!(
+            put_resp.starts_with("HTTP/1.1 403")
+                && put_resp.contains("owner_authorization_required"),
+            "tagged machine colliding with owner must be rejected on PUT /api/v1/tier-overrides: {put_resp}"
         );
     }
 }

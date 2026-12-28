@@ -2714,7 +2714,7 @@ mod tests {
     }
 
     fn with_peer(router: Router, peer: &str) -> Router {
-        let identity = PeerIdentity::new(peer.to_string(), None);
+        let identity = PeerIdentity::new_verified_user(peer.to_string(), None);
         router.layer(Extension(identity))
     }
 
@@ -3010,7 +3010,9 @@ mod tests {
     async fn apns_wiring_publish_propagates_final_tier_for_green_orange_red() {
         let now = OffsetDateTime::now_utc();
         let (endpoint, mock) = spawn_mock_apns(Duration::ZERO).await;
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, BOB]),
+        );
         enroll_alice_with_apns(&store, "sandbox", now);
 
         let cfg = ApnsConfig::new(

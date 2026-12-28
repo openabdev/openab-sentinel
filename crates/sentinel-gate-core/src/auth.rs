@@ -30,8 +30,11 @@ pub struct PeerIdentity {
 }
 
 impl PeerIdentity {
-    /// Constructs a verified user-principal peer identity.
-    pub fn new(tailnet_identity: impl Into<String>, node_id: Option<String>) -> Self {
+    /// Constructs a verified human-user peer identity.
+    ///
+    /// Callers MUST only invoke this after verifying a real user login with empty tags
+    /// (e.g., via [`verify_whois_enforce`]). Tagged/machine nodes MUST use [`Self::new_machine`].
+    pub fn new_verified_user(tailnet_identity: impl Into<String>, node_id: Option<String>) -> Self {
         Self {
             tailnet_identity: tailnet_identity.into(),
             node_id,

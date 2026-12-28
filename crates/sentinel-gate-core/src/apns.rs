@@ -374,7 +374,7 @@ impl Default for ApnsWakeupPayload {
 /// Zero-secret alert push payload broadcast to all registered iOS devices on tier downgrade (`#460`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApnsTierDowngradePayload {
-    pub aps: ApsAlertBody,
+    pub aps: ApsTierAlertBody,
     pub kind: String,
     pub change_id: String,
     pub category: String,
@@ -384,7 +384,7 @@ pub struct ApnsTierDowngradePayload {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApsAlertBody {
+pub struct ApsTierAlertBody {
     pub alert: ApsAlertContent,
     pub sound: String,
 }
@@ -414,7 +414,7 @@ impl ApnsTierDowngradePayload {
             "tier_override_changed"
         };
         Self {
-            aps: ApsAlertBody {
+            aps: ApsTierAlertBody {
                 alert: ApsAlertContent {
                     title: title.to_string(),
                     body: format!(

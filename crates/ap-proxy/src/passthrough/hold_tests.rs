@@ -5670,6 +5670,7 @@ decision = "hold"
             protocol_version: "1".to_string(),
             production_mode: true,
             require_passkey_session: false,
+            owner_identities: Vec::new(),
         });
         let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
             .expect("attach GateStore");
@@ -7157,6 +7158,7 @@ decision = "hold"
             protocol_version: "1".to_string(),
             production_mode: false,
             require_passkey_session: false,
+            owner_identities: Vec::new(),
         });
         let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
             .expect("attach GateStore");
@@ -7358,6 +7360,7 @@ decision = "hold"
             protocol_version: "1".to_string(),
             production_mode: false,
             require_passkey_session: false,
+            owner_identities: Vec::new(),
         });
         let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
             .expect("attach GateStore");
@@ -7516,6 +7519,7 @@ decision = "hold"
             protocol_version: "1".to_string(),
             production_mode: false,
             require_passkey_session: false,
+            owner_identities: Vec::new(),
         });
         let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
             .expect("attach GateStore");
@@ -7773,6 +7777,7 @@ decision = "hold"
             protocol_version: "1".to_string(),
             production_mode: false,
             require_passkey_session: false,
+            owner_identities: Vec::new(),
         });
         let apns_nc =
             crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f_nc.app, store_nc.clone())
@@ -7852,6 +7857,7 @@ decision = "hold"
             protocol_version: "1".to_string(),
             production_mode: false,
             require_passkey_session: false,
+            owner_identities: Vec::new(),
         });
         let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
             .expect("attach GateStore");
@@ -8010,6 +8016,7 @@ decision = "hold"
             protocol_version: "1".to_string(),
             production_mode: false,
             require_passkey_session: false,
+            owner_identities: Vec::new(),
         });
         let apns_nc =
             crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f_nc.app, store_nc.clone())

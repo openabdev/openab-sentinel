@@ -613,7 +613,7 @@ async fn http_patch_and_delete_fcm_routes_and_presence_suppression() {
                 .method("PATCH")
                 .uri(format!("/api/v1/devices/{DEVICE_ID}/fcm"))
                 .header("content-type", "application/json")
-                .extension(PeerIdentity::new(BOB, None))
+                .extension(PeerIdentity::new_verified_user(BOB, None))
                 .body(Body::from(json!({ "fcm_token": FCM_TOKEN_A }).to_string()))
                 .unwrap(),
         )
@@ -629,7 +629,7 @@ async fn http_patch_and_delete_fcm_routes_and_presence_suppression() {
                 .method("PATCH")
                 .uri(format!("/api/v1/devices/{DEVICE_ID}/fcm"))
                 .header("content-type", "application/json")
-                .extension(PeerIdentity::new(ALICE, None))
+                .extension(PeerIdentity::new_verified_user(ALICE, None))
                 .body(Body::from(json!({ "fcm_token": "too-short" }).to_string()))
                 .unwrap(),
         )
@@ -645,7 +645,7 @@ async fn http_patch_and_delete_fcm_routes_and_presence_suppression() {
                 .method("PATCH")
                 .uri(format!("/api/v1/devices/{DEVICE_ID}/fcm"))
                 .header("content-type", "application/json")
-                .extension(PeerIdentity::new(ALICE, None))
+                .extension(PeerIdentity::new_verified_user(ALICE, None))
                 .body(Body::from(json!({ "fcm_token": FCM_TOKEN_A }).to_string()))
                 .unwrap(),
         )
@@ -688,7 +688,7 @@ async fn http_patch_and_delete_fcm_routes_and_presence_suppression() {
             Request::builder()
                 .method("DELETE")
                 .uri(format!("/api/v1/devices/{DEVICE_ID}/fcm"))
-                .extension(PeerIdentity::new(ALICE, None))
+                .extension(PeerIdentity::new_verified_user(ALICE, None))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -988,7 +988,13 @@ async fn fcm_dispatcher_sends_final_tier_for_all_three_tiers_with_zero_secrets()
     let (priv_pem, _) = generate_test_rsa_keypair();
     let (base_url, state) = start_mock_fcm(vec![]).await;
 
-    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let store = GateStore::new(
+        GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+            ALICE,
+            BOB,
+            "alice@example.com",
+        ]),
+    );
     let key = TestDeviceKey::generate();
     let now = OffsetDateTime::from_unix_timestamp(1_750_000_000).unwrap();
     enroll_device(

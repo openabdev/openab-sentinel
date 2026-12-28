@@ -443,7 +443,10 @@ fn whois_enforce_helper_fails_closed() {
 #[tokio::test]
 async fn pairing_validation_error_envelope_and_challenge_binding() {
     let store = make_store();
-    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let app = make_app(
+        store.clone(),
+        Some(PeerIdentity::new_verified_user(ALICE, None)),
+    );
     let key1 = TestKey::generate();
     let key2 = TestKey::generate();
 
@@ -591,7 +594,10 @@ async fn fail_closed_decision_matrix_and_concurrent_replay() {
     assert_eq!(val["error"]["code"], json!("untrusted_peer"));
 
     // Unenrolled peer -> 403 unenrolled_device
-    let unenrolled_app = make_app(store.clone(), Some(PeerIdentity::new(BOB, None)));
+    let unenrolled_app = make_app(
+        store.clone(),
+        Some(PeerIdentity::new_verified_user(BOB, None)),
+    );
     let (status, val) = send_json(&unenrolled_app, "GET", "/api/v1/events", None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(val["error"]["code"], json!("unenrolled_device"));
@@ -620,7 +626,10 @@ async fn fail_closed_decision_matrix_and_concurrent_replay() {
         )
         .unwrap();
 
-    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let app = make_app(
+        store.clone(),
+        Some(PeerIdentity::new_verified_user(ALICE, None)),
+    );
 
     // Unknown device_id -> 403 unenrolled_device
     let unk_dev = sign_decision(
@@ -813,7 +822,10 @@ async fn ws_atomic_catchup_no_duplicates_and_revoke_terminates_stream() {
         .unwrap();
     assert!(p2.event.cursor > p1.event.cursor);
 
-    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let app = make_app(
+        store.clone(),
+        Some(PeerIdentity::new_verified_user(ALICE, None)),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1001,7 +1013,10 @@ async fn ws_forwards_all_non_pending_status_transitions_without_cursor_regressio
     let now = OffsetDateTime::now_utc();
     enroll_alice(&store, &key);
 
-    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let app = make_app(
+        store.clone(),
+        Some(PeerIdentity::new_verified_user(ALICE, None)),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1180,7 +1195,10 @@ async fn ws_forwards_non_sweep_expiry_transition_exactly_once() {
     let now = OffsetDateTime::now_utc();
     enroll_alice(&store, &key);
 
-    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let app = make_app(
+        store.clone(),
+        Some(PeerIdentity::new_verified_user(ALICE, None)),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1244,7 +1262,10 @@ async fn ws_since_cursor_skips_terminal_transition_for_unseen_pending() {
     let now = OffsetDateTime::now_utc();
     enroll_alice(&store, &key);
 
-    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let app = make_app(
+        store.clone(),
+        Some(PeerIdentity::new_verified_user(ALICE, None)),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1338,7 +1359,10 @@ async fn snapshot_headers_report_latest_cursor_and_stable_instance_id_when_pendi
     let key = TestKey::generate();
     let now = OffsetDateTime::now_utc();
     enroll_alice(&store, &key);
-    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let app = make_app(
+        store.clone(),
+        Some(PeerIdentity::new_verified_user(ALICE, None)),
+    );
 
     // Initially empty store: latest_cursor is 0.
     let resp0 = app
@@ -1433,7 +1457,10 @@ async fn snapshot_headers_report_higher_latest_cursor_when_only_older_events_pen
     let key = TestKey::generate();
     let now = OffsetDateTime::now_utc();
     enroll_alice(&store, &key);
-    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let app = make_app(
+        store.clone(),
+        Some(PeerIdentity::new_verified_user(ALICE, None)),
+    );
 
     // Older pending event (cursor 1).
     let older = store
@@ -1681,7 +1708,7 @@ async fn autopilot_status_and_signed_toggle_contract() {
     });
     store.set_autopilot_control(ctrl.clone());
     let key = TestKey::generate();
-    let peer = PeerIdentity::new(ALICE, None);
+    let peer = PeerIdentity::new_verified_user(ALICE, None);
     let app = make_app(store.clone(), Some(peer.clone()));
     let unauth_app = make_app(store.clone(), None);
 
@@ -1855,7 +1882,10 @@ async fn websocket_same_cursor_autopilot_deadline_clear_is_forwarded() {
     let now = OffsetDateTime::now_utc();
     enroll_alice(&store, &key);
 
-    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let app = make_app(
+        store.clone(),
+        Some(PeerIdentity::new_verified_user(ALICE, None)),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1919,7 +1949,10 @@ async fn ws_concurrent_connect_publish_loop_delivers_all_events_without_gaps_or_
     let key = TestKey::generate();
     enroll_alice(&store, &key);
 
-    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let app = make_app(
+        store.clone(),
+        Some(PeerIdentity::new_verified_user(ALICE, None)),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -2011,7 +2044,10 @@ async fn ws_lagged_broadcast_buffer_emits_resync_and_closes_1013() {
     let now = OffsetDateTime::now_utc();
     enroll_alice(&store, &key);
 
-    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let app = make_app(
+        store.clone(),
+        Some(PeerIdentity::new_verified_user(ALICE, None)),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -2181,7 +2217,10 @@ async fn empty_owner_identities_fails_closed_on_enrollment_and_passkey_registrat
     assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
     assert_eq!(err.code, "owner_authorization_required");
 
-    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let app = make_app(
+        store.clone(),
+        Some(PeerIdentity::new_verified_user(ALICE, None)),
+    );
     let (st, body) = send_json(&app, "POST", "/api/v1/pairing/options", Some(json!({}))).await;
     assert_eq!(st, axum::http::StatusCode::FORBIDDEN);
     assert_eq!(body["error"]["code"], "owner_authorization_required");
@@ -2240,4 +2279,8 @@ async fn whois_tagged_machine_principal_rejected_even_when_node_name_collides_wi
     let (st, body) = send_json(&app, "POST", "/api/v1/pairing/options", Some(json!({}))).await;
     assert_eq!(st, axum::http::StatusCode::FORBIDDEN);
     assert_eq!(body["error"]["code"], "owner_authorization_required");
+
+    let (st_get, body_get) = send_json(&app, "GET", "/api/v1/tier-overrides", None).await;
+    assert_eq!(st_get, axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(body_get["error"]["code"], "owner_authorization_required");
 }

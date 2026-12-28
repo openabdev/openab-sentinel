@@ -349,7 +349,7 @@ On the APNs tailnet listener (`SENTINEL_APNS_LISTEN`), peer allowlist resolution
 - **Single-owner broadcast assumption (B11-F3):** Because enrollment enforces the single-owner allowlist, `active_devices_all()` targets all active owner devices on every applied override change.
 
 ### 10.1 `GET /api/v1/tier-overrides`
-- Auth: trusted peer + feed/session access check (`Authorization: Bearer <token>` when passkey registered).
+- Auth: verified human-user peer (, rejects machine/tagged nodes with ) + feed/session access check (`Authorization: Bearer <token>` when passkey registered).
 - Returns `TierOverridesResponse`: `{ schema_version, policy_generation, categories, effective, seeded_defaults, broadcast }`.
 - `broadcast` is always present with `{ attempted_devices, sent_devices, skipped, failed, unconfigured, audit_failed }`, where all four device counters are deduplicated per `device_id` (`attempted_devices == sent_devices + skipped + failed`, precedence `sent > failed > skipped`).
 

@@ -213,8 +213,14 @@ async fn device_token_register_overwrite_unregister_and_validation() {
     let key = TestDeviceKey::generate();
     enroll_alice(&store, &key, None);
 
-    let alice_app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
-    let bob_app = make_app(store.clone(), Some(PeerIdentity::new(BOB, None)));
+    let alice_app = make_app(
+        store.clone(),
+        Some(PeerIdentity::new_verified_user(ALICE, None)),
+    );
+    let bob_app = make_app(
+        store.clone(),
+        Some(PeerIdentity::new_verified_user(BOB, None)),
+    );
     let unauth_app = make_app(store.clone(), None);
 
     // Unauthenticated rejected 403
