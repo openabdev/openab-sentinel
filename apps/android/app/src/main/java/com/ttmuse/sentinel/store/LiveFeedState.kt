@@ -156,6 +156,7 @@ class LiveFeedState {
     private var syncEpoch: String? = null
     private var lastSeenSeq: Long = 0L
     private var syncCaughtUp: Boolean = false
+    private var _needsColdStartSnapshot: Boolean = false
     private val retiredEpochs = mutableSetOf<String>()
     private var _syncEpochGeneration: Long = 0L
     private val publishedCursor = AtomicReference(SyncCursorSnapshot())
@@ -168,6 +169,7 @@ class LiveFeedState {
     val currentSyncEpoch: String? get() = syncEpoch
     val currentLastSeenSeq: Long get() = lastSeenSeq
     val isSyncCaughtUp: Boolean get() = syncCaughtUp
+    val needsColdStartSnapshot: Boolean get() = _needsColdStartSnapshot
     val syncCursorSnapshot: SyncCursorSnapshot get() = publishedCursor.get()
 
     private fun publishCursorSnapshot() {
@@ -244,6 +246,10 @@ class LiveFeedState {
         syncEpoch = initialSyncEpoch?.trim()?.takeIf { it.isNotEmpty() }
         lastSeenSeq = initialLastSeenSeq.coerceAtLeast(0L)
         syncCaughtUp = false
+        // Option A (#456): Cold start restoring a non-zero persisted cursor while the
+        // in-memory pending deck is empty arms a forced initial Snapshot so still-pending
+        // cards at seq <= lastSeenSeq are rehydrated without persisting card payloads.
+        _needsColdStartSnapshot = (syncEpoch != null && lastSeenSeq > 0L)
         retiredEpochs.clear()
         _syncEpochGeneration += 1L
         publishCursorSnapshot()
@@ -357,6 +363,7 @@ class LiveFeedState {
             onCursorReset = onCursorReset,
             onCursorRegressed = onCursorRegressed
         )
+        _needsColdStartSnapshot = false
         return SyncTransitionOutcome.Applied(
             persistCursor = null,
             ackSeq = null,
@@ -449,6 +456,7 @@ class LiveFeedState {
         syncEpoch = snapshotEpoch
         lastSeenSeq = normalizedSnapshotSeq
         syncCaughtUp = true
+        _needsColdStartSnapshot = false
         publishCursorSnapshot()
         pruneRetainedExpired(nowEpochMs)
         return SyncTransitionOutcome.Applied(
@@ -523,6 +531,7 @@ class LiveFeedState {
         }
 
         lastSeenSeq = message.seq
+        _needsColdStartSnapshot = false
         publishCursorSnapshot()
         pruneRetainedExpired(nowEpochMs)
         return SyncTransitionOutcome.Applied(
@@ -556,6 +565,7 @@ class LiveFeedState {
             )
         }
         syncCaughtUp = true
+        _needsColdStartSnapshot = false
         publishCursorSnapshot()
         return SyncTransitionOutcome.Applied(
             persistCursor = SyncCursorSnapshot(epoch = expectedEpoch, lastSeenSeq = lastSeenSeq),

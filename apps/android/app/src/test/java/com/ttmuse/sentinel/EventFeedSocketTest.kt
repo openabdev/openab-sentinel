@@ -34,12 +34,14 @@ private class RecordingFakeWebSocket : WebSocket {
     var closedReason: String? = null
     var cancelled = false
     val sentTexts = mutableListOf<String>()
+    var sendResult: Boolean = true
+    var onSend: ((String) -> Boolean)? = null
 
     override fun request(): Request = Request.Builder().url("https://gate.example.com").build()
     override fun queueSize(): Long = 0L
     override fun send(text: String): Boolean {
         sentTexts.add(text)
-        return true
+        return onSend?.invoke(text) ?: sendResult
     }
     override fun send(bytes: ByteString): Boolean = true
     override fun close(code: Int, reason: String?): Boolean {
@@ -1330,5 +1332,147 @@ class EventFeedSocketTest {
         assertTrue(binWarnings[0].contains("Oversized WS frame"))
         assertEquals(1009, binWs.closedCode)
         binSocket.shutdown()
+    }
+
+    @Test
+    fun helloSendFailureRetiresSocketAndSchedulesReconnectWithoutCloseCallback() {
+        // B11-F1: If webSocket.send(helloJson) returns false on open, EventFeedSocket MUST treat
+        // it as a transport failure immediately (cancel socket, advance generation, notify
+        // disconnect/error, schedule reconnect) without waiting for onClosed/onFailure.
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        val stateChanges = mutableListOf<Boolean>()
+        val transportErrors = mutableListOf<Throwable>()
+        val disconnectDetails = mutableListOf<String>()
+
+        val feed = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate.example.com",
+            initialForceSnapshot = true,
+            helloProvider = { ClientSyncMessage.Hello(epoch = "ep-1", lastSeenSeq = 17L) },
+            onStateChange = { stateChanges.add(it) },
+            onTransportError = { transportErrors.add(it) },
+            onDisconnectDetail = { disconnectDetails.add(it) },
+            reconnectDelayMillis = { 1_000L },
+            scheduler = scheduler
+        )
+
+        feed.connect()
+        val (ws1, listener1) = transport.openedSockets[0]
+        val gen1 = feed.currentGeneration
+        ws1.sendResult = false
+
+        listener1.onOpen(ws1, ok101Response())
+
+        assertEquals(1, ws1.sentTexts.size)
+        assertHelloFrame(ws1.sentTexts[0], null, 0L)
+        assertTrue(ws1.cancelled)
+        assertTrue(feed.currentGeneration > gen1)
+        assertEquals(listOf(false), stateChanges)
+        assertEquals(1, transportErrors.size)
+        assertEquals(1, disconnectDetails.size)
+        assertEquals(1, scheduler.pendingCount())
+        assertEquals(1, feed.syncResyncAttempts)
+
+        // Running scheduled reconnect opens ws2 which still sends forced Hello(null, 0).
+        assertTrue(scheduler.runNext())
+        val (ws2, listener2) = transport.openedSockets[1]
+        listener2.onOpen(ws2, ok101Response())
+        assertEquals(1, ws2.sentTexts.size)
+        assertHelloFrame(ws2.sentTexts[0], null, 0L)
+        assertEquals(listOf(false, true), stateChanges)
+
+        feed.shutdown()
+    }
+
+    @Test
+    fun repeatedHelloSendFailuresAdvanceBackoffAndTripCircuitBreaker() {
+        // B2-F1: Repeated Hello write failures MUST advance consecutiveSyncResyncs exponential
+        // backoff and trip maxSyncResyncAttempts into low-frequency retry instead of resetting at 0.
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        var exhaustedCount = 0
+
+        val feed = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate.example.com",
+            initialForceSnapshot = true,
+            helloProvider = { ClientSyncMessage.Hello(epoch = "ep-1", lastSeenSeq = 17L) },
+            reconnectDelayMillis = { attempt -> 1_000L shl attempt },
+            maxSyncResyncAttempts = 3,
+            lowFrequencyRetryDelayMillis = 45_000L,
+            onReconnectExhausted = { exhaustedCount += 1 },
+            scheduler = scheduler
+        )
+
+        feed.connect()
+        for (i in 0 until 4) {
+            val (ws, listener) = transport.openedSockets[i]
+            ws.sendResult = false
+            listener.onOpen(ws, ok101Response())
+            assertTrue(ws.cancelled)
+            assertEquals(i + 1, feed.syncResyncAttempts)
+            assertEquals(1, scheduler.pendingCount())
+            assertTrue(scheduler.runNext())
+        }
+
+        assertEquals(listOf(1_000L, 2_000L, 4_000L, 45_000L), scheduler.scheduledDelaysMillis)
+        assertEquals(1, exhaustedCount)
+
+        // Another failure while tripped stays at low-frequency retry without re-firing callback.
+        val (ws5, listener5) = transport.openedSockets[4]
+        ws5.sendResult = false
+        listener5.onOpen(ws5, ok101Response())
+        assertEquals(listOf(1_000L, 2_000L, 4_000L, 45_000L, 45_000L), scheduler.scheduledDelaysMillis)
+        assertEquals(1, exhaustedCount)
+        assertTrue(scheduler.runNext())
+
+        // Once Hello succeeds and confirmSnapshotReceived commits, consecutiveSyncResyncs resets to 0.
+        val (ws6, listener6) = transport.openedSockets[5]
+        listener6.onOpen(ws6, ok101Response())
+        assertHelloFrame(ws6.sentTexts[0], null, 0L)
+        assertTrue(feed.confirmSnapshotReceived(feed.currentGeneration))
+        assertEquals(0, feed.syncResyncAttempts)
+
+        feed.shutdown()
+    }
+
+    @Test
+    fun lateHelloSendFailureAfterSnapshotCommitDoesNotResurrectForcedSnapshot() {
+        // B11-F2 + B11 R2-F1: If confirmSnapshotReceived() advances snapshotCommitRevision while
+        // Hello send is failing, the socket is retired and retried, but forced-snapshot intent is
+        // NOT resurrected — the retry sends delta Hello from helloProvider.
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        var currentHello = ClientSyncMessage.Hello(epoch = "ep-1", lastSeenSeq = 17L)
+
+        lateinit var feed: EventFeedSocket
+        feed = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate.example.com",
+            initialForceSnapshot = true,
+            helloProvider = { currentHello },
+            reconnectDelayMillis = { 0L },
+            scheduler = scheduler
+        )
+
+        feed.connect()
+        val (ws1, listener1) = transport.openedSockets[0]
+        ws1.onSend = {
+            currentHello = ClientSyncMessage.Hello(epoch = "ep-1", lastSeenSeq = 22L)
+            assertTrue(feed.confirmSnapshotReceived())
+            false
+        }
+
+        listener1.onOpen(ws1, ok101Response())
+        assertHelloFrame(ws1.sentTexts[0], null, 0L)
+        assertTrue(ws1.cancelled)
+        assertTrue(scheduler.runNext())
+
+        val (ws2, listener2) = transport.openedSockets[1]
+        listener2.onOpen(ws2, ok101Response())
+        assertHelloFrame(ws2.sentTexts[0], "ep-1", 22L)
+
+        feed.shutdown()
     }
 }

@@ -44,12 +44,13 @@ private class SyncFakeWebSocket : WebSocket {
     var cancelled = false
     var closedCode: Int? = null
     var sendResult: Boolean = true
+    var onSend: ((String) -> Boolean)? = null
 
     override fun request(): Request = Request.Builder().url("https://gate.example.com").build()
     override fun queueSize(): Long = 0L
     override fun send(text: String): Boolean {
         sentMessages.add(text)
-        return sendResult
+        return onSend?.invoke(text) ?: sendResult
     }
     override fun send(bytes: ByteString): Boolean = true
     override fun close(code: Int, reason: String?): Boolean {
@@ -133,6 +134,7 @@ class SyncProtocolTest {
         assertEquals("hello", obj.getString("type"))
         if (expectedEpoch == null) assertTrue(obj.isNull("epoch")) else assertEquals(expectedEpoch, obj.getString("epoch"))
         assertEquals(expectedSeq, obj.getLong("last_seen_seq"))
+        assertFalse("Wire Hello must not include force_snapshot field", obj.has("force_snapshot"))
     }
 
     private fun assertAckFrame(raw: String, expectedSeq: Long) {
@@ -314,6 +316,10 @@ class SyncProtocolTest {
         scheduler: SyncManualScheduler = SyncManualScheduler(),
         persisted: MutableList<SyncCursorSnapshot> = mutableListOf(),
         warnings: MutableList<String> = mutableListOf(),
+        initialForceSnapshot: Boolean = false,
+        onStateChange: (Boolean) -> Unit = {},
+        onTransportError: (Throwable) -> Unit = {},
+        onDisconnectDetail: (String) -> Unit = {},
         reconnectDelayMillis: (Int) -> Long = { 0L },
         maxSyncResyncAttempts: Int = EventFeedSocket.DEFAULT_MAX_SYNC_RESYNC_ATTEMPTS,
         lowFrequencyRetryDelayMillis: Long = EventFeedSocket.DEFAULT_LOW_FREQUENCY_RETRY_DELAY_MILLIS,
@@ -323,7 +329,11 @@ class SyncProtocolTest {
         socket = EventFeedSocket(
             feedTransport = transport,
             baseUrl = endpoint,
+            initialForceSnapshot = initialForceSnapshot,
             helloProvider = { state.syncCursorSnapshot.toHelloMessage() },
+            onStateChange = onStateChange,
+            onTransportError = onTransportError,
+            onDisconnectDetail = onDisconnectDetail,
             onSyncMessage = { message, generation ->
                 if (!socket.isCurrentGeneration(generation)) return@EventFeedSocket
                 when (val outcome = state.applySyncMessage(endpoint, sessionEpoch, isDemoMode = false, message = message)) {
@@ -1729,6 +1739,426 @@ class SyncProtocolTest {
         assertTrue(socket.recordSyncProgress(socket.currentGeneration))
         assertEquals(0, socket.syncResyncAttempts)
 
+        socket.shutdown()
+    }
+
+    @Test
+    fun coldStartFourStageReconnectSnapshotAndWarmDeltaLifecycle() {
+        // Option A (#456 Part 2, twin of iOS #458 R3):
+        // Stage 1: Cold start restoring persisted (syncEpoch="ep-1", lastSeenSeq=42) with empty deck
+        //          arms needsColdStartSnapshot and sends Hello(epoch: null, last_seen_seq: 0).
+        // Stage 2: Pre-snapshot disconnect preserves forced-snapshot intent on reconnect.
+        // Stage 3: Authoritative Snapshot restores still-pending card at seq <= lastSeenSeq,
+        //          omits already-resolved card (zero resurrection), sends Ack(42), clears flag,
+        //          and N+1 transition removes card cleanly (#420) + sends Ack(43).
+        // Stage 4: Subsequent warm reconnect sends delta Hello(epoch: "ep-1", last_seen_seq: 43).
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(
+            endpoint = endpoint,
+            initialSyncEpoch = "ep-1",
+            initialLastSeenSeq = 42L
+        )
+        assertTrue(state.needsColdStartSnapshot)
+        assertTrue(state.currentEvents.isEmpty())
+
+        val transport = SyncScriptedTransport()
+        val scheduler = SyncManualScheduler()
+        val persisted = mutableListOf<SyncCursorSnapshot>()
+        val initialForce = state.needsColdStartSnapshot && state.currentEvents.isEmpty()
+        assertTrue(initialForce)
+
+        val socket = wireCoordinator(
+            state = state,
+            endpoint = endpoint,
+            sessionEpoch = sessionEpoch,
+            transport = transport,
+            scheduler = scheduler,
+            persisted = persisted,
+            initialForceSnapshot = initialForce
+        )
+
+        // Stage 1: Initial cold-start WS open sends Hello(epoch: null, last_seen_seq: 0).
+        socket.connect()
+        val (ws1, listener1) = transport.sockets[0]
+        listener1.onOpen(ws1, ok101())
+        assertEquals(1, ws1.sentMessages.size)
+        assertHelloFrame(ws1.sentMessages[0], null, 0L)
+        assertTrue(state.needsColdStartSnapshot)
+
+        // Stage 2: Disconnect before Snapshot arrives -> reconnect STILL sends Hello(null, 0).
+        listener1.onClosed(ws1, 1006, "dropped_before_snapshot")
+        assertTrue(scheduler.runNext())
+        val (ws2, listener2) = transport.sockets[1]
+        listener2.onOpen(ws2, ok101())
+        assertEquals(1, ws2.sentMessages.size)
+        assertHelloFrame(ws2.sentMessages[0], null, 0L)
+
+        // Stage 3: Authoritative Snapshot at seq=42 rehydrates still-pending evt_10 (seq <= 42)
+        // and omits resolved evt_resolved (zero resurrection).
+        listener2.onMessage(
+            ws2,
+            snapshotFrame(
+                epoch = "ep-1",
+                snapshotSeq = 42L,
+                pendingJson = listOf(eventJsonObj("evt_10_pending", cursor = 10L))
+            )
+        )
+        assertFalse(state.needsColdStartSnapshot)
+        assertEquals(listOf("evt_10_pending"), state.currentEvents.map { it.id })
+        assertEquals(SyncCursorSnapshot("ep-1", 42L), state.syncCursorSnapshot)
+        assertEquals(2, ws2.sentMessages.size)
+        assertAckFrame(ws2.sentMessages[1], 42L)
+        assertEquals(SyncCursorSnapshot("ep-1", 42L), persisted.last())
+
+        // #420 boundary: N+1 transition removes card cleanly and sends Ack(43).
+        listener2.onMessage(
+            ws2,
+            eventFrame(
+                epoch = "ep-1",
+                seq = 43L,
+                eventId = "evt_10_pending",
+                kind = "transition",
+                status = "approved",
+                cursor = 43L
+            )
+        )
+        assertTrue(state.currentEvents.isEmpty())
+        assertEquals(SyncCursorSnapshot("ep-1", 43L), state.syncCursorSnapshot)
+        assertEquals(3, ws2.sentMessages.size)
+        assertAckFrame(ws2.sentMessages[2], 43L)
+
+        // Stage 4: Subsequent warm reconnect sends delta Hello("ep-1", 43).
+        listener2.onClosed(ws2, 1001, "going_away")
+        assertTrue(scheduler.runNext())
+        val (ws3, listener3) = transport.sockets[2]
+        listener3.onOpen(ws3, ok101())
+        assertEquals(1, ws3.sentMessages.size)
+        assertHelloFrame(ws3.sentMessages[0], "ep-1", 43L)
+
+        socket.shutdown()
+    }
+
+    @Test
+    fun liveFeedStateResetForColdStartSnapshotFlagBranches() {
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+
+        // Fresh install (null epoch, seq=0) -> disarmed.
+        state.resetFor(endpoint)
+        assertFalse(state.needsColdStartSnapshot)
+
+        // Persisted epoch with seq=0 -> disarmed.
+        state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 0L)
+        assertFalse(state.needsColdStartSnapshot)
+
+        // Missing or blank epoch even with seq>0 -> disarmed.
+        state.resetFor(endpoint, initialSyncEpoch = null, initialLastSeenSeq = 12L)
+        assertFalse(state.needsColdStartSnapshot)
+        state.resetFor(endpoint, initialSyncEpoch = "   ", initialLastSeenSeq = 12L)
+        assertFalse(state.needsColdStartSnapshot)
+
+        // Persisted non-empty epoch with seq>0 -> armed.
+        state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 12L)
+        assertTrue(state.needsColdStartSnapshot)
+
+        // Resetting back to seq=0 disarms.
+        state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 0L)
+        assertFalse(state.needsColdStartSnapshot)
+
+        // Resetting to seq>0 re-arms.
+        state.resetFor(endpoint, initialSyncEpoch = "ep-2", initialLastSeenSeq = 5L)
+        assertTrue(state.needsColdStartSnapshot)
+
+        // Resetting to seq=0 preserves normal initial Hello(epoch: "ep-1", last_seen_seq: 0).
+        val sessionEpoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 0L)
+        assertFalse(state.needsColdStartSnapshot)
+        val transport = SyncScriptedTransport()
+        val socket = wireCoordinator(
+            state = state,
+            endpoint = endpoint,
+            sessionEpoch = sessionEpoch,
+            transport = transport,
+            initialForceSnapshot = state.needsColdStartSnapshot && state.currentEvents.isEmpty()
+        )
+        socket.connect()
+        val (ws, listener) = transport.sockets[0]
+        listener.onOpen(ws, ok101())
+        assertHelloFrame(ws.sentMessages[0], "ep-1", 0L)
+        socket.shutdown()
+    }
+
+    @Test
+    fun restSnapshotCommitClearsForcedIntentForBothExistingAndRecreatedSockets() {
+        // B11-F3: An authoritative sync-header REST snapshot commits the same snapshot state as WS
+        // Snapshot, clearing both LiveFeedState.needsColdStartSnapshot and active socket forced intent.
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 20L)
+        assertTrue(state.needsColdStartSnapshot)
+
+        val transport1 = SyncScriptedTransport()
+        val scheduler1 = SyncManualScheduler()
+        val socket1 = wireCoordinator(
+            state = state,
+            endpoint = endpoint,
+            sessionEpoch = sessionEpoch,
+            transport = transport1,
+            scheduler = scheduler1,
+            initialForceSnapshot = state.needsColdStartSnapshot && state.currentEvents.isEmpty()
+        )
+        socket1.connect()
+        val (ws1, listener1) = transport1.sockets[0]
+        listener1.onOpen(ws1, ok101())
+        assertHelloFrame(ws1.sentMessages[0], null, 0L)
+
+        // Before WS Snapshot arrives, authoritative REST snapshot commits on MainActivity path.
+        val outcome = state.applyRestSnapshot(
+            endpoint = endpoint,
+            epoch = sessionEpoch,
+            isDemoMode = false,
+            syncEpoch = "ep-1",
+            syncSeq = 25L,
+            pending = listOf(makeEvent("evt_25", cursor = 25L))
+        )
+        assertTrue(outcome is SyncTransitionOutcome.Applied)
+        assertEquals("ep-1", (outcome as SyncTransitionOutcome.Applied).persistCursor?.epoch)
+        assertTrue(socket1.confirmSnapshotReceived())
+        assertFalse(state.needsColdStartSnapshot)
+
+        // Existing socket1 reconnects -> sends delta Hello("ep-1", 25), NOT Hello(null, 0).
+        listener1.onClosed(ws1, 1006, "dropped_after_rest_commit")
+        assertTrue(scheduler1.runNext())
+        val (ws2, listener2) = transport1.sockets[1]
+        listener2.onOpen(ws2, ok101())
+        assertHelloFrame(ws2.sentMessages[0], "ep-1", 25L)
+        socket1.shutdown()
+
+        // Recreated socket2 computes initialForceSnapshot=false and sends delta Hello("ep-1", 25).
+        val transport2 = SyncScriptedTransport()
+        val initialForce2 = state.needsColdStartSnapshot && state.currentEvents.isEmpty()
+        assertFalse(initialForce2)
+        val socket2 = wireCoordinator(
+            state = state,
+            endpoint = endpoint,
+            sessionEpoch = sessionEpoch,
+            transport = transport2,
+            initialForceSnapshot = initialForce2
+        )
+        socket2.connect()
+        val (ws3, listener3) = transport2.sockets[0]
+        listener3.onOpen(ws3, ok101())
+        assertHelloFrame(ws3.sentMessages[0], "ep-1", 25L)
+        socket2.shutdown()
+    }
+
+    @Test
+    fun restSnapshotCommitDuringPendingForcedHelloStillRetiresSocketAndRetriesWithDeltaHello() {
+        // B11 R2-F1 + B11-F2 composition test:
+        // If an authoritative REST snapshot commits while forced Hello(null, 0) send is in flight
+        // and the Hello write subsequently fails, EventFeedSocket MUST still retire the broken
+        // socket and schedule a reconnect, but use snapshotCommitRevision to retry with a delta
+        // Hello (NOT resurrecting forced-snapshot intent).
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 20L)
+        val transport = SyncScriptedTransport()
+        val scheduler = SyncManualScheduler()
+        val stateChanges = mutableListOf<Boolean>()
+        val socket = wireCoordinator(
+            state = state,
+            endpoint = endpoint,
+            sessionEpoch = sessionEpoch,
+            transport = transport,
+            scheduler = scheduler,
+            initialForceSnapshot = state.needsColdStartSnapshot && state.currentEvents.isEmpty(),
+            onStateChange = { stateChanges.add(it) }
+        )
+
+        socket.connect()
+        val (ws1, listener1) = transport.sockets[0]
+        val genBefore = socket.currentGeneration
+        ws1.onSend = {
+            // Concurrent authoritative REST snapshot commits before Hello send returns false.
+            val restOutcome = state.applyRestSnapshot(
+                endpoint = endpoint,
+                epoch = sessionEpoch,
+                isDemoMode = false,
+                syncEpoch = "ep-1",
+                syncSeq = 28L,
+                pending = listOf(makeEvent("evt_28", cursor = 28L))
+            )
+            assertTrue(restOutcome is SyncTransitionOutcome.Applied)
+            assertTrue(socket.confirmSnapshotReceived())
+            false
+        }
+
+        listener1.onOpen(ws1, ok101())
+        assertHelloFrame(ws1.sentMessages[0], null, 0L)
+        // Socket MUST still be retired and reconnect scheduled despite REST commit.
+        assertTrue(ws1.cancelled)
+        assertTrue(socket.currentGeneration > genBefore)
+        assertEquals(listOf(false), stateChanges)
+        assertEquals(1, scheduler.pendingCount)
+
+        // Retry opens ws2 -> sends delta Hello("ep-1", 28) instead of forced Hello(null, 0).
+        assertTrue(scheduler.runNext())
+        val (ws2, listener2) = transport.sockets[1]
+        listener2.onOpen(ws2, ok101())
+        assertHelloFrame(ws2.sentMessages[0], "ep-1", 28L)
+
+        socket.shutdown()
+    }
+
+    @Test
+    fun acceptedSyncProgressClearsColdStartFlagSoWarmReconnectAfterDeckEmptiesUsesDeltaHello() {
+        // B2-F2: ANY accepted sync progress clears needsColdStartSnapshot:
+        // 1. applySyncMessage(Snapshot)
+        // 2. applySyncMessage(Event) applied
+        // 3. applySyncMessage(ReplayComplete) accepted
+        // 4. applyRestSnapshot applied (both sync-header and nil-epoch legacy REST)
+        val endpoint = "https://gate.example.com"
+
+        // Path 1: Snapshot clears flag.
+        run {
+            val state = LiveFeedState()
+            val epoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 10L)
+            assertTrue(state.needsColdStartSnapshot)
+            val outcome = state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Snapshot("ep-1", 10L, 1L, SnapshotReason.INITIAL, emptyList())
+            )
+            assertTrue(outcome is SyncTransitionOutcome.Applied)
+            assertFalse(state.needsColdStartSnapshot)
+        }
+
+        // Path 2: Accepted Event clears flag; after deck empties, recreated socket uses delta Hello.
+        run {
+            val state = LiveFeedState()
+            val epoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 10L)
+            assertTrue(state.needsColdStartSnapshot)
+            val created = state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Event("ep-1", 11L, "evt_11", SyncEventKind.CREATED, makeEvent("evt_11", 11L))
+            )
+            assertTrue(created is SyncTransitionOutcome.Applied)
+            assertFalse(state.needsColdStartSnapshot)
+
+            val resolved = state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.Event(
+                    "ep-1", 12L, "evt_11", SyncEventKind.TRANSITION,
+                    makeEvent("evt_11", 12L, status = EventStatus.APPROVED)
+                )
+            )
+            assertTrue(resolved is SyncTransitionOutcome.Applied)
+            assertTrue(state.currentEvents.isEmpty())
+            assertFalse(state.needsColdStartSnapshot)
+
+            val transport = SyncScriptedTransport()
+            val initialForce = state.needsColdStartSnapshot && state.currentEvents.isEmpty()
+            assertFalse(initialForce)
+            val socket = wireCoordinator(
+                state = state,
+                endpoint = endpoint,
+                sessionEpoch = epoch,
+                transport = transport,
+                initialForceSnapshot = initialForce
+            )
+            socket.connect()
+            val (ws, listener) = transport.sockets[0]
+            listener.onOpen(ws, ok101())
+            assertHelloFrame(ws.sentMessages[0], "ep-1", 12L)
+            socket.shutdown()
+        }
+
+        // Path 3: Accepted ReplayComplete clears flag.
+        run {
+            val state = LiveFeedState()
+            val epoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 10L)
+            assertTrue(state.needsColdStartSnapshot)
+            val outcome = state.applySyncMessage(
+                endpoint, epoch, false,
+                ServerSyncMessage.ReplayComplete("ep-1", latestSeq = 10L)
+            )
+            assertTrue(outcome is SyncTransitionOutcome.Applied)
+            assertFalse(state.needsColdStartSnapshot)
+        }
+
+        // Path 4a: Sync-header REST Applied clears flag; ignored headerless REST while syncEpoch!=null does not.
+        run {
+            val state = LiveFeedState()
+            val epoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 10L)
+            assertTrue(state.needsColdStartSnapshot)
+            val ignoredLegacy = state.applyRestSnapshot(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                syncEpoch = null,
+                syncSeq = null,
+                pending = emptyList()
+            )
+            assertEquals(SyncTransitionOutcome.Ignored, ignoredLegacy)
+            assertTrue(state.needsColdStartSnapshot)
+
+            val appliedRest = state.applyRestSnapshot(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                syncEpoch = "ep-1",
+                syncSeq = 15L,
+                pending = emptyList()
+            )
+            assertTrue(appliedRest is SyncTransitionOutcome.Applied)
+            assertFalse(state.needsColdStartSnapshot)
+        }
+
+        // Path 4b: Legacy nil-epoch REST Applied keeps needsColdStartSnapshot false.
+        run {
+            val state = LiveFeedState()
+            val epoch = state.resetFor(endpoint, initialSyncEpoch = null, initialLastSeenSeq = 0L)
+            val appliedLegacy = state.applyRestSnapshot(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                syncEpoch = null,
+                syncSeq = null,
+                pending = listOf(makeEvent("evt_legacy", 1L))
+            )
+            assertTrue(appliedLegacy is SyncTransitionOutcome.Applied)
+            assertFalse(state.needsColdStartSnapshot)
+        }
+    }
+
+    @Test
+    fun nonEmptyDeckWithColdStartFlagArmedDoesNotForceInitialSnapshot() {
+        // Negative test: Even if needsColdStartSnapshot is true, when currentEvents is non-empty,
+        // initialForceSnapshot MUST be false so the socket sends a normal delta Hello.
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val sessionEpoch = state.resetFor(endpoint, initialSyncEpoch = "ep-1", initialLastSeenSeq = 20L)
+        assertTrue(state.needsColdStartSnapshot)
+
+        // Populate deck via legacy mergeIfActive (does not clear needsColdStartSnapshot).
+        assertTrue(state.mergeIfActive(endpoint, sessionEpoch, isDemoMode = false, incoming = listOf(makeEvent("evt_live", 21L))))
+        assertTrue(state.needsColdStartSnapshot)
+        assertFalse(state.currentEvents.isEmpty())
+
+        val shouldForceInitialSnapshot = state.needsColdStartSnapshot && state.currentEvents.isEmpty()
+        assertFalse(shouldForceInitialSnapshot)
+
+        val transport = SyncScriptedTransport()
+        val socket = wireCoordinator(
+            state = state,
+            endpoint = endpoint,
+            sessionEpoch = sessionEpoch,
+            transport = transport,
+            initialForceSnapshot = shouldForceInitialSnapshot
+        )
+        socket.connect()
+        val (ws, listener) = transport.sockets[0]
+        listener.onOpen(ws, ok101())
+        assertHelloFrame(ws.sentMessages[0], "ep-1", 20L)
         socket.shutdown()
     }
 }

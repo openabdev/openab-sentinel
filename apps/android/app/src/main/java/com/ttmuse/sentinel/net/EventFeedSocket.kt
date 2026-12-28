@@ -8,6 +8,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
@@ -48,6 +49,7 @@ class EventFeedSocket(
     private val feedTransport: EventFeedTransport,
     private val baseUrl: String,
     initialCursor: Long = 0L,
+    initialForceSnapshot: Boolean = false,
     private val helloProvider: () -> ClientSyncMessage.Hello = {
         ClientSyncMessage.Hello(epoch = null, lastSeenSeq = 0L)
     },
@@ -178,8 +180,9 @@ class EventFeedSocket(
     private var socket: WebSocket? = null
 
     private var socketGeneration = 0L
-    private var forceSnapshotNextOpen = false
+    private var forceSnapshotNextOpen = initialForceSnapshot
     private var pendingForcedSnapshotGen: Long? = null
+    private var snapshotCommitRevision = 0L
 
     val currentGeneration: Long
         get() = synchronized(lock) { socketGeneration }
@@ -230,16 +233,24 @@ class EventFeedSocket(
     }
 
     /**
-     * Confirms an authoritative `Snapshot` was committed on `LiveFeedState` for [expectedGeneration],
-     * clearing both forced-snapshot intent (B11-F2) and consecutive sync resync backoff (B11-F1).
+     * Confirms an authoritative `Snapshot` (WS or sync-header REST) was committed on `LiveFeedState`,
+     * clearing forced-snapshot intent (`Hello(epoch: null, last_seen_seq: 0)`), advancing
+     * [snapshotCommitRevision] so late `Hello` write failures cannot resurrect it (B11-F2), and
+     * resetting consecutive sync resync backoff (B11-F1).
+     *
+     * When [expectedGeneration] is non-null (WS path), fences against superseded generations.
+     * When [expectedGeneration] is null (authoritative REST path, B11-F3), commits against the
+     * active non-stopped socket atomically under [lock].
      */
-    fun confirmSnapshotReceived(expectedGeneration: Long): Boolean {
+    fun confirmSnapshotReceived(expectedGeneration: Long? = null): Boolean {
         synchronized(lock) {
-            if (stopped || expectedGeneration != socketGeneration) return false
+            if (stopped) return false
+            if (expectedGeneration != null && expectedGeneration != socketGeneration) return false
             forceSnapshotNextOpen = false
-            if (pendingForcedSnapshotGen == expectedGeneration) {
+            if (expectedGeneration == null || pendingForcedSnapshotGen == expectedGeneration) {
                 pendingForcedSnapshotGen = null
             }
+            snapshotCommitRevision += 1L
             consecutiveSyncResyncs = 0
             resetReconnectBackoffLocked()
             return true
@@ -260,6 +271,56 @@ class EventFeedSocket(
         }
     }
 
+    private data class SyncResyncScheduleResult(
+        val previous: WebSocket?,
+        val notifyExhausted: Boolean
+    )
+
+    /**
+     * Must be called with [lock] held and `!stopped && !authFailed`.
+     * Retires the active socket, advances [socketGeneration], cancels pending reconnect timers,
+     * increments [consecutiveSyncResyncs], and schedules an exponential-backoff reconnect or
+     * trips the sync resync circuit breaker into low-frequency retry (B11-F1, B2-F1).
+     */
+    private fun scheduleSyncResyncLocked(forceSnapshot: Boolean): SyncResyncScheduleResult {
+        if (forceSnapshot) {
+            forceSnapshotNextOpen = true
+        }
+        pendingForcedSnapshotGen = null
+        reconnectFuture?.cancel(false)
+        reconnectFuture = null
+        val previous = socket
+        socket = null
+        socketGeneration += 1L
+        val nextGen = socketGeneration
+
+        val attempt = consecutiveSyncResyncs
+        consecutiveSyncResyncs += 1
+        val limit = maxSyncResyncAttempts.coerceAtLeast(0)
+        var notifyExhausted = false
+        val delayMs = if (attempt >= limit) {
+            if (!exhaustedNotified) {
+                exhaustedNotified = true
+                notifyExhausted = true
+            }
+            lowFrequencyRetryDelayMillis.coerceAtLeast(0L)
+        } else {
+            reconnectDelayMillis(attempt).coerceAtLeast(0L)
+        }
+        reconnectFuture = scheduler.schedule(
+            {
+                synchronized(lock) {
+                    if (!stopped && !authFailed && nextGen == socketGeneration) {
+                        openSocketLocked()
+                    }
+                }
+            },
+            delayMs,
+            TimeUnit.MILLISECONDS
+        )
+        return SyncResyncScheduleResult(previous = previous, notifyExhausted = notifyExhausted)
+    }
+
     /**
      * Schedules a reconnect for resync with exponential backoff and a consecutive-failure circuit
      * breaker (B11-F1, aligned with iOS `#453`) when [expectedGeneration] matches the active socket
@@ -267,55 +328,61 @@ class EventFeedSocket(
      * generations are ignored without tearing down the healthy socket or arming [forceSnapshotNextOpen].
      *
      * When [forceSnapshot] is `true`, arms a transport flag so the next open sends
-     * `Hello(epoch = null, last_seen_seq = 0)` without mutating `LiveFeedState` early (state
+     * `Hello(epoch: null, last_seen_seq: 0)` without mutating `LiveFeedState` early (state
      * updates only when the authoritative `Snapshot` commits and calls [confirmSnapshotReceived]).
      */
     fun requestResync(forceSnapshot: Boolean = true, expectedGeneration: Long): Boolean {
-        var notifyExhausted = false
-        val previous: WebSocket?
+        val result: SyncResyncScheduleResult
         synchronized(lock) {
             if (expectedGeneration != socketGeneration) return false
-            if (forceSnapshot || pendingForcedSnapshotGen == expectedGeneration) {
-                forceSnapshotNextOpen = true
-            }
-            pendingForcedSnapshotGen = null
-            if (stopped || authFailed) return false
-            reconnectFuture?.cancel(false)
-            reconnectFuture = null
-            previous = socket
-            socket = null
-            socketGeneration += 1L
-            val nextGen = socketGeneration
-
-            val attempt = consecutiveSyncResyncs
-            consecutiveSyncResyncs += 1
-            val limit = maxSyncResyncAttempts.coerceAtLeast(0)
-            val delayMs = if (attempt >= limit) {
-                if (!exhaustedNotified) {
-                    exhaustedNotified = true
-                    notifyExhausted = true
+            val shouldForceSnapshot = forceSnapshot || pendingForcedSnapshotGen == expectedGeneration
+            if (stopped || authFailed) {
+                if (shouldForceSnapshot) {
+                    forceSnapshotNextOpen = true
                 }
-                lowFrequencyRetryDelayMillis.coerceAtLeast(0L)
-            } else {
-                reconnectDelayMillis(attempt).coerceAtLeast(0L)
+                pendingForcedSnapshotGen = null
+                return false
             }
-            reconnectFuture = scheduler.schedule(
-                {
-                    synchronized(lock) {
-                        if (!stopped && !authFailed && nextGen == socketGeneration) {
-                            openSocketLocked()
-                        }
-                    }
-                },
-                delayMs,
-                TimeUnit.MILLISECONDS
-            )
+            result = scheduleSyncResyncLocked(forceSnapshot = shouldForceSnapshot)
         }
-        previous?.cancel()
-        if (notifyExhausted) {
+        result.previous?.cancel()
+        if (result.notifyExhausted) {
             onReconnectExhausted()
         }
         return true
+    }
+
+    private fun handleHelloSendFailure(
+        webSocket: WebSocket,
+        error: Throwable,
+        generation: Long,
+        commitRevision: Long,
+        forceSnapshot: Boolean
+    ) {
+        val detail = formatFailureDetail(error, null)
+        val result: SyncResyncScheduleResult = synchronized(lock) {
+            if (stopped || authFailed || generation != socketGeneration) return
+            // B11 R2-F1 + B11-F2: Always retire and reconnect the active socket on a current-generation
+            // Hello write error (a concurrent REST snapshot advancing snapshotCommitRevision does not
+            // prove WS Hello delivery). Use snapshotCommitRevision == commitRevision solely to decide
+            // whether forced-snapshot intent should be re-armed; if an authoritative Snapshot already
+            // committed, the retry naturally sends a delta Hello.
+            // B2-F1: Route through scheduleSyncResyncLocked so repeated Hello write failures advance
+            // consecutiveSyncResyncs exponential backoff and trip maxSyncResyncAttempts.
+            val shouldForceSnapshot = forceSnapshot && snapshotCommitRevision == commitRevision
+            scheduleSyncResyncLocked(forceSnapshot = shouldForceSnapshot)
+        }
+        val failedSocket = result.previous ?: webSocket
+        failedSocket.cancel()
+        if (result.previous != null && result.previous !== webSocket) {
+            webSocket.cancel()
+        }
+        onTransportError(error)
+        onDisconnectDetail(detail)
+        onStateChange(false)
+        if (result.notifyExhausted) {
+            onReconnectExhausted()
+        }
     }
 
     /**
@@ -410,6 +477,7 @@ class EventFeedSocket(
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val helloJson: String
                 val usedForcedSnapshot: Boolean
+                val commitRevision: Long
                 synchronized(lock) {
                     if (stopped || gen != socketGeneration) return
                     // Do NOT reset reconnectAttempt / exhaustedNotified on transport open alone:
@@ -421,6 +489,7 @@ class EventFeedSocket(
                     reconnectFuture?.cancel(false)
                     reconnectFuture = null
                     usedForcedSnapshot = forceSnapshotNextOpen
+                    commitRevision = snapshotCommitRevision
                     val hello = if (usedForcedSnapshot) {
                         forceSnapshotNextOpen = false
                         pendingForcedSnapshotGen = gen
@@ -430,22 +499,27 @@ class EventFeedSocket(
                     }
                     helloJson = hello.toWireJson()
                 }
-                // B11-F2 twin parity (#453): keep forced-snapshot intent alive if Hello send fails
-                // or the socket drops before an authoritative Snapshot arrives on this generation.
+                // Keep forced-snapshot intent (Hello(epoch: null, last_seen_seq: 0)) armed until an
+                // authoritative Snapshot commits via confirmSnapshotReceived(). Treat a Hello send
+                // failure as a transport failure for this generation (B11-F1), fenced by generation
+                // and snapshotCommitRevision so late write errors cannot resurrect the flag or leave
+                // the socket stuck open without Hello delivery (B11-F2, B11 R2-F1).
+                var sendError: Throwable? = null
                 val sent = try {
                     webSocket.send(helloJson)
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    sendError = t
                     false
                 }
-                if (!sent && usedForcedSnapshot) {
-                    synchronized(lock) {
-                        if (!stopped && gen == socketGeneration) {
-                            forceSnapshotNextOpen = true
-                            if (pendingForcedSnapshotGen == gen) {
-                                pendingForcedSnapshotGen = null
-                            }
-                        }
-                    }
+                if (!sent) {
+                    handleHelloSendFailure(
+                        webSocket = webSocket,
+                        error = sendError ?: IOException("WebSocket Hello send returned false"),
+                        generation = gen,
+                        commitRevision = commitRevision,
+                        forceSnapshot = usedForcedSnapshot
+                    )
+                    return
                 }
                 onStateChange(true)
             }
