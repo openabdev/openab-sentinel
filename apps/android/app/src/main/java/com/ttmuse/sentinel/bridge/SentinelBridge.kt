@@ -6,6 +6,7 @@ import com.ttmuse.sentinel.model.AppTheme
 import com.ttmuse.sentinel.model.AppearanceMode
 import com.ttmuse.sentinel.model.DecisionKind
 import com.ttmuse.sentinel.model.GateEvent
+import com.ttmuse.sentinel.model.GitHubTargetLink
 import com.ttmuse.sentinel.model.ThemeID
 import org.json.JSONObject
 import java.net.URI
@@ -32,8 +33,39 @@ sealed class BridgeError(message: String) : Exception(message) {
  * Strict URL/origin allowlist for WebView navigation and JS bridge calls.
  * Only the bundled placeholder asset and the actively paired daemon origin are permitted.
  */
+sealed class WebViewNavigationDecision {
+    object AllowInWebView : WebViewNavigationDecision()
+    data class OpenExternalGitHub(val canonicalUrl: String) : WebViewNavigationDecision()
+    object Block : WebViewNavigationDecision()
+}
+
 object WebViewOriginAllowlist {
     const val PLACEHOLDER_ASSET_URL = "file:///android_asset/placeholder-card.html"
+
+    /**
+     * Decides how a WebView navigation request should be handled:
+     * - Strictly validated GitHub PR/issue URLs (`#469`) open in the system browser
+     *   (never navigated inside WebView, never mutating card decision state).
+     * - Bundled placeholder asset or active paired origin loads in WebView.
+     * - Everything else is blocked (fail-closed).
+     */
+    fun decideNavigation(
+        url: String?,
+        allowedPairedOrigin: String?,
+        hasUserGesture: Boolean = false
+    ): WebViewNavigationDecision {
+        if (hasUserGesture) {
+            val validGitHubUrl = GitHubTargetLink.validatedWebUrl(url)
+            if (validGitHubUrl != null) {
+                return WebViewNavigationDecision.OpenExternalGitHub(validGitHubUrl)
+            }
+        }
+        return if (isAllowedUrl(url, allowedPairedOrigin)) {
+            WebViewNavigationDecision.AllowInWebView
+        } else {
+            WebViewNavigationDecision.Block
+        }
+    }
 
     fun isAllowedUrl(url: String?, allowedPairedOrigin: String?): Boolean {
         if (url.isNullOrBlank()) return false

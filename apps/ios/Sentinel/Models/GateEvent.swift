@@ -227,12 +227,17 @@ struct GateEvent: Codable, Equatable, Identifiable {
     let expiry: Date
     let status: EventStatus
     let visibility: String?
+    let rawAction: String?
     let payload: DecodedPayload?
     let autopilotDeadlineAt: Date?
     let source: EventSource
 
     var isLocalSimulated: Bool {
         source == .localSimulated
+    }
+
+    var githubTargetLink: GitHubTargetLink? {
+        GitHubTargetLink.fromRawAction(rawAction)
     }
 
     init(
@@ -249,6 +254,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         expiry: Date,
         status: EventStatus = .pending,
         visibility: String? = nil,
+        rawAction: String? = nil,
         payload: DecodedPayload? = nil,
         autopilotDeadlineAt: Date? = nil,
         source: EventSource = .live
@@ -266,6 +272,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         self.expiry = expiry
         self.status = status
         self.visibility = visibility
+        self.rawAction = rawAction
         self.payload = payload
         self.autopilotDeadlineAt = autopilotDeadlineAt
         self.source = source
@@ -310,6 +317,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
             expiry: expiry,
             status: .expired,
             visibility: visibility,
+            rawAction: rawAction,
             payload: payload,
             autopilotDeadlineAt: autopilotDeadlineAt,
             source: source
@@ -365,6 +373,12 @@ struct GateEvent: Codable, Equatable, Identifiable {
             self.status = .pending
         }
         self.visibility = try container.decodeIfPresent(String.self, forKey: .visibility)
+        if let rawActionStr = try? container.decodeIfPresent(String.self, forKey: .rawAction) {
+            let trimmed = rawActionStr.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.rawAction = trimmed.isEmpty ? nil : trimmed
+        } else {
+            self.rawAction = nil
+        }
         // Lenient decoding matching Android (#283): a malformed payload degrades to nil
         // instead of failing the entire GateEvent decode.
         self.payload = try? container.decodeIfPresent(DecodedPayload.self, forKey: .payload)
@@ -425,6 +439,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         case expiry
         case status
         case visibility
+        case rawAction = "raw_action"
         case payload
         case autopilotDeadlineAt = "autopilot_deadline_at"
     }

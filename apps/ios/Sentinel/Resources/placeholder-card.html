@@ -218,6 +218,17 @@
     color: var(--text);
     margin: 0 0 6px 0;
   }
+  .sg-gh-link {
+    color: var(--primary);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    text-decoration-thickness: 1.5px;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+  .card.is-expired .sg-gh-link {
+    color: var(--muted);
+  }
   .sg-reason {
     font-size: 13px;
     line-height: 1.4;
@@ -894,6 +905,105 @@
     return t.noSensitive;
   }
 
+  const GH_HTTP_METHOD_RE = /^[A-Z]+$/;
+  const GH_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+  const GH_REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
+  const GH_NUM_RE = /^[1-9][0-9]{0,9}$/;
+  const GH_WEB_URL_RE = /^https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)\/([A-Za-z0-9._-]{1,100})\/(pull|issues)\/([1-9][0-9]{0,9})$/;
+
+  function isAllowedGitHubWebUrl(rawUrl) {
+    if (typeof rawUrl !== 'string' || !rawUrl) return false;
+    if (/[\u0000-\u001F\u007F\s\\%]|\.\./.test(rawUrl)) return false;
+    const m = GH_WEB_URL_RE.exec(rawUrl);
+    if (!m) return false;
+    const repo = m[2];
+    if (repo === '.' || repo === '..' || repo.includes('..')) return false;
+    return true;
+  }
+
+  function parseGitHubTargetLink(rawAction) {
+    if (typeof rawAction !== 'string') return null;
+    if (/[\u0000-\u001F\u007F]/.test(rawAction)) return null;
+    const trimmed = rawAction.trim();
+    if (!trimmed) return null;
+    const tokens = trimmed.split(/\s+/);
+    let rawPath = null;
+    if (tokens.length === 1) {
+      rawPath = tokens[0];
+    } else if (tokens.length === 2 && GH_HTTP_METHOD_RE.test(tokens[0])) {
+      rawPath = tokens[1];
+    } else {
+      return null;
+    }
+    if (!rawPath.startsWith('/')) return null;
+    if (rawPath.includes('\\') || rawPath.includes('%') || rawPath.includes('..')) return null;
+    const cleanPath = rawPath.split('?')[0].split('#')[0];
+    if (cleanPath.includes(';')) return null;
+    const segments = cleanPath.split('/').filter(Boolean);
+    if (segments.some((s) => s === '.' || s === '..')) return null;
+
+    let offset = 0;
+    if (segments.length >= 2 && segments[0] === 'api' && segments[1] === 'v3') {
+      offset = 2;
+    } else if (segments.length >= 1 && segments[0] === 'github') {
+      offset = 1;
+    }
+    if (segments.length - offset < 5) return null;
+    if (segments[offset] !== 'repos') return null;
+
+    const owner = segments[offset + 1];
+    const repo = segments[offset + 2];
+    const kindSeg = segments[offset + 3];
+    const numSeg = segments[offset + 4];
+    if (!GH_OWNER_RE.test(owner)) return null;
+    if (!GH_REPO_RE.test(repo) || repo === '.' || repo === '..' || repo.includes('..')) return null;
+    const webKind = kindSeg === 'pulls' ? 'pull' : (kindSeg === 'issues' ? 'issues' : null);
+    if (!webKind) return null;
+    if (!GH_NUM_RE.test(numSeg)) return null;
+
+    const url = `https://github.com/${owner}/${repo}/${webKind}/${numSeg}`;
+    if (!isAllowedGitHubWebUrl(url)) return null;
+    return { owner, repo, kind: webKind, number: numSeg, url };
+  }
+
+  function escapeRegExp(s) {
+    return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function linkifyGitHubRef(rawText, target) {
+    const text = String(rawText ?? '');
+    if (!target || !isAllowedGitHubWebUrl(target.url) || !text) {
+      return escapeHtml(text);
+    }
+    const num = escapeRegExp(target.number);
+    const ownerRepo = `${escapeRegExp(target.owner)}\/${escapeRegExp(target.repo)}`;
+    const re = new RegExp(`(${ownerRepo}#${num}|(?:pull\\s+request|pr|issue)\\s+#${num}|#${num})`, 'gi');
+    let out = '';
+    let lastIndex = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      const prev = start > 0 ? text[start - 1] : '';
+      const next = end < text.length ? text[end] : '';
+      const matched = m[0];
+      const startsWithHash = matched.startsWith('#');
+      const isOwnerRepo = matched.includes('/');
+      const prevBad = isOwnerRepo
+        ? /[A-Za-z0-9_./-]/.test(prev)
+        : (startsWithHash ? /[A-Za-z0-9_#]/.test(prev) : /[A-Za-z0-9_]/.test(prev));
+      const nextBad = /[0-9]/.test(next);
+      if (prevBad || nextBad) {
+        continue;
+      }
+      out += escapeHtml(text.slice(lastIndex, start));
+      out += `<a class="sg-gh-link" href="${escapeHtml(target.url)}" rel="noopener noreferrer">${escapeHtml(matched)}</a>`;
+      lastIndex = end;
+    }
+    out += escapeHtml(text.slice(lastIndex));
+    return out;
+  }
+
   function swipeDirectionMap() {
     // Default (false): Left = approve (Go), Right = reject (No Go)
     // Swapped (true):  Right = approve (Go), Left = reject (No Go)
@@ -945,6 +1055,7 @@
 
     const autopilotHtml = renderAutopilotBanner(event);
     const autopilotClass = autopilotHtml ? 'is-autopilot' : '';
+    const ghTarget = parseGitHubTargetLink(event.raw_action);
 
     if (state.theme === 'style-a') {
       // Style A: Title-first layout
@@ -956,9 +1067,9 @@
             <span class="meta-line" style="margin:0;">${escapeHtml(t.styleAPrefix)} · ${escapeHtml(event.id)}</span>
             ${expired ? expiredBadgeHtml : `<span class="risk-badge ${escapeHtml(event.risk)}">${riskLabel(event.risk)}</span>`}
           </div>
-          <div class="card-title">${escapeHtml(event.title)}</div>
+          <div class="card-title">${linkifyGitHubRef(event.title, ghTarget)}</div>
           <div class="meta-strip">
-            <span class="meta-chip">${escapeHtml(t.actionLabel)}<strong>${escapeHtml(event.action)}</strong></span>
+            <span class="meta-chip">${escapeHtml(t.actionLabel)}<strong>${linkifyGitHubRef(event.action, ghTarget)}</strong></span>
             <span class="meta-chip">${escapeHtml(t.targetLabel)}<strong>${escapeHtml(event.target)}</strong></span>
             <span class="meta-chip">${escapeHtml(t.callerLabel)}<strong>${escapeHtml(event.caller)}</strong></span>
           </div>
@@ -995,9 +1106,9 @@
           ${expired ? expiredBadgeHtml : ''}
           <span class="caller-row">${callerSvg}<span>${escapeHtml(event.caller)}</span></span>
         </div>
-        <div class="hero-action">${escapeHtml(actionHeadline)}</div>
+        <div class="hero-action">${linkifyGitHubRef(actionHeadline, ghTarget)}</div>
         <div class="hero-repo">${escapeHtml(repoLine)}</div>
-        <div class="card-title">${escapeHtml(event.title)}</div>
+        <div class="card-title">${linkifyGitHubRef(event.title, ghTarget)}</div>
         ${previewHtml}
         ${reasonHtml}
         <div class="sg-scan">
@@ -1037,7 +1148,7 @@
     }
 
     function onStart(x, y, target, pointerId) {
-      if (target && target.closest('button')) return;
+      if (target && target.closest('button, a')) return;
       startX = x;
       startY = y;
       dx = 0;
@@ -1228,7 +1339,7 @@
 
     function onStart(x, y, target, pointerId) {
       if (isDiscarding) return;
-      if (target && target.closest('button')) return;
+      if (target && target.closest('button, a')) return;
       startX = x;
       startY = y;
       dx = 0;
@@ -1361,6 +1472,19 @@
   }
 
   function attachActionHandlers(container) {
+    container.querySelectorAll('a.sg-gh-link').forEach((link) => {
+      const stopSwipe = (e) => { e.stopPropagation(); };
+      link.addEventListener('pointerdown', stopSwipe);
+      link.addEventListener('mousedown', stopSwipe);
+      link.addEventListener('touchstart', stopSwipe, { passive: true });
+      link.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const href = link.getAttribute('href') || '';
+        if (!isAllowedGitHubWebUrl(href)) {
+          e.preventDefault();
+        }
+      });
+    });
     container.querySelectorAll('button[data-action]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const card = btn.closest('[data-event-id]');

@@ -852,8 +852,10 @@ private struct InlineExpandedCardView: View {
     private var scrollableDetailBody: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
+                let githubTarget = event.githubTargetLink
+                let linkColor = isExpired ? palette.textMuted : palette.primary
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(event.action)
+                    Text(GitHubTargetLink.attributedString(for: event.action, target: githubTarget, linkColor: linkColor))
                         .font(.title.weight(.heavy))
                         .foregroundStyle(isExpired ? palette.textMuted : palette.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -869,7 +871,7 @@ private struct InlineExpandedCardView: View {
                         }
                     }
 
-                    Text(event.title)
+                    Text(GitHubTargetLink.attributedString(for: event.title, target: githubTarget, linkColor: linkColor))
                         .font(.headline.weight(.bold))
                         .foregroundStyle(isExpired ? palette.textMuted : palette.textPrimary)
                         .padding(.top, 4)
@@ -909,6 +911,13 @@ private struct InlineExpandedCardView: View {
             .padding(.vertical, 8)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .environment(\.openURL, OpenURLAction { url in
+            guard let validURL = GitHubTargetLink.validatedWebUrl(url) else {
+                return .discarded
+            }
+            UIApplication.shared.open(validURL, options: [:], completionHandler: nil)
+            return .handled
+        })
         .accessibilityIdentifier("expandedCardScrollView")
     }
 
@@ -1232,6 +1241,53 @@ private struct PayloadFieldRow: View {
     }
 }
 
+enum SentinelWebViewNavigationDecision: Equatable {
+    case allowInWebView
+    case openExternalGitHub(URL)
+    case block
+}
+
+/// Strict navigation policy for iOS `SentinelWebView`.
+///
+/// Intentional parity note vs. Android `WebViewOriginAllowlist`:
+/// - Both platforms require a verified user link-tap gesture (`.linkActivated` on iOS,
+///   `request.hasGesture()` on Android) before opening a strictly validated canonical
+///   `https://github.com/{owner}/{repo}/(pull|issues)/{n}` URL in the system browser.
+/// - Both platforms pin their exact bundled placeholder URL (`Bundle.main` file URL on iOS;
+///   `file:///android_asset/placeholder-card.html` on Android).
+/// - Unlike Android (which also allowlists the active paired daemon origin for a future
+///   daemon-served SPA), iOS `SentinelWebView` strictly loads only the bundled local
+///   `placeholder-card.html` and never navigates to remote paired origins inside `WKWebView`;
+///   all remote non-link navigations fail closed (`.block`).
+enum SentinelWebViewNavigationPolicy {
+    static var bundledPlaceholderURL: URL? {
+        Bundle.main.url(forResource: "placeholder-card", withExtension: "html")?.standardizedFileURL
+    }
+
+    static func decide(
+        url: URL?,
+        navigationType: WKNavigationType,
+        allowedPlaceholderURL: URL? = bundledPlaceholderURL
+    ) -> SentinelWebViewNavigationDecision {
+        if navigationType == .linkActivated {
+            if let validGitHubURL = GitHubTargetLink.validatedWebUrl(url) {
+                return .openExternalGitHub(validGitHubURL)
+            }
+            return .block
+        }
+        guard let url else { return .block }
+        if url.absoluteString == "about:blank" {
+            return .allowInWebView
+        }
+        if url.isFileURL,
+           let expectedURL = allowedPlaceholderURL?.standardizedFileURL,
+           url.standardizedFileURL == expectedURL {
+            return .allowInWebView
+        }
+        return .block
+    }
+}
+
 struct SentinelWebView: UIViewRepresentable {
     let events: [GateEvent]
     let themeID: ThemeID
@@ -1245,13 +1301,17 @@ struct SentinelWebView: UIViewRepresentable {
     let onOpenEvent: (OpenEventRequest) -> Void
     let onDismissExpired: (DismissExpiredRequest) -> Void
     let onRejectMessage: (BridgeError, String) -> Void
+    var onOpenExternalURL: (URL) -> Void = { url in
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onSignDecision: onSignDecision,
             onOpenEvent: onOpenEvent,
             onDismissExpired: onDismissExpired,
-            onRejectMessage: onRejectMessage
+            onRejectMessage: onRejectMessage,
+            onOpenExternalURL: onOpenExternalURL
         )
     }
 
@@ -1323,6 +1383,7 @@ struct SentinelWebView: UIViewRepresentable {
         let onOpenEvent: (OpenEventRequest) -> Void
         let onDismissExpired: (DismissExpiredRequest) -> Void
         let onRejectMessage: (BridgeError, String) -> Void
+        let onOpenExternalURL: (URL) -> Void
 
         var didFinishLoading = false
         var lastThemeID: ThemeID = .default
@@ -1358,14 +1419,44 @@ struct SentinelWebView: UIViewRepresentable {
             onSignDecision: @escaping (SignDecisionRequest) -> Void,
             onOpenEvent: @escaping (OpenEventRequest) -> Void,
             onDismissExpired: @escaping (DismissExpiredRequest) -> Void,
-            onRejectMessage: @escaping (BridgeError, String) -> Void
+            onRejectMessage: @escaping (BridgeError, String) -> Void,
+            onOpenExternalURL: @escaping (URL) -> Void = { url in
+                UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            }
         ) {
             self.onSignDecision = onSignDecision
             self.onOpenEvent = onOpenEvent
             self.onDismissExpired = onDismissExpired
             self.onRejectMessage = onRejectMessage
+            self.onOpenExternalURL = onOpenExternalURL
             super.init()
             self.bridge.delegate = self
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            let decision = handleNavigation(
+                url: navigationAction.request.url,
+                navigationType: navigationAction.navigationType
+            )
+            decisionHandler(decision)
+        }
+
+        func handleNavigation(url: URL?, navigationType: WKNavigationType) -> WKNavigationActionPolicy {
+            switch SentinelWebViewNavigationPolicy.decide(url: url, navigationType: navigationType) {
+            case .allowInWebView:
+                return .allow
+            case .openExternalGitHub(let validURL):
+                DispatchQueue.main.async {
+                    self.onOpenExternalURL(validURL)
+                }
+                return .cancel
+            case .block:
+                return .cancel
+            }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
