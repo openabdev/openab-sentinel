@@ -76,7 +76,8 @@ import com.ttmuse.sentinel.model.SignedAutopilotToggleRequest
 import com.ttmuse.sentinel.model.SignedDecisionRequest
 import com.ttmuse.sentinel.model.ThemeID
 import com.ttmuse.sentinel.net.EventFeedSocket
-import com.ttmuse.sentinel.net.effectiveWsSinceCursor
+import com.ttmuse.sentinel.net.ServerSyncMessage
+import com.ttmuse.sentinel.store.SyncApplyResult
 import com.ttmuse.sentinel.net.GateHttpException
 import com.ttmuse.sentinel.net.NetworkRecoveryGate
 import com.ttmuse.sentinel.net.NetworkRecoveryMonitor
@@ -1304,7 +1305,12 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         initialCatchUpFailed = false
         isSessionAuthBlocked = false
         wsConnected = false
-        val sessionEpoch = liveFeedState.resetFor(profile.endpoint, profile.lastInstanceId)
+        val sessionEpoch = liveFeedState.resetFor(
+            endpoint = profile.endpoint,
+            initialInstanceId = profile.lastInstanceId,
+            initialSyncEpoch = profile.syncEpoch,
+            initialLastSeenSeq = profile.lastSeenSeq
+        )
         val existingKey = keyStoreForProfile(profile).peekExistingKeyInfo()
         val keyMissing = existingKey == null || existingKey.keyId != profile.keyId
         activeProfileKeyPresent = !keyMissing
@@ -1373,8 +1379,19 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         eventSocket = EventFeedSocket(
             feedTransport = activeFeed,
             baseUrl = profile.endpoint,
-            initialCursor = effectiveWsSinceCursor(profile.lastCursor, liveFeedState.currentEvents),
+            initialCursor = profile.lastCursor,
+            initialSyncEpoch = profile.syncEpoch,
+            initialLastSeenSeq = profile.lastSeenSeq,
             locale = store.appLanguage.wireValue,
+            onSyncSnapshot = { snapshot ->
+                runOnUiThread { applySyncSnapshot(snapshot, profile.endpoint, sessionEpoch) }
+            },
+            onSyncEvent = { envelope ->
+                runOnUiThread { applySyncEvent(envelope, profile.endpoint, sessionEpoch) }
+            },
+            onReplayComplete = { replay ->
+                runOnUiThread { applyReplayComplete(replay, profile.endpoint, sessionEpoch) }
+            },
             onEvent = { evt ->
                 runOnUiThread { mergeEvents(listOf(evt), profile.endpoint, sessionEpoch) }
             },
@@ -1489,6 +1506,108 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         ).also { it.connect() }
     }
 
+    private fun applySyncSnapshot(
+        snapshot: ServerSyncMessage.Snapshot,
+        endpoint: String,
+        sessionEpoch: Long
+    ) {
+        val activeProfile = store.getActiveProfile()
+        if (store.demoModeEnabled || activeProfile?.endpoint != endpoint) {
+            return
+        }
+        val previousPendingIds = liveFeedState.currentEvents.mapTo(mutableSetOf()) { it.id }
+        val accepted = liveFeedState.applySyncSnapshot(
+            endpoint = endpoint,
+            epoch = sessionEpoch,
+            isDemoMode = store.demoModeEnabled,
+            snapshotEpoch = snapshot.epoch,
+            snapshotSeq = snapshot.snapshotSeq,
+            pending = snapshot.pending,
+            onSyncStateChanged = { syncEpoch, lastSeenSeq ->
+                store.setSyncState(endpoint, syncEpoch, lastSeenSeq)
+            }
+        )
+        if (accepted) {
+            val reconciledPendingIds = liveFeedState.currentEvents.mapTo(mutableSetOf()) { it.id }
+            ApprovalNotifier.removedEventIds(previousPendingIds, reconciledPendingIds).forEach { dismissedId ->
+                ApprovalNotifier.cancelNotification(this, dismissedId)
+            }
+            ApprovalNotifier.reconcileActiveNotifications(this, reconciledPendingIds)
+            initialCatchUpFailed = false
+            newCardTracker.seedFromSnapshot(snapshot.pending)
+            pushStateToWebView()
+            ensureExpiryTicker()
+        }
+    }
+
+    private fun applySyncEvent(
+        envelope: ServerSyncMessage.Event,
+        endpoint: String,
+        sessionEpoch: Long
+    ) {
+        val activeEndpoint = store.getActiveProfile()?.endpoint
+        if (store.demoModeEnabled || activeEndpoint != endpoint) {
+            return
+        }
+        when (
+            val result = liveFeedState.applySyncEvent(
+                endpoint = endpoint,
+                epoch = sessionEpoch,
+                isDemoMode = store.demoModeEnabled,
+                eventEpoch = envelope.epoch,
+                seq = envelope.seq,
+                eventId = envelope.eventId,
+                kind = envelope.kind,
+                payload = envelope.payload,
+                onSyncStateChanged = { syncEpoch, lastSeenSeq ->
+                    store.setSyncState(endpoint, syncEpoch, lastSeenSeq)
+                }
+            )
+        ) {
+            is SyncApplyResult.Applied -> {
+                if (envelope.payload.status != EventStatus.PENDING || envelope.payload.isExpired()) {
+                    ApprovalNotifier.cancelNotification(this, envelope.eventId)
+                }
+                val newPending = newCardTracker.onLiveEvents(listOf(envelope.payload))
+                if (newPending.isNotEmpty() && AppVisibility.isInForeground) {
+                    NewCardHaptics.pulseNewCard(this)
+                }
+                pushStateToWebView()
+                ensureExpiryTicker()
+            }
+            is SyncApplyResult.Duplicate, is SyncApplyResult.Inactive -> Unit
+            is SyncApplyResult.EpochMismatch -> {
+                Log.w("SentinelWS", "Sync epoch mismatch in LiveFeedState; forcing snapshot resync")
+                eventSocket?.forceSyncSnapshotReconnect()
+            }
+            is SyncApplyResult.Gap -> {
+                Log.w("SentinelWS", "Sync seq gap in LiveFeedState (expected=${result.expectedSeq}, got=${result.receivedSeq}); forcing snapshot resync")
+                eventSocket?.forceSyncSnapshotReconnect()
+            }
+        }
+    }
+
+    private fun applyReplayComplete(
+        replay: ServerSyncMessage.ReplayComplete,
+        endpoint: String,
+        sessionEpoch: Long
+    ) {
+        val activeEndpoint = store.getActiveProfile()?.endpoint
+        if (store.demoModeEnabled || activeEndpoint != endpoint) {
+            return
+        }
+        liveFeedState.applyReplayComplete(
+            endpoint = endpoint,
+            epoch = sessionEpoch,
+            isDemoMode = store.demoModeEnabled,
+            eventEpoch = replay.epoch,
+            latestSeq = replay.latestSeq,
+            onSyncStateChanged = { syncEpoch, lastSeenSeq ->
+                store.setSyncState(endpoint, syncEpoch, lastSeenSeq)
+            }
+        )
+    }
+
     private fun mergeEvents(incoming: List<GateEvent>, endpoint: String, sessionEpoch: Long) {
         val activeEndpoint = store.getActiveProfile()?.endpoint
         if (store.demoModeEnabled || activeEndpoint != endpoint) {
@@ -1532,7 +1651,6 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             return
         }
         val previousPendingIds = liveFeedState.currentEvents.mapTo(mutableSetOf()) { it.id }
-        var reconnectedForPending = false
         val accepted = liveFeedState.reconcileSnapshotIfActive(
             endpoint = endpoint,
             epoch = sessionEpoch,
@@ -1544,16 +1662,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             instanceId = instanceId,
             onCursorReset = { cursor ->
                 store.setCursorAndInstanceId(endpoint, cursor, instanceId)
-                reconnectedForPending =
-                    eventSocket?.ensureCursorCoversPending(cursor, liveFeedState.currentEvents) == true
             },
             onCursorRegressed = { resetCursor ->
-                if (!reconnectedForPending) {
-                    Log.w("SentinelWS", "Cursor regression detected (new=$resetCursor); reconnecting WS")
-                    eventSocket?.resetCursorAndReconnect(
-                        effectiveWsSinceCursor(resetCursor, liveFeedState.currentEvents)
-                    )
-                }
+                Log.w("SentinelWS", "Cursor regression detected (new=$resetCursor); resetting WS cursor")
+                eventSocket?.setCursor(resetCursor)
             }
         )
         if (accepted) {

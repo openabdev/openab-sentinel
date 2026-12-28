@@ -277,6 +277,19 @@ class ProfileStore(
         }
     }
 
+    /**
+     * Atomically persists the `#422` sync protocol cursor pair `(syncEpoch, lastSeenSeq)`
+     * for [endpointRaw].
+     */
+    fun setSyncState(endpointRaw: String, epoch: String?, lastSeenSeq: Long) {
+        val existing = getProfile(endpointRaw) ?: return
+        val normalizedEpoch = epoch?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedSeq = lastSeenSeq.coerceAtLeast(0L)
+        if (normalizedEpoch != existing.syncEpoch || normalizedSeq != existing.lastSeenSeq) {
+            saveProfile(existing.copy(syncEpoch = normalizedEpoch, lastSeenSeq = normalizedSeq))
+        }
+    }
+
     private fun normalizeKey(raw: String): String =
         UrlNormalizer.normalizeBaseUrl(raw, allowDebugLoopbackHttp)
 
