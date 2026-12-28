@@ -48,6 +48,12 @@ object ExpiryPolicy {
     fun isExpiredHttpError(error: Throwable): Boolean =
         error is GateHttpException && error.isEventExpiredError
 
+    fun isAlreadyResolvedHttpError(error: Throwable): Boolean =
+        error is GateHttpException && error.isAlreadyResolvedError
+
+    fun isEventNotFoundHttpError(error: Throwable): Boolean =
+        error is GateHttpException && error.isEventNotFoundError
+
     /**
      * Authoritative pre-sign / post-biometric guard (#304 R1 B11 F1):
      * an event may only be signed when it is NOT tombstoned as expired, is still present in
@@ -448,6 +454,41 @@ class LiveFeedState {
         pruneRetainedExpired(nowEpochMs)
         return expired
     }
+}
+
+/**
+ * Classifies a failure thrown while submitting a signed decision to `POST /api/v1/decisions`.
+ */
+enum class DecisionSubmitErrorAction {
+    DISCARD_EXPIRED,
+    DISCARD_ALREADY_GONE,
+    KEEP_PENDING_AND_SHOW_ERROR
+}
+
+fun classifyDecisionSubmitError(error: Throwable): DecisionSubmitErrorAction = when {
+    ExpiryPolicy.isExpiredHttpError(error) -> DecisionSubmitErrorAction.DISCARD_EXPIRED
+    ExpiryPolicy.isAlreadyResolvedHttpError(error) ||
+        ExpiryPolicy.isEventNotFoundHttpError(error) -> DecisionSubmitErrorAction.DISCARD_ALREADY_GONE
+    else -> DecisionSubmitErrorAction.KEEP_PENDING_AND_SHOW_ERROR
+}
+
+/**
+ * Applies the local state transition for a decision submission error.
+ * - `DISCARD_ALREADY_GONE` (`already_resolved` #411 or `event_not_found` #414): removes the card
+ *   from [liveFeedState] and tombstones it in `decidedIds` so stale WS frames or REST snapshots
+ *   cannot resurrect it.
+ * - Other actions leave [liveFeedState] mutation to the caller (`discardExpiredLocally` or no-op).
+ */
+fun applyDecisionSubmitErrorToFeed(
+    liveFeedState: LiveFeedState,
+    eventId: String,
+    error: Throwable
+): DecisionSubmitErrorAction {
+    val action = classifyDecisionSubmitError(error)
+    if (action == DecisionSubmitErrorAction.DISCARD_ALREADY_GONE) {
+        liveFeedState.removeEvent(eventId)
+    }
+    return action
 }
 
 sealed class UnpairResult {
