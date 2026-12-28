@@ -1216,6 +1216,18 @@ async fn multi_identity_streams_are_strictly_contiguous_and_isolated() {
         .unwrap();
     let report = r_log.prune_retention(now).unwrap();
     assert_eq!(report.events_evicted, 2, "only Bob's excess rows evicted");
+    assert_eq!(
+        report.oldest_retained_seq, 0,
+        "multi-identity aggregate report must not conflate independent per-identity seq floors"
+    );
+    assert_eq!(
+        report.active_device_floor, None,
+        "multi-identity aggregate report must not conflate independent per-identity device floors"
+    );
+    assert_eq!(report.per_identity[BOB].oldest_retained_seq, 3);
+    assert_eq!(report.per_identity[BOB].events_evicted, 2);
+    assert_eq!(report.per_identity[ALICE].oldest_retained_seq, 1);
+    assert_eq!(report.per_identity[ALICE].events_evicted, 0);
     assert_eq!(r_log.meta_for_identity(BOB).unwrap().oldest_retained_seq, 3);
     assert_eq!(
         r_log.meta_for_identity(ALICE).unwrap().oldest_retained_seq,
@@ -1223,4 +1235,223 @@ async fn multi_identity_streams_are_strictly_contiguous_and_isolated() {
     );
 
     server.abort();
+}
+
+#[test]
+fn sync_current_composite_primary_key_isolates_same_event_id_across_identities() {
+    let cfg = SyncConfig {
+        retention_min_events: 1,
+        retention_age_secs: 60,
+        ..SyncConfig::default()
+    };
+    let log = SyncLog::<serde_json::Value>::in_memory(cfg).unwrap();
+    let now = OffsetDateTime::now_utc();
+    let old = now - Duration::days(30);
+    const ALICE: &str = "alice@example.ts.net";
+    const BOB: &str = "bob@example.ts.net";
+
+    // Both Alice and Bob have an event with the exact same `event_id`.
+    log.append_for_identity(
+        ALICE,
+        "shared-evt-1",
+        SyncEventKind::Created,
+        "pending",
+        false,
+        &serde_json::json!({"owner": "alice", "id": "shared-evt-1"}),
+        old,
+    )
+    .unwrap();
+    log.append_for_identity(
+        BOB,
+        "shared-evt-1",
+        SyncEventKind::Created,
+        "pending",
+        false,
+        &serde_json::json!({"owner": "bob", "id": "shared-evt-1"}),
+        old,
+    )
+    .unwrap();
+
+    // Bob resolves his "shared-evt-1" to terminal approved and adds another terminal event.
+    log.append_for_identity(
+        BOB,
+        "shared-evt-1",
+        SyncEventKind::Transition,
+        "approved",
+        true,
+        &serde_json::json!({"owner": "bob", "id": "shared-evt-1", "status": "approved"}),
+        old,
+    )
+    .unwrap();
+    log.append_for_identity(
+        BOB,
+        "bob-term-2",
+        SyncEventKind::Transition,
+        "approved",
+        true,
+        &serde_json::json!({"owner": "bob", "id": "bob-term-2", "status": "approved"}),
+        old,
+    )
+    .unwrap();
+
+    // Alice's pending snapshot MUST still contain her pending "shared-evt-1" (never overwritten).
+    let alice_pending = log.pending_snapshot_for_identity(ALICE).unwrap();
+    assert_eq!(alice_pending.len(), 1);
+    assert_eq!(alice_pending[0]["owner"], "alice");
+
+    // Bob has no pending events.
+    let bob_pending = log.pending_snapshot_for_identity(BOB).unwrap();
+    assert!(bob_pending.is_empty());
+
+    // Retention pruning must join sync_current on (identity, event_id), so Bob's excess terminal
+    // rows evict cleanly without touching or mis-joining Alice's pending row.
+    let report = log.prune_retention(now).unwrap();
+    assert_eq!(report.per_identity[BOB].events_evicted, 2);
+    assert_eq!(report.per_identity[ALICE].events_evicted, 0);
+    assert_eq!(log.pending_snapshot_for_identity(ALICE).unwrap().len(), 1);
+}
+
+#[test]
+fn sync_current_migrates_legacy_single_column_pk_on_open() {
+    let dir = TempDir::new("legacy_pk_migration");
+    let db_path = dir.path.join("legacy_sync.sqlite");
+
+    // Create a legacy DB using the old single-column `event_id TEXT PRIMARY KEY` schema.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sync_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                stream_epoch TEXT NOT NULL,
+                next_tx_seq INTEGER NOT NULL
+            );
+            INSERT INTO sync_meta (id, stream_epoch, next_tx_seq) VALUES (1, 'legacyepoch', 2);
+            CREATE TABLE sync_identities (
+                identity TEXT PRIMARY KEY,
+                next_seq INTEGER NOT NULL,
+                evicted_through_seq INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO sync_identities (identity, next_seq, evicted_through_seq)
+                VALUES ('alice@example.ts.net', 2, 0);
+            CREATE TABLE sync_events (
+                tx_seq INTEGER PRIMARY KEY,
+                identity TEXT NOT NULL,
+                identity_seq INTEGER NOT NULL,
+                event_id TEXT NOT NULL,
+                event_kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                is_terminal INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                UNIQUE(identity, identity_seq)
+            );
+            CREATE TABLE sync_current (
+                event_id TEXT PRIMARY KEY,
+                identity TEXT NOT NULL,
+                latest_seq INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                is_terminal INTEGER NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            INSERT INTO sync_current (event_id, identity, latest_seq, status, is_terminal, payload_json)
+                VALUES ('evt-legacy-1', 'alice@example.ts.net', 1, 'pending', 0, '{\"owner\":\"alice\"}');
+            CREATE TABLE sync_devices (
+                identity TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                last_acked_seq INTEGER NOT NULL DEFAULT 0,
+                last_seen_at INTEGER NOT NULL,
+                PRIMARY KEY (identity, device_id)
+            );",
+        )
+        .unwrap();
+    }
+
+    // Reopening via SyncLog::open must migrate sync_current to PRIMARY KEY (identity, event_id)
+    // while preserving existing rows.
+    let log = SyncLog::<serde_json::Value>::open(&db_path, SyncConfig::default()).unwrap();
+    let now = OffsetDateTime::now_utc();
+    log.append_for_identity(
+        "bob@example.ts.net",
+        "evt-legacy-1",
+        SyncEventKind::Created,
+        "pending",
+        false,
+        &serde_json::json!({"owner": "bob"}),
+        now,
+    )
+    .unwrap();
+
+    let alice_pending = log
+        .pending_snapshot_for_identity("alice@example.ts.net")
+        .unwrap();
+    assert_eq!(alice_pending.len(), 1);
+    assert_eq!(alice_pending[0]["owner"], "alice");
+
+    let bob_pending = log
+        .pending_snapshot_for_identity("bob@example.ts.net")
+        .unwrap();
+    assert_eq!(bob_pending.len(), 1);
+    assert_eq!(bob_pending[0]["owner"], "bob");
+}
+
+#[test]
+fn unscoped_publish_with_multiple_identities_does_not_leak_push_wakeups() {
+    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel"));
+    let now = OffsetDateTime::now_utc();
+    let key_a = TestKey::generate();
+    let key_b = TestKey::generate();
+    const ALICE: &str = "alice@example.ts.net";
+    const BOB: &str = "bob@example.ts.net";
+
+    let enroll_peer = |identity: &str, device_id: &str, key_id: &str, key: &TestKey| {
+        let opts = store.issue_pairing_challenge(identity, now).unwrap();
+        let preimage =
+            canonical_pairing_preimage(RP_ID, identity, device_id, key_id, &opts.challenge)
+                .unwrap();
+        store
+            .enroll_device(
+                &PairingCompleteRequest {
+                    device_id: device_id.to_string(),
+                    key_id: key_id.to_string(),
+                    public_key_x963_b64: key.pub_x963_b64.clone(),
+                    challenge: opts.challenge,
+                    challenge_signature_der_b64: key.sign_b64(preimage.as_bytes()),
+                    passkey_credential_id: None,
+                    apns_token: None,
+                    apns_environment: None,
+                    fcm_token: None,
+                    locale: None,
+                    simulated: false,
+                },
+                identity,
+                now,
+            )
+            .unwrap();
+    };
+    enroll_peer(ALICE, "dev-alice", "key-alice", &key_a);
+    enroll_peer(BOB, "dev-bob", "key-bob", &key_b);
+
+    // Unscoped publish with multiple identities falls back to DEFAULT_SYNC_IDENTITY and must
+    // NOT send APNs/FCM wakeups to either tenant (fail-closed, zero cross-tenant push leak).
+    let unscoped = store
+        .publish_event_atomic(
+            sample_event("evt-unscoped", now + Duration::minutes(5)),
+            now,
+        )
+        .unwrap();
+    assert!(unscoped.should_send_apns.is_empty());
+    assert!(unscoped.should_send_fcm.is_empty());
+
+    // Scoped publish targets ONLY Alice's device and never Bob's.
+    let scoped = store
+        .publish_event_atomic_for_identity(
+            ALICE,
+            sample_event("evt-alice-only", now + Duration::minutes(5)),
+            now,
+        )
+        .unwrap();
+    assert_eq!(scoped.should_send_apns.get("dev-alice"), Some(&true));
+    assert!(!scoped.should_send_apns.contains_key("dev-bob"));
+    assert_eq!(scoped.should_send_fcm.get("dev-alice"), Some(&true));
+    assert!(!scoped.should_send_fcm.contains_key("dev-bob"));
 }

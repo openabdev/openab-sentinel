@@ -603,7 +603,18 @@ a passthrough-only config has no per-UID rules"
             sentinel_gate_core::GateStore::new(gate_config)
         }
     };
-    let apns_state = match apns_wiring::ApnsDaemonState::wire_from_env(&mut app, apns_store) {
+    let apns_listen_env = match apns_wiring::ApnsListenEnv::from_env() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("auth-proxy: {e}");
+            return 2;
+        }
+    };
+    let apns_state = match apns_wiring::ApnsDaemonState::wire_from_env_with_listen(
+        &mut app,
+        apns_store,
+        apns_listen_env.as_ref(),
+    ) {
         Ok(state) => state,
         Err(e) => {
             eprintln!("auth-proxy: APNs configuration error: {e}");
@@ -615,13 +626,6 @@ a passthrough-only config has no per-UID rules"
         .spawn_expiry_sweep(sentinel_gate_core::DEFAULT_EXPIRY_SWEEP_INTERVAL);
     let gate_bridge_task =
         Some(apns_state.spawn_decision_bridge(Arc::clone(&app.hold), app.policy_source()));
-    let apns_listen_env = match apns_wiring::ApnsListenEnv::from_env() {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("auth-proxy: {e}");
-            return 2;
-        }
-    };
     let apns_setup = if let Some(apns_listen) = apns_listen_env {
         // NOTE (#175): When inheriting from [direct_bind], the APNs listener tracks live policy
         // reloads via `app.direct_bind_policy_source()`. Explicit SENTINEL_APNS_REQUIRE_USERS /

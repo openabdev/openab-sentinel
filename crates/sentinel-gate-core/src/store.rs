@@ -1208,9 +1208,11 @@ impl GateStore {
         tailnet_identity: &str,
         now: OffsetDateTime,
     ) -> Result<PairingOptionsResponse, GateError> {
-        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
-        if norm_id.is_empty() {
-            return Err(GateError::untrusted_peer("tailnet identity is empty"));
+        let norm_id = normalize_sync_identity(tailnet_identity);
+        if norm_id.is_empty() || norm_id.chars().any(char::is_control) {
+            return Err(GateError::untrusted_peer(
+                "tailnet identity is empty or contains invalid characters",
+            ));
         }
 
         let mut buf = [0u8; 32];
@@ -1269,9 +1271,11 @@ impl GateStore {
         tailnet_identity: &str,
         now: OffsetDateTime,
     ) -> Result<DeviceProfile, GateError> {
-        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
-        if norm_id.is_empty() {
-            return Err(GateError::untrusted_peer("tailnet identity is empty"));
+        let norm_id = normalize_sync_identity(tailnet_identity);
+        if norm_id.is_empty() || norm_id.chars().any(char::is_control) {
+            return Err(GateError::untrusted_peer(
+                "tailnet identity is empty or contains invalid characters",
+            ));
         }
         if req.simulated && self.config.production_mode {
             self.record_audit(
@@ -1477,7 +1481,7 @@ impl GateStore {
         locale: &str,
         now: OffsetDateTime,
     ) -> Result<DeviceProfile, GateError> {
-        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let norm_id = normalize_sync_identity(tailnet_identity);
         let mut guard = self.inner.write().expect("store lock poisoned");
         let Some(device) = guard.devices.get_mut(device_id) else {
             return Err(GateError::device_not_found(format!(
@@ -1570,7 +1574,7 @@ impl GateStore {
         apns_environment: Option<String>,
         now: OffsetDateTime,
     ) -> Result<DeviceProfile, GateError> {
-        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let norm_id = normalize_sync_identity(tailnet_identity);
         let mut guard = self.inner.write().expect("store lock poisoned");
         let Some(device) = guard.devices.get_mut(device_id) else {
             return Err(GateError::device_not_found(format!(
@@ -1629,7 +1633,7 @@ impl GateStore {
         tailnet_identity: &str,
         now: OffsetDateTime,
     ) -> Result<DeviceProfile, GateError> {
-        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let norm_id = normalize_sync_identity(tailnet_identity);
         let mut guard = self.inner.write().expect("store lock poisoned");
         let Some(device) = guard.devices.get_mut(device_id) else {
             return Err(GateError::device_not_found(format!(
@@ -1762,7 +1766,7 @@ impl GateStore {
         fcm_token: String,
         now: OffsetDateTime,
     ) -> Result<DeviceProfile, GateError> {
-        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let norm_id = normalize_sync_identity(tailnet_identity);
         let mut guard = self.inner.write().expect("store lock poisoned");
         let Some(device) = guard.devices.get_mut(device_id) else {
             return Err(GateError::device_not_found(format!(
@@ -1814,7 +1818,7 @@ impl GateStore {
         tailnet_identity: &str,
         now: OffsetDateTime,
     ) -> Result<DeviceProfile, GateError> {
-        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let norm_id = normalize_sync_identity(tailnet_identity);
         let mut guard = self.inner.write().expect("store lock poisoned");
         let Some(device) = guard.devices.get_mut(device_id) else {
             return Err(GateError::device_not_found(format!(
@@ -1944,7 +1948,7 @@ impl GateStore {
         tailnet_identity: &str,
         now: OffsetDateTime,
     ) -> Result<DeviceProfile, GateError> {
-        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let norm_id = normalize_sync_identity(tailnet_identity);
         let mut guard = self.inner.write().expect("store lock poisoned");
         let Some(device) = guard.devices.get_mut(device_id) else {
             return Err(GateError::device_not_found(format!(
@@ -2019,7 +2023,7 @@ impl GateStore {
     /// Checks whether `tailnet_identity` has at least one active enrolled device.
     /// For device-scoped feed/WS/session resolution, use [`Self::check_peer_feed_access_with_session`].
     pub fn check_peer_feed_access(&self, tailnet_identity: &str) -> Result<String, GateError> {
-        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let norm_id = normalize_sync_identity(tailnet_identity);
         let guard = self.inner.read().expect("store lock poisoned");
         if let Some(active) = guard
             .devices
@@ -2076,7 +2080,13 @@ impl GateStore {
         input: PublishEventInput,
         now: OffsetDateTime,
     ) -> Result<PublishedEvent, GateError> {
-        self.publish_event_atomic_inner(Some(identity), input, now)
+        let norm = normalize_sync_identity(identity);
+        if norm.is_empty() || norm.chars().any(char::is_control) {
+            return Err(GateError::invalid_request(
+                "publish tailnet_identity must be non-empty and must not contain control characters",
+            ));
+        }
+        self.publish_event_atomic_inner(Some(&norm), input, now)
     }
 
     /// Publishes a new `GateEvent` atomically and returns per-device APNs suppression flags
@@ -2186,13 +2196,13 @@ impl GateStore {
         }
         guard.events.insert(internal_key, event.clone());
 
-        // Atomic APNs/FCM suppression decision per active enrolled device of the owning identity.
+        // Atomic APNs/FCM suppression decision strictly scoped to active enrolled devices of
+        // `owner_identity` (zero cross-tenant wakeup leakage, even if unscoped publish fell back
+        // to `DEFAULT_SYNC_IDENTITY` when multiple identities are registered).
         let mut should_send_apns = BTreeMap::new();
         let mut should_send_fcm = BTreeMap::new();
         for device in guard.devices.values() {
-            if !device.revoked
-                && (explicit_identity.is_none() || device.tailnet_identity == owner_identity)
-            {
+            if !device.revoked && device.tailnet_identity == owner_identity {
                 let online = guard.active_ws.get(&device.device_id).copied().unwrap_or(0) > 0;
                 should_send_apns.insert(device.device_id.clone(), !online);
                 should_send_fcm.insert(device.device_id.clone(), !online);
@@ -2599,7 +2609,7 @@ impl GateStore {
 
     /// Returns `true` when any active device belonging to `tailnet_identity` has an active WS.
     pub fn is_peer_online(&self, tailnet_identity: &str) -> bool {
-        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let norm_id = normalize_sync_identity(tailnet_identity);
         let guard = self.inner.read().expect("store lock poisoned");
         guard.devices.values().any(|d| {
             !d.revoked
@@ -2628,7 +2638,7 @@ impl GateStore {
         tailnet_identity: &str,
         now: OffsetDateTime,
     ) -> Result<DecisionOutcome, GateError> {
-        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let norm_id = normalize_sync_identity(tailnet_identity);
         if req.simulated && self.config.production_mode {
             self.record_audit(
                 now,
@@ -3006,7 +3016,7 @@ impl GateStore {
         tailnet_identity: &str,
         now: OffsetDateTime,
     ) -> Result<AutopilotStatusResponse, GateError> {
-        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let norm_id = normalize_sync_identity(tailnet_identity);
 
         if req.mode == AutopilotMode::Orange {
             self.record_audit(
@@ -3251,7 +3261,7 @@ impl GateStore {
         tailnet_identity: &str,
         now: OffsetDateTime,
     ) -> Result<PasskeyRegisterOptionsResponse, GateError> {
-        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let norm_id = normalize_sync_identity(tailnet_identity);
         let mut guard = self.inner.write().expect("store lock poisoned");
         Self::require_owned_active_device(&guard, device_id, &norm_id)?;
 
@@ -3319,7 +3329,7 @@ impl GateStore {
         tailnet_identity: &str,
         now: OffsetDateTime,
     ) -> Result<PasskeyCredentialRecord, GateError> {
-        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let norm_id = normalize_sync_identity(tailnet_identity);
         let mut guard = self.inner.write().expect("store lock poisoned");
 
         if let Err(err) = Self::require_owned_active_device(&guard, &req.device_id, &norm_id) {
@@ -3578,7 +3588,7 @@ impl GateStore {
         tailnet_identity: &str,
         now: OffsetDateTime,
     ) -> Result<PasskeyAuthOptionsResponse, GateError> {
-        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let norm_id = normalize_sync_identity(tailnet_identity);
         let mut guard = self.inner.write().expect("store lock poisoned");
         Self::require_owned_active_device(&guard, device_id, &norm_id)?;
 
@@ -3667,7 +3677,7 @@ impl GateStore {
         tailnet_identity: &str,
         now: OffsetDateTime,
     ) -> Result<PasskeySessionResponse, GateError> {
-        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let norm_id = normalize_sync_identity(tailnet_identity);
         let mut guard = self.inner.write().expect("store lock poisoned");
 
         if let Err(err) = Self::require_owned_active_device(&guard, &req.device_id, &norm_id) {
@@ -3977,7 +3987,7 @@ impl GateStore {
         session_token: Option<&str>,
         now: OffsetDateTime,
     ) -> Result<(String, Option<String>), GateError> {
-        let norm_id = tailnet_identity.trim().to_ascii_lowercase();
+        let norm_id = normalize_sync_identity(tailnet_identity);
         let mut guard = self.inner.write().expect("store lock poisoned");
 
         // Resolve device_id from the presented session bearer first so multi-device

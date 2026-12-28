@@ -3271,6 +3271,7 @@ pending_window_secs = 10
         let mut rx = store.subscribe();
         let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut app, store.clone())
             .expect("attach GateStore");
+        apns.set_publish_identity(Some("alice@example.ts.net".to_string()));
 
         let held_id = "h-cancel-deadline".to_string();
         let initial_gen = app.policy.current().unwrap().generation;

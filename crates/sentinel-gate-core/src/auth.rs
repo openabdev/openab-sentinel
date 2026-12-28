@@ -61,16 +61,27 @@ pub fn verify_whois_enforce(
             GateError::untrusted_peer("tailnet peer identity has no login or node name")
         })?;
 
+    if identity.chars().any(char::is_control) {
+        return Err(GateError::untrusted_peer(
+            "tailnet peer identity contains invalid control characters",
+        ));
+    }
+
     Ok(PeerIdentity {
-        tailnet_identity: identity.to_ascii_lowercase(),
+        tailnet_identity: crate::sync::normalize_sync_identity(identity),
         node_id: peer.node_id.clone(),
     })
 }
 
-/// Validates that a request carries a non-empty `PeerIdentity`.
+/// Validates that a request carries a non-empty `PeerIdentity` without control characters.
 pub fn require_trusted_peer(peer: Option<&PeerIdentity>) -> Result<&PeerIdentity, GateError> {
     match peer {
-        Some(p) if !p.tailnet_identity.trim().is_empty() => Ok(p),
+        Some(p)
+            if !p.tailnet_identity.trim().is_empty()
+                && !p.tailnet_identity.chars().any(char::is_control) =>
+        {
+            Ok(p)
+        }
         _ => Err(GateError::untrusted_peer(
             "missing or untrusted tailnet peer identity",
         )),
