@@ -273,28 +273,43 @@ pub const APNS_ALERT_TITLE_RED: &str = "🔴 Sentinel · Red";
 /// Static generic APNs alert body. Never contains card content or secrets.
 pub const APNS_ALERT_BODY: &str = "New approval request";
 
+/// iOS `Localizable.strings` key for the neutral APNs alert title (`#482`).
+pub const APNS_ALERT_TITLE_LOC_KEY: &str = "notif_wakeup_title";
+
+/// iOS `Localizable.strings` key for the Green tier APNs alert title (`#482`).
+pub const APNS_ALERT_TITLE_LOC_KEY_GREEN: &str = "notif_wakeup_title_green";
+
+/// iOS `Localizable.strings` key for the Orange tier APNs alert title (`#482`).
+pub const APNS_ALERT_TITLE_LOC_KEY_ORANGE: &str = "notif_wakeup_title_orange";
+
+/// iOS `Localizable.strings` key for the Red tier APNs alert title (`#482`).
+pub const APNS_ALERT_TITLE_LOC_KEY_RED: &str = "notif_wakeup_title_red";
+
+/// iOS `Localizable.strings` key for the generic APNs alert body (`#482`).
+pub const APNS_ALERT_BODY_LOC_KEY: &str = "notif_wakeup_body";
+
 /// Default APNs alert sound.
 pub const APNS_ALERT_SOUND: &str = "default";
 
-/// Normalizes a raw tier string into a canonical lowercase tier (`"green"` | `"orange"` | `"red"`).
-/// Returns `None` for empty or unknown values so callers degrade safely to neutral styling.
-pub fn normalize_final_tier(raw: &str) -> Option<&'static str> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "green" => Some("green"),
-        "orange" => Some("orange"),
-        "red" => Some("red"),
-        _ => None,
+/// Returns the static generic APNs alert title fallback for an optional risk tier (`#482`).
+/// Missing tier falls back cleanly to [`APNS_ALERT_TITLE`].
+pub fn apns_alert_title_for_tier(tier: Option<RiskLevel>) -> &'static str {
+    match tier {
+        Some(RiskLevel::None) => APNS_ALERT_TITLE_GREEN,
+        Some(RiskLevel::Orange) => APNS_ALERT_TITLE_ORANGE,
+        Some(RiskLevel::Red) => APNS_ALERT_TITLE_RED,
+        None => APNS_ALERT_TITLE,
     }
 }
 
-/// Returns the static generic APNs alert title for an optional canonical risk tier (`#482`).
-/// Unknown or missing tiers fall back cleanly to [`APNS_ALERT_TITLE`].
-pub fn apns_alert_title_for_tier(tier: Option<&str>) -> &'static str {
-    match tier.and_then(normalize_final_tier) {
-        Some("green") => APNS_ALERT_TITLE_GREEN,
-        Some("orange") => APNS_ALERT_TITLE_ORANGE,
-        Some("red") => APNS_ALERT_TITLE_RED,
-        _ => APNS_ALERT_TITLE,
+/// Returns the iOS `Localizable.strings` `title-loc-key` for an optional risk tier (`#482`).
+/// Ensures remote APNs banners match iOS local notification copy across locales (`en`, `zh-Hant`).
+pub fn apns_alert_title_loc_key_for_tier(tier: Option<RiskLevel>) -> &'static str {
+    match tier {
+        Some(RiskLevel::None) => APNS_ALERT_TITLE_LOC_KEY_GREEN,
+        Some(RiskLevel::Orange) => APNS_ALERT_TITLE_LOC_KEY_ORANGE,
+        Some(RiskLevel::Red) => APNS_ALERT_TITLE_LOC_KEY_RED,
+        None => APNS_ALERT_TITLE_LOC_KEY,
     }
 }
 
@@ -314,6 +329,10 @@ pub struct ApnsWakeupPayload {
 pub struct ApsAlertBody {
     pub title: String,
     pub body: String,
+    #[serde(rename = "title-loc-key")]
+    pub title_loc_key: String,
+    #[serde(rename = "loc-key")]
+    pub loc_key: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,25 +343,22 @@ pub struct ApsWakeupBody {
 
 impl ApnsWakeupPayload {
     pub fn wakeup(event_id: impl Into<String>) -> Self {
-        Self::wakeup_with_raw_tier(event_id, None)
+        Self::wakeup_with_tier(event_id, None)
     }
 
     pub fn wakeup_with_tier(event_id: impl Into<String>, tier: Option<RiskLevel>) -> Self {
-        Self::wakeup_with_raw_tier(event_id, tier.map(RiskLevel::final_tier))
-    }
-
-    pub fn wakeup_with_raw_tier(event_id: impl Into<String>, raw_tier: Option<&str>) -> Self {
-        let canonical = raw_tier.and_then(normalize_final_tier);
         Self {
             aps: ApsWakeupBody {
                 alert: ApsAlertBody {
-                    title: apns_alert_title_for_tier(canonical).to_string(),
+                    title: apns_alert_title_for_tier(tier).to_string(),
                     body: APNS_ALERT_BODY.to_string(),
+                    title_loc_key: apns_alert_title_loc_key_for_tier(tier).to_string(),
+                    loc_key: APNS_ALERT_BODY_LOC_KEY.to_string(),
                 },
                 sound: APNS_ALERT_SOUND.to_string(),
             },
             event_id: event_id.into(),
-            final_tier: canonical.map(str::to_string),
+            final_tier: tier.map(|t| t.final_tier().to_string()),
         }
     }
 }

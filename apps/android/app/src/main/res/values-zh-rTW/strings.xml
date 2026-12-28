@@ -188,4 +188,11 @@
     <string name="history_signature">簽章：%1$s</string>
     <string name="history_cleared_demo">已清除 DEMO 本機決定紀錄</string>
     <string name="history_cleared_live">已清除本機決定紀錄</string>
+
+    <!-- Push notification risk tier banners (#482) -->
+    <string name="notif_wakeup_title">Sentinel</string>
+    <string name="notif_wakeup_title_green">🟢 Sentinel · 綠卡</string>
+    <string name="notif_wakeup_title_orange">🟠 Sentinel · 橘卡</string>
+    <string name="notif_wakeup_title_red">🔴 Sentinel · 紅卡</string>
+    <string name="notif_wakeup_body">新的核准請求</string>
 </resources>

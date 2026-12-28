@@ -1021,10 +1021,10 @@ final class APNsServiceTests: XCTestCase {
             }
         }
 
-        let cases: [(eventId: String, tier: String, title: String, risk: GateEvent.RiskLevel)] = [
-            ("evt-tier-green-1", "green", "🟢 Sentinel · Green", .none),
-            ("evt-tier-orange-1", "orange", "🟠 Sentinel · Orange", .orange),
-            ("evt-tier-red-1", "red", "🔴 Sentinel · Red", .red),
+        let cases: [(eventId: String, tier: String, title: String, zhTitle: String, titleLocKey: String, risk: GateEvent.RiskLevel)] = [
+            ("evt-tier-green-1", "green", "🟢 Sentinel · Green", "🟢 Sentinel · 綠卡", "notif_wakeup_title_green", .none),
+            ("evt-tier-orange-1", "orange", "🟠 Sentinel · Orange", "🟠 Sentinel · 橘卡", "notif_wakeup_title_orange", .orange),
+            ("evt-tier-red-1", "red", "🔴 Sentinel · Red", "🔴 Sentinel · 紅卡", "notif_wakeup_title_red", .red),
         ]
 
         for c in cases {
@@ -1076,7 +1076,9 @@ final class APNsServiceTests: XCTestCase {
                 "aps": [
                     "alert": [
                         "title": c.title,
-                        "body": "New approval request"
+                        "body": "New approval request",
+                        "title-loc-key": c.titleLocKey,
+                        "loc-key": "notif_wakeup_body"
                     ],
                     "sound": "default"
                 ],
@@ -1131,6 +1133,20 @@ final class APNsServiceTests: XCTestCase {
             XCTAssertEqual(localEn.userInfo["final_tier"] as? String, c.tier)
             XCTAssertFalse(localEn.title.contains("Secret"))
             XCTAssertFalse(localEn.body.contains("Secret"))
+
+            // Remote APNs title-loc-key / loc-key resolves identically to local wakeup copy in both en and zh-Hant
+            XCTAssertEqual(L10n.t(c.titleLocKey, .en), localEn.title)
+            XCTAssertEqual(L10n.t("notif_wakeup_body", .en), localEn.body)
+
+            let localZh = WakeupNotificationBuilder.makeContent(
+                language: .zhHant,
+                eventId: c.eventId,
+                risk: c.risk
+            )
+            XCTAssertEqual(localZh.title, c.zhTitle)
+            XCTAssertEqual(localZh.body, "新的核准請求")
+            XCTAssertEqual(L10n.t(c.titleLocKey, .zhHant), localZh.title)
+            XCTAssertEqual(L10n.t("notif_wakeup_body", .zhHant), localZh.body)
         }
 
         // Neutral fallback when risk is nil

@@ -531,7 +531,9 @@ async fn mock_apns_200_jwt_headers_and_wakeup_only_payload() {
             "aps": {
                 "alert": {
                     "title": "🔴 Sentinel · Red",
-                    "body": "New approval request"
+                    "body": "New approval request",
+                    "title-loc-key": "notif_wakeup_title_red",
+                    "loc-key": "notif_wakeup_body"
                 },
                 "sound": "default"
             },
@@ -1112,6 +1114,7 @@ async fn apns_wakeup_carries_final_tier_and_generic_title_for_all_three_tiers_an
             Some("2099-01-01T00:01:00Z".to_string()),
             "green",
             "🟢 Sentinel · Green",
+            "notif_wakeup_title_green",
         ),
         (
             "evt_tier_orange",
@@ -1119,6 +1122,7 @@ async fn apns_wakeup_carries_final_tier_and_generic_title_for_all_three_tiers_an
             None,
             "orange",
             "🟠 Sentinel · Orange",
+            "notif_wakeup_title_orange",
         ),
         (
             "evt_tier_red",
@@ -1126,10 +1130,12 @@ async fn apns_wakeup_carries_final_tier_and_generic_title_for_all_three_tiers_an
             None,
             "red",
             "🔴 Sentinel · Red",
+            "notif_wakeup_title_red",
         ),
     ];
 
-    for (evt_id, risk, autopilot_deadline, expected_tier, expected_title) in cases {
+    for (evt_id, risk, autopilot_deadline, expected_tier, expected_title, expected_loc_key) in cases
+    {
         let mut ev = sample_event(evt_id, now);
         ev.risk = risk;
         ev.autopilot_deadline_at = autopilot_deadline;
@@ -1147,6 +1153,23 @@ async fn apns_wakeup_carries_final_tier_and_generic_title_for_all_three_tiers_an
 
         let captured = mock.captured();
         let req = captured.last().unwrap();
+        assert_eq!(
+            req.headers.get("apns-push-type").unwrap().to_str().unwrap(),
+            "alert"
+        );
+        assert_eq!(
+            req.headers.get("apns-priority").unwrap().to_str().unwrap(),
+            "10"
+        );
+        assert_eq!(
+            req.headers
+                .get("apns-collapse-id")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            evt_id
+        );
+
         let raw_body = std::str::from_utf8(&req.body).unwrap();
         for secret in [
             "SECRET_REPO_TITLE_PR_999",
@@ -1168,7 +1191,9 @@ async fn apns_wakeup_carries_final_tier_and_generic_title_for_all_three_tiers_an
                 "aps": {
                     "alert": {
                         "title": expected_title,
-                        "body": "New approval request"
+                        "body": "New approval request",
+                        "title-loc-key": expected_loc_key,
+                        "loc-key": "notif_wakeup_body"
                     },
                     "sound": "default"
                 },
@@ -1178,23 +1203,22 @@ async fn apns_wakeup_carries_final_tier_and_generic_title_for_all_three_tiers_an
         );
     }
 
-    // Legacy/unknown raw tier falls back safely to neutral title and omits final_tier
-    let unknown = sentinel_gate_core::ApnsWakeupPayload::wakeup_with_raw_tier(
-        "evt_unknown_tier",
-        Some("purple"),
-    );
-    let unknown_val = serde_json::to_value(&unknown).unwrap();
+    // Absent tier (`None`) falls back safely to neutral title/loc-key and omits `final_tier`
+    let neutral = sentinel_gate_core::ApnsWakeupPayload::wakeup_with_tier("evt_neutral_tier", None);
+    let neutral_val = serde_json::to_value(&neutral).unwrap();
     assert_eq!(
-        unknown_val,
+        neutral_val,
         json!({
             "aps": {
                 "alert": {
                     "title": "Sentinel",
-                    "body": "New approval request"
+                    "body": "New approval request",
+                    "title-loc-key": "notif_wakeup_title",
+                    "loc-key": "notif_wakeup_body"
                 },
                 "sound": "default"
             },
-            "event_id": "evt_unknown_tier"
+            "event_id": "evt_neutral_tier"
         })
     );
 }

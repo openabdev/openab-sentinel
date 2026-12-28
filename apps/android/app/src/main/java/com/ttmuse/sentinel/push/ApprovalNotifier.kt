@@ -386,6 +386,32 @@ object ApprovalNotifier {
     const val ACCENT_COLOR_ORANGE: Int = 0xFFF59E0B.toInt()
     const val ACCENT_COLOR_RED: Int = 0xFFEF4444.toInt()
 
+    fun titleResIdForTier(tier: NotificationRiskTier?): Int =
+        when (tier) {
+            NotificationRiskTier.GREEN -> R.string.notif_wakeup_title_green
+            NotificationRiskTier.ORANGE -> R.string.notif_wakeup_title_orange
+            NotificationRiskTier.RED -> R.string.notif_wakeup_title_red
+            null -> R.string.notif_wakeup_title
+        }
+
+    fun resolveNotificationStyle(
+        context: Context,
+        finalTier: String? = null
+    ): NotificationStyle =
+        resolveNotificationStyle(finalTier) { resId -> context.getString(resId) }
+
+    fun resolveNotificationStyle(
+        finalTier: String?,
+        stringResolver: (Int) -> String
+    ): NotificationStyle {
+        val tier = NotificationRiskTier.fromWire(finalTier)
+        val base = resolveNotificationStyle(tier)
+        return base.copy(
+            title = stringResolver(titleResIdForTier(tier)),
+            text = stringResolver(R.string.notif_wakeup_body)
+        )
+    }
+
     fun resolveNotificationStyle(finalTier: String? = null): NotificationStyle =
         resolveNotificationStyle(NotificationRiskTier.fromWire(finalTier))
 
@@ -608,7 +634,7 @@ object ApprovalNotifier {
             hasPermission = { hasNotificationPermission(context) },
             onPostFailure = { Log.w(TAG, "Failed to post wake-up notification") }
         ) {
-            val style = resolveNotificationStyle(finalTier)
+            val style = resolveNotificationStyle(context, finalTier)
             val tag = notificationTagForEvent(eventId)
             val requestCode = pendingIntentRequestCodeForEvent(eventId)
             val intent = Intent(context, MainActivity::class.java).apply {

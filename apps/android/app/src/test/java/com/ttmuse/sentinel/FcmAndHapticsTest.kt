@@ -957,4 +957,67 @@ class FcmAndHapticsTest {
         assertEquals("orange", selected[1].finalTier)
         assertEquals("red", selected[2].finalTier)
     }
+
+    @Test
+    fun localizedNotificationStyleMatchesEnAndZhTwStringResources() {
+        fun parseStringsXml(relativePath: String): Map<String, String> {
+            val file = java.io.File(relativePath).takeIf { it.exists() }
+                ?: java.io.File("app/$relativePath")
+            assertTrue("Missing strings.xml at $relativePath", file.exists())
+            val doc = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+                .newDocumentBuilder()
+                .parse(file)
+            val nodes = doc.getElementsByTagName("string")
+            val result = mutableMapOf<String, String>()
+            for (i in 0 until nodes.length) {
+                val elem = nodes.item(i) as org.w3c.dom.Element
+                result[elem.getAttribute("name")] = elem.textContent
+            }
+            return result
+        }
+
+        val idToName = mapOf(
+            R.string.notif_wakeup_title to "notif_wakeup_title",
+            R.string.notif_wakeup_title_green to "notif_wakeup_title_green",
+            R.string.notif_wakeup_title_orange to "notif_wakeup_title_orange",
+            R.string.notif_wakeup_title_red to "notif_wakeup_title_red",
+            R.string.notif_wakeup_body to "notif_wakeup_body"
+        )
+
+        val enStrings = parseStringsXml("src/main/res/values/strings.xml")
+        val enResolver: (Int) -> String = { resId -> enStrings.getValue(idToName.getValue(resId)) }
+
+        assertEquals("🟢 Sentinel · Green", ApprovalNotifier.resolveNotificationStyle("green", enResolver).title)
+        assertEquals("🟠 Sentinel · Orange", ApprovalNotifier.resolveNotificationStyle("orange", enResolver).title)
+        assertEquals("🔴 Sentinel · Red", ApprovalNotifier.resolveNotificationStyle("red", enResolver).title)
+        assertEquals("Sentinel", ApprovalNotifier.resolveNotificationStyle(null, enResolver).title)
+        assertEquals("New approval request", ApprovalNotifier.resolveNotificationStyle("red", enResolver).text)
+
+        val zhStrings = parseStringsXml("src/main/res/values-zh-rTW/strings.xml")
+        val zhResolver: (Int) -> String = { resId -> zhStrings.getValue(idToName.getValue(resId)) }
+
+        val zhGreen = ApprovalNotifier.resolveNotificationStyle("green", zhResolver)
+        assertEquals("🟢 Sentinel · 綠卡", zhGreen.title)
+        assertEquals("新的核准請求", zhGreen.text)
+        assertEquals(ApprovalNotifier.ACCENT_COLOR_GREEN, zhGreen.accentColor)
+        assertEquals(R.drawable.ic_stat_sentinel_green, zhGreen.smallIconRes)
+
+        val zhOrange = ApprovalNotifier.resolveNotificationStyle("orange", zhResolver)
+        assertEquals("🟠 Sentinel · 橘卡", zhOrange.title)
+        assertEquals("新的核准請求", zhOrange.text)
+        assertEquals(ApprovalNotifier.ACCENT_COLOR_ORANGE, zhOrange.accentColor)
+        assertEquals(R.drawable.ic_stat_sentinel_orange, zhOrange.smallIconRes)
+
+        val zhRed = ApprovalNotifier.resolveNotificationStyle("red", zhResolver)
+        assertEquals("🔴 Sentinel · 紅卡", zhRed.title)
+        assertEquals("新的核准請求", zhRed.text)
+        assertEquals(ApprovalNotifier.ACCENT_COLOR_RED, zhRed.accentColor)
+        assertEquals(R.drawable.ic_stat_sentinel_red, zhRed.smallIconRes)
+
+        val zhFallback = ApprovalNotifier.resolveNotificationStyle("unknown", zhResolver)
+        assertEquals("Sentinel", zhFallback.title)
+        assertEquals("新的核准請求", zhFallback.text)
+        assertEquals(null, zhFallback.accentColor)
+        assertEquals(R.drawable.ic_stat_sentinel, zhFallback.smallIconRes)
+    }
 }

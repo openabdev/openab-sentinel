@@ -2607,7 +2607,9 @@ mod tests {
                 "aps": {
                     "alert": {
                         "title": "🟠 Sentinel · Orange",
-                        "body": "New approval request"
+                        "body": "New approval request",
+                        "title-loc-key": "notif_wakeup_title_orange",
+                        "loc-key": "notif_wakeup_body"
                     },
                     "sound": "default"
                 },
@@ -2648,17 +2650,25 @@ mod tests {
                 RiskLevel::None,
                 "green",
                 "🟢 Sentinel · Green",
+                "notif_wakeup_title_green",
             ),
             (
                 "evt_482_orange",
                 RiskLevel::Orange,
                 "orange",
                 "🟠 Sentinel · Orange",
+                "notif_wakeup_title_orange",
             ),
-            ("evt_482_red", RiskLevel::Red, "red", "🔴 Sentinel · Red"),
+            (
+                "evt_482_red",
+                RiskLevel::Red,
+                "red",
+                "🔴 Sentinel · Red",
+                "notif_wakeup_title_red",
+            ),
         ];
 
-        for (evt_id, risk, expected_tier, expected_title) in cases {
+        for (evt_id, risk, expected_tier, expected_title, expected_loc_key) in cases {
             let mut ev = make_event(evt_id, now);
             ev.risk = risk;
             let (_published, handle) = state.publish(ev, now).unwrap();
@@ -2681,7 +2691,9 @@ mod tests {
                     "aps": {
                         "alert": {
                             "title": expected_title,
-                            "body": "New approval request"
+                            "body": "New approval request",
+                            "title-loc-key": expected_loc_key,
+                            "loc-key": "notif_wakeup_body"
                         },
                         "sound": "default"
                     },
