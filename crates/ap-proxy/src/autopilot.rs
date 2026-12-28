@@ -303,10 +303,6 @@ pub fn classify_operation_categories(
                                 push_unique("comment");
                                 matched = true;
                             }
-                            if f == "addLabelsToLabelable" {
-                                push_unique("label");
-                                matched = true;
-                            }
                             if matches!(f.as_str(), "createIssue" | "updateIssue") {
                                 push_unique("issue_create");
                                 matched = true;
@@ -336,8 +332,11 @@ pub fn classify_operation_categories(
         push_unique("merge");
     }
 
-    // 3. HTTP DELETE (repo/ref/comment/branch-protection/etc.).
-    if method_upper == "DELETE" {
+    // 3. HTTP DELETE (repo/ref/comment/branch-protection/etc.), excluding issue-level label
+    // removal (`DELETE /repos/{o}/{r}/issues/{n}/labels[/{name}]`) which belongs to `"label"`
+    // (`#460`). Repo-level label deletion (`DELETE /repos/{o}/{r}/labels/{name}`) still
+    // classifies as `"delete"` (`Red`).
+    if method_upper == "DELETE" && !is_issue_label_rest_action(&method_upper, &segs) {
         push_unique("delete");
     }
 
@@ -503,8 +502,26 @@ pub fn classify_operation_categories(
         {
             "comment"
         }
-        // GitHub: labels.
-        ("POST", [r, o, repo, issues, num, labels])
+        // GitHub: issue-level label assignment / sync (POST, PUT, DELETE).
+        _ if is_issue_label_rest_action(&method_upper, &segs) => "label",
+        _ => "other",
+    };
+    vec![single]
+}
+
+/// Returns `true` for GitHub issue-level label assignment/sync REST operations (`#460`):
+/// - `POST /repos/{owner}/{repo}/issues/{n}/labels`
+/// - `PUT /repos/{owner}/{repo}/issues/{n}/labels`
+/// - `DELETE /repos/{owner}/{repo}/issues/{n}/labels`
+/// - `DELETE /repos/{owner}/{repo}/issues/{n}/labels/{name}`
+///
+/// Repo-level label definitions (`/repos/{owner}/{repo}/labels[/{name}]`) are explicitly
+/// excluded and return `false`.
+fn is_issue_label_rest_action(method_upper: &str, segs: &[&str]) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let non_empty = |s: &str| !s.is_empty();
+    match (method_upper, segs) {
+        ("POST" | "PUT" | "DELETE", [r, o, repo, issues, num, labels])
             if r.eq_ignore_ascii_case("repos")
                 && non_empty(o)
                 && non_empty(repo)
@@ -512,11 +529,21 @@ pub fn classify_operation_categories(
                 && digits(num)
                 && labels.eq_ignore_ascii_case("labels") =>
         {
-            "label"
+            true
         }
-        _ => "other",
-    };
-    vec![single]
+        ("DELETE", [r, o, repo, issues, num, labels, name])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && issues.eq_ignore_ascii_case("issues")
+                && digits(num)
+                && labels.eq_ignore_ascii_case("labels")
+                && non_empty(name) =>
+        {
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Extract the primary canonical operation category for Layer 2 `[tier_overrides]` lookup (`#460`).
@@ -590,11 +617,32 @@ pub fn scan_payload_patterns(
         }
     }
 
+    // URL path-segment and query-parameter pattern scan (deterministic, linear-time).
+    // Scans BOTH raw and percent-decoded path segments and query keys/values so secrets in
+    // path inputs (e.g. `DELETE .../issues/{n}/labels/{name}`) or query strings cannot bypass
+    // Layer 3 escalation. Never logs raw path or query values — only deterministic category names.
+    for seg in raw_path.split('/') {
+        scan_url_component(seg, false, &mut push_cat);
+    }
+    if let Some((_, query)) = path.split('#').next().unwrap_or("").split_once('?') {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (key, val) = match pair.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (pair, None),
+            };
+            scan_url_component(key, true, &mut push_cat);
+            if let Some(v) = val {
+                scan_url_component(v, true, &mut push_cat);
+            }
+        }
+    }
+
     // Payload content pattern scan (deterministic, linear-time, placeholder-allowlisted).
     // Scans BOTH the raw UTF-8 body AND recursively decoded JSON string values/keys so
     // JSON `\uXXXX` escapes (e.g. `\u0067hp_...`) cannot bypass Layer 3 scanning (`#460` B3).
-    // Coverage scope: inspects request body bytes (path/query are handled by canonicalization
-    // & route/grant policy, not body-pattern scanning).
     if let Some(bytes) = body {
         if !bytes.is_empty() {
             let raw_text = String::from_utf8_lossy(bytes);
@@ -610,6 +658,60 @@ pub fn scan_payload_patterns(
     }
 
     (tier, categories)
+}
+
+fn scan_url_component(
+    raw: &str,
+    plus_as_space: bool,
+    push_cat: &mut impl FnMut(&'static str, RiskLevel),
+) {
+    if raw.is_empty() {
+        return;
+    }
+    scan_text_patterns(raw, push_cat);
+    if raw.contains('%') || (plus_as_space && raw.contains('+')) {
+        let decoded = percent_decode_lossy(raw, plus_as_space);
+        if decoded != raw {
+            scan_text_patterns(&decoded, push_cat);
+            if decoded.contains('%') {
+                let decoded2 = percent_decode_lossy(&decoded, false);
+                if decoded2 != decoded {
+                    scan_text_patterns(&decoded2, push_cat);
+                }
+            }
+        }
+    }
+}
+
+fn percent_decode_lossy(input: &str, plus_as_space: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        if plus_as_space && bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn collect_json_strings(val: &serde_json::Value, out: &mut Vec<String>) {
@@ -1793,7 +1895,6 @@ pending_window_secs = 10
         for query in [
             r#"mutation { addComment(input:{subjectId:"x",body:"hi"}) { clientMutationId } }"#,
             r#"mutation { updateIssueComment(input:{id:"x",body:"hi"}) { clientMutationId } }"#,
-            r#"mutation { addLabelsToLabelable(input:{labelableId:"x",labelIds:[]}) { clientMutationId } }"#,
             r#"mutation { addReaction(input:{subjectId:"x",content:THUMBS_UP}) { clientMutationId } }"#,
             r#"mutation { createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } }"#,
             r#"mutation { addPullRequestReview(input:{pullRequestId:"p"}) { clientMutationId } }"#,
@@ -3459,5 +3560,290 @@ MIIEpAIBAAKCAQEA...
             evaluate_autopilot(rest_merge.final_tier, AutopilotMaxTier::Green, true, true),
             AutopilotOutcome::ManualHold
         );
+    }
+
+    #[test]
+    fn issue_level_label_operations_default_to_green_and_are_autopilot_eligible() {
+        let overrides = TierOverrides::seeded_defaults();
+
+        // REST issue-level label assignment / sync operations -> "label" -> Green.
+        let rest_cases: &[(&str, &str, Option<&[u8]>)] = &[
+            (
+                "POST",
+                "/repos/openabdev/openab-sentinel/issues/460/labels",
+                Some(br#"{"labels":["triage","priority:p1"]}"#),
+            ),
+            (
+                "PUT",
+                "/repos/openabdev/openab-sentinel/issues/460/labels",
+                Some(br#"{"labels":["in-progress"]}"#),
+            ),
+            (
+                "DELETE",
+                "/repos/openabdev/openab-sentinel/issues/460/labels",
+                None,
+            ),
+            (
+                "DELETE",
+                "/repos/openabdev/openab-sentinel/issues/460/labels/bug",
+                None,
+            ),
+            (
+                "DELETE",
+                "/repos/openabdev/openab-sentinel/issues/460/labels/status:ready",
+                None,
+            ),
+        ];
+
+        for (method, path, body) in rest_cases {
+            let d = classify_tier_decision(&overrides, method, path, *body);
+            assert_eq!(
+                d.category, "label",
+                "expected label category for {method} {path}, got {d:?}"
+            );
+            assert_eq!(d.base_tier, RiskLevel::None);
+            assert_eq!(d.override_tier, None);
+            assert_eq!(d.pattern_tier, RiskLevel::None);
+            assert_eq!(d.final_tier, RiskLevel::None, "{method} {path}");
+            assert!(d.scan_categories.is_empty(), "{method} {path}");
+            assert_eq!(
+                evaluate_autopilot(d.final_tier, AutopilotMaxTier::Green, true, false),
+                AutopilotOutcome::AutoApprove,
+                "{method} {path} must be autopilot-eligible under Green grant"
+            );
+        }
+
+        // Option (a): GraphQL label mutations (`Labelable` includes Discussions) stay Red (`other`).
+        let gql_cases: &[(&str, &[u8])] = &[
+            (
+                "addLabelsToLabelable",
+                br#"{"query":"mutation { addLabelsToLabelable(input:{labelableId:\"I_1\",labelIds:[\"L_1\"]}) { clientMutationId } }"}"#,
+            ),
+            (
+                "removeLabelsFromLabelable",
+                br#"{"query":"mutation { removeLabelsFromLabelable(input:{labelableId:\"I_1\",labelIds:[\"L_1\"]}) { clientMutationId } }"}"#,
+            ),
+        ];
+
+        for (op, body) in gql_cases {
+            let d = classify_tier_decision(&overrides, "POST", "/graphql", Some(body));
+            assert_eq!(d.category, "other", "GraphQL {op} must remain other/Red");
+            assert_eq!(d.override_tier, Some(RiskLevel::Red), "GraphQL {op}");
+            assert_eq!(d.final_tier, RiskLevel::Red, "GraphQL {op}");
+            assert_eq!(
+                evaluate_autopilot(d.final_tier, AutopilotMaxTier::Orange, true, true),
+                AutopilotOutcome::ManualHold,
+                "GraphQL {op} must hold under ManualHold"
+            );
+        }
+
+        // Policy override (`[tier_overrides] label = "orange"` / `"red"`) still takes effect.
+        let raised = TierOverrides::seeded_defaults().with_override("label", TierLevel::Orange);
+        let d_raised = classify_tier_decision(
+            &raised,
+            "DELETE",
+            "/repos/openabdev/openab-sentinel/issues/460/labels/bug",
+            None,
+        );
+        assert_eq!(d_raised.category, "label");
+        assert_eq!(d_raised.override_tier, Some(RiskLevel::Orange));
+        assert_eq!(d_raised.final_tier, RiskLevel::Orange);
+    }
+
+    #[test]
+    fn issue_level_label_operations_respect_layer3_monotonic_escalation() {
+        let overrides = TierOverrides::seeded_defaults().with_override("label", TierLevel::Green);
+
+        // Secret GitHub token in label payload MUST escalate to Red.
+        let ghp_body = br#"{"labels":["ghp_abcdefghijklmnopqrstuvwxyz0123456789"]}"#;
+        let d_ghp = classify_tier_decision(
+            &overrides,
+            "POST",
+            "/repos/openabdev/openab-sentinel/issues/460/labels",
+            Some(ghp_body),
+        );
+        assert_eq!(d_ghp.category, "label");
+        assert_eq!(d_ghp.override_tier, Some(RiskLevel::None));
+        assert_eq!(d_ghp.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_ghp.final_tier, RiskLevel::Red);
+        assert!(d_ghp
+            .scan_categories
+            .contains(&"credential_github_token".to_string()));
+        assert_eq!(
+            evaluate_autopilot(d_ghp.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        // Private key block in PUT label-sync payload MUST escalate to Red.
+        let pem_body = br#"{"labels":["-----BEGIN RSA PRIVATE KEY-----"]}"#;
+        let d_pem = classify_tier_decision(
+            &overrides,
+            "PUT",
+            "/repos/openabdev/openab-sentinel/issues/460/labels",
+            Some(pem_body),
+        );
+        assert_eq!(d_pem.category, "label");
+        assert_eq!(d_pem.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_pem.final_tier, RiskLevel::Red);
+        assert!(d_pem
+            .scan_categories
+            .contains(&"credential_private_key".to_string()));
+
+        // Secret token in URL path segment on DELETE .../labels/{name} (no body) MUST escalate to Red.
+        let ghp_tok = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let path_ghp = format!("/repos/openabdev/openab-sentinel/issues/460/labels/{ghp_tok}");
+        let d_path_ghp = classify_tier_decision(&overrides, "DELETE", &path_ghp, None);
+        assert_eq!(d_path_ghp.category, "label");
+        assert_eq!(d_path_ghp.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_path_ghp.final_tier, RiskLevel::Red);
+        assert!(d_path_ghp
+            .scan_categories
+            .contains(&"credential_github_token".to_string()));
+        assert!(
+            !d_path_ghp
+                .scan_categories
+                .iter()
+                .any(|c| c.contains(ghp_tok)),
+            "scan_categories must never contain raw secret values"
+        );
+        assert_eq!(
+            evaluate_autopilot(d_path_ghp.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        // Sentinel caller key in URL path segment (within GitHub's 50-char label limit) MUST escalate to Red.
+        let apk_tok = "apk_0123456789abcdef0123456789abcdef";
+        let path_apk = format!("/repos/openabdev/openab-sentinel/issues/460/labels/{apk_tok}");
+        let d_path_apk = classify_tier_decision(&overrides, "DELETE", &path_apk, None);
+        assert_eq!(d_path_apk.category, "label");
+        assert_eq!(d_path_apk.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_path_apk.final_tier, RiskLevel::Red);
+        assert!(d_path_apk
+            .scan_categories
+            .contains(&"credential_sentinel_key".to_string()));
+        assert_eq!(
+            evaluate_autopilot(d_path_apk.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        // Percent-encoded secret in URL path segment MUST escalate to Red with credential category.
+        let path_enc_ghp =
+            "/repos/openabdev/openab-sentinel/issues/460/labels/ghp%5Fabcdefghijklmnopqrstuvwxyz0123456789";
+        let d_path_enc = classify_tier_decision(&overrides, "DELETE", path_enc_ghp, None);
+        assert_eq!(d_path_enc.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_path_enc.final_tier, RiskLevel::Red);
+        assert!(d_path_enc
+            .scan_categories
+            .contains(&"credential_github_token".to_string()));
+        assert!(d_path_enc
+            .scan_categories
+            .contains(&"ambiguous_encoding".to_string()));
+        assert_eq!(
+            evaluate_autopilot(d_path_enc.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        // Secret token in query parameter value (raw and percent-encoded) MUST escalate to Red.
+        let query_raw =
+            format!("/repos/openabdev/openab-sentinel/issues/460/labels/bug?name={ghp_tok}");
+        let d_q_raw = classify_tier_decision(&overrides, "DELETE", &query_raw, None);
+        assert_eq!(d_q_raw.category, "label");
+        assert_eq!(d_q_raw.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_q_raw.final_tier, RiskLevel::Red);
+        assert!(d_q_raw
+            .scan_categories
+            .contains(&"credential_github_token".to_string()));
+        assert_eq!(
+            evaluate_autopilot(d_q_raw.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        let query_enc = "/repos/openabdev/openab-sentinel/issues/460/labels?name=ghp%5Fabcdefghijklmnopqrstuvwxyz0123456789";
+        let d_q_enc = classify_tier_decision(
+            &overrides,
+            "POST",
+            query_enc,
+            Some(br#"{"labels":["bug"]}"#),
+        );
+        assert_eq!(d_q_enc.category, "label");
+        assert_eq!(d_q_enc.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_q_enc.final_tier, RiskLevel::Red);
+        assert!(d_q_enc
+            .scan_categories
+            .contains(&"credential_github_token".to_string()));
+        assert_eq!(
+            evaluate_autopilot(d_q_enc.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        // Batched GraphQL mutation combining removeLabelsFromLabelable + deleteRepository -> Red.
+        let batched = br#"{"query":"mutation { a: removeLabelsFromLabelable(input:{}) { clientMutationId } b: deleteRepository(input:{}) { clientMutationId } }"}"#;
+        let d_batch = classify_tier_decision(&overrides, "POST", "/graphql", Some(batched));
+        assert_eq!(d_batch.final_tier, RiskLevel::Red);
+    }
+
+    #[test]
+    fn repo_level_label_definitions_remain_red_outside_issue_label_scope() {
+        let overrides = TierOverrides::seeded_defaults();
+
+        // Scope OUT: repo-level label definitions MUST remain Red.
+        let post_repo_label = classify_tier_decision(
+            &overrides,
+            "POST",
+            "/repos/openabdev/openab-sentinel/labels",
+            Some(br#"{"name":"new-label","color":"ededed"}"#),
+        );
+        assert_eq!(post_repo_label.category, "other");
+        assert_eq!(post_repo_label.final_tier, RiskLevel::Red);
+
+        let patch_repo_label = classify_tier_decision(
+            &overrides,
+            "PATCH",
+            "/repos/openabdev/openab-sentinel/labels/bug",
+            Some(br#"{"color":"ff0000"}"#),
+        );
+        assert_eq!(patch_repo_label.category, "other");
+        assert_eq!(patch_repo_label.final_tier, RiskLevel::Red);
+
+        let delete_repo_label = classify_tier_decision(
+            &overrides,
+            "DELETE",
+            "/repos/openabdev/openab-sentinel/labels/bug",
+            None,
+        );
+        assert_eq!(delete_repo_label.category, "delete");
+        assert_eq!(delete_repo_label.final_tier, RiskLevel::Red);
+
+        // Non-numeric issue segment or extra trailing segment must NOT match issue-level labels.
+        let bad_issue_num = classify_tier_decision(
+            &overrides,
+            "DELETE",
+            "/repos/openabdev/openab-sentinel/issues/abc/labels/bug",
+            None,
+        );
+        assert_eq!(bad_issue_num.category, "delete");
+        assert_eq!(bad_issue_num.final_tier, RiskLevel::Red);
+
+        let extra_seg = classify_tier_decision(
+            &overrides,
+            "DELETE",
+            "/repos/openabdev/openab-sentinel/issues/460/labels/bug/extra",
+            None,
+        );
+        assert_eq!(extra_seg.category, "delete");
+        assert_eq!(extra_seg.final_tier, RiskLevel::Red);
+
+        // GraphQL repo-level label mutations remain Red.
+        for (op, expected_cat) in [
+            ("createLabel", "other"),
+            ("updateLabel", "other"),
+            ("deleteLabel", "delete"),
+        ] {
+            let body =
+                format!(r#"{{"query":"mutation {{ {op}(input:{{}}) {{ clientMutationId }} }}"}}"#);
+            let d = classify_tier_decision(&overrides, "POST", "/graphql", Some(body.as_bytes()));
+            assert_eq!(d.category, expected_cat, "GraphQL {op}");
+            assert_eq!(d.final_tier, RiskLevel::Red, "GraphQL {op}");
+        }
     }
 }
