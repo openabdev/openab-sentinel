@@ -1918,6 +1918,7 @@ final class AppState: ObservableObject {
             retainedExpiredCards = []
         }
 
+        let feedState = liveFeedState
         weak var weakSocket: EventFeedSocket?
         let socket = EventFeedSocket(
             feedTransport: wsTransportFactory(),
@@ -1925,8 +1926,7 @@ final class AppState: ObservableObject {
             bearerToken: bearerToken,
             initialCursor: liveFeedState.highestCursor,
             useSyncProtocol: true,
-            initialSyncEpoch: liveFeedState.syncEpoch,
-            initialLastSeenSeq: liveFeedState.lastSeenSeq,
+            helloProvider: { feedState.syncCursorSnapshot.helloMessage },
             locale: appLanguage.rawValue,
             onEvent: { _ in },
             onEventWithGeneration: { [weak self] event, socketGen in
@@ -2222,7 +2222,6 @@ final class AppState: ObservableObject {
                     syncEpoch: syncEpoch,
                     lastSeenSeq: lastSeenSeq
                 )
-                socket?.updateSyncCursor(epoch: syncEpoch, lastSeenSeq: lastSeenSeq)
             },
             onAck: { seq in
                 socket?.sendSyncMessage(.ack(seq: seq))
@@ -2231,7 +2230,7 @@ final class AppState: ObservableObject {
         )
         switch result {
         case .snapshotApplied:
-            socket?.recordSyncProgress()
+            socket?.confirmSnapshotReceived()
             events = liveFeedState.currentEvents
             syncRetainedExpiredFromLiveFeed()
             reconcileSelectedEventForDetail(removedNotice: true)
@@ -2317,11 +2316,6 @@ final class AppState: ObservableObject {
         guard !isDemoMode else { return .noData }
         let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedEndpoint.isEmpty else { return .noData }
-        // B5-F3 convergence: when ?protocol=sync WS is actively connected, it is the single
-        // authoritative state machine; skip parallel legacy REST reconciliation.
-        if eventSocket?.isSyncProtocolEnabled == true && wsConnected {
-            return .noData
-        }
 
         let capturedGeneration = profileGeneration
         if liveFeedState.activeEndpoint != trimmedEndpoint || liveFeedState.activeEpoch != capturedGeneration {
@@ -2339,6 +2333,7 @@ final class AppState: ObservableObject {
         }
         let snapshotStartSeq = liveFeedState.markSnapshotStart()
         let previousCursor = liveFeedState.highestCursor
+        let capturedSyncEpochGeneration = liveFeedState.syncEpochGeneration
         let bearerToken = passkeySession?.sessionToken
         do {
             let snapshot = try await gateClient.fetchPendingEventsSnapshot(
@@ -2349,18 +2344,27 @@ final class AppState: ObservableObject {
             guard profileGeneration == capturedGeneration else { return .noData }
             let previousIds = Set(events.map(\.id))
             let now = nowProvider()
-            let isSyncActive = (eventSocket?.isSyncProtocolEnabled == true && wsConnected)
-            let accepted = liveFeedState.reconcileSnapshotIfActive(
+            let applyResult = liveFeedState.applyRestSnapshot(
                 endpoint: trimmedEndpoint,
                 epoch: capturedGeneration,
                 isDemoMode: isDemoMode,
-                isSyncActive: isSyncActive,
+                syncEpoch: snapshot.syncEpoch,
+                syncSeq: snapshot.syncSeq,
+                oldestRetainedSeq: snapshot.oldestRetainedSeq,
+                expectedSyncEpochGeneration: capturedSyncEpochGeneration,
                 snapshot: snapshot.events,
                 snapshotStartSeq: snapshotStartSeq,
                 previousCursor: previousCursor,
                 latestCursor: snapshot.latestCursor,
                 instanceId: snapshot.instanceId,
                 now: now,
+                onCursorPersisted: { [weak self] syncEpoch, lastSeenSeq in
+                    self?.persistSyncCursor(
+                        endpoint: trimmedEndpoint,
+                        syncEpoch: syncEpoch,
+                        lastSeenSeq: lastSeenSeq
+                    )
+                },
                 onCursorReset: { [weak self] cursor in
                     guard let self else { return }
                     self.persistSnapshotCursorAndInstanceId(
@@ -2375,23 +2379,7 @@ final class AppState: ObservableObject {
                     self.eventSocket?.resetCursorAndReconnect(resetCursor)
                 }
             )
-            guard accepted else { return .noData }
-            // B5-F3 convergence: consume parsed REST sync headers on disconnected/background refresh.
-            liveFeedState.adoptRestSyncHeadersIfValid(
-                endpoint: trimmedEndpoint,
-                epoch: capturedGeneration,
-                isDemoMode: isDemoMode,
-                syncEpoch: snapshot.syncEpoch,
-                syncSeq: snapshot.syncSeq,
-                onCursorPersisted: { [weak self] syncEpoch, lastSeenSeq in
-                    self?.persistSyncCursor(
-                        endpoint: trimmedEndpoint,
-                        syncEpoch: syncEpoch,
-                        lastSeenSeq: lastSeenSeq
-                    )
-                    self?.eventSocket?.updateSyncCursor(epoch: syncEpoch, lastSeenSeq: lastSeenSeq)
-                }
-            )
+            guard case .applied = applyResult else { return .noData }
             events = liveFeedState.currentEvents
             syncRetainedExpiredFromLiveFeed()
             reconcileSelectedEventForDetail(removedNotice: true)

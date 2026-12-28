@@ -5,6 +5,7 @@ private final class SyncRecordingWebSocketHandle: EventFeedWebSocketHandle {
     var resumed = false
     var cancelled = false
     var sentStrings: [String] = []
+    var nextSendError: Error?
     var pendingReceive: ((Result<URLSessionWebSocketTask.Message, Error>) -> Void)?
 
     func resume() { resumed = true }
@@ -13,7 +14,9 @@ private final class SyncRecordingWebSocketHandle: EventFeedWebSocketHandle {
         if case .string(let text) = message {
             sentStrings.append(text)
         }
-        completionHandler(nil)
+        let error = nextSendError
+        nextSendError = nil
+        completionHandler(error)
     }
 
     func sendPing(pongReceiveHandler: @escaping (Error?) -> Void) {
@@ -218,12 +221,13 @@ final class SyncProtocolTests: XCTestCase {
     func testWebSocketOpenSendsHelloHandshakeOnSyncProtocol() throws {
         let transport = SyncRecordingTransport()
         var scheduledWorks: [() -> Void] = []
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-42", initialLastSeenSeq: 7)
         let socket = EventFeedSocket(
             feedTransport: transport,
             baseUrl: endpoint,
             useSyncProtocol: true,
-            initialSyncEpoch: "ep-42",
-            initialLastSeenSeq: 7,
+            helloProvider: { feed.syncCursorSnapshot.helloMessage },
             pingInterval: 0,
             onEvent: { _ in },
             onResyncRequested: { _ in },
@@ -917,12 +921,13 @@ final class SyncProtocolTests: XCTestCase {
         var scheduledWorks: [() -> Void] = []
         var exhaustedCount = 0
 
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-1", initialLastSeenSeq: 1)
         let socket = EventFeedSocket(
             feedTransport: transport,
             baseUrl: endpoint,
             useSyncProtocol: true,
-            initialSyncEpoch: "ep-1",
-            initialLastSeenSeq: 1,
+            helloProvider: { feed.syncCursorSnapshot.helloMessage },
             onEvent: { _ in },
             onResyncRequested: { _ in },
             maxSyncResyncAttempts: 3,
@@ -961,41 +966,281 @@ final class SyncProtocolTests: XCTestCase {
         socket.disconnect()
     }
 
-    /// B5-F3 convergence: sync-active guards legacy REST reconcile, and disconnected REST consumes sync headers.
-    @MainActor
-    func testSyncActiveBlocksLegacyRestReconcileAndDisconnectedRestAdoptsSyncHeaders() async {
+    /// #441 AC1 + rapid-reconnect race: EventFeedSocket reads LiveFeedState.syncCursorSnapshot
+    /// synchronously via helloProvider (no shadow cursor). Rapid reconnect immediately after a
+    /// committed transition must NEVER send a stale Hello, and forceSnapshot must not mutate
+    /// LiveFeedState's committed cursor early.
+    func testSingleOwnerRapidReconnectNeverSendsStaleHelloAndForceSnapshotPreservesCommittedCursor() throws {
         let feed = LiveFeedState()
-        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-sync", initialLastSeenSeq: 20)
-        let blocked = feed.reconcileSnapshotIfActive(
+        feed.reset(endpoint: endpoint, epoch: 1)
+        XCTAssertEqual(feed.syncCursorSnapshot, .initial)
+
+        let transport = SyncRecordingTransport()
+        var scheduledWorks: [() -> Void] = []
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: endpoint,
+            useSyncProtocol: true,
+            helloProvider: { feed.syncCursorSnapshot.helloMessage },
+            pingInterval: 0,
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            scheduleWork: { _, work in
+                scheduledWorks.append(work)
+                return DispatchWorkItem {}
+            }
+        )
+
+        // 1. Initial connect before any epoch is established -> Hello(nil, 0)
+        socket.connect()
+        transport.opened[0].listener.onOpen(nil)
+        let hello0 = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport.opened[0].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertTrue(hello0["epoch"] is NSNull)
+        XCTAssertEqual(hello0["last_seen_seq"] as? UInt64, 0)
+
+        // 2. LiveFeedState commits Snapshot(ep-1, seq=10) + Event(ep-1, seq=11) with NO socket cursor push
+        _ = feed.applySyncSnapshot(
             endpoint: endpoint,
             epoch: 1,
             isDemoMode: false,
-            isSyncActive: true,
-            snapshot: [makeEvent(id: "evt-stale", cursor: 5, status: .pending)],
+            snapshot: SyncSnapshot(
+                epoch: "ep-1",
+                snapshotSeq: 10,
+                oldestRetainedSeq: 1,
+                reason: .initial,
+                pending: [makeEvent(id: "evt-10", cursor: 10, status: .pending)]
+            ),
             now: now
         )
-        XCTAssertFalse(blocked, "reconcileSnapshotIfActive must refuse writes when isSyncActive == true")
+        _ = feed.applySyncEvent(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            envelope: SyncEventEnvelope(
+                epoch: "ep-1",
+                seq: 11,
+                eventId: "evt-11",
+                kind: .created,
+                payload: makeEvent(id: "evt-11", cursor: 11, status: .pending)
+            ),
+            now: now
+        )
+        XCTAssertEqual(feed.syncCursorSnapshot, SyncCursorSnapshot(epoch: "ep-1", lastSeenSeq: 11))
 
-        // AppState: when sync WS is connected, refreshPendingEvents skips REST fetch completely
-        let suiteName = "sentinel.sync.b5f3.\(UUID().uuidString)"
+        // 3. Rapid drop + immediate reconnect must read committed (ep-1, 11) synchronously (never stale)
+        transport.opened[0].listener.onClosed(1006, "abnormal")
+        XCTAssertEqual(scheduledWorks.count, 1)
+        scheduledWorks.removeFirst()()
+        XCTAssertEqual(transport.opened.count, 2)
+        transport.opened[1].listener.onOpen(nil)
+
+        let hello1 = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport.opened[1].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(hello1["epoch"] as? String, "ep-1")
+        XCTAssertEqual(hello1["last_seen_seq"] as? UInt64, 11)
+
+        // 4. requestSyncResync(forceSnapshot: true) sends Hello(nil, 0) on next open
+        //    WITHOUT mutating LiveFeedState's committed cursor early.
+        socket.requestSyncResync(forceSnapshot: true)
+        XCTAssertEqual(feed.syncEpoch, "ep-1")
+        XCTAssertEqual(feed.lastSeenSeq, 11)
+        XCTAssertEqual(feed.syncCursorSnapshot, SyncCursorSnapshot(epoch: "ep-1", lastSeenSeq: 11))
+
+        scheduledWorks.removeFirst()()
+        transport.opened[2].listener.onOpen(nil)
+        let helloForced = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport.opened[2].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertTrue(helloForced["epoch"] is NSNull)
+        XCTAssertEqual(helloForced["last_seen_seq"] as? UInt64, 0)
+
+        // 5. Drop BEFORE authoritative Snapshot commits keeps forced-snapshot intent armed (B11-F2 / B5-F1)
+        transport.opened[2].listener.onClosed(1006, "drop")
+        scheduledWorks.removeFirst()()
+        transport.opened[3].listener.onOpen(nil)
+        let helloStillForced = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport.opened[3].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertTrue(helloStillForced["epoch"] is NSNull)
+        XCTAssertEqual(helloStillForced["last_seen_seq"] as? UInt64, 0)
+
+        // 6. Once authoritative Snapshot commits (confirmSnapshotReceived), subsequent reconnect uses LiveFeedState's committed cursor
+        socket.confirmSnapshotReceived()
+        transport.opened[3].listener.onClosed(1006, "drop-after-snapshot")
+        scheduledWorks.removeFirst()()
+        transport.opened[4].listener.onOpen(nil)
+        let helloAfterSnapshot = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport.opened[4].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(helloAfterSnapshot["epoch"] as? String, "ep-1")
+        XCTAssertEqual(helloAfterSnapshot["last_seen_seq"] as? UInt64, 11)
+
+        socket.disconnect()
+    }
+
+    /// #441 AC2 + AC4: Single-writer REST snapshot convergence through LiveFeedState.
+    /// Proves stale REST no-op, equal-seq REST no-op, fresher REST atomic REPLACE (preserving
+    /// LOCAL_SIMULATED), epoch-change tombstone clear, and headerless REST rejection while synced.
+    func testApplyRestSnapshotConvergesStaleFresherEpochChangeAndHeaderlessFallback() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1)
+
+        // Pre-sync headerless server fallback works when syncEpoch == nil
+        let legacyRes = feed.applyRestSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            syncEpoch: nil,
+            syncSeq: nil,
+            snapshot: [makeEvent(id: "evt-legacy", cursor: 5, status: .pending)],
+            latestCursor: 5,
+            instanceId: "inst-legacy",
+            now: now
+        )
+        XCTAssertEqual(legacyRes, .applied(syncEpoch: nil, lastSeenSeq: nil))
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-legacy"])
+        XCTAssertNil(feed.syncEpoch)
+
+        // Establish sync epoch via WS Snapshot(ep-1, seq=10) + Event(ep-1, seq=11)
+        _ = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-1",
+                snapshotSeq: 10,
+                oldestRetainedSeq: 1,
+                reason: .initial,
+                pending: [makeEvent(id: "evt-10", cursor: 10, status: .pending)]
+            ),
+            now: now
+        )
+        _ = feed.applySyncEvent(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            envelope: SyncEventEnvelope(
+                epoch: "ep-1",
+                seq: 11,
+                eventId: "evt-11",
+                kind: .created,
+                payload: makeEvent(id: "evt-11", cursor: 11, status: .pending)
+            ),
+            now: now
+        )
+
+        // AC4a: Late REST snapshot (seq=9) after WS Event(seq=11) -> stale no-op
+        var persistCalls = 0
+        let staleRes = feed.applyRestSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            syncEpoch: "ep-1",
+            syncSeq: 9,
+            snapshot: [makeEvent(id: "evt-old", cursor: 9, status: .pending)],
+            now: now,
+            onCursorPersisted: { _, _ in persistCalls += 1 }
+        )
+        XCTAssertEqual(staleRes, .staleIgnored(currentEpoch: "ep-1", currentSeq: 11, receivedSeq: 9))
+        XCTAssertEqual(feed.lastSeenSeq, 11)
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-10", "evt-11"])
+        XCTAssertEqual(persistCalls, 0)
+
+        // Equal seq (seq=11) is also an idempotent no-op
+        let equalRes = feed.applyRestSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            syncEpoch: "ep-1",
+            syncSeq: 11,
+            snapshot: [],
+            now: now,
+            onCursorPersisted: { _, _ in persistCalls += 1 }
+        )
+        XCTAssertEqual(equalRes, .staleIgnored(currentEpoch: "ep-1", currentSeq: 11, receivedSeq: 11))
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-10", "evt-11"])
+        XCTAssertEqual(persistCalls, 0)
+
+        // Headerless REST must NEVER overwrite an established sync epoch
+        let headerlessRes = feed.applyRestSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            syncEpoch: nil,
+            syncSeq: nil,
+            snapshot: [makeEvent(id: "evt-rogue", cursor: 99, status: .pending)],
+            now: now,
+            onCursorPersisted: { _, _ in persistCalls += 1 }
+        )
+        XCTAssertEqual(headerlessRes, .ignoredHeaderlessWhileSynced(currentEpoch: "ep-1", currentSeq: 11))
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-10", "evt-11"])
+        XCTAssertEqual(persistCalls, 0)
+
+        // Mark evt-decided locally decided so we can verify same-epoch suppression and epoch-change clear
+        feed.removeEvent(eventId: "evt-decided")
+
+        // AC4b: Fresher REST snapshot (seq=15) -> atomic REPLACE + advances cursor + publishes snapshot
+        var persistedCursor: (String, UInt64)?
+        let fresherRes = feed.applyRestSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            syncEpoch: "ep-1",
+            syncSeq: 15,
+            snapshot: [
+                makeEvent(id: "evt-decided", cursor: 14, status: .pending),
+                makeEvent(id: "evt-15", cursor: 15, status: .pending)
+            ],
+            now: now,
+            onCursorPersisted: { ep, seq in persistedCursor = (ep, seq) }
+        )
+        XCTAssertEqual(fresherRes, .applied(syncEpoch: "ep-1", lastSeenSeq: 15))
+        XCTAssertEqual(feed.syncEpoch, "ep-1")
+        XCTAssertEqual(feed.lastSeenSeq, 15)
+        XCTAssertEqual(feed.syncCursorSnapshot, SyncCursorSnapshot(epoch: "ep-1", lastSeenSeq: 15))
+        XCTAssertEqual(persistedCursor?.0, "ep-1")
+        XCTAssertEqual(persistedCursor?.1, 15)
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-15"], "Same-epoch REST snapshot must still respect decidedIds")
+
+        // AC4c: REST snapshot with new syncEpoch -> atomic REPLACE + clears decidedIds
+        let newEpochRes = feed.applyRestSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            syncEpoch: "ep-2",
+            syncSeq: 3,
+            snapshot: [makeEvent(id: "evt-decided", cursor: 3, status: .pending)],
+            now: now,
+            onCursorPersisted: { ep, seq in persistedCursor = (ep, seq) }
+        )
+        XCTAssertEqual(newEpochRes, .applied(syncEpoch: "ep-2", lastSeenSeq: 3))
+        XCTAssertEqual(feed.syncEpoch, "ep-2")
+        XCTAssertEqual(feed.lastSeenSeq, 3)
+        XCTAssertEqual(feed.syncCursorSnapshot, SyncCursorSnapshot(epoch: "ep-2", lastSeenSeq: 3))
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-decided"], "New epoch must clear decidedIds")
+        XCTAssertEqual(persistedCursor?.0, "ep-2")
+        XCTAssertEqual(persistedCursor?.1, 3)
+    }
+
+    /// #441 AC2 + AC4 end-to-end: AppState.refreshPendingEvents converges through LiveFeedState
+    /// without the interim isSyncActive block guard, and WS reconnect Hello always reflects the
+    /// latest committed (syncEpoch, lastSeenSeq) whether advanced by WS or REST.
+    @MainActor
+    func testAppStateRefreshPendingEventsConvergesWithActiveSyncWSAndAdvancesReconnectHello() async throws {
+        let suiteName = "sentinel.sync.441.e2e.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         defaults.set(endpoint, forKey: "sentinel.endpoint")
-        defaults.set("dev-b5f3", forKey: "sentinel.paired_device_id")
+        defaults.set("dev-441", forKey: "sentinel.paired_device_id")
         defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
         defaults.set("key-sync-01", forKey: "sentinel.paired_key_id")
 
         let transport = SyncRecordingTransport()
         let stubGate = SyncStubGateClient()
-        stubGate.snapshotResponse = EventsSnapshot(
-            events: [makeEvent(id: "evt-bg", cursor: 30, status: .pending, expiryOffset: 60 * 60 * 24 * 365 * 50)],
-            latestCursor: 30,
-            instanceId: "inst-1",
-            syncEpoch: "ep-rest",
-            syncSeq: 30,
-            oldestRetainedSeq: 1
-        )
         let appState = AppState(
             passkeySessionStore: SyncInMemoryPasskeySessionStore(),
             keyStore: SyncStubKeyStore(),
@@ -1004,24 +1249,62 @@ final class SyncProtocolTests: XCTestCase {
             wsTransportFactory: { transport }
         )
 
-        // While WS is disconnected, REST refresh runs and adopts REST sync headers
-        let bgResult = await appState.refreshPendingEvents()
-        XCTAssertEqual(bgResult, .newData)
-        XCTAssertEqual(stubGate.fetchCount, 1)
-        XCTAssertEqual(appState.liveFeedState.syncEpoch, "ep-rest")
-        XCTAssertEqual(appState.liveFeedState.lastSeenSeq, 30)
-
-        // Once sync WS is connected, refreshPendingEvents skips REST to eliminate dual-writer race
+        // 1. Connect WS and advance to (ep-1, seq=11) via WS Snapshot + Event
         appState.connectEventFeedIfNeeded()
         transport.opened[0].listener.onOpen(nil)
-        for _ in 0..<20 {
-            if appState.wsConnected { break }
+        let snapJSON = #"{"type":"snapshot","epoch":"ep-1","snapshot_seq":10,"oldest_retained_seq":1,"reason":"initial","pending":[\#(makeEventJSON(id: "evt-10", seq: 10, status: "pending"))]}"#
+        let ev11JSON = #"{"type":"event","epoch":"ep-1","seq":11,"event_id":"evt-11","kind":"created","payload":\#(makeEventJSON(id: "evt-11", seq: 11, status: "pending"))}"#
+        transport.opened[0].listener.onMessage(snapJSON)
+        transport.opened[0].listener.onMessage(ev11JSON)
+
+        for _ in 0..<40 {
+            if appState.wsConnected && appState.liveFeedState.lastSeenSeq == 11 { break }
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTAssertTrue(appState.wsConnected)
-        let activeResult = await appState.refreshPendingEvents()
-        XCTAssertEqual(activeResult, .noData)
-        XCTAssertEqual(stubGate.fetchCount, 1, "Must not issue legacy REST reconcile while sync WS is connected")
+        XCTAssertEqual(appState.liveFeedState.lastSeenSeq, 11)
+        XCTAssertEqual(appState.events.map(\.id), ["evt-10", "evt-11"])
+
+        // 2. While WS is connected, stale REST response (ep-1, seq=9) is a safe no-op
+        stubGate.snapshotResponse = EventsSnapshot(
+            events: [makeEvent(id: "evt-stale-9", cursor: 9, status: .pending, expiryOffset: 60 * 60 * 24 * 365 * 50)],
+            latestCursor: 9,
+            instanceId: "inst-1",
+            syncEpoch: "ep-1",
+            syncSeq: 9,
+            oldestRetainedSeq: 1
+        )
+        let staleRest = await appState.refreshPendingEvents()
+        XCTAssertEqual(staleRest, .noData)
+        XCTAssertEqual(appState.liveFeedState.lastSeenSeq, 11)
+        XCTAssertEqual(appState.events.map(\.id), ["evt-10", "evt-11"])
+
+        // 3. Disconnect WS; fresher REST response (ep-1, seq=15) replaces cards & advances cursor
+        appState.disconnectEventFeed()
+        stubGate.snapshotResponse = EventsSnapshot(
+            events: [makeEvent(id: "evt-rest-15", cursor: 15, status: .pending, expiryOffset: 60 * 60 * 24 * 365 * 50)],
+            latestCursor: 15,
+            instanceId: "inst-1",
+            syncEpoch: "ep-1",
+            syncSeq: 15,
+            oldestRetainedSeq: 1
+        )
+        let fresherRest = await appState.refreshPendingEvents()
+        XCTAssertEqual(fresherRest, .newData)
+        XCTAssertEqual(appState.liveFeedState.syncEpoch, "ep-1")
+        XCTAssertEqual(appState.liveFeedState.lastSeenSeq, 15)
+        XCTAssertEqual(appState.events.map(\.id), ["evt-rest-15"])
+
+        // 4. Reconnect WS -> Hello MUST carry last_seen_seq=15 from LiveFeedState's single authority
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 2)
+        transport.opened[1].listener.onOpen(nil)
+        let reconnectHello = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport.opened[1].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(reconnectHello["type"] as? String, "hello")
+        XCTAssertEqual(reconnectHello["epoch"] as? String, "ep-1")
+        XCTAssertEqual(reconnectHello["last_seen_seq"] as? UInt64, 15)
         appState.disconnectEventFeed()
     }
 
@@ -1160,5 +1443,258 @@ final class SyncProtocolTests: XCTestCase {
         }
         XCTAssertTrue(ackFound, "Client must send Ack { seq: 43 } after applying N+1 transition")
         appState2.disconnectEventFeed()
+    }
+
+    /// B11-F1 regression: after `ep-old -> ep-new`, a delayed REST snapshot carrying the retired
+    /// `ep-old` epoch MUST be ignored (no cursor regression, no tombstone clearing, no card resurrection),
+    /// while an authoritative WS `Snapshot` can still recover a legitimate server rollback/restore.
+    /// Also verifies `expectedSyncEpochGeneration` fences in-flight REST epoch transitions raced
+    /// against a newer committed epoch.
+    func testApplyRestSnapshotRejectsRetiredEpochAfterNewerEpochCommit() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1)
+
+        // 1. Commit ep-old at seq=100
+        let snapOld = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-old",
+                snapshotSeq: 100,
+                oldestRetainedSeq: 1,
+                reason: .initial,
+                pending: [makeEvent(id: "evt-old-1", cursor: 100, status: .pending)]
+            ),
+            now: now
+        )
+        XCTAssertEqual(snapOld, .snapshotApplied(epoch: "ep-old", snapshotSeq: 100))
+
+        // 2. Rotate to ep-new at seq=20
+        let snapNew = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-new",
+                snapshotSeq: 20,
+                oldestRetainedSeq: 1,
+                reason: .epochMismatch,
+                pending: [
+                    makeEvent(id: "evt-new-pending", cursor: 20, status: .pending),
+                    makeEvent(id: "evt-new-decided", cursor: 19, status: .pending),
+                    makeEvent(id: "evt-new-expired", cursor: 18, status: .pending)
+                ]
+            ),
+            now: now
+        )
+        XCTAssertEqual(snapNew, .snapshotApplied(epoch: "ep-new", snapshotSeq: 20))
+
+        // Mark one card decided and one card expired in ep-new so tombstones are populated
+        feed.removeEvent(eventId: "evt-new-decided")
+        _ = feed.applySyncEvent(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            envelope: SyncEventEnvelope(
+                epoch: "ep-new",
+                seq: 21,
+                eventId: "evt-new-expired",
+                kind: .transition,
+                payload: makeEvent(id: "evt-new-expired", cursor: 21, status: .expired)
+            ),
+            now: now
+        )
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-new-pending"])
+        XCTAssertTrue(feed.isKnownExpired(eventId: "evt-new-expired"))
+        XCTAssertEqual(feed.syncCursorSnapshot, SyncCursorSnapshot(epoch: "ep-new", lastSeenSeq: 21))
+
+        // 3. Delayed REST response from retired ep-old (seq=150) MUST be rejected as staleIgnored
+        var persistedCalls = 0
+        let restRetired = feed.applyRestSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            syncEpoch: "ep-old",
+            syncSeq: 150,
+            snapshot: [
+                makeEvent(id: "evt-new-decided", cursor: 150, status: .pending),
+                makeEvent(id: "evt-old-resurrected", cursor: 149, status: .pending)
+            ],
+            now: now,
+            onCursorPersisted: { _, _ in persistedCalls += 1 }
+        )
+        XCTAssertEqual(
+            restRetired,
+            .staleIgnored(currentEpoch: "ep-new", currentSeq: 21, receivedSeq: 150),
+            "Delayed REST snapshot carrying retired epoch ep-old must be ignored"
+        )
+        XCTAssertEqual(persistedCalls, 0)
+        XCTAssertEqual(feed.syncEpoch, "ep-new")
+        XCTAssertEqual(feed.lastSeenSeq, 21)
+        XCTAssertEqual(feed.syncCursorSnapshot, SyncCursorSnapshot(epoch: "ep-new", lastSeenSeq: 21))
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-new-pending"])
+        XCTAssertTrue(feed.isKnownExpired(eventId: "evt-new-expired"), "Tombstones must NOT be cleared")
+
+        // Verify decided tombstone in ep-new is still intact (same-epoch fresher snapshot still suppresses evt-new-decided)
+        let sameEpochCheck = feed.applyRestSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            syncEpoch: "ep-new",
+            syncSeq: 22,
+            snapshot: [
+                makeEvent(id: "evt-new-pending", cursor: 22, status: .pending),
+                makeEvent(id: "evt-new-decided", cursor: 19, status: .pending)
+            ],
+            now: now
+        )
+        XCTAssertEqual(sameEpochCheck, .applied(syncEpoch: "ep-new", lastSeenSeq: 22))
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-new-pending"], "Decided card must NOT be resurrected")
+
+        // 4. In-flight REST request generation fencing: a request started before the latest epoch commit
+        //    carrying an unseen/older epoch MUST be rejected as staleIgnored.
+        let staleGen = feed.syncEpochGeneration &- 1
+        let racedRest = feed.applyRestSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            syncEpoch: "ep-unseen-raced",
+            syncSeq: 99,
+            expectedSyncEpochGeneration: staleGen,
+            snapshot: [makeEvent(id: "evt-raced", cursor: 99, status: .pending)],
+            now: now
+        )
+        XCTAssertEqual(
+            racedRest,
+            .staleIgnored(currentEpoch: "ep-new", currentSeq: 22, receivedSeq: 99),
+            "In-flight REST epoch transition raced against a newer committed epoch must be ignored"
+        )
+        XCTAssertEqual(feed.syncCursorSnapshot, SyncCursorSnapshot(epoch: "ep-new", lastSeenSeq: 22))
+
+        // 5. Authoritative WS Snapshot MUST still allow a legitimate server rollback/restore to ep-old
+        let wsRollback = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-old",
+                snapshotSeq: 5,
+                oldestRetainedSeq: 1,
+                reason: .epochMismatch,
+                pending: [makeEvent(id: "evt-restored", cursor: 5, status: .pending)]
+            ),
+            now: now
+        )
+        XCTAssertEqual(wsRollback, .snapshotApplied(epoch: "ep-old", snapshotSeq: 5))
+        XCTAssertEqual(feed.syncEpoch, "ep-old")
+        XCTAssertEqual(feed.lastSeenSeq, 5)
+        XCTAssertEqual(feed.syncCursorSnapshot, SyncCursorSnapshot(epoch: "ep-old", lastSeenSeq: 5))
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-restored"])
+
+        // Now ep-new is retired, so a late REST snapshot for ep-new is rejected
+        let lateEpNewRest = feed.applyRestSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            syncEpoch: "ep-new",
+            syncSeq: 25,
+            snapshot: [makeEvent(id: "evt-late-new", cursor: 25, status: .pending)],
+            now: now
+        )
+        XCTAssertEqual(
+            lateEpNewRest,
+            .staleIgnored(currentEpoch: "ep-old", currentSeq: 5, receivedSeq: 25)
+        )
+    }
+
+    /// B11-F2 / B5-F1 regression: forced-snapshot intent (`_forceSnapshotNextOpen`) MUST survive
+    /// a failed `Hello` send AND a disconnect before an authoritative `Snapshot` commits, and
+    /// MUST clear only once `confirmSnapshotReceived()` confirms the authoritative `Snapshot`.
+    func testForcedSnapshotIntentSurvivesFailedHelloSend() throws {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-1", initialLastSeenSeq: 11)
+
+        let transport = SyncRecordingTransport()
+        var scheduledWorks: [() -> Void] = []
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: endpoint,
+            useSyncProtocol: true,
+            helloProvider: { feed.syncCursorSnapshot.helloMessage },
+            pingInterval: 0,
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            scheduleWork: { _, work in
+                scheduledWorks.append(work)
+                return DispatchWorkItem {}
+            }
+        )
+
+        // Initial connect + arm forced snapshot resync
+        socket.connect()
+        socket.requestSyncResync(forceSnapshot: true)
+        XCTAssertEqual(scheduledWorks.count, 1)
+        scheduledWorks.removeFirst()()
+        XCTAssertEqual(transport.opened.count, 2)
+
+        // 1. First forced Hello send fails with transport error
+        transport.opened[1].handle.nextSendError = NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(ECONNRESET),
+            userInfo: [NSLocalizedDescriptionKey: "Hello write failed"]
+        )
+        transport.opened[1].listener.onOpen(nil)
+        let helloFailedAttempt = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport.opened[1].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertTrue(helloFailedAttempt["epoch"] is NSNull)
+        XCTAssertEqual(helloFailedAttempt["last_seen_seq"] as? UInt64, 0)
+
+        // 2. Socket closes and reconnects -> next open MUST STILL send Hello(epoch: nil, last_seen_seq: 0)
+        transport.opened[1].listener.onClosed(1006, "write error")
+        XCTAssertEqual(scheduledWorks.count, 1)
+        scheduledWorks.removeFirst()()
+        XCTAssertEqual(transport.opened.count, 3)
+        transport.opened[2].listener.onOpen(nil)
+
+        let helloRetryAfterSendFailure = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport.opened[2].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertTrue(
+            helloRetryAfterSendFailure["epoch"] is NSNull,
+            "Forced-snapshot intent must survive failed Hello send"
+        )
+        XCTAssertEqual(helloRetryAfterSendFailure["last_seen_seq"] as? UInt64, 0)
+
+        // 3. Socket drops again BEFORE any authoritative Snapshot commits -> next open STILL forces snapshot
+        transport.opened[2].listener.onClosed(1006, "dropped before snapshot")
+        scheduledWorks.removeFirst()()
+        XCTAssertEqual(transport.opened.count, 4)
+        transport.opened[3].listener.onOpen(nil)
+
+        let helloRetryBeforeSnapshot = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport.opened[3].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertTrue(
+            helloRetryBeforeSnapshot["epoch"] is NSNull,
+            "Forced-snapshot intent must remain armed until authoritative Snapshot commits"
+        )
+        XCTAssertEqual(helloRetryBeforeSnapshot["last_seen_seq"] as? UInt64, 0)
+
+        // 4. Authoritative Snapshot commits -> confirmSnapshotReceived() clears forced-snapshot intent
+        socket.confirmSnapshotReceived()
+        transport.opened[3].listener.onClosed(1006, "normal drop after snapshot")
+        scheduledWorks.removeFirst()()
+        XCTAssertEqual(transport.opened.count, 5)
+        transport.opened[4].listener.onOpen(nil)
+
+        let helloAfterSnapshotCommit = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport.opened[4].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(helloAfterSnapshotCommit["epoch"] as? String, "ep-1")
+        XCTAssertEqual(helloAfterSnapshotCommit["last_seen_seq"] as? UInt64, 11)
+
+        socket.disconnect()
     }
 }
