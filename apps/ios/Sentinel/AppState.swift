@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import os
 import SwiftUI
 import UIKit
 
@@ -26,6 +27,7 @@ enum PairingState: Equatable {
 /// and signed decision history via `OfflineDecisionQueue`.
 @MainActor
 final class AppState: ObservableObject {
+    private static let logger = Logger(subsystem: "com.ttmuse.sentinel", category: "AppState")
     private enum DefaultsKeys {
         static let endpoint = "sentinel.endpoint"
         static let themeID = "sentinel.theme_id"
@@ -133,6 +135,9 @@ final class AppState: ObservableObject {
     @Published var wsReconnectExhausted: Bool = false
     @Published private(set) var wsLastConnectedAt: Date?
     @Published private(set) var wsDisconnectDetail: String?
+    /// Diagnostic state for sync-protocol resync triggers (B11-F1).
+    @Published private(set) var lastSyncResync: SyncResyncDiagnostic? = nil
+    @Published private(set) var syncResyncCount: Int = 0
 
     var hasActiveProfileKey: Bool {
         guard case .paired(let record) = pairingState,
@@ -2226,6 +2231,7 @@ final class AppState: ObservableObject {
         )
         switch result {
         case .snapshotApplied:
+            socket?.recordSyncProgress()
             events = liveFeedState.currentEvents
             syncRetainedExpiredFromLiveFeed()
             reconcileSelectedEventForDetail(removedNotice: true)
@@ -2233,6 +2239,7 @@ final class AppState: ObservableObject {
             let newlyArrived = newCardTracker.reconcileWakeupSnapshot(events, now: now)
             triggerNewCardHapticsIfNeeded(for: newlyArrived)
         case .eventApplied:
+            socket?.recordSyncProgress()
             events = liveFeedState.currentEvents
             syncRetainedExpiredFromLiveFeed()
             reconcileSelectedEventForDetail(removedNotice: false)
@@ -2243,7 +2250,18 @@ final class AppState: ObservableObject {
             }
         case .duplicateIgnored, .replayComplete, .ignoredInactive:
             break
-        case .resyncRequired(_, let forceSnapshot):
+        case .resyncRequired(let reason, let forceSnapshot):
+            syncResyncCount += 1
+            let diagnostic = SyncResyncDiagnostic(
+                reason: reason,
+                forceSnapshot: forceSnapshot,
+                timestamp: now,
+                count: syncResyncCount
+            )
+            lastSyncResync = diagnostic
+            Self.logger.warning(
+                "Sync resync required (count=\(diagnostic.count), forceSnapshot=\(forceSnapshot)): \(reason.description, privacy: .public)"
+            )
             socket?.requestSyncResync(forceSnapshot: forceSnapshot)
         }
     }
@@ -2299,6 +2317,11 @@ final class AppState: ObservableObject {
         guard !isDemoMode else { return .noData }
         let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedEndpoint.isEmpty else { return .noData }
+        // B5-F3 convergence: when ?protocol=sync WS is actively connected, it is the single
+        // authoritative state machine; skip parallel legacy REST reconciliation.
+        if eventSocket?.isSyncProtocolEnabled == true && wsConnected {
+            return .noData
+        }
 
         let capturedGeneration = profileGeneration
         if liveFeedState.activeEndpoint != trimmedEndpoint || liveFeedState.activeEpoch != capturedGeneration {
@@ -2326,10 +2349,12 @@ final class AppState: ObservableObject {
             guard profileGeneration == capturedGeneration else { return .noData }
             let previousIds = Set(events.map(\.id))
             let now = nowProvider()
+            let isSyncActive = (eventSocket?.isSyncProtocolEnabled == true && wsConnected)
             let accepted = liveFeedState.reconcileSnapshotIfActive(
                 endpoint: trimmedEndpoint,
                 epoch: capturedGeneration,
                 isDemoMode: isDemoMode,
+                isSyncActive: isSyncActive,
                 snapshot: snapshot.events,
                 snapshotStartSeq: snapshotStartSeq,
                 previousCursor: previousCursor,
@@ -2351,6 +2376,22 @@ final class AppState: ObservableObject {
                 }
             )
             guard accepted else { return .noData }
+            // B5-F3 convergence: consume parsed REST sync headers on disconnected/background refresh.
+            liveFeedState.adoptRestSyncHeadersIfValid(
+                endpoint: trimmedEndpoint,
+                epoch: capturedGeneration,
+                isDemoMode: isDemoMode,
+                syncEpoch: snapshot.syncEpoch,
+                syncSeq: snapshot.syncSeq,
+                onCursorPersisted: { [weak self] syncEpoch, lastSeenSeq in
+                    self?.persistSyncCursor(
+                        endpoint: trimmedEndpoint,
+                        syncEpoch: syncEpoch,
+                        lastSeenSeq: lastSeenSeq
+                    )
+                    self?.eventSocket?.updateSyncCursor(epoch: syncEpoch, lastSeenSeq: lastSeenSeq)
+                }
+            )
             events = liveFeedState.currentEvents
             syncRetainedExpiredFromLiveFeed()
             reconcileSelectedEventForDetail(removedNotice: true)

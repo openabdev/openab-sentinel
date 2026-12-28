@@ -152,10 +152,38 @@ enum ServerSyncMessage: Equatable, Decodable {
 }
 
 /// Reason the sync state machine requested a reconnect / resync (`#422`).
-enum SyncResyncReason: Equatable {
+enum SyncResyncReason: Equatable, CustomStringConvertible {
     case epochMismatch(expected: String, received: String)
     case sequenceGap(expected: UInt64, received: UInt64)
     case serverGap(epoch: String, expected: UInt64, received: UInt64)
+    case snapshotRegression(epoch: String, currentSeq: UInt64, snapshotSeq: UInt64)
+    case unestablishedEpoch(frameType: String, receivedEpoch: String)
+    case eventIdMismatch(envelopeId: String, payloadId: String, seq: UInt64)
+
+    var description: String {
+        switch self {
+        case .epochMismatch(let expected, let received):
+            return "epoch_mismatch(expected=\(expected), received=\(received))"
+        case .sequenceGap(let expected, let received):
+            return "sequence_gap(expected=\(expected), received=\(received))"
+        case .serverGap(let epoch, let expected, let received):
+            return "server_gap(epoch=\(epoch), expected=\(expected), received=\(received))"
+        case .snapshotRegression(let epoch, let currentSeq, let snapshotSeq):
+            return "snapshot_regression(epoch=\(epoch), current_seq=\(currentSeq), snapshot_seq=\(snapshotSeq))"
+        case .unestablishedEpoch(let frameType, let receivedEpoch):
+            return "unestablished_epoch(frame=\(frameType), received_epoch=\(receivedEpoch))"
+        case .eventIdMismatch(let envelopeId, let payloadId, let seq):
+            return "event_id_mismatch(envelope_id=\(envelopeId), payload_id=\(payloadId), seq=\(seq))"
+        }
+    }
+}
+
+/// Diagnostic snapshot recorded whenever the sync state machine triggers a resync (`#422`, B11-F1).
+struct SyncResyncDiagnostic: Equatable {
+    let reason: SyncResyncReason
+    let forceSnapshot: Bool
+    let timestamp: Date
+    let count: Int
 }
 
 /// Result of applying a `ServerSyncMessage` to `LiveFeedState` (`#422`).

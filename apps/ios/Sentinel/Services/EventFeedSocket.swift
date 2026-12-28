@@ -174,6 +174,7 @@ final class EventFeedSocket {
     private let onTransportError: (_ error: Error) -> Void
     private let onDisconnectDetail: (_ detail: String) -> Void
     static let defaultMaxReconnectAttempts = 5
+    static let defaultMaxSyncResyncAttempts = 5
     /// Low-frequency retry interval used after the exponential backoff budget is spent
     /// so foregrounded sessions do not permanently stall if no path transition occurs.
     static let defaultLowFrequencyRetryInterval: TimeInterval = 45
@@ -183,6 +184,7 @@ final class EventFeedSocket {
     private let onProtocolWarning: (_ warning: String) -> Void
     private let onReconnectExhausted: () -> Void
     private let maxReconnectAttempts: Int
+    private let maxSyncResyncAttempts: Int
     private let lowFrequencyRetryInterval: TimeInterval?
     private let pingInterval: TimeInterval
     private let reconnectDelay: (_ attempt: Int) -> TimeInterval
@@ -201,6 +203,7 @@ final class EventFeedSocket {
     private var activeHandle: EventFeedWebSocketHandle?
     private var socketGeneration: UInt64 = 0
     private var reconnectAttempt = 0
+    private var consecutiveSyncResyncs = 0
     private var needsResyncOnOpen = false
     private var reconnectWorkItem: DispatchWorkItem?
     private var pingWorkItem: DispatchWorkItem?
@@ -221,6 +224,16 @@ final class EventFeedSocket {
         lock.lock()
         defer { lock.unlock() }
         return _lastSeenSeq
+    }
+
+    var isSyncProtocolEnabled: Bool {
+        useSyncProtocol
+    }
+
+    var syncResyncAttempts: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return consecutiveSyncResyncs
     }
 
     var bearerToken: String? {
@@ -250,6 +263,7 @@ final class EventFeedSocket {
         onPairingRejected: @escaping (_ httpStatusCode: Int, _ detail: String) -> Void = { _, _ in },
         onProtocolWarning: @escaping (_ warning: String) -> Void = { _ in },
         maxReconnectAttempts: Int = EventFeedSocket.defaultMaxReconnectAttempts,
+        maxSyncResyncAttempts: Int = EventFeedSocket.defaultMaxSyncResyncAttempts,
         lowFrequencyRetryInterval: TimeInterval? = EventFeedSocket.defaultLowFrequencyRetryInterval,
         onReconnectExhausted: @escaping () -> Void = {},
         reconnectDelay: @escaping (_ attempt: Int) -> TimeInterval = EventFeedSocket.defaultReconnectDelay,
@@ -279,6 +293,7 @@ final class EventFeedSocket {
         self.onPairingRejected = onPairingRejected
         self.onProtocolWarning = onProtocolWarning
         self.maxReconnectAttempts = max(0, maxReconnectAttempts)
+        self.maxSyncResyncAttempts = max(0, maxSyncResyncAttempts)
         if let interval = lowFrequencyRetryInterval, interval > 0 {
             self.lowFrequencyRetryInterval = interval
         } else {
@@ -499,7 +514,16 @@ final class EventFeedSocket {
         }
     }
 
-    /// Immediately reconnects on the `?protocol=sync` path to perform a fresh `Hello` handshake (`#422`).
+    /// Resets the consecutive sync resync backoff counter after valid sync progress
+    /// (`Snapshot` or `Event` applied) so future isolated gaps start from the first backoff step.
+    func recordSyncProgress() {
+        lock.lock()
+        consecutiveSyncResyncs = 0
+        lock.unlock()
+    }
+
+    /// Schedules a reconnect on the `?protocol=sync` path with exponential backoff and a
+    /// consecutive-failure circuit breaker (B10-F2) — never a 0ms infinite reconnect loop.
     /// When `forceSnapshot` is true, sends `Hello { epoch: nil, last_seen_seq: 0 }` so the server
     /// replies with an authoritative full `Snapshot`.
     func requestSyncResync(forceSnapshot: Bool) {
@@ -513,14 +537,44 @@ final class EventFeedSocket {
             _lastSeenSeq = 0
             _forceSnapshotNextOpen = true
         }
+        pingWorkItem?.cancel()
+        pingWorkItem = nil
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
-        reconnectAttempt = 0
+        let previous = activeHandle
+        activeHandle = nil
+        socketGeneration &+= 1
+        let generation = socketGeneration
         needsResyncOnOpen = false
-        let previous = openSocketLocked()
+
+        let attempt = consecutiveSyncResyncs
+        consecutiveSyncResyncs += 1
+        let exhausted: Bool
+        if attempt >= maxSyncResyncAttempts {
+            // Circuit breaker tripped (B10-F2): fall back to low-frequency retry and surface exhaustion.
+            scheduleLowFrequencyRetryLocked(generation: generation)
+            exhausted = true
+        } else {
+            let delay = reconnectDelay(attempt)
+            reconnectWorkItem = scheduleWork(delay) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                guard !self.stopped, self.socketGeneration == generation else {
+                    self.lock.unlock()
+                    return
+                }
+                let stale = self.openSocketLocked()
+                self.lock.unlock()
+                stale?.cancel(with: .normalClosure, reason: nil)
+            }
+            exhausted = false
+        }
         lock.unlock()
         previous?.cancel(with: .normalClosure, reason: nil)
-
+        if exhausted {
+            Self.logger.warning("Sync resync circuit breaker tripped after \(attempt + 1) consecutive resyncs")
+            onReconnectExhausted()
+        }
     }
 
     /// Resets `lastCursor` and immediately reconnects with `since=<cursor>` so the server
@@ -658,7 +712,8 @@ final class EventFeedSocket {
         if sendHello, let handle {
             sendSyncMessage(.hello(epoch: helloEpoch, lastSeenSeq: helloSeq), on: handle)
         }
-        if shouldResync {
+        // In sync protocol mode, Hello handles catch-up/resync; never trigger legacy REST refresh (B10-F1, B5-F3).
+        if shouldResync && !sendHello {
             onResyncRequested(cursor)
         }
     }
@@ -695,25 +750,37 @@ final class EventFeedSocket {
             return
         }
 
-        if let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let type = envelope["type"] as? String {
-            if useSyncProtocol, ["snapshot", "event", "replay_complete", "gap"].contains(type) {
-                let syncMessage: ServerSyncMessage
-                do {
-                    syncMessage = try decoder.decode(ServerSyncMessage.self, from: data)
-                } catch {
-                    handleMalformedMessage(error.localizedDescription, generation: generation)
-                    return
-                }
-                lock.lock()
-                guard !stopped, socketGeneration == generation else {
-                    lock.unlock()
-                    return
-                }
-                onSyncMessage?(syncMessage, generation)
+        if useSyncProtocol {
+            // Strict sync-mode ingress (B10-F1): ONLY the four ServerSyncMessage types are accepted.
+            // Never fall through to legacy GateEvent decoding / mergeLiveEvents or legacy "resync" REST refresh.
+            guard let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = envelope["type"] as? String else {
+                handleMalformedMessage("Sync mode rejected non-sync frame (missing or invalid type)", generation: generation)
+                return
+            }
+            guard ["snapshot", "event", "replay_complete", "gap"].contains(type) else {
+                handleMalformedMessage("Sync mode rejected unsupported frame type: \(type)", generation: generation)
+                return
+            }
+            let syncMessage: ServerSyncMessage
+            do {
+                syncMessage = try decoder.decode(ServerSyncMessage.self, from: data)
+            } catch {
+                handleMalformedMessage(error.localizedDescription, generation: generation)
+                return
+            }
+            lock.lock()
+            guard !stopped, socketGeneration == generation else {
                 lock.unlock()
                 return
             }
+            onSyncMessage?(syncMessage, generation)
+            lock.unlock()
+            return
+        }
+
+        if let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let type = envelope["type"] as? String {
             guard type == "resync" else {
                 // Ignore unknown non-event control frames without crashing.
                 return
@@ -762,7 +829,9 @@ final class EventFeedSocket {
         let warning = "Malformed WS frame: \(description)"
         Self.logger.warning("\(warning, privacy: .public)")
         onProtocolWarning(warning)
-        onResyncRequested(cursor)
+        if !useSyncProtocol {
+            onResyncRequested(cursor)
+        }
     }
 
     private func handleClosed(code: Int, reason: String, generation: UInt64) {

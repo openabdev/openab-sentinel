@@ -360,7 +360,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         }
         self.expiry = try container.decode(Date.self, forKey: .expiry)
         if let rawStatus = try container.decodeIfPresent(String.self, forKey: .status) {
-            self.status = EventStatus(rawValue: rawStatus.lowercased()) ?? .pending
+            self.status = EventStatus(rawValue: rawStatus.lowercased()) ?? .unknown
         } else {
             self.status = .pending
         }
@@ -442,6 +442,8 @@ enum EventStatus: String, Codable, Equatable, CaseIterable {
     case approved
     case denied
     case expired
+    case superseded
+    case unknown
 }
 
 /// Theme IDs owned by `sentinel-gate-core`; native shell only stores and forwards the ID.

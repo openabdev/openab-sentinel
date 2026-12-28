@@ -160,16 +160,36 @@ final class LiveFeedState {
         guard !isDemoMode, epoch == activeEpoch, activeEndpoint == endpoint else {
             return .ignoredInactive
         }
-        let preservedSimulated = currentEvents.filter(\.isLocalSimulated)
         let normalizedEpoch = Self.normalizeInstanceId(snapshot.epoch) ?? snapshot.epoch
+        // Reject same-epoch rollback (B5-F2): never rewind lastSeenSeq or overwrite newer state.
+        if let existingEpoch = syncEpoch, existingEpoch == normalizedEpoch, snapshot.snapshotSeq < lastSeenSeq {
+            return .resyncRequired(
+                reason: .snapshotRegression(
+                    epoch: normalizedEpoch,
+                    currentSeq: lastSeenSeq,
+                    snapshotSeq: snapshot.snapshotSeq
+                ),
+                forceSnapshot: true
+            )
+        }
+
+        let preservedSimulated = currentEvents.filter(\.isLocalSimulated)
         let epochChanged = syncEpoch != nil && syncEpoch != normalizedEpoch
         if epochChanged {
+            // Clear all per-epoch tombstones and retained expired cards together (B5-F1).
             decidedIds.removeAll()
+            expiredEventIds.removeAll()
+            retainedExpiredCards.removeAll()
         }
 
         var nextLive: [GateEvent] = []
         var seenIds: Set<String> = []
         for evt in snapshot.pending {
+            // Resurrection guard aligned with Android (B4-F1 + B11-F3): suppress locally
+            // decided or locally expired cards on same-epoch snapshots.
+            if decidedIds.contains(evt.id) || expiredEventIds.contains(evt.id) || isRetainedExpired(eventId: evt.id) {
+                continue
+            }
             guard evt.status == .pending && !evt.isExpired(at: now) else {
                 continue
             }
@@ -178,6 +198,8 @@ final class LiveFeedState {
             }
         }
         let liveIds = Set(nextLive.map(\.id))
+        // Deduplicate overlap between snapshot cards and retained expired cards (B5-F1).
+        retainedExpiredCards.removeAll { liveIds.contains($0.event.id) }
         currentEvents = nextLive + preservedSimulated.filter { !liveIds.contains($0.id) }
         eventLiveSeq.removeAll()
         syncEpoch = normalizedEpoch
@@ -209,8 +231,26 @@ final class LiveFeedState {
         guard !isDemoMode, epoch == activeEpoch, activeEndpoint == endpoint else {
             return .ignoredInactive
         }
+        // Validate envelope/payload ID integrity at ingress (B11-F4).
+        guard envelope.eventId == envelope.payload.id else {
+            return .resyncRequired(
+                reason: .eventIdMismatch(
+                    envelopeId: envelope.eventId,
+                    payloadId: envelope.payload.id,
+                    seq: envelope.seq
+                ),
+                forceSnapshot: true
+            )
+        }
         let receivedEpoch = Self.normalizeInstanceId(envelope.epoch) ?? envelope.epoch
-        if let expectedEpoch = syncEpoch, receivedEpoch != expectedEpoch {
+        // Only Snapshot may establish syncEpoch (B10-F3).
+        guard let expectedEpoch = syncEpoch else {
+            return .resyncRequired(
+                reason: .unestablishedEpoch(frameType: "event", receivedEpoch: receivedEpoch),
+                forceSnapshot: true
+            )
+        }
+        if receivedEpoch != expectedEpoch {
             return .resyncRequired(
                 reason: .epochMismatch(expected: expectedEpoch, received: receivedEpoch),
                 forceSnapshot: true
@@ -227,9 +267,6 @@ final class LiveFeedState {
             )
         }
 
-        if syncEpoch == nil {
-            syncEpoch = receivedEpoch
-        }
         let evt = envelope.payload
         var acceptedPending: [GateEvent] = []
         let existingLive = currentEvents.first(where: { $0.id == envelope.eventId && !$0.isLocalSimulated })
@@ -237,11 +274,20 @@ final class LiveFeedState {
         switch evt.status {
         case .pending:
             if !evt.isExpired(at: now) {
-                currentEvents.removeAll { $0.id == envelope.eventId && !$0.isLocalSimulated }
-                currentEvents.append(evt)
-                liveSeq += 1
-                eventLiveSeq[envelope.eventId] = liveSeq
-                acceptedPending.append(evt)
+                // Resurrection guard aligned with Android (B4-F1 + B11-F3):
+                // suppress locally decided or locally expired cards.
+                if decidedIds.contains(envelope.eventId)
+                    || expiredEventIds.contains(envelope.eventId)
+                    || isRetainedExpired(eventId: envelope.eventId) {
+                    currentEvents.removeAll { $0.id == envelope.eventId && !$0.isLocalSimulated }
+                    eventLiveSeq.removeValue(forKey: envelope.eventId)
+                } else {
+                    currentEvents.removeAll { $0.id == envelope.eventId && !$0.isLocalSimulated }
+                    currentEvents.append(evt)
+                    liveSeq += 1
+                    eventLiveSeq[envelope.eventId] = liveSeq
+                    acceptedPending.append(evt)
+                }
             } else {
                 eventLiveSeq.removeValue(forKey: envelope.eventId)
                 expiredEventIds.insert(envelope.eventId)
@@ -257,7 +303,7 @@ final class LiveFeedState {
             if let existingLive {
                 retainExpired(existingLive, now: now)
             }
-        case .approved, .denied:
+        case .approved, .denied, .superseded, .unknown:
             eventLiveSeq.removeValue(forKey: envelope.eventId)
             decidedIds.insert(envelope.eventId)
             currentEvents.removeAll { $0.id == envelope.eventId && !$0.isLocalSimulated }
@@ -288,15 +334,27 @@ final class LiveFeedState {
             return .ignoredInactive
         }
         let receivedEpoch = Self.normalizeInstanceId(receivedEpochRaw) ?? receivedEpochRaw
-        if let expectedEpoch = syncEpoch, receivedEpoch != expectedEpoch {
+        // Only Snapshot may establish syncEpoch (B10-F3).
+        guard let expectedEpoch = syncEpoch else {
+            return .resyncRequired(
+                reason: .unestablishedEpoch(frameType: "replay_complete", receivedEpoch: receivedEpoch),
+                forceSnapshot: true
+            )
+        }
+        if receivedEpoch != expectedEpoch {
             return .resyncRequired(
                 reason: .epochMismatch(expected: expectedEpoch, received: receivedEpoch),
                 forceSnapshot: true
             )
         }
-        syncEpoch = receivedEpoch
+        // Never silently fast-forward past unreceived events (B11-F2).
+        if latestSeq > lastSeenSeq {
+            return .resyncRequired(
+                reason: .sequenceGap(expected: lastSeenSeq, received: latestSeq),
+                forceSnapshot: true
+            )
+        }
         syncCaughtUp = true
-        lastSeenSeq = max(lastSeenSeq, latestSeq)
         highestCursor = max(highestCursor, Int64(clamping: lastSeenSeq))
         onCursorPersisted(receivedEpoch, lastSeenSeq)
         return .replayComplete(epoch: receivedEpoch, latestSeq: latestSeq)
@@ -443,11 +501,50 @@ final class LiveFeedState {
     /// - Never rolls cursor below the high-water mark of preserved post-snapshot live events.
     /// - Invokes `onCursorRegressed` when the server cursor regressed below `previousCursor`
     ///   (e.g. after a daemon restart) so the caller can force-reconnect the WebSocket.
+    /// Consumes REST sync response headers (`x-sentinel-sync-epoch` / `x-sentinel-sync-seq`)
+    /// when a disconnected/background REST refresh completes (B5-F3 convergence).
+    /// Never rolls back `lastSeenSeq` within the same epoch.
+    @discardableResult
+    func adoptRestSyncHeadersIfValid(
+        endpoint: String,
+        epoch: UInt64,
+        isDemoMode: Bool,
+        syncEpoch headerEpoch: String?,
+        syncSeq headerSeq: UInt64?,
+        onCursorPersisted: (_ syncEpoch: String, _ lastSeenSeq: UInt64) -> Void = { _, _ in }
+    ) -> Bool {
+        guard !isDemoMode, epoch == activeEpoch, activeEndpoint == endpoint else {
+            return false
+        }
+        guard let normalizedEpoch = Self.normalizeInstanceId(headerEpoch),
+              let headerSeq else {
+            return false
+        }
+        if let existingEpoch = syncEpoch, existingEpoch == normalizedEpoch {
+            guard headerSeq >= lastSeenSeq else {
+                return false
+            }
+            lastSeenSeq = headerSeq
+        } else {
+            if syncEpoch != nil {
+                decidedIds.removeAll()
+                expiredEventIds.removeAll()
+                retainedExpiredCards.removeAll()
+            }
+            syncEpoch = normalizedEpoch
+            lastSeenSeq = headerSeq
+        }
+        highestCursor = max(highestCursor, Int64(clamping: lastSeenSeq))
+        onCursorPersisted(normalizedEpoch, lastSeenSeq)
+        return true
+    }
+
     @discardableResult
     func reconcileSnapshotIfActive(
         endpoint: String,
         epoch: UInt64,
         isDemoMode: Bool,
+        isSyncActive: Bool = false,
         snapshot: [GateEvent],
         snapshotStartSeq: Int64? = nil,
         previousCursor: Int64? = nil,
@@ -457,7 +554,7 @@ final class LiveFeedState {
         onCursorReset: (Int64) -> Void = { _ in },
         onCursorRegressed: (Int64) -> Void = { _ in }
     ) -> Bool {
-        guard !isDemoMode, epoch == activeEpoch, activeEndpoint == endpoint else {
+        guard !isDemoMode, !isSyncActive, epoch == activeEpoch, activeEndpoint == endpoint else {
             return false
         }
         let startSeq = snapshotStartSeq ?? liveSeq
