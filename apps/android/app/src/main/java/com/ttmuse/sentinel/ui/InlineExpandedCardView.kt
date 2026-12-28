@@ -52,7 +52,8 @@ class InlineExpandedCardView(
     private val onDecision: (GateEvent, DecisionKind) -> Unit,
     private val onCollapse: () -> Unit,
     private val onExpired: (GateEvent) -> Unit,
-    private val onOpenExternalUrl: (String) -> Unit = {}
+    private val onOpenExternalUrl: (String) -> Unit = {},
+    private val onOpenMarkdownUrl: (String) -> Unit = {}
 ) : FrameLayout(context) {
 
     private val density = context.resources.displayMetrics.density
@@ -719,8 +720,16 @@ class InlineExpandedCardView(
 
         val payload = evt.payload
         if (payload != null && payload.fields.isNotEmpty()) {
+            val codeBgColor = if (isDark) Color.argb(24, 255, 255, 255) else Color.argb(16, 0, 0, 0)
+            val quoteAccentColor = if (expired) secondaryText else Color.argb(
+                153,
+                Color.red(pal.primary),
+                Color.green(pal.primary),
+                Color.blue(pal.primary)
+            )
             payload.fields.forEach { field ->
                 val isJson = payload.kind == "json_fallback"
+                val isMarkdown = SafeMarkdownRenderer.supportsMarkdown(field.label, payload.kind)
                 val box = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
                     background = GradientDrawable().apply {
@@ -734,20 +743,130 @@ class InlineExpandedCardView(
                         LinearLayout.LayoutParams.WRAP_CONTENT
                     ).apply { bottomMargin = smallPad }
                 }
-                box.addView(TextView(context).apply {
+
+                // Field header row: label on left, 1-tap Rendered/Raw toggle on right for Markdown fields (#487)
+                val headerRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, 0, 0, (6 * density).toInt())
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                }
+                headerRow.addView(TextView(context).apply {
                     text = field.label
                     textSize = 11f
                     typeface = Typeface.DEFAULT_BOLD
                     setTextColor(secondaryText)
-                    setPadding(0, 0, 0, (4 * density).toInt())
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 })
-                box.addView(TextView(context).apply {
-                    text = DecodedPayload.quoteLinesForDisplay(field.value)
-                    textSize = if (isJson) 12f else 13f
-                    typeface = Typeface.MONOSPACE
-                    setTextColor(primaryText)
-                    setTextIsSelectable(true)
-                })
+                if (isMarkdown) {
+                    val togglePill = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        val pillPad = (2 * density).toInt().coerceAtLeast(2)
+                        setPadding(pillPad, pillPad, pillPad, pillPad)
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.RECTANGLE
+                            cornerRadius = 999f * density
+                            setColor(surfaceColor)
+                            setStroke((1 * density).toInt().coerceAtLeast(1), borderColor)
+                        }
+                        contentDescription = lctx.getString(R.string.detail_payload_toggle_a11y)
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener {
+                            state.toggleRawPayload()
+                            render()
+                        }
+                    }
+                    val renderedActive = !state.showRawPayload
+                    val segPadH = (7 * density).toInt()
+                    val segPadV = (3 * density).toInt()
+                    togglePill.addView(TextView(context).apply {
+                        text = lctx.getString(R.string.detail_payload_mode_rendered)
+                        textSize = 10f
+                        typeface = if (renderedActive) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                        setTextColor(if (renderedActive) Color.WHITE else secondaryText)
+                        setPadding(segPadH, segPadV, segPadH, segPadV)
+                        if (renderedActive) {
+                            background = GradientDrawable().apply {
+                                shape = GradientDrawable.RECTANGLE
+                                cornerRadius = 999f * density
+                                setColor(if (expired) secondaryText else pal.primary)
+                            }
+                        }
+                    })
+                    togglePill.addView(TextView(context).apply {
+                        text = lctx.getString(R.string.detail_payload_mode_raw)
+                        textSize = 10f
+                        typeface = if (!renderedActive) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                        setTextColor(if (!renderedActive) Color.WHITE else secondaryText)
+                        setPadding(segPadH, segPadV, segPadH, segPadV)
+                        if (!renderedActive) {
+                            background = GradientDrawable().apply {
+                                shape = GradientDrawable.RECTANGLE
+                                cornerRadius = 999f * density
+                                setColor(if (expired) secondaryText else pal.primary)
+                            }
+                        }
+                    })
+                    headerRow.addView(togglePill)
+                }
+                box.addView(headerRow)
+
+                if (isMarkdown && !state.showRawPayload) {
+                    val mdStyle = SafeMarkdownStyle(
+                        primaryTextColor = primaryText,
+                        secondaryTextColor = secondaryText,
+                        linkColor = linkColor,
+                        codeBackgroundColor = codeBgColor,
+                        quoteAccentColor = quoteAccentColor,
+                        density = density
+                    )
+                    val contentRow = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        )
+                    }
+                    contentRow.addView(View(context).apply {
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.RECTANGLE
+                            cornerRadius = 2f * density
+                            setColor(borderColor)
+                        }
+                        layoutParams = LinearLayout.LayoutParams(
+                            (3 * density).toInt().coerceAtLeast(2),
+                            LinearLayout.LayoutParams.MATCH_PARENT
+                        ).apply {
+                            marginEnd = (8 * density).toInt()
+                        }
+                    })
+                    contentRow.addView(TextView(context).apply {
+                        SafeMarkdownRenderer.configureRenderedMarkdownTextView(
+                            textView = this,
+                            renderedText = SafeMarkdownRenderer.renderToSpannable(
+                                source = field.value,
+                                style = mdStyle,
+                                onLinkClick = { url -> onOpenMarkdownUrl(url) }
+                            ),
+                            primaryTextColor = primaryText
+                        )
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    box.addView(contentRow)
+                } else {
+                    box.addView(TextView(context).apply {
+                        text = DecodedPayload.quoteLinesForDisplay(field.value)
+                        textSize = if (isJson) 12f else 13f
+                        typeface = Typeface.MONOSPACE
+                        setTextColor(primaryText)
+                        setTextIsSelectable(true)
+                    })
+                }
                 payloadContentContainer.addView(box)
             }
             if (payload.truncated) {

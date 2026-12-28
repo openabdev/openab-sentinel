@@ -21,6 +21,7 @@ data class InlineExpandedCardState(
     var isDraggingHorizontally: Boolean = false,
     var swipeFeedback: String? = null,
     var swipeGeneration: Int = 0,
+    var showRawPayload: Boolean = false,
     var isPayloadExpanded: Boolean = false
 ) {
     fun resetDrag() {
@@ -40,6 +41,7 @@ data class InlineExpandedCardState(
         this.isExpired = isExpired
         isSigning = false
         swipeFeedback = null
+        showRawPayload = false
         isPayloadExpanded = false
         resetDrag()
     }
@@ -75,6 +77,10 @@ data class InlineExpandedCardState(
         } else if (eventStillPending) {
             resetDrag()
         }
+    }
+
+    fun toggleRawPayload() {
+        showRawPayload = !showRawPayload
     }
 }
 

@@ -125,6 +125,9 @@
     <string name="detail_locked_swipe_feedback">Red card locked — tap ✓ below to approve.</string>
     <string name="detail_verifying">Verifying…</string>
     <string name="detail_payload_empty">No detailed payload attached.</string>
+    <string name="detail_payload_mode_rendered">Rendered</string>
+    <string name="detail_payload_mode_raw">Raw</string>
+    <string name="detail_payload_toggle_a11y">Toggle rendered or raw Markdown</string>
 
     <!-- Toasts / errors -->
     <string name="toast_red_card_locked">Red card locked — open detail view to approve.</string>

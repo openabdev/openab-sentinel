@@ -154,6 +154,9 @@
 "detail_payload_truncated" = "(Truncated by server)";
 "detail_payload_ref" = "Ref: %@";
 "detail_payload_empty" = "No decoded request payload attached to this event.";
+"detail_payload_mode_rendered" = "Rendered";
+"detail_payload_mode_raw" = "Raw";
+"detail_payload_toggle_a11y" = "Toggle rendered or raw Markdown";
 "detail_expired_banner" = "This request has expired";
 "detail_removed_remotely_banner" = "This request is no longer pending";
 "detail_expired_label" = "Expired";

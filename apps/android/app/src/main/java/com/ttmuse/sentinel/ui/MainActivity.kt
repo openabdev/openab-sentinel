@@ -809,7 +809,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             onDecision = { event, decision -> handleDecision(event, decision) },
             onCollapse = { expandedCardView.clearAndHide() },
             onExpired = { event -> discardExpiredLocally(event.id, fallbackEvent = event, showToast = false) },
-            onOpenExternalUrl = { url -> openExternalGitHubUrl(url) }
+            onOpenExternalUrl = { url -> openExternalGitHubUrl(url) },
+            onOpenMarkdownUrl = { url -> openExternalMarkdownUrl(url) }
         ).apply {
             visibility = View.GONE
         }
@@ -1355,6 +1356,18 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     private fun openExternalGitHubUrl(rawUrl: String): Boolean {
         val intent = GitHubTargetLink.buildExternalBrowserIntent(rawUrl) ?: return false
+        return try {
+            startActivity(intent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    private fun openExternalMarkdownUrl(rawUrl: String): Boolean {
+        val intent = SafeMarkdownRenderer.buildExternalBrowserIntent(rawUrl) ?: return false
         return try {
             startActivity(intent)
             true
