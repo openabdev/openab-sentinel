@@ -157,6 +157,7 @@ enum SyncResyncReason: Equatable, CustomStringConvertible {
     case sequenceGap(expected: UInt64, received: UInt64)
     case serverGap(epoch: String, expected: UInt64, received: UInt64)
     case snapshotRegression(epoch: String, currentSeq: UInt64, snapshotSeq: UInt64)
+    case snapshotPendingOverflow(count: Int, limit: Int, snapshotSeq: UInt64)
     case unestablishedEpoch(frameType: String, receivedEpoch: String)
     case eventIdMismatch(envelopeId: String, payloadId: String, seq: UInt64)
 
@@ -170,6 +171,8 @@ enum SyncResyncReason: Equatable, CustomStringConvertible {
             return "server_gap(epoch=\(epoch), expected=\(expected), received=\(received))"
         case .snapshotRegression(let epoch, let currentSeq, let snapshotSeq):
             return "snapshot_regression(epoch=\(epoch), current_seq=\(currentSeq), snapshot_seq=\(snapshotSeq))"
+        case .snapshotPendingOverflow(let count, let limit, let snapshotSeq):
+            return "snapshot_pending_overflow(count=\(count), limit=\(limit), snapshot_seq=\(snapshotSeq))"
         case .unestablishedEpoch(let frameType, let receivedEpoch):
             return "unestablished_epoch(frame=\(frameType), received_epoch=\(receivedEpoch))"
         case .eventIdMismatch(let envelopeId, let payloadId, let seq):
