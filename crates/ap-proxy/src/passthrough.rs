@@ -99,8 +99,13 @@ pub struct PtApp {
     /// Tracks `(route_name, target_key)` pairs with an in-flight hold-path enrichment lookup so
     /// concurrent holds on the same target share a single upstream request (`#481`).
     pub(crate) enrichment_hold_inflight: Arc<std::sync::Mutex<github_enrich::HoldInflightMap>>,
-    /// Short-TTL per-target enrichment cache for hold-path lookups (`#481`).
+    /// Short-TTL per-target enrichment cache for hold-path lookups (`#481`, `#496`).
     pub(crate) enrichment_cache: Arc<std::sync::Mutex<github_enrich::EnrichmentCacheMap>>,
+    /// Cooldown deadline after an unauthenticated GitHub API rate-limit hit (`#496`).
+    pub(crate) enrichment_unauth_rate_limited_until:
+        Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    /// Observable enrichment success/failure/rate-limit counters (`#496`).
+    pub(crate) enrichment_metrics: Arc<github_enrich::EnrichmentMetrics>,
     /// Bounded per-identity coalescer for `identity_cap` owner notifications. Audit records
     /// remain per-event; only owner notifications are throttled.
     pub(crate) cap_notify_limiter: Arc<std::sync::Mutex<CapNotifyLimiter>>,
@@ -605,6 +610,8 @@ impl PtApp {
                 std::collections::HashMap::new(),
             )),
             enrichment_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            enrichment_unauth_rate_limited_until: Arc::new(std::sync::Mutex::new(None)),
+            enrichment_metrics: Arc::new(github_enrich::EnrichmentMetrics::new()),
             cap_notify_limiter: Arc::new(std::sync::Mutex::new(CapNotifyLimiter::new(
                 CAP_NOTIFY_COOLDOWN,
                 CAP_NOTIFY_MAX_IDENTITIES,

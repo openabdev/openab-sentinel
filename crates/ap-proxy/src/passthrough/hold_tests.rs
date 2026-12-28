@@ -259,6 +259,32 @@ async fn serve(
                 .body(full(r#"{"title":"Too slow"}"#))
                 .unwrap());
         }
+        if p == "/repos/title481/demo/pulls/496" {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(
+                    r#"{"title":"Public API fallback PR #496","user":{"login":"pahud"},"head":{"sha":"cafebabe01234567"},"base":{"repo":{"private":false}}}"#,
+                ))
+                .unwrap());
+        }
+        if p == "/repos/title481/demo/issues/496" {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(
+                    r#"{"title":"Public API fallback Issue #496","user":{"login":"pahud"},"repository":{"private":false}}"#,
+                ))
+                .unwrap());
+        }
+        if p == "/repos/title481/demo/issues/403" || p == "/repos/title481/demo/pulls/403" {
+            return Ok(hyper::Response::builder()
+                .status(403)
+                .header("content-type", "application/json")
+                .header("x-ratelimit-remaining", "0")
+                .body(full(r#"{"message":"API rate limit exceeded"}"#))
+                .unwrap());
+        }
         if p == "/repos/title481/demo/pulls/479" {
             return Ok(hyper::Response::builder()
                 .status(200)
@@ -4717,13 +4743,25 @@ graphql_mutations = ["mergePullRequest", "closePullRequest"]
         let calls = wait_for_notifications(&notifier, 1).await;
         let card_text = &calls[0].1;
         assert!(card_text.contains("enrich-org/enrich-repo"));
-        assert!(card_text.contains("#7 — unresolved (no_credential)"));
-        assert!(card_text.contains("Author: unresolved (no_credential)"));
-        assert!(card_text.contains("CI: unresolved (no_credential)"));
-        assert!(card_text.contains("Summary: unavailable (no_credential)"));
-        assert!(card_text.contains("Enrichment: no_credential"));
+        assert!(
+            card_text.contains("passthrough - SHA not locked"),
+            "{card_text}"
+        );
 
-        assert!(mock.recorded().is_empty());
+        // #496: unauthenticated public REST GET is allowed, but MUST NOT send caller Authorization
+        // and MUST NOT forward the held PUT before approval.
+        for rec in mock.recorded() {
+            assert_eq!(
+                rec.method, "GET",
+                "denied merge must not forward write: {rec:?}"
+            );
+            assert!(
+                !rec.headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+                "unauthenticated fallback must never send caller Authorization"
+            );
+        }
 
         assert_eq!(f.app.hold.deny(&id, "alice"), DenyResult::Denied);
         until("denied audit record", || {
@@ -4732,7 +4770,10 @@ graphql_mutations = ["mergePullRequest", "closePullRequest"]
                 .any(|r| r["request_id"] == id && r["transition"] == "denied")
         })
         .await;
-        assert!(mock.recorded().is_empty());
+        assert!(
+            !mock.recorded().iter().any(|r| r.method == "PUT"),
+            "denied merge must never forward PUT"
+        );
 
         let poll_req = f
             .builder(&f.key, "GET", &format!("/poll/{poll_token}"))
@@ -4979,7 +5020,11 @@ graphql_mutations = ["mergePullRequest", "closePullRequest"]
         let poll_token = accepted["poll_token"].as_str().unwrap().to_string();
 
         let calls = wait_for_notifications(&notifier, 1).await;
-        assert!(calls[0].1.contains("no_credential"), "card: {}", calls[0].1);
+        assert!(
+            calls[0].1.contains("passthrough - SHA not locked"),
+            "unauthenticated merge card must remain unpinned: {}",
+            calls[0].1
+        );
 
         assert_eq!(
             f.app.hold.approve(&id, "alice").await,
@@ -7726,7 +7771,7 @@ decision = "hold"
             super::MAX_CONCURRENT_ENRICHMENTS
         );
 
-        // 5. no_credential path unified with 404/500 -> renders UNAVAILABLE_TITLE_LABEL.
+        // 5. Unauthenticated route on 404 (private repo) falls back to UNAVAILABLE_TITLE_LABEL (#496).
         let tail_nocred = format!(
             r#"
 [[route]]
@@ -7777,7 +7822,7 @@ decision = "hold"
             .builder(
                 &f_nc.key,
                 "POST",
-                "/github/repos/title481/demo/issues/483/comments",
+                "/github/repos/title481/demo/issues/404/comments",
             )
             .header("content-type", "application/json")
             .body(Body::from(r#"{"body":"nocred"}"#))
@@ -7963,7 +8008,8 @@ decision = "hold"
             let _ = f.app.hold.deny(&id, "test");
         }
 
-        // 4. Merge route without enrichment_token_file (no_credential) -> honest fallback + badge.
+        // 4. Merge route without enrichment_token_file -> unauthenticated public API resolves PR title
+        //    while preserving unpinned SHA badge (#496, #436).
         let tail_nc = format!(
             r#"
 [[route]]
@@ -8025,6 +8071,356 @@ decision = "hold"
             .as_str()
             .unwrap()
             .to_string();
-        wait_title(&mut rx_nc, &id_nc, &expected_fallback).await;
+        wait_title(&mut rx_nc, &id_nc, &expected_unpinned).await;
+    }
+
+    #[tokio::test]
+    async fn public_api_title_enrichment_unauth_cache_rate_limit_and_metrics_496() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mock = Mock::start().await;
+        let port = mock.up.addr.port();
+
+        // Route WITHOUT enrichment_token_file -> exercises #496 unauthenticated public API fallback.
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT", "POST"]
+path_patterns = [
+    "/repos/*/*/pulls/*/merge",
+    "/repos/*/*/issues/*/comments",
+]
+decision = "hold"
+"#
+        );
+        let opts = Opts {
+            limits: Limits {
+                hold: Duration::from_secs(30),
+                max_total: 32,
+                max_per_identity: 32,
+                cooldown: Duration::ZERO,
+            },
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f = Ht::with("pub496_unauth", &mock.up, opts).await;
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: false,
+            require_passkey_session: false,
+        });
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+            .expect("attach GateStore");
+        apns.set_publish_identity(Some("alice@example.test".to_string()));
+        let mut rx = store.subscribe();
+
+        async fn wait_title(
+            rx: &mut tokio::sync::broadcast::Receiver<sentinel_gate_core::GateEvent>,
+            event_id: &str,
+            expected: &str,
+        ) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let ev = tokio::time::timeout_at(deadline, rx.recv())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("timed out waiting for {event_id} title {expected:?}")
+                    })
+                    .expect("broadcast closed");
+                if ev.id == event_id && ev.title == expected {
+                    return;
+                }
+            }
+        }
+
+        // 1. Unauthenticated PR merge + issue comment succeed with real title and ZERO Authorization header.
+        let mut req_pr = f
+            .builder(&f.key, "PUT", "/github/repos/title481/demo/pulls/496/merge")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        req_pr.headers_mut().insert(
+            "authorization",
+            "Bearer ghp_caller_secret_never_sent_496".parse().unwrap(),
+        );
+        let (p, b) = f.send(req_pr).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let id_pr = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected_pr = format!(
+            "Public API fallback PR #496 · {}",
+            crate::card_display::MERGE_UNPINNED_SHA_BADGE
+        );
+        wait_title(&mut rx, &id_pr, &expected_pr).await;
+        let _ = f.app.hold.deny(&id_pr, "test");
+
+        // Repeat merge hold for same PR #496 -> hits 5-minute cache, ZERO extra upstream GETs.
+        let req_pr2 = f
+            .builder(&f.key, "PUT", "/github/repos/title481/demo/pulls/496/merge")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        let (p, b) = f.send(req_pr2).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let id_pr2 = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_title(&mut rx, &id_pr2, &expected_pr).await;
+        let _ = f.app.hold.deny(&id_pr2, "test");
+
+        let pr_496_gets: Vec<_> = mock
+            .recorded()
+            .into_iter()
+            .filter(|r| r.method == "GET" && r.uri == "/repos/title481/demo/pulls/496")
+            .collect();
+        assert_eq!(
+            pr_496_gets.len(),
+            1,
+            "repeated unauthenticated PR holds must hit cache (expected 1 GET)"
+        );
+        assert!(
+            !pr_496_gets[0]
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+            "unauthenticated public API GET must send ZERO Authorization header"
+        );
+        // Unauthenticated merge must skip CI status/check-runs calls to conserve quota.
+        assert!(
+            !mock
+                .recorded()
+                .iter()
+                .any(|r| r.method == "GET" && r.uri.contains("/commits/")),
+            "unauthenticated merge must not burn quota on CI commit/check-runs calls"
+        );
+        let snap = f.app.enrichment_metrics.snapshot();
+        assert_eq!(snap.unauth_success_total, 1);
+        assert_eq!(snap.failures_total, 0);
+
+        // 2. Private repo (404) -> fallback 未取得標題 + increments failure counter (not rate-limited).
+        let req_404 = f
+            .builder(
+                &f.key,
+                "POST",
+                "/github/repos/title481/demo/issues/404/comments",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"body":"private"}"#))
+            .unwrap();
+        let (p, b) = f.send(req_404).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let id_404 = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_title(
+            &mut rx,
+            &id_404,
+            crate::card_display::UNAVAILABLE_TITLE_LABEL,
+        )
+        .await;
+        let _ = f.app.hold.deny(&id_404, "test");
+        let snap = f.app.enrichment_metrics.snapshot();
+        assert_eq!(snap.failures_total, 1);
+        assert_eq!(snap.unauth_failures_total, 1);
+        assert_eq!(snap.rate_limited_total, 0);
+
+        // 2b. Unauthenticated timeout (> ENRICH_TIMEOUT) -> hold returns 202 immediately without
+        //     blocking, degrades to UNAVAILABLE_TITLE_LABEL, and increments failure counter.
+        let t_started = std::time::Instant::now();
+        let req_504 = f
+            .builder(
+                &f.key,
+                "POST",
+                "/github/repos/title481/demo/issues/504/comments",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"body":"slow unauth"}"#))
+            .unwrap();
+        let (p, b) = f.send(req_504).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        assert!(t_started.elapsed() < Duration::from_secs(1));
+        let id_504 = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_title(
+            &mut rx,
+            &id_504,
+            crate::card_display::UNAVAILABLE_TITLE_LABEL,
+        )
+        .await;
+        let _ = f.app.hold.deny(&id_504, "test");
+        let snap = f.app.enrichment_metrics.snapshot();
+        assert_eq!(snap.failures_total, 2);
+        assert_eq!(snap.unauth_failures_total, 2);
+        assert_eq!(snap.rate_limited_total, 0);
+
+        // 3. Simulated 403 rate-limit -> fallback within latency budget + increments rate_limited_total,
+        //    and activates cooldown so a subsequent unauthenticated hold for another issue degrades
+        //    immediately without hitting upstream.
+        let started = std::time::Instant::now();
+        let req_403 = f
+            .builder(
+                &f.key,
+                "POST",
+                "/github/repos/title481/demo/issues/403/comments",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"body":"rl"}"#))
+            .unwrap();
+        let (p, b) = f.send(req_403).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let id_403 = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_title(
+            &mut rx,
+            &id_403,
+            crate::card_display::UNAVAILABLE_TITLE_LABEL,
+        )
+        .await;
+        let _ = f.app.hold.deny(&id_403, "test");
+        let snap = f.app.enrichment_metrics.snapshot();
+        assert_eq!(snap.failures_total, 3);
+        assert_eq!(snap.rate_limited_total, 1);
+
+        // Cooldown active: another uncached issue (#496) must NOT hit upstream and must fall back.
+        let req_cd = f
+            .builder(
+                &f.key,
+                "POST",
+                "/github/repos/title481/demo/issues/496/comments",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"body":"during cooldown"}"#))
+            .unwrap();
+        let (p, b) = f.send(req_cd).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let id_cd = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_title(
+            &mut rx,
+            &id_cd,
+            crate::card_display::UNAVAILABLE_TITLE_LABEL,
+        )
+        .await;
+        assert!(
+            !mock
+                .recorded()
+                .iter()
+                .any(|r| r.method == "GET" && r.uri == "/repos/title481/demo/issues/496"),
+            "during rate-limit cooldown, unauthenticated lookups must short-circuit without upstream GET"
+        );
+        let snap = f.app.enrichment_metrics.snapshot();
+        assert_eq!(snap.rate_limited_total, 2);
+
+        // 4. Authenticated path (enrichment_token_file set) remains unchanged: sends proxy token & pins SHA.
+        let tok_dir = Scratch::new("pub496_auth");
+        let tok_path = tok_dir.path().join("enrichment.tok");
+        std::fs::write(&tok_path, "ghp_pub496_proxy_token\n").unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let tail_auth = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+enrichment_token_file = "{}"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT"]
+path_patterns = ["/repos/*/*/pulls/*/merge"]
+decision = "hold"
+"#,
+            tok_path.display()
+        );
+        let opts_auth = Opts {
+            tail: tail_auth,
+            port: Some(if port >= u16::MAX - 1 {
+                port - 2
+            } else {
+                port + 2
+            }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f_auth = Ht::with("pub496_auth_hold", &mock.up, opts_auth).await;
+        let store_auth = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: false,
+            require_passkey_session: false,
+        });
+        let apns_auth =
+            crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f_auth.app, store_auth.clone())
+                .expect("attach GateStore");
+        apns_auth.set_publish_identity(Some("alice@example.test".to_string()));
+        let mut rx_auth = store_auth.subscribe();
+
+        let req_auth = f_auth
+            .builder(
+                &f_auth.key,
+                "PUT",
+                "/github/repos/title481/demo/pulls/496/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        let (p, b) = f_auth.send(req_auth).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let id_auth = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // Pinned merge displays bare PR title (no unpinned badge) using proxy token.
+        wait_title(&mut rx_auth, &id_auth, "Public API fallback PR #496").await;
+        let auth_get = mock
+            .recorded()
+            .into_iter()
+            .rev()
+            .find(|r| r.method == "GET" && r.uri == "/repos/title481/demo/pulls/496")
+            .expect("authenticated GET recorded");
+        let auth_hdr = auth_get
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .and_then(|(_, v)| std::str::from_utf8(v).ok());
+        assert_eq!(auth_hdr, Some("Bearer ghp_pub496_proxy_token"));
     }
 }
