@@ -151,6 +151,30 @@ data class SettingsProfileUiState(
         maskIdentifier(profile.keyId, noneLabel = noneLabel) to
             (profile.deviceId?.takeIf { it.isNotBlank() } ?: noneLabel)
 
+    /**
+     * Actions shown on the single-endpoint card in Settings (#294 / #317 ruling):
+     * Re-pair is always available; Unpair is shown when paired; the ▽ expander next
+     * to Unpair exposes the single local-delete entry point (no legacy Use switcher).
+     */
+    data class SingleEndpointActions(
+        val repairEnabled: Boolean,
+        val showUnpair: Boolean,
+        val unpairEnabled: Boolean,
+        val showLocalDeleteExpander: Boolean,
+        val localDeleteEnabled: Boolean
+    )
+
+    fun singleEndpointActions(profile: EndpointProfile): SingleEndpointActions {
+        val unpairing = isUnpairing(profile.endpoint)
+        return SingleEndpointActions(
+            repairEnabled = !unpairing,
+            showUnpair = profile.isPaired,
+            unpairEnabled = profile.isPaired && !unpairing,
+            showLocalDeleteExpander = true,
+            localDeleteEnabled = !unpairing
+        )
+    }
+
     fun isUnpairing(endpoint: String): Boolean = endpoint in unpairingEndpoints
 
     fun canSelect(endpoint: String): Boolean =
@@ -1322,8 +1346,10 @@ object SettingsDialog {
                     setTextColor(Color.parseColor("#9CA3AF"))
                     setPadding(0, (2 * density).toInt(), 0, (8 * density).toInt())
                 })
+                val actions = state.singleEndpointActions(p)
                 val actionRow = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
                 }
                 actionRow.addView(modernActionButton(
                     context = context,
@@ -1334,12 +1360,71 @@ object SettingsDialog {
                     dialog.dismiss()
                     listener.onPairEndpoint(p.endpoint)
                 }.apply {
-                    isEnabled = !unpairing
+                    isEnabled = actions.repairEnabled
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
-                    )
+                    ).apply { marginEnd = (8 * density).toInt() }
                 })
+                if (actions.showUnpair) {
+                    val unpairLabel = if (unpairing) {
+                        lctx.getString(R.string.action_unpairing)
+                    } else {
+                        lctx.getString(R.string.action_unpair)
+                    }
+                    actionRow.addView(modernActionButton(
+                        context = context,
+                        label = unpairLabel,
+                        primary = false,
+                        density = density
+                    ) {
+                        listener.onUnpairProfile(p.endpoint)
+                    }.apply {
+                        isEnabled = actions.unpairEnabled
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { marginEnd = (4 * density).toInt() }
+                    })
+                }
+                if (actions.showLocalDeleteExpander) {
+                    actionRow.addView(createLocalDeleteExpanderButton(
+                        context = context,
+                        density = density,
+                        enabled = actions.localDeleteEnabled,
+                        contentDescription = lctx.getString(R.string.cd_more_profile_actions)
+                    ) { anchor ->
+                        PopupMenu(context, anchor).apply {
+                            menu.add(
+                                0,
+                                ProfileMenuAction.DELETE.ordinal,
+                                0,
+                                lctx.getString(R.string.action_delete)
+                            ).isEnabled = actions.localDeleteEnabled
+                            setOnMenuItemClickListener { menuItem ->
+                                if (menuItem.itemId == ProfileMenuAction.DELETE.ordinal) {
+                                    AlertDialog.Builder(context)
+                                        .setTitle(lctx.getString(R.string.dialog_remove_local_title))
+                                        .setMessage(
+                                            lctx.getString(
+                                                R.string.dialog_remove_local_message,
+                                                p.endpoint
+                                            )
+                                        )
+                                        .setNegativeButton(lctx.getString(R.string.action_cancel), null)
+                                        .setPositiveButton(lctx.getString(R.string.action_delete)) { _, _ ->
+                                            listener.onRemoveLocalProfileOnly(p.endpoint)
+                                        }
+                                        .show()
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            show()
+                        }
+                    })
+                }
                 card.addView(actionRow)
                 if (!rowError.isNullOrBlank()) {
                     card.addView(TextView(context).apply {
@@ -1587,104 +1672,51 @@ object SettingsDialog {
     }
 
     /**
-     * Renders a single Android-original Material 3-inspired split button per #360 owner
-     * direction (iOS has no split button; it uses separate Form buttons):
-     * `[ primary "Use" | ▽ ]` sharing one rounded pill outline and vertical divider.
-     * Uses `content = null` with an opaque mask so each segment ripples cleanly on press.
+     * Compact `▽` expander button next to Unpair (#317 ruling): the single local-delete
+     * entry point, without resurrecting the legacy `[ Use | ▽ ]` multi-profile split button.
      */
-    private fun createProfileSplitButton(
+    private fun createLocalDeleteExpanderButton(
         context: Context,
         density: Float,
-        useLabel: String,
-        canSelect: Boolean,
-        chevronContentDescription: String,
-        onUse: () -> Unit,
+        enabled: Boolean,
+        contentDescription: String,
         onOpenMenu: (View) -> Unit
-    ): LinearLayout {
+    ): TextView {
         val heightPx = (38 * density).toInt()
         val radius = 19f * density
-        val containerShape = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
+        val shape = GradientDrawable().apply {
+            this.shape = GradientDrawable.RECTANGLE
             cornerRadius = radius
             setColor(Color.parseColor("#262D3B"))
             setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#3B4559"))
         }
-        val leftRippleMask = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadii = floatArrayOf(radius, radius, 0f, 0f, 0f, 0f, radius, radius)
-            setColor(Color.WHITE)
-        }
-        val rightRippleMask = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadii = floatArrayOf(0f, 0f, radius, radius, radius, radius, 0f, 0f)
+        val mask = GradientDrawable().apply {
+            this.shape = GradientDrawable.RECTANGLE
+            cornerRadius = radius
             setColor(Color.WHITE)
         }
         val rippleColor = ColorStateList.valueOf(Color.parseColor("#3093C5FD"))
-
-        val container = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = containerShape
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                heightPx
-            )
-        }
-
-        val primarySegment = TextView(context).apply {
-            text = useLabel
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setTextColor(Color.parseColor("#E5E7EB"))
-            isEnabled = canSelect
-            isClickable = canSelect
-            isFocusable = canSelect
-            alpha = if (canSelect) 1.0f else 0.45f
-            background = RippleDrawable(rippleColor, null, leftRippleMask)
-            setPadding((16 * density).toInt(), 0, (14 * density).toInt(), 0)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.MATCH_PARENT
-            )
-            if (canSelect) {
-                setOnClickListener { onUse() }
-            }
-        }
-
-        val divider = View(context).apply {
-            setBackgroundColor(Color.parseColor("#3B4559"))
-            layoutParams = LinearLayout.LayoutParams(
-                (1 * density).toInt().coerceAtLeast(1),
-                LinearLayout.LayoutParams.MATCH_PARENT
-            )
-        }
-
-        val menuSegment = TextView(context).apply {
+        return TextView(context).apply {
             text = "▽"
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#E5E7EB"))
-            contentDescription = chevronContentDescription
-            isClickable = true
-            isFocusable = true
-            background = RippleDrawable(rippleColor, null, rightRippleMask)
+            this.contentDescription = contentDescription
+            isEnabled = enabled
+            isClickable = enabled
+            isFocusable = enabled
+            alpha = if (enabled) 1.0f else 0.45f
+            background = RippleDrawable(rippleColor, shape, mask)
             minWidth = (40 * density).toInt()
-            setPadding((10 * density).toInt(), 0, (12 * density).toInt(), 0)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.MATCH_PARENT
+                heightPx
             )
-            setOnClickListener { onOpenMenu(it) }
+            if (enabled) {
+                setOnClickListener { onOpenMenu(it) }
+            }
         }
-
-        container.addView(primarySegment)
-        container.addView(divider)
-        container.addView(menuSegment)
-        return container
     }
 
     private fun sectionTitle(context: Context, title: String, palette: CanonicalPalette): TextView =
