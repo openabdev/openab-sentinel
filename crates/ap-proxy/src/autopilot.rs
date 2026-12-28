@@ -3948,6 +3948,7 @@ MIIE..."}"#;
     fn commit_status_negative_scope_cases_fail_closed_to_red() {
         let overrides = TierOverrides::seeded_defaults();
         let sha = "0123456789abcdef0123456789abcdef01234567";
+        let sha65 = "a".repeat(65);
 
         let negative_cases = [
             (
@@ -3970,6 +3971,7 @@ MIIE..."}"#;
                 "/repos/openabdev/openab-sentinel/statuses/abc123".to_string(),
                 "other",
             ),
+            ("POST", format!("/repos/o/r/statuses/{sha65}"), "other"),
             (
                 "PUT",
                 format!("/repos/openabdev/openab-sentinel/statuses/{sha}"),
@@ -3980,6 +3982,23 @@ MIIE..."}"#;
                 format!("/repos/openabdev/openab-sentinel/statuses/{sha}"),
                 "other",
             ),
+            // Sibling / similar non-status path families must NOT widen commit_status.
+            ("POST", format!("/repos/o/r/status/{sha}"), "other"),
+            ("POST", format!("/repos/o/r/commits/{sha}/status"), "other"),
+            (
+                "POST",
+                format!("/repos/o/r/commits/{sha}/statuses"),
+                "other",
+            ),
+            (
+                "POST",
+                "/repos/o/r/deployments/1/statuses".to_string(),
+                "other",
+            ),
+            ("POST", "/repos/o/r/check-runs".to_string(), "other"),
+            // Empty owner / repo segments must fail closed.
+            ("POST", format!("/repos//r/statuses/{sha}"), "other"),
+            ("POST", format!("/repos/o//statuses/{sha}"), "other"),
         ];
 
         for (method, path, expected_cat) in &negative_cases {
