@@ -936,14 +936,24 @@ final class WebSocketParityTests: XCTestCase {
         _ = await mockAPNs.registerForRemoteNotifications()
         await mockAPNs.syncToken(endpointRaw: "https://gate-a.example.test", deviceId: "dev-test-01")
 
+        let transport = FakeFeedTransport()
         let appState = AppState(
             passkeySessionStore: InMemoryPasskeySessionStore(),
             keyStore: StubKeyStore(keyID: "key-test-01"),
             gateClient: StubGateClient(),
             apnsService: mockAPNs,
-            userDefaults: defaults
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
         )
-        // Synced for gate-a -> green and truthful non-Never timestamp
+        // Before foreground WS connects, APNs mode must NOT show misleading green
+        XCTAssertEqual(appState.connectionStatusPresentation.tone, .red)
+
+        // Once foreground WS connects for gate-a -> green and truthful non-Never timestamp
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+        transport.opened[0].listener.onOpen(nil)
+        for _ in 0..<5 { await Task.yield() }
+
         let connected = appState.connectionStatusPresentation
         XCTAssertEqual(connected.tone, .green)
         XCTAssertNotEqual(connected.lastConnectedText, "Never")
@@ -953,6 +963,7 @@ final class WebSocketParityTests: XCTestCase {
         let switched = appState.connectionStatusPresentation
         XCTAssertNotEqual(switched.tone, .green)
         XCTAssertEqual(switched.lastConnectedText, "Never")
+        appState.disconnectEventFeed()
     }
 
     func testReconnectSuccessResetsRetryBudget() {
@@ -1107,17 +1118,26 @@ final class WebSocketParityTests: XCTestCase {
         _ = await mockAPNs.registerForRemoteNotifications()
         await mockAPNs.syncToken(endpointRaw: "https://gate-a.example.test", deviceId: "dev-test-01")
 
+        let transport = FakeFeedTransport()
         let appState = AppState(
             passkeySessionStore: InMemoryPasskeySessionStore(),
             keyStore: StubKeyStore(keyID: "key-test-01"),
             gateClient: StubGateClient(),
             apnsService: mockAPNs,
-            userDefaults: defaults
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
         )
+        appState.isAuthenticated = true
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+        transport.opened[0].listener.onOpen(nil)
+        for _ in 0..<5 { await Task.yield() }
         XCTAssertEqual(appState.connectionStatusPresentation.tone, .green)
 
-        // Switch endpoint -> must trigger syncAPNsTokenIfAvailable() for gate-b
+        // Switch endpoint -> must trigger BOTH foreground WS reconnect AND syncAPNsTokenIfAvailable() for gate-b
         appState.endpoint = "https://gate-b.example.test"
+        XCTAssertEqual(transport.opened.count, 2)
+        transport.opened[1].listener.onOpen(nil)
         for _ in 0..<20 {
             if mockAPNs.syncedTokens.contains(where: { $0.endpoint == "https://gate-b.example.test" }) {
                 break
@@ -1135,6 +1155,7 @@ final class WebSocketParityTests: XCTestCase {
         let after = appState.connectionStatusPresentation
         XCTAssertEqual(after.tone, .green)
         XCTAssertNotEqual(after.lastConnectedText, "Never")
+        appState.disconnectEventFeed()
     }
 
     @MainActor
@@ -2556,5 +2577,177 @@ final class WebSocketParityTests: XCTestCase {
         XCTAssertNotEqual(relaunchedState.activePairedDeviceId, firstDeviceId)
         let secondKeyId = realKeyStore.peekExistingKeyInfo()?.keyID
         XCTAssertEqual(secondKeyId, firstKeyId)
+    }
+
+    // MARK: - #433 Always-on Foreground WS in APNs Mode & ensureCursorCoversPending
+
+    @MainActor
+    func testDefaultAPNsModeOpensForegroundWSAndReceivesAutopilotApproval() async throws {
+        let suiteName = "sentinel.apns.fgws.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        // Do NOT set sentinel.connection_mode -> defaults to .apns
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let passkeyStore = InMemoryPasskeySessionStore()
+        passkeyStore.storedCredentialId = "cred-01"
+        passkeyStore.storedSession = PasskeySession(
+            sessionToken: "sess_apns_fg_ws",
+            expiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600)),
+            ttlSecs: 3600,
+            deviceId: "dev-test-01",
+            rpId: "gate.example.com"
+        )
+
+        let transport = FakeFeedTransport()
+        let stubGate = StubGateClient()
+        stubGate.pendingEvents = [makeEvent(id: "evt-green-1", cursor: 42, status: .pending)]
+
+        let appState = AppState(
+            passkeySessionStore: passkeyStore,
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: stubGate,
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+        XCTAssertEqual(appState.connectionMode, .apns)
+
+        // Bootstrap in default .apns mode MUST open foreground WS (no longer skipped!)
+        appState.bootstrapForegroundFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+        transport.opened[0].listener.onOpen(nil)
+
+        // Wait for async refreshPendingEvents() to populate pending card 42
+        for _ in 0..<20 {
+            if appState.events.map(\.id) == ["evt-green-1"] {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(appState.events.map(\.id), ["evt-green-1"])
+
+        // Switching mode websocket -> apns must NOT tear down the foreground WS
+        appState.connectionMode = .websocket
+        appState.connectionMode = .apns
+        XCTAssertNotNil(appState.eventSocket)
+
+        // Server Autopilot auto-approves evt-green-1 and broadcasts status="approved" with same cursor=42 and omitted payload
+        let autopilotApprovedJSON = """
+        {
+          "id": "evt-green-1",
+          "cursor": 42,
+          "caller": "agent-1",
+          "target": "repo/test",
+          "action": "read_file",
+          "title": "Read file",
+          "reason": "Autopilot green test",
+          "payload_ref": "sha256:abc",
+          "scan": { "hits": {}, "escalated": false },
+          "risk": "none",
+          "expiry": "2099-01-01T00:00:00Z",
+          "status": "approved"
+        }
+        """
+        transport.opened.last!.listener.onMessage(autopilotApprovedJSON)
+
+        for _ in 0..<20 {
+            if appState.events.isEmpty {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(appState.events.isEmpty, "Autopilot Approved WS frame must remove pending card in default .apns mode")
+        appState.disconnectEventFeed()
+    }
+
+    func testEnsureCursorCoversPendingReconnectsOnlyWhenNeeded() {
+        let transport = FakeFeedTransport()
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: sampleEndpoint,
+            initialCursor: 42,
+            onEvent: { _ in },
+            onResyncRequested: { _ in }
+        )
+
+        socket.connect()
+        XCTAssertEqual(transport.opened.count, 1)
+        XCTAssertEqual(socket.lastOpenedSinceCursor, 42)
+        transport.opened[0].listener.onOpen(nil)
+
+        // Pending card 42 is NOT covered by ?since=42 (minPendingCursor 42 <= lastOpenedSinceCursor 42) -> must reconnect at ?since=41
+        let pending42 = [makeEvent(id: "evt-42", cursor: 42, status: .pending)]
+        let reconnected = socket.ensureCursorCoversPending(latestCursor: 42, pendingEvents: pending42)
+        XCTAssertTrue(reconnected)
+        XCTAssertEqual(transport.opened.count, 2)
+        XCTAssertEqual(socket.lastOpenedSinceCursor, 41)
+        XCTAssertEqual(socket.lastCursor, 41)
+        let components = URLComponents(url: transport.opened[1].request.url!, resolvingAgainstBaseURL: false)
+        XCTAssertEqual(components?.queryItems?.first(where: { $0.name == "since" })?.value, "41")
+
+        // Calling again with same pending card 42: already covered (lastOpenedSinceCursor 41 < 42) -> must NOT reconnect
+        let reconnectedAgain = socket.ensureCursorCoversPending(latestCursor: 42, pendingEvents: pending42)
+        XCTAssertFalse(reconnectedAgain)
+        XCTAssertEqual(transport.opened.count, 2)
+
+        // Calling with empty pending events -> updates cursor to 45 without reconnecting
+        let reconnectedEmpty = socket.ensureCursorCoversPending(latestCursor: 45, pendingEvents: [])
+        XCTAssertFalse(reconnectedEmpty)
+        XCTAssertEqual(transport.opened.count, 2)
+        XCTAssertEqual(socket.lastCursor, 45)
+
+        socket.disconnect()
+    }
+
+    @MainActor
+    func testRefreshPendingEventsReconnectsActiveSocketWhenOpenedAtOrAbovePendingCursor() async {
+        let suiteName = "sentinel.ws.cover.pending.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(sampleEndpoint, forKey: "sentinel.endpoint")
+        defaults.set("dev-test-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-test-01", forKey: "sentinel.paired_key_id")
+
+        let transport = FakeFeedTransport()
+        let stubGate = StubGateClient()
+        stubGate.pendingEvents = [makeEvent(id: "evt-42", cursor: 42, status: .pending)]
+
+        let appState = AppState(
+            passkeySessionStore: InMemoryPasskeySessionStore(),
+            keyStore: StubKeyStore(keyID: "key-test-01"),
+            gateClient: stubGate,
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+
+        // Seed persisted cursor 42 (e.g. cold start after background wake persisted lastCursor = 42, currentEvents is empty)
+        appState.liveFeedState.reset(endpoint: sampleEndpoint, epoch: appState.liveFeedState.activeEpoch, initialCursor: 42)
+
+        // Step 1: Foreground WS opens before REST snapshot returns -> opens with ?since=42
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+        let firstSince = URLComponents(url: transport.opened[0].request.url!, resolvingAgainstBaseURL: false)?
+            .queryItems?.first(where: { $0.name == "since" })?.value
+        XCTAssertEqual(firstSince, "42")
+
+        // Step 2: REST snapshot returns pending card 42 -> must immediately reconnect active socket at ?since=41
+        await appState.refreshPendingEvents()
+        XCTAssertEqual(appState.events.map(\.id), ["evt-42"])
+        XCTAssertEqual(transport.opened.count, 2)
+        let secondSince = URLComponents(url: transport.opened[1].request.url!, resolvingAgainstBaseURL: false)?
+            .queryItems?.first(where: { $0.name == "since" })?.value
+        XCTAssertEqual(secondSince, "41")
+
+        // Step 3: Second REST snapshot with same card 42 -> already covered, no extra reconnect
+        await appState.refreshPendingEvents()
+        XCTAssertEqual(transport.opened.count, 2)
+
+        appState.disconnectEventFeed()
     }
 }
