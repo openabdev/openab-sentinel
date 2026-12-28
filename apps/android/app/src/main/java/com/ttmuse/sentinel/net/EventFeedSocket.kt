@@ -48,12 +48,15 @@ class EventFeedSocket(
     private val onProtocolWarning: (warning: String) -> Unit = {},
     private val reconnectDelayMillis: (attempt: Int) -> Long = ::defaultReconnectDelayMillis,
     private val maxReconnectAttempts: Int = DEFAULT_MAX_RECONNECT_ATTEMPTS,
+    private val lowFrequencyRetryDelayMillis: Long = DEFAULT_LOW_FREQUENCY_RETRY_DELAY_MILLIS,
     private val onReconnectExhausted: () -> Unit = {},
+    private val onAuthFailure: () -> Unit = {},
     private val locale: String? = null,
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
 ) {
     companion object {
         const val DEFAULT_MAX_RECONNECT_ATTEMPTS = 5
+        const val DEFAULT_LOW_FREQUENCY_RETRY_DELAY_MILLIS = 45_000L
 
         /**
          * Client WebSocket ping interval (seconds). Must stay shorter than the server
@@ -104,13 +107,34 @@ class EventFeedSocket(
 
     private var socketGeneration = 0L
     private var reconnectAttempt = 0
+    private var exhaustedNotified = false
+    private var authFailed = false
     private var needsResyncOnOpen = false
     private var reconnectFuture: ScheduledFuture<*>? = null
 
     fun connect() {
         synchronized(lock) {
             stopped = false
+            authFailed = false
             reconnectAttempt = 0
+            exhaustedNotified = false
+            reconnectFuture?.cancel(false)
+            reconnectFuture = null
+            openSocketLocked()
+        }
+    }
+
+    /**
+     * Cancels any pending backoff or low-frequency retry timer, resets the reconnect
+     * attempt budget, marks the next open for REST resync, and opens a fresh socket.
+     * No-op if explicitly disconnected or blocked by a prior 401 auth failure.
+     */
+    fun resetReconnectBudgetAndReconnect() {
+        synchronized(lock) {
+            if (stopped || authFailed) return
+            reconnectAttempt = 0
+            exhaustedNotified = false
+            needsResyncOnOpen = true
             reconnectFuture?.cancel(false)
             reconnectFuture = null
             openSocketLocked()
@@ -147,8 +171,9 @@ class EventFeedSocket(
     fun resetCursorAndReconnect(cursor: Long) {
         synchronized(lock) {
             lastCursor = cursor.coerceAtLeast(0L)
-            if (stopped) return
+            if (stopped || authFailed) return
             reconnectAttempt = 0
+            exhaustedNotified = false
             needsResyncOnOpen = false
             reconnectFuture?.cancel(false)
             reconnectFuture = null
@@ -161,6 +186,7 @@ class EventFeedSocket(
         synchronized(lock) {
             stopped = true
             socketGeneration += 1L
+            exhaustedNotified = false
             reconnectFuture?.cancel(false)
             reconnectFuture = null
             toClose = socket
@@ -191,6 +217,7 @@ class EventFeedSocket(
                 synchronized(lock) {
                     if (stopped || gen != socketGeneration) return
                     reconnectAttempt = 0
+                    exhaustedNotified = false
                     reconnectFuture?.cancel(false)
                     reconnectFuture = null
                     shouldResync = needsResyncOnOpen
@@ -251,7 +278,7 @@ class EventFeedSocket(
                     onTransportError(t)
                     onDisconnectDetail(formatFailureDetail(t, response))
                     onStateChange(false)
-                    scheduleReconnect(gen)
+                    scheduleReconnect(gen, response?.code)
                 }
             }
         }
@@ -281,23 +308,38 @@ class EventFeedSocket(
         }
     }
 
-    private fun scheduleReconnect(expectedGen: Long) {
-        var exhausted = false
+    private fun scheduleReconnect(expectedGen: Long, responseCode: Int? = null) {
+        var notifyExhausted = false
+        var notifyAuthFailure = false
         synchronized(lock) {
             if (stopped || expectedGen != socketGeneration) return
-            val limit = maxReconnectAttempts.coerceAtLeast(0)
-            if (reconnectAttempt >= limit) {
+            if (responseCode == 401) {
+                authFailed = true
                 reconnectFuture?.cancel(false)
                 reconnectFuture = null
-                exhausted = true
+                notifyAuthFailure = true
+                if (!exhaustedNotified) {
+                    exhaustedNotified = true
+                    notifyExhausted = true
+                }
             } else {
-                val delayMs = reconnectDelayMillis(reconnectAttempt).coerceAtLeast(0L)
-                reconnectAttempt += 1
+                val limit = maxReconnectAttempts.coerceAtLeast(0)
+                val delayMs = if (reconnectAttempt >= limit) {
+                    if (!exhaustedNotified) {
+                        exhaustedNotified = true
+                        notifyExhausted = true
+                    }
+                    lowFrequencyRetryDelayMillis.coerceAtLeast(0L)
+                } else {
+                    val fastDelay = reconnectDelayMillis(reconnectAttempt).coerceAtLeast(0L)
+                    reconnectAttempt += 1
+                    fastDelay
+                }
                 reconnectFuture?.cancel(false)
                 reconnectFuture = scheduler.schedule(
                     {
                         synchronized(lock) {
-                            if (!stopped && expectedGen == socketGeneration) {
+                            if (!stopped && !authFailed && expectedGen == socketGeneration) {
                                 openSocketLocked()
                             }
                         }
@@ -307,8 +349,11 @@ class EventFeedSocket(
                 )
             }
         }
-        if (exhausted) {
+        if (notifyExhausted) {
             onReconnectExhausted()
+        }
+        if (notifyAuthFailure) {
+            onAuthFailure()
         }
     }
 }

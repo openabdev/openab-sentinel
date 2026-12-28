@@ -3,6 +3,8 @@ package com.ttmuse.sentinel
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.net.EventFeedSocket
 import com.ttmuse.sentinel.net.EventFeedTransport
+import com.ttmuse.sentinel.net.NetworkRecoveryGate
+import com.ttmuse.sentinel.net.NetworkRecoveryMonitor
 import com.ttmuse.sentinel.net.OkHttpTransport
 import okhttp3.Protocol
 import okhttp3.Request
@@ -55,6 +57,7 @@ private class ScriptedFeedTransport : EventFeedTransport {
 
 private class ManualScheduledExecutor : AbstractExecutorService(), ScheduledExecutorService {
     private val tasks = mutableListOf<Runnable>()
+    val scheduledDelaysMillis = mutableListOf<Long>()
     private var isShutdownFlag = false
 
     fun runNext(): Boolean {
@@ -82,6 +85,7 @@ private class ManualScheduledExecutor : AbstractExecutorService(), ScheduledExec
 
     override fun schedule(command: Runnable, delay: Long, unit: TimeUnit): ScheduledFuture<*> {
         tasks.add(command)
+        scheduledDelaysMillis.add(unit.toMillis(delay))
         return ImmediateFuture<Unit> { tasks.remove(command) }
     }
 
@@ -492,7 +496,7 @@ class EventFeedSocketTest {
     }
 
     @Test
-    fun boundedReconnectStopsAndCallsOnReconnectExhausted() {
+    fun exhaustedBudgetCallsCallbackAndContinuesLowFrequencyRetryUntilDisconnect() {
         val transport = ScriptedFeedTransport()
         val scheduler = ManualScheduledExecutor()
         var exhaustedCount = 0
@@ -501,7 +505,7 @@ class EventFeedSocketTest {
             baseUrl = "https://gate-a.example.test",
             onEvent = {},
             onResyncRequested = {},
-            reconnectDelayMillis = { 0L },
+            reconnectDelayMillis = { 1_000L },
             maxReconnectAttempts = 2,
             onReconnectExhausted = { exhaustedCount += 1 },
             scheduler = scheduler
@@ -512,22 +516,227 @@ class EventFeedSocketTest {
         val (ws1, listener1) = transport.openedSockets[0]
         listener1.onFailure(ws1, IOException("fail-1"), null)
         assertEquals(0, exhaustedCount)
+        assertEquals(1_000L, scheduler.scheduledDelaysMillis.last())
         assertTrue(scheduler.runNext())
         assertEquals(2, transport.openedSockets.size)
 
         val (ws2, listener2) = transport.openedSockets[1]
         listener2.onFailure(ws2, IOException("fail-2"), null)
         assertEquals(0, exhaustedCount)
+        assertEquals(1_000L, scheduler.scheduledDelaysMillis.last())
         assertTrue(scheduler.runNext())
         assertEquals(3, transport.openedSockets.size)
 
+        // Budget exhausted: fires callback once AND schedules 45s low-frequency retry.
         val (ws3, listener3) = transport.openedSockets[2]
         listener3.onFailure(ws3, IOException("fail-3"), null)
         assertEquals(1, exhaustedCount)
+        assertEquals(1, scheduler.pendingCount())
+        assertEquals(EventFeedSocket.DEFAULT_LOW_FREQUENCY_RETRY_DELAY_MILLIS, scheduler.scheduledDelaysMillis.last())
+
+        // Low-frequency retry keeps firing until connected or disconnected.
+        assertTrue(scheduler.runNext())
+        assertEquals(4, transport.openedSockets.size)
+        val (ws4, listener4) = transport.openedSockets[3]
+        listener4.onFailure(ws4, IOException("fail-4"), null)
+        assertEquals(1, exhaustedCount)
+        assertEquals(1, scheduler.pendingCount())
+        assertEquals(EventFeedSocket.DEFAULT_LOW_FREQUENCY_RETRY_DELAY_MILLIS, scheduler.scheduledDelaysMillis.last())
+
+        // Explicit disconnect cancels pending low-frequency retry.
+        feed.disconnect()
         assertEquals(0, scheduler.pendingCount())
         assertFalse(scheduler.runNext())
+        assertEquals(4, transport.openedSockets.size)
+
+        feed.shutdown()
+    }
+
+    @Test
+    fun lowFrequencyRetryStopsOn401AfterExhaustionAndBlocksBudgetReset() {
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        var exhaustedCount = 0
+        var authFailureCount = 0
+        val feed = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate-a.example.test",
+            onEvent = {},
+            onResyncRequested = {},
+            reconnectDelayMillis = { 0L },
+            maxReconnectAttempts = 1,
+            onReconnectExhausted = { exhaustedCount += 1 },
+            onAuthFailure = { authFailureCount += 1 },
+            scheduler = scheduler
+        )
+        feed.connect()
+        val (ws1, listener1) = transport.openedSockets[0]
+        listener1.onFailure(ws1, IOException("drop"), null)
+        assertTrue(scheduler.runNext())
+
+        // Enter low-frequency phase.
+        val (ws2, listener2) = transport.openedSockets[1]
+        listener2.onFailure(ws2, IOException("down"), null)
+        assertEquals(1, exhaustedCount)
+        assertEquals(0, authFailureCount)
+        assertEquals(1, scheduler.pendingCount())
+
+        // Low-frequency attempt gets 401: cancel retry, notify auth failure, stop looping.
+        assertTrue(scheduler.runNext())
+        val (ws3, listener3) = transport.openedSockets[2]
+        listener3.onFailure(ws3, IOException("unauthorized"), errorResponse(401, "Unauthorized"))
+        assertEquals(1, authFailureCount)
+        assertEquals(1, exhaustedCount)
+        assertEquals(0, scheduler.pendingCount())
+
+        // Network recovery reset must NOT revive a 401-rejected socket.
+        feed.resetReconnectBudgetAndReconnect()
+        assertEquals(3, transport.openedSockets.size)
+
+        // Cursor-regression reset must update the cursor without reviving a 401-rejected socket.
+        feed.resetCursorAndReconnect(42L)
+        assertEquals(42L, feed.lastCursor)
         assertEquals(3, transport.openedSockets.size)
 
         feed.shutdown()
+    }
+
+    @Test
+    fun networkRecoveryResetsBudgetReconnectsImmediatelyAndResyncsOnOpen() {
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        val resyncCursors = mutableListOf<Long>()
+        val feed = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate-a.example.test",
+            initialCursor = 11L,
+            onEvent = {},
+            onResyncRequested = { resyncCursors.add(it) },
+            reconnectDelayMillis = { 1_000L },
+            maxReconnectAttempts = 1,
+            scheduler = scheduler
+        )
+
+        feed.connect()
+        val (ws1, listener1) = transport.openedSockets[0]
+        listener1.onFailure(ws1, IOException("offline-1"), null)
+        assertTrue(scheduler.runNext())
+        val (ws2, listener2) = transport.openedSockets[1]
+        listener2.onFailure(ws2, IOException("offline-2"), null)
+        assertEquals(1, scheduler.pendingCount())
+        assertEquals(EventFeedSocket.DEFAULT_LOW_FREQUENCY_RETRY_DELAY_MILLIS, scheduler.scheduledDelaysMillis.last())
+
+        // Network returns: cancel pending low-freq timer, reset budget, reconnect immediately.
+        feed.resetReconnectBudgetAndReconnect()
+        assertEquals(0, scheduler.pendingCount())
+        assertEquals(3, transport.openedSockets.size)
+
+        // Next open must trigger catch-up resync.
+        val (ws3, listener3) = transport.openedSockets[2]
+        listener3.onOpen(ws3, ok101Response())
+        assertEquals(listOf(11L), resyncCursors)
+
+        // Verify reconnect budget was reset: next failure uses fast delay, not 45s.
+        listener3.onFailure(ws3, IOException("transient"), null)
+        assertEquals(1_000L, scheduler.scheduledDelaysMillis.last())
+
+        feed.shutdown()
+    }
+
+    @Test
+    fun networkCallbackRacingScheduledLowFrequencyRetryDoesNotOpenDuplicateSockets() {
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        val staleTasks = mutableListOf<Runnable>()
+        val capturingScheduler = object : AbstractExecutorService(), ScheduledExecutorService {
+            override fun schedule(command: Runnable, delay: Long, unit: TimeUnit): ScheduledFuture<*> {
+                staleTasks.add(command)
+                return scheduler.schedule(command, delay, unit)
+            }
+            override fun <V> schedule(callable: Callable<V>, delay: Long, unit: TimeUnit): ScheduledFuture<V> =
+                throw UnsupportedOperationException()
+            override fun scheduleAtFixedRate(command: Runnable, initialDelay: Long, period: Long, unit: TimeUnit): ScheduledFuture<*> =
+                throw UnsupportedOperationException()
+            override fun scheduleWithFixedDelay(command: Runnable, initialDelay: Long, delay: Long, unit: TimeUnit): ScheduledFuture<*> =
+                throw UnsupportedOperationException()
+            override fun shutdown() = scheduler.shutdown()
+            override fun shutdownNow(): List<Runnable> = scheduler.shutdownNow()
+            override fun isShutdown(): Boolean = scheduler.isShutdown
+            override fun isTerminated(): Boolean = scheduler.isTerminated
+            override fun awaitTermination(timeout: Long, unit: TimeUnit): Boolean = scheduler.awaitTermination(timeout, unit)
+            override fun execute(command: Runnable) = scheduler.execute(command)
+        }
+
+        val feed = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate-a.example.test",
+            onEvent = {},
+            onResyncRequested = {},
+            reconnectDelayMillis = { 0L },
+            maxReconnectAttempts = 1,
+            scheduler = capturingScheduler
+        )
+
+        feed.connect()
+        val (ws1, listener1) = transport.openedSockets[0]
+        listener1.onFailure(ws1, IOException("fail-1"), null)
+        assertTrue(scheduler.runNext())
+
+        // Enter low-frequency phase; grab the runnable even if it races after cancel.
+        val (ws2, listener2) = transport.openedSockets[1]
+        listener2.onFailure(ws2, IOException("fail-2"), null)
+        val racingLowFreqRunnable = staleTasks.last()
+        assertEquals(2, transport.openedSockets.size)
+
+        // Network recovery fires first and opens socket #3.
+        feed.resetReconnectBudgetAndReconnect()
+        assertEquals(3, transport.openedSockets.size)
+        assertEquals(0, scheduler.pendingCount())
+
+        // Stale low-frequency runnable executes anyway due to thread race: MUST be a no-op.
+        racingLowFreqRunnable.run()
+        assertEquals(3, transport.openedSockets.size)
+
+        feed.shutdown()
+    }
+
+    @Test
+    fun networkRecoveryGateIgnoresStaleCallbacksAfterUnregisterAndBlocksAuthFailures() {
+        val gate = NetworkRecoveryGate()
+        val gen1 = gate.beginSession()
+        assertTrue(
+            gate.canRecover(
+                callbackGeneration = gen1,
+                isForeground = true,
+                isDemoMode = false,
+                isAuthBlocked = false,
+                isPaired = true
+            )
+        )
+
+        // Auth-blocked or backgrounded or demo sessions cannot recover.
+        assertFalse(gate.canRecover(gen1, isForeground = true, isDemoMode = false, isAuthBlocked = true, isPaired = true))
+        assertFalse(gate.canRecover(gen1, isForeground = false, isDemoMode = false, isAuthBlocked = false, isPaired = true))
+        assertFalse(gate.canRecover(gen1, isForeground = true, isDemoMode = true, isAuthBlocked = false, isPaired = true))
+        assertFalse(gate.canRecover(gen1, isForeground = true, isDemoMode = false, isAuthBlocked = false, isPaired = false))
+
+        // After stop/unregister, stale gen1 callback is rejected even if all flags look valid.
+        gate.endSession()
+        assertFalse(gate.canRecover(gen1, isForeground = true, isDemoMode = false, isAuthBlocked = false, isPaired = true))
+
+        // Starting a new session rejects stale gen1 and only accepts gen2.
+        val gen2 = gate.beginSession()
+        assertFalse(gate.canRecover(gen1, isForeground = true, isDemoMode = false, isAuthBlocked = false, isPaired = true))
+        assertTrue(gate.canRecover(gen2, isForeground = true, isDemoMode = false, isAuthBlocked = false, isPaired = true))
+    }
+
+    @Test
+    fun networkTransitionPredicateOnlyFiresFromUnavailableToAvailable() {
+        assertFalse(NetworkRecoveryMonitor.shouldNotifyNetworkAvailable(previousAvailable = null, currentAvailable = true))
+        assertFalse(NetworkRecoveryMonitor.shouldNotifyNetworkAvailable(previousAvailable = null, currentAvailable = false))
+        assertFalse(NetworkRecoveryMonitor.shouldNotifyNetworkAvailable(previousAvailable = true, currentAvailable = true))
+        assertFalse(NetworkRecoveryMonitor.shouldNotifyNetworkAvailable(previousAvailable = true, currentAvailable = false))
+        assertFalse(NetworkRecoveryMonitor.shouldNotifyNetworkAvailable(previousAvailable = false, currentAvailable = false))
+        assertTrue(NetworkRecoveryMonitor.shouldNotifyNetworkAvailable(previousAvailable = false, currentAvailable = true))
     }
 }
