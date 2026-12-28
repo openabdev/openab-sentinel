@@ -198,6 +198,49 @@ impl AutopilotDecisionRec {
     }
 }
 
+/// Structured tier-decision audit record emitted by the 3-layer Override Preference
+/// policy pipeline (`openabdev/openab-sentinel#460`).
+///
+/// Records `base_tier`, `category`, `override_tier`, `pattern_tier`, and `final_tier`
+/// so operators can audit exactly why a request received its final tier. Never carries
+/// raw secrets, tokens, query strings, or request bodies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TierDecisionRec {
+    /// Always `"tier_decision"`.
+    pub event: &'static str,
+    pub identity: String,
+    pub route: String,
+    pub method: String,
+    /// Route-relative path without query or fragment, with webhook/interaction tokens redacted.
+    pub path: String,
+    /// Layer 1 base tier: always `"green"`.
+    pub base_tier: &'static str,
+    /// Canonical operation category (e.g. `"verdict_markers"`, `"merge"`, `"delete"`, `"repo_settings"`, `"other"`).
+    pub category: &'static str,
+    /// Layer 2 override tier (`"green"`, `"orange"`, `"red"`), or `None` when unoverridden.
+    pub override_tier: Option<&'static str>,
+    /// Layer 3 escalate-only pattern scan tier (`"green"`, `"orange"`, `"red"`).
+    pub pattern_tier: &'static str,
+    /// Final post-escalation tier: `max(base_tier, override_tier, pattern_tier)`.
+    pub final_tier: &'static str,
+    /// Deterministic scan category names only (never matched raw values).
+    pub scan_categories: Vec<String>,
+    pub classifier_version: &'static str,
+    pub policy_generation: u64,
+}
+
+impl TierDecisionRec {
+    /// Serialize as one JSON line with a trailing newline, stripping query/fragment and
+    /// redacting webhook/interaction tokens from `path`.
+    pub fn to_json_line(&self) -> String {
+        let mut rec = self.clone();
+        rec.path = crate::canon::redact_path(&path_only(&rec.path));
+        let mut line = serde_json::to_string(&rec).unwrap_or_else(|_| "{}".to_string());
+        line.push('\n');
+        line
+    }
+}
+
 /// Audit record emitted when the owner switches the live Autopilot mode (`#296`).
 ///
 /// Captures who (tailnet identity + paired device), when (`signed_at`), the transition
@@ -473,5 +516,53 @@ mod tests {
                 "to_mode",
             ]
         );
+    }
+
+    #[test]
+    fn tier_decision_rec_json_keys_and_redaction_are_exact() {
+        let rec = TierDecisionRec {
+            event: "tier_decision",
+            identity: "agy".into(),
+            route: "github".into(),
+            method: "POST".into(),
+            path: "/repos/openabdev/openab-sentinel/statuses/deadbee?token=secret".into(),
+            base_tier: "green",
+            category: "verdict_markers",
+            override_tier: None,
+            pattern_tier: "green",
+            final_tier: "green",
+            scan_categories: vec![],
+            classifier_version: "override_pref_v1",
+            policy_generation: 1,
+        };
+        let line = rec.to_json_line();
+        assert!(line.ends_with('\n'));
+        assert!(!line.contains("token=secret"));
+        let v: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "base_tier",
+                "category",
+                "classifier_version",
+                "event",
+                "final_tier",
+                "identity",
+                "method",
+                "override_tier",
+                "path",
+                "pattern_tier",
+                "policy_generation",
+                "route",
+                "scan_categories",
+            ]
+        );
+        assert_eq!(v["base_tier"], "green");
+        assert_eq!(v["category"], "verdict_markers");
+        assert_eq!(v["override_tier"], serde_json::Value::Null);
+        assert_eq!(v["pattern_tier"], "green");
+        assert_eq!(v["final_tier"], "green");
     }
 }

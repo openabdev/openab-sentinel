@@ -737,14 +737,27 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
     }
     let query = parts.uri.query().map(str::to_string);
-    // Compute the card's displayed risk tier via the same classifier that governs Autopilot
-    // so the approval card never shows a lower tier than the governing decision (#358).
-    let risk = crate::autopilot::classify_autopilot_risk_for_caller(
-        identity,
+    // Compute the card's displayed risk tier via the 3-layer Override Preference pipeline
+    // (#460) and emit the structured tier-decision audit record.
+    let tier_overrides = app
+        .policy
+        .cached_loaded()
+        .map(|l| l.snap.tier_overrides().clone())
+        .unwrap_or_default();
+    let tier_decision = crate::autopilot::classify_tier_decision(
+        &tier_overrides,
         parts.method.as_str(),
         rel,
         Some(&bytes),
     );
+    app.audit.write_tier_decision(&tier_decision.to_audit_rec(
+        identity,
+        &route.name,
+        parts.method.as_str(),
+        rel,
+        generation,
+    ));
+    let risk = tier_decision.final_tier;
     let req = Arc::new(HeldRequest {
         method: parts.method.as_str().to_string(),
         route: route.name.clone(),

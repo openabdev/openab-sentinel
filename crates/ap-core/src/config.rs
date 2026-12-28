@@ -5,7 +5,7 @@
 
 use crate::canon::canonical_host;
 use crate::headers::{AUTH_HEADERS, HOP_HEADERS};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
@@ -85,6 +85,13 @@ pub struct Config {
     /// Opt-in Autopilot policy (`openabdev/openab-sentinel#273`; default `off`).
     #[serde(default)]
     pub autopilot: Autopilot,
+    /// Owner per-operation-category tier overrides (`openabdev/openab-sentinel#460`).
+    ///
+    /// Layer 2 of the 3-layer Override Preference pipeline. When omitted from `policy.toml`,
+    /// seeded defaults apply (`merge = "orange"`, `delete = "red"`, `repo_settings = "red"`).
+    /// Any key explicitly set in `[tier_overrides]` overrides its seeded default without code changes.
+    #[serde(default)]
+    pub tier_overrides: TierOverrides,
 }
 
 /// Global Autopilot maximum tier (`openabdev/openab-sentinel#273`).
@@ -137,6 +144,119 @@ impl Default for Autopilot {
             max_tier: AutopilotMaxTier::Off,
             pending_window_secs: DEFAULT_AUTOPILOT_PENDING_WINDOW_SECS,
         }
+    }
+}
+
+/// Risk tier in the 3-layer Override Preference policy pipeline (`openabdev/openab-sentinel#460`).
+///
+/// Ordered strictly by severity: `Green < Orange < Red`.
+#[derive(
+    Debug, Deserialize, Serialize, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TierLevel {
+    #[default]
+    Green,
+    Orange,
+    Red,
+}
+
+impl TierLevel {
+    /// Stable lowercase string representation (`"green"`, `"orange"`, `"red"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Green => "green",
+            Self::Orange => "orange",
+            Self::Red => "red",
+        }
+    }
+
+    /// Escalate-only combiner: returns the strictly more severe tier and NEVER downgrades.
+    pub fn escalate(self, other: Self) -> Self {
+        self.max(other)
+    }
+}
+
+/// Canonical operation category names recognized by `[tier_overrides]` (`#460`).
+pub const CANONICAL_TIER_CATEGORIES: &[&str] = &[
+    "merge",
+    "delete",
+    "repo_settings",
+    "force_push",
+    "ref_mutation",
+    "verdict_markers",
+    "comment",
+    "issue_create",
+    "pr_create",
+    "label",
+    "other",
+];
+
+/// Layer 2 owner Override Preference table (`[tier_overrides]` in `policy.toml`, `#460`).
+///
+/// Seeded defaults (overridable in `policy.toml` without code changes):
+/// - `merge = "orange"` (owner-confirmed)
+/// - `delete = "red"` (draft default, overridable)
+/// - `repo_settings = "red"` (draft default, overridable)
+///
+/// All other categories default to Layer 1 (`Green`) unless explicitly overridden here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TierOverrides {
+    entries: BTreeMap<String, TierLevel>,
+}
+
+impl TierOverrides {
+    /// Returns the seeded default override table (`merge = orange`, `delete = red`,
+    /// `repo_settings = red`).
+    pub fn seeded_defaults() -> Self {
+        let mut entries = BTreeMap::new();
+        entries.insert("merge".to_string(), TierLevel::Orange);
+        entries.insert("delete".to_string(), TierLevel::Red);
+        entries.insert("repo_settings".to_string(), TierLevel::Red);
+        Self { entries }
+    }
+
+    /// Returns an empty override table (every category falls through to Layer 1 `Green`).
+    pub fn empty() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Look up the configured override tier for a canonical operation category, if any.
+    pub fn get(&self, category: &str) -> Option<TierLevel> {
+        self.entries.get(category).copied()
+    }
+
+    /// Return the resolved override map.
+    pub fn effective_map(&self) -> &BTreeMap<String, TierLevel> {
+        &self.entries
+    }
+
+    /// Return a copy with `category` overridden to `tier`.
+    pub fn with_override(mut self, category: impl Into<String>, tier: TierLevel) -> Self {
+        self.entries.insert(category.into(), tier);
+        self
+    }
+}
+
+impl Default for TierOverrides {
+    fn default() -> Self {
+        Self::seeded_defaults()
+    }
+}
+
+impl<'de> Deserialize<'de> for TierOverrides {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let user_entries = BTreeMap::<String, TierLevel>::deserialize(deserializer)?;
+        let mut merged = Self::seeded_defaults();
+        for (k, v) in user_entries {
+            merged.entries.insert(k, v);
+        }
+        Ok(merged)
     }
 }
 
@@ -1447,6 +1567,14 @@ impl Config {
                 MIN_AUTOPILOT_PENDING_WINDOW_SECS,
                 MAX_AUTOPILOT_PENDING_WINDOW_SECS
             )));
+        }
+        for category in self.tier_overrides.effective_map().keys() {
+            if !CANONICAL_TIER_CATEGORIES.contains(&category.as_str()) {
+                return Err(invalid(format!(
+                    "tier_overrides contains unknown operation category {category:?}; allowed categories: {}",
+                    CANONICAL_TIER_CATEGORIES.join(", ")
+                )));
+            }
         }
 
         if self.identities.is_empty() {
@@ -4666,6 +4794,59 @@ max_tier = "green"
         assert!(
             matches!(err, ConfigError::Invalid(ref m) if m.contains("autopilot_tiers")),
             "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn tier_overrides_default_seeded_when_omitted() {
+        let cfg = load(&base()).expect("base config must load");
+        assert_eq!(cfg.tier_overrides.get("merge"), Some(TierLevel::Orange));
+        assert_eq!(cfg.tier_overrides.get("delete"), Some(TierLevel::Red));
+        assert_eq!(
+            cfg.tier_overrides.get("repo_settings"),
+            Some(TierLevel::Red)
+        );
+        assert_eq!(cfg.tier_overrides.get("verdict_markers"), None);
+        assert_eq!(cfg.tier_overrides.get("other"), None);
+    }
+
+    #[test]
+    fn tier_overrides_toml_merges_over_seeded_defaults_and_changes_effective_tier() {
+        let text = format!(
+            "{}\n[tier_overrides]\nmerge = \"red\"\ndelete = \"orange\"\nverdict_markers = \"orange\"\nforce_push = \"orange\"\n",
+            base()
+        );
+        let cfg = load(&text).expect("valid tier_overrides must load");
+        assert_eq!(cfg.tier_overrides.get("merge"), Some(TierLevel::Red));
+        assert_eq!(cfg.tier_overrides.get("delete"), Some(TierLevel::Orange));
+        // Unspecified seeded defaults remain intact.
+        assert_eq!(
+            cfg.tier_overrides.get("repo_settings"),
+            Some(TierLevel::Red)
+        );
+        assert_eq!(
+            cfg.tier_overrides.get("verdict_markers"),
+            Some(TierLevel::Orange)
+        );
+        assert_eq!(
+            cfg.tier_overrides.get("force_push"),
+            Some(TierLevel::Orange)
+        );
+    }
+
+    #[test]
+    fn tier_overrides_rejects_unknown_category_and_invalid_tier_fail_closed() {
+        let unknown_cat = format!("{}\n[tier_overrides]\nunknown_cat = \"red\"\n", base());
+        let err = load(&unknown_cat).expect_err("unknown category must fail closed");
+        assert!(
+            err.to_string().contains("unknown operation category"),
+            "unexpected error: {err}"
+        );
+
+        let bad_tier = format!("{}\n[tier_overrides]\nmerge = \"purple\"\n", base());
+        assert!(
+            load(&bad_tier).is_err(),
+            "invalid tier value must fail closed"
         );
     }
 }

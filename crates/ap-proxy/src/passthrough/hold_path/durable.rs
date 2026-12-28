@@ -121,12 +121,13 @@ fn claim_policy_ok(
     ) else {
         return false;
     };
-    let risk = crate::autopilot::classify_autopilot_risk_for_caller(
-        identity,
+    let risk = crate::autopilot::classify_tier_decision(
+        live.snap.tier_overrides(),
         &req.method,
         &req.path,
         Some(&req.body),
-    );
+    )
+    .final_tier;
     crate::autopilot::evaluate_autopilot(risk, max_tier, g.allows_green, g.allows_orange)
         == crate::autopilot::AutopilotOutcome::AutoApprove
 }

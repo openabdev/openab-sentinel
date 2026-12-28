@@ -16,18 +16,23 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ap_core::audit::AutopilotDecisionRec;
-use ap_core::config::{AutopilotMaxTier, DEFAULT_AUTOPILOT_PENDING_WINDOW_SECS};
+use ap_core::audit::{AutopilotDecisionRec, TierDecisionRec};
+use ap_core::config::{
+    AutopilotMaxTier, TierLevel, TierOverrides, DEFAULT_AUTOPILOT_PENDING_WINDOW_SECS,
+};
 use ap_core::policy::{MatchedHoldGrant, Verdict};
 use sentinel_gate_core::RiskLevel;
 
-use crate::apns_wiring::{hold_risk_level, is_merge_action};
+use crate::apns_wiring::is_merge_action;
 use crate::audit_sink::AuditSink;
 use crate::hold::ApproveResult;
 use crate::passthrough::{still_held, PtApp};
 
 /// Classifier version recorded on every Autopilot decision audit line.
 pub const CLASSIFIER_VERSION: &str = "per_caller_v1";
+
+/// Version recorded on every 3-layer Override Preference tier-decision audit line (`#460`).
+pub const TIER_PIPELINE_VERSION: &str = "override_pref_v1";
 
 /// Authenticated caller identity eligible for the Phase 1 daily-workflow Green allowlist
 /// (`openabdev/openab-sentinel#377`).
@@ -92,163 +97,619 @@ pub fn effective_pending_window(configured_secs: u64) -> Duration {
     }
 }
 
-/// Classify the final post-escalation [`RiskLevel`] for Autopilot decisions.
-///
-/// - **Red** (fail-closed manual hold, never auto-approved under any `max_tier`):
-///   merge actions, ambiguous encodings, duplicate/malformed GraphQL JSON (via
-///   [`hold_risk_level`]), any `DELETE /repos/...`, and **any unclassified action shape**
-///   (both REST endpoints and GraphQL operations/mutations not on an explicit positive list).
-/// - **Green (`RiskLevel::None`)**: explicitly allowlisted routine low-risk actions only
-///   (GitHub issue/PR create & edit, comments, comment edits, labels, reactions; Discord
-///   channel messages; and allowlisted Green GraphQL mutations — `createIssue`, `updateIssue`,
-///   `createPullRequest`, and `updatePullRequest` remain Orange).
-/// - **Orange (`RiskLevel::Orange`)**: explicitly allowlisted moderate-risk actions only
-///   (REST and GraphQL positive lists).
-///
-/// Never call this when `max_tier == AutopilotMaxTier::Off`.
-pub fn classify_autopilot_risk(method: &str, path: &str, body: Option<&[u8]>) -> RiskLevel {
-    classify_autopilot_risk_inner(None, method, path, body)
-}
-
-/// Apply the per-caller `agy` Green downgrade strictly when ALL three hold:
-/// 1. `base == RiskLevel::Orange` (never downgrades `Red`),
-/// 2. `caller == Some(AGY_CALLER_IDENTITY)` (exact, case-sensitive), AND
-/// 3. `in_agy_daily_predicate` is `true` (explicit closed list — future global
-///    Orange additions do NOT silently become unattended `agy` Green).
-fn apply_caller_policy_to_risk(
-    caller: Option<&str>,
-    base: RiskLevel,
-    in_agy_daily_predicate: bool,
-) -> RiskLevel {
-    if base == RiskLevel::Orange && caller == Some(AGY_CALLER_IDENTITY) && in_agy_daily_predicate {
-        RiskLevel::None
-    } else {
-        base
+/// Escalate-only risk combiner: raises `a` to `b` when `b` is strictly more severe
+/// (`None` < `Orange` < `Red`), and NEVER downgrades.
+pub fn escalate_risk(a: RiskLevel, b: RiskLevel) -> RiskLevel {
+    match (a, b) {
+        (RiskLevel::Red, _) | (_, RiskLevel::Red) => RiskLevel::Red,
+        (RiskLevel::Orange, _) | (_, RiskLevel::Orange) => RiskLevel::Orange,
+        (RiskLevel::None, RiskLevel::None) => RiskLevel::None,
     }
 }
 
-fn classify_autopilot_risk_inner(
-    caller: Option<&str>,
+/// Convert a policy [`TierLevel`] (`green` / `orange` / `red`) to [`RiskLevel`].
+pub fn tier_level_to_risk_level(tier: TierLevel) -> RiskLevel {
+    match tier {
+        TierLevel::Green => RiskLevel::None,
+        TierLevel::Orange => RiskLevel::Orange,
+        TierLevel::Red => RiskLevel::Red,
+    }
+}
+
+/// Human-readable 3-layer tier string (`"green"`, `"orange"`, `"red"`).
+pub fn tier_display_str(risk: RiskLevel) -> &'static str {
+    match risk {
+        RiskLevel::None => "green",
+        RiskLevel::Orange => "orange",
+        RiskLevel::Red => "red",
+    }
+}
+
+/// Structured output of the 3-layer Override Preference policy pipeline (`#460`).
+///
+/// - Layer 1 (`base_tier`): always `RiskLevel::None` (`green`).
+/// - Layer 2 (`override_tier`): owner override preference from `[tier_overrides]` for `category`.
+/// - Layer 3 (`pattern_tier`): deterministic escalate-only payload/structural pattern scan.
+/// - `final_tier = max(base_tier, override_tier.unwrap_or(Green), pattern_tier)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TierDecision {
+    pub base_tier: RiskLevel,
+    pub category: &'static str,
+    pub override_tier: Option<RiskLevel>,
+    pub pattern_tier: RiskLevel,
+    pub final_tier: RiskLevel,
+    pub scan_categories: Vec<String>,
+}
+
+impl TierDecision {
+    /// Convert this tier decision into a secret-free [`TierDecisionRec`] for structured auditing.
+    pub fn to_audit_rec(
+        &self,
+        identity: &str,
+        route: &str,
+        method: &str,
+        path: &str,
+        policy_generation: u64,
+    ) -> TierDecisionRec {
+        TierDecisionRec {
+            event: "tier_decision",
+            identity: identity.to_string(),
+            route: route.to_string(),
+            method: method.to_string(),
+            path: path.to_string(),
+            base_tier: tier_display_str(self.base_tier),
+            category: self.category,
+            override_tier: self.override_tier.map(tier_display_str),
+            pattern_tier: tier_display_str(self.pattern_tier),
+            final_tier: tier_display_str(self.final_tier),
+            scan_categories: self.scan_categories.clone(),
+            classifier_version: TIER_PIPELINE_VERSION,
+            policy_generation,
+        }
+    }
+}
+
+/// Evaluate the 3-layer Override Preference policy pipeline (`openabdev/openab-sentinel#460`):
+///
+/// 1. **Layer 1 (Base Tier)**: every request defaults to `GREEN` (`RiskLevel::None`).
+/// 2. **Layer 2 (Owner Override Preference)**: apply `overrides.get(category)`.
+/// 3. **Layer 3 (Escalate-Only Pattern Scan)**: deterministic structural & payload pattern scan.
+///    `final_tier = max(GREEN, override_tier, pattern_tier)` — pattern scan ALWAYS has final say
+///    and can NEVER lower a tier.
+pub fn classify_tier_decision(
+    overrides: &TierOverrides,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> TierDecision {
+    #[cfg(test)]
+    CLASSIFY_CALLS.with(|c| c.set(c.get() + 1));
+
+    // Layer 1: Default base tier is always GREEN.
+    let base_tier = RiskLevel::None;
+
+    // Layer 2: Canonical operation category -> owner override preference table lookup.
+    let category = classify_operation_category(method, path, body);
+    let override_tier = overrides.get(category).map(tier_level_to_risk_level);
+
+    // Layer 3: Deterministic payload & structural pattern scan (hard escalate-only invariant).
+    let (pattern_tier, scan_categories) = scan_payload_patterns(method, path, body);
+
+    let after_override = escalate_risk(base_tier, override_tier.unwrap_or(RiskLevel::None));
+    let final_tier = escalate_risk(after_override, pattern_tier);
+
+    TierDecision {
+        base_tier,
+        category,
+        override_tier,
+        pattern_tier,
+        final_tier,
+        scan_categories,
+    }
+}
+
+/// Classify the final post-escalation [`RiskLevel`] using the seeded default `[tier_overrides]`.
+///
+/// Never call this when `max_tier == AutopilotMaxTier::Off`.
+pub fn classify_autopilot_risk(method: &str, path: &str, body: Option<&[u8]>) -> RiskLevel {
+    classify_tier_decision(&TierOverrides::seeded_defaults(), method, path, body).final_tier
+}
+
+/// Classify the final post-escalation [`RiskLevel`] for a caller using seeded default overrides.
+pub fn classify_autopilot_risk_for_caller(
+    _caller: &str,
     method: &str,
     path: &str,
     body: Option<&[u8]>,
 ) -> RiskLevel {
-    #[cfg(test)]
-    CLASSIFY_CALLS.with(|c| c.set(c.get() + 1));
+    classify_tier_decision(&TierOverrides::seeded_defaults(), method, path, body).final_tier
+}
 
-    // Step 1: Escalate merge actions, ambiguous encodings, and malformed GraphQL to Red.
-    if hold_risk_level(RiskLevel::None, method, path, body) == RiskLevel::Red {
-        return RiskLevel::Red;
-    }
-
+/// Extract the canonical operation category for Layer 2 `[tier_overrides]` lookup (`#460`).
+pub fn classify_operation_category(method: &str, path: &str, body: Option<&[u8]>) -> &'static str {
     let method_upper = method.trim().to_ascii_uppercase();
     let raw_path = path.split(['?', '#']).next().unwrap_or("");
     let Some(canon) = ap_core::canon::canonicalize_for_classified_match(raw_path) else {
-        return RiskLevel::Red;
+        return "other";
     };
     if canon.had_param_or_encoding {
-        return RiskLevel::Red;
+        return "other";
     }
     let clean_path = canon.canonical.as_str();
     let segs: Vec<&str> = clean_path.split('/').skip(1).collect();
 
-    // Step 2: Destructive DELETE operations on repositories always escalate to Red.
-    if method_upper == "DELETE"
-        && segs
-            .first()
-            .is_some_and(|s| s.eq_ignore_ascii_case("repos"))
-    {
-        return RiskLevel::Red;
+    // 1. Merge (REST & GraphQL).
+    if is_merge_action(method, path, body) {
+        return "merge";
     }
 
-    // Step 2b: Repository settings / admin actions always escalate to Red (single pass).
+    // 2. Destructive HTTP DELETE operations.
+    if method_upper == "DELETE" {
+        return "delete";
+    }
+
+    // 3. Repository settings / admin REST actions.
     if is_repo_admin_rest_action(&method_upper, &segs) {
-        return RiskLevel::Red;
+        return "repo_settings";
     }
 
-    // Step 3: Mutation-aware GraphQL classification (positive list per real field name).
+    // 4. GraphQL mutations.
     if method_upper == "POST" && clean_path.eq_ignore_ascii_case("/graphql") {
-        return classify_graphql_autopilot_risk_for_caller(caller, body);
-    }
-
-    // Step 4: Explicit positive lists for Green and Orange REST actions.
-    // Anything unclassified falls back to Red (fail-closed manual hold).
-    if is_allowlisted_green_action(&method_upper, &segs) {
-        RiskLevel::None
-    } else if is_allowlisted_orange_action(&method_upper, &segs) {
-        apply_caller_policy_to_risk(
-            caller,
-            RiskLevel::Orange,
-            is_agy_daily_rest_action(&method_upper, &segs),
-        )
-    } else {
-        RiskLevel::Red
-    }
-}
-
-/// Classify a `POST /graphql` request by the real schema field names of its selected mutation.
-///
-/// Queries, subscriptions, unparseable/missing bodies, duplicate JSON keys, empty mutations,
-/// ambiguous `operationName`, fragment expansion failures, and any unclassified mutation field
-/// all fail closed to [`RiskLevel::Red`] (manual hold).
-///
-/// For batched mutations containing multiple fields, the most restrictive **post-caller-policy**
-/// tier wins: any `Red` -> `Red`, else any `Orange` -> `Orange`, else `None` (Green).
-fn classify_graphql_autopilot_risk_for_caller(
-    caller: Option<&str>,
-    body: Option<&[u8]>,
-) -> RiskLevel {
-    let Some(bytes) = body else {
-        return RiskLevel::Red;
-    };
-    if ap_core::policy::parse_json_no_dup_keys(bytes).is_err() {
-        return RiskLevel::Red;
-    }
-    let Some(fields) = ap_core::github::extract_graphql_mutation_fields(bytes) else {
-        return RiskLevel::Red;
-    };
-    if fields.is_empty() {
-        return RiskLevel::Red;
-    }
-
-    let mut highest = RiskLevel::None;
-    for field in &fields {
-        let base = classify_graphql_mutation_field(field);
-        let tier = apply_caller_policy_to_risk(caller, base, is_agy_daily_graphql_mutation(field));
-        match tier {
-            RiskLevel::Red => return RiskLevel::Red,
-            RiskLevel::Orange => highest = RiskLevel::Orange,
-            RiskLevel::None => {}
+        if let Some(bytes) = body {
+            if ap_core::policy::parse_json_no_dup_keys(bytes).is_ok() {
+                if let Some(fields) = ap_core::github::extract_graphql_mutation_fields(bytes) {
+                    if !fields.is_empty() {
+                        if fields.iter().any(|f| f == "mergePullRequest") {
+                            return "merge";
+                        }
+                        if fields.iter().any(|f| is_repo_admin_graphql_mutation(f)) {
+                            return "repo_settings";
+                        }
+                        if fields.iter().any(|f| f.starts_with("delete")) {
+                            return "delete";
+                        }
+                        if fields.iter().all(|f| {
+                            matches!(
+                                f.as_str(),
+                                "addComment"
+                                    | "updateIssueComment"
+                                    | "addReaction"
+                                    | "addPullRequestReviewComment"
+                                    | "updatePullRequestReviewComment"
+                            )
+                        }) {
+                            return "comment";
+                        }
+                        if fields.iter().all(|f| f == "addLabelsToLabelable") {
+                            return "label";
+                        }
+                        if fields
+                            .iter()
+                            .all(|f| matches!(f.as_str(), "createIssue" | "updateIssue"))
+                        {
+                            return "issue_create";
+                        }
+                        if fields.iter().all(|f| {
+                            matches!(f.as_str(), "createPullRequest" | "updatePullRequest")
+                        }) {
+                            return "pr_create";
+                        }
+                        if fields.iter().all(|f| f == "addPullRequestReview") {
+                            return "verdict_markers";
+                        }
+                    }
+                }
+            }
         }
+        return "other";
     }
-    highest
+
+    // 5. Git ref mutations / force-push.
+    if is_git_ref_mutation(&method_upper, &segs) {
+        if method_upper == "PATCH" && body_has_force_true(body) {
+            return "force_push";
+        }
+        return "ref_mutation";
+    }
+
+    // 6. Verdict markers: commit statuses & PR reviews.
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let non_empty = |s: &str| !s.is_empty();
+    let hex_sha = |s: &str| (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit());
+
+    match (method_upper.as_str(), segs.as_slice()) {
+        // GitHub: commit status.
+        ("POST", [r, o, repo, statuses, sha])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && statuses.eq_ignore_ascii_case("statuses")
+                && hex_sha(sha) =>
+        {
+            "verdict_markers"
+        }
+        // GitHub: PR review.
+        ("POST", [r, o, repo, pulls, num, reviews])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && pulls.eq_ignore_ascii_case("pulls")
+                && digits(num)
+                && reviews.eq_ignore_ascii_case("reviews") =>
+        {
+            "verdict_markers"
+        }
+        // GitHub: issue create / update.
+        ("POST", [r, o, repo, issues])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && issues.eq_ignore_ascii_case("issues") =>
+        {
+            "issue_create"
+        }
+        ("PATCH", [r, o, repo, issues, num])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && issues.eq_ignore_ascii_case("issues")
+                && digits(num) =>
+        {
+            "issue_create"
+        }
+        // GitHub: PR create / update.
+        ("POST", [r, o, repo, pulls])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && pulls.eq_ignore_ascii_case("pulls") =>
+        {
+            "pr_create"
+        }
+        ("PATCH", [r, o, repo, pulls, num])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && pulls.eq_ignore_ascii_case("pulls")
+                && digits(num) =>
+        {
+            "pr_create"
+        }
+        // GitHub: comments & reactions.
+        ("POST", [r, o, repo, issues, num, comments])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && issues.eq_ignore_ascii_case("issues")
+                && digits(num)
+                && comments.eq_ignore_ascii_case("comments") =>
+        {
+            "comment"
+        }
+        ("POST", [r, o, repo, pulls, num, comments])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && pulls.eq_ignore_ascii_case("pulls")
+                && digits(num)
+                && comments.eq_ignore_ascii_case("comments") =>
+        {
+            "comment"
+        }
+        ("PATCH", [r, o, repo, issues, comments, id])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && issues.eq_ignore_ascii_case("issues")
+                && comments.eq_ignore_ascii_case("comments")
+                && digits(id) =>
+        {
+            "comment"
+        }
+        ("PATCH", [r, o, repo, pulls, comments, id])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && pulls.eq_ignore_ascii_case("pulls")
+                && comments.eq_ignore_ascii_case("comments")
+                && digits(id) =>
+        {
+            "comment"
+        }
+        ("POST", [r, o, repo, issues, num, reactions])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && issues.eq_ignore_ascii_case("issues")
+                && digits(num)
+                && reactions.eq_ignore_ascii_case("reactions") =>
+        {
+            "comment"
+        }
+        ("POST", [r, o, repo, issues, comments, id, reactions])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && issues.eq_ignore_ascii_case("issues")
+                && comments.eq_ignore_ascii_case("comments")
+                && digits(id)
+                && reactions.eq_ignore_ascii_case("reactions") =>
+        {
+            "comment"
+        }
+        // GitHub: labels.
+        ("POST", [r, o, repo, issues, num, labels])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && issues.eq_ignore_ascii_case("issues")
+                && digits(num)
+                && labels.eq_ignore_ascii_case("labels") =>
+        {
+            "label"
+        }
+        _ => "other",
+    }
 }
 
-/// Classify the final post-escalation [`RiskLevel`] for a specific authenticated caller.
+fn is_git_ref_mutation(method_upper: &str, segs: &[&str]) -> bool {
+    matches!(method_upper, "POST" | "PATCH")
+        && segs.len() >= 5
+        && segs[0].eq_ignore_ascii_case("repos")
+        && !segs[1].is_empty()
+        && !segs[2].is_empty()
+        && segs[3].eq_ignore_ascii_case("git")
+        && segs[4].eq_ignore_ascii_case("refs")
+}
+
+fn body_has_force_true(body: Option<&[u8]>) -> bool {
+    let Some(bytes) = body else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    val.get("force").and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// Layer 3 deterministic payload & structural pattern scanner (`#460`).
 ///
-/// Hard invariants (`openabdev/openab-sentinel#377`):
-/// - Global [`RiskLevel::Red`] actions (merge, `DELETE /repos/...`, repo settings/admin,
-///   ambiguous encodings, malformed GraphQL, and unclassified actions) are **never**
-///   downgraded for any caller.
-/// - For `caller == "agy"`, routine daily collaboration actions on the **explicit** closed
-///   predicate ([`is_agy_daily_rest_action`] / [`is_agy_daily_graphql_mutation`]) are eligible
-///   for `Green` (`RiskLevel::None`) when permitted by the caller's grant (`autopilot_tiers`)
-///   and global `[autopilot] max_tier`.
-/// - Orange actions outside the explicit `agy` daily predicate remain `RiskLevel::Orange`
-///   even for `agy`.
-/// - All other callers keep the stricter global [`classify_autopilot_risk`] tiering
-///   (those actions remain `RiskLevel::Orange` and are not auto-approved under `green`).
-pub fn classify_autopilot_risk_for_caller(
-    caller: &str,
+/// Escalate-only: returns `(pattern_tier, scan_categories)` where `scan_categories` contains
+/// **only** deterministic category names (NEVER raw matched secrets or payload bytes).
+pub fn scan_payload_patterns(
     method: &str,
     path: &str,
     body: Option<&[u8]>,
-) -> RiskLevel {
-    classify_autopilot_risk_inner(Some(caller), method, path, body)
+) -> (RiskLevel, Vec<String>) {
+    let mut tier = RiskLevel::None;
+    let mut categories = Vec::new();
+    let mut push_cat = |cat: &'static str, level: RiskLevel| {
+        tier = escalate_risk(tier, level);
+        if !categories.iter().any(|c| c == cat) {
+            categories.push(cat.to_string());
+        }
+    };
+
+    // Structural / encoding checks (always Red).
+    let method_upper = method.trim().to_ascii_uppercase();
+    let raw_path = path.split(['?', '#']).next().unwrap_or("");
+    match ap_core::canon::canonicalize_for_classified_match(raw_path) {
+        None => push_cat("ambiguous_encoding", RiskLevel::Red),
+        Some(canon) if canon.had_param_or_encoding => {
+            push_cat("ambiguous_encoding", RiskLevel::Red);
+        }
+        Some(canon) => {
+            if method_upper == "POST" && canon.canonical.eq_ignore_ascii_case("/graphql") {
+                match body {
+                    None => push_cat("malformed_graphql", RiskLevel::Red),
+                    Some(bytes) if ap_core::policy::parse_json_no_dup_keys(bytes).is_err() => {
+                        push_cat("malformed_graphql", RiskLevel::Red);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    // Payload content pattern scan (deterministic, linear-time, placeholder-allowlisted).
+    if let Some(bytes) = body {
+        if !bytes.is_empty() {
+            let text = String::from_utf8_lossy(bytes);
+            if contains_private_key_block(&text) {
+                push_cat("credential_private_key", RiskLevel::Red);
+            }
+            if contains_github_token(&text) {
+                push_cat("credential_github_token", RiskLevel::Red);
+            }
+            if contains_aws_access_key(&text) {
+                push_cat("credential_aws_key", RiskLevel::Red);
+            }
+            if contains_sentinel_caller_key(&text) {
+                push_cat("credential_sentinel_key", RiskLevel::Red);
+            }
+            if contains_api_secret_token(&text) {
+                push_cat("credential_api_token", RiskLevel::Red);
+            }
+            if contains_tailnet_ip(&text) {
+                push_cat("infra_tailnet_ip", RiskLevel::Orange);
+            }
+            if contains_private_rfc1918_ip(&text) {
+                push_cat("infra_private_ip", RiskLevel::Orange);
+            }
+            if contains_tailnet_hostname(&text) {
+                push_cat("infra_tailnet_host", RiskLevel::Orange);
+            }
+        }
+    }
+
+    (tier, categories)
 }
 
-/// Returns `true` when the request targets GitHub repository settings or admin resources
-/// (explicitly escalated to [`RiskLevel::Red`] and never downgraded for any caller, per `#377`).
+fn contains_private_key_block(text: &str) -> bool {
+    if let Some(start) = text.find("-----BEGIN ") {
+        let rest = &text[start + "-----BEGIN ".len()..];
+        if let Some(end) = rest.find("PRIVATE KEY-----") {
+            let label = &rest[..end];
+            return label.len() <= 32
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ');
+        }
+    }
+    false
+}
+
+fn has_prefixed_token(
+    text: &str,
+    prefix: &str,
+    min_tail_len: usize,
+    is_tail: impl Fn(u8) -> bool,
+) -> bool {
+    let bytes = text.as_bytes();
+    let pbytes = prefix.as_bytes();
+    let mut i = 0;
+    while i + pbytes.len() + min_tail_len <= bytes.len() {
+        if &bytes[i..i + pbytes.len()] == pbytes {
+            // Ensure token boundary before prefix.
+            let boundary_ok =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if boundary_ok {
+                let mut j = i + pbytes.len();
+                while j < bytes.len() && is_tail(bytes[j]) {
+                    j += 1;
+                }
+                if j - (i + pbytes.len()) >= min_tail_len {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_github_token(text: &str) -> bool {
+    let is_gh_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"] {
+        if has_prefixed_token(text, prefix, 20, is_gh_char) {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_aws_access_key(text: &str) -> bool {
+    const AWS_DOC_PLACEHOLDER: &str = "AKIAIOSFODNN7EXAMPLE";
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 20 <= bytes.len() {
+        if &bytes[i..i + 4] == b"AKIA" {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let after_ok = i + 20 == bytes.len() || !bytes[i + 20].is_ascii_alphanumeric();
+            let tail_ok = bytes[i + 4..i + 20]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+            if before_ok && after_ok && tail_ok && &text[i..i + 20] != AWS_DOC_PLACEHOLDER {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_sentinel_caller_key(text: &str) -> bool {
+    has_prefixed_token(text, "apk_", 32, |b| b.is_ascii_hexdigit())
+}
+
+fn contains_api_secret_token(text: &str) -> bool {
+    let is_tok = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    for prefix in ["sk-ant-", "sk-proj-", "xoxb-", "xoxp-"] {
+        if has_prefixed_token(text, prefix, 16, is_tok) {
+            return true;
+        }
+    }
+    false
+}
+
+fn iter_ipv4_quads(text: &str) -> Vec<[u8; 4]> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit()
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'.'))
+        {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let after_ok = i == bytes.len() || !bytes[i].is_ascii_alphanumeric();
+            if after_ok {
+                let candidate = &text[start..i];
+                let parts: Vec<&str> = candidate.split('.').collect();
+                if parts.len() == 4 {
+                    if let (Ok(a), Ok(b), Ok(c), Ok(d)) = (
+                        parts[0].parse::<u8>(),
+                        parts[1].parse::<u8>(),
+                        parts[2].parse::<u8>(),
+                        parts[3].parse::<u8>(),
+                    ) {
+                        out.push([a, b, c, d]);
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn is_rfc5737_or_loopback(ip: [u8; 4]) -> bool {
+    ip[0] == 127
+        || (ip[0] == 192 && ip[1] == 0 && ip[2] == 2)
+        || (ip[0] == 198 && ip[1] == 51 && ip[2] == 100)
+        || (ip[0] == 203 && ip[1] == 0 && ip[2] == 113)
+}
+
+fn contains_tailnet_ip(text: &str) -> bool {
+    iter_ipv4_quads(text)
+        .into_iter()
+        .any(|ip| ip[0] == 100 && (64..=127).contains(&ip[1]))
+}
+
+fn contains_private_rfc1918_ip(text: &str) -> bool {
+    iter_ipv4_quads(text).into_iter().any(|ip| {
+        !is_rfc5737_or_loopback(ip)
+            && (ip[0] == 10
+                || (ip[0] == 192 && ip[1] == 168)
+                || (ip[0] == 172 && (16..=31).contains(&ip[1])))
+    })
+}
+
+fn contains_tailnet_hostname(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let suffix = b".ts.net";
+    let mut i = 1;
+    while i + suffix.len() <= bytes.len() {
+        if &bytes[i..i + suffix.len()] == suffix {
+            let after_ok = i + suffix.len() == bytes.len()
+                || !(bytes[i + suffix.len()].is_ascii_alphanumeric()
+                    || bytes[i + suffix.len()] == b'-'
+                    || bytes[i + suffix.len()] == b'.');
+            let before_ok = bytes[i - 1].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` when the request targets GitHub repository settings or admin resources.
 pub fn is_repo_admin_action(method: &str, path: &str, body: Option<&[u8]>) -> bool {
     let method_upper = method.trim().to_ascii_uppercase();
     let raw_path = path.split(['?', '#']).next().unwrap_or("");
@@ -360,227 +821,6 @@ fn is_repo_admin_graphql_mutation(field_name: &str) -> bool {
     )
 }
 
-/// Explicit closed list of GraphQL mutations eligible for `Green` for `caller == "agy"` (#377).
-fn is_agy_daily_graphql_mutation(field_name: &str) -> bool {
-    matches!(
-        field_name,
-        "createIssue"
-            | "updateIssue"
-            | "createPullRequest"
-            | "updatePullRequest"
-            | "addPullRequestReview"
-            | "requestReviews"
-            | "updatePullRequestReviewComment"
-    )
-}
-
-/// Positive-list classification for an individual GraphQL mutation field name.
-fn classify_graphql_mutation_field(field_name: &str) -> RiskLevel {
-    match field_name {
-        // Green: routine low-risk comment/label/reaction mutations.
-        "addComment"
-        | "updateIssueComment"
-        | "addLabelsToLabelable"
-        | "addReaction"
-        | "addPullRequestReviewComment" => RiskLevel::None,
-        // Orange: explicit positive list of non-destructive moderate-risk mutations.
-        f if is_agy_daily_graphql_mutation(f) => RiskLevel::Orange,
-        // Explicit Red escalation for repo settings / admin mutations (#377).
-        f if is_repo_admin_graphql_mutation(f) => RiskLevel::Red,
-        // Everything else (including mergePullRequest and any unknown mutation) -> manual hold.
-        _ => RiskLevel::Red,
-    }
-}
-
-/// Returns `true` only for explicitly allowlisted routine low-risk actions.
-fn is_allowlisted_green_action(method_upper: &str, segs: &[&str]) -> bool {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let non_empty = |s: &str| !s.is_empty();
-
-    match (method_upper, segs) {
-        // GitHub: create issue.
-        ("POST", [r, o, repo, issues])
-            if r.eq_ignore_ascii_case("repos")
-                && non_empty(o)
-                && non_empty(repo)
-                && issues.eq_ignore_ascii_case("issues") =>
-        {
-            true
-        }
-        // GitHub: update issue.
-        ("PATCH", [r, o, repo, issues, num])
-            if r.eq_ignore_ascii_case("repos")
-                && non_empty(o)
-                && non_empty(repo)
-                && issues.eq_ignore_ascii_case("issues")
-                && digits(num) =>
-        {
-            true
-        }
-        // GitHub: create pull request.
-        ("POST", [r, o, repo, pulls])
-            if r.eq_ignore_ascii_case("repos")
-                && non_empty(o)
-                && non_empty(repo)
-                && pulls.eq_ignore_ascii_case("pulls") =>
-        {
-            true
-        }
-        // GitHub: update pull request.
-        ("PATCH", [r, o, repo, pulls, num])
-            if r.eq_ignore_ascii_case("repos")
-                && non_empty(o)
-                && non_empty(repo)
-                && pulls.eq_ignore_ascii_case("pulls")
-                && digits(num) =>
-        {
-            true
-        }
-        // GitHub: create issue / PR comment.
-        ("POST", [r, o, repo, issues, num, comments])
-            if r.eq_ignore_ascii_case("repos")
-                && non_empty(o)
-                && non_empty(repo)
-                && issues.eq_ignore_ascii_case("issues")
-                && digits(num)
-                && comments.eq_ignore_ascii_case("comments") =>
-        {
-            true
-        }
-        // GitHub: create PR review comment.
-        ("POST", [r, o, repo, pulls, num, comments])
-            if r.eq_ignore_ascii_case("repos")
-                && non_empty(o)
-                && non_empty(repo)
-                && pulls.eq_ignore_ascii_case("pulls")
-                && digits(num)
-                && comments.eq_ignore_ascii_case("comments") =>
-        {
-            true
-        }
-        // GitHub: edit an existing issue/PR comment.
-        ("PATCH", [r, o, repo, issues, comments, id])
-            if r.eq_ignore_ascii_case("repos")
-                && non_empty(o)
-                && non_empty(repo)
-                && issues.eq_ignore_ascii_case("issues")
-                && comments.eq_ignore_ascii_case("comments")
-                && digits(id) =>
-        {
-            true
-        }
-        // GitHub: add labels to an issue/PR.
-        ("POST", [r, o, repo, issues, num, labels])
-            if r.eq_ignore_ascii_case("repos")
-                && non_empty(o)
-                && non_empty(repo)
-                && issues.eq_ignore_ascii_case("issues")
-                && digits(num)
-                && labels.eq_ignore_ascii_case("labels") =>
-        {
-            true
-        }
-        // GitHub: add reaction to an issue/PR.
-        ("POST", [r, o, repo, issues, num, reactions])
-            if r.eq_ignore_ascii_case("repos")
-                && non_empty(o)
-                && non_empty(repo)
-                && issues.eq_ignore_ascii_case("issues")
-                && digits(num)
-                && reactions.eq_ignore_ascii_case("reactions") =>
-        {
-            true
-        }
-        // GitHub: add reaction to a comment.
-        ("POST", [r, o, repo, issues, comments, id, reactions])
-            if r.eq_ignore_ascii_case("repos")
-                && non_empty(o)
-                && non_empty(repo)
-                && issues.eq_ignore_ascii_case("issues")
-                && comments.eq_ignore_ascii_case("comments")
-                && digits(id)
-                && reactions.eq_ignore_ascii_case("reactions") =>
-        {
-            true
-        }
-        // Discord: post a message to a channel.
-        ("POST", [api, v, channels, chan_id, messages])
-            if api.eq_ignore_ascii_case("api")
-                && v.eq_ignore_ascii_case("v10")
-                && channels.eq_ignore_ascii_case("channels")
-                && digits(chan_id)
-                && messages.eq_ignore_ascii_case("messages") =>
-        {
-            true
-        }
-        ("POST", [api, channels, chan_id, messages])
-            if api.eq_ignore_ascii_case("api")
-                && channels.eq_ignore_ascii_case("channels")
-                && digits(chan_id)
-                && messages.eq_ignore_ascii_case("messages") =>
-        {
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Explicit closed list of REST routes eligible for `Green` for `caller == "agy"` (#377).
-///
-/// Any future global Orange route added to [`is_allowlisted_orange_action`] outside this
-/// predicate will remain `RiskLevel::Orange` even for `agy`.
-fn is_agy_daily_rest_action(method_upper: &str, segs: &[&str]) -> bool {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let non_empty = |s: &str| !s.is_empty();
-
-    match (method_upper, segs) {
-        // GitHub: submit pull request review.
-        ("POST", [r, o, repo, pulls, num, reviews])
-            if r.eq_ignore_ascii_case("repos")
-                && non_empty(o)
-                && non_empty(repo)
-                && pulls.eq_ignore_ascii_case("pulls")
-                && digits(num)
-                && reviews.eq_ignore_ascii_case("reviews") =>
-        {
-            true
-        }
-        // GitHub: request pull request reviewers.
-        ("POST", [r, o, repo, pulls, num, reviewers])
-            if r.eq_ignore_ascii_case("repos")
-                && non_empty(o)
-                && non_empty(repo)
-                && pulls.eq_ignore_ascii_case("pulls")
-                && digits(num)
-                && reviewers.eq_ignore_ascii_case("requested_reviewers") =>
-        {
-            true
-        }
-        // GitHub: edit pull request review comment.
-        ("PATCH", [r, o, repo, pulls, comments, id])
-            if r.eq_ignore_ascii_case("repos")
-                && non_empty(o)
-                && non_empty(repo)
-                && pulls.eq_ignore_ascii_case("pulls")
-                && comments.eq_ignore_ascii_case("comments")
-                && digits(id) =>
-        {
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Returns `true` only for explicitly allowlisted moderate-risk (Orange) REST actions.
-///
-/// Anything outside this positive list and [`is_allowlisted_green_action`] falls back to
-/// [`RiskLevel::Red`] (manual hold) and can never be auto-approved under any `max_tier`.
-/// Reuses [`is_agy_daily_rest_action`] so any future global Orange addition does NOT
-/// silently widen `agy`'s closed Green predicate.
-fn is_allowlisted_orange_action(method_upper: &str, segs: &[&str]) -> bool {
-    is_agy_daily_rest_action(method_upper, segs)
-}
-
 /// Pure, exhaustive Autopilot decision evaluator (NO wildcard arm!).
 ///
 /// Always consume the **final** post-escalation `RiskLevel`, never a pre-escalation raw tier.
@@ -656,6 +896,12 @@ pub fn extract_scan_categories(method: &str, path: &str, body: Option<&[u8]>) ->
     }
     if method.trim().eq_ignore_ascii_case("DELETE") {
         categories.push("delete_action".to_string());
+    }
+    let (_, pattern_cats) = scan_payload_patterns(method, path, body);
+    for cat in pattern_cats {
+        if !categories.contains(&cat) {
+            categories.push(cat);
+        }
     }
     categories
 }
@@ -800,12 +1046,18 @@ pub async fn run_auto_approve_window(
     let Some(initial_grant) = params.initial_grant.as_ref() else {
         return AutoApproveWindowOutcome::NotEligible;
     };
-    let initial_final_risk = classify_autopilot_risk_for_caller(
-        &params.identity,
+    let initial_overrides = app
+        .policy
+        .cached_loaded()
+        .map(|l| l.snap.tier_overrides().clone())
+        .unwrap_or_default();
+    let initial_final_risk = classify_tier_decision(
+        &initial_overrides,
         &params.method,
         &params.path,
         Some(&params.body),
-    );
+    )
+    .final_tier;
     if evaluate_autopilot(
         initial_final_risk,
         params.initial_max_tier,
@@ -908,12 +1160,13 @@ pub async fn run_auto_approve_window(
             return AutoApproveWindowOutcome::CancelledByPolicy;
         }
     };
-    let live_final_risk = classify_autopilot_risk_for_caller(
-        &params.identity,
+    let live_final_risk = classify_tier_decision(
+        live.snap.tier_overrides(),
         &params.method,
         &params.path,
         Some(&params.body),
-    );
+    )
+    .final_tier;
     if evaluate_autopilot(
         live_final_risk,
         live_max_tier,
@@ -983,12 +1236,13 @@ pub async fn run_auto_approve_window(
             ) else {
                 return false;
             };
-            let risk = classify_autopilot_risk_for_caller(
-                id,
+            let risk = classify_tier_decision(
+                current.snap.tier_overrides(),
                 &held_req.method,
                 &held_req.path,
                 Some(&held_req.body),
-            );
+            )
+            .final_tier;
             evaluate_autopilot(risk, max_tier, g.allows_green, g.allows_orange)
                 == AutopilotOutcome::AutoApprove
         })
@@ -1051,12 +1305,14 @@ pub fn spawn_auto_approve_with_deadline(
         return None;
     }
     let grant = params.initial_grant.as_ref()?;
-    let final_risk = classify_autopilot_risk_for_caller(
-        &params.identity,
-        &params.method,
-        &params.path,
-        Some(&params.body),
-    );
+    let overrides = app
+        .policy
+        .cached_loaded()
+        .map(|l| l.snap.tier_overrides().clone())
+        .unwrap_or_default();
+    let final_risk =
+        classify_tier_decision(&overrides, &params.method, &params.path, Some(&params.body))
+            .final_tier;
     if evaluate_autopilot(
         final_risk,
         params.initial_max_tier,
@@ -1317,21 +1573,30 @@ pending_window_secs = 10
             RiskLevel::None
         );
 
-        // Orange (RiskLevel::Orange): explicit positive-list moderate-risk actions only.
+        assert_eq!(
+            classify_autopilot_risk(
+                "POST",
+                "/repos/org/repo/statuses/0123456789abcdef0123456789abcdef01234567",
+                Some(br#"{}"#),
+            ),
+            RiskLevel::None
+        );
         assert_eq!(
             classify_autopilot_risk("POST", "/repos/org/repo/pulls/42/reviews", Some(br#"{}"#)),
-            RiskLevel::Orange
+            RiskLevel::None
         );
 
-        // Red (RiskLevel::Red): merge, repo settings, delete, ambiguous encoding, malformed GraphQL.
+        // Orange (RiskLevel::Orange): seeded override for merge (#460).
         assert_eq!(
             classify_autopilot_risk("PUT", "/repos/org/repo/pulls/1/merge", Some(br#"{}"#)),
-            RiskLevel::Red
+            RiskLevel::Orange
         );
         assert_eq!(
             classify_autopilot_risk("POST", "/repos/org/repo/merges", Some(br#"{}"#)),
-            RiskLevel::Red
+            RiskLevel::Orange
         );
+
+        // Red (RiskLevel::Red): repo settings, delete, ambiguous encoding, malformed GraphQL.
         assert_eq!(
             classify_autopilot_risk("PATCH", "/repos/org/repo", Some(br#"{}"#)),
             RiskLevel::Red
@@ -1355,45 +1620,48 @@ pending_window_secs = 10
     }
 
     #[test]
-    fn classify_autopilot_risk_positive_list_orange_and_unclassified_holds() {
-        // Issue and PR create/edit REST actions are Green.
+    fn classify_autopilot_risk_three_layer_override_defaults() {
+        // Layer 1 default GREEN: issue/PR create & edit, verdict markers, and unoverridden writes.
         for (method, path) in [
             ("POST", "/repos/org/repo/issues"),
             ("PATCH", "/repos/org/repo/issues/12"),
             ("POST", "/repos/org/repo/pulls"),
             ("PATCH", "/repos/org/repo/pulls/42"),
+            (
+                "POST",
+                "/repos/org/repo/statuses/0123456789abcdef0123456789abcdef01234567",
+            ),
+            ("POST", "/repos/org/repo/pulls/42/reviews"),
+            ("POST", "/repos/org/repo/pulls/42/requested_reviewers"),
+            ("PATCH", "/repos/org/repo/pulls/comments/99"),
+            ("POST", "/repos/org/repo/releases"),
         ] {
             assert_eq!(
                 classify_autopilot_risk(method, path, Some(br#"{}"#)),
                 RiskLevel::None,
-                "expected Green for {method} {path}"
+                "expected Layer 1 Green for {method} {path}"
             );
         }
 
-        // Explicit Orange positive list.
+        // Layer 2 seeded ORANGE: merge actions.
         for (method, path) in [
-            ("POST", "/repos/org/repo/pulls/42/reviews"),
-            ("POST", "/repos/org/repo/pulls/42/requested_reviewers"),
-            ("PATCH", "/repos/org/repo/pulls/comments/99"),
+            ("PUT", "/repos/org/repo/pulls/42/merge"),
+            ("POST", "/repos/org/repo/merges"),
         ] {
             assert_eq!(
                 classify_autopilot_risk(method, path, Some(br#"{}"#)),
                 RiskLevel::Orange,
-                "expected Orange for {method} {path}"
+                "expected seeded Orange for {method} {path}"
             );
         }
 
-        // Unclassified REST shapes MUST fail closed to Red and never auto-approve under ANY max_tier.
+        // Layer 2 seeded RED (repo_settings, delete) and Layer 3 RED (ambiguous encoding) MUST hold under ALL max_tiers.
         for (method, path) in [
-            (
-                "POST",
-                "/repos/org/repo/actions/workflows/deploy/dispatches",
-            ),
             ("PUT", "/repos/org/repo/branches/main/protection"),
             ("POST", "/repos/org/repo/hooks"),
-            ("POST", "/orgs/org/repos"),
-            ("POST", "/repos/org/repo/releases"),
-            ("PATCH", "/unknown/future/endpoint"),
+            ("PATCH", "/repos/org/repo"),
+            ("DELETE", "/repos/org/repo/git/refs/heads/main"),
+            ("POST", "/repos/org/repo/issues/1/%2e%2e/merges"),
         ] {
             let risk = classify_autopilot_risk(method, path, Some(br#"{}"#));
             assert_eq!(risk, RiskLevel::Red, "expected Red for {method} {path}");
@@ -1407,7 +1675,7 @@ pending_window_secs = 10
                         assert_eq!(
                             evaluate_autopilot(risk, max_tier, grant_green, grant_orange),
                             AutopilotOutcome::ManualHold,
-                            "unclassified {method} {path} must hold under max_tier={max_tier:?} green={grant_green} orange={grant_orange}"
+                            "Red {method} {path} must hold under max_tier={max_tier:?} green={grant_green} orange={grant_orange}"
                         );
                     }
                 }
@@ -1417,17 +1685,16 @@ pending_window_secs = 10
 
     #[test]
     fn classify_autopilot_risk_graphql_mutation_aware() {
-        let gql = |q: &str| serde_json::to_vec(&serde_json::json!({ "query": q })).unwrap();
-
-        // Green-shaped mutations.
+        // Layer 1 Green GraphQL mutations (no override).
         for query in [
-            r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
-            r#"mutation { updateIssueComment(input:{id:"id",body:"edit"}) { clientMutationId } }"#,
-            r#"mutation { addLabelsToLabelable(input:{labelableId:"id",labelIds:[]}) { clientMutationId } }"#,
-            r#"mutation { addReaction(input:{subjectId:"id",content:THUMBS_UP}) { clientMutationId } }"#,
-            r#"mutation { addPullRequestReviewComment(input:{body:"ok"}) { clientMutationId } }"#,
+            r#"mutation { addComment(input:{subjectId:"x",body:"hi"}) { clientMutationId } }"#,
+            r#"mutation { updateIssueComment(input:{id:"x",body:"hi"}) { clientMutationId } }"#,
+            r#"mutation { addLabelsToLabelable(input:{labelableId:"x",labelIds:[]}) { clientMutationId } }"#,
+            r#"mutation { addReaction(input:{subjectId:"x",content:THUMBS_UP}) { clientMutationId } }"#,
+            r#"mutation { createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } }"#,
+            r#"mutation { addPullRequestReview(input:{pullRequestId:"p"}) { clientMutationId } }"#,
         ] {
-            let body = gql(query);
+            let body = serde_json::to_vec(&serde_json::json!({"query": query})).unwrap();
             assert_eq!(
                 classify_autopilot_risk("POST", "/graphql", Some(&body)),
                 RiskLevel::None,
@@ -1435,294 +1702,60 @@ pending_window_secs = 10
             );
         }
 
-        // Orange-shaped mutations.
-        for query in [
-            r#"mutation { createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } }"#,
-            r#"mutation { updateIssue(input:{id:"i",title:"t"}) { clientMutationId } }"#,
-            r#"mutation { createPullRequest(input:{repositoryId:"r",baseRefName:"main",headRefName:"f",title:"t"}) { clientMutationId } }"#,
-            r#"mutation { updatePullRequest(input:{pullRequestId:"p",title:"t"}) { clientMutationId } }"#,
-            r#"mutation { addPullRequestReview(input:{pullRequestId:"p"}) { clientMutationId } }"#,
-            r#"mutation { requestReviews(input:{pullRequestId:"p"}) { clientMutationId } }"#,
-            r#"mutation { updatePullRequestReviewComment(input:{pullRequestReviewCommentId:"c",body:"b"}) { clientMutationId } }"#,
-        ] {
-            let body = gql(query);
-            assert_eq!(
-                classify_autopilot_risk("POST", "/graphql", Some(&body)),
-                RiskLevel::Orange,
-                "expected Orange for {query}"
-            );
-        }
-
-        // Hold/unclassified mutations, aliases, fragments, batched mutations, queries, and errors.
-        for body in [
-            gql(r#"mutation { deleteRepository(input:{id:"r"}) { clientMutationId } }"#),
-            gql(r#"mutation { updateBranchProtectionRule(input:{branchProtectionRuleId:"b"}) { clientMutationId } }"#),
-            gql(r#"mutation { unknownFutureMutation(input:{}) { clientMutationId } }"#),
-            gql(r#"mutation { safeAlias: deleteRepository(input:{id:"r"}) { clientMutationId } }"#),
-            gql(r#"mutation { safeAlias: mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#),
-            gql(r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } unknownFutureMutation(input:{}) { clientMutationId } }"#),
-            gql(r#"mutation { ...Frag } fragment Frag on Mutation { unknownFutureMutation(input:{}) { clientMutationId } }"#),
-            gql(r#"query { viewer { login } }"#),
-            gql(r#"subscription { dummy }"#),
-            br#"{"query":"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }","query":"mutation { deleteRepository(input:{id:"r"}) { clientMutationId } }"}"#.to_vec(),
-        ] {
-            assert_eq!(
-                classify_autopilot_risk("POST", "/graphql", Some(&body)),
-                RiskLevel::Red,
-                "expected Red for {}",
-                String::from_utf8_lossy(&body)
-            );
-        }
-
-        // Batched Green + Orange escalates to Orange.
-        let green_and_orange = gql(
-            r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } }"#,
-        );
+        // Layer 2 Orange: mergePullRequest via seeded override.
+        let merge_body = serde_json::to_vec(&serde_json::json!({
+            "query": r#"mutation { mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#
+        }))
+        .unwrap();
         assert_eq!(
-            classify_autopilot_risk("POST", "/graphql", Some(&green_and_orange)),
+            classify_autopilot_risk("POST", "/graphql", Some(&merge_body)),
             RiskLevel::Orange
         );
 
-        // Multi-operation document disambiguated by operationName.
-        let multi_doc = serde_json::json!({
-            "query": r#"
-                mutation SafeComment { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }
-                mutation RiskyDelete { deleteRepository(input:{id:"r"}) { clientMutationId } }
-            "#,
-            "operationName": "SafeComment"
-        });
-        assert_eq!(
-            classify_autopilot_risk(
-                "POST",
-                "/graphql",
-                Some(&serde_json::to_vec(&multi_doc).unwrap())
-            ),
-            RiskLevel::None
-        );
-        let multi_doc_risky = serde_json::json!({
-            "query": multi_doc["query"],
-            "operationName": "RiskyDelete"
-        });
-        assert_eq!(
-            classify_autopilot_risk(
-                "POST",
-                "/graphql",
-                Some(&serde_json::to_vec(&multi_doc_risky).unwrap())
-            ),
-            RiskLevel::Red
-        );
-        let multi_doc_missing_op = serde_json::json!({
-            "query": multi_doc["query"],
-        });
-        assert_eq!(
-            classify_autopilot_risk(
-                "POST",
-                "/graphql",
-                Some(&serde_json::to_vec(&multi_doc_missing_op).unwrap())
-            ),
-            RiskLevel::Red
-        );
+        // Layer 2 Red: repo_settings & delete mutations.
+        for query in [
+            r#"mutation { deleteRepository(input:{repositoryId:"r"}) { clientMutationId } }"#,
+            r#"mutation { updateRepository(input:{repositoryId:"r"}) { clientMutationId } }"#,
+            r#"mutation { deleteRef(input:{refId:"r"}) { clientMutationId } }"#,
+        ] {
+            let body = serde_json::to_vec(&serde_json::json!({"query": query})).unwrap();
+            assert_eq!(
+                classify_autopilot_risk("POST", "/graphql", Some(&body)),
+                RiskLevel::Red,
+                "expected Red for {query}"
+            );
+        }
 
-        // Missing body fails closed to Red.
+        // Layer 3 Red: missing body, malformed JSON, duplicate JSON keys.
         assert_eq!(
             classify_autopilot_risk("POST", "/graphql", None),
             RiskLevel::Red
         );
-
-        // Aliased mutations classify by real schema field name (alias ignored).
         assert_eq!(
-            classify_autopilot_risk(
-                "POST",
-                "/graphql",
-                Some(&gql(
-                    r#"mutation { x: addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#
-                )),
-            ),
-            RiskLevel::None
+            classify_autopilot_risk("POST", "/graphql", Some(br#"{"query":"a","query":"b"}"#)),
+            RiskLevel::Red
         );
         assert_eq!(
-            classify_autopilot_risk(
-                "POST",
-                "/graphql",
-                Some(&gql(
-                    r#"mutation { x: createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } }"#
-                )),
-            ),
-            RiskLevel::Orange
-        );
-
-        // Adversarial table: duplicate fragment names, non-string/non-null operationName,
-        // batched Orange+unknown and any+mergePullRequest, and nested duplicate JSON keys.
-        for (label, body) in [
-            (
-                "duplicate fragment names (both green)",
-                gql(r#"mutation { ...F } fragment F on Mutation { addComment(input:{subjectId:"id",body:"a"}) { clientMutationId } } fragment F on Mutation { addComment(input:{subjectId:"id",body:"b"}) { clientMutationId } }"#),
-            ),
-            (
-                "duplicate fragment names (green + red)",
-                gql(r#"mutation { ...F } fragment F on Mutation { addComment(input:{subjectId:"id",body:"a"}) { clientMutationId } } fragment F on Mutation { mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#),
-            ),
-            (
-                "operationName is number",
-                serde_json::to_vec(&serde_json::json!({
-                    "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
-                    "operationName": 123
-                }))
-                .unwrap(),
-            ),
-            (
-                "operationName is boolean",
-                serde_json::to_vec(&serde_json::json!({
-                    "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
-                    "operationName": true
-                }))
-                .unwrap(),
-            ),
-            (
-                "operationName is object",
-                serde_json::to_vec(&serde_json::json!({
-                    "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
-                    "operationName": { "name": "Op" }
-                }))
-                .unwrap(),
-            ),
-            (
-                "operationName is array",
-                serde_json::to_vec(&serde_json::json!({
-                    "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
-                    "operationName": ["Op"]
-                }))
-                .unwrap(),
-            ),
-            (
-                "batched Orange + unknown",
-                gql(r#"mutation { createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } unknownFutureMutation(input:{}) { clientMutationId } }"#),
-            ),
-            (
-                "batched Green + mergePullRequest",
-                gql(r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#),
-            ),
-            (
-                "batched Orange + mergePullRequest",
-                gql(r#"mutation { createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#),
-            ),
-            (
-                "batched Green + aliased mergePullRequest",
-                gql(r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } safeAlias: mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#),
-            ),
-            (
-                "nested duplicate JSON key in variables",
-                br#"{"query":"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }","variables":{"a":1,"a":2}}"#.to_vec(),
-            ),
-            (
-                "deeply nested duplicate JSON key",
-                br#"{"query":"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }","variables":{"input":{"x":1,"x":2}}}"#.to_vec(),
-            ),
-            (
-                "malformed JSON",
-                b"{not json".to_vec(),
-            ),
-            (
-                "empty body bytes",
-                b"".to_vec(),
-            ),
-            (
-                "non-object JSON root",
-                b"[]".to_vec(),
-            ),
-            (
-                "mismatched operationName (single op)",
-                serde_json::to_vec(&serde_json::json!({
-                    "query": r#"mutation Actual { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
-                    "operationName": "Other"
-                }))
-                .unwrap(),
-            ),
-            (
-                "mismatched operationName (multi op)",
-                serde_json::to_vec(&serde_json::json!({
-                    "query": r#"mutation A { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } } mutation B { addReaction(input:{subjectId:"id",content:THUMBS_UP}) { clientMutationId } }"#,
-                    "operationName": "Missing"
-                }))
-                .unwrap(),
-            ),
-            (
-                "duplicate operation names",
-                serde_json::to_vec(&serde_json::json!({
-                    "query": r#"mutation Dup { addComment(input:{subjectId:"id",body:"a"}) { clientMutationId } } mutation Dup { addComment(input:{subjectId:"id",body:"b"}) { clientMutationId } }"#,
-                    "operationName": "Dup"
-                }))
-                .unwrap(),
-            ),
-            (
-                "duplicate operation names (Green first, mergePullRequest second)",
-                serde_json::to_vec(&serde_json::json!({
-                    "query": r#"mutation Dup { addComment(input:{subjectId:"id",body:"a"}) { clientMutationId } } mutation Dup { mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#,
-                    "operationName": "Dup"
-                }))
-                .unwrap(),
-            ),
-            (
-                "duplicate operation names (mergePullRequest first, Green second)",
-                serde_json::to_vec(&serde_json::json!({
-                    "query": r#"mutation Dup { mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } } mutation Dup { addComment(input:{subjectId:"id",body:"a"}) { clientMutationId } }"#,
-                    "operationName": "Dup"
-                }))
-                .unwrap(),
-            ),
-            (
-                "missing fragment definition",
-                gql(r#"mutation { ...MissingFrag }"#),
-            ),
-            (
-                "cyclic fragment (self)",
-                gql(r#"mutation { ...SelfFrag } fragment SelfFrag on Mutation { ...SelfFrag }"#),
-            ),
-            (
-                "cyclic fragment (mutual)",
-                gql(r#"mutation { ...A } fragment A on Mutation { ...B } fragment B on Mutation { ...A }"#),
-            ),
-            (
-                "empty mutation selection set",
-                gql(r#"mutation {}"#),
-            ),
-        ] {
-            assert_eq!(
-                classify_autopilot_risk("POST", "/graphql", Some(&body)),
-                RiskLevel::Red,
-                "expected Red for adversarial case: {label}"
-            );
-        }
-
-        // Null operationName on a single Green mutation remains valid (Green).
-        let null_op = serde_json::to_vec(&serde_json::json!({
-            "query": r#"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
-            "operationName": null
-        }))
-        .unwrap();
-        assert_eq!(
-            classify_autopilot_risk("POST", "/graphql", Some(&null_op)),
-            RiskLevel::None
+            classify_autopilot_risk("POST", "/graphql", Some(b"not-json")),
+            RiskLevel::Red
         );
     }
 
     #[tokio::test]
-    async fn contract_unclassified_shape_never_auto_approved_under_any_max_tier() {
+    async fn contract_red_category_and_pattern_never_auto_approved_under_any_max_tier() {
         let buf = SharedBuf::default();
         let (app, _path, _dir) = make_test_app(&policy_toml("green", r#"["green"]"#), buf.clone());
         let cases: Vec<(&str, &str, Vec<u8>)> = vec![
             (
-                "POST",
-                "/repos/org/repo/actions/workflows/deploy/dispatches",
+                "PUT",
+                "/repos/org/repo/branches/main/protection",
                 br#"{}"#.to_vec(),
             ),
+            ("DELETE", "/repos/org/repo/git/refs/heads/main", Vec::new()),
             (
                 "POST",
-                "/graphql",
-                serde_json::to_vec(&serde_json::json!({
-                    "query": r#"mutation { unknownFutureMutation(input:{}) { clientMutationId } }"#
-                }))
-                .unwrap(),
+                "/repos/org/repo/pulls/42/reviews",
+                format!(r#"{{"body":"ghp_{}"}}"#, "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6").into_bytes(),
             ),
         ];
 
@@ -2095,15 +2128,20 @@ pending_window_secs = 10
     async fn contract_red_stays_manual_hold_even_under_max_tier_orange() {
         let buf = SharedBuf::default();
         let (app, _path, _dir) = make_test_app(&policy_toml("green", r#"["green"]"#), buf.clone());
-        let mut held = hold_one(&app.hold, "POST", "/repos/org/repo/merges", br#"{}"#);
+        let mut held = hold_one(
+            &app.hold,
+            "DELETE",
+            "/repos/org/repo/git/refs/heads/main",
+            br#"{}"#,
+        );
         let out = run_auto_approve_window(
             &app,
             AutoApproveWindowParams {
                 held_id: held.id.clone(),
                 identity: "agent-a".into(),
                 route: "github".into(),
-                method: "POST".into(),
-                path: "/repos/org/repo/merges".into(),
+                method: "DELETE".into(),
+                path: "/repos/org/repo/git/refs/heads/main".into(),
                 body: br#"{}"#.to_vec(),
                 initial_generation: 1,
                 initial_max_tier: AutopilotMaxTier::Orange,
@@ -2336,142 +2374,7 @@ pending_window_secs = 10
     }
 
     #[test]
-    fn per_caller_tier_policy_agy_daily_actions_green_others_orange() {
-        let rest_daily_orange_globally = [
-            ("POST", "/repos/org/repo/issues"),
-            ("PATCH", "/repos/org/repo/issues/42"),
-            ("POST", "/repos/org/repo/pulls"),
-            ("PATCH", "/repos/org/repo/pulls/7"),
-            ("POST", "/repos/org/repo/pulls/7/reviews"),
-            ("POST", "/repos/org/repo/pulls/7/requested_reviewers"),
-            ("PATCH", "/repos/org/repo/pulls/comments/99"),
-        ];
-        let rest_global_green = [
-            ("POST", "/repos/org/repo/issues/42/comments"),
-            ("POST", "/repos/org/repo/pulls/7/comments"),
-            ("PATCH", "/repos/org/repo/issues/comments/123"),
-            ("POST", "/repos/org/repo/issues/42/labels"),
-            ("POST", "/repos/org/repo/issues/42/reactions"),
-            ("POST", "/repos/org/repo/issues/comments/123/reactions"),
-        ];
-        let non_agy_callers = ["muse", "agent-a", "AGY", "agy-other", "agy2", ""];
-
-        // Global Green actions remain Green for everyone.
-        for (method, path) in rest_global_green {
-            assert_eq!(
-                classify_autopilot_risk_for_caller(
-                    AGY_CALLER_IDENTITY,
-                    method,
-                    path,
-                    Some(br#"{}"#)
-                ),
-                RiskLevel::None,
-                "agy global green: {method} {path}"
-            );
-            for caller in non_agy_callers {
-                assert_eq!(
-                    classify_autopilot_risk_for_caller(caller, method, path, Some(br#"{}"#)),
-                    RiskLevel::None,
-                    "caller={caller:?} global green: {method} {path}"
-                );
-            }
-        }
-
-        // Daily issue/PR/review actions: Green ONLY for exact caller "agy", Orange for all others.
-        for (method, path) in rest_daily_orange_globally {
-            assert_eq!(
-                classify_autopilot_risk(method, path, Some(br#"{}"#)),
-                RiskLevel::Orange,
-                "global classifier must stay Orange: {method} {path}"
-            );
-            let agy_risk = classify_autopilot_risk_for_caller(
-                AGY_CALLER_IDENTITY,
-                method,
-                path,
-                Some(br#"{}"#),
-            );
-            assert_eq!(
-                agy_risk,
-                RiskLevel::None,
-                "agy must classify daily action as Green: {method} {path}"
-            );
-            assert_eq!(
-                evaluate_autopilot(agy_risk, AutopilotMaxTier::Green, true, false),
-                AutopilotOutcome::AutoApprove,
-                "agy with green grant must auto-approve: {method} {path}"
-            );
-            // Fail-closed: without grant or with Off, even agy holds manually.
-            assert_eq!(
-                evaluate_autopilot(agy_risk, AutopilotMaxTier::Off, true, false),
-                AutopilotOutcome::ManualHold
-            );
-            assert_eq!(
-                evaluate_autopilot(agy_risk, AutopilotMaxTier::Green, false, false),
-                AutopilotOutcome::ManualHold
-            );
-
-            for caller in non_agy_callers {
-                let other_risk =
-                    classify_autopilot_risk_for_caller(caller, method, path, Some(br#"{}"#));
-                assert_eq!(
-                    other_risk,
-                    RiskLevel::Orange,
-                    "caller={caller:?} must keep Orange: {method} {path}"
-                );
-                assert_eq!(
-                    evaluate_autopilot(other_risk, AutopilotMaxTier::Green, true, false),
-                    AutopilotOutcome::ManualHold,
-                    "caller={caller:?} must NOT auto-approve under green: {method} {path}"
-                );
-            }
-        }
-
-        // GraphQL daily mutations: Green for agy, Orange for other callers.
-        let gql_daily_orange = [
-            "createIssue",
-            "updateIssue",
-            "createPullRequest",
-            "updatePullRequest",
-            "addPullRequestReview",
-            "requestReviews",
-            "updatePullRequestReviewComment",
-        ];
-        for field in gql_daily_orange {
-            let body = format!(
-                r#"{{"query":"mutation {{ {field}(input: {{}}) {{ clientMutationId }} }}"}}"#
-            );
-            assert_eq!(
-                classify_autopilot_risk("POST", "/graphql", Some(body.as_bytes())),
-                RiskLevel::Orange,
-                "global GraphQL {field} must stay Orange"
-            );
-            assert_eq!(
-                classify_autopilot_risk_for_caller(
-                    AGY_CALLER_IDENTITY,
-                    "POST",
-                    "/graphql",
-                    Some(body.as_bytes())
-                ),
-                RiskLevel::None,
-                "agy GraphQL {field} must be Green"
-            );
-            for caller in non_agy_callers {
-                assert_eq!(
-                    classify_autopilot_risk_for_caller(
-                        caller,
-                        "POST",
-                        "/graphql",
-                        Some(body.as_bytes())
-                    ),
-                    RiskLevel::Orange,
-                    "caller={caller:?} GraphQL {field} must stay Orange"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn per_caller_tier_policy_repo_admin_and_merge_always_red() {
+    fn override_preference_repo_admin_and_delete_default_red_merge_default_orange() {
         let admin_rest_cases = [
             ("PATCH", "/repos/org/repo"),
             ("PUT", "/repos/org/repo/branches/main/protection"),
@@ -2495,665 +2398,76 @@ pending_window_secs = 10
             ("POST", "/repos/org/repo/transfer"),
             ("PUT", "/repos/org/repo/pages"),
         ];
-        let merge_rest_cases = [
-            ("PUT", "/repos/org/repo/pulls/7/merge"),
-            ("POST", "/repos/org/repo/merges"),
-        ];
-        let other_red_cases = [
-            ("DELETE", "/repos/org/repo"),
-            ("DELETE", "/repos/org/repo/issues/1"),
-            ("DELETE", "/repos/org/repo/git/refs/heads/main"),
-            ("POST", "/repos/org/repo/unknown/endpoint"),
-            ("POST", "/repos/org/repo/issues/1/%2e%2e/merges"),
-        ];
-
         for (method, path) in admin_rest_cases {
             assert!(
                 is_repo_admin_action(method, path, Some(br#"{}"#)),
                 "expected repo admin detection: {method} {path}"
             );
-            let cats = extract_scan_categories(method, path, Some(br#"{}"#));
-            assert!(
-                cats.contains(&"repo_admin_action".to_string()),
-                "expected repo_admin_action scan category: {method} {path} -> {cats:?}"
+            assert_eq!(
+                classify_autopilot_risk(method, path, Some(br#"{}"#)),
+                RiskLevel::Red,
+                "repo admin must default to Red: {method} {path}"
             );
-            for caller in [AGY_CALLER_IDENTITY, "muse", "agent-a"] {
-                let risk = classify_autopilot_risk_for_caller(caller, method, path, Some(br#"{}"#));
-                assert_eq!(
-                    risk,
-                    RiskLevel::Red,
-                    "repo admin must be Red for caller={caller}: {method} {path}"
-                );
-                for max_tier in [
-                    AutopilotMaxTier::Off,
-                    AutopilotMaxTier::Green,
-                    AutopilotMaxTier::Orange,
-                ] {
-                    for g in [false, true] {
-                        for o in [false, true] {
-                            assert_eq!(
-                                evaluate_autopilot(risk, max_tier, g, o),
-                                AutopilotOutcome::ManualHold,
-                                "repo admin must NEVER auto-approve: {method} {path}"
-                            );
-                        }
-                    }
-                }
-            }
         }
 
-        for (method, path) in merge_rest_cases {
-            let cats = extract_scan_categories(method, path, Some(br#"{}"#));
-            assert!(
-                cats.contains(&"merge_action".to_string()),
-                "expected merge_action scan category: {method} {path} -> {cats:?}"
-            );
-            for caller in [AGY_CALLER_IDENTITY, "muse", "agent-a"] {
-                let risk = classify_autopilot_risk_for_caller(caller, method, path, Some(br#"{}"#));
-                assert_eq!(
-                    risk,
-                    RiskLevel::Red,
-                    "merge must stay Red for caller={caller}: {method} {path}"
-                );
-                assert_eq!(
-                    evaluate_autopilot(risk, AutopilotMaxTier::Orange, true, true),
-                    AutopilotOutcome::ManualHold
-                );
-            }
-        }
-
-        for (method, path) in other_red_cases {
-            for caller in [AGY_CALLER_IDENTITY, "muse", "agent-a"] {
-                assert_eq!(
-                    classify_autopilot_risk_for_caller(caller, method, path, Some(br#"{}"#)),
-                    RiskLevel::Red,
-                    "must fail closed to Red for caller={caller}: {method} {path}"
-                );
-            }
-        }
-
-        // GraphQL admin mutations and mergePullRequest stay Red for every caller.
-        let gql_admin = [
-            "updateRepository",
-            "deleteRepository",
-            "archiveRepository",
-            "unarchiveRepository",
-            "transferRepository",
-            "createBranchProtectionRule",
-            "updateBranchProtectionRule",
-            "deleteBranchProtectionRule",
-            "createRepositoryRuleset",
-            "updateRepositoryRuleset",
-            "deleteRepositoryRuleset",
-        ];
-        for field in gql_admin {
-            let body = format!(
-                r#"{{"query":"mutation {{ {field}(input: {{}}) {{ clientMutationId }} }}"}}"#
-            );
-            assert!(
-                is_repo_admin_action("POST", "/graphql", Some(body.as_bytes())),
-                "expected GraphQL admin detection for {field}"
-            );
-            assert!(
-                extract_scan_categories("POST", "/graphql", Some(body.as_bytes()))
-                    .contains(&"repo_admin_action".to_string())
-            );
-            for caller in [AGY_CALLER_IDENTITY, "muse"] {
-                assert_eq!(
-                    classify_autopilot_risk_for_caller(
-                        caller,
-                        "POST",
-                        "/graphql",
-                        Some(body.as_bytes())
-                    ),
-                    RiskLevel::Red,
-                    "GraphQL admin {field} must stay Red for {caller}"
-                );
-            }
-        }
-
-        // Batched GraphQL: daily (Green for agy) + admin or merge -> ALWAYS Red.
-        let batched_merge = br#"{"query":"mutation { createIssue(input:{}) { id } mergePullRequest(input:{}) { id } }"}"#;
-        let batched_admin = br#"{"query":"mutation { addComment(input:{}) { id } updateRepository(input:{}) { id } }"}"#;
-        for body in [&batched_merge[..], &batched_admin[..]] {
-            for caller in [AGY_CALLER_IDENTITY, "muse"] {
-                assert_eq!(
-                    classify_autopilot_risk_for_caller(caller, "POST", "/graphql", Some(body)),
-                    RiskLevel::Red,
-                    "batched mutation with Red field must fail closed for {caller}"
-                );
-            }
-        }
-
-        // Duplicate JSON keys / malformed GraphQL -> Red for agy too.
-        let dup_keys = br#"{"query":"mutation { addComment(input:{}) { id } }","query":"mutation { mergePullRequest(input:{}) { id } }"}"#;
-        assert_eq!(
-            classify_autopilot_risk_for_caller(
-                AGY_CALLER_IDENTITY,
-                "POST",
-                "/graphql",
-                Some(dup_keys)
-            ),
-            RiskLevel::Red
-        );
-    }
-
-    #[tokio::test]
-    async fn run_auto_approve_window_enforces_caller_scoping() {
-        let policy = r#"version = 1
-[listen]
-proxy = "127.0.0.1:8080"
-[passthrough]
-public_authority = "gate.example.test"
-[[identity]]
-name = "agy"
-caller_key_sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
-[[identity]]
-name = "muse"
-caller_key_sha256 = "2222222222222222222222222222222222222222222222222222222222222222"
-[[route]]
-name = "github"
-host = "api.github.com"
-mode = "passthrough"
-[[grant]]
-identity = "agy"
-route = "github"
-methods = ["POST", "PATCH", "PUT", "DELETE"]
-decision = "hold"
-path_patterns = ["/repos/*/*/issues", "/repos/*/*/pulls/*/merge", "/repos/*/*"]
-autopilot_tiers = ["green"]
-[[grant]]
-identity = "muse"
-route = "github"
-methods = ["POST", "PATCH", "PUT", "DELETE"]
-decision = "hold"
-path_patterns = ["/repos/*/*/issues", "/repos/*/*/pulls/*/merge", "/repos/*/*"]
-autopilot_tiers = ["green"]
-[autopilot]
-max_tier = "green"
-pending_window_secs = 10
-"#;
-        let buf = SharedBuf::default();
-        let (app, _path, _dir) = make_test_app(policy, buf.clone());
-
-        // 1. agy creating an issue: auto-approved under green.
-        let mut agy_issue = hold_one_for(
-            &app.hold,
-            "agy",
-            "POST",
-            "/repos/org/repo/issues",
-            br#"{"title":"hi"}"#,
-        );
-        let t_agy = tokio::spawn({
-            let app = Arc::clone(&app);
-            let id = agy_issue.id.clone();
-            async move {
-                run_auto_approve_window(
-                    &app,
-                    AutoApproveWindowParams {
-                        held_id: id,
-                        identity: "agy".into(),
-                        route: "github".into(),
-                        method: "POST".into(),
-                        path: "/repos/org/repo/issues".into(),
-                        body: br#"{"title":"hi"}"#.to_vec(),
-                        initial_generation: 1,
-                        initial_max_tier: AutopilotMaxTier::Green,
-                        initial_grant: Some(MatchedHoldGrant {
-                            grant_id: "grant:agy".into(),
-                            allows_green: true,
-                            allows_orange: false,
-                        }),
-                        pending_window: Duration::ZERO,
-                    },
-                )
-                .await
-            }
-        });
-        let dec = tokio::time::timeout(Duration::from_secs(2), &mut agy_issue.decision)
-            .await
-            .unwrap()
-            .unwrap();
-        match dec {
-            Decision::Approved { confirm, .. } => confirm.send(Confirm::Started),
-            other => panic!("expected Approved for agy daily issue create, got {other:?}"),
-        }
-        assert_eq!(
-            t_agy.await.unwrap(),
-            AutoApproveWindowOutcome::Approved(ApproveResult::Success)
-        );
-        let audit_text = buf.contents();
-        assert!(
-            audit_text.contains(r#""classifier_version":"per_caller_v1""#),
-            "expected bumped classifier_version in audit record, got: {audit_text}"
-        );
-
-        // 2. muse creating an issue: NOT auto-approved under green (stays Orange -> ManualHold).
-        let muse_issue = hold_one_for(
-            &app.hold,
-            "muse",
-            "POST",
-            "/repos/org/repo/issues",
-            br#"{"title":"hi"}"#,
-        );
-        let outcome = run_auto_approve_window(
-            &app,
-            AutoApproveWindowParams {
-                held_id: muse_issue.id.clone(),
-                identity: "muse".into(),
-                route: "github".into(),
-                method: "POST".into(),
-                path: "/repos/org/repo/issues".into(),
-                body: br#"{"title":"hi"}"#.to_vec(),
-                initial_generation: 1,
-                initial_max_tier: AutopilotMaxTier::Green,
-                initial_grant: Some(MatchedHoldGrant {
-                    grant_id: "grant:muse".into(),
-                    allows_green: true,
-                    allows_orange: false,
-                }),
-                pending_window: Duration::ZERO,
-            },
-        )
-        .await;
-        assert_eq!(outcome, AutoApproveWindowOutcome::NotEligible);
-
-        // 3. agy merging a PR: Red -> NotEligible (manual hold).
-        let agy_merge = hold_one_for(
-            &app.hold,
-            "agy",
-            "PUT",
-            "/repos/org/repo/pulls/7/merge",
-            br#"{}"#,
-        );
-        let outcome = run_auto_approve_window(
-            &app,
-            AutoApproveWindowParams {
-                held_id: agy_merge.id.clone(),
-                identity: "agy".into(),
-                route: "github".into(),
-                method: "PUT".into(),
-                path: "/repos/org/repo/pulls/7/merge".into(),
-                body: br#"{}"#.to_vec(),
-                initial_generation: 1,
-                initial_max_tier: AutopilotMaxTier::Green,
-                initial_grant: Some(MatchedHoldGrant {
-                    grant_id: "grant:agy".into(),
-                    allows_green: true,
-                    allows_orange: false,
-                }),
-                pending_window: Duration::ZERO,
-            },
-        )
-        .await;
-        assert_eq!(outcome, AutoApproveWindowOutcome::NotEligible);
-
-        // 4. agy patching repo settings: Red -> NotEligible (manual hold).
-        let agy_admin = hold_one_for(
-            &app.hold,
-            "agy",
-            "PATCH",
-            "/repos/org/repo",
-            br#"{"private":false}"#,
-        );
-        let outcome = run_auto_approve_window(
-            &app,
-            AutoApproveWindowParams {
-                held_id: agy_admin.id.clone(),
-                identity: "agy".into(),
-                route: "github".into(),
-                method: "PATCH".into(),
-                path: "/repos/org/repo".into(),
-                body: br#"{"private":false}"#.to_vec(),
-                initial_generation: 1,
-                initial_max_tier: AutopilotMaxTier::Green,
-                initial_grant: Some(MatchedHoldGrant {
-                    grant_id: "grant:agy".into(),
-                    allows_green: true,
-                    allows_orange: false,
-                }),
-                pending_window: Duration::ZERO,
-            },
-        )
-        .await;
-        assert_eq!(outcome, AutoApproveWindowOutcome::NotEligible);
-    }
-
-    #[test]
-    fn agy_green_explicit_predicate_does_not_downgrade_non_daily_orange() {
-        // Explicit closed predicate: an Orange action OUTSIDE the daily predicate stays Orange for agy.
-        assert_eq!(
-            apply_caller_policy_to_risk(Some(AGY_CALLER_IDENTITY), RiskLevel::Orange, false),
-            RiskLevel::Orange,
-            "Orange action outside agy daily predicate must stay Orange"
-        );
-        assert_eq!(
-            apply_caller_policy_to_risk(Some(AGY_CALLER_IDENTITY), RiskLevel::Orange, true),
-            RiskLevel::None,
-            "Orange action inside agy daily predicate downgrades to Green for agy"
-        );
-        assert_eq!(
-            apply_caller_policy_to_risk(Some("muse"), RiskLevel::Orange, true),
-            RiskLevel::Orange,
-            "Non-agy caller must stay Orange even inside daily predicate"
-        );
-        assert_eq!(
-            apply_caller_policy_to_risk(None, RiskLevel::Orange, true),
-            RiskLevel::Orange,
-            "Global classifier (no caller) must stay Orange"
-        );
-        assert_eq!(
-            apply_caller_policy_to_risk(Some(AGY_CALLER_IDENTITY), RiskLevel::Red, true),
-            RiskLevel::Red,
-            "Red invariant must never downgrade even if predicate were true"
-        );
-    }
-
-    #[test]
-    fn per_caller_graphql_batch_semantics_pinned() {
-        // Green + daily Orange: Green for agy, Orange for non-agy.
-        let green_and_daily = br#"{"query":"mutation { a: addComment(input: {}) { clientMutationId } b: createIssue(input: {}) { clientMutationId } }"}"#;
-        assert_eq!(
-            classify_autopilot_risk_for_caller(
-                AGY_CALLER_IDENTITY,
-                "POST",
-                "/graphql",
-                Some(green_and_daily)
-            ),
-            RiskLevel::None
-        );
-        assert_eq!(
-            classify_autopilot_risk_for_caller("muse", "POST", "/graphql", Some(green_and_daily)),
-            RiskLevel::Orange
-        );
-
-        // Daily Orange + admin/merge/unknown: Red for every caller (batch-with-Red fails closed).
-        let red_batches: &[&[u8]] = &[
-            br#"{"query":"mutation { a: createIssue(input: {}) { clientMutationId } b: updateRepository(input: {}) { clientMutationId } }"}"#,
-            br#"{"query":"mutation { a: createIssue(input: {}) { clientMutationId } b: mergePullRequest(input: {}) { clientMutationId } }"}"#,
-            br#"{"query":"mutation { a: createIssue(input: {}) { clientMutationId } b: someUnknownMutation(input: {}) { clientMutationId } }"}"#,
-        ];
-        for body in red_batches {
-            for caller in [AGY_CALLER_IDENTITY, "muse", "agent-a"] {
-                assert_eq!(
-                    classify_autopilot_risk_for_caller(caller, "POST", "/graphql", Some(body)),
-                    RiskLevel::Red,
-                    "batch containing Red must stay Red for caller={caller}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn per_caller_repo_admin_unlisted_surfaces_fail_closed_red() {
-        // Unlisted admin/settings REST surfaces are not enumerated in `is_repo_admin_action`
-        // (which handles explicit escalation + tagging), but MUST fail closed to Red for all callers.
-        let unlisted_rest = [
-            ("PUT", "/repos/org/repo/automated-security-fixes"),
-            ("PUT", "/repos/org/repo/vulnerability-alerts"),
-            ("POST", "/repos/org/repo/topics"),
-            ("PUT", "/repos/org/repo/interaction-limits"),
-            ("PUT", "/repos/org/repo/private-vulnerability-reporting"),
-            ("DELETE", "/repos/org/repo/branches/main/rename"),
-        ];
-        for (method, path) in unlisted_rest {
-            for caller in [AGY_CALLER_IDENTITY, "muse", "agent-a"] {
-                assert_eq!(
-                    classify_autopilot_risk_for_caller(caller, method, path, Some(br#"{}"#)),
-                    RiskLevel::Red,
-                    "unlisted admin REST surface must fail closed to Red for {caller}: {method} {path}"
-                );
-            }
-        }
-
-        // Unlisted admin/settings GraphQL mutations MUST fail closed to Red for all callers.
-        let unlisted_gql = [
-            "enablePullRequestAutoMerge",
-            "disablePullRequestAutoMerge",
-            "updateRepositoryWebCommitSignoffSetting",
-            "addDeployKey",
-            "removeDeployKey",
-        ];
-        for field in unlisted_gql {
-            let body = format!(
-                r#"{{"query":"mutation {{ {field}(input: {{}}) {{ clientMutationId }} }}"}}"#
-            );
-            for caller in [AGY_CALLER_IDENTITY, "muse", "agent-a"] {
-                assert_eq!(
-                    classify_autopilot_risk_for_caller(
-                        caller,
-                        "POST",
-                        "/graphql",
-                        Some(body.as_bytes())
-                    ),
-                    RiskLevel::Red,
-                    "unlisted admin GraphQL mutation must fail closed to Red for {caller}: {field}"
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn spawn_auto_approve_if_eligible_enforces_caller_scoping() {
-        let policy = r#"version = 1
-[listen]
-proxy = "127.0.0.1:8080"
-[passthrough]
-public_authority = "gate.example.test"
-[[identity]]
-name = "agy"
-caller_key_sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
-[[identity]]
-name = "muse"
-caller_key_sha256 = "2222222222222222222222222222222222222222222222222222222222222222"
-[[route]]
-name = "github"
-host = "api.github.com"
-mode = "passthrough"
-[[grant]]
-identity = "agy"
-route = "github"
-methods = ["POST", "PATCH", "PUT"]
-decision = "hold"
-path_patterns = ["/repos/*/*/issues", "/repos/*/*/pulls/*/merge", "/repos/*/*"]
-autopilot_tiers = ["green"]
-[[grant]]
-identity = "muse"
-route = "github"
-methods = ["POST", "PATCH", "PUT"]
-decision = "hold"
-path_patterns = ["/repos/*/*/issues", "/repos/*/*/pulls/*/merge", "/repos/*/*"]
-autopilot_tiers = ["green"]
-[autopilot]
-max_tier = "green"
-pending_window_secs = 10
-"#;
-        let buf = SharedBuf::default();
-        let (app, _path, _dir) = make_test_app(policy, buf);
-
-        // Eligible: agy daily issue create spawns task.
-        let mut agy_issue = hold_one_for(
-            &app.hold,
-            "agy",
-            "POST",
-            "/repos/org/repo/issues",
-            br#"{"title":"hi"}"#,
-        );
-        let handle = spawn_auto_approve_if_eligible(
-            &app,
-            AutoApproveWindowParams {
-                held_id: agy_issue.id.clone(),
-                identity: "agy".into(),
-                route: "github".into(),
-                method: "POST".into(),
-                path: "/repos/org/repo/issues".into(),
-                body: br#"{"title":"hi"}"#.to_vec(),
-                initial_generation: 1,
-                initial_max_tier: AutopilotMaxTier::Green,
-                initial_grant: Some(MatchedHoldGrant {
-                    grant_id: "grant:agy".into(),
-                    allows_green: true,
-                    allows_orange: false,
-                }),
-                pending_window: Duration::ZERO,
-            },
-        );
-        assert!(handle.is_some(), "agy daily action must spawn auto-approve");
-        let dec = tokio::time::timeout(Duration::from_secs(2), &mut agy_issue.decision)
-            .await
-            .unwrap()
-            .unwrap();
-        match dec {
-            Decision::Approved { confirm, .. } => confirm.send(Confirm::Started),
-            other => panic!("expected Approved for agy daily issue create, got {other:?}"),
-        }
-        assert_eq!(
-            handle.unwrap().await.unwrap(),
-            AutoApproveWindowOutcome::Approved(ApproveResult::Success)
-        );
-
-        // Ineligible: muse daily issue create must NOT spawn.
-        let muse_issue = hold_one_for(
-            &app.hold,
-            "muse",
-            "POST",
-            "/repos/org/repo/issues",
-            br#"{"title":"hi"}"#,
-        );
-        assert!(spawn_auto_approve_if_eligible(
-            &app,
-            AutoApproveWindowParams {
-                held_id: muse_issue.id.clone(),
-                identity: "muse".into(),
-                route: "github".into(),
-                method: "POST".into(),
-                path: "/repos/org/repo/issues".into(),
-                body: br#"{"title":"hi"}"#.to_vec(),
-                initial_generation: 1,
-                initial_max_tier: AutopilotMaxTier::Green,
-                initial_grant: Some(MatchedHoldGrant {
-                    grant_id: "grant:muse".into(),
-                    allows_green: true,
-                    allows_orange: false,
-                }),
-                pending_window: Duration::ZERO,
-            },
-        )
-        .is_none());
-
-        // Ineligible: agy repo-admin and merge must NOT spawn.
+        // Merge defaults to Orange via seeded [tier_overrides] (#460).
         for (method, path) in [
-            ("PATCH", "/repos/org/repo"),
             ("PUT", "/repos/org/repo/pulls/7/merge"),
+            ("POST", "/repos/org/repo/merges"),
         ] {
-            let held = hold_one_for(&app.hold, "agy", method, path, br#"{}"#);
-            assert!(
-                spawn_auto_approve_if_eligible(
-                    &app,
-                    AutoApproveWindowParams {
-                        held_id: held.id.clone(),
-                        identity: "agy".into(),
-                        route: "github".into(),
-                        method: method.into(),
-                        path: path.into(),
-                        body: br#"{}"#.to_vec(),
-                        initial_generation: 1,
-                        initial_max_tier: AutopilotMaxTier::Green,
-                        initial_grant: Some(MatchedHoldGrant {
-                            grant_id: "grant:agy".into(),
-                            allows_green: true,
-                            allows_orange: false,
-                        }),
-                        pending_window: Duration::ZERO,
-                    },
-                )
-                .is_none(),
-                "{method} {path} must never spawn auto-approve even for agy"
+            let risk = classify_autopilot_risk(method, path, Some(br#"{}"#));
+            assert_eq!(
+                risk,
+                RiskLevel::Orange,
+                "merge defaults to Orange: {method} {path}"
+            );
+            // Under max_tier = Green, Orange still holds manually!
+            assert_eq!(
+                evaluate_autopilot(risk, AutopilotMaxTier::Green, true, false),
+                AutopilotOutcome::ManualHold
             );
         }
     }
 
     #[tokio::test]
-    async fn in_window_recheck_enforces_held_entry_caller_scoping() {
-        let policy = r#"version = 1
-[listen]
-proxy = "127.0.0.1:8080"
-[passthrough]
-public_authority = "gate.example.test"
-[[identity]]
-name = "agy"
-caller_key_sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
-[[identity]]
-name = "muse"
-caller_key_sha256 = "2222222222222222222222222222222222222222222222222222222222222222"
-[[route]]
-name = "github"
-host = "api.github.com"
-mode = "passthrough"
-[[grant]]
-identity = "agy"
-route = "github"
-methods = ["POST"]
-decision = "hold"
-path_patterns = ["/repos/*/*/issues"]
-autopilot_tiers = ["green"]
-[[grant]]
-identity = "muse"
-route = "github"
-methods = ["POST"]
-decision = "hold"
-path_patterns = ["/repos/*/*/issues"]
-autopilot_tiers = ["green"]
-[autopilot]
-max_tier = "green"
-pending_window_secs = 10
-"#;
+    async fn run_auto_approve_window_honors_policy_toml_tier_overrides() {
         let buf = SharedBuf::default();
-        let (app, _path, _dir) = make_test_app(policy, buf.clone());
-
-        // Hold the entry under authenticated identity "muse", but pass params.identity = "agy"
-        // so the initial & pre-approve checks pass and ONLY the in-lock re-check (which reads
-        // the held entry's authenticated identity `id`) catches the caller mismatch.
-        let muse_issue = hold_one_for(
-            &app.hold,
-            "muse",
-            "POST",
-            "/repos/org/repo/issues",
-            br#"{"title":"hi"}"#,
+        // Configure verdict_markers = "red" in policy.toml -> even POST /statuses/{sha} MUST hold.
+        let toml = format!(
+            "{}\n[tier_overrides]\nverdict_markers = \"red\"\n",
+            policy_toml("green", r#"["green"]"#)
         );
-        let outcome = run_auto_approve_window(
+        let (app, _path, _dir) = make_test_app(&toml, buf.clone());
+        let held = hold_one(
+            &app.hold,
+            "POST",
+            "/repos/org/repo/statuses/0123456789abcdef0123456789abcdef01234567",
+            br#"{"state":"success"}"#,
+        );
+        let out = run_auto_approve_window(
             &app,
             AutoApproveWindowParams {
-                held_id: muse_issue.id.clone(),
-                identity: "agy".into(),
+                held_id: held.id.clone(),
+                identity: "agent-a".into(),
                 route: "github".into(),
                 method: "POST".into(),
-                path: "/repos/org/repo/issues".into(),
-                body: br#"{"title":"hi"}"#.to_vec(),
+                path: "/repos/org/repo/statuses/0123456789abcdef0123456789abcdef01234567".into(),
+                body: br#"{"state":"success"}"#.to_vec(),
                 initial_generation: 1,
                 initial_max_tier: AutopilotMaxTier::Green,
                 initial_grant: Some(MatchedHoldGrant {
-                    grant_id: "grant:agy".into(),
+                    grant_id: "grant:test".into(),
                     allows_green: true,
                     allows_orange: false,
                 }),
-                pending_window: Duration::from_millis(10),
+                pending_window: Duration::ZERO,
             },
         )
         .await;
         assert_eq!(
-            outcome,
-            AutoApproveWindowOutcome::CancelledByPolicy,
-            "in-lock re-check must classify using held entry identity (muse -> Orange) and refuse"
-        );
-        let audit = buf.contents();
-        assert!(
-            audit.contains(r#""cancel_reason":"in_lock_recheck_cancelled""#),
-            "expected in_lock_recheck_cancelled audit line, got: {audit}"
-        );
-        assert!(
-            audit.contains(r#""classifier_version":"per_caller_v1""#),
-            "expected bumped classifier_version in cancelled audit line, got: {audit}"
+            out,
+            AutoApproveWindowOutcome::NotEligible,
+            "verdict_markers overridden to red in policy.toml must not auto-approve"
         );
     }
 
@@ -3215,9 +2529,9 @@ pending_window_secs = 10
                 held_id: "h-orange".to_string(),
                 identity: "alice".to_string(),
                 route: "github".to_string(),
-                method: "POST".to_string(),
-                path: "/repos/o/r/issues".to_string(),
-                body: br#"{"title":"hi"}"#.to_vec(),
+                method: "PUT".to_string(),
+                path: "/repos/o/r/pulls/42/merge".to_string(),
+                body: br#"{"merge_method":"squash"}"#.to_vec(),
                 initial_generation: 1,
                 initial_max_tier: AutopilotMaxTier::Orange,
                 initial_grant: Some(MatchedHoldGrant {
@@ -3366,6 +2680,315 @@ pending_window_secs = 10
         assert!(
             cleared_bcast.autopilot_deadline_at.is_none(),
             "broadcast event must carry autopilot_deadline_at = None"
+        );
+    }
+
+    #[test]
+    fn layer1_default_green_for_verdict_markers_and_unclassified_writes() {
+        let overrides = TierOverrides::seeded_defaults();
+        let sha1 = "0123456789abcdef0123456789abcdef01234567";
+        let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        let verdict_cases = [
+            (
+                "POST",
+                format!("/repos/openabdev/openab-sentinel/statuses/{sha1}"),
+            ),
+            (
+                "POST",
+                format!("/repos/openabdev/openab-sentinel/statuses/{sha256}"),
+            ),
+            (
+                "POST",
+                "/repos/openabdev/openab-sentinel/statuses/deadbee".to_string(),
+            ),
+            (
+                "POST",
+                "/repos/openabdev/openab-sentinel/pulls/42/reviews".to_string(),
+            ),
+        ];
+        for (method, path) in &verdict_cases {
+            let d = classify_tier_decision(
+                &overrides,
+                method,
+                path,
+                Some(br#"{"state":"success","context":"sentinel/verdict"}"#),
+            );
+            assert_eq!(d.base_tier, RiskLevel::None);
+            assert_eq!(d.category, "verdict_markers");
+            assert_eq!(d.override_tier, None);
+            assert_eq!(d.pattern_tier, RiskLevel::None);
+            assert_eq!(d.final_tier, RiskLevel::None);
+            assert!(d.scan_categories.is_empty());
+        }
+
+        // Unclassified writes also default to Layer 1 GREEN unless overridden or pattern-escalated.
+        for (method, path) in [
+            ("POST", "/repos/openabdev/openab-sentinel/releases"),
+            (
+                "POST",
+                "/repos/openabdev/openab-sentinel/pulls/42/requested_reviewers",
+            ),
+            ("PATCH", "/unknown/future/endpoint"),
+        ] {
+            let d = classify_tier_decision(&overrides, method, path, Some(br#"{}"#));
+            assert_eq!(d.base_tier, RiskLevel::None);
+            assert_eq!(d.category, "other");
+            assert_eq!(d.override_tier, None);
+            assert_eq!(d.pattern_tier, RiskLevel::None);
+            assert_eq!(d.final_tier, RiskLevel::None);
+        }
+    }
+
+    #[test]
+    fn layer2_seeded_overrides_merge_orange_delete_and_repo_settings_red() {
+        let overrides = TierOverrides::seeded_defaults();
+
+        // Merge REST + GraphQL -> ORANGE via seeded override table.
+        let rest_merge = classify_tier_decision(
+            &overrides,
+            "PUT",
+            "/repos/openabdev/openab-sentinel/pulls/42/merge",
+            Some(br#"{"merge_method":"squash"}"#),
+        );
+        assert_eq!(rest_merge.base_tier, RiskLevel::None);
+        assert_eq!(rest_merge.category, "merge");
+        assert_eq!(rest_merge.override_tier, Some(RiskLevel::Orange));
+        assert_eq!(rest_merge.pattern_tier, RiskLevel::None);
+        assert_eq!(rest_merge.final_tier, RiskLevel::Orange);
+
+        let gql_merge = classify_tier_decision(
+            &overrides,
+            "POST",
+            "/graphql",
+            Some(br#"{"query":"mutation { mergePullRequest(input: {}) { clientMutationId } }"}"#),
+        );
+        assert_eq!(gql_merge.category, "merge");
+        assert_eq!(gql_merge.override_tier, Some(RiskLevel::Orange));
+        assert_eq!(gql_merge.final_tier, RiskLevel::Orange);
+
+        // DELETE -> RED via seeded override table.
+        for path in [
+            "/repos/openabdev/openab-sentinel",
+            "/repos/openabdev/openab-sentinel/git/refs/heads/main",
+            "/repos/openabdev/openab-sentinel/pulls/42/reviews/1",
+        ] {
+            let d = classify_tier_decision(&overrides, "DELETE", path, None);
+            assert_eq!(d.category, "delete");
+            assert_eq!(d.override_tier, Some(RiskLevel::Red));
+            assert_eq!(d.final_tier, RiskLevel::Red);
+        }
+
+        // repo_settings -> RED via seeded override table.
+        for (method, path) in [
+            ("PATCH", "/repos/openabdev/openab-sentinel"),
+            (
+                "PUT",
+                "/repos/openabdev/openab-sentinel/branches/main/protection",
+            ),
+            ("POST", "/repos/openabdev/openab-sentinel/rulesets"),
+            (
+                "PUT",
+                "/repos/openabdev/openab-sentinel/actions/secrets/TOKEN",
+            ),
+            ("POST", "/repos/openabdev/openab-sentinel/hooks"),
+        ] {
+            let d = classify_tier_decision(&overrides, method, path, Some(br#"{}"#));
+            assert_eq!(d.category, "repo_settings", "method={method} path={path}");
+            assert_eq!(d.override_tier, Some(RiskLevel::Red));
+            assert_eq!(d.final_tier, RiskLevel::Red);
+        }
+    }
+
+    #[test]
+    fn layer2_changing_policy_toml_overrides_changes_effective_tier_without_code_changes() {
+        let toml = format!(
+            "{}\n[tier_overrides]\nmerge = \"red\"\ndelete = \"orange\"\nverdict_markers = \"orange\"\nforce_push = \"orange\"\n",
+            policy_toml("green", r#"["green"]"#)
+        );
+        let cfg = ap_core::config::load(&toml).expect("valid policy with [tier_overrides]");
+        let snap = ap_core::policy::Snapshot::from_config(&cfg);
+        let overrides = snap.tier_overrides();
+
+        let d_merge = classify_tier_decision(
+            overrides,
+            "PUT",
+            "/repos/org/repo/pulls/42/merge",
+            Some(br#"{}"#),
+        );
+        assert_eq!(d_merge.category, "merge");
+        assert_eq!(d_merge.override_tier, Some(RiskLevel::Red));
+        assert_eq!(d_merge.final_tier, RiskLevel::Red);
+
+        let d_delete = classify_tier_decision(
+            overrides,
+            "DELETE",
+            "/repos/org/repo/git/refs/heads/tmp",
+            None,
+        );
+        assert_eq!(d_delete.category, "delete");
+        assert_eq!(d_delete.override_tier, Some(RiskLevel::Orange));
+        assert_eq!(d_delete.final_tier, RiskLevel::Orange);
+
+        let d_status = classify_tier_decision(
+            overrides,
+            "POST",
+            "/repos/org/repo/statuses/0123456789abcdef0123456789abcdef01234567",
+            Some(br#"{"state":"success"}"#),
+        );
+        assert_eq!(d_status.category, "verdict_markers");
+        assert_eq!(d_status.override_tier, Some(RiskLevel::Orange));
+        assert_eq!(d_status.final_tier, RiskLevel::Orange);
+
+        let d_force = classify_tier_decision(
+            overrides,
+            "PATCH",
+            "/repos/org/repo/git/refs/heads/feat",
+            Some(br#"{"sha":"deadbeef","force":true}"#),
+        );
+        assert_eq!(d_force.category, "force_push");
+        assert_eq!(d_force.override_tier, Some(RiskLevel::Orange));
+        assert_eq!(d_force.final_tier, RiskLevel::Orange);
+
+        // Unspecified seeded default (repo_settings) remains Red.
+        let d_settings = classify_tier_decision(
+            overrides,
+            "PATCH",
+            "/repos/org/repo",
+            Some(br#"{"private":true}"#),
+        );
+        assert_eq!(d_settings.category, "repo_settings");
+        assert_eq!(d_settings.final_tier, RiskLevel::Red);
+    }
+
+    #[test]
+    fn layer3_pattern_scan_escalates_only_and_overrides_any_lower_tier() {
+        let overrides = TierOverrides::seeded_defaults()
+            .with_override("verdict_markers", TierLevel::Green)
+            .with_override("merge", TierLevel::Green);
+
+        // 1. GREEN route matching Orange infra pattern -> escalates to ORANGE.
+        let infra_body = br#"{"body":"deployed on 100.64.10.20 (node-a.tailnet.ts.net)"}"#;
+        let d_infra = classify_tier_decision(
+            &overrides,
+            "POST",
+            "/repos/openabdev/openab-sentinel/pulls/42/reviews",
+            Some(infra_body),
+        );
+        assert_eq!(d_infra.base_tier, RiskLevel::None);
+        assert_eq!(d_infra.override_tier, Some(RiskLevel::None));
+        assert_eq!(d_infra.pattern_tier, RiskLevel::Orange);
+        assert_eq!(d_infra.final_tier, RiskLevel::Orange);
+        assert!(d_infra
+            .scan_categories
+            .contains(&"infra_tailnet_ip".to_string()));
+        assert!(d_infra
+            .scan_categories
+            .contains(&"infra_tailnet_host".to_string()));
+
+        // 2. GREEN route (even with explicit GREEN override) matching Red credential -> escalates to RED.
+        let fake_gh_token = format!("ghp_{}", "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6");
+        let cred_body = format!(r#"{{"description":"leaked {fake_gh_token}"}}"#);
+        let d_cred = classify_tier_decision(
+            &overrides,
+            "POST",
+            "/repos/openabdev/openab-sentinel/statuses/0123456789abcdef0123456789abcdef01234567",
+            Some(cred_body.as_bytes()),
+        );
+        assert_eq!(d_cred.base_tier, RiskLevel::None);
+        assert_eq!(d_cred.override_tier, Some(RiskLevel::None));
+        assert_eq!(d_cred.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_cred.final_tier, RiskLevel::Red);
+        assert!(d_cred
+            .scan_categories
+            .contains(&"credential_github_token".to_string()));
+        // Hard invariant: escalated RED is never auto-approved.
+        assert_eq!(
+            evaluate_autopilot(d_cred.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        // 3. GREEN-overridden merge matching Red private key -> escalates to RED (GREEN override NEVER downgrades RED pattern).
+        let key_body = br#"{"commit_message":"-----BEGIN RSA PRIVATE KEY-----\nMIIE..."}"#;
+        let d_merge_key = classify_tier_decision(
+            &overrides,
+            "PUT",
+            "/repos/openabdev/openab-sentinel/pulls/42/merge",
+            Some(key_body),
+        );
+        assert_eq!(d_merge_key.override_tier, Some(RiskLevel::None));
+        assert_eq!(d_merge_key.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_merge_key.final_tier, RiskLevel::Red);
+
+        // 4. Placeholder allowlist (AWS doc key, RFC 5737 doc IPs, loopback) does NOT false-positive.
+        let safe_body = br#"{"body":"example AKIAIOSFODNN7EXAMPLE at 192.0.2.10 or 127.0.0.1"}"#;
+        let d_safe = classify_tier_decision(
+            &overrides,
+            "POST",
+            "/repos/openabdev/openab-sentinel/pulls/42/reviews",
+            Some(safe_body),
+        );
+        assert_eq!(d_safe.pattern_tier, RiskLevel::None);
+        assert_eq!(d_safe.final_tier, RiskLevel::None);
+        assert!(d_safe.scan_categories.is_empty());
+
+        // 5. Ambiguous encoding & malformed GraphQL ALWAYS escalate to RED in Layer 3.
+        let d_enc = classify_tier_decision(
+            &overrides,
+            "POST",
+            "/repos/org/repo/statuses/0123456789abcdef0123456789abcdef01234567/%2e%2e/merges",
+            Some(br#"{}"#),
+        );
+        assert_eq!(d_enc.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_enc.final_tier, RiskLevel::Red);
+        assert!(d_enc
+            .scan_categories
+            .contains(&"ambiguous_encoding".to_string()));
+    }
+
+    #[test]
+    fn tier_decision_audit_log_emits_all_five_fields_and_redacts_secrets() {
+        let overrides = TierOverrides::seeded_defaults();
+        let fake_gh_token = format!("ghp_{}", "z9y8x7w6v5u4t3s2r1q0p9o8n7m6l5k4");
+        let body = format!(r#"{{"body":"oops {fake_gh_token}"}}"#);
+        let decision = classify_tier_decision(
+            &overrides,
+            "POST",
+            "/repos/openabdev/openab-sentinel/pulls/42/reviews?secret=1",
+            Some(body.as_bytes()),
+        );
+        let rec = decision.to_audit_rec(
+            "agy",
+            "github",
+            "POST",
+            "/repos/openabdev/openab-sentinel/pulls/42/reviews?secret=1",
+            7,
+        );
+        let buf = SharedBuf::default();
+        let sink = AuditSink::new(Box::new(buf.clone()));
+        sink.write_tier_decision(&rec);
+
+        let line = buf.contents();
+        assert!(
+            !line.contains(&fake_gh_token),
+            "raw secret must NEVER appear in audit log"
+        );
+        assert!(
+            !line.contains("secret=1"),
+            "query string must NEVER appear in audit log"
+        );
+        let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(v["event"], "tier_decision");
+        assert_eq!(v["base_tier"], "green");
+        assert_eq!(v["category"], "verdict_markers");
+        assert_eq!(v["override_tier"], serde_json::Value::Null);
+        assert_eq!(v["pattern_tier"], "red");
+        assert_eq!(v["final_tier"], "red");
+        assert_eq!(v["classifier_version"], TIER_PIPELINE_VERSION);
+        assert_eq!(v["policy_generation"], 7);
+        assert_eq!(
+            v["scan_categories"],
+            serde_json::json!(["credential_github_token"])
         );
     }
 }
