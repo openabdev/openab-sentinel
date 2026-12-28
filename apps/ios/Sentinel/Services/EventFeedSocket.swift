@@ -5,6 +5,7 @@ import os
 /// without opening real network sockets.
 protocol EventFeedWebSocketHandle: AnyObject {
     var httpStatusCode: Int? { get }
+    var maximumMessageSize: Int { get set }
     func resume()
     func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping (Error?) -> Void)
     func sendPing(pongReceiveHandler: @escaping (Error?) -> Void)
@@ -14,6 +15,10 @@ protocol EventFeedWebSocketHandle: AnyObject {
 
 extension EventFeedWebSocketHandle {
     var httpStatusCode: Int? { nil }
+    var maximumMessageSize: Int {
+        get { EventFeedSocket.maxIncomingFrameBytes }
+        set {}
+    }
     func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping (Error?) -> Void) {
         completionHandler(nil)
     }
@@ -34,6 +39,24 @@ protocol EventFeedTransport: AnyObject {
         request: URLRequest,
         listener: EventFeedSocketListener
     ) -> EventFeedWebSocketHandle
+
+    func openWebSocket(
+        request: URLRequest,
+        listener: EventFeedSocketListener,
+        maximumMessageSize: Int
+    ) -> EventFeedWebSocketHandle
+}
+
+extension EventFeedTransport {
+    func openWebSocket(
+        request: URLRequest,
+        listener: EventFeedSocketListener,
+        maximumMessageSize: Int
+    ) -> EventFeedWebSocketHandle {
+        let handle = openWebSocket(request: request, listener: listener)
+        handle.maximumMessageSize = max(1, maximumMessageSize)
+        return handle
+    }
 }
 
 private final class URLSessionWebSocketHandle: EventFeedWebSocketHandle {
@@ -45,6 +68,11 @@ private final class URLSessionWebSocketHandle: EventFeedWebSocketHandle {
 
     var httpStatusCode: Int? {
         (task.response as? HTTPURLResponse)?.statusCode
+    }
+
+    var maximumMessageSize: Int {
+        get { task.maximumMessageSize }
+        set { task.maximumMessageSize = newValue }
     }
 
     func resume() { task.resume() }
@@ -131,19 +159,44 @@ private final class WebSocketDelegateRouter: NSObject, URLSessionWebSocketDelega
 /// Live `URLSession` WebSocket transport using a dedicated session decoupled from REST timeouts.
 final class URLSessionWebSocketTransport: EventFeedTransport {
     let session: URLSession
+    let maximumMessageSize: Int
     private let router: WebSocketDelegateRouter
 
-    init(session: URLSession? = nil) {
+    init(
+        session: URLSession? = nil,
+        maximumMessageSize: Int = EventFeedSocket.maxIncomingFrameBytes
+    ) {
         let router = WebSocketDelegateRouter()
         self.router = router
         self.session = session ?? SentinelTransport.makeWebSocketSession(delegate: router)
+        self.maximumMessageSize = max(1, maximumMessageSize)
+    }
+
+    /// Creates and configures a `URLSessionWebSocketTask` with `maximumMessageSize` set
+    /// prior to `resume()`. Exposed internally so unit tests can verify task configuration
+    /// hermetically without opening a live socket.
+    internal func makeWebSocketTask(
+        request: URLRequest,
+        maximumMessageSize: Int
+    ) -> URLSessionWebSocketTask {
+        let task = session.webSocketTask(with: request)
+        task.maximumMessageSize = max(1, maximumMessageSize)
+        return task
     }
 
     func openWebSocket(
         request: URLRequest,
         listener: EventFeedSocketListener
     ) -> EventFeedWebSocketHandle {
-        let task = session.webSocketTask(with: request)
+        openWebSocket(request: request, listener: listener, maximumMessageSize: maximumMessageSize)
+    }
+
+    func openWebSocket(
+        request: URLRequest,
+        listener: EventFeedSocketListener,
+        maximumMessageSize: Int
+    ) -> EventFeedWebSocketHandle {
+        let task = makeWebSocketTask(request: request, maximumMessageSize: maximumMessageSize)
         router.register(taskIdentifier: task.taskIdentifier, listener: listener)
         let handle = URLSessionWebSocketHandle(task: task)
         handle.resume()
@@ -176,9 +229,24 @@ final class EventFeedSocket {
     private let onDisconnectDetail: (_ detail: String) -> Void
     static let defaultMaxReconnectAttempts = 5
     static let defaultMaxSyncResyncAttempts = 5
+    /// Pre-decode incoming WebSocket frame byte-size ceiling (8 MiB = `8_388_608` bytes).
+    ///
+    /// Paired contract with server `MAX_SYNC_SNAPSHOT_FRAME_BYTES = 4 MiB` (`2x` headroom):
+    /// - Server worst-case legal pending count is `max_held_total = 1_024` (`ap-core/src/config.rs`).
+    /// - Decision-critical envelopes are `1_024 x ~2 KiB ~= 2 MiB`, leaving `~2 MiB` for
+    ///   non-critical detail fields before server-side snapshot compaction caps every legal
+    ///   `ServerSyncMessage::Snapshot` frame strictly `<= 4 MiB` — safely under this `8 MiB` cap.
+    /// - On iOS, this cap is enforced both at the transport layer (`URLSessionWebSocketTask.maximumMessageSize`,
+    ///   configured before `resume()`) and pre-decode in `receiveNext`/`handleMessage` (`Refs #455`).
+    static let maxIncomingFrameBytes: Int = 8 * 1024 * 1024
     /// Low-frequency retry interval used after the exponential backoff budget is spent
     /// so foregrounded sessions do not permanently stall if no path transition occurs.
     static let defaultLowFrequencyRetryInterval: TimeInterval = 45
+    /// Minimum continuous open duration (30s) after which a normal transport close/failure
+    /// resets the reconnect backoff budget so healthy long-lived idle legacy connections never
+    /// drain into exhausted / 45s low-frequency retry (B2-F1). Immediate post-open failures
+    /// (< 30s) and oversized-frame / EMSGSIZE errors NEVER reset backoff.
+    static let defaultHealthyConnectionDuration: TimeInterval = 30
 
     private let onSessionExpired: () -> Void
     private let onPairingRejected: (_ httpStatusCode: Int, _ detail: String) -> Void
@@ -186,8 +254,11 @@ final class EventFeedSocket {
     private let onReconnectExhausted: () -> Void
     private let maxReconnectAttempts: Int
     private let maxSyncResyncAttempts: Int
+    let maxIncomingFrameBytes: Int
     private let lowFrequencyRetryInterval: TimeInterval?
     private let pingInterval: TimeInterval
+    private let healthyConnectionDuration: TimeInterval
+    private let monotonicClock: () -> TimeInterval
     private let reconnectDelay: (_ attempt: Int) -> TimeInterval
     private let decoder: JSONDecoder
     private let encoder = JSONEncoder()
@@ -205,6 +276,7 @@ final class EventFeedSocket {
     private var reconnectAttempt = 0
     private var consecutiveSyncResyncs = 0
     private var needsResyncOnOpen = false
+    private var openedAt: TimeInterval?
     private var reconnectWorkItem: DispatchWorkItem?
     private var pingWorkItem: DispatchWorkItem?
 
@@ -252,11 +324,14 @@ final class EventFeedSocket {
         onProtocolWarning: @escaping (_ warning: String) -> Void = { _ in },
         maxReconnectAttempts: Int = EventFeedSocket.defaultMaxReconnectAttempts,
         maxSyncResyncAttempts: Int = EventFeedSocket.defaultMaxSyncResyncAttempts,
+        maxIncomingFrameBytes: Int = EventFeedSocket.maxIncomingFrameBytes,
         lowFrequencyRetryInterval: TimeInterval? = EventFeedSocket.defaultLowFrequencyRetryInterval,
         onReconnectExhausted: @escaping () -> Void = {},
         reconnectDelay: @escaping (_ attempt: Int) -> TimeInterval = EventFeedSocket.defaultReconnectDelay,
         decoder: JSONDecoder = GateDiscoveryAndDecisionClient.makeDecoder(),
-        scheduleWork: @escaping (_ delay: TimeInterval, _ work: @escaping () -> Void) -> DispatchWorkItem = EventFeedSocket.defaultScheduler
+        scheduleWork: @escaping (_ delay: TimeInterval, _ work: @escaping () -> Void) -> DispatchWorkItem = EventFeedSocket.defaultScheduler,
+        healthyConnectionDuration: TimeInterval = EventFeedSocket.defaultHealthyConnectionDuration,
+        monotonicClock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.feedTransport = feedTransport
         self.baseUrl = baseUrl
@@ -281,6 +356,7 @@ final class EventFeedSocket {
         self.onProtocolWarning = onProtocolWarning
         self.maxReconnectAttempts = max(0, maxReconnectAttempts)
         self.maxSyncResyncAttempts = max(0, maxSyncResyncAttempts)
+        self.maxIncomingFrameBytes = max(1, maxIncomingFrameBytes)
         if let interval = lowFrequencyRetryInterval, interval > 0 {
             self.lowFrequencyRetryInterval = interval
         } else {
@@ -290,6 +366,8 @@ final class EventFeedSocket {
         self.reconnectDelay = reconnectDelay
         self.decoder = decoder
         self.scheduleWork = scheduleWork
+        self.healthyConnectionDuration = max(0, healthyConnectionDuration)
+        self.monotonicClock = monotonicClock
     }
 
     static func defaultReconnectDelay(attempt: Int) -> TimeInterval {
@@ -411,6 +489,7 @@ final class EventFeedSocket {
         reconnectWorkItem = nil
         let handle = activeHandle
         activeHandle = nil
+        openedAt = nil
         needsResyncOnOpen = true
         reconnectAttempt = maxReconnectAttempts
         scheduleLowFrequencyRetryLocked(generation: generation)
@@ -428,6 +507,7 @@ final class EventFeedSocket {
         pingWorkItem = nil
         let handle = activeHandle
         activeHandle = nil
+        openedAt = nil
         lock.unlock()
         handle?.cancel(with: .normalClosure, reason: nil)
     }
@@ -501,17 +581,20 @@ final class EventFeedSocket {
     func recordSyncProgress() {
         lock.lock()
         consecutiveSyncResyncs = 0
+        reconnectAttempt = 0
         lock.unlock()
     }
 
     /// Confirms an authoritative `Snapshot` was applied, clearing forced-snapshot intent
     /// (`Hello(epoch: nil, last_seen_seq: 0)`), advancing `_snapshotCommitRevision` so late
-    /// `Hello` send-error completions cannot resurrect it (B11-F2), and resetting sync resync backoff.
+    /// `Hello` send-error completions cannot resurrect it (B11-F2 / B5-F1), and resetting
+    /// consecutive sync resync backoff and transport reconnect backoff.
     func confirmSnapshotReceived() {
         lock.lock()
         _forceSnapshotNextOpen = false
         _snapshotCommitRevision &+= 1
         consecutiveSyncResyncs = 0
+        reconnectAttempt = 0
         lock.unlock()
     }
 
@@ -519,7 +602,10 @@ final class EventFeedSocket {
     /// consecutive-failure circuit breaker (B10-F2) — never a 0ms infinite reconnect loop.
     /// When `forceSnapshot` is true, sends `Hello { epoch: nil, last_seen_seq: 0 }` so the server
     /// replies with an authoritative full `Snapshot`.
-    func requestSyncResync(forceSnapshot: Bool) {
+    func requestSyncResync(
+        forceSnapshot: Bool,
+        closeCode: URLSessionWebSocketTask.CloseCode = .normalClosure
+    ) {
         lock.lock()
         guard !stopped else {
             lock.unlock()
@@ -527,7 +613,7 @@ final class EventFeedSocket {
         }
         let (previous, attempt, exhausted) = scheduleSyncResyncLocked(forceSnapshot: forceSnapshot)
         lock.unlock()
-        previous?.cancel(with: .normalClosure, reason: nil)
+        previous?.cancel(with: closeCode, reason: nil)
         if exhausted {
             Self.logger.warning("Sync resync circuit breaker tripped after \(attempt + 1) consecutive resyncs")
             onReconnectExhausted()
@@ -550,6 +636,7 @@ final class EventFeedSocket {
         reconnectWorkItem = nil
         let previous = activeHandle
         activeHandle = nil
+        openedAt = nil
         socketGeneration &+= 1
         let generation = socketGeneration
         needsResyncOnOpen = false
@@ -607,6 +694,7 @@ final class EventFeedSocket {
         pingWorkItem = nil
         let previous = activeHandle
         activeHandle = nil
+        openedAt = nil
 
         let sinceCursor = max(0, _lastCursor)
         let request: URLRequest
@@ -651,7 +739,11 @@ final class EventFeedSocket {
             }
         )
 
-        let handle = feedTransport.openWebSocket(request: request, listener: listener)
+        let handle = feedTransport.openWebSocket(
+            request: request,
+            listener: listener,
+            maximumMessageSize: maxIncomingFrameBytes
+        )
         activeHandle = handle
         receiveNext(handle: handle, generation: generation)
         return previous
@@ -667,7 +759,9 @@ final class EventFeedSocket {
                 case .string(let text):
                     self.handleMessage(text: text, generation: generation)
                 case .data(let data):
-                    if let text = String(data: data, encoding: .utf8) {
+                    if data.count > self.maxIncomingFrameBytes {
+                        self.handleOversizedFrame(byteCount: data.count, generation: generation)
+                    } else if let text = String(data: data, encoding: .utf8) {
                         self.handleMessage(text: text, generation: generation)
                     } else {
                         self.handleMalformedMessage("non-UTF8 binary frame", generation: generation)
@@ -696,7 +790,11 @@ final class EventFeedSocket {
             lock.unlock()
             return
         }
-        reconnectAttempt = 0
+        // Do NOT reset reconnectAttempt on transport open alone: only authoritative progress
+        // (confirmSnapshotReceived / recordSyncProgress / valid legacy GateEvent) or a healthy
+        // long-lived idle connection (>= healthyConnectionDuration) may reset backoff,
+        // preventing 1s reconnect storms on transport-level EMSGSIZE failure loops.
+        openedAt = monotonicClock()
         let shouldResync = needsResyncOnOpen
         needsResyncOnOpen = false
         let cursor = _lastCursor
@@ -794,6 +892,11 @@ final class EventFeedSocket {
     }
 
     private func handleMessage(text: String, generation: UInt64) {
+        let byteCount = text.utf8.count
+        if byteCount > maxIncomingFrameBytes {
+            handleOversizedFrame(byteCount: byteCount, generation: generation)
+            return
+        }
         guard let data = text.data(using: .utf8) else {
             handleMalformedMessage("non-UTF8 message", generation: generation)
             return
@@ -858,12 +961,51 @@ final class EventFeedSocket {
             lock.unlock()
             return
         }
+        reconnectAttempt = 0
         if let onEventWithGeneration {
             onEventWithGeneration(event, generation)
         } else {
             onEvent(event)
         }
         lock.unlock()
+    }
+
+    private func handleOversizedFrame(byteCount: Int, generation: UInt64) {
+        lock.lock()
+        guard !stopped, socketGeneration == generation else {
+            lock.unlock()
+            return
+        }
+        let cursor = _lastCursor
+        let isSync = useSyncProtocol
+        var handleToClose: EventFeedWebSocketHandle?
+        var exhausted = false
+        if !isSync {
+            pingWorkItem?.cancel()
+            pingWorkItem = nil
+            handleToClose = activeHandle
+            activeHandle = nil
+            openedAt = nil
+            socketGeneration &+= 1
+            let nextGeneration = socketGeneration
+            needsResyncOnOpen = true
+            exhausted = scheduleReconnectLocked(generation: nextGeneration)
+        }
+        lock.unlock()
+
+        let warning = "Oversized WS frame rejected pre-decode (\(byteCount) bytes > \(maxIncomingFrameBytes) byte limit)"
+        Self.logger.warning("\(warning, privacy: .public)")
+        onProtocolWarning(warning)
+        if isSync {
+            requestSyncResync(forceSnapshot: true, closeCode: .messageTooBig)
+        } else {
+            handleToClose?.cancel(with: .messageTooBig, reason: nil)
+            onStateChange(false)
+            onResyncRequested(cursor)
+            if exhausted {
+                onReconnectExhausted()
+            }
+        }
     }
 
     private func handleMalformedMessage(_ description: String, generation: UInt64) {
@@ -892,6 +1034,8 @@ final class EventFeedSocket {
         pingWorkItem?.cancel()
         pingWorkItem = nil
         activeHandle = nil
+        let openTime = openedAt
+        openedAt = nil
         let detail = Self.formatCloseDetail(code: code, reason: reason)
         let expired = Self.isSessionExpiredClose(code: code, reason: reason)
         var exhausted = false
@@ -901,6 +1045,11 @@ final class EventFeedSocket {
             reconnectWorkItem?.cancel()
             reconnectWorkItem = nil
         } else {
+            if code != URLSessionWebSocketTask.CloseCode.messageTooBig.rawValue,
+               let openTime,
+               (monotonicClock() - openTime) >= healthyConnectionDuration {
+                reconnectAttempt = 0
+            }
             needsResyncOnOpen = true
             exhausted = scheduleReconnectLocked(generation: generation)
         }
@@ -926,6 +1075,8 @@ final class EventFeedSocket {
         pingWorkItem?.cancel()
         pingWorkItem = nil
         activeHandle = nil
+        let openTime = openedAt
+        openedAt = nil
         let detail = Self.formatFailureDetail(error: error, httpStatusCode: httpStatusCode)
         let pairingRejected = Self.isPairingRejectedStatus(httpStatusCode)
         let expired = !pairingRejected && (httpStatusCode == 401)
@@ -937,6 +1088,13 @@ final class EventFeedSocket {
             reconnectWorkItem = nil
             needsResyncOnOpen = false
         } else {
+            let nsErr = error as NSError
+            let isMessageTooLong = nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(EMSGSIZE)
+            if !isMessageTooLong,
+               let openTime,
+               (monotonicClock() - openTime) >= healthyConnectionDuration {
+                reconnectAttempt = 0
+            }
             needsResyncOnOpen = true
             exhausted = scheduleReconnectLocked(generation: generation)
         }

@@ -623,9 +623,24 @@ async fn send_sync_msg(
     msg: ServerSyncMessage<crate::types::GateEvent>,
 ) -> bool {
     let localized = store.localize_sync_message(msg, locale);
-    match serde_json::to_string(&localized) {
+    match crate::sync::serialize_bounded_sync_message(localized) {
         Ok(json) => socket.send(Message::Text(json.into())).await.is_ok(),
-        Err(_) => false,
+        Err(crate::sync::SyncSerializeError::FrameTooLarge { actual, limit }) => {
+            eprintln!(
+                "WARN: closing sync WebSocket fail-closed: outbound frame exceeded wire cap after compaction ({actual} bytes > {limit} bytes)"
+            );
+            let _ = socket
+                .send(Message::Close(Some(CloseFrame {
+                    code: close_code::SIZE,
+                    reason: "frame_too_large".into(),
+                })))
+                .await;
+            false
+        }
+        Err(crate::sync::SyncSerializeError::Serialization(err)) => {
+            eprintln!("WARN: closing sync WebSocket: failed to serialize outbound frame: {err}");
+            false
+        }
     }
 }
 
