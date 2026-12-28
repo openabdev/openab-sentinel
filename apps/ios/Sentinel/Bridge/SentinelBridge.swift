@@ -198,6 +198,7 @@ final class SentinelBridge: NSObject, WKScriptMessageHandler {
         let expiry: Date
         let status: EventStatus
         let visibility: String?
+        let rawAction: String?
         let payload: DecodedPayload.SpaPreview?
         let autopilotDeadlineAt: Date?
 
@@ -215,6 +216,7 @@ final class SentinelBridge: NSObject, WKScriptMessageHandler {
             self.expiry = event.expiry
             self.status = event.status
             self.visibility = event.visibility
+            self.rawAction = event.rawAction
             self.payload = event.payload?.spaPreview
             self.autopilotDeadlineAt = event.autopilotDeadlineAt
         }
@@ -233,6 +235,7 @@ final class SentinelBridge: NSObject, WKScriptMessageHandler {
             case expiry
             case status
             case visibility
+            case rawAction = "raw_action"
             case payload
             case autopilotDeadlineAt = "autopilot_deadline_at"
         }

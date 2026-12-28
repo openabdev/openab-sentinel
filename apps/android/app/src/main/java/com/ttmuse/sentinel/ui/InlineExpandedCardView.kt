@@ -5,6 +5,11 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.TextPaint
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
 import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
@@ -22,6 +27,7 @@ import com.ttmuse.sentinel.model.CanonicalPalette
 import com.ttmuse.sentinel.model.DecisionKind
 import com.ttmuse.sentinel.model.DecodedPayload
 import com.ttmuse.sentinel.model.GateEvent
+import com.ttmuse.sentinel.model.GitHubTargetLink
 import com.ttmuse.sentinel.model.RiskLevel
 import com.ttmuse.sentinel.model.SemanticColors
 import kotlin.math.abs
@@ -43,7 +49,8 @@ class InlineExpandedCardView(
     context: Context,
     private val onDecision: (GateEvent, DecisionKind) -> Unit,
     private val onCollapse: () -> Unit,
-    private val onExpired: (GateEvent) -> Unit
+    private val onExpired: (GateEvent) -> Unit,
+    private val onOpenExternalUrl: (String) -> Unit = {}
 ) : FrameLayout(context) {
 
     private val density = context.resources.displayMetrics.density
@@ -517,8 +524,12 @@ class InlineExpandedCardView(
         val smallPad = (8 * density).toInt()
         val medPad = (12 * density).toInt()
 
+        val githubTarget = evt.githubTargetLink
+        val linkColor = if (expired) secondaryText else pal.primary
+
         bodyContent.addView(TextView(context).apply {
-            text = "${evt.action}  •  ${AppLocalizer.riskLabel(lctx, evt.risk)}"
+            val actionLine = "${evt.action}  •  ${AppLocalizer.riskLabel(lctx, evt.risk)}"
+            applyGitHubLinkSpans(this, actionLine, githubTarget, linkColor)
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(if (expired) secondaryText else Color.parseColor(SemanticColors.riskTextHex(evt.risk, isDark)))
@@ -526,7 +537,7 @@ class InlineExpandedCardView(
 
         if (evt.title.isNotBlank()) {
             bodyContent.addView(TextView(context).apply {
-                text = evt.title
+                applyGitHubLinkSpans(this, evt.title, githubTarget, linkColor)
                 textSize = 20f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(primaryText)
@@ -766,6 +777,42 @@ class InlineExpandedCardView(
             topMargin = topMarginPx
             bottomMargin = (4 * density).toInt()
         }
+    }
+
+    private fun applyGitHubLinkSpans(
+        textView: TextView,
+        rawText: String,
+        target: GitHubTargetLink?,
+        linkColor: Int
+    ) {
+        val ranges = target?.let { GitHubTargetLink.findReferenceRanges(rawText, it) }.orEmpty()
+        if (target == null || ranges.isEmpty()) {
+            textView.text = rawText
+            return
+        }
+        val spannable = SpannableString(rawText)
+        for (range in ranges) {
+            spannable.setSpan(
+                object : ClickableSpan() {
+                    override fun onClick(widget: View) {
+                        val validUrl = GitHubTargetLink.validatedWebUrl(target.url) ?: return
+                        onOpenExternalUrl(validUrl)
+                    }
+
+                    override fun updateDrawState(ds: TextPaint) {
+                        super.updateDrawState(ds)
+                        ds.color = linkColor
+                        ds.isUnderlineText = true
+                    }
+                },
+                range.first,
+                range.last + 1,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+        textView.text = spannable
+        textView.movementMethod = LinkMovementMethod.getInstance()
+        textView.highlightColor = Color.TRANSPARENT
     }
 
     private fun metaLine(label: String, value: String, color: Int): TextView = TextView(context).apply {
