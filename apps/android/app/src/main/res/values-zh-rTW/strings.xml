@@ -188,4 +188,12 @@
     <string name="history_signature">簽章：%1$s</string>
     <string name="history_cleared_demo">已清除 DEMO 本機決定紀錄</string>
     <string name="history_cleared_live">已清除本機決定紀錄</string>
+    <string name="settings_section_tier_overrides">動作層級覆寫 (Action Tier Overrides)</string>
+    <string name="settings_tier_overrides_hint">調高層級立即生效；調低層級須通過生物辨識驗證，並推播通知所有已註冊裝置。</string>
+    <string name="settings_tier_overrides_loading">正在載入動作層級覆寫…</string>
+    <string name="settings_tier_overrides_unavailable">請先連線至已配對端點以管理動作層級覆寫。</string>
+    <string name="settings_tier_overrides_refresh">重新整理覆寫</string>
+    <string name="settings_tier_overrides_reset">重設預設</string>
+    <string name="settings_tier_overrides_default_prefix">預設：%1$s</string>
+    <string name="settings_tier_overrides_overridden_badge">已覆寫</string>
 </resources>

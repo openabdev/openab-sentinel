@@ -42,6 +42,9 @@ import com.ttmuse.sentinel.model.CanonicalPalette
 import com.ttmuse.sentinel.model.EndpointProfile
 import com.ttmuse.sentinel.model.SemanticColors
 import com.ttmuse.sentinel.model.ThemeID
+import com.ttmuse.sentinel.model.TierOverrideEntry
+import com.ttmuse.sentinel.model.TierOverrideLevel
+import com.ttmuse.sentinel.model.TierOverridesResponse
 import com.ttmuse.sentinel.store.ProfileStore
 import com.ttmuse.sentinel.store.UnpairResult
 
@@ -563,6 +566,39 @@ data class AutopilotUiState(
     }
 }
 
+/**
+ * Immutable UI snapshot for the Action Tier Overrides section of [SettingsDialog] (`#460`).
+ * Pure Kotlin so JVM unit tests can verify downgrade detection and state transitions.
+ */
+data class TierOverridesUiState(
+    val response: TierOverridesResponse? = null,
+    val isLoading: Boolean = false,
+    val updatingCategory: String? = null,
+    val errorMessage: String? = null
+) {
+    val categories: List<TierOverrideEntry>
+        get() = response?.categories ?: emptyList()
+
+    fun currentTierFor(category: String): TierOverrideLevel? =
+        response?.categories?.firstOrNull { it.category == category }?.effectiveTier
+            ?: response?.effective?.get(category)
+
+    fun seededDefaultFor(category: String): TierOverrideLevel? =
+        response?.categories?.firstOrNull { it.category == category }?.seededDefault
+            ?: response?.seededDefaults?.get(category)
+
+    fun isDowngrade(category: String, targetTier: TierOverrideLevel): Boolean {
+        val current = currentTierFor(category) ?: return false
+        return current.isDowngradeTo(targetTier)
+    }
+
+    fun isResetDowngrade(category: String): Boolean {
+        val current = currentTierFor(category) ?: return false
+        val seeded = seededDefaultFor(category) ?: return false
+        return current.isDowngradeTo(seeded)
+    }
+}
+
 
 /**
  * Pure Kotlin single-source-of-truth spec for a single-choice [RadioGroup] (#315).
@@ -674,6 +710,12 @@ object SettingsDialog {
         fun onResetDemo()
         fun onRefreshAutopilot() {}
         fun onToggleAutopilot(targetMode: AutopilotMode) {}
+        fun onRefreshTierOverrides() {}
+        fun onUpdateTierOverride(
+            category: String,
+            targetTier: TierOverrideLevel,
+            resetToDefault: Boolean
+        ) {}
     }
 
     /**
@@ -683,16 +725,21 @@ object SettingsDialog {
     class Handle internal constructor(
         private val renderProfileState: (SettingsProfileUiState) -> Unit,
         private val renderAutopilotState: (AutopilotUiState) -> Unit,
+        private val renderTierOverridesState: (TierOverridesUiState) -> Unit,
         private val applyThemeAction: () -> Unit,
         private val isShowingProvider: () -> Boolean,
         private val dismissAction: () -> Unit,
         initialState: SettingsProfileUiState,
-        initialAutopilotState: AutopilotUiState
+        initialAutopilotState: AutopilotUiState,
+        initialTierOverridesState: TierOverridesUiState
     ) {
         var state: SettingsProfileUiState = initialState
             private set
 
         var autopilotState: AutopilotUiState = initialAutopilotState
+            private set
+
+        var tierOverridesState: TierOverridesUiState = initialTierOverridesState
             private set
 
         fun updateProfileState(next: SettingsProfileUiState) {
@@ -706,6 +753,13 @@ object SettingsDialog {
             autopilotState = next
             if (isShowingProvider()) {
                 renderAutopilotState(next)
+            }
+        }
+
+        fun updateTierOverridesState(next: TierOverridesUiState) {
+            tierOverridesState = next
+            if (isShowingProvider()) {
+                renderTierOverridesState(next)
             }
         }
 
@@ -730,6 +784,7 @@ object SettingsDialog {
         initialUnpairingEndpoints: Set<String> = emptySet(),
         initialUnpairErrors: Map<String, String> = emptyMap(),
         initialAutopilotState: AutopilotUiState = AutopilotUiState(),
+        initialTierOverridesState: TierOverridesUiState = TierOverridesUiState(),
         onDismiss: (Handle) -> Unit = {}
     ): Handle {
         val lctx = AppLocalizer.contextFor(context, store.appLanguage)
@@ -1256,6 +1311,128 @@ object SettingsDialog {
         }
 
         root.addView(spacer(context, gap))
+        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_tier_overrides), currentPalette).also { sectionTitleViews.add(it) })
+        root.addView(TextView(context).apply {
+            text = lctx.getString(R.string.settings_tier_overrides_hint)
+            textSize = 11f
+            setTextColor(currentPalette.textSecondary)
+            secondaryTextViews.add(this)
+            setPadding(0, 0, 0, (6 * density).toInt())
+        })
+        val tierOverridesStatusText = TextView(context).apply {
+            textSize = 12f
+            setTextColor(currentPalette.textSecondary)
+            secondaryTextViews.add(this)
+            setPadding(0, 2, 0, 4)
+        }
+        root.addView(tierOverridesStatusText)
+        val tierOverridesErrorText = TextView(context).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor(SemanticColors.errorTextHex(currentIsDark)))
+            visibility = View.GONE
+            setPadding(0, 2, 0, 4)
+        }
+        root.addView(tierOverridesErrorText)
+        val tierOverridesListContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        root.addView(tierOverridesListContainer)
+        val tierOverridesRefreshBtn = modernActionButton(
+            context = context,
+            label = lctx.getString(R.string.settings_tier_overrides_refresh),
+            primary = false,
+            density = density
+        ) { listener.onRefreshTierOverrides() }
+        themedButtons.add(tierOverridesRefreshBtn)
+        root.addView(tierOverridesRefreshBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = (6 * density).toInt() })
+
+        val renderTierOverridesState: (TierOverridesUiState) -> Unit = { toState ->
+            tierOverridesListContainer.removeAllViews()
+            if (!toState.errorMessage.isNullOrBlank()) {
+                tierOverridesErrorText.text = toState.errorMessage
+                tierOverridesErrorText.visibility = View.VISIBLE
+            } else {
+                tierOverridesErrorText.visibility = View.GONE
+            }
+            val resp = toState.response
+            if (resp == null) {
+                tierOverridesStatusText.visibility = View.VISIBLE
+                tierOverridesStatusText.text = if (toState.isLoading) {
+                    lctx.getString(R.string.settings_tier_overrides_loading)
+                } else {
+                    lctx.getString(R.string.settings_tier_overrides_unavailable)
+                }
+            } else {
+                tierOverridesStatusText.visibility = View.GONE
+                val busy = toState.updatingCategory != null || toState.isLoading || store.demoModeEnabled
+                resp.categories.forEach { entry ->
+                    val row = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(0, (4 * density).toInt(), 0, (6 * density).toInt())
+                    }
+                    val defaultNote = lctx.getString(
+                        R.string.settings_tier_overrides_default_prefix,
+                        entry.seededDefault.displayLabel
+                    )
+                    val overriddenSuffix = if (entry.overridden) {
+                        " · " + lctx.getString(R.string.settings_tier_overrides_overridden_badge)
+                    } else {
+                        ""
+                    }
+                    row.addView(TextView(context).apply {
+                        text = "${entry.category}  ($defaultNote$overriddenSuffix)"
+                        textSize = 12.5f
+                        setTextColor(currentPalette.textPrimary)
+                    })
+                    val pickerRow = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(0, (4 * density).toInt(), 0, 0)
+                    }
+                    TierOverrideLevel.values().forEach { lvl ->
+                        val selected = entry.effectiveTier == lvl
+                        val btn = modernActionButton(
+                            context = context,
+                            label = lvl.displayLabel,
+                            primary = selected,
+                            density = density
+                        ) {
+                            if (!selected) {
+                                listener.onUpdateTierOverride(entry.category, lvl, false)
+                            }
+                        }
+                        btn.isEnabled = !busy
+                        btn.alpha = if (!busy) 1.0f else 0.45f
+                        pickerRow.addView(btn, LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { marginEnd = (6 * density).toInt() })
+                    }
+                    if (entry.overridden) {
+                        val resetBtn = modernActionButton(
+                            context = context,
+                            label = lctx.getString(R.string.settings_tier_overrides_reset),
+                            primary = false,
+                            density = density
+                        ) {
+                            listener.onUpdateTierOverride(entry.category, entry.seededDefault, true)
+                        }
+                        resetBtn.isEnabled = !busy
+                        resetBtn.alpha = if (!busy) 1.0f else 0.45f
+                        pickerRow.addView(resetBtn)
+                    }
+                    row.addView(pickerRow)
+                    tierOverridesListContainer.addView(row)
+                }
+            }
+            val refreshEnabled = !store.demoModeEnabled && !toState.isLoading && toState.updatingCategory == null
+            tierOverridesRefreshBtn.isEnabled = refreshEnabled
+            tierOverridesRefreshBtn.alpha = if (refreshEnabled) 1.0f else 0.45f
+        }
+
+        root.addView(spacer(context, gap))
         root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_keystore), currentPalette).also { sectionTitleViews.add(it) })
 
         val diagView = TextView(context).apply {
@@ -1544,14 +1721,17 @@ object SettingsDialog {
         handle = Handle(
             renderProfileState = renderProfileState,
             renderAutopilotState = renderAutopilotState,
+            renderTierOverridesState = renderTierOverridesState,
             applyThemeAction = applyThemeChrome,
             isShowingProvider = { dialog.isShowing },
             dismissAction = { dialog.dismiss() },
             initialState = initialState,
-            initialAutopilotState = initialAutopilotState
+            initialAutopilotState = initialAutopilotState,
+            initialTierOverridesState = initialTierOverridesState
         )
         applyThemeChrome()
         renderAutopilotState(initialAutopilotState)
+        renderTierOverridesState(initialTierOverridesState)
 
         dialog.setOnDismissListener { onDismiss(handle) }
         dialog.show()

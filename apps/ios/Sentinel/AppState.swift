@@ -419,6 +419,10 @@ final class AppState: ObservableObject {
     @Published var autopilotIsLoading: Bool = false
     @Published var autopilotIsUpdating: Bool = false
     @Published var autopilotErrorMessage: String?
+    @Published var tierOverridesResponse: TierOverridesResponse?
+    @Published var tierOverridesIsLoading: Bool = false
+    @Published var tierOverridesUpdatingCategory: String?
+    @Published var tierOverridesErrorMessage: String?
     @Published var identityStatus: IdentityLayerStatus = IdentityLayerStatus(
         deviceLayerTailnetConnected: false,
         deviceLayerEnrolledKey: false,
@@ -557,6 +561,93 @@ final class AppState: ObservableObject {
             autopilotErrorMessage = "切換 Autopilot 失敗：\(error.localizedDescription)"
         }
     }
+
+    func refreshTierOverrides() async {
+        guard !isDemoMode else { return }
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, activeEnrollmentRecord != nil else {
+            tierOverridesErrorMessage = "請先配對 Sentinel endpoint 以管理動作層級覆寫。"
+            return
+        }
+        tierOverridesIsLoading = true
+        tierOverridesErrorMessage = nil
+        defer { tierOverridesIsLoading = false }
+        do {
+            let resp = try await gateClient.getTierOverrides(
+                endpointRaw: trimmed,
+                bearerToken: passkeySession?.sessionToken
+            )
+            tierOverridesResponse = resp
+        } catch {
+            tierOverridesErrorMessage = "無法取得動作層級覆寫：\(error.localizedDescription)"
+        }
+    }
+
+    func updateTierOverride(
+        category: String,
+        targetTier: TierOverrideLevel,
+        resetToDefault: Bool = false
+    ) async {
+        guard !isDemoMode else { return }
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let record = activeEnrollmentRecord, let keyId = record.keyId else {
+            tierOverridesErrorMessage = "請先配對裝置後再修改動作層級覆寫。"
+            return
+        }
+        guard tierOverridesUpdatingCategory == nil else { return }
+        let currentTier = tierOverridesResponse?.categories.first(where: { $0.category == category })?.effectiveTier
+            ?? tierOverridesResponse?.effective[category]
+            ?? targetTier
+        tierOverridesUpdatingCategory = category
+        tierOverridesErrorMessage = nil
+        defer { tierOverridesUpdatingCategory = nil }
+        do {
+            if currentTier.isDowngrade(to: targetTier) {
+                guard let localSigner = signingService as? LocalAuthSigningService else {
+                    throw SigningError.ownerPresenceDenied("Biometric signing service unavailable.")
+                }
+                let auth = try await localSigner.authenticateOwnerPresenceWithVerification(
+                    reason: "確認機主在場以將 \(category) 降級為 \(targetTier.displayLabel)（將通知所有已註冊裝置）"
+                )
+                guard auth.verified else {
+                    throw SigningError.ownerPresenceDenied("調低層級需要生物辨識驗證。")
+                }
+            }
+            let changeId = UUID().uuidString.lowercased()
+            let signedAt = DecisionCanonicalPayload.formatRFC3339UTCSeconds(nowProvider())
+            let targetStr = resetToDefault ? "default" : targetTier.rawValue
+            let preimage = try TierOverrideCanonicalPayload.buildPreimage(
+                rpId: record.rpId,
+                deviceId: record.deviceId,
+                keyId: keyId,
+                changeId: changeId,
+                category: category,
+                target: targetStr,
+                signedAt: signedAt
+            )
+            let sigData = try keyStore.sign(preimage: preimage)
+            let req = UpdateTierOverrideRequest(
+                rpId: record.rpId,
+                deviceId: record.deviceId,
+                keyId: keyId,
+                changeId: changeId,
+                category: category,
+                tier: resetToDefault ? nil : targetTier,
+                resetToDefault: resetToDefault,
+                signedAt: signedAt,
+                signatureDerB64: sigData.base64EncodedString(),
+                passkeyAssertion: nil
+            )
+            let updated = try await gateClient.updateTierOverride(
+                req,
+                endpointRaw: trimmed,
+                bearerToken: passkeySession?.sessionToken
+            )
+            tierOverridesResponse = updated
+        } catch {
+            tierOverridesErrorMessage = "更新層級覆寫失敗：\(error.localizedDescription)"
+        }
+    }
     private(set) var eventSocket: EventFeedSocket?
     private var eventSocketEndpoint: String?
     private let wsTransportFactory: () -> EventFeedTransport
@@ -609,6 +700,10 @@ final class AppState: ObservableObject {
 
     var needsLocalCleanup: Bool {
         !isDemoMode && pendingCleanupKeyId != nil
+    }
+
+    func setPairingStateForTesting(_ next: PairingState) {
+        self.pairingState = next
     }
 
     var activeEnrollmentRecord: PairingRecord? {

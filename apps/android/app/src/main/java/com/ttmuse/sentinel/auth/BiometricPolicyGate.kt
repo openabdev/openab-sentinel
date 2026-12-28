@@ -7,6 +7,7 @@ import androidx.fragment.app.FragmentActivity
 import com.ttmuse.sentinel.model.BiometricPolicy
 import com.ttmuse.sentinel.model.DecisionKind
 import com.ttmuse.sentinel.model.RiskLevel
+import com.ttmuse.sentinel.model.TierOverrideLevel
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
@@ -82,6 +83,32 @@ class BiometricPolicyGate(
         return authenticator.prompt(
             title = "Switch Autopilot to $targetLabel",
             subtitle = "Confirm owner presence (in-memory only; reverts on restart)"
+        )
+    }
+
+    /**
+     * Enforces biometric owner-presence verification before any tier downgrade (`#460`).
+     * - Upgrades and no-ops bypass biometric prompting.
+     * - Downgrades ALWAYS fail closed when biometrics are unavailable or cancelled.
+     */
+    suspend fun authorizeTierChange(
+        category: String,
+        currentTier: TierOverrideLevel,
+        targetTier: TierOverrideLevel
+    ): BiometricGateResult {
+        if (!currentTier.isDowngradeTo(targetTier)) {
+            return BiometricGateResult.Allowed(verified = false, methodLabel = "Tier upgrade bypass")
+        }
+        val (available, reason) = authenticator.isAvailable()
+        if (!available) {
+            return BiometricGateResult.Denied(
+                reason = reason ?: "Biometrics unavailable — tier downgrade blocked (fail-closed).",
+                unavailable = true
+            )
+        }
+        return authenticator.prompt(
+            title = "Confirm Tier Downgrade",
+            subtitle = "Lower $category (${currentTier.displayLabel} -> ${targetTier.displayLabel}); notifies all devices"
         )
     }
 }

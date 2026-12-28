@@ -242,3 +242,9 @@
 /* Wake-up Notifications (generic lock-screen text only, #224) */
 "notif_wakeup_title" = "Sentinel";
 "notif_wakeup_body" = "新的核准請求";
+
+"settings_section_tier_overrides" = "動作層級覆寫 (Action Tier Overrides)";
+"settings_tier_overrides_hint" = "調高層級立即生效；調低層級須通過 Face ID / 生物辨識驗證，並推播通知所有已註冊裝置。";
+"settings_tier_overrides_unavailable" = "請先配對端點以管理動作層級覆寫。";
+"settings_tier_overrides_refresh" = "重新整理覆寫";
+"settings_tier_overrides_reset" = "重設預設";

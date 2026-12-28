@@ -16,6 +16,7 @@ object CanonicalPayloads {
     const val DECISION_DOMAIN = "sentinel-gate-decision-v1"
     const val PAIRING_DOMAIN = "sentinel-gate-pairing-v1"
     const val AUTOPILOT_DOMAIN = "sentinel-gate-autopilot-v1"
+    const val TIER_OVERRIDE_DOMAIN = "sentinel-gate-tier-override-v1"
 
     private val RFC3339_SECONDS: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'").withZone(ZoneOffset.UTC)
@@ -139,6 +140,49 @@ object CanonicalPayloads {
             append(keyId).append('\n')
             append(changeId).append('\n')
             append(mode.wireValue).append('\n')
+            append(signedAt).append('\n')
+        }
+        return text.toByteArray(Charsets.UTF_8)
+    }
+
+    /**
+     * Canonical tier override update preimage matching `crates/sentinel-gate-core/src/crypto.rs`:
+     * ```
+     * sentinel-gate-tier-override-v1\n
+     * {rp_id}\n
+     * {device_id}\n
+     * {key_id}\n
+     * {change_id}\n
+     * {category}\n
+     * {target}\n
+     * {signed_at}\n
+     * ```
+     */
+    fun buildTierOverridePreimage(
+        rpId: String,
+        deviceId: String,
+        keyId: String,
+        changeId: String,
+        category: String,
+        target: String,
+        signedAt: String
+    ): ByteArray {
+        validatePreimageField("rp_id", rpId)
+        validatePreimageField("device_id", deviceId)
+        validatePreimageField("key_id", keyId)
+        validatePreimageField("change_id", changeId)
+        validatePreimageField("category", category)
+        validatePreimageField("target", target)
+        validatePreimageField("signed_at", signedAt)
+
+        val text = buildString {
+            append(TIER_OVERRIDE_DOMAIN).append('\n')
+            append(rpId).append('\n')
+            append(deviceId).append('\n')
+            append(keyId).append('\n')
+            append(changeId).append('\n')
+            append(category).append('\n')
+            append(target).append('\n')
             append(signedAt).append('\n')
         }
         return text.toByteArray(Charsets.UTF_8)

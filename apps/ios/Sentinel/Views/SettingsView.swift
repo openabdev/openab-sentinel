@@ -550,6 +550,7 @@ struct SettingsView: View {
                 Button {
                     Task {
                         await appState.refreshAutopilotStatus()
+                await appState.refreshTierOverrides()
                     }
                 } label: {
                     Label("重新整理狀態", systemImage: "arrow.clockwise")
@@ -569,6 +570,8 @@ struct SettingsView: View {
                     .foregroundStyle(palette.textSecondary)
             }
             .listRowBackground(palette.surfaceBackground)
+
+            tierOverridesSection
 
             Section(L10n.t("settings_section_status_notes", appState.appLanguage)) {
                 Text(L10n.t("settings_notes_real", appState.appLanguage))
@@ -707,4 +710,117 @@ struct SettingsView: View {
             return SentinelSemanticColors.statusErrorText(isDark: isDark)
         }
     }
+
+    @ViewBuilder
+    private var tierOverridesSection: some View {
+        Section(L10n.t("settings_section_tier_overrides", appState.appLanguage)) {
+            Text(L10n.t("settings_tier_overrides_hint", appState.appLanguage))
+                .font(.caption)
+                .foregroundStyle(palette.textSecondary)
+
+            if let resp = appState.tierOverridesResponse {
+                ForEach(resp.categories) { entry in
+                    tierOverrideRow(entry: entry)
+                }
+            } else if appState.tierOverridesIsLoading {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Text(L10n.t("settings_tier_overrides_unavailable", appState.appLanguage))
+                    .font(.caption)
+                    .foregroundStyle(palette.textSecondary)
+            }
+
+            Button {
+                Task {
+                    await appState.refreshTierOverrides()
+                }
+            } label: {
+                Label(L10n.t("settings_tier_overrides_refresh", appState.appLanguage), systemImage: "arrow.clockwise")
+            }
+            .disabled(appState.isDemoMode || appState.tierOverridesIsLoading || appState.tierOverridesUpdatingCategory != nil)
+            .accessibilityIdentifier("tierOverridesRefreshButton")
+
+            if let err = appState.tierOverridesErrorMessage {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(SentinelSemanticColors.statusErrorText(isDark: isDark))
+            }
+        }
+        .listRowBackground(palette.surfaceBackground)
+    }
+
+    @ViewBuilder
+    private func tierOverrideRow(entry: TierOverrideEntry) -> some View {
+        let isBusy = appState.isDemoMode || appState.tierOverridesUpdatingCategory != nil
+        let defaultText = entry.overridden
+            ? "default: \(entry.seededDefault.displayLabel) · overridden"
+            : "default: \(entry.seededDefault.displayLabel)"
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(entry.category)
+                    .font(.subheadline.monospaced().weight(.semibold))
+                Spacer()
+                Text(defaultText)
+                    .font(.caption2)
+                    .foregroundStyle(palette.textSecondary)
+            }
+            HStack(spacing: 8) {
+                ForEach(TierOverrideLevel.allCases) { level in
+                    tierOverrideChip(entry: entry, level: level, isBusy: isBusy)
+                }
+                if entry.overridden {
+                    Spacer()
+                    Button(L10n.t("settings_tier_overrides_reset", appState.appLanguage)) {
+                        Task {
+                            await appState.updateTierOverride(
+                                category: entry.category,
+                                targetTier: entry.seededDefault,
+                                resetToDefault: true
+                            )
+                        }
+                    }
+                    .font(.caption)
+                    .disabled(isBusy)
+                    .accessibilityIdentifier("tierOverride_\(entry.category)_reset")
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func tierOverrideChip(
+        entry: TierOverrideEntry,
+        level: TierOverrideLevel,
+        isBusy: Bool
+    ) -> some View {
+        let isSelected = entry.effectiveTier == level
+        Button {
+            if !isSelected {
+                Task {
+                    await appState.updateTierOverride(
+                        category: entry.category,
+                        targetTier: level,
+                        resetToDefault: false
+                    )
+                }
+            }
+        } label: {
+            Text(level.displayLabel)
+                .font(.caption.weight(isSelected ? .bold : .regular))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(isSelected ? palette.primary : palette.surfaceBackground)
+                .foregroundStyle(isSelected ? Color.white : palette.textPrimary)
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule().stroke(palette.surfaceBorder, lineWidth: isSelected ? 0 : 1)
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(isBusy)
+        .accessibilityIdentifier("tierOverride_\(entry.category)_\(level.rawValue)")
+    }
+
 }

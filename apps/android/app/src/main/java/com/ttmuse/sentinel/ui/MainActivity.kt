@@ -74,6 +74,8 @@ import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
 import com.ttmuse.sentinel.model.SemanticColors
 import com.ttmuse.sentinel.model.SignedAutopilotToggleRequest
+import com.ttmuse.sentinel.model.TierOverrideLevel
+import com.ttmuse.sentinel.model.UpdateTierOverrideRequest
 import com.ttmuse.sentinel.model.SignedDecisionRequest
 import com.ttmuse.sentinel.model.ThemeID
 import com.ttmuse.sentinel.net.EventFeedSocket
@@ -1854,6 +1856,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             initialUnpairingEndpoints = unpairCoordinator.inFlightEndpoints,
             initialUnpairErrors = unpairCoordinator.errorsByEndpoint,
             initialAutopilotState = AutopilotUiState(isLoading = !store.demoModeEnabled && store.getActiveProfile()?.isPaired == true),
+            initialTierOverridesState = TierOverridesUiState(isLoading = !store.demoModeEnabled && store.getActiveProfile()?.isPaired == true),
             onDismiss = { dismissed ->
                 if (settingsDialogHandle === dismissed) {
                     settingsDialogHandle = null
@@ -1862,6 +1865,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         )
         if (!store.demoModeEnabled && store.getActiveProfile()?.isPaired == true) {
             onRefreshAutopilot()
+            onRefreshTierOverrides()
         }
     }
 
@@ -1972,6 +1976,114 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 }
             } finally {
                 autopilotToggleInFlight = false
+            }
+        }
+    }
+
+    override fun onRefreshTierOverrides() {
+        if (store.demoModeEnabled) return
+        val profile = store.getActiveProfile()
+        if (profile == null || !profile.isPaired) {
+            settingsDialogHandle?.updateTierOverridesState(
+                TierOverridesUiState(errorMessage = "Pair an endpoint first to manage action tier overrides.")
+            )
+            return
+        }
+        val prev = settingsDialogHandle?.tierOverridesState ?: TierOverridesUiState()
+        settingsDialogHandle?.updateTierOverridesState(prev.copy(isLoading = true, errorMessage = null))
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { sessionRouter.activeGateClient().getTierOverrides(profile.endpoint) }
+            }
+            result.onSuccess { resp ->
+                settingsDialogHandle?.updateTierOverridesState(
+                    TierOverridesUiState(response = resp, isLoading = false, updatingCategory = null)
+                )
+            }.onFailure { err ->
+                settingsDialogHandle?.updateTierOverridesState(
+                    prev.copy(
+                        isLoading = false,
+                        updatingCategory = null,
+                        errorMessage = "Failed to load tier overrides: ${err.message}"
+                    )
+                )
+            }
+        }
+    }
+
+    override fun onUpdateTierOverride(
+        category: String,
+        targetTier: TierOverrideLevel,
+        resetToDefault: Boolean
+    ) {
+        if (store.demoModeEnabled) return
+        val profile = store.getActiveProfile()
+        if (profile == null || !profile.isPaired || profile.rpId == null || profile.deviceId == null || profile.keyId == null) {
+            settingsDialogHandle?.updateTierOverridesState(
+                TierOverridesUiState(errorMessage = "Pair an endpoint first to update action tier overrides.")
+            )
+            return
+        }
+        val prev = settingsDialogHandle?.tierOverridesState ?: TierOverridesUiState()
+        if (prev.updatingCategory != null) return
+        val currentTier = prev.currentTierFor(category) ?: targetTier
+        settingsDialogHandle?.updateTierOverridesState(
+            prev.copy(updatingCategory = category, errorMessage = null)
+        )
+        scope.launch {
+            if (currentTier.isDowngradeTo(targetTier)) {
+                val auth = biometricGate.authorizeTierChange(category, currentTier, targetTier)
+                if (auth !is BiometricGateResult.Allowed || !auth.verified) {
+                    val msg = when {
+                        auth is BiometricGateResult.Denied -> auth.reason
+                        else -> "Biometric verification required to lower action tier."
+                    }
+                    settingsDialogHandle?.updateTierOverridesState(
+                        prev.copy(updatingCategory = null, errorMessage = msg)
+                    )
+                    return@launch
+                }
+            }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val changeId = UUID.randomUUID().toString().lowercase()
+                    val signedAt = CanonicalPayloads.formatRfc3339UtcSeconds()
+                    val targetStr = if (resetToDefault) "default" else targetTier.wireValue
+                    val preimage = CanonicalPayloads.buildTierOverridePreimage(
+                        rpId = profile.rpId,
+                        deviceId = profile.deviceId,
+                        keyId = profile.keyId,
+                        changeId = changeId,
+                        category = category,
+                        target = targetStr,
+                        signedAt = signedAt
+                    )
+                    val sigB64 = Base64.getEncoder().encodeToString(keyStoreForProfile(profile).sign(preimage))
+                    val req = UpdateTierOverrideRequest(
+                        rpId = profile.rpId,
+                        deviceId = profile.deviceId,
+                        keyId = profile.keyId,
+                        changeId = changeId,
+                        category = category,
+                        tier = if (resetToDefault) null else targetTier,
+                        resetToDefault = resetToDefault,
+                        signedAt = signedAt,
+                        signatureDerB64 = sigB64
+                    )
+                    sessionRouter.activeGateClient().updateTierOverride(profile.endpoint, req)
+                }
+            }
+            result.onSuccess { updated ->
+                settingsDialogHandle?.updateTierOverridesState(
+                    TierOverridesUiState(response = updated, isLoading = false, updatingCategory = null)
+                )
+            }.onFailure { err ->
+                settingsDialogHandle?.updateTierOverridesState(
+                    prev.copy(
+                        updatingCategory = null,
+                        errorMessage = "Tier override update failed: ${err.message}"
+                    )
+                )
             }
         }
     }

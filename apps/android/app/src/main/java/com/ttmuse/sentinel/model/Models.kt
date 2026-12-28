@@ -685,3 +685,148 @@ data class SignedAutopilotToggleRequest(
         .put("signature_der_b64", signatureDerB64)
         .put("owner_presence_verified", ownerPresenceVerified)
 }
+
+
+/**
+ * Layer 2 action tier override level (`openabdev/openab-sentinel#460`).
+ * Strictly ordered: GREEN < ORANGE < RED.
+ */
+enum class TierOverrideLevel(val wireValue: String, val displayLabel: String, val severity: Int) {
+    GREEN("green", "Green", 0),
+    ORANGE("orange", "Orange", 1),
+    RED("red", "Red", 2);
+
+    fun isDowngradeTo(target: TierOverrideLevel): Boolean = target.severity < this.severity
+    fun isUpgradeTo(target: TierOverrideLevel): Boolean = target.severity > this.severity
+
+    companion object {
+        fun fromWire(raw: String): TierOverrideLevel? = when (raw.lowercase()) {
+            "green" -> GREEN
+            "orange" -> ORANGE
+            "red" -> RED
+            else -> null
+        }
+    }
+}
+
+data class TierOverrideEntry(
+    val category: String,
+    val effectiveTier: TierOverrideLevel,
+    val seededDefault: TierOverrideLevel,
+    val overridden: Boolean
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): TierOverrideEntry {
+            val effective = TierOverrideLevel.fromWire(obj.optString("effective_tier", "green"))
+                ?: TierOverrideLevel.RED
+            val seeded = TierOverrideLevel.fromWire(obj.optString("seeded_default", "green"))
+                ?: TierOverrideLevel.RED
+            return TierOverrideEntry(
+                category = obj.getString("category"),
+                effectiveTier = effective,
+                seededDefault = seeded,
+                overridden = obj.optBoolean("overridden", effective != seeded)
+            )
+        }
+    }
+}
+
+data class TierOverridesResponse(
+    val schemaVersion: String,
+    val policyGeneration: Long,
+    val categories: List<TierOverrideEntry>,
+    val effective: Map<String, TierOverrideLevel>,
+    val seededDefaults: Map<String, TierOverrideLevel>,
+    val broadcastPushCount: Int? = null
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): TierOverridesResponse {
+            val catsArr = obj.optJSONArray("categories")
+            val categories = if (catsArr == null) {
+                emptyList()
+            } else {
+                buildList(catsArr.length()) {
+                    for (i in 0 until catsArr.length()) {
+                        catsArr.optJSONObject(i)?.let { add(TierOverrideEntry.fromJson(it)) }
+                    }
+                }
+            }
+            val effective = linkedMapOf<String, TierOverrideLevel>()
+            val effObj = obj.optJSONObject("effective")
+            if (effObj != null) {
+                val keys = effObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    TierOverrideLevel.fromWire(effObj.optString(k, ""))?.let { effective[k] = it }
+                }
+            }
+            val seeded = linkedMapOf<String, TierOverrideLevel>()
+            val seededObj = obj.optJSONObject("seeded_defaults")
+            if (seededObj != null) {
+                val keys = seededObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    TierOverrideLevel.fromWire(seededObj.optString(k, ""))?.let { seeded[k] = it }
+                }
+            }
+            val broadcastCount = if (obj.has("broadcast_push_count") && !obj.isNull("broadcast_push_count")) {
+                obj.optInt("broadcast_push_count")
+            } else {
+                null
+            }
+            return TierOverridesResponse(
+                schemaVersion = obj.optString("schema_version", "tier_overrides_v1"),
+                policyGeneration = obj.optLong("policy_generation", 0L),
+                categories = categories,
+                effective = effective,
+                seededDefaults = seeded,
+                broadcastPushCount = broadcastCount
+            )
+        }
+    }
+}
+
+data class TierOverridePasskeyAssertion(
+    val challenge: String,
+    val credentialId: String,
+    val clientDataJsonB64: String,
+    val authenticatorDataB64: String,
+    val signatureB64: String
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("challenge", challenge)
+        .put("credential_id", credentialId)
+        .put("client_data_json_b64", clientDataJsonB64)
+        .put("authenticator_data_b64", authenticatorDataB64)
+        .put("signature_b64", signatureB64)
+}
+
+data class UpdateTierOverrideRequest(
+    val rpId: String,
+    val deviceId: String,
+    val keyId: String,
+    val changeId: String,
+    val category: String,
+    val tier: TierOverrideLevel? = null,
+    val resetToDefault: Boolean = false,
+    val signedAt: String,
+    val signatureDerB64: String,
+    val passkeyAssertion: TierOverridePasskeyAssertion? = null
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("rp_id", rpId)
+        put("device_id", deviceId)
+        put("key_id", keyId)
+        put("change_id", changeId)
+        put("category", category)
+        if (tier != null) {
+            put("tier", tier.wireValue)
+        }
+        put("reset_to_default", resetToDefault)
+        put("signed_at", signedAt)
+        put("signature_der_b64", signatureDerB64)
+        if (passkeyAssertion != null) {
+            put("passkey_assertion", passkeyAssertion.toJson())
+        }
+    }
+}
