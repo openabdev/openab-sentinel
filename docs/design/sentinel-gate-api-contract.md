@@ -168,7 +168,7 @@ Response (`200 OK`):
 
 Rules:
 - `decision` is strictly `"approve"` or `"deny"`.
-- **`owner_presence_verified` semantics:** in v1 this field is **NOT** part of the signed canonical preimage. It is an **unauthenticated client claim** echoed in the response and audit log for informational parity only — Sentinel **MUST NOT** treat `owner_presence_verified: true` as cryptographic proof of biometric/Passkey presence. Verifiable owner presence requires a WebAuthn/Passkey assertion extension in a future versioned contract.
+- **`owner_presence_verified` semantics:** in v1 this field is **NOT** part of the signed canonical preimage. It is an **unauthenticated client claim** echoed in the `POST /api/v1/decisions` response (and logged on the `ap-proxy` operational decision log line, though **not** stored as a field on `AuditRecord`) for informational parity only — Sentinel **MUST NOT** treat `owner_presence_verified: true` as cryptographic proof of biometric/Passkey presence. Verifiable owner presence requires a WebAuthn/Passkey assertion extension in a future versioned contract.
 - `deny` decisions are accepted with `owner_presence_verified: false` at the protocol level.
 - Exact replay of an already-accepted `decision_id` (all fields identical: `rp_id`, `device_id`, `key_id`, `event_id`, `decision`, `signed_at`, `signature_der_b64`, `owner_presence_verified`, `simulated`) returns `200 OK` with `idempotent_replay: true`.
 - Reusing a `decision_id` with **any** differing field returns `409 replay_conflict`.
@@ -271,8 +271,11 @@ Phase 2-1 implements `GateStore` strictly **in memory**. Callers and operators m
 
 - **Restart behavior (data lost on restart):** all enrolled devices, APNs tokens, pending pairing challenges, published events, monotonic cursors (reset to `1`), accepted decision/replay records, active WebSocket presence, and audit records are lost when the process restarts.
 - **Bounded memory caps (FIFO eviction):**
-  - `MAX_EVENTS = 10_000`: when exceeded, oldest events are evicted FIFO. Clients using a cursor older than the oldest retained event receive only remaining newer events.
-  - `MAX_DECISIONS = 10_000`: when exceeded, oldest decision replay records are evicted FIFO. (In production, durable storage must back replay protection before pilot enablement.)
+  - `MAX_EVENTS = 10_000`: when exceeded, the oldest non-`Pending` events are evicted FIFO (`Pending` events are not evicted while any non-`Pending` event exists). `MAX_EVENTS` governs in-memory event retention only.
+    - **Post-eviction behavior:** once an event is evicted from memory (including if an alternate retention policy evicts a pending event), `GET /api/v1/events/{event_id}` and `POST /api/v1/decisions` for that `event_id` return `404 event_not_found`.
+    - **Cursor truncation vs. `x-sentinel-oldest-retained-seq` scope:** clients polling `GET /api/v1/events?since=<cursor>` with a cursor older than the oldest retained in-memory event receive only remaining newer events; to preserve the frozen v1 JSON array response schema, the body does not carry a `truncated` boolean. The `x-sentinel-oldest-retained-seq` response header (returned alongside `x-sentinel-sync-epoch`, `x-sentinel-sync-seq`, and `x-sentinel-latest-cursor`) tracks the oldest sequence retained in the SQLite `sync_events` sync log and advances **only** on SQLite sync-log retention pruning — it does **not** advance on in-memory `MAX_EVENTS` eviction. Consequently, checking `since + 1 < oldest_retained_seq` detects SQLite sync-log pruning (triggering a full snapshot resync), but does not detect a pure in-memory `MAX_EVENTS` eviction.
+  - `MAX_DECISIONS = 10_000`: when exceeded, oldest decision replay records are evicted FIFO.
+    - **Post-eviction replay behavior:** replaying a previously accepted `decision_id` after its replay record has been evicted returns `409 already_resolved` (if the target event is still retained in a resolved state) or `404 event_not_found` (if the target event was also evicted), rather than `200 OK` with `idempotent_replay: true`. (In production, durable storage must back replay protection before pilot enablement.)
   - `MAX_AUDIT_RECORDS = 10_000`: oldest audit entries are evicted FIFO.
   - `MAX_PENDING_CHALLENGES = 1_024`: expired challenges are pruned on insert; if still full, oldest challenge is evicted FIFO.
   - `BROADCAST_CAPACITY = 256`: slow WS consumers receive a `resync` frame and close (`1013`) to reconnect with `?since=<last_cursor>`.
@@ -280,7 +283,7 @@ Phase 2-1 implements `GateStore` strictly **in memory**. Callers and operators m
 
 ## 7. Audit Logging
 
-Pairing enrollments, challenge rejections, APNs updates, revocations, decision acceptances, and verification/policy failures emit structured `AuditRecord` entries capturing timestamp, event kind, `device_id`, `tailnet_identity`, `event_id`, `decision_id`, outcome, and reason. Raw secret payloads and private keys are never logged.
+Pairing enrollments, challenge rejections, APNs updates, revocations, decision acceptances, and verification/policy failures emit structured `AuditRecord` entries capturing timestamp, event kind, `device_id`, `tailnet_identity`, `event_id`, `decision_id`, outcome, and reason (`AuditRecord` intentionally omits the unauthenticated v1 `owner_presence_verified` client claim, which is echoed in the decision response and `ap-proxy` operational decision logs). Raw secret payloads and private keys are never logged.
 
 ## 8. Security Boundaries
 
