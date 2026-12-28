@@ -287,7 +287,7 @@ final class DecisionDeliveryTests: XCTestCase {
         XCTAssertEqual(state.cardRenderRevision, 1)
     }
 
-    func testHttp409And404KeepCardPendingWithHonestLocalizedMessages() async throws {
+    func testHttp409NonAlreadyResolvedKeepsCardPendingAnd404EventNotFoundAutoDiscards() async throws {
         let gateClient = RecordingGateClient()
         let state = makeState(gateClient: gateClient)
         state.appLanguage = .en
@@ -306,9 +306,10 @@ final class DecisionDeliveryTests: XCTestCase {
             throw PairingError.httpError(statusCode: 404, code: "event_not_found", message: "missing")
         }
         await state.signDecision(request: SignDecisionRequest(eventId: event.id, decision: .deny))
-        XCTAssertEqual(state.events.map(\.id), [event.id])
+        XCTAssertTrue(state.events.isEmpty)
         XCTAssertTrue(state.decisionHistory.isEmpty)
-        XCTAssertTrue(state.statusBanner?.contains("404") == true)
+        XCTAssertNil(state.statusBanner)
+        XCTAssertFalse(state.statusBannerIsError)
     }
 
     func testHttp410RetiresCardToExpiredWithoutRecordingDecision() async throws {
@@ -658,6 +659,7 @@ final class DecisionDeliveryTests: XCTestCase {
         let state = makeState(gateClient: gateClient)
         state.appLanguage = .en
         state.endpoint = "" // Simulated events must work even with no configured endpoint.
+        state.events = []
         state.simulateIncomingGateEvent()
         let simEvent = try XCTUnwrap(state.events.first)
         XCTAssertTrue(simEvent.isLocalSimulated)
