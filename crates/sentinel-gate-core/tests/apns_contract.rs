@@ -465,7 +465,7 @@ async fn mock_apns_200_jwt_headers_and_wakeup_only_payload() {
 
     let now = OffsetDateTime::now_utc();
     let (_pub, outcomes) = dispatcher
-        .publish_and_notify(sample_event("evt_secret_123", now), now)
+        .publish_and_notify(sample_event("evt_123", now), now)
         .await
         .unwrap();
 
@@ -504,7 +504,7 @@ async fn mock_apns_200_jwt_headers_and_wakeup_only_payload() {
             .unwrap()
             .to_str()
             .unwrap(),
-        "evt_secret_123"
+        "evt_123"
     );
 
     // Verify ES256 JWT header, claims, and signature
@@ -523,9 +523,12 @@ async fn mock_apns_200_jwt_headers_and_wakeup_only_payload() {
         .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig)
         .expect("JWT signature valid");
 
-    // Verify strictly wakeup-only payload with zero sensitive fields
+    // Verify strictly wakeup-only payload with event_id and zero sensitive fields
     let payload: Value = serde_json::from_slice(&req.body).unwrap();
-    assert_eq!(payload, json!({ "aps": { "content-available": 1 } }));
+    assert_eq!(
+        payload,
+        json!({ "aps": { "content-available": 1 }, "event_id": "evt_123" })
+    );
     let raw_body = String::from_utf8(req.body.clone()).unwrap();
     assert!(!raw_body.contains("secret"));
     assert!(!raw_body.contains("Merge"));
@@ -537,6 +540,45 @@ async fn mock_apns_200_jwt_headers_and_wakeup_only_payload() {
         let serialized = serde_json::to_string(&entry).unwrap();
         assert!(!serialized.contains(TOKEN_A));
     }
+}
+
+#[tokio::test]
+async fn tokenless_device_emits_skipped_no_token_apns_audit_record() {
+    let (pem, _) = generate_test_apns_p8();
+    let mock = MockApnsState::new(vec![]);
+    let endpoint = spawn_mock_apns(mock.clone()).await;
+
+    let store = make_store();
+    let key = TestDeviceKey::generate();
+    // Enrolled without an APNs token
+    enroll_alice(&store, &key, None);
+
+    let cfg = ApnsConfig::new(
+        "TESTKEYID1",
+        "TESTTEAM01",
+        "com.ttmuse.sentinel",
+        pem,
+        ApnsEnvironment::Production,
+    )
+    .with_endpoint_override(endpoint)
+    .with_retry_policy(1, Duration::from_millis(1));
+    let dispatcher = ApnsDispatcher::new(store.clone(), Some(cfg)).unwrap();
+
+    let now = OffsetDateTime::now_utc();
+    let (_pub, outcomes) = dispatcher
+        .publish_and_notify(sample_event("evt_no_tok", now), now)
+        .await
+        .unwrap();
+
+    assert!(outcomes.is_empty());
+    assert!(mock.captured().is_empty());
+    assert!(store.audit_log().iter().any(|r| {
+        r.kind == "apns_push"
+            && r.device_id.as_deref() == Some(DEVICE_ID)
+            && r.event_id.as_deref() == Some("evt_no_tok")
+            && r.outcome == "skipped_no_token"
+            && r.reason.as_deref() == Some("missing_apns_token")
+    }));
 }
 
 #[tokio::test]

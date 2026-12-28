@@ -351,6 +351,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     override fun onStart() {
         super.onStart()
         isForeground = true
+        ApprovalNotifier.ensurePersistentDedup(this)
+        ApprovalNotifier.dedupTracker.claimDisplayed(
+            currentEvents().filter { it.status == EventStatus.PENDING }.map { it.id }
+        )
         AppVisibility.enterForeground(
             owner = this,
             onWakeup = { runOnUiThread { requestGentleRefresh() } },
@@ -1566,7 +1570,18 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     }
                     ApprovalNotifier.reconcileActiveNotifications(this, reconciledPendingIds)
                     initialCatchUpFailed = false
-                    newCardTracker.seedFromSnapshot(message.pending)
+                    if (AppVisibility.isInForeground) {
+                        newCardTracker.seedFromSnapshot(message.pending)
+                        ApprovalNotifier.ensurePersistentDedup(this)
+                        ApprovalNotifier.dedupTracker.claimDisplayed(
+                            liveFeedState.currentEvents
+                                .filter { it.status == EventStatus.PENDING }
+                                .map { it.id }
+                        )
+                    } else {
+                        val newPending = newCardTracker.reconcileWakeupSnapshot(message.pending)
+                        handleNewlyArrivedLiveEvents(newPending)
+                    }
                     pushStateToWebView()
                     ensureExpiryTicker()
                     tryOpenPendingNotificationEvent()
@@ -1622,7 +1637,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
     private fun handleNewlyArrivedLiveEvents(newPending: List<GateEvent>) {
         if (newPending.isEmpty()) return
+        ApprovalNotifier.ensurePersistentDedup(this)
         if (AppVisibility.isInForeground) {
+            ApprovalNotifier.dedupTracker.claimDisplayed(
+                newPending.filter { it.status == EventStatus.PENDING }.map { it.id }
+            )
             NewCardHaptics.pulseNewCard(this)
         } else {
             val toNotify = BackgroundWsNotificationPolicy.selectEventsToNotify(
@@ -1630,12 +1649,14 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 isForeground = false
             )
             toNotify.forEach { item ->
-                ApprovalNotifier.showWakeupNotification(
+                val posted = ApprovalNotifier.showWakeupNotification(
                     context = this,
                     eventId = item.eventId,
-                    timeoutAfterMs = item.timeoutAfterMs,
-                    alreadyClaimed = true
+                    timeoutAfterMs = item.timeoutAfterMs
                 )
+                if (!posted) {
+                    Log.w("SentinelNotify", "Background WS local notification was not posted")
+                }
             }
         }
     }
@@ -1688,13 +1709,17 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             }
             ApprovalNotifier.reconcileActiveNotifications(this, reconciledPendingIds)
             initialCatchUpFailed = false
-            if (isWakeupResync) {
+            if (isWakeupResync || !AppVisibility.isInForeground) {
                 val newPending = newCardTracker.reconcileWakeupSnapshot(snapshot)
-                if (newPending.isNotEmpty() && AppVisibility.isInForeground) {
-                    NewCardHaptics.pulseNewCard(this)
-                }
+                handleNewlyArrivedLiveEvents(newPending)
             } else {
                 newCardTracker.seedFromSnapshot(snapshot)
+                ApprovalNotifier.ensurePersistentDedup(this)
+                ApprovalNotifier.dedupTracker.claimDisplayed(
+                    liveFeedState.currentEvents
+                        .filter { it.status == EventStatus.PENDING }
+                        .map { it.id }
+                )
             }
             pushStateToWebView()
             ensureExpiryTicker()

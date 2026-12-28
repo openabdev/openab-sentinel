@@ -2601,7 +2601,10 @@ mod tests {
         assert_eq!(req.topic.as_deref(), Some("dev.openab.sentinel"));
 
         let payload: Value = serde_json::from_str(&req.body).unwrap();
-        assert_eq!(payload, json!({"aps": {"content-available": 1}}));
+        assert_eq!(
+            payload,
+            json!({"aps": {"content-available": 1}, "event_id": "evt_happy_159"})
+        );
         assert!(!req.body.contains("SENSITIVE_APPROVAL_TITLE_DO_NOT_PUSH"));
         assert!(!req.body.contains("secret"));
         assert!(!req.body.contains("api.github.com"));

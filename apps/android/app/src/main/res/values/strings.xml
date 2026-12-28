@@ -43,6 +43,10 @@
     <string name="settings_label_pairing_status">Pairing Status</string>
     <string name="settings_label_device_id">Device ID</string>
     <string name="settings_label_rp_id">RP ID</string>
+    <string name="settings_label_push_status">Push (FCM)</string>
+    <string name="settings_push_active">Active (registered)</string>
+    <string name="settings_push_pending">Configured (sync pending)</string>
+    <string name="settings_push_missing_config">Disabled — missing Firebase config</string>
     <string name="settings_label_version">Version</string>
     <string name="settings_status_paired">Paired</string>
     <string name="settings_status_unpaired">Unpaired</string>

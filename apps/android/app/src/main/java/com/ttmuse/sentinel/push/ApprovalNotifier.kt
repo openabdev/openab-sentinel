@@ -13,11 +13,13 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import android.content.SharedPreferences
 import com.ttmuse.sentinel.R
 import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.parseRfc3339EpochMs
 import com.ttmuse.sentinel.ui.MainActivity
+import org.json.JSONObject
 
 data class NotificationContent(
     val title: String,
@@ -25,41 +27,230 @@ data class NotificationContent(
 )
 
 /**
- * Bounded, thread-safe per-`event_id` notification deduplication tracker shared between
- * background WebSocket local notifications and FCM wake-up notifications (#464).
+ * Persistence backing for [NotificationDedupTracker] so notification claims survive
+ * process death / Doze kills (#465).
  */
-class NotificationDedupTracker(
-    private val maxEntries: Int = 512
-) {
-    private val claimedEventIds = LinkedHashSet<String>()
+interface NotificationDedupStore {
+    fun load(): Map<String, Long>
+    fun save(entries: Map<String, Long>)
+    fun clear()
+}
 
-    /**
-     * Atomically claims notification rights for [eventId].
-     * - Null/blank IDs cannot be deduplicated and always return `true`.
-     * - Non-blank trimmed IDs return `true` on the first claim and `false` on duplicates.
-     */
+class InMemoryNotificationDedupStore : NotificationDedupStore {
+    private var snapshot: Map<String, Long> = emptyMap()
+
     @Synchronized
-    fun tryClaim(eventId: String?): Boolean {
-        val trimmed = eventId?.trim().orEmpty()
-        if (trimmed.isEmpty()) return true
-        if (!claimedEventIds.add(trimmed)) return false
-        while (claimedEventIds.size > maxEntries) {
-            val oldest = claimedEventIds.iterator().next()
-            claimedEventIds.remove(oldest)
-        }
-        return true
+    override fun load(): Map<String, Long> = LinkedHashMap(snapshot)
+
+    @Synchronized
+    override fun save(entries: Map<String, Long>) {
+        snapshot = LinkedHashMap(entries)
     }
 
     @Synchronized
-    fun hasClaimed(eventId: String?): Boolean {
-        val trimmed = eventId?.trim().orEmpty()
-        if (trimmed.isEmpty()) return false
-        return trimmed in claimedEventIds
+    override fun clear() {
+        snapshot = emptyMap()
+    }
+}
+
+class SharedPreferencesNotificationDedupStore(
+    private val prefs: SharedPreferences
+) : NotificationDedupStore {
+    constructor(context: Context) : this(
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    )
+
+    override fun load(): Map<String, Long> {
+        val raw = prefs.getString(KEY_CLAIMS, null) ?: return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val result = LinkedHashMap<String, Long>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optLong(k, Long.MIN_VALUE)
+                if (k.isNotBlank() && v != Long.MIN_VALUE) {
+                    result[k] = v
+                }
+            }
+            result
+        }.getOrDefault(emptyMap())
+    }
+
+    override fun save(entries: Map<String, Long>) {
+        val obj = JSONObject()
+        for ((k, v) in entries) {
+            obj.put(k, v)
+        }
+        prefs.edit().putString(KEY_CLAIMS, obj.toString()).apply()
+    }
+
+    override fun clear() {
+        prefs.edit().remove(KEY_CLAIMS).apply()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "sentinel_notification_dedup"
+        private const val KEY_CLAIMS = "claimed_event_ids_v1"
+    }
+}
+
+/**
+ * Bounded, TTL-expiring, thread-safe, optionally persisted per-`event_id` notification
+ * deduplication tracker shared between background WebSocket local notifications, foreground
+ * card display, and FCM wake-up notifications (#464, #465).
+ */
+class NotificationDedupTracker(
+    private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
+    private val ttlMs: Long = DEFAULT_TTL_MS,
+    store: NotificationDedupStore? = null,
+    nowEpochMs: Long = System.currentTimeMillis()
+) {
+    private val claimedEventIds = LinkedHashMap<String, Long>()
+    private var backingStore: NotificationDedupStore? = store
+
+    init {
+        if (store != null) {
+            loadFromStoreLocked(store, nowEpochMs)
+        }
+    }
+
+    @Synchronized
+    fun attachStore(store: NotificationDedupStore, nowEpochMs: Long = System.currentTimeMillis()) {
+        if (backingStore != null) return
+        backingStore = store
+        loadFromStoreLocked(store, nowEpochMs)
+    }
+
+    private fun loadFromStoreLocked(store: NotificationDedupStore, nowEpochMs: Long) {
+        val persisted = store.load()
+        if (persisted.isNotEmpty()) {
+            val merged = LinkedHashMap<String, Long>()
+            merged.putAll(persisted)
+            merged.putAll(claimedEventIds)
+            claimedEventIds.clear()
+            claimedEventIds.putAll(merged)
+        }
+        pruneLocked(nowEpochMs)
+        persistLocked()
+    }
+
+    private fun pruneLocked(nowEpochMs: Long) {
+        if (ttlMs > 0L) {
+            val iter = claimedEventIds.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                if (nowEpochMs - entry.value >= ttlMs) {
+                    iter.remove()
+                }
+            }
+        }
+        while (claimedEventIds.size > maxEntries) {
+            val oldest = claimedEventIds.keys.iterator().next()
+            claimedEventIds.remove(oldest)
+        }
+    }
+
+    private fun persistLocked() {
+        backingStore?.save(LinkedHashMap(claimedEventIds))
+    }
+
+    /**
+     * Atomically claims notification rights for [eventId] (or deterministic [fallbackKey] when
+     * [eventId] is blank/missing).
+     *
+     * Policy (#465):
+     * - Blank/missing [eventId] with no [fallbackKey] fails closed (`false`) so blank IDs
+     *   cannot silently bypass deduplication.
+     * - Non-blank keys return `true` on the first active claim and `false` on duplicates
+     *   until the entry expires ([ttlMs]) or is released via [releaseClaim].
+     */
+    @Synchronized
+    fun tryClaim(
+        eventId: String?,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        fallbackKey: String? = null
+    ): Boolean {
+        val key = resolveDedupKey(eventId, fallbackKey) ?: return false
+        pruneLocked(nowEpochMs)
+        if (claimedEventIds.containsKey(key)) return false
+        claimedEventIds[key] = nowEpochMs
+        pruneLocked(nowEpochMs)
+        persistLocked()
+        return true
+    }
+
+    /**
+     * Releases a previously reserved claim (e.g. when permission is missing or `notify()` throws)
+     * so a retry or alternate delivery channel can still notify the user (#465 B1).
+     */
+    @Synchronized
+    fun releaseClaim(eventId: String?, fallbackKey: String? = null) {
+        val key = resolveDedupKey(eventId, fallbackKey) ?: return
+        if (claimedEventIds.remove(key) != null) {
+            persistLocked()
+        }
+    }
+
+    /**
+     * Records cards already rendered/displayed in the foreground UI so a subsequent background
+     * FCM wake-up for the same event does not fire a duplicate notification (#465 B3).
+     */
+    @Synchronized
+    fun claimDisplayed(
+        eventIds: Collection<String>,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ) {
+        if (eventIds.isEmpty()) return
+        pruneLocked(nowEpochMs)
+        var changed = false
+        for (raw in eventIds) {
+            val key = resolveDedupKey(raw, null) ?: continue
+            if (!claimedEventIds.containsKey(key)) {
+                claimedEventIds[key] = nowEpochMs
+                changed = true
+            }
+        }
+        if (changed) {
+            pruneLocked(nowEpochMs)
+            persistLocked()
+        }
+    }
+
+    @Synchronized
+    fun hasClaimed(
+        eventId: String?,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        fallbackKey: String? = null
+    ): Boolean {
+        val key = resolveDedupKey(eventId, fallbackKey) ?: return false
+        pruneLocked(nowEpochMs)
+        return claimedEventIds.containsKey(key)
+    }
+
+    @Synchronized
+    fun size(nowEpochMs: Long = System.currentTimeMillis()): Int {
+        pruneLocked(nowEpochMs)
+        return claimedEventIds.size
     }
 
     @Synchronized
     fun clear() {
         claimedEventIds.clear()
+        backingStore?.clear()
+    }
+
+    companion object {
+        const val DEFAULT_MAX_ENTRIES = 512
+        const val DEFAULT_TTL_MS = 24L * 60L * 60L * 1000L
+
+        fun resolveDedupKey(eventId: String?, fallbackKey: String? = null): String? {
+            val trimmedId = eventId?.trim().orEmpty()
+            if (trimmedId.isNotEmpty()) return trimmedId
+            val trimmedFallback = fallbackKey?.trim().orEmpty()
+            if (trimmedFallback.isNotEmpty()) return "fallback:$trimmedFallback"
+            return null
+        }
     }
 }
 
@@ -70,7 +261,10 @@ data class PendingLocalNotification(
 
 /**
  * Pure policy deciding which newly arrived WebSocket pending events should raise a local
- * notification while Sentinel is backgrounded (#464).
+ * notification while Sentinel is backgrounded (#464, #465).
+ *
+ * Does NOT consume dedup claims — claims are committed only when notification posting succeeds
+ * via [ApprovalNotifier.postWithDedup] / [ApprovalNotifier.showWakeupNotification] (#465 B1).
  */
 object BackgroundWsNotificationPolicy {
     fun selectEventsToNotify(
@@ -81,15 +275,18 @@ object BackgroundWsNotificationPolicy {
     ): List<PendingLocalNotification> {
         if (isForeground || newPending.isEmpty()) return emptyList()
         val selected = mutableListOf<PendingLocalNotification>()
+        val batchSeen = HashSet<String>()
         for (evt in newPending) {
             if (evt.status != EventStatus.PENDING) continue
+            val trimmedId = evt.id.trim()
+            if (trimmedId.isEmpty() || !batchSeen.add(trimmedId)) continue
             when (val expiryDecision = ApprovalNotifier.resolveWakeupExpiry(evt.expiry, nowEpochMs)) {
                 is WakeupExpiryDecision.Drop -> continue
                 is WakeupExpiryDecision.Post -> {
-                    if (dedupTracker.tryClaim(evt.id)) {
+                    if (!dedupTracker.hasClaimed(trimmedId, nowEpochMs)) {
                         selected.add(
                             PendingLocalNotification(
-                                eventId = evt.id,
+                                eventId = trimmedId,
                                 timeoutAfterMs = expiryDecision.timeoutAfterMs
                             )
                         )
@@ -282,66 +479,103 @@ object ApprovalNotifier {
         }
     }
 
+    fun ensurePersistentDedup(context: Context) {
+        runCatching {
+            dedupTracker.attachStore(SharedPreferencesNotificationDedupStore(context.applicationContext))
+        }.onFailure {
+            Log.w(TAG, "Failed to attach persistent notification dedup store")
+        }
+    }
+
+    /**
+     * Pure dedup-and-post coordinator (#465 B1):
+     * - Checks [hasPermission] BEFORE claiming so missing permission never consumes a dedup slot.
+     * - Atomically reserves the dedup slot and rolls it back if [postAction] returns `false` or throws.
+     */
+    fun postWithDedup(
+        eventId: String?,
+        dedupTracker: NotificationDedupTracker = this.dedupTracker,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        fallbackKey: String? = null,
+        hasPermission: () -> Boolean,
+        onPostFailure: (Throwable) -> Unit = {},
+        postAction: () -> Boolean
+    ): Boolean {
+        if (!hasPermission()) return false
+        if (!dedupTracker.tryClaim(eventId, nowEpochMs, fallbackKey)) return false
+        val result = runCatching { postAction() }
+        val posted = result.getOrElse { err ->
+            onPostFailure(err)
+            false
+        }
+        if (!posted) {
+            dedupTracker.releaseClaim(eventId, fallbackKey)
+        }
+        return posted
+    }
+
     fun showWakeupNotification(
         context: Context,
         eventId: String? = null,
         timeoutAfterMs: Long? = null,
-        alreadyClaimed: Boolean = false
+        fallbackKey: String? = null
     ): Boolean {
+        ensurePersistentDedup(context)
         ensureChannel(context)
-        if (!hasNotificationPermission(context)) return false
-        if (!alreadyClaimed && !dedupTracker.tryClaim(eventId)) return false
-
-        val content = buildGenericContent()
-        val tag = notificationTagForEvent(eventId)
-        val requestCode = pendingIntentRequestCodeForEvent(eventId)
-        val intent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            val trimmedId = eventId?.trim()
-            if (!trimmedId.isNullOrEmpty()) {
-                putExtra(EXTRA_EVENT_ID, trimmedId)
+        return postWithDedup(
+            eventId = eventId,
+            dedupTracker = dedupTracker,
+            fallbackKey = fallbackKey,
+            hasPermission = { hasNotificationPermission(context) },
+            onPostFailure = { Log.w(TAG, "Failed to post wake-up notification") }
+        ) {
+            val content = buildGenericContent()
+            val tag = notificationTagForEvent(eventId)
+            val requestCode = pendingIntentRequestCodeForEvent(eventId)
+            val intent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                val trimmedId = eventId?.trim()
+                if (!trimmedId.isNullOrEmpty()) {
+                    putExtra(EXTRA_EVENT_ID, trimmedId)
+                }
             }
-        }
-        val pendingIntent = PendingIntent.getActivity(
-            context,
-            requestCode,
-            intent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
+            val pendingIntent = PendingIntent.getActivity(
+                context,
+                requestCode,
+                intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
 
-        val publicVersion = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_sentinel)
-            .setContentTitle(content.title)
-            .setContentText(content.text)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setAutoCancel(true)
-            .build()
+            val publicVersion = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_sentinel)
+                .setContentTitle(content.title)
+                .setContentText(content.text)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setAutoCancel(true)
+                .build()
 
-        val allowVibration = NewCardHaptics.shouldVibrate(context)
-        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_sentinel)
-            .setContentTitle(content.title)
-            .setContentText(content.text)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setPublicVersion(publicVersion)
-            .setOnlyAlertOnce(false)
-            .setAutoCancel(true)
-            .setContentIntent(pendingIntent)
-            .setDefaults(if (allowVibration) NotificationCompat.DEFAULT_ALL else NotificationCompat.DEFAULT_LIGHTS)
+            val allowVibration = NewCardHaptics.shouldVibrate(context)
+            val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_sentinel)
+                .setContentTitle(content.title)
+                .setContentText(content.text)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setPublicVersion(publicVersion)
+                .setOnlyAlertOnce(false)
+                .setAutoCancel(true)
+                .setContentIntent(pendingIntent)
+                .setDefaults(if (allowVibration) NotificationCompat.DEFAULT_ALL else NotificationCompat.DEFAULT_LIGHTS)
 
-        if (timeoutAfterMs != null && timeoutAfterMs > 0L) {
-            builder.setTimeoutAfter(timeoutAfterMs)
-        }
+            if (timeoutAfterMs != null && timeoutAfterMs > 0L) {
+                builder.setTimeoutAfter(timeoutAfterMs)
+            }
 
-        val notification = builder.build()
-        return runCatching {
+            val notification = builder.build()
             NotificationManagerCompat.from(context).notify(tag, NOTIFICATION_ID, notification)
             true
-        }.onFailure {
-            Log.w(TAG, "Failed to post wake-up notification")
-        }.getOrDefault(false)
+        }
     }
 
     /**

@@ -223,7 +223,8 @@ enum WakeupNotificationBuilder {
     }
 
     static func makeContent(
-        language: AppLanguage
+        language: AppLanguage,
+        eventId: String? = nil
     ) -> UNMutableNotificationContent {
         let generic = genericContent(language: language)
         let content = UNMutableNotificationContent()
@@ -232,6 +233,10 @@ enum WakeupNotificationBuilder {
         content.sound = .default
         content.categoryIdentifier = categoryIdentifier
         content.interruptionLevel = .active
+        if let trimmed = eventId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            content.userInfo = ["event_id": trimmed]
+        }
         return content
     }
 

@@ -774,6 +774,7 @@ object SettingsDialog {
         val infoStatusValue = infoValueView(context, monospace = false)
         val infoDeviceIdValue = infoValueView(context, monospace = true)
         val infoRpIdValue = infoValueView(context, monospace = true)
+        val infoPushStatusValue = infoValueView(context, monospace = false)
         val infoPlaceholderInitial = lctx.getString(R.string.settings_value_placeholder)
         val infoVersionValue = infoValueView(context, monospace = true).apply {
             text = formatAppVersion(
@@ -786,6 +787,7 @@ object SettingsDialog {
         infoCard.addView(infoRow(context, density, lctx.getString(R.string.settings_label_pairing_status), infoStatusValue))
         infoCard.addView(infoRow(context, density, lctx.getString(R.string.settings_label_device_id), infoDeviceIdValue))
         infoCard.addView(infoRow(context, density, lctx.getString(R.string.settings_label_rp_id), infoRpIdValue))
+        infoCard.addView(infoRow(context, density, lctx.getString(R.string.settings_label_push_status), infoPushStatusValue))
         infoCard.addView(infoRow(context, density, lctx.getString(R.string.settings_label_version), infoVersionValue))
         root.addView(infoCard)
 
@@ -1287,6 +1289,26 @@ object SettingsDialog {
             )
             infoDeviceIdValue.text = info.deviceId
             infoRpIdValue.text = info.rpId
+            val activeProf = state.currentEndpointProfile
+            val pushStatus = com.ttmuse.sentinel.push.FcmRegistration.pushStatus(
+                firebaseConfigured = com.ttmuse.sentinel.push.FcmRegistration.isFirebaseConfigured(context),
+                endpoint = activeProf?.endpoint,
+                deviceId = activeProf?.deviceId
+            )
+            when (pushStatus) {
+                com.ttmuse.sentinel.push.FcmPushStatus.MISSING_FIREBASE_CONFIG -> {
+                    infoPushStatusValue.text = lctx.getString(R.string.settings_push_missing_config)
+                    infoPushStatusValue.setTextColor(Color.parseColor("#F59E0B"))
+                }
+                com.ttmuse.sentinel.push.FcmPushStatus.CONFIGURED_SYNCED -> {
+                    infoPushStatusValue.text = lctx.getString(R.string.settings_push_active)
+                    infoPushStatusValue.setTextColor(Color.parseColor("#4ADE80"))
+                }
+                com.ttmuse.sentinel.push.FcmPushStatus.CONFIGURED_PENDING -> {
+                    infoPushStatusValue.text = lctx.getString(R.string.settings_push_pending)
+                    infoPushStatusValue.setTextColor(Color.parseColor("#9CA3AF"))
+                }
+            }
 
             profilesContainer.removeAllViews()
             val current = state.currentEndpointProfile

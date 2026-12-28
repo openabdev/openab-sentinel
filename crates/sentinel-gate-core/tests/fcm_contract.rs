@@ -664,13 +664,20 @@ async fn http_patch_and_delete_fcm_routes_and_presence_suppression() {
     assert!(profile_dbg.contains("<redacted>"));
     assert!(!profile_dbg.contains(FCM_TOKEN_A));
 
-    // Always-push policy: FCM is sent regardless of active WS session (clients deduplicate).
-    assert!(store.should_send_fcm(ALICE));
+    // Always-push policy: active devices remain eligible for FCM even when a WS session is active.
+    assert!(!store.is_peer_online(ALICE));
     {
         let _guard = store.ws_connected_device(DEVICE_ID).unwrap();
-        assert!(store.should_send_fcm(ALICE));
+        assert!(store.is_peer_online(ALICE));
+        let published = store
+            .publish_event_atomic(
+                make_event("evt-fcm-always-push-check", OffsetDateTime::now_utc()),
+                OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+        assert_eq!(published.should_send_fcm.get(DEVICE_ID), Some(&true));
     }
-    assert!(store.should_send_fcm(ALICE));
+    assert!(!store.is_peer_online(ALICE));
 
     // DELETE clears token.
     let ok_del = app
@@ -935,4 +942,37 @@ async fn fcm_dispatcher_always_sends_push_even_when_live_ws_session_exists() {
         FcmSendOutcome::Sent { status: 200, .. }
     ));
     assert_eq!(state.fcm_requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn tokenless_device_emits_skipped_no_token_fcm_audit_record() {
+    let (priv_pem, _) = generate_test_rsa_keypair();
+    let (base_url, state) = start_mock_fcm(vec![]).await;
+
+    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let key = TestDeviceKey::generate();
+    let now = OffsetDateTime::now_utc();
+    // Enrolled without an FCM token
+    enroll_device(&store, ALICE, DEVICE_ID, &key, None, now);
+
+    let cfg = FcmConfig::new(TEST_PROJECT_ID, TEST_SA_EMAIL, priv_pem)
+        .with_token_uri(format!("{base_url}/token"))
+        .with_endpoint_override(&base_url)
+        .with_retry_policy(1, Duration::from_millis(1));
+    let dispatcher = FcmDispatcher::new(store.clone(), Some(cfg)).unwrap();
+
+    let (_published, outcomes) = dispatcher
+        .publish_and_notify(make_event("evt_fcm_no_tok", now), now)
+        .await
+        .unwrap();
+
+    assert!(outcomes.is_empty());
+    assert!(state.fcm_requests.lock().unwrap().is_empty());
+    assert!(store.audit_log().iter().any(|r| {
+        r.kind == "fcm_push"
+            && r.device_id.as_deref() == Some(DEVICE_ID)
+            && r.event_id.as_deref() == Some("evt_fcm_no_tok")
+            && r.outcome == "skipped_no_token"
+            && r.reason.as_deref() == Some("missing_fcm_token")
+    }));
 }

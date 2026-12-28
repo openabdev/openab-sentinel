@@ -874,9 +874,11 @@ final class APNsServiceTests: XCTestCase {
         )
         XCTAssertEqual(unseenInForeground, [.banner, .sound])
 
-        // Foreground + missing event_id -> presented ([.banner, .sound])
+        // Foreground + missing/blank event_id -> fails closed ([]) so dedup cannot be bypassed
         let missingId = delegate.foregroundPresentationOptions(for: [:])
-        XCTAssertEqual(missingId, [.banner, .sound])
+        XCTAssertTrue(missingId.isEmpty, "Missing event_id in foreground must fail closed and suppress duplicate banner/sound")
+        let blankId = delegate.foregroundPresentationOptions(for: ["event_id": "   "])
+        XCTAssertTrue(blankId.isEmpty, "Blank event_id in foreground must fail closed")
 
         // Background + event_id already in LiveFeedState -> presented ([.banner, .sound])
         delegate.isAppInForegroundProvider = { false }
@@ -884,5 +886,125 @@ final class APNsServiceTests: XCTestCase {
             for: ["event_id": "evt-fg-dedup-1"]
         )
         XCTAssertEqual(backgrounded, [.banner, .sound])
+
+        // Background + missing event_id -> still presented ([.banner, .sound])
+        let backgroundMissingId = delegate.foregroundPresentationOptions(for: [:])
+        XCTAssertEqual(backgroundMissingId, [.banner, .sound])
+    }
+
+    @MainActor
+    func testProductionApnsPayloadEndToEndDedupAndTapRouting() async {
+        final class SpyWakeupScheduler: WakeupNotificationScheduling {
+            var scheduled: [(identifier: String, content: UNNotificationContent)] = []
+            func schedule(identifier: String, content: UNNotificationContent) {
+                scheduled.append((identifier, content))
+            }
+        }
+
+        let gateClient = SpyGateClient()
+        let incoming = GateEvent(
+            id: "evt-prod-e2e-1",
+            cursor: 42,
+            caller: "openab-agent",
+            target: "prod-repo",
+            action: "github.pull_request.merge",
+            title: "Merge PR #465",
+            reason: "Owner review required",
+            bodyRef: "ref://evt-prod-e2e-1",
+            scan: .init(hits: [:], escalated: false),
+            risk: .red,
+            expiry: Date().addingTimeInterval(600)
+        )
+        gateClient.pendingEventsResult = .success([incoming])
+
+        let service = APNsService(
+            authorizer: StubAuthorizer(granted: true),
+            registrar: await MainActor.run { SpyRegistrar() },
+            tokenClient: SpyAPNsTokenClient(),
+            environment: .production
+        )
+        let scheduler = SpyWakeupScheduler()
+        let state = await MainActor.run {
+            let s = AppState(
+                keyStore: APNsTestKeyStore(),
+                gateClient: gateClient,
+                apnsService: service,
+                userDefaults: userDefaults
+            )
+            s.endpoint = "https://sentinel.example.ts.net"
+            s.wakeupNotificationScheduler = scheduler
+            return s
+        }
+
+        let delegate = SentinelAppDelegate()
+        delegate.apnsService = service
+        delegate.isAppInForegroundProvider = { state.isAppInForeground }
+        delegate.hasLiveFeedEventProvider = { eventId in
+            state.liveFeedState.currentEvents.contains(where: { $0.id == eventId })
+        }
+
+        // 0. Initial foreground seed (empty pending list) before app enters background
+        gateClient.pendingEventsResult = .success([])
+        _ = await state.refreshPendingEvents()
+        XCTAssertEqual(gateClient.fetchCalls.count, 1)
+
+        // Exact production APNs payload shape asserted in Rust `apns_contract.rs`
+        let prodPayload: [AnyHashable: Any] = [
+            "aps": ["content-available": 1],
+            "event_id": "evt-prod-e2e-1"
+        ]
+
+        // 1. Backgrounded: silent push wakes app, fetches pending event, schedules local notification with event_id in userInfo
+        gateClient.pendingEventsResult = .success([incoming])
+        state.handleScenePhaseChanged(.background)
+        let bgExp = expectation(description: "background production silent push")
+        var bgResult: UIBackgroundFetchResult?
+        delegate.application(UIApplication.shared, didReceiveRemoteNotification: prodPayload) { result in
+            bgResult = result
+            bgExp.fulfill()
+        }
+        await fulfillment(of: [bgExp], timeout: 2.0)
+
+        XCTAssertEqual(bgResult, .newData)
+        XCTAssertEqual(gateClient.fetchCalls.count, 2)
+        XCTAssertEqual(scheduler.scheduled.count, 1)
+        let scheduled = scheduler.scheduled[0]
+        XCTAssertEqual(scheduled.identifier, "sentinel_event_evt-prod-e2e-1")
+        XCTAssertEqual(scheduled.content.userInfo["event_id"] as? String, "evt-prod-e2e-1")
+
+        // 2. Foregrounded: presenting that exact scheduled notification suppresses banner/sound ([])
+        state.handleScenePhaseChanged(.active)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let fgOpts = delegate.foregroundPresentationOptions(
+            for: scheduled.content.userInfo,
+            requestIdentifier: scheduled.identifier
+        )
+        XCTAssertTrue(fgOpts.isEmpty, "Real scheduled local notification must be suppressed in foreground once event is in LiveFeedState")
+
+        // 3. Foregrounded: a duplicate silent push with the exact production payload short-circuits without another fetch
+        let fetchesBeforeDuplicate = gateClient.fetchCalls.count
+        let fgExp = expectation(description: "foreground duplicate silent push")
+        var fgResult: UIBackgroundFetchResult?
+        delegate.application(UIApplication.shared, didReceiveRemoteNotification: prodPayload) { result in
+            fgResult = result
+            fgExp.fulfill()
+        }
+        await fulfillment(of: [fgExp], timeout: 2.0)
+        XCTAssertEqual(fgResult, .noData)
+        XCTAssertEqual(gateClient.fetchCalls.count, fetchesBeforeDuplicate, "Duplicate foreground silent push must not trigger redundant fetch")
+        XCTAssertEqual(scheduler.scheduled.count, 1)
+
+        // 4. Tap routing extracts event_id from the real scheduled notification content
+        var tappedEventId: String?
+        service.onOpenEvent = { tappedEventId = $0 }
+        let extractedId = APNsForegroundPresentationPolicy.extractEventId(
+            from: scheduled.content.userInfo,
+            requestIdentifier: scheduled.identifier
+        )
+        XCTAssertEqual(extractedId, "evt-prod-e2e-1")
+        if let extractedId {
+            service.handleNotificationTap(payload: APNsWakePayload(eventId: extractedId, action: "", target: ""))
+        }
+        XCTAssertEqual(tappedEventId, "evt-prod-e2e-1")
     }
 }

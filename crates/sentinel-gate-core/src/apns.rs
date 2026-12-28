@@ -256,10 +256,13 @@ impl ApnsConfig {
     }
 }
 
-/// Wakeup-only silent push payload. Contains zero sensitive approval details.
+/// Wakeup-only silent push payload. Contains only `aps.content-available = 1` and
+/// non-sensitive routing metadata (`event_id`); zero sensitive approval details.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApnsWakeupPayload {
     pub aps: ApsWakeupBody,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub event_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,12 +271,24 @@ pub struct ApsWakeupBody {
     pub content_available: u8,
 }
 
+impl ApnsWakeupPayload {
+    pub fn wakeup(event_id: impl Into<String>) -> Self {
+        Self {
+            aps: ApsWakeupBody {
+                content_available: 1,
+            },
+            event_id: event_id.into(),
+        }
+    }
+}
+
 impl Default for ApnsWakeupPayload {
     fn default() -> Self {
         Self {
             aps: ApsWakeupBody {
                 content_available: 1,
             },
+            event_id: String::new(),
         }
     }
 }
@@ -517,7 +532,7 @@ impl ApnsClient {
 
         let url = format!("{}/3/device/{token}", self.endpoint);
         let collapse_id = truncate_collapse_id(event_id);
-        let body = match serde_json::to_vec(&ApnsWakeupPayload::default()) {
+        let body = match serde_json::to_vec(&ApnsWakeupPayload::wakeup(event_id)) {
             Ok(b) => b,
             Err(_) => {
                 return ApnsSendOutcome::FailedPermanent {
@@ -698,6 +713,18 @@ impl ApnsDispatcher {
                 continue;
             }
             let Some(token) = device.apns_token else {
+                self.store.record_apns_audit(
+                    now,
+                    &device.tailnet_identity,
+                    device_id,
+                    &published.event.id,
+                    "skipped_no_token",
+                    Some("missing_apns_token"),
+                );
+                eprintln!(
+                    "sentinel-gate-core: apns wakeup skipped_no_token event_id={} device_id={device_id} reason=missing_apns_token",
+                    published.event.id
+                );
                 continue;
             };
 

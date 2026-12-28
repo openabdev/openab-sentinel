@@ -2620,16 +2620,6 @@ impl GateStore {
         })
     }
 
-    /// Push delivery policy helper: always `true` (clients deduplicate in foreground).
-    pub fn should_send_apns(&self, _tailnet_identity: &str) -> bool {
-        true
-    }
-
-    /// Push delivery policy helper: always `true` (clients deduplicate in foreground).
-    pub fn should_send_fcm(&self, _tailnet_identity: &str) -> bool {
-        true
-    }
-
     /// Verifies and applies a signed decision. Fail-closed on every error condition.
     ///
     /// `req.owner_presence_verified` is an **unauthenticated client claim** in v1 (not in the

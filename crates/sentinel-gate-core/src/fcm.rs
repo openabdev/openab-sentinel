@@ -997,6 +997,18 @@ impl FcmDispatcher {
                 continue;
             }
             let Some(token) = device.fcm_token else {
+                self.store.record_fcm_audit(
+                    now,
+                    &device.tailnet_identity,
+                    device_id,
+                    &published.event.id,
+                    "skipped_no_token",
+                    Some("missing_fcm_token"),
+                );
+                eprintln!(
+                    "sentinel-gate-core: fcm wakeup skipped_no_token event_id={} device_id={device_id} reason=missing_fcm_token",
+                    published.event.id
+                );
                 continue;
             };
 
