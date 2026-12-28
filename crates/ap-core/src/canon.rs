@@ -406,6 +406,32 @@ pub fn parse_route_path(path: &str) -> Result<(&str, String), Code> {
     Ok((route, tail))
 }
 
+/// Rewrite a GitHub Enterprise Server (GHES) API alias path to the canonical `/github/...` form.
+///
+/// Supported rewrites (matching `gh` when invoked with `GH_HOST=<gate-host>`):
+/// - `/api/v3` or `/api/v3/` -> `/github/`
+/// - `/api/v3/<rest>` -> `/github/<rest>`
+/// - `POST /api/graphql` -> `/github/graphql`
+///
+/// Fails closed (returns `None`) for any ambiguous path (per [`path_ambiguous_passthrough`],
+/// including duplicate slashes, traversal segments, percent-encoded slashes/backslashes/unreserved
+/// bytes, and embedded queries/fragments), for non-`POST` `/api/graphql`, and for any other path.
+pub fn rewrite_ghes_alias(method: &str, path: &str) -> Option<String> {
+    if path_ambiguous_passthrough(path) {
+        return None;
+    }
+    if path == "/api/v3" || path == "/api/v3/" {
+        return Some("/github/".to_string());
+    }
+    if let Some(rest) = path.strip_prefix("/api/v3/") {
+        return Some(format!("/github/{rest}"));
+    }
+    if method == "POST" && path == "/api/graphql" {
+        return Some("/github/graphql".to_string());
+    }
+    None
+}
+
 /// Read the caller key from exactly one value of `name`, in the form `apk_<64 lowercase hex>`.
 ///
 /// Missing, duplicate, non-UTF-8 and malformed values are all `caller_rejected`. The value is
@@ -964,5 +990,75 @@ mod tests {
             redact_path("/x/webhooks/1/S/interactions/2/T/c"),
             "/x/webhooks/1/<redacted>/interactions/2/<redacted>/c"
         );
+    }
+
+    #[test]
+    fn ghes_alias_rewrites_canonical_paths() {
+        assert_eq!(
+            rewrite_ghes_alias("GET", "/api/v3/repos/org/repo/issues"),
+            Some("/github/repos/org/repo/issues".to_string())
+        );
+        assert_eq!(
+            rewrite_ghes_alias("POST", "/api/v3/repos/org/repo/issues/1/comments"),
+            Some("/github/repos/org/repo/issues/1/comments".to_string())
+        );
+        assert_eq!(
+            rewrite_ghes_alias("GET", "/api/v3"),
+            Some("/github/".to_string())
+        );
+        assert_eq!(
+            rewrite_ghes_alias("GET", "/api/v3/"),
+            Some("/github/".to_string())
+        );
+        assert_eq!(
+            rewrite_ghes_alias("POST", "/api/graphql"),
+            Some("/github/graphql".to_string())
+        );
+    }
+
+    #[test]
+    fn ghes_alias_fails_closed_for_non_matches_and_ambiguous_paths() {
+        for (method, path) in [
+            // Non-POST GraphQL
+            ("GET", "/api/graphql"),
+            ("PUT", "/api/graphql"),
+            ("DELETE", "/api/graphql"),
+            ("HEAD", "/api/graphql"),
+            ("OPTIONS", "/api/graphql"),
+            ("post", "/api/graphql"),
+            // Extra segments or wrong prefixes
+            ("POST", "/api/graphql/"),
+            ("POST", "/api/graphql/extra"),
+            ("GET", "/api/v4/projects"),
+            ("GET", "/api/v3foo/bar"),
+            ("GET", "/github/repos/org/repo/issues"),
+            ("GET", "/discord/api/v10/channels/1"),
+            // Duplicate slashes
+            ("GET", "//api/v3/repos/org/repo/issues"),
+            ("GET", "/api/v3//repos/org/repo/issues"),
+            ("GET", "/api/v3/repos/org//repo"),
+            ("POST", "//api/graphql"),
+            // Traversal / dot segments
+            ("GET", "/api/v3/repos/../admin"),
+            ("GET", "/api/v3/repos/%2e%2e/admin"),
+            ("GET", "/api/v3/repos/./x"),
+            // Percent-encoded delimiters and unreserved characters
+            ("GET", "/api/v3/repos/org%2frepo"),
+            ("GET", "/api/v3/repos/org%2Frepo"),
+            ("GET", "/api/v3/repos/org%5crepo"),
+            ("GET", "/api/v3/repos/%6frg/repo"),
+            // Embedded query/fragment/backslash/control
+            ("GET", "/api/v3/repos/org/repo?state=open"),
+            ("POST", "/api/graphql?foo=bar"),
+            ("POST", "/api/graphql#frag"),
+            ("GET", "/api/v3/repos/org/repo\\x"),
+            ("GET", "/api/v3/repos/org/repo\0x"),
+        ] {
+            assert_eq!(
+                rewrite_ghes_alias(method, path),
+                None,
+                "expected None for {method} {path:?}"
+            );
+        }
     }
 }
