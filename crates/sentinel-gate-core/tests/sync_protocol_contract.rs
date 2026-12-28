@@ -1647,3 +1647,283 @@ fn normal_sized_snapshot_is_not_truncated_by_wire_cap() {
         "Looks good to merge once CI is green."
     );
 }
+
+#[test]
+fn post_stage3_oversized_critical_fields_snapshot_fails_closed() {
+    use sentinel_gate_core::{
+        serialize_bounded_sync_message_with_limit, DecodedPayload, PayloadField,
+        SyncSerializeError, SyncSnapshot,
+    };
+
+    let now = OffsetDateTime::now_utc();
+    let expiry = sentinel_gate_core::format_rfc3339(now + Duration::minutes(5));
+    // Decision-critical `raw_action` is ~64 KiB per card and is NEVER truncated.
+    // 10 cards => >640 KiB even after Stage 3 strips all display payloads.
+    let huge_raw_action = "X".repeat(64 * 1024);
+    let pending: Vec<GateEvent> = (0..10)
+        .map(|i| GateEvent {
+            id: format!("evt-crit-{i}"),
+            cursor: (i as u64) + 1,
+            caller: "agent@example.ts.net".to_string(),
+            target: "openabdev/openab-sentinel#457".to_string(),
+            action: "POST /repos/openabdev/openab-sentinel/issues".to_string(),
+            title: format!("Critical card #{i}"),
+            payload_ref: format!("sha256:crit-{i}"),
+            reason: "Adversarial huge raw_action".to_string(),
+            risk: RiskLevel::Red,
+            scan: ScanSummary::default(),
+            expiry: expiry.clone(),
+            status: EventStatus::Pending,
+            resolved_decision: None,
+            resolved_decision_id: None,
+            resolved_at: None,
+            visibility: Some("private".to_string()),
+            raw_action: Some(huge_raw_action.clone()),
+            github_login: Some("chaodu-agent".to_string()),
+            payload: Some(DecodedPayload {
+                kind: "issue_create".to_string(),
+                preview: Some("Preview".to_string()),
+                fields: vec![PayloadField {
+                    label: "Body".to_string(),
+                    value: "detail".to_string(),
+                }],
+                truncated: false,
+            }),
+            autopilot_deadline_at: None,
+        })
+        .collect();
+
+    let snapshot = SyncSnapshot {
+        epoch: "ep-crit-fail-closed".to_string(),
+        snapshot_seq: 10,
+        oldest_retained_seq: 1,
+        reason: SnapshotReason::Initial,
+        pending,
+    };
+
+    // Limit 256 KiB < ~640 KiB of decision-critical fields: MUST return Err(FrameTooLarge)
+    // fail-closed rather than emitting an oversized frame.
+    let limit = 256 * 1024;
+    let err =
+        serialize_bounded_sync_message_with_limit(ServerSyncMessage::Snapshot(snapshot), limit)
+            .expect_err("snapshot exceeding limit after Stage 3 must fail closed");
+
+    match err {
+        SyncSerializeError::FrameTooLarge {
+            actual,
+            limit: got_limit,
+        } => {
+            assert_eq!(got_limit, limit);
+            assert!(
+                actual > limit,
+                "actual ({actual}) must be > limit ({limit})"
+            );
+        }
+        other => panic!("expected SyncSerializeError::FrameTooLarge, got {other:?}"),
+    }
+}
+
+#[test]
+fn stage1_compaction_only_marks_actually_compacted_cards_as_truncated() {
+    use sentinel_gate_core::{
+        serialize_bounded_sync_message_with_limit, DecodedPayload, PayloadField, SyncSnapshot,
+        SNAPSHOT_COMPACTION_TRUNCATION_SUFFIX,
+    };
+
+    let now = OffsetDateTime::now_utc();
+    let expiry = sentinel_gate_core::format_rfc3339(now + Duration::minutes(5));
+    let make_card = |id: &str, cursor: u64, fields: Vec<PayloadField>| GateEvent {
+        id: id.to_string(),
+        cursor,
+        caller: "agent@example.ts.net".to_string(),
+        target: "openabdev/openab-sentinel#457".to_string(),
+        action: "POST /repos/openabdev/openab-sentinel/issues".to_string(),
+        title: format!("Card {id}"),
+        payload_ref: format!("sha256:{id}"),
+        reason: "Stage 1 selective truncation test".to_string(),
+        risk: RiskLevel::None,
+        scan: ScanSummary::default(),
+        expiry: expiry.clone(),
+        status: EventStatus::Pending,
+        resolved_decision: None,
+        resolved_decision_id: None,
+        resolved_at: None,
+        visibility: Some("private".to_string()),
+        raw_action: None,
+        github_login: None,
+        payload: Some(DecodedPayload {
+            kind: "comment".to_string(),
+            preview: Some("Short preview".to_string()),
+            fields,
+            truncated: false,
+        }),
+        autopilot_deadline_at: None,
+    };
+
+    // Card 0: no fields at all (must NOT be marked truncated).
+    let card_no_fields = make_card("evt-empty", 1, vec![]);
+    // Card 1: tiny field well within Stage 1 per-card budget (must NOT be marked truncated).
+    let card_small_field = make_card(
+        "evt-small",
+        2,
+        vec![PayloadField {
+            label: "Note".to_string(),
+            value: "tiny".to_string(),
+        }],
+    );
+    // Card 2: huge field that forces Stage 1 compaction (MUST be marked truncated).
+    let card_huge_field = make_card(
+        "evt-huge",
+        3,
+        vec![PayloadField {
+            label: "Body".to_string(),
+            value: "Z".repeat(20_000),
+        }],
+    );
+
+    let snapshot = SyncSnapshot {
+        epoch: "ep-stage1-flag".to_string(),
+        snapshot_seq: 3,
+        oldest_retained_seq: 1,
+        reason: SnapshotReason::Initial,
+        pending: vec![card_no_fields, card_small_field, card_huge_field],
+    };
+
+    // 8 KiB cap: base overhead is ~2 KiB, leaving ~6 KiB -> ~1.5 KiB per card with fields in Stage 1.
+    // Card 0 (no fields) and Card 1 ("tiny") are untouched; Card 2 (20 KiB) is truncated in Stage 1.
+    let limit = 8 * 1024;
+    let json =
+        serialize_bounded_sync_message_with_limit(ServerSyncMessage::Snapshot(snapshot), limit)
+            .expect("Stage 1 compaction should succeed");
+    assert!(json.len() <= limit);
+
+    let decoded: ServerSyncMessage<GateEvent> = serde_json::from_str(&json).unwrap();
+    let ServerSyncMessage::Snapshot(got) = decoded else {
+        panic!("expected Snapshot");
+    };
+    assert_eq!(got.pending.len(), 3);
+
+    let p0 = got.pending[0].payload.as_ref().unwrap();
+    assert!(
+        !p0.truncated,
+        "card with no fields must NOT be mislabeled truncated=true"
+    );
+
+    let p1 = got.pending[1].payload.as_ref().unwrap();
+    assert!(
+        !p1.truncated,
+        "card whose fields fit untouched in Stage 1 budget must NOT be mislabeled truncated=true"
+    );
+    assert_eq!(p1.fields.len(), 1);
+    assert_eq!(p1.fields[0].value, "tiny");
+
+    let p2 = got.pending[2].payload.as_ref().unwrap();
+    assert!(
+        p2.truncated,
+        "card whose field was compacted in Stage 1 MUST have truncated=true"
+    );
+    assert_eq!(p2.fields.len(), 1);
+    assert!(p2.fields[0]
+        .value
+        .ends_with(SNAPSHOT_COMPACTION_TRUNCATION_SUFFIX));
+}
+
+#[test]
+fn bounded_snapshot_exact_limit_boundary_and_oversized_event_fail_closed() {
+    use sentinel_gate_core::{
+        serialize_bounded_sync_message_with_limit, DecodedPayload, PayloadField, SyncEventEnvelope,
+        SyncSerializeError, SyncSnapshot,
+    };
+
+    let now = OffsetDateTime::now_utc();
+    let expiry = sentinel_gate_core::format_rfc3339(now + Duration::minutes(5));
+    let evt = GateEvent {
+        id: "evt-boundary".to_string(),
+        cursor: 1,
+        caller: "agent@example.ts.net".to_string(),
+        target: "openabdev/openab-sentinel#457".to_string(),
+        action: "POST /repos/openabdev/openab-sentinel/issues".to_string(),
+        title: "Boundary test".to_string(),
+        payload_ref: "sha256:boundary".to_string(),
+        reason: "Exact wire cap boundary".to_string(),
+        risk: RiskLevel::None,
+        scan: ScanSummary::default(),
+        expiry,
+        status: EventStatus::Pending,
+        resolved_decision: None,
+        resolved_decision_id: None,
+        resolved_at: None,
+        visibility: Some("private".to_string()),
+        raw_action: None,
+        github_login: None,
+        payload: Some(DecodedPayload {
+            kind: "comment".to_string(),
+            preview: Some("Preview".to_string()),
+            fields: vec![PayloadField {
+                label: "Body".to_string(),
+                value: "B".repeat(512),
+            }],
+            truncated: false,
+        }),
+        autopilot_deadline_at: None,
+    };
+
+    let snapshot = SyncSnapshot {
+        epoch: "ep-boundary".to_string(),
+        snapshot_seq: 1,
+        oldest_retained_seq: 1,
+        reason: SnapshotReason::Initial,
+        pending: vec![evt.clone()],
+    };
+    let uncompacted =
+        serde_json::to_string(&ServerSyncMessage::Snapshot(snapshot.clone())).unwrap();
+    let exact_len = uncompacted.len();
+
+    // 1. Exact limit (== exact_len): accepted untouched, truncated == false.
+    let at_limit = serialize_bounded_sync_message_with_limit(
+        ServerSyncMessage::Snapshot(snapshot.clone()),
+        exact_len,
+    )
+    .expect("exact limit snapshot must succeed");
+    assert_eq!(at_limit.len(), exact_len);
+    let ServerSyncMessage::Snapshot(decoded_at) =
+        serde_json::from_str::<ServerSyncMessage<GateEvent>>(&at_limit).unwrap()
+    else {
+        panic!("expected Snapshot");
+    };
+    assert!(!decoded_at.pending[0].payload.as_ref().unwrap().truncated);
+
+    // 2. Limit - 1 (exact_len - 1): triggers compaction and returns <= limit with truncated == true.
+    let under_limit = serialize_bounded_sync_message_with_limit(
+        ServerSyncMessage::Snapshot(snapshot),
+        exact_len - 1,
+    )
+    .expect("limit - 1 snapshot must compact cleanly");
+    assert!(under_limit.len() < exact_len);
+    let ServerSyncMessage::Snapshot(decoded_under) =
+        serde_json::from_str::<ServerSyncMessage<GateEvent>>(&under_limit).unwrap()
+    else {
+        panic!("expected Snapshot");
+    };
+    assert!(decoded_under.pending[0].payload.as_ref().unwrap().truncated);
+
+    // 3. Non-snapshot Event exceeding limit fails closed with FrameTooLarge.
+    let event_msg = ServerSyncMessage::Event(SyncEventEnvelope {
+        epoch: "ep-boundary".to_string(),
+        seq: 2,
+        event_id: evt.id.clone(),
+        kind: SyncEventKind::Created,
+        payload: evt,
+    });
+    let event_len = serde_json::to_string(&event_msg).unwrap().len();
+    let ok_evt = serialize_bounded_sync_message_with_limit(event_msg.clone(), event_len)
+        .expect("exact limit Event must succeed");
+    assert_eq!(ok_evt.len(), event_len);
+    let err_evt = serialize_bounded_sync_message_with_limit(event_msg, event_len - 1)
+        .expect_err("oversized Event must fail closed");
+    assert!(matches!(
+        err_evt,
+        SyncSerializeError::FrameTooLarge { actual, limit }
+            if actual == event_len && limit == event_len - 1
+    ));
+}

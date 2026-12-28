@@ -985,30 +985,39 @@ class EventFeedSocketTest {
         val warnings = mutableListOf<String>()
         val snapshots = mutableListOf<com.ttmuse.sentinel.net.ServerSyncMessage.Snapshot>()
 
-        val socket = EventFeedSocket(
+        lateinit var socket: EventFeedSocket
+        socket = EventFeedSocket(
             feedTransport = transport,
             baseUrl = "https://gate.example.com",
-            onSyncSnapshot = { snapshots.add(it) },
+            onSyncMessage = { message, gen ->
+                if (message is com.ttmuse.sentinel.net.ServerSyncMessage.Snapshot) {
+                    snapshots.add(message)
+                    socket.confirmSnapshotReceived(gen)
+                }
+            },
             onProtocolWarning = { warnings.add(it) },
             maxIncomingFrameBytes = exactLimit,
             scheduler = scheduler
         )
         socket.connect()
 
-        // 1st cycle: open -> oversized frame -> scheduled reconnect must use attempt 0 (1_000ms).
+        // 1st cycle: open -> oversized frame -> scheduled reconnect must use attempt 0 (1_000ms),
+        // close with 1009 + immediate cancel, and arm force-snapshot semantics.
         val (ws0, listener0) = transport.openedSockets[0]
         listener0.onOpen(ws0, ok101Response())
         listener0.onMessage(ws0, oversizedSnapshot)
         assertEquals(listOf(1_000L), scheduler.scheduledDelaysMillis)
         assertEquals(1009, ws0.closedCode)
+        assertTrue(ws0.cancelled)
         assertTrue(warnings[0].contains("> $exactLimit byte limit"))
 
-        // Fire scheduled reconnect -> 2nd socket opens -> oversized frame again.
-        // onOpen MUST NOT reset reconnectAttempt, so the 2nd delay must progress to 2_000ms.
+        // Fire scheduled reconnect -> 2nd socket opens -> must request forced snapshot (epoch=null, last_seen=0)
+        // and onOpen MUST NOT reset reconnectAttempt, so the 2nd delay must progress to 2_000ms.
         assertTrue(scheduler.runNext())
         assertEquals(2, transport.openedSockets.size)
         val (ws1, listener1) = transport.openedSockets[1]
         listener1.onOpen(ws1, ok101Response())
+        assertHelloFrame(ws1.sentTexts[0], null, 0L)
         listener1.onMessage(ws1, oversizedSnapshot)
         assertEquals(listOf(1_000L, 2_000L), scheduler.scheduledDelaysMillis)
 
@@ -1017,12 +1026,162 @@ class EventFeedSocketTest {
         assertEquals(3, transport.openedSockets.size)
         val (ws2, listener2) = transport.openedSockets[2]
         listener2.onOpen(ws2, ok101Response())
+        assertHelloFrame(ws2.sentTexts[0], null, 0L)
         listener2.onMessage(ws2, validSnapshot)
         assertEquals(1, snapshots.size)
 
         // Subsequent oversized frame after authoritative progress starts fresh at 1_000ms.
         listener2.onMessage(ws2, oversizedSnapshot)
         assertEquals(listOf(1_000L, 2_000L, 1_000L), scheduler.scheduledDelaysMillis)
+
+        socket.shutdown()
+    }
+
+    @Test
+    fun oversizedEventArmsForceSnapshotAndRecoversViaBoundedSnapshot() {
+        val initialSnapshot = "{\"type\":\"snapshot\",\"epoch\":\"ep-1\",\"snapshot_seq\":5,\"oldest_retained_seq\":1,\"reason\":\"initial\",\"pending\":[]}"
+        val recoverySnapshot = "{\"type\":\"snapshot\",\"epoch\":\"ep-1\",\"snapshot_seq\":6,\"oldest_retained_seq\":1,\"reason\":\"initial\",\"pending\":[]}"
+        val limit = recoverySnapshot.toByteArray(Charsets.UTF_8).size + 32
+        val oversizedEvent = "{\"type\":\"event\",\"epoch\":\"ep-1\",\"seq\":6,\"event_id\":\"evt-6\",\"kind\":\"created\",\"payload\":{\"id\":\"evt-6\",\"pad\":\"${"A".repeat(limit)}\"}}"
+        assertTrue(oversizedEvent.toByteArray(Charsets.UTF_8).size > limit)
+
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        val snapshots = mutableListOf<com.ttmuse.sentinel.net.ServerSyncMessage.Snapshot>()
+        val syncEvents = mutableListOf<com.ttmuse.sentinel.net.ServerSyncMessage.Event>()
+        val warnings = mutableListOf<String>()
+        var currentEpoch: String? = null
+        var currentSeq = 0L
+
+        lateinit var socket: EventFeedSocket
+        socket = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate.example.com",
+            helloProvider = {
+                com.ttmuse.sentinel.net.ClientSyncMessage.Hello(
+                    epoch = currentEpoch,
+                    lastSeenSeq = currentSeq
+                )
+            },
+            onSyncMessage = { message, gen ->
+                when (message) {
+                    is com.ttmuse.sentinel.net.ServerSyncMessage.Snapshot -> {
+                        snapshots.add(message)
+                        currentEpoch = message.epoch
+                        currentSeq = message.snapshotSeq
+                        socket.confirmSnapshotReceived(gen)
+                    }
+                    is com.ttmuse.sentinel.net.ServerSyncMessage.Event -> {
+                        syncEvents.add(message)
+                        currentSeq = message.seq
+                        socket.recordSyncProgress(gen)
+                    }
+                    else -> {}
+                }
+            },
+            onProtocolWarning = { warnings.add(it) },
+            maxIncomingFrameBytes = limit,
+            scheduler = scheduler
+        )
+        socket.connect()
+
+        // Establish cursor (ep-1, seq=5) via initial Snapshot.
+        val (ws0, listener0) = transport.openedSockets[0]
+        listener0.onOpen(ws0, ok101Response())
+        listener0.onMessage(ws0, initialSnapshot)
+        assertEquals("ep-1", currentEpoch)
+        assertEquals(5L, currentSeq)
+
+        // Single oversized Event arrives -> rejected pre-decode, closed 1009 + cancelled, force-snapshot armed.
+        listener0.onMessage(ws0, oversizedEvent)
+        assertTrue(syncEvents.isEmpty())
+        assertEquals(1, warnings.size)
+        assertTrue(warnings[0].contains("Oversized WS frame"))
+        assertEquals(1009, ws0.closedCode)
+        assertEquals("frame_too_large", ws0.closedReason)
+        assertTrue(ws0.cancelled)
+        assertEquals("ep-1", currentEpoch)
+        assertEquals(5L, currentSeq)
+        assertEquals(listOf(1_000L), scheduler.scheduledDelaysMillis)
+
+        // 1st reconnect: Hello MUST send epoch=null, last_seen_seq=0 (never replay the oversized Event!).
+        assertTrue(scheduler.runNext())
+        val (ws1, listener1) = transport.openedSockets[1]
+        listener1.onOpen(ws1, ok101Response())
+        assertHelloFrame(ws1.sentTexts[0], null, 0L)
+
+        // If ws1 drops before Snapshot commits, force-snapshot MUST survive to ws2.
+        listener1.onFailure(ws1, IOException("transient drop"), null)
+        assertTrue(scheduler.runNext())
+        val (ws2, listener2) = transport.openedSockets[2]
+        listener2.onOpen(ws2, ok101Response())
+        assertHelloFrame(ws2.sentTexts[0], null, 0L)
+
+        // Bounded recovery Snapshot arrives on ws2 -> commits (ep-1, seq=6) and clears force-snapshot.
+        listener2.onMessage(ws2, recoverySnapshot)
+        assertEquals(2, snapshots.size)
+        assertEquals("ep-1", currentEpoch)
+        assertEquals(6L, currentSeq)
+
+        // Subsequent normal reconnect resumes from (ep-1, seq=6).
+        listener2.onClosed(ws2, 1001, "going_away")
+        assertTrue(scheduler.runNext())
+        val (ws3, listener3) = transport.openedSockets[3]
+        listener3.onOpen(ws3, ok101Response())
+        assertHelloFrame(ws3.sentTexts[0], "ep-1", 6L)
+
+        socket.shutdown()
+    }
+
+    @Test
+    fun healthyLongLivedIdleConnectionResetsBackoffBudgetOnNormalDrop() {
+        var nowMs = 1_000L
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        var exhaustedCount = 0
+
+        val socket = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate.example.com",
+            maxReconnectAttempts = 3,
+            onReconnectExhausted = { exhaustedCount += 1 },
+            scheduler = scheduler,
+            healthyConnectionDurationMillis = 30_000L,
+            monotonicClockMillis = { nowMs }
+        )
+        socket.connect()
+
+        // First open fails immediately (< 30s) -> attempt advances (1_000ms).
+        val (ws0, listener0) = transport.openedSockets[0]
+        listener0.onOpen(ws0, ok101Response())
+        nowMs += 500L
+        listener0.onFailure(ws0, IOException("immediate blip"), null)
+        assertEquals(listOf(1_000L), scheduler.scheduledDelaysMillis)
+
+        // Subsequent 5 cycles each stay open and idle for 1 hour (no frames received) before dropping.
+        // Backoff budget must reset on each healthy idle drop -> always 1_000ms, never exhausted!
+        repeat(5) { idx ->
+            assertTrue(scheduler.runNext())
+            val (ws, listener) = transport.openedSockets[idx + 1]
+            listener.onOpen(ws, ok101Response())
+            nowMs += 3_600_000L
+            if (idx % 2 == 0) {
+                listener.onClosed(ws, 1001, "idle_restart")
+            } else {
+                listener.onFailure(ws, IOException("network_reset"), null)
+            }
+        }
+
+        assertEquals(0, exhaustedCount)
+        assertEquals(List(6) { 1_000L }, scheduler.scheduledDelaysMillis)
+
+        // Immediate post-open failure (< 30s) still advances backoff (1_000ms -> 2_000ms).
+        assertTrue(scheduler.runNext())
+        val (wsShort, listenerShort) = transport.openedSockets.last()
+        listenerShort.onOpen(wsShort, ok101Response())
+        nowMs += 1_000L
+        listenerShort.onFailure(wsShort, IOException("short_drop"), null)
+        assertEquals(2_000L, scheduler.scheduledDelaysMillis.last())
 
         socket.shutdown()
     }
@@ -1041,7 +1200,11 @@ class EventFeedSocketTest {
             feedTransport = transport,
             baseUrl = "https://gate.example.com",
             onEvent = { events.add(it) },
-            onSyncSnapshot = { snapshots.add(it) },
+            onSyncMessage = { message, _ ->
+                if (message is com.ttmuse.sentinel.net.ServerSyncMessage.Snapshot) {
+                    snapshots.add(message)
+                }
+            },
             onProtocolWarning = { warnings.add(it) },
             maxIncomingFrameBytes = exactLimit,
             scheduler = scheduler
@@ -1053,8 +1216,8 @@ class EventFeedSocketTest {
         // Exact limit (== maxIncomingFrameBytes) is accepted.
         listener.onMessage(ws, validSnapshot)
         assertEquals(1, snapshots.size)
-        assertEquals("ep-1", socket.syncEpoch)
-        assertEquals(5L, socket.lastSeenSeq)
+        assertEquals("ep-1", snapshots[0].epoch)
+        assertEquals(5L, snapshots[0].snapshotSeq)
         assertTrue(warnings.isEmpty())
         assertEquals(null, ws.closedCode)
 
@@ -1069,8 +1232,6 @@ class EventFeedSocketTest {
         assertTrue(warnings[0].contains("Oversized WS frame"))
         assertEquals(1009, ws.closedCode)
         assertEquals("frame_too_large", ws.closedReason)
-        assertEquals("ep-1", socket.syncEpoch)
-        assertEquals(5L, socket.lastSeenSeq)
         assertEquals(1, scheduler.pendingCount())
         socket.shutdown()
     }
@@ -1089,7 +1250,11 @@ class EventFeedSocketTest {
         val okSocket = EventFeedSocket(
             feedTransport = okTransport,
             baseUrl = "https://gate.example.com",
-            onSyncSnapshot = { okSnapshots.add(it) },
+            onSyncMessage = { message, _ ->
+                if (message is com.ttmuse.sentinel.net.ServerSyncMessage.Snapshot) {
+                    okSnapshots.add(message)
+                }
+            },
             onProtocolWarning = { okWarnings.add(it) },
             maxIncomingFrameBytes = exactUtf8Bytes,
             scheduler = ManualScheduledExecutor()
@@ -1110,7 +1275,11 @@ class EventFeedSocketTest {
         val rejectSocket = EventFeedSocket(
             feedTransport = rejectTransport,
             baseUrl = "https://gate.example.com",
-            onSyncSnapshot = { rejectSnapshots.add(it) },
+            onSyncMessage = { message, _ ->
+                if (message is com.ttmuse.sentinel.net.ServerSyncMessage.Snapshot) {
+                    rejectSnapshots.add(message)
+                }
+            },
             onProtocolWarning = { rejectWarnings.add(it) },
             maxIncomingFrameBytes = exactUtf8Bytes - 1,
             scheduler = rejectScheduler
@@ -1134,7 +1303,11 @@ class EventFeedSocketTest {
         val binSocket = EventFeedSocket(
             feedTransport = binTransport,
             baseUrl = "https://gate.example.com",
-            onSyncSnapshot = { binSnapshots.add(it) },
+            onSyncMessage = { message, _ ->
+                if (message is com.ttmuse.sentinel.net.ServerSyncMessage.Snapshot) {
+                    binSnapshots.add(message)
+                }
+            },
             onProtocolWarning = { binWarnings.add(it) },
             maxIncomingFrameBytes = exactUtf8Bytes,
             scheduler = ManualScheduledExecutor()

@@ -242,6 +242,11 @@ final class EventFeedSocket {
     /// Low-frequency retry interval used after the exponential backoff budget is spent
     /// so foregrounded sessions do not permanently stall if no path transition occurs.
     static let defaultLowFrequencyRetryInterval: TimeInterval = 45
+    /// Minimum continuous open duration (30s) after which a normal transport close/failure
+    /// resets the reconnect backoff budget so healthy long-lived idle legacy connections never
+    /// drain into exhausted / 45s low-frequency retry (B2-F1). Immediate post-open failures
+    /// (< 30s) and oversized-frame / EMSGSIZE errors NEVER reset backoff.
+    static let defaultHealthyConnectionDuration: TimeInterval = 30
 
     private let onSessionExpired: () -> Void
     private let onPairingRejected: (_ httpStatusCode: Int, _ detail: String) -> Void
@@ -252,6 +257,8 @@ final class EventFeedSocket {
     let maxIncomingFrameBytes: Int
     private let lowFrequencyRetryInterval: TimeInterval?
     private let pingInterval: TimeInterval
+    private let healthyConnectionDuration: TimeInterval
+    private let monotonicClock: () -> TimeInterval
     private let reconnectDelay: (_ attempt: Int) -> TimeInterval
     private let decoder: JSONDecoder
     private let encoder = JSONEncoder()
@@ -269,6 +276,7 @@ final class EventFeedSocket {
     private var reconnectAttempt = 0
     private var consecutiveSyncResyncs = 0
     private var needsResyncOnOpen = false
+    private var openedAt: TimeInterval?
     private var reconnectWorkItem: DispatchWorkItem?
     private var pingWorkItem: DispatchWorkItem?
 
@@ -321,7 +329,9 @@ final class EventFeedSocket {
         onReconnectExhausted: @escaping () -> Void = {},
         reconnectDelay: @escaping (_ attempt: Int) -> TimeInterval = EventFeedSocket.defaultReconnectDelay,
         decoder: JSONDecoder = GateDiscoveryAndDecisionClient.makeDecoder(),
-        scheduleWork: @escaping (_ delay: TimeInterval, _ work: @escaping () -> Void) -> DispatchWorkItem = EventFeedSocket.defaultScheduler
+        scheduleWork: @escaping (_ delay: TimeInterval, _ work: @escaping () -> Void) -> DispatchWorkItem = EventFeedSocket.defaultScheduler,
+        healthyConnectionDuration: TimeInterval = EventFeedSocket.defaultHealthyConnectionDuration,
+        monotonicClock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.feedTransport = feedTransport
         self.baseUrl = baseUrl
@@ -356,6 +366,8 @@ final class EventFeedSocket {
         self.reconnectDelay = reconnectDelay
         self.decoder = decoder
         self.scheduleWork = scheduleWork
+        self.healthyConnectionDuration = max(0, healthyConnectionDuration)
+        self.monotonicClock = monotonicClock
     }
 
     static func defaultReconnectDelay(attempt: Int) -> TimeInterval {
@@ -477,6 +489,7 @@ final class EventFeedSocket {
         reconnectWorkItem = nil
         let handle = activeHandle
         activeHandle = nil
+        openedAt = nil
         needsResyncOnOpen = true
         reconnectAttempt = maxReconnectAttempts
         scheduleLowFrequencyRetryLocked(generation: generation)
@@ -494,6 +507,7 @@ final class EventFeedSocket {
         pingWorkItem = nil
         let handle = activeHandle
         activeHandle = nil
+        openedAt = nil
         lock.unlock()
         handle?.cancel(with: .normalClosure, reason: nil)
     }
@@ -622,6 +636,7 @@ final class EventFeedSocket {
         reconnectWorkItem = nil
         let previous = activeHandle
         activeHandle = nil
+        openedAt = nil
         socketGeneration &+= 1
         let generation = socketGeneration
         needsResyncOnOpen = false
@@ -679,6 +694,7 @@ final class EventFeedSocket {
         pingWorkItem = nil
         let previous = activeHandle
         activeHandle = nil
+        openedAt = nil
 
         let sinceCursor = max(0, _lastCursor)
         let request: URLRequest
@@ -775,8 +791,10 @@ final class EventFeedSocket {
             return
         }
         // Do NOT reset reconnectAttempt on transport open alone: only authoritative progress
-        // (confirmSnapshotReceived / recordSyncProgress / valid legacy GateEvent) may reset
-        // backoff, preventing 1s reconnect storms on transport-level EMSGSIZE failure loops.
+        // (confirmSnapshotReceived / recordSyncProgress / valid legacy GateEvent) or a healthy
+        // long-lived idle connection (>= healthyConnectionDuration) may reset backoff,
+        // preventing 1s reconnect storms on transport-level EMSGSIZE failure loops.
+        openedAt = monotonicClock()
         let shouldResync = needsResyncOnOpen
         needsResyncOnOpen = false
         let cursor = _lastCursor
@@ -967,6 +985,7 @@ final class EventFeedSocket {
             pingWorkItem = nil
             handleToClose = activeHandle
             activeHandle = nil
+            openedAt = nil
             socketGeneration &+= 1
             let nextGeneration = socketGeneration
             needsResyncOnOpen = true
@@ -1015,6 +1034,8 @@ final class EventFeedSocket {
         pingWorkItem?.cancel()
         pingWorkItem = nil
         activeHandle = nil
+        let openTime = openedAt
+        openedAt = nil
         let detail = Self.formatCloseDetail(code: code, reason: reason)
         let expired = Self.isSessionExpiredClose(code: code, reason: reason)
         var exhausted = false
@@ -1024,6 +1045,11 @@ final class EventFeedSocket {
             reconnectWorkItem?.cancel()
             reconnectWorkItem = nil
         } else {
+            if code != URLSessionWebSocketTask.CloseCode.messageTooBig.rawValue,
+               let openTime,
+               (monotonicClock() - openTime) >= healthyConnectionDuration {
+                reconnectAttempt = 0
+            }
             needsResyncOnOpen = true
             exhausted = scheduleReconnectLocked(generation: generation)
         }
@@ -1049,6 +1075,8 @@ final class EventFeedSocket {
         pingWorkItem?.cancel()
         pingWorkItem = nil
         activeHandle = nil
+        let openTime = openedAt
+        openedAt = nil
         let detail = Self.formatFailureDetail(error: error, httpStatusCode: httpStatusCode)
         let pairingRejected = Self.isPairingRejectedStatus(httpStatusCode)
         let expired = !pairingRejected && (httpStatusCode == 401)
@@ -1060,6 +1088,13 @@ final class EventFeedSocket {
             reconnectWorkItem = nil
             needsResyncOnOpen = false
         } else {
+            let nsErr = error as NSError
+            let isMessageTooLong = nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(EMSGSIZE)
+            if !isMessageTooLong,
+               let openTime,
+               (monotonicClock() - openTime) >= healthyConnectionDuration {
+                reconnectAttempt = 0
+            }
             needsResyncOnOpen = true
             exhausted = scheduleReconnectLocked(generation: generation)
         }

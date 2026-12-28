@@ -3076,4 +3076,84 @@ final class SyncProtocolTests: XCTestCase {
         XCTAssertEqual(binaryTransport.opened[0].handle.lastCancelCloseCode, .messageTooBig)
         binarySocket.disconnect()
     }
+
+    func testLegacyHealthyLongLivedIdleConnectionResetsBackoffBudgetOnNormalDrop() {
+        var now: TimeInterval = 100.0
+        let transport = SyncRecordingTransport()
+        var scheduledDelays: [TimeInterval] = []
+        var scheduledWorks: [() -> Void] = []
+        var exhaustedCount = 0
+
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: "https://gate.example.com",
+            useSyncProtocol: false,
+            pingInterval: 0,
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            maxReconnectAttempts: 3,
+            onReconnectExhausted: { exhaustedCount += 1 },
+            scheduleWork: { delay, work in
+                scheduledDelays.append(delay)
+                scheduledWorks.append(work)
+                return DispatchWorkItem {}
+            },
+            healthyConnectionDuration: 30.0,
+            monotonicClock: { now }
+        )
+
+        // 1st open drops immediately (< 30s) -> attempt advances, schedules 1.0s.
+        socket.connect()
+        transport.opened[0].listener.onOpen(nil)
+        now += 0.5
+        transport.opened[0].listener.onFailure(
+            NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost),
+            nil
+        )
+        XCTAssertEqual(scheduledDelays, [1.0])
+
+        // 5 consecutive healthy idle cycles (open 1 hour with zero frames, then normal close/drop):
+        // backoff MUST reset each time -> always 1.0s, never exhausting the 3-attempt budget.
+        for idx in 0..<5 {
+            scheduledWorks.removeFirst()()
+            let opened = transport.opened[idx + 1]
+            opened.listener.onOpen(nil)
+            now += 3600.0
+            if idx % 2 == 0 {
+                opened.listener.onClosed(1001, "idle_restart")
+            } else {
+                opened.listener.onFailure(
+                    NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost),
+                    nil
+                )
+            }
+        }
+
+        XCTAssertEqual(exhaustedCount, 0)
+        XCTAssertEqual(scheduledDelays, Array(repeating: 1.0, count: 6))
+
+        // Immediate post-open failure (< 30s) still advances backoff from 1.0s to 2.0s.
+        scheduledWorks.removeFirst()()
+        let shortConn = transport.opened.last!
+        shortConn.listener.onOpen(nil)
+        now += 1.0
+        shortConn.listener.onFailure(
+            NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost),
+            nil
+        )
+        XCTAssertEqual(scheduledDelays.last, 2.0)
+
+        // EMSGSIZE failure even after >= 30s MUST NOT reset backoff (advances to 4.0s).
+        scheduledWorks.removeFirst()()
+        let oversizeConn = transport.opened.last!
+        oversizeConn.listener.onOpen(nil)
+        now += 60.0
+        oversizeConn.listener.onFailure(
+            NSError(domain: NSPOSIXErrorDomain, code: Int(EMSGSIZE)),
+            nil
+        )
+        XCTAssertEqual(scheduledDelays.last, 4.0)
+
+        socket.disconnect()
+    }
 }

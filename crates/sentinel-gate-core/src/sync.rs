@@ -1338,19 +1338,59 @@ fn raw_payload_detail_bytes(events: &[crate::types::GateEvent]) -> usize {
         .sum()
 }
 
+/// Error returned by [`serialize_bounded_sync_message`] /
+/// [`serialize_bounded_sync_message_with_limit`].
+#[derive(Debug)]
+pub enum SyncSerializeError {
+    /// Underlying JSON serialization failure.
+    Serialization(serde_json::Error),
+    /// Serialized frame still exceeded the configured byte cap even after all
+    /// display-payload compaction stages (fail-closed; never transmit oversized frames).
+    FrameTooLarge { actual: usize, limit: usize },
+}
+
+impl std::fmt::Display for SyncSerializeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Serialization(e) => write!(f, "sync message serialization error: {e}"),
+            Self::FrameTooLarge { actual, limit } => write!(
+                f,
+                "sync message frame too large after compaction: {actual} bytes > {limit} byte limit"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SyncSerializeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Serialization(e) => Some(e),
+            Self::FrameTooLarge { .. } => None,
+        }
+    }
+}
+
+impl From<serde_json::Error> for SyncSerializeError {
+    fn from(value: serde_json::Error) -> Self {
+        Self::Serialization(value)
+    }
+}
+
 /// Serializes a [`ServerSyncMessage<GateEvent>`] to JSON, enforcing
-/// [`MAX_SYNC_SNAPSHOT_FRAME_BYTES`] (`4 MiB`) on [`ServerSyncMessage::Snapshot`] frames.
+/// [`MAX_SYNC_SNAPSHOT_FRAME_BYTES`] (`4 MiB`) fail-closed on outbound frames.
 ///
 /// Normal-sized snapshots (`<= 4 MiB`) are serialized untouched. When a snapshot would exceed
 /// the wire cap, only non-critical display-only [`crate::types::DecodedPayload`] detail fields
-/// (`fields` and `preview`) are compacted with [`SNAPSHOT_COMPACTION_TRUNCATION_SUFFIX`] and
-/// `payload.truncated = true`. Decision-critical [`crate::types::GateEvent`] fields (`id`,
-/// `cursor`, `caller`, `target`, `action`, `title`, `payload_ref`, `reason`, `risk`, `scan`,
-/// `expiry`, `status`, resolution fields, `visibility`, `raw_action`, `github_login`,
-/// `autopilot_deadline_at`) are NEVER modified or truncated.
+/// (`fields` and `preview`) are compacted with [`SNAPSHOT_COMPACTION_TRUNCATION_SUFFIX`], and
+/// `payload.truncated = true` is set **only** on cards whose payload was actually compacted.
+/// Decision-critical [`crate::types::GateEvent`] fields (`id`, `cursor`, `caller`, `target`,
+/// `action`, `title`, `payload_ref`, `reason`, `risk`, `scan`, `expiry`, `status`, resolution
+/// fields, `visibility`, `raw_action`, `github_login`, `autopilot_deadline_at`) are NEVER
+/// modified or truncated. If the serialized frame still exceeds the cap after Stage 3
+/// compaction, returns [`SyncSerializeError::FrameTooLarge`] fail-closed.
 pub fn serialize_bounded_sync_message(
     msg: ServerSyncMessage<crate::types::GateEvent>,
-) -> Result<String, serde_json::Error> {
+) -> Result<String, SyncSerializeError> {
     serialize_bounded_sync_message_with_limit(msg, MAX_SYNC_SNAPSHOT_FRAME_BYTES)
 }
 
@@ -1358,10 +1398,19 @@ pub fn serialize_bounded_sync_message(
 pub fn serialize_bounded_sync_message_with_limit(
     msg: ServerSyncMessage<crate::types::GateEvent>,
     max_bytes: usize,
-) -> Result<String, serde_json::Error> {
+) -> Result<String, SyncSerializeError> {
     let mut snapshot = match msg {
         ServerSyncMessage::Snapshot(snapshot) => snapshot,
-        other => return serde_json::to_string(&other),
+        other => {
+            let json = serde_json::to_string(&other)?;
+            if json.len() <= max_bytes {
+                return Ok(json);
+            }
+            return Err(SyncSerializeError::FrameTooLarge {
+                actual: json.len(),
+                limit: max_bytes,
+            });
+        }
     };
 
     // Fast path: skip allocating a multi-hundred-MiB uncompacted JSON string when raw display
@@ -1375,20 +1424,25 @@ pub fn serialize_bounded_sync_message_with_limit(
 
     // Stage 1: Move `payload.fields` out in O(N) pointer moves, measure exact stripped overhead,
     // and distribute the remaining byte budget proportionally across cards with fields.
+    // Note: keep each card's original `payload.truncated` flag intact during measurement
+    // (`"truncated":false` is 1 byte longer than `"truncated":true`, so leaving `false` intact
+    // is conservative and guarantees untouched cards never get mislabeled `truncated: true`).
     let mut saved_fields: Vec<Option<Vec<crate::types::PayloadField>>> =
         Vec::with_capacity(snapshot.pending.len());
+    let mut had_original_fields: Vec<bool> = Vec::with_capacity(snapshot.pending.len());
     let mut cards_with_fields = 0usize;
     for event in &mut snapshot.pending {
         if let Some(payload) = event.payload.as_mut() {
             if !payload.fields.is_empty() {
                 cards_with_fields += 1;
+                had_original_fields.push(true);
                 saved_fields.push(Some(std::mem::take(&mut payload.fields)));
             } else {
+                had_original_fields.push(false);
                 saved_fields.push(None);
             }
-            // Account for `"truncated":true` in the stripped measurement.
-            payload.truncated = true;
         } else {
+            had_original_fields.push(false);
             saved_fields.push(None);
         }
     }
@@ -1443,10 +1497,11 @@ pub fn serialize_bounded_sync_message_with_limit(
     }
 
     // Stage 2: Clear `payload.fields` and cap long `payload.preview` values while preserving
-    // `payload.kind` and `payload.truncated = true`.
+    // `payload.kind`. Mark `payload.truncated = true` only on cards actually modified.
     const MAX_COMPACTED_PREVIEW_BYTES: usize = 120;
-    for event in &mut snapshot.pending {
+    for (event, had_fields) in snapshot.pending.iter_mut().zip(&had_original_fields) {
         if let Some(payload) = event.payload.as_mut() {
+            let mut compacted = *had_fields;
             payload.fields.clear();
             if let Some(preview) = payload.preview.as_mut() {
                 if preview.len() > MAX_COMPACTED_PREVIEW_BYTES {
@@ -1455,9 +1510,12 @@ pub fn serialize_bounded_sync_message_with_limit(
                         MAX_COMPACTED_PREVIEW_BYTES,
                         SNAPSHOT_COMPACTION_TRUNCATION_SUFFIX,
                     );
+                    compacted = true;
                 }
             }
-            payload.truncated = true;
+            if compacted {
+                payload.truncated = true;
+            }
         }
     }
     let stage2_json = serde_json::to_string(&BorrowedSnapshotMessage::Snapshot(&snapshot))?;
@@ -1465,13 +1523,24 @@ pub fn serialize_bounded_sync_message_with_limit(
         return Ok(stage2_json);
     }
 
-    // Stage 3: Minimal payload stub (`kind` + `truncated: true`, no `preview` or `fields`).
-    for event in &mut snapshot.pending {
+    // Stage 3: Minimal payload stub (`kind` + `truncated`, no `preview` or `fields`).
+    for (event, had_fields) in snapshot.pending.iter_mut().zip(&had_original_fields) {
         if let Some(payload) = event.payload.as_mut() {
+            let compacted = *had_fields || payload.preview.is_some();
             payload.preview = None;
             payload.fields.clear();
-            payload.truncated = true;
+            if compacted {
+                payload.truncated = true;
+            }
         }
     }
-    serde_json::to_string(&BorrowedSnapshotMessage::Snapshot(&snapshot))
+    let stage3_json = serde_json::to_string(&BorrowedSnapshotMessage::Snapshot(&snapshot))?;
+    if stage3_json.len() <= max_bytes {
+        Ok(stage3_json)
+    } else {
+        Err(SyncSerializeError::FrameTooLarge {
+            actual: stage3_json.len(),
+            limit: max_bytes,
+        })
+    }
 }
