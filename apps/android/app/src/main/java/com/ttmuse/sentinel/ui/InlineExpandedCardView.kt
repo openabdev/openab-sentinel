@@ -22,6 +22,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.core.view.ViewCompat
 import com.ttmuse.sentinel.R
 import com.ttmuse.sentinel.model.AppLanguage
 import com.ttmuse.sentinel.model.CanonicalPalette
@@ -692,9 +693,14 @@ class InlineExpandedCardView(
             val label = lctx.getString(
                 if (expanded) R.string.detail_payload_collapse else R.string.detail_payload_expand
             )
+            val stateDesc = lctx.getString(
+                if (expanded) R.string.detail_payload_state_expanded else R.string.detail_payload_state_collapsed
+            )
             toggleLabelView.text = label
             toggleChevronView.text = if (expanded) "▴" else "▾"
             payloadToggleRow.contentDescription = label
+            payloadToggleRow.isSelected = expanded
+            ViewCompat.setStateDescription(payloadToggleRow, stateDesc)
             payloadContentContainer.visibility = if (expanded) View.VISIBLE else View.GONE
         }
         payloadToggleRow.setOnClickListener {

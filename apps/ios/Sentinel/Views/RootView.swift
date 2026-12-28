@@ -567,7 +567,7 @@ struct InlineExpandedCardState: Equatable {
     }
 }
 
-private struct InlineExpandedCardView: View {
+struct InlineExpandedCardView: View {
     let event: GateEvent
     @ObservedObject var appState: AppState
     let onCollapse: () -> Void
@@ -576,12 +576,17 @@ private struct InlineExpandedCardView: View {
 
     @State private var cardState: InlineExpandedCardState
 
-    init(event: GateEvent, appState: AppState, onCollapse: @escaping () -> Void) {
+    init(
+        event: GateEvent,
+        appState: AppState,
+        initialState: InlineExpandedCardState? = nil,
+        onCollapse: @escaping () -> Void
+    ) {
         self.event = event
         self.appState = appState
         self.onCollapse = onCollapse
         self._cardState = State(
-            initialValue: InlineExpandedCardState(
+            initialValue: initialState ?? InlineExpandedCardState(
                 eventId: event.id,
                 isExpired: event.isExpired(at: appState.nowProvider())
             )

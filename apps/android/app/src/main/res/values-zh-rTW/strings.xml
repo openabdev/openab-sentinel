@@ -114,6 +114,8 @@
     <string name="detail_payload_heading">請求內容（未信任輸入）</string>
     <string name="detail_payload_expand">顯示 payload</string>
     <string name="detail_payload_collapse">收合 payload</string>
+    <string name="detail_payload_state_expanded">已展開</string>
+    <string name="detail_payload_state_collapsed">已收合</string>
     <string name="detail_payload_truncated">（伺服器已截斷超長內容）</string>
     <string name="detail_expired_banner">此請求已過期</string>
     <string name="detail_expired_label">已過期</string>

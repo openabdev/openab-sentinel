@@ -1,3 +1,5 @@
+import SwiftUI
+import UIKit
 import XCTest
 @testable import Sentinel
 
@@ -163,6 +165,99 @@ final class CardExpansionTests: XCTestCase {
         XCTAssertTrue(rendered.contains("│ line-1-sha256-0123456789abcdef0123456789abcdef"))
         XCTAssertTrue(rendered.contains("│ line-25-sha256-0123456789abcdef0123456789abcdef"))
         XCTAssertEqual(rendered.components(separatedBy: "\n").count, 25)
+    }
+
+    @MainActor
+    func testInlineExpandedCardViewHidesPayloadByDefaultAndShowsWhenExpanded() {
+        let appState = AppState()
+        let longPayloadEvent = GateEvent(
+            id: "evt_view_480_long",
+            cursor: 1,
+            caller: "demo-agent",
+            target: "openabdev/openab-sentinel",
+            action: "Merge PR #483",
+            title: "Collapse detail payload by default",
+            reason: "Clean UX",
+            bodyRef: "sha256:abc",
+            scan: GateEvent.ScanSummary(hits: [:], escalated: false),
+            risk: .none,
+            expiry: Date().addingTimeInterval(3600),
+            status: .pending,
+            payload: DecodedPayload(
+                kind: "github_pr_merge",
+                preview: "head_sha: 133fcfb",
+                fields: [
+                    PayloadField(
+                        label: "Commit body",
+                        value: (1...25).map { "line-\($0)-untruncated-payload" }.joined(separator: "\n")
+                    )
+                ],
+                truncated: false
+            )
+        )
+        let emptyPayloadEvent = GateEvent(
+            id: "evt_view_480_empty",
+            cursor: 2,
+            caller: "demo-agent",
+            target: "openabdev/openab-sentinel",
+            action: "Merge PR #483",
+            title: "Collapse detail payload by default",
+            reason: "Clean UX",
+            bodyRef: nil,
+            scan: GateEvent.ScanSummary(hits: [:], escalated: false),
+            risk: .none,
+            expiry: Date().addingTimeInterval(3600),
+            status: .pending,
+            payload: nil
+        )
+
+        func renderedScrollContentHeight(for event: GateEvent, initialState: InlineExpandedCardState?) -> CGFloat {
+            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+            let window: UIWindow = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+            window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+            let view = InlineExpandedCardView(event: event, appState: appState, initialState: initialState) {}
+            let host = UIHostingController(rootView: view)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            func findScrollContentHeight(_ v: UIView) -> CGFloat {
+                if let sv = v as? UIScrollView {
+                    return sv.contentSize.height
+                }
+                for sub in v.subviews {
+                    let h = findScrollContentHeight(sub)
+                    if h > 0 { return h }
+                }
+                return 0
+            }
+            let h = findScrollContentHeight(host.view)
+            window.isHidden = true
+            return h
+        }
+
+        // Default state (initialState: nil -> collapsed): 25-line payload must NOT be rendered,
+        // so scroll content height matches an identical event with payload == nil.
+        let collapsedLongHeight = renderedScrollContentHeight(for: longPayloadEvent, initialState: nil)
+        let collapsedEmptyHeight = renderedScrollContentHeight(for: emptyPayloadEvent, initialState: nil)
+        XCTAssertGreaterThan(collapsedLongHeight, 0, "Detail ScrollView should lay out")
+        XCTAssertEqual(
+            collapsedLongHeight,
+            collapsedEmptyHeight,
+            accuracy: 2.0,
+            "Collapsed detail view must not render the 25-line payload body by default"
+        )
+
+        // Expanded state (after togglePayloadExpanded): full 25-line payload renders inside ScrollView.
+        var expandedState = InlineExpandedCardState(eventId: longPayloadEvent.id, isExpired: false)
+        expandedState.togglePayloadExpanded()
+        let expandedLongHeight = renderedScrollContentHeight(for: longPayloadEvent, initialState: expandedState)
+        XCTAssertGreaterThan(
+            expandedLongHeight,
+            collapsedLongHeight + 300,
+            "Expanded detail view must render the full untruncated 25-line payload"
+        )
     }
 
     // MARK: - Localization & HTML cleanup checks

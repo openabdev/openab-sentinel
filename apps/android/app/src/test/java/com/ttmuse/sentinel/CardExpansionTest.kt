@@ -288,6 +288,10 @@ class CardExpansionTest {
         assertTrue(zhStrings.contains("""<string name="detail_payload_expand">顯示 payload</string>"""))
         assertTrue(enStrings.contains("""<string name="detail_payload_collapse">Hide payload</string>"""))
         assertTrue(zhStrings.contains("""<string name="detail_payload_collapse">收合 payload</string>"""))
+        assertTrue(enStrings.contains("""<string name="detail_payload_state_expanded">Expanded</string>"""))
+        assertTrue(zhStrings.contains("""<string name="detail_payload_state_expanded">已展開</string>"""))
+        assertTrue(enStrings.contains("""<string name="detail_payload_state_collapsed">Collapsed</string>"""))
+        assertTrue(zhStrings.contains("""<string name="detail_payload_state_collapsed">已收合</string>"""))
 
         val html = readProjectFile("src/main/assets/placeholder-card.html")
         assertTrue(html.contains("viewDetails: '看詳情'"))
