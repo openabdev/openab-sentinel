@@ -505,6 +505,7 @@ struct InlineExpandedCardState: Equatable {
     var isDraggingHorizontally: Bool = false
     var swipeFeedback: String? = nil
     var swipeGeneration: Int = 0
+    var showRawPayload: Bool = false
 
     init(eventId: String, isExpired: Bool) {
         self.activeEventId = eventId
@@ -528,6 +529,7 @@ struct InlineExpandedCardState: Equatable {
         self.isExpired = isExpired
         isSigning = false
         swipeFeedback = nil
+        showRawPayload = false
         resetDrag()
     }
 
@@ -558,6 +560,10 @@ struct InlineExpandedCardState: Equatable {
         } else if eventStillPending {
             resetDrag()
         }
+    }
+
+    mutating func toggleRawPayload() {
+        showRawPayload.toggle()
     }
 }
 
@@ -889,7 +895,13 @@ private struct InlineExpandedCardView: View {
 
                 if let payload = event.payload, !payload.fields.isEmpty {
                     ForEach(Array(payload.fields.enumerated()), id: \.offset) { _, field in
-                        PayloadFieldRow(field: field)
+                        PayloadFieldRow(
+                            field: field,
+                            payloadKind: payload.kind,
+                            showRaw: cardState.showRawPayload,
+                            language: appState.appLanguage,
+                            onToggleRaw: { cardState.toggleRawPayload() }
+                        )
                     }
                     if payload.truncated {
                         Text(L10n.t("detail_payload_truncated", appState.appLanguage))
@@ -1215,29 +1227,243 @@ private struct InlineExpandedCardView: View {
 
 private struct PayloadFieldRow: View {
     @Environment(\.sentinelPalette) private var palette
+    @Environment(\.colorScheme) private var colorScheme
     let field: PayloadField
+    let payloadKind: String?
+    let showRaw: Bool
+    let language: AppLanguage
+    let onToggleRaw: () -> Void
+
+    private var isMarkdownSupported: Bool {
+        SafeMarkdownRenderer.supportsMarkdown(fieldLabel: field.label, payloadKind: payloadKind)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: field.label)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(palette.textSecondary)
-            Text(verbatim: DecodedPayload.quoteLinesForDisplay(field.value))
-                .font(.footnote.monospaced())
-                .foregroundStyle(palette.textPrimary)
-                .textSelection(.enabled)
+            HStack(spacing: 8) {
+                Text(verbatim: field.label)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.textSecondary)
+                Spacer(minLength: 4)
+                if isMarkdownSupported {
+                    Button(action: onToggleRaw) {
+                        HStack(spacing: 2) {
+                            Text(L10n.t("detail_payload_mode_rendered", language))
+                                .font(.caption2.weight(showRaw ? .regular : .bold))
+                                .foregroundStyle(showRaw ? palette.textSecondary : .white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule().fill(showRaw ? Color.clear : palette.primary)
+                                )
+                            Text(L10n.t("detail_payload_mode_raw", language))
+                                .font(.caption2.weight(showRaw ? .bold : .regular))
+                                .foregroundStyle(showRaw ? .white : palette.textSecondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule().fill(showRaw ? palette.primary : Color.clear)
+                                )
+                        }
+                        .padding(2)
+                        .background(
+                            Capsule().fill(palette.appBackground)
+                        )
+                        .overlay(
+                            Capsule().stroke(palette.surfaceBorder, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.t("detail_payload_toggle_a11y", language))
+                    .accessibilityIdentifier("payloadMarkdownToggle")
+                }
+            }
+
+            if isMarkdownSupported && !showRaw {
+                SafeMarkdownContentView(
+                    source: field.value,
+                    isDark: colorScheme == .dark
+                )
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(8)
+                .padding(10)
                 .background(
                     RoundedRectangle(cornerRadius: 8)
                         .fill(palette.appBackground)
                 )
+                .overlay(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(palette.surfaceBorder)
+                        .frame(width: 3)
+                        .padding(.vertical, 6)
+                        .padding(.leading, 4)
+                }
                 .overlay(
                     RoundedRectangle(cornerRadius: 8)
                         .stroke(palette.surfaceBorder, lineWidth: 1)
                 )
+                .environment(\.openURL, OpenURLAction { url in
+                    guard let validURL = SafeMarkdownRenderer.validatedLinkURL(url) else {
+                        return .discarded
+                    }
+                    UIApplication.shared.open(validURL, options: [:], completionHandler: nil)
+                    return .handled
+                })
+            } else {
+                Text(verbatim: DecodedPayload.quoteLinesForDisplay(field.value))
+                    .font(.footnote.monospaced())
+                    .foregroundStyle(palette.textPrimary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(palette.appBackground)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(palette.surfaceBorder, lineWidth: 1)
+                    )
+            }
         }
         .padding(.vertical, 4)
+    }
+}
+
+/// Native SwiftUI renderer for `SafeMarkdownDocument` (`#487`) — zero WebView, zero HTML, zero network.
+private struct SafeMarkdownContentView: View {
+    @Environment(\.sentinelPalette) private var palette
+    let source: String
+    let isDark: Bool
+
+    private var codeBg: Color {
+        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)
+    }
+
+    var body: some View {
+        let document = SafeMarkdownRenderer.parse(source)
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(document.blocks.enumerated()), id: \.offset) { _, block in
+                blockView(block)
+            }
+        }
+        .padding(.leading, 6)
+        .textSelection(.enabled)
+    }
+
+    @ViewBuilder
+    private func blockView(_ block: SafeMarkdownBlock) -> some View {
+        switch block {
+        case .heading(let level, let inlines):
+            let headingFont: Font = {
+                switch level {
+                case 1: return .headline.bold()
+                case 2: return .subheadline.bold()
+                case 3: return .footnote.bold()
+                default: return .caption.bold()
+                }
+            }()
+            Text(SafeMarkdownRenderer.renderAttributedString(
+                inlines: inlines,
+                baseFont: headingFont,
+                textColor: palette.textPrimary,
+                secondaryColor: palette.textSecondary,
+                linkColor: palette.primary,
+                codeBackground: codeBg,
+                isBold: true
+            ))
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, level <= 2 ? 4 : 2)
+
+        case .paragraph(let inlines):
+            Text(SafeMarkdownRenderer.renderAttributedString(
+                inlines: inlines,
+                baseFont: .footnote,
+                textColor: palette.textPrimary,
+                secondaryColor: palette.textSecondary,
+                linkColor: palette.primary,
+                codeBackground: codeBg
+            ))
+            .fixedSize(horizontal: false, vertical: true)
+
+        case .codeBlock(let language, let code):
+            VStack(alignment: .leading, spacing: 4) {
+                if let language, !language.isEmpty {
+                    Text(verbatim: language)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(palette.textSecondary)
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Text(verbatim: code)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(palette.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(codeBg)
+            )
+
+        case .blockquote(let inlines):
+            HStack(alignment: .top, spacing: 8) {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(palette.primary.opacity(0.6))
+                    .frame(width: 3)
+                Text(SafeMarkdownRenderer.renderAttributedString(
+                    inlines: inlines,
+                    baseFont: .footnote,
+                    textColor: palette.textSecondary,
+                    secondaryColor: palette.textSecondary,
+                    linkColor: palette.primary,
+                    codeBackground: codeBg,
+                    isItalic: true
+                ))
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.vertical, 2)
+
+        case .bulletItem(let indent, let inlines):
+            HStack(alignment: .top, spacing: 6) {
+                Text(indent > 0 ? "◦" : "•")
+                    .font(.footnote.bold())
+                    .foregroundStyle(palette.textSecondary)
+                Text(SafeMarkdownRenderer.renderAttributedString(
+                    inlines: inlines,
+                    baseFont: .footnote,
+                    textColor: palette.textPrimary,
+                    secondaryColor: palette.textSecondary,
+                    linkColor: palette.primary,
+                    codeBackground: codeBg
+                ))
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.leading, CGFloat(indent) * 12)
+
+        case .numberedItem(let number, let indent, let inlines):
+            HStack(alignment: .top, spacing: 6) {
+                Text(verbatim: number)
+                    .font(.footnote.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(palette.textSecondary)
+                Text(SafeMarkdownRenderer.renderAttributedString(
+                    inlines: inlines,
+                    baseFont: .footnote,
+                    textColor: palette.textPrimary,
+                    secondaryColor: palette.textSecondary,
+                    linkColor: palette.primary,
+                    codeBackground: codeBg
+                ))
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.leading, CGFloat(indent) * 12)
+
+        case .thematicBreak:
+            Rectangle()
+                .fill(palette.surfaceBorder)
+                .frame(height: 1)
+                .padding(.vertical, 4)
+        }
     }
 }
 

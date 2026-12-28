@@ -121,6 +121,9 @@
     <string name="detail_locked_swipe_feedback">紅色高風險卡片已鎖定 — 請點擊下方 ✓ 核准。</string>
     <string name="detail_verifying">驗證中…</string>
     <string name="detail_payload_empty">無詳細請求內容。</string>
+    <string name="detail_payload_mode_rendered">渲染</string>
+    <string name="detail_payload_mode_raw">原始</string>
+    <string name="detail_payload_toggle_a11y">切換渲染或原始 Markdown</string>
 
     <!-- Toasts / errors -->
     <string name="toast_red_card_locked">紅色高風險卡片已鎖定 — 請開啟詳情頁核准。</string>

@@ -152,6 +152,9 @@
 "detail_payload_truncated" = "（伺服器已截斷超長內容）";
 "detail_payload_ref" = "引用：%@";
 "detail_payload_empty" = "此事件未附帶解碼後的請求內容。";
+"detail_payload_mode_rendered" = "渲染";
+"detail_payload_mode_raw" = "原始";
+"detail_payload_toggle_a11y" = "切換渲染或原始 Markdown";
 "detail_expired_banner" = "此請求已過期";
 "detail_removed_remotely_banner" = "此請求已不在待審核清單中";
 "detail_expired_label" = "已過期";
