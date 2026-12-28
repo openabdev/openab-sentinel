@@ -76,7 +76,8 @@ class SentinelMessagingService : FirebaseMessagingService() {
                     context = applicationContext,
                     eventId = eventId,
                     timeoutAfterMs = timeoutAfterMs,
-                    fallbackKey = fallbackKey
+                    fallbackKey = fallbackKey,
+                    finalTier = message.data["final_tier"]
                 )
                 if (!posted) {
                     Log.w(TAG, "FCM wake-up notification was not posted")

@@ -303,10 +303,6 @@ pub fn classify_operation_categories(
                                 push_unique("comment");
                                 matched = true;
                             }
-                            if f == "addLabelsToLabelable" {
-                                push_unique("label");
-                                matched = true;
-                            }
                             if matches!(f.as_str(), "createIssue" | "updateIssue") {
                                 push_unique("issue_create");
                                 matched = true;
@@ -336,8 +332,11 @@ pub fn classify_operation_categories(
         push_unique("merge");
     }
 
-    // 3. HTTP DELETE (repo/ref/comment/branch-protection/etc.).
-    if method_upper == "DELETE" {
+    // 3. HTTP DELETE (repo/ref/comment/branch-protection/etc.), excluding issue-level label
+    // removal (`DELETE /repos/{o}/{r}/issues/{n}/labels[/{name}]`) which belongs to `"label"`
+    // (`#460`). Repo-level label deletion (`DELETE /repos/{o}/{r}/labels/{name}`) still
+    // classifies as `"delete"` (`Red`).
+    if method_upper == "DELETE" && !is_issue_label_rest_action(&method_upper, &segs) {
         push_unique("delete");
     }
 
@@ -360,22 +359,15 @@ pub fn classify_operation_categories(
         return cats;
     }
 
-    // 6. Verdict markers & daily workflow REST endpoints.
+    // 6. Commit status, verdict markers & daily workflow REST endpoints.
+    if is_commit_status_rest_action(&method_upper, &segs) {
+        return vec!["commit_status"];
+    }
+
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let non_empty = |s: &str| !s.is_empty();
-    let hex_sha = |s: &str| (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit());
 
     let single = match (method_upper.as_str(), segs.as_slice()) {
-        // GitHub: commit status.
-        ("POST", [r, o, repo, statuses, sha])
-            if r.eq_ignore_ascii_case("repos")
-                && non_empty(o)
-                && non_empty(repo)
-                && statuses.eq_ignore_ascii_case("statuses")
-                && hex_sha(sha) =>
-        {
-            "verdict_markers"
-        }
         // GitHub: PR review.
         ("POST", [r, o, repo, pulls, num, reviews])
             if r.eq_ignore_ascii_case("repos")
@@ -503,8 +495,26 @@ pub fn classify_operation_categories(
         {
             "comment"
         }
-        // GitHub: labels.
-        ("POST", [r, o, repo, issues, num, labels])
+        // GitHub: issue-level label assignment / sync (POST, PUT, DELETE).
+        _ if is_issue_label_rest_action(&method_upper, &segs) => "label",
+        _ => "other",
+    };
+    vec![single]
+}
+
+/// Returns `true` for GitHub issue-level label assignment/sync REST operations (`#460`):
+/// - `POST /repos/{owner}/{repo}/issues/{n}/labels`
+/// - `PUT /repos/{owner}/{repo}/issues/{n}/labels`
+/// - `DELETE /repos/{owner}/{repo}/issues/{n}/labels`
+/// - `DELETE /repos/{owner}/{repo}/issues/{n}/labels/{name}`
+///
+/// Repo-level label definitions (`/repos/{owner}/{repo}/labels[/{name}]`) are explicitly
+/// excluded and return `false`.
+fn is_issue_label_rest_action(method_upper: &str, segs: &[&str]) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let non_empty = |s: &str| !s.is_empty();
+    match (method_upper, segs) {
+        ("POST" | "PUT" | "DELETE", [r, o, repo, issues, num, labels])
             if r.eq_ignore_ascii_case("repos")
                 && non_empty(o)
                 && non_empty(repo)
@@ -512,16 +522,45 @@ pub fn classify_operation_categories(
                 && digits(num)
                 && labels.eq_ignore_ascii_case("labels") =>
         {
-            "label"
+            true
         }
-        _ => "other",
-    };
-    vec![single]
+        ("DELETE", [r, o, repo, issues, num, labels, name])
+            if r.eq_ignore_ascii_case("repos")
+                && non_empty(o)
+                && non_empty(repo)
+                && issues.eq_ignore_ascii_case("issues")
+                && digits(num)
+                && labels.eq_ignore_ascii_case("labels")
+                && non_empty(name) =>
+        {
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Extract the primary canonical operation category for Layer 2 `[tier_overrides]` lookup (`#460`).
 pub fn classify_operation_category(method: &str, path: &str, body: Option<&[u8]>) -> &'static str {
     classify_operation_categories(method, path, body)[0]
+}
+
+/// Match GitHub commit status creation strictly: `POST /repos/{owner}/{repo}/statuses/{sha}`
+/// where `{owner}` and `{repo}` are non-empty and `{sha}` is a 7..=64-character hex git SHA
+/// with no extra trailing path segments (`#460`).
+fn is_commit_status_rest_action(method_upper: &str, segs: &[&str]) -> bool {
+    if method_upper != "POST" {
+        return false;
+    }
+    matches!(
+        segs,
+        [r, o, repo, statuses, sha]
+            if r.eq_ignore_ascii_case("repos")
+                && !o.is_empty()
+                && !repo.is_empty()
+                && statuses.eq_ignore_ascii_case("statuses")
+                && (7..=64).contains(&sha.len())
+                && sha.bytes().all(|b| b.is_ascii_hexdigit())
+    )
 }
 
 fn is_git_ref_mutation(method_upper: &str, segs: &[&str]) -> bool {
@@ -590,11 +629,32 @@ pub fn scan_payload_patterns(
         }
     }
 
+    // URL path-segment and query-parameter pattern scan (deterministic, linear-time).
+    // Scans BOTH raw and percent-decoded path segments and query keys/values so secrets in
+    // path inputs (e.g. `DELETE .../issues/{n}/labels/{name}`) or query strings cannot bypass
+    // Layer 3 escalation. Never logs raw path or query values — only deterministic category names.
+    for seg in raw_path.split('/') {
+        scan_url_component(seg, false, &mut push_cat);
+    }
+    if let Some((_, query)) = path.split('#').next().unwrap_or("").split_once('?') {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (key, val) = match pair.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (pair, None),
+            };
+            scan_url_component(key, true, &mut push_cat);
+            if let Some(v) = val {
+                scan_url_component(v, true, &mut push_cat);
+            }
+        }
+    }
+
     // Payload content pattern scan (deterministic, linear-time, placeholder-allowlisted).
     // Scans BOTH the raw UTF-8 body AND recursively decoded JSON string values/keys so
     // JSON `\uXXXX` escapes (e.g. `\u0067hp_...`) cannot bypass Layer 3 scanning (`#460` B3).
-    // Coverage scope: inspects request body bytes (path/query are handled by canonicalization
-    // & route/grant policy, not body-pattern scanning).
     if let Some(bytes) = body {
         if !bytes.is_empty() {
             let raw_text = String::from_utf8_lossy(bytes);
@@ -610,6 +670,60 @@ pub fn scan_payload_patterns(
     }
 
     (tier, categories)
+}
+
+fn scan_url_component(
+    raw: &str,
+    plus_as_space: bool,
+    push_cat: &mut impl FnMut(&'static str, RiskLevel),
+) {
+    if raw.is_empty() {
+        return;
+    }
+    scan_text_patterns(raw, push_cat);
+    if raw.contains('%') || (plus_as_space && raw.contains('+')) {
+        let decoded = percent_decode_lossy(raw, plus_as_space);
+        if decoded != raw {
+            scan_text_patterns(&decoded, push_cat);
+            if decoded.contains('%') {
+                let decoded2 = percent_decode_lossy(&decoded, false);
+                if decoded2 != decoded {
+                    scan_text_patterns(&decoded2, push_cat);
+                }
+            }
+        }
+    }
+}
+
+fn percent_decode_lossy(input: &str, plus_as_space: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        if plus_as_space && bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn collect_json_strings(val: &serde_json::Value, out: &mut Vec<String>) {
@@ -1793,7 +1907,6 @@ pending_window_secs = 10
         for query in [
             r#"mutation { addComment(input:{subjectId:"x",body:"hi"}) { clientMutationId } }"#,
             r#"mutation { updateIssueComment(input:{id:"x",body:"hi"}) { clientMutationId } }"#,
-            r#"mutation { addLabelsToLabelable(input:{labelableId:"x",labelIds:[]}) { clientMutationId } }"#,
             r#"mutation { addReaction(input:{subjectId:"x",content:THUMBS_UP}) { clientMutationId } }"#,
             r#"mutation { createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } }"#,
             r#"mutation { addPullRequestReview(input:{pullRequestId:"p"}) { clientMutationId } }"#,
@@ -2537,7 +2650,7 @@ pending_window_secs = 10
     #[tokio::test]
     async fn run_auto_approve_window_honors_policy_toml_tier_overrides() {
         let buf = SharedBuf::default();
-        // Configure verdict_markers = "red" in policy.toml -> even POST /statuses/{sha} MUST hold.
+        // Configure verdict_markers = "red" in policy.toml -> even POST /pulls/{num}/reviews MUST hold.
         let toml = format!(
             "{}\n[tier_overrides]\nverdict_markers = \"red\"\n",
             policy_toml("green", r#"["green"]"#)
@@ -2546,8 +2659,8 @@ pending_window_secs = 10
         let held = hold_one(
             &app.hold,
             "POST",
-            "/repos/org/repo/statuses/0123456789abcdef0123456789abcdef01234567",
-            br#"{"state":"success"}"#,
+            "/repos/org/repo/pulls/42/reviews",
+            br#"{"event":"APPROVE","body":"LGTM"}"#,
         );
         let out = run_auto_approve_window(
             &app,
@@ -2556,8 +2669,8 @@ pending_window_secs = 10
                 identity: "agent-a".into(),
                 route: "github".into(),
                 method: "POST".into(),
-                path: "/repos/org/repo/statuses/0123456789abcdef0123456789abcdef01234567".into(),
-                body: br#"{"state":"success"}"#.to_vec(),
+                path: "/repos/org/repo/pulls/42/reviews".into(),
+                body: br#"{"event":"APPROVE","body":"LGTM"}"#.to_vec(),
                 initial_generation: 1,
                 initial_max_tier: AutopilotMaxTier::Green,
                 initial_grant: Some(MatchedHoldGrant {
@@ -2794,25 +2907,29 @@ pending_window_secs = 10
         let sha1 = "0123456789abcdef0123456789abcdef01234567";
         let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-        let verdict_cases = [
+        let cases = [
             (
                 "POST",
                 format!("/repos/openabdev/openab-sentinel/statuses/{sha1}"),
+                "commit_status",
             ),
             (
                 "POST",
                 format!("/repos/openabdev/openab-sentinel/statuses/{sha256}"),
+                "commit_status",
             ),
             (
                 "POST",
                 "/repos/openabdev/openab-sentinel/statuses/deadbee".to_string(),
+                "commit_status",
             ),
             (
                 "POST",
                 "/repos/openabdev/openab-sentinel/pulls/42/reviews".to_string(),
+                "verdict_markers",
             ),
         ];
-        for (method, path) in &verdict_cases {
+        for (method, path, expected_cat) in &cases {
             let d = classify_tier_decision(
                 &overrides,
                 method,
@@ -2820,7 +2937,7 @@ pending_window_secs = 10
                 Some(br#"{"state":"success","context":"sentinel/verdict"}"#),
             );
             assert_eq!(d.base_tier, RiskLevel::None);
-            assert_eq!(d.category, "verdict_markers");
+            assert_eq!(d.category, *expected_cat);
             assert_eq!(d.override_tier, None);
             assert_eq!(d.pattern_tier, RiskLevel::None);
             assert_eq!(d.final_tier, RiskLevel::None);
@@ -2935,15 +3052,15 @@ pending_window_secs = 10
         assert_eq!(d_delete.override_tier, Some(RiskLevel::Orange));
         assert_eq!(d_delete.final_tier, RiskLevel::Orange);
 
-        let d_status = classify_tier_decision(
+        let d_review = classify_tier_decision(
             overrides,
             "POST",
-            "/repos/org/repo/statuses/0123456789abcdef0123456789abcdef01234567",
-            Some(br#"{"state":"success"}"#),
+            "/repos/org/repo/pulls/42/reviews",
+            Some(br#"{"event":"APPROVE"}"#),
         );
-        assert_eq!(d_status.category, "verdict_markers");
-        assert_eq!(d_status.override_tier, Some(RiskLevel::Orange));
-        assert_eq!(d_status.final_tier, RiskLevel::Orange);
+        assert_eq!(d_review.category, "verdict_markers");
+        assert_eq!(d_review.override_tier, Some(RiskLevel::Orange));
+        assert_eq!(d_review.final_tier, RiskLevel::Orange);
 
         let d_force = classify_tier_decision(
             overrides,
@@ -2970,6 +3087,7 @@ pending_window_secs = 10
     fn layer3_pattern_scan_escalates_only_and_overrides_any_lower_tier() {
         let overrides = TierOverrides::seeded_defaults()
             .with_override("verdict_markers", TierLevel::Green)
+            .with_override("commit_status", TierLevel::Green)
             .with_override("merge", TierLevel::Green);
 
         // 1. GREEN route matching Orange infra pattern -> escalates to ORANGE.
@@ -3459,5 +3577,446 @@ MIIEpAIBAAKCAQEA...
             evaluate_autopilot(rest_merge.final_tier, AutopilotMaxTier::Green, true, true),
             AutopilotOutcome::ManualHold
         );
+    }
+
+    #[test]
+    fn issue_level_label_operations_default_to_green_and_are_autopilot_eligible() {
+        let overrides = TierOverrides::seeded_defaults();
+
+        // REST issue-level label assignment / sync operations -> "label" -> Green.
+        let rest_cases: &[(&str, &str, Option<&[u8]>)] = &[
+            (
+                "POST",
+                "/repos/openabdev/openab-sentinel/issues/460/labels",
+                Some(br#"{"labels":["triage","priority:p1"]}"#),
+            ),
+            (
+                "PUT",
+                "/repos/openabdev/openab-sentinel/issues/460/labels",
+                Some(br#"{"labels":["in-progress"]}"#),
+            ),
+            (
+                "DELETE",
+                "/repos/openabdev/openab-sentinel/issues/460/labels",
+                None,
+            ),
+            (
+                "DELETE",
+                "/repos/openabdev/openab-sentinel/issues/460/labels/bug",
+                None,
+            ),
+            (
+                "DELETE",
+                "/repos/openabdev/openab-sentinel/issues/460/labels/status:ready",
+                None,
+            ),
+        ];
+
+        for (method, path, body) in rest_cases {
+            let d = classify_tier_decision(&overrides, method, path, *body);
+            assert_eq!(
+                d.category, "label",
+                "expected label category for {method} {path}, got {d:?}"
+            );
+            assert_eq!(d.base_tier, RiskLevel::None);
+            assert_eq!(d.override_tier, None);
+            assert_eq!(d.pattern_tier, RiskLevel::None);
+            assert_eq!(d.final_tier, RiskLevel::None, "{method} {path}");
+            assert!(d.scan_categories.is_empty(), "{method} {path}");
+            assert_eq!(
+                evaluate_autopilot(d.final_tier, AutopilotMaxTier::Green, true, false),
+                AutopilotOutcome::AutoApprove,
+                "{method} {path} must be autopilot-eligible under Green grant"
+            );
+        }
+
+        // Option (a): GraphQL label mutations (`Labelable` includes Discussions) stay Red (`other`).
+        let gql_cases: &[(&str, &[u8])] = &[
+            (
+                "addLabelsToLabelable",
+                br#"{"query":"mutation { addLabelsToLabelable(input:{labelableId:\"I_1\",labelIds:[\"L_1\"]}) { clientMutationId } }"}"#,
+            ),
+            (
+                "removeLabelsFromLabelable",
+                br#"{"query":"mutation { removeLabelsFromLabelable(input:{labelableId:\"I_1\",labelIds:[\"L_1\"]}) { clientMutationId } }"}"#,
+            ),
+        ];
+
+        for (op, body) in gql_cases {
+            let d = classify_tier_decision(&overrides, "POST", "/graphql", Some(body));
+            assert_eq!(d.category, "other", "GraphQL {op} must remain other/Red");
+            assert_eq!(d.override_tier, Some(RiskLevel::Red), "GraphQL {op}");
+            assert_eq!(d.final_tier, RiskLevel::Red, "GraphQL {op}");
+            assert_eq!(
+                evaluate_autopilot(d.final_tier, AutopilotMaxTier::Orange, true, true),
+                AutopilotOutcome::ManualHold,
+                "GraphQL {op} must hold under ManualHold"
+            );
+        }
+
+        // Policy override (`[tier_overrides] label = "orange"` / `"red"`) still takes effect.
+        let raised = TierOverrides::seeded_defaults().with_override("label", TierLevel::Orange);
+        let d_raised = classify_tier_decision(
+            &raised,
+            "DELETE",
+            "/repos/openabdev/openab-sentinel/issues/460/labels/bug",
+            None,
+        );
+        assert_eq!(d_raised.category, "label");
+        assert_eq!(d_raised.override_tier, Some(RiskLevel::Orange));
+        assert_eq!(d_raised.final_tier, RiskLevel::Orange);
+    }
+
+    #[test]
+    fn issue_level_label_operations_respect_layer3_monotonic_escalation() {
+        let overrides = TierOverrides::seeded_defaults().with_override("label", TierLevel::Green);
+
+        // Secret GitHub token in label payload MUST escalate to Red.
+        let ghp_body = br#"{"labels":["ghp_abcdefghijklmnopqrstuvwxyz0123456789"]}"#;
+        let d_ghp = classify_tier_decision(
+            &overrides,
+            "POST",
+            "/repos/openabdev/openab-sentinel/issues/460/labels",
+            Some(ghp_body),
+        );
+        assert_eq!(d_ghp.category, "label");
+        assert_eq!(d_ghp.override_tier, Some(RiskLevel::None));
+        assert_eq!(d_ghp.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_ghp.final_tier, RiskLevel::Red);
+        assert!(d_ghp
+            .scan_categories
+            .contains(&"credential_github_token".to_string()));
+        assert_eq!(
+            evaluate_autopilot(d_ghp.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        // Private key block in PUT label-sync payload MUST escalate to Red.
+        let pem_body = br#"{"labels":["-----BEGIN RSA PRIVATE KEY-----"]}"#;
+        let d_pem = classify_tier_decision(
+            &overrides,
+            "PUT",
+            "/repos/openabdev/openab-sentinel/issues/460/labels",
+            Some(pem_body),
+        );
+        assert_eq!(d_pem.category, "label");
+        assert_eq!(d_pem.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_pem.final_tier, RiskLevel::Red);
+        assert!(d_pem
+            .scan_categories
+            .contains(&"credential_private_key".to_string()));
+
+        // Secret token in URL path segment on DELETE .../labels/{name} (no body) MUST escalate to Red.
+        let ghp_tok = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let path_ghp = format!("/repos/openabdev/openab-sentinel/issues/460/labels/{ghp_tok}");
+        let d_path_ghp = classify_tier_decision(&overrides, "DELETE", &path_ghp, None);
+        assert_eq!(d_path_ghp.category, "label");
+        assert_eq!(d_path_ghp.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_path_ghp.final_tier, RiskLevel::Red);
+        assert!(d_path_ghp
+            .scan_categories
+            .contains(&"credential_github_token".to_string()));
+        assert!(
+            !d_path_ghp
+                .scan_categories
+                .iter()
+                .any(|c| c.contains(ghp_tok)),
+            "scan_categories must never contain raw secret values"
+        );
+        assert_eq!(
+            evaluate_autopilot(d_path_ghp.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        // Sentinel caller key in URL path segment (within GitHub's 50-char label limit) MUST escalate to Red.
+        let apk_tok = "apk_0123456789abcdef0123456789abcdef";
+        let path_apk = format!("/repos/openabdev/openab-sentinel/issues/460/labels/{apk_tok}");
+        let d_path_apk = classify_tier_decision(&overrides, "DELETE", &path_apk, None);
+        assert_eq!(d_path_apk.category, "label");
+        assert_eq!(d_path_apk.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_path_apk.final_tier, RiskLevel::Red);
+        assert!(d_path_apk
+            .scan_categories
+            .contains(&"credential_sentinel_key".to_string()));
+        assert_eq!(
+            evaluate_autopilot(d_path_apk.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        // Percent-encoded secret in URL path segment MUST escalate to Red with credential category.
+        let path_enc_ghp =
+            "/repos/openabdev/openab-sentinel/issues/460/labels/ghp%5Fabcdefghijklmnopqrstuvwxyz0123456789";
+        let d_path_enc = classify_tier_decision(&overrides, "DELETE", path_enc_ghp, None);
+        assert_eq!(d_path_enc.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_path_enc.final_tier, RiskLevel::Red);
+        assert!(d_path_enc
+            .scan_categories
+            .contains(&"credential_github_token".to_string()));
+        assert!(d_path_enc
+            .scan_categories
+            .contains(&"ambiguous_encoding".to_string()));
+        assert_eq!(
+            evaluate_autopilot(d_path_enc.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        // Secret token in query parameter value (raw and percent-encoded) MUST escalate to Red.
+        let query_raw =
+            format!("/repos/openabdev/openab-sentinel/issues/460/labels/bug?name={ghp_tok}");
+        let d_q_raw = classify_tier_decision(&overrides, "DELETE", &query_raw, None);
+        assert_eq!(d_q_raw.category, "label");
+        assert_eq!(d_q_raw.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_q_raw.final_tier, RiskLevel::Red);
+        assert!(d_q_raw
+            .scan_categories
+            .contains(&"credential_github_token".to_string()));
+        assert_eq!(
+            evaluate_autopilot(d_q_raw.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        let query_enc = "/repos/openabdev/openab-sentinel/issues/460/labels?name=ghp%5Fabcdefghijklmnopqrstuvwxyz0123456789";
+        let d_q_enc = classify_tier_decision(
+            &overrides,
+            "POST",
+            query_enc,
+            Some(br#"{"labels":["bug"]}"#),
+        );
+        assert_eq!(d_q_enc.category, "label");
+        assert_eq!(d_q_enc.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_q_enc.final_tier, RiskLevel::Red);
+        assert!(d_q_enc
+            .scan_categories
+            .contains(&"credential_github_token".to_string()));
+        assert_eq!(
+            evaluate_autopilot(d_q_enc.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        // Batched GraphQL mutation combining removeLabelsFromLabelable + deleteRepository -> Red.
+        let batched = br#"{"query":"mutation { a: removeLabelsFromLabelable(input:{}) { clientMutationId } b: deleteRepository(input:{}) { clientMutationId } }"}"#;
+        let d_batch = classify_tier_decision(&overrides, "POST", "/graphql", Some(batched));
+        assert_eq!(d_batch.final_tier, RiskLevel::Red);
+    }
+
+    #[test]
+    fn repo_level_label_definitions_remain_red_outside_issue_label_scope() {
+        let overrides = TierOverrides::seeded_defaults();
+
+        // Scope OUT: repo-level label definitions MUST remain Red.
+        let post_repo_label = classify_tier_decision(
+            &overrides,
+            "POST",
+            "/repos/openabdev/openab-sentinel/labels",
+            Some(br#"{"name":"new-label","color":"ededed"}"#),
+        );
+        assert_eq!(post_repo_label.category, "other");
+        assert_eq!(post_repo_label.final_tier, RiskLevel::Red);
+
+        let patch_repo_label = classify_tier_decision(
+            &overrides,
+            "PATCH",
+            "/repos/openabdev/openab-sentinel/labels/bug",
+            Some(br#"{"color":"ff0000"}"#),
+        );
+        assert_eq!(patch_repo_label.category, "other");
+        assert_eq!(patch_repo_label.final_tier, RiskLevel::Red);
+
+        let delete_repo_label = classify_tier_decision(
+            &overrides,
+            "DELETE",
+            "/repos/openabdev/openab-sentinel/labels/bug",
+            None,
+        );
+        assert_eq!(delete_repo_label.category, "delete");
+        assert_eq!(delete_repo_label.final_tier, RiskLevel::Red);
+
+        // Non-numeric issue segment or extra trailing segment must NOT match issue-level labels.
+        let bad_issue_num = classify_tier_decision(
+            &overrides,
+            "DELETE",
+            "/repos/openabdev/openab-sentinel/issues/abc/labels/bug",
+            None,
+        );
+        assert_eq!(bad_issue_num.category, "delete");
+        assert_eq!(bad_issue_num.final_tier, RiskLevel::Red);
+
+        let extra_seg = classify_tier_decision(
+            &overrides,
+            "DELETE",
+            "/repos/openabdev/openab-sentinel/issues/460/labels/bug/extra",
+            None,
+        );
+        assert_eq!(extra_seg.category, "delete");
+        assert_eq!(extra_seg.final_tier, RiskLevel::Red);
+
+        // GraphQL repo-level label mutations remain Red.
+        for (op, expected_cat) in [
+            ("createLabel", "other"),
+            ("updateLabel", "other"),
+            ("deleteLabel", "delete"),
+        ] {
+            let body =
+                format!(r#"{{"query":"mutation {{ {op}(input:{{}}) {{ clientMutationId }} }}"}}"#);
+            let d = classify_tier_decision(&overrides, "POST", "/graphql", Some(body.as_bytes()));
+            assert_eq!(d.category, expected_cat, "GraphQL {op}");
+            assert_eq!(d.final_tier, RiskLevel::Red, "GraphQL {op}");
+        }
+    }
+
+    #[test]
+    fn commit_status_defaults_to_green_and_auto_approves_under_green_grant() {
+        let overrides = TierOverrides::seeded_defaults();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let path = format!("/repos/openabdev/openab-sentinel/statuses/{sha}");
+        let body = br#"{"state":"success","context":"OpenAB PR Review","description":"LGTM"}"#;
+
+        let d = classify_tier_decision(&overrides, "POST", &path, Some(body));
+        assert_eq!(d.category, "commit_status");
+        assert_eq!(d.base_tier, RiskLevel::None);
+        assert_eq!(d.override_tier, None);
+        assert_eq!(d.pattern_tier, RiskLevel::None);
+        assert_eq!(d.final_tier, RiskLevel::None);
+        assert!(d.scan_categories.is_empty());
+
+        // Under a Green grant + Green max_tier, commit_status is eligible for autopilot auto-approve.
+        assert_eq!(
+            evaluate_autopilot(d.final_tier, AutopilotMaxTier::Green, true, false),
+            AutopilotOutcome::AutoApprove
+        );
+    }
+
+    #[test]
+    fn commit_status_layer3_monotonic_escalation_on_secrets() {
+        let overrides = TierOverrides::seeded_defaults();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let path = format!("/repos/openabdev/openab-sentinel/statuses/{sha}");
+
+        // 1. GitHub token in description -> escalates to Red / ManualHold.
+        let fake_gh_token = format!("ghp_{}", "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6");
+        let desc_body = format!(
+            r#"{{"state":"success","context":"OpenAB PR Review","description":"token {fake_gh_token}"}}"#
+        );
+        let d_desc = classify_tier_decision(&overrides, "POST", &path, Some(desc_body.as_bytes()));
+        assert_eq!(d_desc.category, "commit_status");
+        assert_eq!(d_desc.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_desc.final_tier, RiskLevel::Red);
+        assert!(d_desc
+            .scan_categories
+            .contains(&"credential_github_token".to_string()));
+        assert_eq!(
+            evaluate_autopilot(d_desc.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        // 2. PEM private key in target_url -> escalates to Red / ManualHold.
+        let pem_body = br#"{"state":"success","context":"OpenAB PR Review","target_url":"https://example.com/?k=-----BEGIN RSA PRIVATE KEY-----
+MIIE..."}"#;
+        let d_pem = classify_tier_decision(&overrides, "POST", &path, Some(pem_body));
+        assert_eq!(d_pem.category, "commit_status");
+        assert_eq!(d_pem.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_pem.final_tier, RiskLevel::Red);
+        assert_eq!(
+            evaluate_autopilot(d_pem.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+    }
+
+    #[test]
+    fn commit_status_tier_override_in_policy_toml_escalates_to_red() {
+        let toml = format!(
+            "{}\n[tier_overrides]\ncommit_status = \"red\"\n",
+            policy_toml("green", r#"["green"]"#)
+        );
+        let cfg = ap_core::config::load(&toml).expect("commit_status override must be accepted");
+        let snap = ap_core::policy::Snapshot::from_config(&cfg);
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let path = format!("/repos/openabdev/openab-sentinel/statuses/{sha}");
+        let body = br#"{"state":"success","context":"OpenAB PR Review","description":"LGTM"}"#;
+
+        let d = classify_tier_decision(snap.tier_overrides(), "POST", &path, Some(body));
+        assert_eq!(d.category, "commit_status");
+        assert_eq!(d.override_tier, Some(RiskLevel::Red));
+        assert_eq!(d.final_tier, RiskLevel::Red);
+        assert_eq!(
+            evaluate_autopilot(d.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+    }
+
+    #[test]
+    fn commit_status_negative_scope_cases_fail_closed_to_red() {
+        let overrides = TierOverrides::seeded_defaults();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let sha65 = "a".repeat(65);
+
+        let negative_cases = [
+            (
+                "DELETE",
+                format!("/repos/openabdev/openab-sentinel/statuses/{sha}"),
+                "delete",
+            ),
+            (
+                "POST",
+                "/repos/openabdev/openab-sentinel/statuses/not-a-sha".to_string(),
+                "other",
+            ),
+            (
+                "POST",
+                format!("/repos/openabdev/openab-sentinel/statuses/{sha}/extra"),
+                "other",
+            ),
+            (
+                "POST",
+                "/repos/openabdev/openab-sentinel/statuses/abc123".to_string(),
+                "other",
+            ),
+            ("POST", format!("/repos/o/r/statuses/{sha65}"), "other"),
+            (
+                "PUT",
+                format!("/repos/openabdev/openab-sentinel/statuses/{sha}"),
+                "other",
+            ),
+            (
+                "PATCH",
+                format!("/repos/openabdev/openab-sentinel/statuses/{sha}"),
+                "other",
+            ),
+            // Sibling / similar non-status path families must NOT widen commit_status.
+            ("POST", format!("/repos/o/r/status/{sha}"), "other"),
+            ("POST", format!("/repos/o/r/commits/{sha}/status"), "other"),
+            (
+                "POST",
+                format!("/repos/o/r/commits/{sha}/statuses"),
+                "other",
+            ),
+            (
+                "POST",
+                "/repos/o/r/deployments/1/statuses".to_string(),
+                "other",
+            ),
+            ("POST", "/repos/o/r/check-runs".to_string(), "other"),
+            // Empty owner / repo segments must fail closed.
+            ("POST", format!("/repos//r/statuses/{sha}"), "other"),
+            ("POST", format!("/repos/o//statuses/{sha}"), "other"),
+        ];
+
+        for (method, path, expected_cat) in &negative_cases {
+            let d =
+                classify_tier_decision(&overrides, method, path, Some(br#"{"state":"success"}"#));
+            assert_eq!(
+                d.category, *expected_cat,
+                "method={method} path={path} must classify as {expected_cat}"
+            );
+            assert_eq!(
+                d.final_tier,
+                RiskLevel::Red,
+                "method={method} path={path} must fail closed to Red"
+            );
+            assert_eq!(
+                evaluate_autopilot(d.final_tier, AutopilotMaxTier::Orange, true, true),
+                AutopilotOutcome::ManualHold
+            );
+        }
     }
 }

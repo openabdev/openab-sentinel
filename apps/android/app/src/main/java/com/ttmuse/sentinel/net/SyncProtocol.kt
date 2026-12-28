@@ -102,11 +102,27 @@ sealed class ServerSyncMessage {
         fun isSyncFrame(obj: JSONObject): Boolean =
             obj.optString("type") in SYNC_FRAME_TYPES
 
+        private fun requireNonBlankEpoch(obj: JSONObject, frameType: String): String {
+            val epoch = obj.getString("epoch").trim()
+            if (epoch.isEmpty()) {
+                throw IllegalArgumentException("Malformed $frameType frame: blank epoch")
+            }
+            return epoch
+        }
+
+        private fun requireNonNegativeSeq(obj: JSONObject, field: String, frameType: String): Long {
+            val value = obj.getLong(field)
+            if (value < 0L) {
+                throw IllegalArgumentException("Malformed $frameType frame: negative $field=$value")
+            }
+            return value
+        }
+
         fun fromJson(obj: JSONObject): ServerSyncMessage = when (val type = obj.getString("type")) {
             "snapshot" -> {
-                val epoch = obj.getString("epoch")
-                val snapshotSeq = obj.getLong("snapshot_seq")
-                val oldestRetainedSeq = obj.getLong("oldest_retained_seq")
+                val epoch = requireNonBlankEpoch(obj, "snapshot")
+                val snapshotSeq = requireNonNegativeSeq(obj, "snapshot_seq", "snapshot")
+                val oldestRetainedSeq = requireNonNegativeSeq(obj, "oldest_retained_seq", "snapshot")
                 val reason = SnapshotReason.fromWire(obj.getString("reason"))
                 val pendingArr = obj.getJSONArray("pending")
                 val pending = buildList(pendingArr.length()) {
@@ -123,8 +139,8 @@ sealed class ServerSyncMessage {
                 )
             }
             "event" -> {
-                val epoch = obj.getString("epoch")
-                val seq = obj.getLong("seq")
+                val epoch = requireNonBlankEpoch(obj, "event")
+                val seq = requireNonNegativeSeq(obj, "seq", "event")
                 val eventId = obj.getString("event_id")
                 val kind = SyncEventKind.fromWire(obj.getString("kind"))
                 val payload = GateEvent.fromJson(obj.getJSONObject("payload"))
@@ -137,13 +153,13 @@ sealed class ServerSyncMessage {
                 )
             }
             "replay_complete" -> ReplayComplete(
-                epoch = obj.getString("epoch"),
-                latestSeq = obj.getLong("latest_seq")
+                epoch = requireNonBlankEpoch(obj, "replay_complete"),
+                latestSeq = requireNonNegativeSeq(obj, "latest_seq", "replay_complete")
             )
             "gap" -> Gap(
-                epoch = obj.getString("epoch"),
-                expectedSeq = obj.getLong("expected_seq"),
-                receivedSeq = obj.getLong("received_seq")
+                epoch = requireNonBlankEpoch(obj, "gap"),
+                expectedSeq = requireNonNegativeSeq(obj, "expected_seq", "gap"),
+                receivedSeq = requireNonNegativeSeq(obj, "received_seq", "gap")
             )
             else -> throw IllegalArgumentException("Unknown server sync message type: $type")
         }

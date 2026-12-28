@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""
+gh-gate — AGY local helper for routing GitHub REST/GraphQL requests through
+Sentinel Gate on p1 (https://p1.tailb836bb.ts.net:8444/github).
+
+Security properties:
+- Reads caller key from ~/.config/oab-sentinel/agy-caller.key (0600) at runtime.
+- Reads GitHub token from `gh auth token --user chaodu-agent` at runtime.
+- Never passes secrets in process argv, never logs or prints secrets.
+
+oablab org exception handling:
+- Repo-scoped paths (/repos/oablab/**) are covered by Sentinel Gate policy and
+  always route through p1.
+- Org-level paths (/orgs/oablab/**) are not yet granted in policy.toml:
+  * Temporary exception: GET reads on /orgs/oablab/** may stay direct ONLY when
+    explicitly opted in via `--direct-oablab-org-read`.
+  * Writes (POST/PATCH/PUT/DELETE) on /orgs/oablab/** are NEVER sent directly
+    and are always blocked if direct bypass is attempted.
+"""
+
+import argparse
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+GATE_BASE_URL = os.environ.get(
+    "OAB_SENTINEL_GITHUB_URL", "https://p1.tailb836bb.ts.net:8444/github"
+).rstrip("/")
+KEY_PATH = os.path.expanduser(
+    os.environ.get("OAB_SENTINEL_CALLER_KEY_FILE", "~/.config/oab-sentinel/agy-caller.key")
+)
+GH_USER = os.environ.get("OAB_SENTINEL_GH_USER", "chaodu-agent")
+DEFAULT_TIMEOUT_SECS = 630  # exceeds gate hold_secs (600)
+SENTINEL_REASON_SAFE_CHARS = " -._~:/?#[]@!$&'()*+,;="
+
+
+def encode_sentinel_reason(reason: str) -> str:
+    """Percent-encode UTF-8 reason text into an ASCII-safe X-Sentinel-Reason header value."""
+    return urllib.parse.quote(reason, safe=SENTINEL_REASON_SAFE_CHARS, encoding="utf-8")
+
+
+def read_caller_key() -> str:
+    if not os.path.exists(KEY_PATH):
+        raise SystemExit(f"gh-gate: caller key file not found: {KEY_PATH}")
+    with open(KEY_PATH, "r", encoding="utf-8") as f:
+        key = f.read().strip()
+    if not key:
+        raise SystemExit(f"gh-gate: caller key file is empty: {KEY_PATH}")
+    return key
+
+
+def read_gh_token() -> str:
+    cmd = ["gh", "auth", "token", "--user", GH_USER]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        proc = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise SystemExit("gh-gate: failed to obtain GitHub token via `gh auth token`")
+    return proc.stdout.strip()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="gh-gate",
+        description="Route GitHub API requests through p1 Sentinel Gate (identity: agy-github-pilot).",
+    )
+    parser.add_argument(
+        "path",
+        help="GitHub API path starting with '/' (e.g. /repos/openabdev/openab-sentinel/issues/420 or /graphql)",
+    )
+    parser.add_argument(
+        "-X", "--method", default="GET", help="HTTP method (default: GET)"
+    )
+    parser.add_argument(
+        "-r",
+        "--reason",
+        default=None,
+        help="Human-readable reason sent in X-Sentinel-Reason header (shown on Sentinel approval cards)",
+    )
+    parser.add_argument(
+        "-d",
+        "--data",
+        default=None,
+        help="JSON request body string (or '-' to read from stdin)",
+    )
+    parser.add_argument(
+        "--data-file",
+        default=None,
+        help="Path to file containing JSON request body",
+    )
+    parser.add_argument(
+        "-i",
+        "--include",
+        action="store_true",
+        help="Print HTTP status line and response headers to stderr",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_TIMEOUT_SECS,
+        help=f"Request timeout in seconds (default: {DEFAULT_TIMEOUT_SECS})",
+    )
+    parser.add_argument(
+        "--direct-oablab-org-read",
+        action="store_true",
+        help="Temporary exception: allow direct GET read to api.github.com for /orgs/oablab/** only (writes are NEVER sent directly)",
+    )
+
+    args = parser.parse_args()
+    method = args.method.upper()
+    path = args.path if args.path.startswith("/") else "/" + args.path
+
+    # Enforce oablab org exception policy
+    use_direct = False
+    if path.startswith("/orgs/oablab"):
+        if method != "GET":
+            print(
+                "gh-gate: refusing non-GET request to /orgs/oablab/** "
+                "(writes are NEVER sent directly; add policy grant on p1 first).",
+                file=sys.stderr,
+            )
+            return 2
+        if args.direct_oablab_org_read:
+            use_direct = True
+            print(
+                "gh-gate: WARNING using temporary direct read exception for GET /orgs/oablab/**",
+                file=sys.stderr,
+            )
+    elif args.direct_oablab_org_read:
+        print(
+            "gh-gate: --direct-oablab-org-read is only permitted for GET /orgs/oablab/**",
+            file=sys.stderr,
+        )
+        return 2
+
+    body_bytes = None
+    if args.data is not None and args.data_file is not None:
+        print("gh-gate: specify at most one of --data or --data-file", file=sys.stderr)
+        return 2
+    if args.data is not None:
+        raw = sys.stdin.read() if args.data == "-" else args.data
+        body_bytes = raw.encode("utf-8")
+    elif args.data_file is not None:
+        with open(args.data_file, "rb") as f:
+            body_bytes = f.read()
+
+    token = read_gh_token()
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "agy-gh-gate/1.0",
+    }
+    if body_bytes is not None:
+        headers["Content-Type"] = "application/json"
+
+    if use_direct:
+        url = f"https://api.github.com{path}"
+    else:
+        caller_key = read_caller_key()
+        url = f"{GATE_BASE_URL}{path}"
+        headers["X-Ap-Caller-Key"] = caller_key
+        if args.reason:
+            headers["X-Sentinel-Reason"] = encode_sentinel_reason(args.reason)
+
+    req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=args.timeout) as resp:
+            status = resp.status
+            resp_body = resp.read()
+            if args.include:
+                print(f"HTTP {status}", file=sys.stderr)
+                for k, v in resp.headers.items():
+                    print(f"{k}: {v}", file=sys.stderr)
+                print("", file=sys.stderr)
+            sys.stdout.buffer.write(resp_body)
+            if resp_body and not resp_body.endswith(b"\n"):
+                sys.stdout.buffer.write(b"\n")
+            return 0
+    except urllib.error.HTTPError as e:
+        err_body = e.read()
+        if args.include:
+            print(f"HTTP {e.code}", file=sys.stderr)
+            for k, v in e.headers.items():
+                print(f"{k}: {v}", file=sys.stderr)
+            print("", file=sys.stderr)
+        else:
+            print(f"gh-gate: HTTP {e.code} {e.reason}", file=sys.stderr)
+        if err_body:
+            sys.stdout.buffer.write(err_body)
+            if not err_body.endswith(b"\n"):
+                sys.stdout.buffer.write(b"\n")
+        return 1
+    except Exception as e:
+        # Never risk leaking headers/secrets in exception messages
+        print(f"gh-gate: request error: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

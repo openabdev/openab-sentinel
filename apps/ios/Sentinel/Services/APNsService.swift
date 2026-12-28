@@ -11,11 +11,25 @@ struct APNsWakePayload: Codable, Equatable {
     let eventId: String
     let action: String
     let target: String
+    let finalTier: String?
+
+    init(
+        eventId: String,
+        action: String = "",
+        target: String = "",
+        finalTier: String? = nil
+    ) {
+        self.eventId = eventId
+        self.action = action
+        self.target = target
+        self.finalTier = finalTier
+    }
 
     enum CodingKeys: String, CodingKey {
         case eventId = "event_id"
         case action
         case target
+        case finalTier = "final_tier"
     }
 }
 

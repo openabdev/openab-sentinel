@@ -569,7 +569,7 @@ mod tests {
             method: "POST".into(),
             path: "/repos/openabdev/openab-sentinel/statuses/deadbee?token=secret".into(),
             base_tier: "green",
-            category: "verdict_markers",
+            category: "commit_status",
             override_tier: None,
             pattern_tier: "green",
             final_tier: "green",
@@ -603,7 +603,7 @@ mod tests {
             ]
         );
         assert_eq!(v["base_tier"], "green");
-        assert_eq!(v["category"], "verdict_markers");
+        assert_eq!(v["category"], "commit_status");
         assert_eq!(v["override_tier"], serde_json::Value::Null);
         assert_eq!(v["pattern_tier"], "green");
         assert_eq!(v["final_tier"], "green");

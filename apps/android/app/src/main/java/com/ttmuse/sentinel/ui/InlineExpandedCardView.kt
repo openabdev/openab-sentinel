@@ -5,6 +5,12 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.TextPaint
+import android.text.TextUtils
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
 import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
@@ -16,12 +22,14 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.core.view.ViewCompat
 import com.ttmuse.sentinel.R
 import com.ttmuse.sentinel.model.AppLanguage
 import com.ttmuse.sentinel.model.CanonicalPalette
 import com.ttmuse.sentinel.model.DecisionKind
 import com.ttmuse.sentinel.model.DecodedPayload
 import com.ttmuse.sentinel.model.GateEvent
+import com.ttmuse.sentinel.model.GitHubTargetLink
 import com.ttmuse.sentinel.model.RiskLevel
 import com.ttmuse.sentinel.model.SemanticColors
 import kotlin.math.abs
@@ -43,7 +51,8 @@ class InlineExpandedCardView(
     context: Context,
     private val onDecision: (GateEvent, DecisionKind) -> Unit,
     private val onCollapse: () -> Unit,
-    private val onExpired: (GateEvent) -> Unit
+    private val onExpired: (GateEvent) -> Unit,
+    private val onOpenExternalUrl: (String) -> Unit = {}
 ) : FrameLayout(context) {
 
     private val density = context.resources.displayMetrics.density
@@ -517,8 +526,12 @@ class InlineExpandedCardView(
         val smallPad = (8 * density).toInt()
         val medPad = (12 * density).toInt()
 
+        val githubTarget = evt.githubTargetLink
+        val linkColor = if (expired) secondaryText else pal.primary
+
         bodyContent.addView(TextView(context).apply {
-            text = "${evt.action}  •  ${AppLocalizer.riskLabel(lctx, evt.risk)}"
+            val actionLine = "${evt.action}  •  ${AppLocalizer.riskLabel(lctx, evt.risk)}"
+            applyGitHubLinkSpans(this, actionLine, githubTarget, linkColor)
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(if (expired) secondaryText else Color.parseColor(SemanticColors.riskTextHex(evt.risk, isDark)))
@@ -526,7 +539,7 @@ class InlineExpandedCardView(
 
         if (evt.title.isNotBlank()) {
             bodyContent.addView(TextView(context).apply {
-                text = evt.title
+                applyGitHubLinkSpans(this, evt.title, githubTarget, linkColor)
                 textSize = 20f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(primaryText)
@@ -630,14 +643,78 @@ class InlineExpandedCardView(
             })
         }
 
-        // Decoded request payload (plain text only, untrusted input quote isolation) (#272)
+        // Decoded request payload (collapsed by default, #480; plain text only, quote-isolated, #272)
         bodyContent.addView(makeDivider(borderColor, medPad))
-        bodyContent.addView(TextView(context).apply {
+        val toggleLabelView = TextView(context).apply {
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(if (expired) secondaryText else primaryText)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val toggleChevronView = TextView(context).apply {
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(secondaryText)
+            setPadding(smallPad, 0, 0, 0)
+        }
+        val payloadContentContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            tag = "detailPayloadContent"
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val payloadToggleRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            tag = "detailPayloadToggleButton"
+            background = GradientDrawable().apply {
+                setColor(if (expired) surfaceColor else pal.appBackground)
+                setStroke((1 * density).toInt().coerceAtLeast(1), borderColor)
+                cornerRadius = 8f * density
+            }
+            setPadding(medPad, (10 * density).toInt(), medPad, (10 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = smallPad
+                bottomMargin = smallPad
+            }
+            addView(toggleLabelView)
+            addView(toggleChevronView)
+        }
+        fun applyPayloadExpandedUi(expanded: Boolean) {
+            val label = lctx.getString(
+                if (expanded) R.string.detail_payload_collapse else R.string.detail_payload_expand
+            )
+            val stateDesc = lctx.getString(
+                if (expanded) R.string.detail_payload_state_expanded else R.string.detail_payload_state_collapsed
+            )
+            toggleLabelView.text = label
+            toggleChevronView.text = if (expanded) "▴" else "▾"
+            payloadToggleRow.contentDescription = label
+            payloadToggleRow.isSelected = expanded
+            ViewCompat.setStateDescription(payloadToggleRow, stateDesc)
+            payloadContentContainer.visibility = if (expanded) View.VISIBLE else View.GONE
+        }
+        payloadToggleRow.setOnClickListener {
+            val expanded = state.togglePayloadExpanded()
+            applyPayloadExpandedUi(expanded)
+        }
+        bodyContent.addView(payloadToggleRow)
+
+        payloadContentContainer.addView(TextView(context).apply {
             text = lctx.getString(R.string.detail_payload_heading)
             textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(if (expired) secondaryText else pal.titleText)
-            setPadding(0, smallPad, 0, smallPad / 2)
+            setPadding(0, (2 * density).toInt(), 0, smallPad / 2)
         })
 
         val payload = evt.payload
@@ -671,10 +748,10 @@ class InlineExpandedCardView(
                     setTextColor(primaryText)
                     setTextIsSelectable(true)
                 })
-                bodyContent.addView(box)
+                payloadContentContainer.addView(box)
             }
             if (payload.truncated) {
-                bodyContent.addView(TextView(context).apply {
+                payloadContentContainer.addView(TextView(context).apply {
                     text = lctx.getString(R.string.detail_payload_truncated)
                     textSize = 11f
                     setTextColor(Color.parseColor(SemanticColors.warningTextHex(isDark)))
@@ -682,13 +759,15 @@ class InlineExpandedCardView(
                 })
             }
         } else {
-            bodyContent.addView(TextView(context).apply {
+            payloadContentContainer.addView(TextView(context).apply {
                 text = lctx.getString(R.string.detail_payload_empty)
                 textSize = 12f
                 setTextColor(secondaryText)
                 setPadding(0, 0, 0, smallPad)
             })
         }
+        applyPayloadExpandedUi(state.isPayloadExpanded)
+        bodyContent.addView(payloadContentContainer)
 
         // Metadata section
         bodyContent.addView(makeDivider(borderColor, medPad))
@@ -766,6 +845,42 @@ class InlineExpandedCardView(
             topMargin = topMarginPx
             bottomMargin = (4 * density).toInt()
         }
+    }
+
+    private fun applyGitHubLinkSpans(
+        textView: TextView,
+        rawText: String,
+        target: GitHubTargetLink?,
+        linkColor: Int
+    ) {
+        val ranges = target?.let { GitHubTargetLink.findReferenceRanges(rawText, it) }.orEmpty()
+        if (target == null || ranges.isEmpty()) {
+            textView.text = rawText
+            return
+        }
+        val spannable = SpannableString(rawText)
+        for (range in ranges) {
+            spannable.setSpan(
+                object : ClickableSpan() {
+                    override fun onClick(widget: View) {
+                        val validUrl = GitHubTargetLink.validatedWebUrl(target.url) ?: return
+                        onOpenExternalUrl(validUrl)
+                    }
+
+                    override fun updateDrawState(ds: TextPaint) {
+                        super.updateDrawState(ds)
+                        ds.color = linkColor
+                        ds.isUnderlineText = true
+                    }
+                },
+                range.first,
+                range.last + 1,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+        textView.text = spannable
+        textView.movementMethod = LinkMovementMethod.getInstance()
+        textView.highlightColor = Color.TRANSPARENT
     }
 
     private fun metaLine(label: String, value: String, color: Int): TextView = TextView(context).apply {

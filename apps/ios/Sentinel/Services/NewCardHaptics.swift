@@ -215,27 +215,59 @@ enum WakeupNotificationBuilder {
         return "\(eventIdentifierPrefix)\(trimmed)"
     }
 
-    static func genericContent(language: AppLanguage) -> GenericWakeupNotificationContent {
-        GenericWakeupNotificationContent(
-            title: L10n.t("notif_wakeup_title", language),
+    static func canonicalTier(for risk: GateEvent.RiskLevel) -> String {
+        switch risk {
+        case .none: return "green"
+        case .orange: return "orange"
+        case .red: return "red"
+        }
+    }
+
+    static func genericContent(
+        language: AppLanguage,
+        risk: GateEvent.RiskLevel? = nil
+    ) -> GenericWakeupNotificationContent {
+        let titleKey: String
+        if let risk {
+            switch risk {
+            case .none:
+                titleKey = "notif_wakeup_title_green"
+            case .orange:
+                titleKey = "notif_wakeup_title_orange"
+            case .red:
+                titleKey = "notif_wakeup_title_red"
+            }
+        } else {
+            titleKey = "notif_wakeup_title"
+        }
+        return GenericWakeupNotificationContent(
+            title: L10n.t(titleKey, language),
             body: L10n.t("notif_wakeup_body", language)
         )
     }
 
     static func makeContent(
         language: AppLanguage,
-        eventId: String? = nil
+        eventId: String? = nil,
+        risk: GateEvent.RiskLevel? = nil
     ) -> UNMutableNotificationContent {
-        let generic = genericContent(language: language)
+        let generic = genericContent(language: language, risk: risk)
         let content = UNMutableNotificationContent()
         content.title = generic.title
         content.body = generic.body
         content.sound = .default
         content.categoryIdentifier = categoryIdentifier
         content.interruptionLevel = .active
+        var info: [AnyHashable: Any] = [:]
         if let trimmed = eventId?.trimmingCharacters(in: .whitespacesAndNewlines),
            !trimmed.isEmpty {
-            content.userInfo = ["event_id": trimmed]
+            info["event_id"] = trimmed
+        }
+        if let risk {
+            info["final_tier"] = canonicalTier(for: risk)
+        }
+        if !info.isEmpty {
+            content.userInfo = info
         }
         return content
     }

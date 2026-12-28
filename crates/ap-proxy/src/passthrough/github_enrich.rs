@@ -26,14 +26,99 @@ use http::header;
 use super::PtApp;
 use crate::forward;
 
-const ENRICH_TIMEOUT: Duration = Duration::from_secs(2);
+const ENRICH_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_CHECK_RUN_PAGES: usize = 10;
 
-/// Maximum number of concurrent background dry-run enrichment lookups.
+/// Maximum number of concurrent background enrichment lookups (shared across dry-run and hold).
 pub(crate) const MAX_CONCURRENT_ENRICHMENTS: usize = 4;
+
+/// Short-TTL cache window for successful/partial hold-path enrichment lookups (`#481`).
+const HOLD_ENRICH_CACHE_TTL: Duration = Duration::from_secs(15);
+
+/// Shorter TTL for failed hold-path enrichment lookups so spam on a broken target stays bounded
+/// while transient upstream errors recover quickly (`#481`).
+const HOLD_ENRICH_FAILURE_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Maximum number of cached hold-path enrichment entries per proxy instance.
+const MAX_ENRICH_CACHE_ENTRIES: usize = 512;
 
 /// Maximum upstream response body size read for any single enrichment call (1 MiB).
 pub(crate) const MAX_ENRICHMENT_BODY_BYTES: usize = 1024 * 1024;
+
+/// Cacheable subset of [`GitHubCard`] fields populated by upstream enrichment (`#481`).
+#[derive(Clone, Debug)]
+pub(crate) struct CachedEnrichment {
+    pub org_repo: Option<String>,
+    pub pr_number: Option<u64>,
+    pub pr_title: Option<String>,
+    pub pr_author: Option<String>,
+    pub head_sha: Option<String>,
+    pub ci_state: Option<CiState>,
+    pub diff_stat: Option<String>,
+    pub body_excerpt: Option<String>,
+    pub repo_private: Option<bool>,
+    pub enrichment_status: String,
+}
+
+impl CachedEnrichment {
+    fn from_card(card: &GitHubCard) -> Self {
+        Self {
+            org_repo: card.org_repo.clone(),
+            pr_number: card.pr_number,
+            pr_title: card.pr_title.clone(),
+            pr_author: card.pr_author.clone(),
+            head_sha: card.head_sha.clone(),
+            ci_state: card.ci_state,
+            diff_stat: card.diff_stat.clone(),
+            body_excerpt: card.body_excerpt.clone(),
+            repo_private: card.repo_private,
+            enrichment_status: card.enrichment_status.clone(),
+        }
+    }
+
+    fn apply_to_card(&self, card: &mut GitHubCard) {
+        if self.org_repo.is_some() {
+            card.org_repo = self.org_repo.clone();
+        }
+        if self.pr_number.is_some() {
+            card.pr_number = self.pr_number;
+        }
+        card.pr_title = self.pr_title.clone();
+        card.pr_author = self.pr_author.clone();
+        card.head_sha = self.head_sha.clone();
+        card.ci_state = self.ci_state;
+        card.diff_stat = self.diff_stat.clone();
+        card.body_excerpt = self.body_excerpt.clone();
+        card.repo_private = self.repo_private;
+        card.enrichment_status = self.enrichment_status.clone();
+    }
+
+    fn ttl(&self) -> Duration {
+        if self.enrichment_status == "lookup_failed" {
+            HOLD_ENRICH_FAILURE_CACHE_TTL
+        } else {
+            HOLD_ENRICH_CACHE_TTL
+        }
+    }
+}
+
+pub(crate) type HoldInflightMap =
+    HashMap<(String, String), tokio::sync::broadcast::Sender<CachedEnrichment>>;
+pub(crate) type EnrichmentCacheMap =
+    HashMap<(String, String), (std::time::Instant, CachedEnrichment)>;
+
+struct HoldInflightGuard {
+    inflight: Arc<Mutex<HoldInflightMap>>,
+    key: (String, String),
+}
+
+impl Drop for HoldInflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.inflight.lock() {
+            map.remove(&self.key);
+        }
+    }
+}
 
 /// Removes an in-flight enrichment key on drop (normal completion, timeout, cancellation, or panic).
 pub(super) struct InflightGuard {
@@ -91,6 +176,42 @@ fn enrichment_request(
         .header(header::ACCEPT, "application/vnd.github+json")
 }
 
+/// Validate a single GitHub path segment (`owner` or `repo`) strictly to prevent path traversal
+/// or SSRF when constructing upstream enrichment URLs.
+fn is_valid_github_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 100
+        && seg != "."
+        && seg != ".."
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Strictly validate an `owner/repo` pair before interpolating into a GitHub API path.
+fn validate_org_repo(org_repo: &str) -> Option<(&str, &str)> {
+    let (owner, repo) = org_repo.split_once('/')?;
+    if repo.contains('/') {
+        return None;
+    }
+    if is_valid_github_segment(owner) && is_valid_github_segment(repo) {
+        Some((owner, repo))
+    } else {
+        None
+    }
+}
+
+/// Strictly validate a Git commit SHA / ref token (single ASCII alphanumeric/`-`/`_` segment,
+/// bounded length, no path/query/fragment delimiters) before interpolating into commit status /
+/// check-runs enrichment URLs.
+fn is_valid_git_sha(sha: &str) -> bool {
+    !sha.is_empty()
+        && sha.len() <= 64
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 /// Resolve a pagination `Link: rel="next"` URL only if it is relative or matches the configured
 /// route upstream's exact origin (scheme, case-insensitive host, and effective port via
 /// `port_or_known_default`), preventing `Authorization` leakage to foreign hosts or ports.
@@ -113,6 +234,128 @@ fn resolve_next_check_runs_url(route: &Route, raw_next: &str) -> Option<String> 
     }
 }
 
+fn card_wants_enrich(card: &GitHubCard) -> bool {
+    matches!(
+        card.action_class.as_str(),
+        "github.pull_request.merge"
+            | "github.pull_request.update"
+            | "github.issue.update"
+            | "github.graphql.mutation"
+            | "github.hold"
+    ) && (card.pull_request_id.is_some()
+        || (card.org_repo.is_some() && (card.pr_number.is_some() || card.issue_number.is_some())))
+}
+
+fn enrichment_target_key(route: &Route, card: &GitHubCard) -> Option<(String, String)> {
+    let upstream = forward::upstream_url(route, "");
+    if let Some(pr_id) = card.pull_request_id.as_deref() {
+        return Some((route.name.clone(), format!("{upstream}|gql:{pr_id}")));
+    }
+    let org_repo = card.org_repo.as_deref()?;
+    validate_org_repo(org_repo)?;
+    if let Some(issue_num) = card.issue_number {
+        return Some((
+            route.name.clone(),
+            format!("{upstream}|issue:{org_repo}#{issue_num}"),
+        ));
+    }
+    if let Some(pr_num) = card.pr_number {
+        let kind = if card.action_class == "github.pull_request.merge" {
+            "pr_ci"
+        } else {
+            "pr"
+        };
+        return Some((
+            route.name.clone(),
+            format!("{upstream}|{kind}:{org_repo}#{pr_num}"),
+        ));
+    }
+    None
+}
+
+fn get_cached_enrichment(
+    cache: &mut EnrichmentCacheMap,
+    key: &(String, String),
+    now: std::time::Instant,
+) -> Option<CachedEnrichment> {
+    if let Some((inserted_at, entry)) = cache.get(key) {
+        if now.saturating_duration_since(*inserted_at) < entry.ttl() {
+            return Some(entry.clone());
+        }
+        cache.remove(key);
+    }
+    None
+}
+
+fn insert_cached_enrichment(
+    cache: &mut EnrichmentCacheMap,
+    key: (String, String),
+    entry: CachedEnrichment,
+    now: std::time::Instant,
+) {
+    if cache.len() >= MAX_ENRICH_CACHE_ENTRIES && !cache.contains_key(&key) {
+        cache.retain(|_, (ts, e)| now.saturating_duration_since(*ts) < e.ttl());
+        if cache.len() >= MAX_ENRICH_CACHE_ENTRIES {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+    }
+    cache.insert(key, (now, entry));
+}
+
+async fn enrich_card_inner(
+    app: &PtApp,
+    route: &Route,
+    enrichment_auth: &http::HeaderValue,
+    card: &mut GitHubCard,
+) {
+    card.enrichment_status = "lookup_failed".to_string();
+
+    if let Some(pr_id) = card.pull_request_id.clone() {
+        enrich_graphql_node(&app.client, route, enrichment_auth, &pr_id, card).await;
+        return;
+    }
+
+    let Some(org_repo) = card.org_repo.clone() else {
+        return;
+    };
+    if validate_org_repo(&org_repo).is_none() {
+        return;
+    }
+
+    if let Some(issue_num) = card.issue_number {
+        enrich_rest_issue(
+            &app.client,
+            route,
+            enrichment_auth,
+            &org_repo,
+            issue_num,
+            card,
+        )
+        .await;
+        return;
+    }
+
+    if let Some(pr_number) = card.pr_number {
+        let include_ci = card.action_class == "github.pull_request.merge";
+        enrich_rest_pr(
+            &app.client,
+            route,
+            enrichment_auth,
+            &org_repo,
+            pr_number,
+            include_ci,
+            card,
+        )
+        .await;
+    }
+}
+
 /// Enrich a [`GitHubCard`] using only the route's proxy-owned `enrichment_token_file`.
 pub(super) async fn enrich_card(
     app: &PtApp,
@@ -122,71 +365,120 @@ pub(super) async fn enrich_card(
     body: Option<&[u8]>,
 ) -> GitHubCard {
     let mut card = classify_card_base(method, path, body);
-    let wants_enrich = matches!(
-        card.action_class.as_str(),
-        "github.pull_request.merge"
-            | "github.pull_request.update"
-            | "github.issue.update"
-            | "github.graphql.mutation"
-    ) && (card.pull_request_id.is_some()
-        || (card.org_repo.is_some() && (card.pr_number.is_some() || card.issue_number.is_some())));
-
-    if !wants_enrich {
+    if !card_wants_enrich(&card) {
         return card;
     }
-
     let Some(enrichment_auth) = app.enrichment_token_for_route(route) else {
         return card;
     };
+    enrich_card_inner(app, route, &enrichment_auth, &mut card).await;
+    card
+}
 
-    card.enrichment_status = "lookup_failed".to_string();
-
-    if let Some(pr_id) = card.pull_request_id.clone() {
-        enrich_graphql_node(&app.client, route, &enrichment_auth, &pr_id, &mut card).await;
+/// Hold-path enrichment bounded by `app.enrichment_slots`, in-flight per-target coalescing,
+/// and a short-TTL per-target cache (`#481`).
+pub(super) async fn enrich_card_budgeted(
+    app: &PtApp,
+    route: &Route,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> GitHubCard {
+    let mut card = classify_card_base(method, path, body);
+    if !card_wants_enrich(&card) {
         return card;
     }
-
-    let Some(org_repo) = card.org_repo.clone() else {
+    let Some(enrichment_auth) = app.enrichment_token_for_route(route) else {
+        return card;
+    };
+    let Some(cache_key) = enrichment_target_key(route, &card) else {
+        card.enrichment_status = "lookup_failed".to_string();
         return card;
     };
 
-    if card.action_class == "github.issue.update" {
-        if let Some(issue_num) = card.issue_number {
-            enrich_rest_issue(
-                &app.client,
-                route,
-                &enrichment_auth,
-                &org_repo,
-                issue_num,
-                &mut card,
-            )
-            .await;
+    // 1. Short-TTL per-target cache hit -> zero semaphore permits, zero upstream requests.
+    if let Ok(mut cache) = app.enrichment_cache.lock() {
+        if let Some(cached) =
+            get_cached_enrichment(&mut cache, &cache_key, std::time::Instant::now())
+        {
+            cached.apply_to_card(&mut card);
+            return card;
         }
-        return card;
     }
 
-    if let Some(pr_number) = card.pr_number {
-        let include_ci = card.action_class == "github.pull_request.merge";
-        enrich_rest_pr(
-            &app.client,
-            route,
-            &enrichment_auth,
-            &org_repo,
-            pr_number,
-            include_ci,
-            &mut card,
-        )
-        .await;
+    // 2. Coalesce with an in-flight lookup for the same target, or become the single leader
+    //    holding one permit from the shared `enrichment_slots` semaphore.
+    enum Role {
+        Wait(tokio::sync::broadcast::Receiver<CachedEnrichment>),
+        Lead {
+            permit: tokio::sync::OwnedSemaphorePermit,
+            tx: tokio::sync::broadcast::Sender<CachedEnrichment>,
+            guard: HoldInflightGuard,
+        },
+        BudgetExhausted,
     }
 
-    card
+    let role = {
+        let Ok(mut inflight) = app.enrichment_hold_inflight.lock() else {
+            card.enrichment_status = "lookup_failed".to_string();
+            return card;
+        };
+        if let Some(existing_tx) = inflight.get(&cache_key) {
+            Role::Wait(existing_tx.subscribe())
+        } else if let Ok(permit) = app.enrichment_slots.clone().try_acquire_owned() {
+            let (tx, _rx) = tokio::sync::broadcast::channel(1);
+            inflight.insert(cache_key.clone(), tx.clone());
+            let guard = HoldInflightGuard {
+                inflight: Arc::clone(&app.enrichment_hold_inflight),
+                key: cache_key.clone(),
+            };
+            Role::Lead { permit, tx, guard }
+        } else {
+            Role::BudgetExhausted
+        }
+    };
+
+    match role {
+        Role::Wait(mut rx) => {
+            if let Ok(Ok(cached)) = tokio::time::timeout(ENRICH_TIMEOUT, rx.recv()).await {
+                cached.apply_to_card(&mut card);
+            } else {
+                card.enrichment_status = "lookup_failed".to_string();
+            }
+            card
+        }
+        Role::BudgetExhausted => {
+            card.enrichment_status = "lookup_failed".to_string();
+            card
+        }
+        Role::Lead {
+            permit: _permit,
+            tx,
+            guard,
+        } => {
+            enrich_card_inner(app, route, &enrichment_auth, &mut card).await;
+            let cached = CachedEnrichment::from_card(&card);
+            if let Ok(mut cache) = app.enrichment_cache.lock() {
+                insert_cached_enrichment(
+                    &mut cache,
+                    cache_key,
+                    cached.clone(),
+                    std::time::Instant::now(),
+                );
+            }
+            drop(guard);
+            let _ = tx.send(cached);
+            card
+        }
+    }
 }
 
 /// Fetch repository visibility (`private` boolean) via `GET /repos/{org_repo}` using only
 /// the route's proxy-owned `enrichment_token_file`. Returns `None` on missing credential or error.
 pub(super) async fn fetch_repo_private(app: &PtApp, route: &Route, org_repo: &str) -> Option<bool> {
+    let (owner, repo) = validate_org_repo(org_repo)?;
     let enrichment_auth = app.enrichment_token_for_route(route)?;
-    let url = forward::upstream_url(route, &format!("/repos/{org_repo}"));
+    let url = forward::upstream_url(route, &format!("/repos/{owner}/{repo}"));
     let req = enrichment_request(&app.client, reqwest::Method::GET, &url, &enrichment_auth);
     let resp = tokio::time::timeout(ENRICH_TIMEOUT, req.send())
         .await
@@ -401,7 +693,8 @@ pub(super) async fn fetch_current_head_sha(
     }
 
     let (org_repo, pr_number) = (card.org_repo.as_deref()?, card.pr_number?);
-    let pr_url = forward::upstream_url(route, &format!("/repos/{org_repo}/pulls/{pr_number}"));
+    let (owner, repo) = validate_org_repo(org_repo)?;
+    let pr_url = forward::upstream_url(route, &format!("/repos/{owner}/{repo}/pulls/{pr_number}"));
     let req = enrichment_request(&app.client, reqwest::Method::GET, &pr_url, &enrichment_auth);
     let resp = tokio::time::timeout(ENRICH_TIMEOUT, req.send())
         .await
@@ -522,8 +815,13 @@ async fn enrich_rest_issue(
     issue_number: u64,
     card: &mut GitHubCard,
 ) {
-    let issue_url =
-        forward::upstream_url(route, &format!("/repos/{org_repo}/issues/{issue_number}"));
+    let Some((owner, repo)) = validate_org_repo(org_repo) else {
+        return;
+    };
+    let issue_url = forward::upstream_url(
+        route,
+        &format!("/repos/{owner}/{repo}/issues/{issue_number}"),
+    );
     let _ = tokio::time::timeout(ENRICH_TIMEOUT, async {
         let req = enrichment_request(client, reqwest::Method::GET, &issue_url, enrichment_auth);
         let Ok(resp) = req.send().await else {
@@ -541,6 +839,7 @@ async fn enrich_rest_issue(
         card.pr_title = json
             .get("title")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
             .map(str::to_string);
         card.pr_author = json
             .get("user")
@@ -552,7 +851,12 @@ async fn enrich_rest_issue(
             .get("repository")
             .and_then(|r| r.get("private"))
             .and_then(|v| v.as_bool());
-        if card.pr_title.is_some() || card.pr_author.is_some() {
+        let has_usable_title = card
+            .pr_title
+            .as_deref()
+            .map(crate::card_display::sanitize_card_title)
+            .is_some_and(|s| !s.is_empty());
+        if has_usable_title {
             card.enrichment_status = "resolved".to_string();
         }
     })
@@ -568,7 +872,10 @@ async fn enrich_rest_pr(
     include_ci: bool,
     card: &mut GitHubCard,
 ) {
-    let pr_url = forward::upstream_url(route, &format!("/repos/{org_repo}/pulls/{pr_number}"));
+    let Some((owner, repo)) = validate_org_repo(org_repo) else {
+        return;
+    };
+    let pr_url = forward::upstream_url(route, &format!("/repos/{owner}/{repo}/pulls/{pr_number}"));
     let _ = tokio::time::timeout(ENRICH_TIMEOUT, async {
         let req = enrichment_request(client, reqwest::Method::GET, &pr_url, enrichment_auth);
         let Ok(resp) = req.send().await else {
@@ -586,6 +893,7 @@ async fn enrich_rest_pr(
         card.pr_title = pr_json
             .get("title")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
             .map(str::to_string);
         card.pr_author = pr_json
             .get("user")
@@ -605,12 +913,24 @@ async fn enrich_rest_pr(
         );
         card.body_excerpt = format_body_excerpt(pr_json.get("body").and_then(|v| v.as_str()));
         card.repo_private = extract_pr_repo_private(&pr_json);
+        let has_usable_title = card
+            .pr_title
+            .as_deref()
+            .map(crate::card_display::sanitize_card_title)
+            .is_some_and(|s| !s.is_empty());
+        if include_ci {
+            if has_usable_title || card.pr_author.is_some() {
+                card.enrichment_status = "partial".to_string();
+            }
+        } else if has_usable_title {
+            card.enrichment_status = "resolved".to_string();
+        }
 
         if include_ci {
-            if let Some(sha) = card.head_sha.as_deref() {
+            if let Some(sha) = card.head_sha.as_deref().filter(|s| is_valid_git_sha(s)) {
                 let status_url = forward::upstream_url(
                     route,
-                    &format!("/repos/{org_repo}/commits/{sha}/status"),
+                    &format!("/repos/{owner}/{repo}/commits/{sha}/status"),
                 );
                 let sreq =
                     enrichment_request(client, reqwest::Method::GET, &status_url, enrichment_auth);
@@ -625,7 +945,7 @@ async fn enrich_rest_pr(
 
                 let mut next_url = Some(forward::upstream_url(
                     route,
-                    &format!("/repos/{org_repo}/commits/{sha}/check-runs?per_page=100"),
+                    &format!("/repos/{owner}/{repo}/commits/{sha}/check-runs?per_page=100"),
                 ));
                 let mut all_runs: Vec<serde_json::Value> = Vec::new();
                 let mut cr_ok = true;
@@ -699,13 +1019,16 @@ async fn enrich_rest_pr(
             }
         }
 
-        if card.pr_title.is_some() || card.pr_author.is_some() {
-            card.enrichment_status =
-                if include_ci && matches!(card.ci_state, Some(CiState::None) | None) {
+        if include_ci {
+            if has_usable_title || card.pr_author.is_some() {
+                card.enrichment_status = if matches!(card.ci_state, Some(CiState::None) | None) {
                     "partial".to_string()
                 } else {
                     "resolved".to_string()
                 };
+            }
+        } else if has_usable_title {
+            card.enrichment_status = "resolved".to_string();
         }
     })
     .await;
@@ -828,6 +1151,45 @@ mod tests {
         assert_eq!(
             cached_github_login_for_url(&url_b, shared_token).as_deref(),
             Some("login-from-b")
+        );
+    }
+
+    #[test]
+    fn hold_enrichment_cache_expires_after_ttl() {
+        let mut cache = HashMap::new();
+        let t0 = std::time::Instant::now();
+        let key_ok = ("github".to_string(), "http://u|issue:o/r#1".to_string());
+        let key_fail = ("github".to_string(), "http://u|issue:o/r#2".to_string());
+        let entry_ok = CachedEnrichment {
+            org_repo: Some("o/r".to_string()),
+            pr_number: None,
+            pr_title: Some("Cached title".to_string()),
+            pr_author: Some("alice".to_string()),
+            head_sha: None,
+            ci_state: None,
+            diff_stat: None,
+            body_excerpt: None,
+            repo_private: Some(false),
+            enrichment_status: "resolved".to_string(),
+        };
+        let entry_fail = CachedEnrichment {
+            enrichment_status: "lookup_failed".to_string(),
+            pr_title: None,
+            ..entry_ok.clone()
+        };
+        insert_cached_enrichment(&mut cache, key_ok.clone(), entry_ok, t0);
+        insert_cached_enrichment(&mut cache, key_fail.clone(), entry_fail, t0);
+
+        // Resolved entry lives for HOLD_ENRICH_CACHE_TTL (15s)
+        assert!(get_cached_enrichment(&mut cache, &key_ok, t0 + Duration::from_secs(14)).is_some());
+        assert!(get_cached_enrichment(&mut cache, &key_ok, t0 + Duration::from_secs(15)).is_none());
+
+        // Failed entry lives for HOLD_ENRICH_FAILURE_CACHE_TTL (5s)
+        assert!(
+            get_cached_enrichment(&mut cache, &key_fail, t0 + Duration::from_secs(4)).is_some()
+        );
+        assert!(
+            get_cached_enrichment(&mut cache, &key_fail, t0 + Duration::from_secs(5)).is_none()
         );
     }
 
@@ -1022,5 +1384,50 @@ mod tests {
         assert!(enrich_auths
             .iter()
             .all(|a| !a.contains("caller-outbound-tok")));
+    }
+
+    #[test]
+    fn validate_org_repo_and_sha_reject_path_traversal_and_ssrf() {
+        assert_eq!(
+            validate_org_repo("openabdev/openab-sentinel"),
+            Some(("openabdev", "openab-sentinel"))
+        );
+        assert_eq!(
+            validate_org_repo("org.1/repo_2.rs"),
+            Some(("org.1", "repo_2.rs"))
+        );
+
+        for bad in [
+            "",
+            "onlyowner",
+            "owner/",
+            "/repo",
+            "../admin",
+            "owner/..",
+            "./repo",
+            "owner/.",
+            "owner/repo/extra",
+            "owner/repo?foo=bar",
+            "owner/repo#frag",
+            "owner/repo@evil.test",
+            "owner%2f2/repo",
+            "owner/repo with space",
+        ] {
+            assert_eq!(validate_org_repo(bad), None, "must reject {bad:?}");
+        }
+
+        assert!(is_valid_git_sha("deadbeef0123456789"));
+        assert!(is_valid_git_sha("sha1"));
+        for bad_sha in [
+            "",
+            "../other",
+            "abc/def",
+            "abc?x=1",
+            "abc#frag",
+            "abc@evil",
+            &"a".repeat(65),
+        ] {
+            assert!(!is_valid_git_sha(bad_sha), "must reject sha {bad_sha:?}");
+        }
     }
 }

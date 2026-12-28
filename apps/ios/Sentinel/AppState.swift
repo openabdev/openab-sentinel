@@ -477,7 +477,7 @@ final class AppState: ObservableObject {
         guard !newlyArrived.isEmpty else { return }
         for evt in newlyArrived {
             let identifier = WakeupNotificationBuilder.notificationIdentifier(for: evt.id)
-            let content = WakeupNotificationBuilder.makeContent(language: appLanguage, eventId: evt.id)
+            let content = WakeupNotificationBuilder.makeContent(language: appLanguage, eventId: evt.id, risk: evt.risk)
             wakeupNotificationScheduler.schedule(identifier: identifier, content: content)
         }
     }

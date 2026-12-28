@@ -2,6 +2,7 @@ package com.ttmuse.sentinel
 
 import com.ttmuse.sentinel.bridge.SentinelBridge
 import com.ttmuse.sentinel.model.DecisionKind
+import com.ttmuse.sentinel.model.DecodedPayload
 import com.ttmuse.sentinel.model.RiskLevel
 import com.ttmuse.sentinel.ui.InlineExpandedCardPolicy
 import com.ttmuse.sentinel.ui.InlineExpandedCardState
@@ -203,6 +204,61 @@ class CardExpansionTest {
         assertTrue(state.isExpired)
     }
 
+    // Payload collapse/expand default state tests (#480)
+
+    @Test
+    fun payloadStartsCollapsedAndTogglesWithoutMutatingSwipeOrDecisionState() {
+        val state = InlineExpandedCardState(activeEventId = "evt_payload", isExpired = false)
+        assertFalse(state.isPayloadExpanded)
+
+        val initialGen = state.swipeGeneration
+        assertTrue(state.togglePayloadExpanded())
+        assertTrue(state.isPayloadExpanded)
+        assertFalse(state.isSigning)
+        assertEquals(0f, state.dragOffsetX, 0.001f)
+        assertFalse(state.isDraggingHorizontally)
+        assertNull(state.swipeFeedback)
+        assertEquals(initialGen, state.swipeGeneration)
+
+        assertFalse(state.togglePayloadExpanded())
+        assertFalse(state.isPayloadExpanded)
+        assertFalse(state.isSigning)
+        assertEquals(initialGen, state.swipeGeneration)
+    }
+
+    @Test
+    fun directEventSwitchResetsPayloadExpandedToCollapsed() {
+        val state = InlineExpandedCardState(activeEventId = "evt_a", isExpired = false)
+        assertTrue(state.togglePayloadExpanded())
+        assertTrue(state.isPayloadExpanded)
+
+        state.resetForEvent(id = "evt_b", isExpired = false)
+        assertEquals("evt_b", state.activeEventId)
+        assertFalse(state.isPayloadExpanded)
+    }
+
+    @Test
+    fun sameEventUpdatePreservesPayloadExpandedState() {
+        val state = InlineExpandedCardState(activeEventId = "evt_same", isExpired = false)
+        assertTrue(state.togglePayloadExpanded())
+        assertTrue(state.isPayloadExpanded)
+
+        state.applySameEventUpdate(risk = RiskLevel.ORANGE, isExpired = false)
+        assertTrue(state.isPayloadExpanded)
+
+        state.applySameEventUpdate(risk = RiskLevel.RED, isExpired = false)
+        assertTrue(state.isPayloadExpanded)
+    }
+
+    @Test
+    fun expandedPayloadFormattingPreservesFullUntruncatedLines() {
+        val longLines = (1..25).joinToString("\n") { "line-$it-sha256-0123456789abcdef0123456789abcdef" }
+        val rendered = DecodedPayload.quoteLinesForDisplay(longLines)
+        assertTrue(rendered.contains("│ line-1-sha256-0123456789abcdef0123456789abcdef"))
+        assertTrue(rendered.contains("│ line-25-sha256-0123456789abcdef0123456789abcdef"))
+        assertEquals(25, rendered.split("\n").size)
+    }
+
     // Security & localization contracts
 
     @Test
@@ -228,6 +284,14 @@ class CardExpansionTest {
         assertTrue(zhStrings.contains("""<string name="detail_section_scan">掃描結果（類別 × 次數）</string>"""))
         assertTrue(enStrings.contains("""<string name="detail_scan_none">No hits</string>"""))
         assertTrue(zhStrings.contains("""<string name="detail_scan_none">無命中</string>"""))
+        assertTrue(enStrings.contains("""<string name="detail_payload_expand">Show payload</string>"""))
+        assertTrue(zhStrings.contains("""<string name="detail_payload_expand">顯示 payload</string>"""))
+        assertTrue(enStrings.contains("""<string name="detail_payload_collapse">Hide payload</string>"""))
+        assertTrue(zhStrings.contains("""<string name="detail_payload_collapse">收合 payload</string>"""))
+        assertTrue(enStrings.contains("""<string name="detail_payload_state_expanded">Expanded</string>"""))
+        assertTrue(zhStrings.contains("""<string name="detail_payload_state_expanded">已展開</string>"""))
+        assertTrue(enStrings.contains("""<string name="detail_payload_state_collapsed">Collapsed</string>"""))
+        assertTrue(zhStrings.contains("""<string name="detail_payload_state_collapsed">已收合</string>"""))
 
         val html = readProjectFile("src/main/assets/placeholder-card.html")
         assertTrue(html.contains("viewDetails: '看詳情'"))

@@ -492,11 +492,11 @@ async fn mock_apns_200_jwt_headers_and_wakeup_only_payload() {
     );
     assert_eq!(
         req.headers.get("apns-push-type").unwrap().to_str().unwrap(),
-        "background"
+        "alert"
     );
     assert_eq!(
         req.headers.get("apns-priority").unwrap().to_str().unwrap(),
-        "5"
+        "10"
     );
     assert_eq!(
         req.headers
@@ -523,13 +523,26 @@ async fn mock_apns_200_jwt_headers_and_wakeup_only_payload() {
         .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig)
         .expect("JWT signature valid");
 
-    // Verify strictly wakeup-only payload with event_id and zero sensitive fields
+    // Verify alert payload with static generic tier-labeled copy, event_id, final_tier, and zero sensitive fields
     let payload: Value = serde_json::from_slice(&req.body).unwrap();
     assert_eq!(
         payload,
-        json!({ "aps": { "content-available": 1 }, "event_id": "evt_123" })
+        json!({
+            "aps": {
+                "alert": {
+                    "title": "🔴 Sentinel · Red",
+                    "body": "New approval request",
+                    "title-loc-key": "notif_wakeup_title_red",
+                    "loc-key": "notif_wakeup_body"
+                },
+                "sound": "default"
+            },
+            "event_id": "evt_123",
+            "final_tier": "red"
+        })
     );
     let raw_body = String::from_utf8(req.body.clone()).unwrap();
+    assert!(!raw_body.contains("content-available"));
     assert!(!raw_body.contains("secret"));
     assert!(!raw_body.contains("Merge"));
     assert!(!raw_body.contains("github"));
@@ -1066,4 +1079,146 @@ async fn retry_policy_is_capped_at_max_apns_retries() {
         } if attempts == MAX_APNS_RETRIES + 1
     ));
     assert_eq!(mock.captured().len(), MAX_APNS_RETRIES + 1);
+}
+
+#[tokio::test]
+async fn apns_wakeup_carries_final_tier_and_generic_title_for_all_three_tiers_and_zero_secrets() {
+    let (pem, _pub_bytes) = generate_test_apns_p8();
+    let mock = MockApnsState::new(vec![
+        (200, None, Some("apns-green")),
+        (200, None, Some("apns-orange")),
+        (200, None, Some("apns-red")),
+    ]);
+    let endpoint = spawn_mock_apns(mock.clone()).await;
+
+    let store = make_store();
+    let key = TestDeviceKey::generate();
+    enroll_alice(&store, &key, Some(TOKEN_A));
+
+    let cfg = ApnsConfig::new(
+        "TESTKEYID1",
+        "TESTTEAM01",
+        "com.ttmuse.sentinel",
+        pem,
+        ApnsEnvironment::Production,
+    )
+    .with_endpoint_override(endpoint)
+    .with_retry_policy(1, Duration::from_millis(1));
+    let dispatcher = ApnsDispatcher::new(store.clone(), Some(cfg)).unwrap();
+
+    let now = OffsetDateTime::now_utc();
+    let cases = [
+        (
+            "evt_tier_green",
+            RiskLevel::None,
+            Some("2099-01-01T00:01:00Z".to_string()),
+            "green",
+            "🟢 Sentinel · Green",
+            "notif_wakeup_title_green",
+        ),
+        (
+            "evt_tier_orange",
+            RiskLevel::Orange,
+            None,
+            "orange",
+            "🟠 Sentinel · Orange",
+            "notif_wakeup_title_orange",
+        ),
+        (
+            "evt_tier_red",
+            RiskLevel::Red,
+            None,
+            "red",
+            "🔴 Sentinel · Red",
+            "notif_wakeup_title_red",
+        ),
+    ];
+
+    for (evt_id, risk, autopilot_deadline, expected_tier, expected_title, expected_loc_key) in cases
+    {
+        let mut ev = sample_event(evt_id, now);
+        ev.risk = risk;
+        ev.autopilot_deadline_at = autopilot_deadline;
+        ev.title = "SECRET_REPO_TITLE_PR_999".to_string();
+        ev.target = "secret-org/secret-repo".to_string();
+        ev.action = "github.pull_request.merge".to_string();
+        ev.reason = "SECRET_REASON_TOKEN_XYZ".to_string();
+
+        let (_published, outcomes) = dispatcher.publish_and_notify(ev, now).await.unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(
+            outcomes[0].1,
+            ApnsSendOutcome::Sent { status: 200, .. }
+        ));
+
+        let captured = mock.captured();
+        let req = captured.last().unwrap();
+        assert_eq!(
+            req.headers.get("apns-push-type").unwrap().to_str().unwrap(),
+            "alert"
+        );
+        assert_eq!(
+            req.headers.get("apns-priority").unwrap().to_str().unwrap(),
+            "10"
+        );
+        assert_eq!(
+            req.headers
+                .get("apns-collapse-id")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            evt_id
+        );
+
+        let raw_body = std::str::from_utf8(&req.body).unwrap();
+        for secret in [
+            "SECRET_REPO_TITLE_PR_999",
+            "secret-org/secret-repo",
+            "github.pull_request.merge",
+            "SECRET_REASON_TOKEN_XYZ",
+            "sha256:deadbeef",
+        ] {
+            assert!(
+                !raw_body.contains(secret),
+                "sensitive field {secret} leaked into APNs payload"
+            );
+        }
+
+        let payload: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(
+            payload,
+            json!({
+                "aps": {
+                    "alert": {
+                        "title": expected_title,
+                        "body": "New approval request",
+                        "title-loc-key": expected_loc_key,
+                        "loc-key": "notif_wakeup_body"
+                    },
+                    "sound": "default"
+                },
+                "event_id": evt_id,
+                "final_tier": expected_tier
+            })
+        );
+    }
+
+    // Absent tier (`None`) falls back safely to neutral title/loc-key and omits `final_tier`
+    let neutral = sentinel_gate_core::ApnsWakeupPayload::wakeup_with_tier("evt_neutral_tier", None);
+    let neutral_val = serde_json::to_value(&neutral).unwrap();
+    assert_eq!(
+        neutral_val,
+        json!({
+            "aps": {
+                "alert": {
+                    "title": "Sentinel",
+                    "body": "New approval request",
+                    "title-loc-key": "notif_wakeup_title",
+                    "loc-key": "notif_wakeup_body"
+                },
+                "sound": "default"
+            },
+            "event_id": "evt_neutral_tier"
+        })
+    );
 }

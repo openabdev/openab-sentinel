@@ -186,6 +186,7 @@ pub const CANONICAL_TIER_CATEGORIES: &[&str] = &[
     "force_push",
     "ref_mutation",
     "verdict_markers",
+    "commit_status",
     "comment",
     "issue_create",
     "pr_create",
@@ -203,8 +204,8 @@ pub const CANONICAL_TIER_CATEGORIES: &[&str] = &[
 /// - `ref_mutation = "red"` (fail-closed default pending owner review, overridable)
 /// - `other = "red"` (fail-closed default for unclassified actions, overridable)
 ///
-/// Known low-risk daily categories (`verdict_markers`, `comment`, `issue_create`, `pr_create`,
-/// `label`) fall through to Layer 1 (`Green`) unless explicitly overridden here.
+/// Known low-risk daily categories (`verdict_markers`, `commit_status`, `comment`, `issue_create`,
+/// `pr_create`, `label`) fall through to Layer 1 (`Green`) unless explicitly overridden here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TierOverrides {
     entries: BTreeMap<String, TierLevel>,
@@ -4851,12 +4852,14 @@ max_tier = "green"
         assert_eq!(cfg.tier_overrides.get("ref_mutation"), Some(TierLevel::Red));
         assert_eq!(cfg.tier_overrides.get("other"), Some(TierLevel::Red));
         assert_eq!(cfg.tier_overrides.get("verdict_markers"), None);
+        assert_eq!(cfg.tier_overrides.get("label"), None);
+        assert_eq!(cfg.tier_overrides.get("commit_status"), None);
     }
 
     #[test]
     fn tier_overrides_toml_merges_over_seeded_defaults_and_changes_effective_tier() {
         let text = format!(
-            "{}\n[tier_overrides]\nmerge = \"red\"\ndelete = \"orange\"\nverdict_markers = \"orange\"\nforce_push = \"orange\"\n",
+            "{}\n[tier_overrides]\nmerge = \"red\"\ndelete = \"orange\"\nverdict_markers = \"orange\"\ncommit_status = \"red\"\nforce_push = \"orange\"\n",
             base()
         );
         let cfg = load(&text).expect("valid tier_overrides must load");
@@ -4870,6 +4873,10 @@ max_tier = "green"
         assert_eq!(
             cfg.tier_overrides.get("verdict_markers"),
             Some(TierLevel::Orange)
+        );
+        assert_eq!(
+            cfg.tier_overrides.get("commit_status"),
+            Some(TierLevel::Red)
         );
         assert_eq!(
             cfg.tier_overrides.get("force_push"),

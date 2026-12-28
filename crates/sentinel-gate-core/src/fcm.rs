@@ -40,7 +40,7 @@ use crate::crypto::{format_rfc3339, parse_rfc3339};
 use crate::error::GateError;
 use crate::store::{GateStore, PublishedEvent};
 use crate::types::{
-    EventStatus, PublishEventInput, TierOverrideDirection, TierOverridePushNotification,
+    EventStatus, PublishEventInput, RiskLevel, TierOverrideDirection, TierOverridePushNotification,
 };
 
 /// Default Firebase Cloud Messaging HTTP v1 base endpoint.
@@ -302,6 +302,10 @@ pub struct FcmWakeupData {
     /// Older clients ignore unknown data fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    /// Canonical lowercase risk tier (`"green"` | `"orange"` | `"red"`) for banner display (`#482`).
+    /// Older clients ignore unknown data fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_tier: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +323,7 @@ impl FcmWakeupPayload {
                     kind: "approval_wakeup".to_string(),
                     event_id: event_id.into(),
                     expires_at: None,
+                    final_tier: None,
                 },
                 android: FcmAndroidConfig {
                     priority: "HIGH".to_string(),
@@ -346,6 +351,18 @@ impl FcmWakeupPayload {
         expires_at: Option<&str>,
         now: OffsetDateTime,
     ) -> Option<Self> {
+        Self::wakeup_with_expiry_and_tier(token, event_id, expires_at, None, now)
+    }
+
+    /// Builds a data-only wake-up payload carrying optional `expires_at` and canonical `final_tier`
+    /// (`"green"` | `"orange"` | `"red"`) for banner styling (`#482`).
+    pub fn wakeup_with_expiry_and_tier(
+        token: impl Into<String>,
+        event_id: impl Into<String>,
+        expires_at: Option<&str>,
+        tier: Option<RiskLevel>,
+        now: OffsetDateTime,
+    ) -> Option<Self> {
         let parsed_expiry = match expires_at {
             Some(raw) => Some(parse_rfc3339(raw).ok()?),
             None => None,
@@ -363,6 +380,7 @@ impl FcmWakeupPayload {
                     kind: "approval_wakeup".to_string(),
                     event_id: event_id.into(),
                     expires_at: parsed_expiry.map(format_rfc3339),
+                    final_tier: tier.map(|t| t.final_tier().to_string()),
                 },
                 android: FcmAndroidConfig {
                     priority: "HIGH".to_string(),
@@ -866,6 +884,20 @@ impl FcmClient {
         expires_at: Option<&str>,
         now: OffsetDateTime,
     ) -> FcmSendOutcome {
+        self.send_wakeup_with_expiry_and_tier(fcm_token, event_id, expires_at, None, now)
+            .await
+    }
+
+    /// Sends a data-only wake-up push for `event_id` with optional `expires_at` and canonical
+    /// `final_tier` (`"green"` | `"orange"` | `"red"`) metadata (`#482`).
+    pub async fn send_wakeup_with_expiry_and_tier(
+        &self,
+        fcm_token: &str,
+        event_id: &str,
+        expires_at: Option<&str>,
+        tier: Option<RiskLevel>,
+        now: OffsetDateTime,
+    ) -> FcmSendOutcome {
         let token = match validate_fcm_token(fcm_token) {
             Ok(t) => t,
             Err(_) => {
@@ -877,7 +909,8 @@ impl FcmClient {
             }
         };
 
-        let Some(payload) = FcmWakeupPayload::wakeup_with_expiry(token, event_id, expires_at, now)
+        let Some(payload) =
+            FcmWakeupPayload::wakeup_with_expiry_and_tier(token, event_id, expires_at, tier, now)
         else {
             return FcmSendOutcome::FailedPermanent {
                 status: 400,
@@ -1217,10 +1250,11 @@ impl FcmDispatcher {
             };
 
             let outcome = client
-                .send_wakeup_with_expiry(
+                .send_wakeup_with_expiry_and_tier(
                     &token,
                     &published.event.id,
                     Some(&published.event.expiry),
+                    Some(published.event.risk),
                     now,
                 )
                 .await;

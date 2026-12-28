@@ -11,6 +11,18 @@ pub enum RiskLevel {
     Red,
 }
 
+impl RiskLevel {
+    /// Canonical lowercase risk tier for push notification banners (`#482`).
+    /// Maps `None -> "green"`, `Orange -> "orange"`, `Red -> "red"`.
+    pub fn final_tier(self) -> &'static str {
+        match self {
+            Self::None => "green",
+            Self::Orange => "orange",
+            Self::Red => "red",
+        }
+    }
+}
+
 /// Deterministic scan summary attached to a `GateEvent`.
 /// Raw matched values are never stored here—only category counts and escalation status.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

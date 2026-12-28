@@ -2,6 +2,7 @@ package com.ttmuse.sentinel.ui
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -45,6 +46,7 @@ import com.ttmuse.sentinel.bridge.OpenEventBridgeRequest
 import com.ttmuse.sentinel.bridge.SentinelBridge
 import com.ttmuse.sentinel.bridge.SentinelBridgeDelegate
 import com.ttmuse.sentinel.bridge.SignDecisionBridgeRequest
+import com.ttmuse.sentinel.bridge.WebViewNavigationDecision
 import com.ttmuse.sentinel.bridge.WebViewOriginAllowlist
 import com.ttmuse.sentinel.crypto.AndroidKeyStoreProvider
 import com.ttmuse.sentinel.crypto.CanonicalPayloads
@@ -71,6 +73,7 @@ import com.ttmuse.sentinel.model.DecisionKind
 import com.ttmuse.sentinel.model.EndpointProfile
 import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
+import com.ttmuse.sentinel.model.GitHubTargetLink
 import com.ttmuse.sentinel.model.RiskLevel
 import com.ttmuse.sentinel.model.SemanticColors
 import com.ttmuse.sentinel.model.SignedAutopilotToggleRequest
@@ -807,7 +810,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             context = this,
             onDecision = { event, decision -> handleDecision(event, decision) },
             onCollapse = { expandedCardView.clearAndHide() },
-            onExpired = { event -> discardExpiredLocally(event.id, fallbackEvent = event, showToast = false) }
+            onExpired = { event -> discardExpiredLocally(event.id, fallbackEvent = event, showToast = false) },
+            onOpenExternalUrl = { url -> openExternalGitHubUrl(url) }
         ).apply {
             visibility = View.GONE
         }
@@ -1304,13 +1308,16 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val target = request?.url?.toString()
-                return !WebViewOriginAllowlist.isAllowedUrl(target, activePairedOrigin())
+                return handleWebViewNavigation(
+                    url = request?.url?.toString(),
+                    hasUserGesture = request?.hasGesture() == true
+                )
             }
 
             @Suppress("OVERRIDE_DEPRECATION")
             override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-                return !WebViewOriginAllowlist.isAllowedUrl(url, activePairedOrigin())
+                // Fail closed: deprecated String overload lacks user-gesture verification.
+                return handleWebViewNavigation(url = url, hasUserGesture = false)
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
@@ -1329,6 +1336,35 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             }
         }
         webView.addJavascriptInterface(bridge.jsInterface, SentinelBridge.JS_OBJECT_NAME)
+    }
+
+    private fun handleWebViewNavigation(url: String?, hasUserGesture: Boolean): Boolean {
+        return when (
+            val decision = WebViewOriginAllowlist.decideNavigation(
+                url = url,
+                allowedPairedOrigin = activePairedOrigin(),
+                hasUserGesture = hasUserGesture
+            )
+        ) {
+            is WebViewNavigationDecision.OpenExternalGitHub -> {
+                openExternalGitHubUrl(decision.canonicalUrl)
+                true
+            }
+            WebViewNavigationDecision.AllowInWebView -> false
+            WebViewNavigationDecision.Block -> true
+        }
+    }
+
+    private fun openExternalGitHubUrl(rawUrl: String): Boolean {
+        val intent = GitHubTargetLink.buildExternalBrowserIntent(rawUrl) ?: return false
+        return try {
+            startActivity(intent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
     }
 
     private fun refreshMode() {
@@ -1656,7 +1692,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 val posted = ApprovalNotifier.showWakeupNotification(
                     context = this,
                     eventId = item.eventId,
-                    timeoutAfterMs = item.timeoutAfterMs
+                    timeoutAfterMs = item.timeoutAfterMs,
+                    finalTier = item.finalTier
                 )
                 if (!posted) {
                     Log.w("SentinelNotify", "Background WS local notification was not posted")

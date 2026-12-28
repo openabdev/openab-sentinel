@@ -128,16 +128,44 @@ enum ServerSyncMessage: Equatable, Decodable {
         switch type {
         case "snapshot":
             let snapshot = try SyncSnapshot(from: decoder)
+            guard !snapshot.epoch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .epoch,
+                    in: container,
+                    debugDescription: "Malformed snapshot frame: blank epoch"
+                )
+            }
             self = .snapshot(snapshot)
         case "event":
             let envelope = try SyncEventEnvelope(from: decoder)
+            guard !envelope.epoch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .epoch,
+                    in: container,
+                    debugDescription: "Malformed event frame: blank epoch"
+                )
+            }
             self = .event(envelope)
         case "replay_complete":
             let epoch = try container.decode(String.self, forKey: .epoch)
+            guard !epoch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .epoch,
+                    in: container,
+                    debugDescription: "Malformed replay_complete frame: blank epoch"
+                )
+            }
             let latestSeq = try container.decode(UInt64.self, forKey: .latestSeq)
             self = .replayComplete(epoch: epoch, latestSeq: latestSeq)
         case "gap":
             let epoch = try container.decode(String.self, forKey: .epoch)
+            guard !epoch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .epoch,
+                    in: container,
+                    debugDescription: "Malformed gap frame: blank epoch"
+                )
+            }
             let expectedSeq = try container.decode(UInt64.self, forKey: .expectedSeq)
             let receivedSeq = try container.decode(UInt64.self, forKey: .receivedSeq)
             self = .gap(epoch: epoch, expectedSeq: expectedSeq, receivedSeq: receivedSeq)
@@ -160,6 +188,7 @@ enum SyncResyncReason: Equatable, CustomStringConvertible {
     case snapshotPendingOverflow(count: Int, limit: Int, snapshotSeq: UInt64)
     case unestablishedEpoch(frameType: String, receivedEpoch: String)
     case eventIdMismatch(envelopeId: String, payloadId: String, seq: UInt64)
+    case malformedFrame(frameType: String, detail: String)
 
     var description: String {
         switch self {
@@ -177,6 +206,8 @@ enum SyncResyncReason: Equatable, CustomStringConvertible {
             return "unestablished_epoch(frame=\(frameType), received_epoch=\(receivedEpoch))"
         case .eventIdMismatch(let envelopeId, let payloadId, let seq):
             return "event_id_mismatch(envelope_id=\(envelopeId), payload_id=\(payloadId), seq=\(seq))"
+        case .malformedFrame(let frameType, let detail):
+            return "malformed_frame(frame=\(frameType), detail=\(detail))"
         }
     }
 }

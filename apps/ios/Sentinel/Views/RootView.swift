@@ -97,6 +97,9 @@ struct ShellTopBar<Subhead: View, Trailing: View>: View {
 }
 
 struct RootView: View {
+    static let statusBannerAlignment: Alignment = .bottom
+    static let statusBannerTransitionEdge: Edge = .bottom
+
     @ObservedObject var appState: AppState
     @Environment(\.sentinelPalette) private var palette
     @Environment(\.sentinelIsDark) private var isDark
@@ -189,9 +192,11 @@ struct RootView: View {
                                     .zIndex(5)
                                 }
 
+                            }
+                            .overlay(alignment: Self.statusBannerAlignment) {
                                 if let banner = appState.statusBanner {
                                     statusBannerOverlay(banner, isError: appState.statusBannerIsError)
-                                        .transition(.move(edge: .top).combined(with: .opacity))
+                                        .transition(.move(edge: Self.statusBannerTransitionEdge).combined(with: .opacity))
                                         .zIndex(6)
                                 }
                             }
@@ -431,7 +436,7 @@ struct RootView: View {
         )
         .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
         .padding(.horizontal, 12)
-        .padding(.top, 8)
+        .padding(.bottom, 12)
     }
 
     private func openDrawer() {
@@ -448,6 +453,7 @@ struct RootView: View {
 }
 
 struct DemoModeBanner: View {
+    @Environment(\.sentinelIsDark) private var isDark
     var language: AppLanguage = .default
     let onExit: () -> Void
 
@@ -462,7 +468,7 @@ struct DemoModeBanner: View {
 
             Text(L10n.t("demo_banner_text", language))
                 .font(.caption.weight(.medium))
-                .foregroundStyle(.orange)
+                .foregroundStyle(SentinelSemanticColors.warningText(isDark: isDark))
                 .lineLimit(1)
 
             Spacer(minLength: 4)
@@ -500,6 +506,7 @@ struct InlineExpandedCardState: Equatable {
     var isDraggingHorizontally: Bool = false
     var swipeFeedback: String? = nil
     var swipeGeneration: Int = 0
+    var isPayloadExpanded: Bool = false
 
     init(eventId: String, isExpired: Bool) {
         self.activeEventId = eventId
@@ -523,7 +530,12 @@ struct InlineExpandedCardState: Equatable {
         self.isExpired = isExpired
         isSigning = false
         swipeFeedback = nil
+        isPayloadExpanded = false
         resetDrag()
+    }
+
+    mutating func togglePayloadExpanded() {
+        isPayloadExpanded.toggle()
     }
 
     mutating func applySameEventUpdate(risk: GateEvent.RiskLevel, isExpired: Bool) {
@@ -556,7 +568,7 @@ struct InlineExpandedCardState: Equatable {
     }
 }
 
-private struct InlineExpandedCardView: View {
+struct InlineExpandedCardView: View {
     let event: GateEvent
     @ObservedObject var appState: AppState
     let onCollapse: () -> Void
@@ -565,12 +577,17 @@ private struct InlineExpandedCardView: View {
 
     @State private var cardState: InlineExpandedCardState
 
-    init(event: GateEvent, appState: AppState, onCollapse: @escaping () -> Void) {
+    init(
+        event: GateEvent,
+        appState: AppState,
+        initialState: InlineExpandedCardState? = nil,
+        onCollapse: @escaping () -> Void
+    ) {
         self.event = event
         self.appState = appState
         self.onCollapse = onCollapse
         self._cardState = State(
-            initialValue: InlineExpandedCardState(
+            initialValue: initialState ?? InlineExpandedCardState(
                 eventId: event.id,
                 isExpired: event.isExpired(at: appState.nowProvider())
             )
@@ -812,15 +829,55 @@ private struct InlineExpandedCardView: View {
         }
     }
 
+    private var payloadToggleRow: some View {
+        let label = cardState.isPayloadExpanded
+            ? L10n.t("detail_payload_collapse", appState.appLanguage)
+            : L10n.t("detail_payload_expand", appState.appLanguage)
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    cardState.togglePayloadExpanded()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Text(label)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isExpired ? palette.textMuted : palette.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Image(systemName: cardState.isPayloadExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.textSecondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(palette.appBackground)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(cardBorderColor, lineWidth: 1)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("detailPayloadToggleButton")
+            .accessibilityLabel(label)
+            .accessibilityValue(cardState.isPayloadExpanded ? "expanded" : "collapsed")
+        }
+        .padding(.top, 8)
+        .overlay(alignment: .top) {
+            Rectangle().fill(cardBorderColor).frame(height: 0.5)
+        }
+    }
+
     private var payloadHeader: some View {
         Text(L10n.t("detail_payload_heading", appState.appLanguage))
             .font(.caption.weight(.bold))
             .foregroundStyle(palette.textSecondary)
-            .padding(.top, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .overlay(alignment: .top) {
-                Rectangle().fill(cardBorderColor).frame(height: 0.5)
-            }
     }
 
     private var metadataSection: some View {
@@ -847,8 +904,10 @@ private struct InlineExpandedCardView: View {
     private var scrollableDetailBody: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
+                let githubTarget = event.githubTargetLink
+                let linkColor = isExpired ? palette.textMuted : palette.primary
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(event.action)
+                    Text(GitHubTargetLink.attributedString(for: event.action, target: githubTarget, linkColor: linkColor))
                         .font(.title.weight(.heavy))
                         .foregroundStyle(isExpired ? palette.textMuted : palette.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -864,7 +923,7 @@ private struct InlineExpandedCardView: View {
                         }
                     }
 
-                    Text(event.title)
+                    Text(GitHubTargetLink.attributedString(for: event.title, target: githubTarget, linkColor: linkColor))
                         .font(.headline.weight(.bold))
                         .foregroundStyle(isExpired ? palette.textMuted : palette.textPrimary)
                         .padding(.top, 4)
@@ -878,24 +937,31 @@ private struct InlineExpandedCardView: View {
 
                 reasonSection
                 scanSection
-                payloadHeader
+                payloadToggleRow
 
-                if let payload = event.payload, !payload.fields.isEmpty {
-                    ForEach(Array(payload.fields.enumerated()), id: \.offset) { _, field in
-                        PayloadFieldRow(field: field)
+                if cardState.isPayloadExpanded {
+                    VStack(alignment: .leading, spacing: 10) {
+                        payloadHeader
+
+                        if let payload = event.payload, !payload.fields.isEmpty {
+                            ForEach(Array(payload.fields.enumerated()), id: \.offset) { _, field in
+                                PayloadFieldRow(field: field)
+                            }
+                            if payload.truncated {
+                                Text(L10n.t("detail_payload_truncated", appState.appLanguage))
+                                    .font(.caption)
+                                    .foregroundStyle(SentinelSemanticColors.warningText(isDark: isDark))
+                            }
+                        } else {
+                            Text(L10n.f("detail_payload_ref", appState.appLanguage, event.bodyRef ?? "none"))
+                                .font(.caption.monospaced())
+                                .foregroundStyle(palette.textSecondary)
+                            Text(L10n.t("detail_payload_empty", appState.appLanguage))
+                                .font(.footnote)
+                                .foregroundStyle(palette.textSecondary)
+                        }
                     }
-                    if payload.truncated {
-                        Text(L10n.t("detail_payload_truncated", appState.appLanguage))
-                            .font(.caption)
-                            .foregroundStyle(SentinelSemanticColors.warningText(isDark: isDark))
-                    }
-                } else {
-                    Text(L10n.f("detail_payload_ref", appState.appLanguage, event.bodyRef ?? "none"))
-                        .font(.caption.monospaced())
-                        .foregroundStyle(palette.textSecondary)
-                    Text(L10n.t("detail_payload_empty", appState.appLanguage))
-                        .font(.footnote)
-                        .foregroundStyle(palette.textSecondary)
+                    .accessibilityIdentifier("detailPayloadContent")
                 }
 
                 metadataSection
@@ -904,6 +970,13 @@ private struct InlineExpandedCardView: View {
             .padding(.vertical, 8)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .environment(\.openURL, OpenURLAction { url in
+            guard let validURL = GitHubTargetLink.validatedWebUrl(url) else {
+                return .discarded
+            }
+            UIApplication.shared.open(validURL, options: [:], completionHandler: nil)
+            return .handled
+        })
         .accessibilityIdentifier("expandedCardScrollView")
     }
 
@@ -1227,6 +1300,53 @@ private struct PayloadFieldRow: View {
     }
 }
 
+enum SentinelWebViewNavigationDecision: Equatable {
+    case allowInWebView
+    case openExternalGitHub(URL)
+    case block
+}
+
+/// Strict navigation policy for iOS `SentinelWebView`.
+///
+/// Intentional parity note vs. Android `WebViewOriginAllowlist`:
+/// - Both platforms require a verified user link-tap gesture (`.linkActivated` on iOS,
+///   `request.hasGesture()` on Android) before opening a strictly validated canonical
+///   `https://github.com/{owner}/{repo}/(pull|issues)/{n}` URL in the system browser.
+/// - Both platforms pin their exact bundled placeholder URL (`Bundle.main` file URL on iOS;
+///   `file:///android_asset/placeholder-card.html` on Android).
+/// - Unlike Android (which also allowlists the active paired daemon origin for a future
+///   daemon-served SPA), iOS `SentinelWebView` strictly loads only the bundled local
+///   `placeholder-card.html` and never navigates to remote paired origins inside `WKWebView`;
+///   all remote non-link navigations fail closed (`.block`).
+enum SentinelWebViewNavigationPolicy {
+    static var bundledPlaceholderURL: URL? {
+        Bundle.main.url(forResource: "placeholder-card", withExtension: "html")?.standardizedFileURL
+    }
+
+    static func decide(
+        url: URL?,
+        navigationType: WKNavigationType,
+        allowedPlaceholderURL: URL? = bundledPlaceholderURL
+    ) -> SentinelWebViewNavigationDecision {
+        if navigationType == .linkActivated {
+            if let validGitHubURL = GitHubTargetLink.validatedWebUrl(url) {
+                return .openExternalGitHub(validGitHubURL)
+            }
+            return .block
+        }
+        guard let url else { return .block }
+        if url.absoluteString == "about:blank" {
+            return .allowInWebView
+        }
+        if url.isFileURL,
+           let expectedURL = allowedPlaceholderURL?.standardizedFileURL,
+           url.standardizedFileURL == expectedURL {
+            return .allowInWebView
+        }
+        return .block
+    }
+}
+
 struct SentinelWebView: UIViewRepresentable {
     let events: [GateEvent]
     let themeID: ThemeID
@@ -1240,13 +1360,17 @@ struct SentinelWebView: UIViewRepresentable {
     let onOpenEvent: (OpenEventRequest) -> Void
     let onDismissExpired: (DismissExpiredRequest) -> Void
     let onRejectMessage: (BridgeError, String) -> Void
+    var onOpenExternalURL: (URL) -> Void = { url in
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onSignDecision: onSignDecision,
             onOpenEvent: onOpenEvent,
             onDismissExpired: onDismissExpired,
-            onRejectMessage: onRejectMessage
+            onRejectMessage: onRejectMessage,
+            onOpenExternalURL: onOpenExternalURL
         )
     }
 
@@ -1318,6 +1442,7 @@ struct SentinelWebView: UIViewRepresentable {
         let onOpenEvent: (OpenEventRequest) -> Void
         let onDismissExpired: (DismissExpiredRequest) -> Void
         let onRejectMessage: (BridgeError, String) -> Void
+        let onOpenExternalURL: (URL) -> Void
 
         var didFinishLoading = false
         var lastThemeID: ThemeID = .default
@@ -1353,14 +1478,44 @@ struct SentinelWebView: UIViewRepresentable {
             onSignDecision: @escaping (SignDecisionRequest) -> Void,
             onOpenEvent: @escaping (OpenEventRequest) -> Void,
             onDismissExpired: @escaping (DismissExpiredRequest) -> Void,
-            onRejectMessage: @escaping (BridgeError, String) -> Void
+            onRejectMessage: @escaping (BridgeError, String) -> Void,
+            onOpenExternalURL: @escaping (URL) -> Void = { url in
+                UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            }
         ) {
             self.onSignDecision = onSignDecision
             self.onOpenEvent = onOpenEvent
             self.onDismissExpired = onDismissExpired
             self.onRejectMessage = onRejectMessage
+            self.onOpenExternalURL = onOpenExternalURL
             super.init()
             self.bridge.delegate = self
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            let decision = handleNavigation(
+                url: navigationAction.request.url,
+                navigationType: navigationAction.navigationType
+            )
+            decisionHandler(decision)
+        }
+
+        func handleNavigation(url: URL?, navigationType: WKNavigationType) -> WKNavigationActionPolicy {
+            switch SentinelWebViewNavigationPolicy.decide(url: url, navigationType: navigationType) {
+            case .allowInWebView:
+                return .allow
+            case .openExternalGitHub(let validURL):
+                DispatchQueue.main.async {
+                    self.onOpenExternalURL(validURL)
+                }
+                return .cancel
+            case .block:
+                return .cancel
+            }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

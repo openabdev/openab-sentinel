@@ -227,6 +227,9 @@ data class GateEvent(
     val canSwipeApprove: Boolean
         get() = risk != RiskLevel.RED
 
+    val githubTargetLink: GitHubTargetLink?
+        get() = GitHubTargetLink.fromRawAction(rawAction)
+
     /**
      * Parses RFC 3339 / ISO-8601 [expiry] string into epoch milliseconds, or null if absent/invalid.
      * Supports lowercase `t`/`z` and colonless timezone offsets (e.g. `+0000`, `-0500`).
