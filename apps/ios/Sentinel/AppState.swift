@@ -1783,6 +1783,22 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Computes the effective WS `?since=` cursor for connecting or reconnecting `EventFeedSocket`.
+    /// When there are currently-pending events with positive cursors, clamps `since` to
+    /// `min(lastCursor, minPendingCursor - 1)` so server `handle_ws` replays those pending cards
+    /// into `sent_display_meta` and forwards their live approve/deny/expire transitions (#420).
+    /// When there are no pending events, returns `max(0, lastCursor)` unchanged (preserving #395 AC3).
+    nonisolated static func effectiveWsSinceCursor(lastCursor: Int64, pendingEvents: [GateEvent]) -> Int64 {
+        let clampedLast = max(0, lastCursor)
+        guard let minPendingCursor = pendingEvents
+            .filter({ $0.status == .pending && $0.cursor > 0 })
+            .map(\.cursor)
+            .min() else {
+            return clampedLast
+        }
+        return min(clampedLast, minPendingCursor - 1)
+    }
+
     func connectEventFeedIfNeeded() {
         guard !isDemoMode,
               connectionMode == .websocket,
@@ -1822,7 +1838,10 @@ final class AppState: ObservableObject {
             feedTransport: wsTransportFactory(),
             baseUrl: trimmedEndpoint,
             bearerToken: bearerToken,
-            initialCursor: liveFeedState.highestCursor,
+            initialCursor: Self.effectiveWsSinceCursor(
+                lastCursor: liveFeedState.highestCursor,
+                pendingEvents: liveFeedState.currentEvents
+            ),
             locale: appLanguage.rawValue,
             onEvent: { _ in },
             onEventWithGeneration: { [weak self] event, socketGen in
@@ -2016,12 +2035,17 @@ final class AppState: ObservableObject {
                     endpoint: endpoint,
                     cursor: cursor
                 )
-                self?.eventSocket?.updateCursor(cursor)
             },
             onAcceptedPending: { acceptedPending = $0 }
         )
         if accepted {
             events = liveFeedState.currentEvents
+            eventSocket?.setCursor(
+                Self.effectiveWsSinceCursor(
+                    lastCursor: liveFeedState.highestCursor,
+                    pendingEvents: liveFeedState.currentEvents
+                )
+            )
             syncRetainedExpiredFromLiveFeed()
             reconcileSelectedEventForDetail(removedNotice: false)
             ensureExpiryTicker()
@@ -2075,15 +2099,27 @@ final class AppState: ObservableObject {
                 instanceId: snapshot.instanceId,
                 now: now,
                 onCursorReset: { [weak self] cursor in
-                    self?.persistSnapshotCursorAndInstanceId(
+                    guard let self else { return }
+                    self.persistSnapshotCursorAndInstanceId(
                         endpoint: trimmedEndpoint,
                         cursor: cursor,
                         instanceId: snapshot.instanceId
                     )
-                    self?.eventSocket?.setCursor(cursor)
+                    self.eventSocket?.setCursor(
+                        Self.effectiveWsSinceCursor(
+                            lastCursor: cursor,
+                            pendingEvents: self.liveFeedState.currentEvents
+                        )
+                    )
                 },
                 onCursorRegressed: { [weak self] resetCursor in
-                    self?.eventSocket?.resetCursorAndReconnect(resetCursor)
+                    guard let self else { return }
+                    self.eventSocket?.resetCursorAndReconnect(
+                        Self.effectiveWsSinceCursor(
+                            lastCursor: resetCursor,
+                            pendingEvents: self.liveFeedState.currentEvents
+                        )
+                    )
                 }
             )
             guard accepted else { return .noData }
