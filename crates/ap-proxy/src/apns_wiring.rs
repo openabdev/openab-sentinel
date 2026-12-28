@@ -1206,9 +1206,22 @@ impl ApnsDaemonState {
 
     /// Marks a still-pending hold event as approved by autopilot and broadcasts the
     /// status update (`"已由 autopilot 放行"`) while preserving the original title.
+    ///
+    /// Releases the `hold_map` entry before broadcasting so the gate decision bridge
+    /// ignores autopilot's own `EventStatus::Approved` (`resolved_decision_id: None`)
+    /// instead of emitting a false `malformed_missing_decision_id` rejection (#392).
+    /// Restores the mapping only if the store transition did not apply.
     pub fn mark_autopilot_approved(&self, event_id: &str) -> bool {
-        self.store
-            .resolve_autopilot_event(event_id, "已由 autopilot 放行")
+        let taken = self.take_hold_id(event_id);
+        let resolved = self
+            .store
+            .resolve_autopilot_event(event_id, "已由 autopilot 放行");
+        if !resolved {
+            if let Some(hold_id) = taken {
+                self.register_hold_mapping_if_absent(event_id, &hold_id);
+            }
+        }
+        resolved
     }
 
     /// Updates display-only metadata on a still-pending hold event after async enrichment.
@@ -4901,5 +4914,242 @@ paths = ["/api/"]
         let apns_100 = super::write_apns_audit_line(&sink, "{}").unwrap();
         assert_eq!(apns_100, 101);
         assert!(!super::should_warn_audit_failure(apns_100));
+    }
+
+    #[tokio::test]
+    async fn autopilot_approved_event_is_ignored_without_malformed_rejection_392() {
+        let now = OffsetDateTime::now_utc();
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let state = ApnsDaemonState::disabled(store.clone());
+        let table = test_hold_table();
+        let policy = allow_policy_source();
+
+        let held = match table.admit("agent", test_held_request(b"{\"auto\":1}"), |_, _| Ok(())) {
+            crate::hold::Admission::Held(h) => h,
+            crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+        };
+        let mut rx = store.subscribe();
+        let (published, _) = state
+            .publish_hold_event_with_risk_and_payload(
+                held.id.clone(),
+                held.id.clone(),
+                "ap-proxy".to_string(),
+                "example.com".to_string(),
+                "POST /items".to_string(),
+                "Approval requested".to_string(),
+                "sha256:auto".to_string(),
+                "policy_hold".to_string(),
+                RiskLevel::None,
+                None,
+                None,
+                None,
+                None,
+                Duration::from_secs(300),
+                now,
+            )
+            .expect("publish hold");
+        assert_eq!(published.event.id, held.id);
+        assert_eq!(
+            state.mapped_hold_id(&held.id).as_deref(),
+            Some(held.id.as_str())
+        );
+
+        // Drain the initial Pending broadcast.
+        let pending_evt = rx.recv().await.expect("pending broadcast");
+        assert_eq!(pending_evt.status, sentinel_gate_core::EventStatus::Pending);
+
+        // Autopilot resolves the event (leaves resolved_decision_id = None).
+        assert!(state.mark_autopilot_approved(&held.id));
+        assert!(state.mapped_hold_id(&held.id).is_none());
+
+        let autopilot_evt = rx.recv().await.expect("autopilot approved broadcast");
+        assert_eq!(
+            autopilot_evt.status,
+            sentinel_gate_core::EventStatus::Approved
+        );
+        assert!(autopilot_evt.resolved_decision_id.is_none());
+
+        // The bridge must cleanly ignore autopilot's own Approved broadcast.
+        let mut logs = Vec::new();
+        let outcome = state
+            .apply_gate_event_with_sink(&autopilot_evt, &table, &policy, now, |line| {
+                logs.push(line.to_string())
+            })
+            .await;
+        assert_eq!(outcome, super::GateDecisionOutcome::UnknownEvent);
+        assert!(logs.is_empty(), "unexpected bridge logs: {logs:?}");
+        // Hold table entry was not mutated by the ignored broadcast.
+        assert_eq!(table.state(&held.id), Some(crate::hold::State::Pending));
+
+        // Regression check: if mark_autopilot_approved fails (event not in store / non-pending),
+        // it must not drop an active hold_map entry.
+        let held_keep =
+            match table.admit("agent", test_held_request(b"{\"keep\":1}"), |_, _| Ok(())) {
+                crate::hold::Admission::Held(h) => h,
+                crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+            };
+        state.register_hold_mapping("evt_unmapped_store", &held_keep.id);
+        assert!(!state.mark_autopilot_approved("evt_unmapped_store"));
+        assert_eq!(
+            state.mapped_hold_id("evt_unmapped_store").as_deref(),
+            Some(held_keep.id.as_str())
+        );
+
+        // Critical fail-closed check: a genuine malformed Approved event (NOT autopilot-resolved,
+        // resolved_decision_id == None) MUST still be rejected as MalformedEvent.
+        let held_mal = match table.admit("agent", test_held_request(b"{\"mal\":1}"), |_, _| Ok(()))
+        {
+            crate::hold::Admission::Held(h) => h,
+            crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+        };
+        state.register_hold_mapping("evt_malformed_392", &held_mal.id);
+        let malformed_evt = sentinel_gate_core::GateEvent {
+            id: "evt_malformed_392".to_string(),
+            cursor: 99,
+            caller: "ap-proxy".to_string(),
+            target: "example.com".to_string(),
+            action: "POST /items".to_string(),
+            title: "Approval requested".to_string(),
+            payload_ref: "sha256:mal".to_string(),
+            reason: "policy_hold".to_string(),
+            risk: RiskLevel::Orange,
+            scan: ScanSummary::default(),
+            expiry: format_rfc3339(now + time::Duration::minutes(5)),
+            status: sentinel_gate_core::EventStatus::Approved,
+            resolved_decision: Some(sentinel_gate_core::DecisionKind::Approve),
+            resolved_decision_id: None,
+            resolved_at: Some(format_rfc3339(now)),
+            visibility: None,
+            raw_action: None,
+            github_login: None,
+            payload: None,
+        };
+        let mal_outcome = state
+            .apply_gate_event_with_sink(&malformed_evt, &table, &policy, now, |_| {})
+            .await;
+        assert_eq!(
+            mal_outcome,
+            super::GateDecisionOutcome::MalformedEvent {
+                hold_id: held_mal.id.clone()
+            }
+        );
+        assert_eq!(table.state(&held_mal.id), Some(crate::hold::State::Pending));
+    }
+
+    #[tokio::test]
+    async fn normal_owner_decision_flows_through_bridge_392() {
+        let now = OffsetDateTime::now_utc();
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let (pair, rng) = enroll_alice_returning_key(&store, now);
+        let state = ApnsDaemonState::disabled(store.clone());
+        let table = test_hold_table();
+        let policy = allow_policy_source();
+
+        // Normal owner Approve decision flows through the bridge and releases the hold.
+        let held_approve =
+            match table.admit("agent", test_held_request(b"{\"owner_ok\":1}"), |_, _| {
+                Ok(())
+            }) {
+                crate::hold::Admission::Held(h) => h,
+                crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+            };
+        state
+            .publish_hold_event(
+                held_approve.id.clone(),
+                "example.com".to_string(),
+                "POST /items".to_string(),
+                held_approve.digest.clone(),
+                Duration::from_secs(300),
+                now,
+            )
+            .expect("publish approve hold");
+        let approve_req = sign_decision(
+            &pair,
+            &rng,
+            "dec_owner_approve_392",
+            &held_approve.id,
+            sentinel_gate_core::DecisionKind::Approve,
+            now,
+        );
+        store
+            .submit_decision(&approve_req, ALICE, now)
+            .expect("submit approve decision");
+        let approve_evt = store.get_event(&held_approve.id, now).expect("get event");
+        assert_eq!(
+            approve_evt.resolved_decision_id.as_deref(),
+            Some("dec_owner_approve_392")
+        );
+        let mut approve_logs = Vec::new();
+        let approve_outcome = state
+            .apply_gate_event_with_sink(&approve_evt, &table, &policy, now, |line| {
+                approve_logs.push(line.to_string())
+            })
+            .await;
+        assert_eq!(
+            approve_outcome,
+            super::GateDecisionOutcome::Approved {
+                hold_id: held_approve.id.clone(),
+                result: crate::hold::ApproveResult::ApprovedUnconfirmed,
+            }
+        );
+        assert_eq!(
+            table.state(&held_approve.id),
+            Some(crate::hold::State::Approved)
+        );
+        assert!(state.mapped_hold_id(&held_approve.id).is_none());
+        assert_eq!(approve_logs.len(), 1);
+        assert!(approve_logs[0].contains("decision_id=dec_owner_approve_392"));
+
+        // Normal owner Deny decision flows through the bridge and denies the hold.
+        let held_deny =
+            match table.admit("agent", test_held_request(b"{\"owner_no\":1}"), |_, _| {
+                Ok(())
+            }) {
+                crate::hold::Admission::Held(h) => h,
+                crate::hold::Admission::Refused(c) => panic!("unexpected refusal: {c:?}"),
+            };
+        state
+            .publish_hold_event(
+                held_deny.id.clone(),
+                "example.com".to_string(),
+                "POST /items".to_string(),
+                held_deny.digest.clone(),
+                Duration::from_secs(300),
+                now,
+            )
+            .expect("publish deny hold");
+        let deny_req = sign_decision(
+            &pair,
+            &rng,
+            "dec_owner_deny_392",
+            &held_deny.id,
+            sentinel_gate_core::DecisionKind::Deny,
+            now,
+        );
+        store
+            .submit_decision(&deny_req, ALICE, now)
+            .expect("submit deny decision");
+        let deny_evt = store.get_event(&held_deny.id, now).expect("get event");
+        assert_eq!(
+            deny_evt.resolved_decision_id.as_deref(),
+            Some("dec_owner_deny_392")
+        );
+        let mut deny_logs = Vec::new();
+        let deny_outcome = state
+            .apply_gate_event_with_sink(&deny_evt, &table, &policy, now, |line| {
+                deny_logs.push(line.to_string())
+            })
+            .await;
+        assert_eq!(
+            deny_outcome,
+            super::GateDecisionOutcome::Denied {
+                hold_id: held_deny.id.clone(),
+                result: crate::hold::DenyResult::Denied,
+            }
+        );
+        assert_eq!(table.state(&held_deny.id), Some(crate::hold::State::Denied));
+        assert!(state.mapped_hold_id(&held_deny.id).is_none());
+        assert_eq!(deny_logs.len(), 1);
+        assert!(deny_logs[0].contains("decision_id=dec_owner_deny_392"));
     }
 }
