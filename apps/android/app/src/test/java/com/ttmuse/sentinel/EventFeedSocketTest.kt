@@ -1475,4 +1475,55 @@ class EventFeedSocketTest {
 
         feed.shutdown()
     }
+
+    @Test
+    fun deltaHelloSendFailureRetiresSocketAndRetriesSameDeltaHello() {
+        // B4 pre-merge evidence: delta (non-forced) Hello send failure must route through
+        // handleHelloSendFailure — cancelling the socket, advancing generation, notifying
+        // disconnect/error, scheduling reconnect, and retrying with the same delta Hello.
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        val stateChanges = mutableListOf<Boolean>()
+        val transportErrors = mutableListOf<Throwable>()
+        val disconnectDetails = mutableListOf<String>()
+
+        val feed = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate.example.com",
+            initialForceSnapshot = false,
+            helloProvider = { ClientSyncMessage.Hello(epoch = "ep-1", lastSeenSeq = 0L) },
+            onStateChange = { stateChanges.add(it) },
+            onTransportError = { transportErrors.add(it) },
+            onDisconnectDetail = { disconnectDetails.add(it) },
+            reconnectDelayMillis = { 1_000L },
+            scheduler = scheduler
+        )
+
+        feed.connect()
+        val (ws1, listener1) = transport.openedSockets[0]
+        val gen1 = feed.currentGeneration
+        ws1.sendResult = false
+
+        listener1.onOpen(ws1, ok101Response())
+
+        assertEquals(1, ws1.sentTexts.size)
+        assertHelloFrame(ws1.sentTexts[0], "ep-1", 0L)
+        assertTrue(ws1.cancelled)
+        assertTrue(feed.currentGeneration > gen1)
+        assertEquals(listOf(false), stateChanges)
+        assertEquals(1, transportErrors.size)
+        assertEquals(1, disconnectDetails.size)
+        assertEquals(1, scheduler.pendingCount())
+        assertEquals(1, feed.syncResyncAttempts)
+
+        // Running scheduled reconnect opens ws2 which retries the same delta Hello("ep-1", 0).
+        assertTrue(scheduler.runNext())
+        val (ws2, listener2) = transport.openedSockets[1]
+        listener2.onOpen(ws2, ok101Response())
+        assertEquals(1, ws2.sentTexts.size)
+        assertHelloFrame(ws2.sentTexts[0], "ep-1", 0L)
+        assertEquals(listOf(false, true), stateChanges)
+
+        feed.shutdown()
+    }
 }
