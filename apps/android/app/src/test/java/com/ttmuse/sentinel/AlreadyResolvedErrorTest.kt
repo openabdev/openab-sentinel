@@ -115,6 +115,38 @@ class AlreadyResolvedErrorTest {
     }
 
     @Test
+    fun rejectsMismatchedStatusCodeAndErrorCodePairs() {
+        val mismatchedAlreadyResolved = listOf(
+            GateHttpException(statusCode = 500, errorCode = "already_resolved", message = "server error"),
+            GateHttpException(statusCode = 400, errorCode = "already_resolved", message = "bad request"),
+            GateHttpException(statusCode = 404, errorCode = "already_resolved", message = "wrong status"),
+            GateHttpException(statusCode = 409, errorCode = "ALREADY_RESOLVED", message = "wrong case")
+        )
+        val mismatchedEventNotFound = listOf(
+            GateHttpException(statusCode = 500, errorCode = "event_not_found", message = "server error"),
+            GateHttpException(statusCode = 400, errorCode = "event_not_found", message = "bad request"),
+            GateHttpException(statusCode = 409, errorCode = "event_not_found", message = "wrong status"),
+            GateHttpException(statusCode = 404, errorCode = "EVENT_NOT_FOUND", message = "wrong case")
+        )
+
+        val endpoint = "https://gate.example.com"
+        val nowMs = Instant.parse("2026-12-27T12:00:30Z").toEpochMilli()
+        val state = LiveFeedState()
+        val epoch = state.resetFor(endpoint)
+        val evt = makeEvent("evt-mismatch", "2026-12-27T12:10:00Z", cursor = 30L)
+        state.mergeIfActive(endpoint, epoch, isDemoMode = false, incoming = listOf(evt), nowEpochMs = nowMs)
+
+        for (err in mismatchedAlreadyResolved + mismatchedEventNotFound) {
+            assertFalse("Must reject mismatched pair (${err.statusCode}, ${err.errorCode})", err.isAlreadyResolvedError)
+            assertFalse("Must reject mismatched pair (${err.statusCode}, ${err.errorCode})", err.isEventNotFoundError)
+            assertEquals(DecisionSubmitErrorAction.KEEP_PENDING_AND_SHOW_ERROR, classifyDecisionSubmitError(err))
+            val action = applyDecisionSubmitErrorToFeed(state, evt.id, err)
+            assertEquals(DecisionSubmitErrorAction.KEEP_PENDING_AND_SHOW_ERROR, action)
+            assertEquals(listOf("evt-mismatch"), state.currentEvents.map { it.id })
+        }
+    }
+
+    @Test
     fun alreadyResolvedRemovesCardAndPreventsResurrection() {
         val endpoint = "https://gate.example.com"
         val nowMs = Instant.parse("2026-12-27T12:00:30Z").toEpochMilli()

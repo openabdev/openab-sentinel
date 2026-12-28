@@ -42,17 +42,17 @@ class GateHttpException(val statusCode: Int, val errorCode: String?, message: St
      * or `device_limit_reached`, and does NOT perform loose message substring matching.
      */
     val isAlreadyResolvedError: Boolean
-        get() = errorCode?.equals("already_resolved", ignoreCase = true) == true
+        get() = statusCode == 409 && errorCode == "already_resolved"
 
     /**
      * Returns true when the server rejected a decision because the hold event no longer exists
      * on the server (exact server error envelope code `event_not_found`, returned with HTTP `404`).
      *
-     * Does NOT match `device_not_found` (a device/pairing error that must surface normally)
-     * or loose message substrings.
+     * Does NOT match `device_not_found` (a device/pairing error that must surface normally),
+     * non-404 status codes, different casing, or loose message substrings.
      */
     val isEventNotFoundError: Boolean
-        get() = errorCode?.equals("event_not_found", ignoreCase = true) == true
+        get() = statusCode == 404 && errorCode == "event_not_found"
 }
 
 /**
