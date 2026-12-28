@@ -994,7 +994,7 @@ pub fn build_card_display_localized(
         }
 
         // Unmapped route under /repos/{o}/{r}/... -> HTTP method + parsed resource type
-        let resource_type = parse_resource_type(rest);
+        let resource_type = parse_repo_resource_type(rest);
         return CardDisplay {
             action: format!("{method_upper} {resource_type}"),
             title: String::new(),
@@ -1007,7 +1007,7 @@ pub fn build_card_display_localized(
     }
 
     // Unmapped route outside /repos/... -> HTTP method + parsed resource type
-    let resource_type = parse_resource_type(&segs);
+    let resource_type = parse_top_level_resource_type(&segs);
     let payload = decode_request_payload(&method_upper, &segs, body, enriched.as_deref());
     CardDisplay {
         action: format!("{method_upper} {resource_type}"),
@@ -1020,70 +1020,44 @@ pub fn build_card_display_localized(
     }
 }
 
-/// Static allowlist of known GitHub REST collection and sub-action path segments (`#463`).
-///
-/// Used by [`parse_resource_type`] so unmapped fallback card headlines never reflect
-/// arbitrary dynamic object names (e.g. `production`, team slugs), raw hashes, UUIDs,
-/// or numeric IDs — failing closed to `"resource"` when no known static keyword matches.
-const KNOWN_GITHUB_RESOURCE_SEGMENTS: &[&str] = &[
+/// Known 1-level GitHub REST collection segments directly under `/repos/{owner}/{repo}/<col>`
+/// (`#463`). Only matched in the structural collection slot (`rest[0]`), never in an object-name
+/// slot (`rest[1]`).
+const KNOWN_REPO_TOP_COLLECTIONS: &[&str] = &[
     "actions",
-    "alerts",
-    "artifacts",
-    "assets",
-    "assignees",
     "autolinks",
     "automated-security-fixes",
-    "blobs",
     "branches",
-    "caches",
-    "cards",
     "check-runs",
     "check-suites",
     "code-scanning",
     "collaborators",
-    "columns",
     "comments",
     "commits",
     "contents",
     "dependabot",
     "deployments",
     "discussions",
-    "dismissals",
     "dispatches",
     "environments",
     "events",
     "forks",
-    "gists",
     "git",
     "hooks",
     "invitations",
     "issues",
-    "jobs",
     "keys",
     "labels",
-    "lock",
-    "members",
     "merges",
     "milestones",
     "notifications",
-    "orgs",
     "packages",
     "pages",
     "projects",
-    "protection",
     "pulls",
-    "refs",
     "releases",
-    "rename",
-    "required-pull-request-reviews",
-    "required-status-checks",
-    "restrictions",
-    "reviews",
     "rulesets",
-    "runners",
-    "runs",
     "secret-scanning",
-    "secrets",
     "stargazers",
     "statuses",
     "subscription",
@@ -1092,34 +1066,123 @@ const KNOWN_GITHUB_RESOURCE_SEGMENTS: &[&str] = &[
     "teams",
     "topics",
     "transfer",
-    "trees",
-    "users",
-    "variables",
     "vulnerability-alerts",
     "webhooks",
-    "workflows",
     "zipball",
 ];
 
-/// Extract a deterministic static resource type segment from a path slice for unmapped fallback
-/// titles (`#463`).
+/// Known 1-level GitHub REST collection segments under `/orgs/{org}/<col>` or
+/// `/users/{user}/<col>` (`#463`). Only matched in the structural collection slot (`sub[0]`).
+const KNOWN_ORG_OR_USER_COLLECTIONS: &[&str] = &[
+    "actions",
+    "dependabot",
+    "gists",
+    "hooks",
+    "invitations",
+    "keys",
+    "members",
+    "packages",
+    "projects",
+    "rulesets",
+    "secret-scanning",
+    "teams",
+];
+
+/// Known top-level GitHub REST collection segments outside `/repos/...`, `/orgs/...`, and
+/// `/users/...` (`#463`).
+const KNOWN_ROOT_COLLECTIONS: &[&str] = &["gists", "notifications", "orgs", "projects", "users"];
+
+fn lookup_static_collection(list: &[&'static str], segment: &str) -> Option<&'static str> {
+    list.iter().copied().find(|&known| known == segment)
+}
+
+/// Structurally extract the resource type for an unmapped route under `/repos/{owner}/{repo}/...`
+/// (`#463`).
 ///
-/// Matches only known static GitHub REST collection/sub-action keywords from
-/// [`KNOWN_GITHUB_RESOURCE_SEGMENTS`] and fails closed to `"resource"` so arbitrary dynamic
-/// object names (such as `environments/production`), hashes, UUIDs, and numeric IDs are never
-/// surfaced as the card resource type.
-fn parse_resource_type(segs: &[&str]) -> String {
-    segs.iter()
-        .rev()
-        .find_map(|raw| {
-            let lower = raw.to_ascii_lowercase();
-            KNOWN_GITHUB_RESOURCE_SEGMENTS
-                .iter()
-                .copied()
-                .find(|&known| known == lower)
-        })
-        .unwrap_or("resource")
-        .to_string()
+/// Matches explicit positional route templates first (so sub-collections/sub-actions are only
+/// extracted from their structural positions) and otherwise matches `rest[0]` as a 1-level
+/// collection (`[col]` or `[col, _]`), NEVER reading an object-name slot. For example:
+/// - `DELETE /repos/o/r/environments/secrets` (`["environments", "secrets"]`) -> `"environments"`
+/// - `DELETE /repos/o/r/environments/prod/secrets/MY_KEY` (`["environments", _, "secrets", _]`) -> `"secrets"`
+/// Fails closed to `"resource"` for unrecognized structures.
+fn parse_repo_resource_type(rest: &[&str]) -> &'static str {
+    let lower: Vec<String> = rest.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let s: Vec<&str> = lower.iter().map(String::as_str).collect();
+
+    match s.as_slice() {
+        // Explicit structural nested sub-actions and sub-collections
+        ["issues", _, "lock"] => "lock",
+        ["issues", _, "comments"] | ["issues", _, "comments", _] => "comments",
+        ["issues", _, "labels"] | ["issues", _, "labels", _] => "labels",
+        ["issues", _, "assignees"] | ["issues", _, "assignees", _] => "assignees",
+        ["issues", _, "events"] | ["issues", _, "events", _] => "events",
+        ["pulls", _, "reviews", _, "events"] => "events",
+        ["pulls", _, "reviews", _, "dismissals"] => "dismissals",
+        ["pulls", _, "reviews"] | ["pulls", _, "reviews", _] => "reviews",
+        ["pulls", _, "comments"] | ["pulls", _, "comments", _] => "comments",
+        ["branches", _, "rename"] => "rename",
+        ["branches", _, "protection"] | ["branches", _, "protection", ..] => "protection",
+        ["actions", "workflows", _, "dispatches"] => "dispatches",
+        ["actions", "workflows"] | ["actions", "workflows", _] => "workflows",
+        ["actions", "secrets"] | ["actions", "secrets", _] => "secrets",
+        ["actions", "variables"] | ["actions", "variables", _] => "variables",
+        ["actions", "runs"] | ["actions", "runs", _] => "runs",
+        ["actions", "jobs"] | ["actions", "jobs", _] => "jobs",
+        ["actions", "artifacts"] | ["actions", "artifacts", _] => "artifacts",
+        ["actions", "caches"] | ["actions", "caches", _] => "caches",
+        ["actions", "runners"] | ["actions", "runners", _] => "runners",
+        ["environments", _, "secrets"] | ["environments", _, "secrets", _] => "secrets",
+        ["environments", _, "variables"] | ["environments", _, "variables", _] => "variables",
+        ["git", "commits"] | ["git", "commits", _] => "commits",
+        ["git", "blobs"] | ["git", "blobs", _] => "blobs",
+        ["git", "trees"] | ["git", "trees", _] => "trees",
+        ["git", "refs"] | ["git", "refs", ..] => "refs",
+        ["git", "tags"] | ["git", "tags", _] => "tags",
+        ["releases", "assets"]
+        | ["releases", "assets", _]
+        | ["releases", _, "assets"]
+        | ["releases", _, "assets", _] => "assets",
+        ["deployments", _, "statuses"] | ["deployments", _, "statuses", _] => "statuses",
+        ["code-scanning", "alerts"]
+        | ["code-scanning", "alerts", _]
+        | ["dependabot", "alerts"]
+        | ["dependabot", "alerts", _]
+        | ["secret-scanning", "alerts"]
+        | ["secret-scanning", "alerts", _] => "alerts",
+        ["dependabot", "secrets"] | ["dependabot", "secrets", _] => "secrets",
+
+        // 1-level collection: rest[0] is the structural collection slot; rest[1] is the object name.
+        [col] | [col, _] => {
+            lookup_static_collection(KNOWN_REPO_TOP_COLLECTIONS, col).unwrap_or("resource")
+        }
+
+        _ => "resource",
+    }
+}
+
+/// Structurally extract the resource type for an unmapped route outside `/repos/{o}/{r}/...`
+/// (`#463`). Fails closed to `"resource"` when the route does not match a known structural
+/// collection position.
+fn parse_top_level_resource_type(segs: &[&str]) -> &'static str {
+    let lower: Vec<String> = segs.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let s: Vec<&str> = lower.iter().map(String::as_str).collect();
+
+    match s.as_slice() {
+        ["orgs", _, sub @ ..] | ["users", _, sub @ ..] => match sub {
+            ["actions", "secrets"] | ["actions", "secrets", _] => "secrets",
+            ["actions", "variables"] | ["actions", "variables", _] => "variables",
+            ["actions", "runners"] | ["actions", "runners", _] => "runners",
+            ["teams", _, "members"] | ["teams", _, "members", _] => "members",
+            [col] | [col, _] => {
+                lookup_static_collection(KNOWN_ORG_OR_USER_COLLECTIONS, col).unwrap_or("resource")
+            }
+            _ => "resource",
+        },
+        [col] | [col, _] => {
+            lookup_static_collection(KNOWN_ROOT_COLLECTIONS, col).unwrap_or("resource")
+        }
+        _ => "resource",
+    }
 }
 
 /// Shorten a hex commit SHA (>= 7 hex chars) to 7 chars, or sanitize a non-SHA ref up to 32 chars.
@@ -4752,6 +4815,73 @@ mod tests {
             );
             assert_not_vague(&d.action);
         }
+    }
+
+    #[test]
+    fn unmapped_routes_prevent_allowlist_collision_in_object_name_slot() {
+        // B11 F1: an object name that happens to match a known collection keyword must never
+        // override the route's structural collection segment.
+        let env_named_secrets = build_card_display(
+            "DELETE",
+            "/repos/o/r/environments/secrets",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(!env_named_secrets.mapped);
+        assert_eq!(env_named_secrets.action, "DELETE environments");
+        assert_ne!(env_named_secrets.action, "DELETE secrets");
+
+        let branch_named_releases = build_card_display(
+            "DELETE",
+            "/repos/o/r/branches/releases",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(!branch_named_releases.mapped);
+        assert_eq!(branch_named_releases.action, "DELETE branches");
+        assert_ne!(branch_named_releases.action, "DELETE releases");
+
+        let team_named_secrets = build_card_display(
+            "PATCH",
+            "/orgs/my-org/teams/secrets",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(!team_named_secrets.mapped);
+        assert_eq!(team_named_secrets.action, "PATCH teams");
+        assert_ne!(team_named_secrets.action, "PATCH secrets");
+
+        // Legitimate structural nested sub-collection: `secrets` is at index 2 under
+        // `/repos/{o}/{r}/environments/{env_name}/secrets/{secret_name}`.
+        let env_secret = build_card_display(
+            "DELETE",
+            "/repos/o/r/environments/prod/secrets/MY_KEY",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(!env_secret.mapped);
+        assert_eq!(env_secret.action, "DELETE secrets");
+
+        // Unrecognized deep path ending in an allowlisted keyword fails closed to `resource`.
+        let unknown_deep = build_card_display(
+            "DELETE",
+            "/repos/o/r/environments/prod/custom/secrets",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(!unknown_deep.mapped);
+        assert_eq!(unknown_deep.action, "DELETE resource");
+        assert_ne!(unknown_deep.action, "DELETE secrets");
     }
 
     #[test]
