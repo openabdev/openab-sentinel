@@ -1847,7 +1847,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 decision = decision,
                 isDemoMode = { store.demoModeEnabled },
                 pendingEvents = { currentEvents() },
-                isKnownExpired = { id -> liveFeedState.isKnownExpired(id) },
+                isKnownExpired = { id -> !isLocalSimulatedEvent(event) && liveFeedState.isKnownExpired(id) },
                 discardExpiredLocally = { id, fallback -> discardExpiredLocally(id, fallbackEvent = fallback) },
                 authorize = {
                     biometricGate.authorize(

@@ -2,6 +2,7 @@ package com.ttmuse.sentinel
 
 import com.ttmuse.sentinel.auth.BiometricGateResult
 import com.ttmuse.sentinel.model.DecisionKind
+import com.ttmuse.sentinel.model.EventSource
 import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
@@ -320,6 +321,65 @@ class HandleDecisionGuardTest {
     }
 
     @Test
+    fun localSimulatedEventWithCollidingExpiredIdBypassesExpiryGuardWhileLiveEventDoesNot() = runTest {
+        val collidingId = "evt_demo_gen_42"
+        val liveEvent = makeEvent(id = collidingId).copy(source = EventSource.LIVE)
+        val simEvent = makeEvent(id = collidingId).copy(source = EventSource.LOCAL_SIMULATED)
+        val (liveState, _) = newActiveState(liveEvent)
+        // Mark the colliding ID as expired in LiveFeedState via the LIVE event.
+        liveState.discardExpiredEvent(collidingId, fallbackEvent = liveEvent)
+        assertTrue(liveState.isKnownExpired(collidingId))
+
+        // LOCAL_SIMULATED event with the same ID must NOT enter the expired-event discard path.
+        var simAuthorizeCalls = 0
+        var simDiscardCalls = 0
+        var simSubmitCalls = 0
+        val simOutcome = executeDecisionFlow(
+            event = simEvent,
+            decision = DecisionKind.APPROVE,
+            isDemoMode = { false },
+            pendingEvents = { listOf(simEvent) },
+            isKnownExpired = { id -> !simEvent.isLocalSimulated && liveState.isKnownExpired(id) },
+            discardExpiredLocally = { _, _ -> simDiscardCalls++ },
+            authorize = {
+                simAuthorizeCalls++
+                BiometricGateResult.Allowed(verified = true, methodLabel = "biometric")
+            },
+            onBiometricDenied = { error("Unexpected biometric denial: $it") },
+            onDemoDecision = { error("Unexpected demo decision") },
+            submitLiveDecision = { simSubmitCalls++ }
+        )
+        assertEquals(DecisionExecutionOutcome.SUBMITTED, simOutcome)
+        assertEquals(0, simDiscardCalls)
+        assertEquals(1, simAuthorizeCalls)
+        assertEquals(1, simSubmitCalls)
+
+        // LIVE event with that same ID must STILL enter the expired-event discard path.
+        var liveAuthorizeCalls = 0
+        var liveDiscardCalls = 0
+        var liveSubmitCalls = 0
+        val liveOutcome = executeDecisionFlow(
+            event = liveEvent,
+            decision = DecisionKind.APPROVE,
+            isDemoMode = { false },
+            pendingEvents = { listOf(liveEvent) },
+            isKnownExpired = { id -> !liveEvent.isLocalSimulated && liveState.isKnownExpired(id) },
+            discardExpiredLocally = { _, _ -> liveDiscardCalls++ },
+            authorize = {
+                liveAuthorizeCalls++
+                BiometricGateResult.Allowed(verified = true, methodLabel = "biometric")
+            },
+            onBiometricDenied = { error("Unexpected biometric denial: $it") },
+            onDemoDecision = { error("Unexpected demo decision") },
+            submitLiveDecision = { liveSubmitCalls++ }
+        )
+        assertEquals(DecisionExecutionOutcome.DISCARDED_PRE_BIOMETRIC, liveOutcome)
+        assertEquals(1, liveDiscardCalls)
+        assertEquals(0, liveAuthorizeCalls)
+        assertEquals(0, liveSubmitCalls)
+    }
+
+    @Test
     fun handleDecisionDelegatesExclusivelyToExecuteDecisionFlow() {
         val candidates = listOf(
             File("src/main/java/com/ttmuse/sentinel/ui/MainActivity.kt"),
@@ -377,7 +437,7 @@ class HandleDecisionGuardTest {
             "event = event",
             "decision = decision",
             "pendingEvents = { currentEvents() }",
-            "isKnownExpired = { id -> liveFeedState.isKnownExpired(id) }",
+            "isKnownExpired = { id -> !isLocalSimulatedEvent(event) && liveFeedState.isKnownExpired(id) }",
             "discardExpiredLocally = { id, fallback -> discardExpiredLocally(id, fallbackEvent = fallback) }"
         )) {
             assertTrue("handleDecision missing expected wiring: $required", body.contains(required))
