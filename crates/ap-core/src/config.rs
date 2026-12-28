@@ -4818,6 +4818,7 @@ max_tier = "green"
         assert_eq!(cfg.tier_overrides.get("ref_mutation"), Some(TierLevel::Red));
         assert_eq!(cfg.tier_overrides.get("other"), Some(TierLevel::Red));
         assert_eq!(cfg.tier_overrides.get("verdict_markers"), None);
+        assert_eq!(cfg.tier_overrides.get("label"), None);
     }
 
     #[test]
