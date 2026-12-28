@@ -4,6 +4,7 @@
 //! No LLM or heuristic generation is used here. Raw `METHOD /path` is retained only in
 //! [`CardDisplay::raw_action`] for detail views.
 
+pub use ap_core::github::MERGE_UNPINNED_SHA_BADGE;
 use http::HeaderMap;
 pub use sentinel_gate_core::DisplayLocale;
 use sentinel_gate_core::{DecodedPayload, PayloadField};
@@ -194,6 +195,86 @@ pub fn visibility_from_bool(repo_private: Option<bool>) -> Option<String> {
             "public".to_string()
         }
     })
+}
+
+fn has_pinned_head_sha(card: &ap_core::github::GitHubCard) -> bool {
+    card.head_sha
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Format a title with [`MERGE_UNPINNED_SHA_BADGE`], budgeting any non-empty prefix so the
+/// combined string never exceeds [`MAX_DISPLAY_TITLE_CHARS`] and the badge is never truncated.
+fn append_unpinned_sha_badge(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return MERGE_UNPINNED_SHA_BADGE.to_string();
+    }
+    if trimmed.contains(MERGE_UNPINNED_SHA_BADGE) {
+        return trimmed.to_string();
+    }
+    let suffix = format!(" · {MERGE_UNPINNED_SHA_BADGE}");
+    // Reserve 1 char for the trailing `…` that `sanitize_single_line` appends on truncation.
+    let max_prefix_chars = MAX_DISPLAY_TITLE_CHARS
+        .saturating_sub(suffix.chars().count())
+        .saturating_sub(1);
+    let prefix = sanitize_single_line(trimmed, max_prefix_chars);
+    if prefix.is_empty() {
+        MERGE_UNPINNED_SHA_BADGE.to_string()
+    } else {
+        format!("{prefix}{suffix}")
+    }
+}
+
+/// Attach [`MERGE_UNPINNED_SHA_BADGE`] to the card-face `title` when `card` is an unpinned
+/// `github.pull_request.merge` (`head_sha` is `None` or empty) (`#436`).
+///
+/// Pinned merge cards (`head_sha == Some(...)`) and all non-merge cards are returned unchanged.
+pub fn merge_card_title_for_card(base_title: &str, card: &ap_core::github::GitHubCard) -> String {
+    if card.action_class != "github.pull_request.merge" || has_pinned_head_sha(card) {
+        return base_title.to_string();
+    }
+    append_unpinned_sha_badge(base_title)
+}
+
+/// Compute the post-enrichment card-face `title` update for `update_hold_display_metadata` (`#436`).
+///
+/// - Non-merge cards: returns `card.pr_title` unchanged.
+/// - Pinned merge cards (`head_sha == Some(...)`): returns the sanitized `pr_title` when present,
+///   or a short `SHA <7-hex>` fallback so any initial unpinned badge is always cleared.
+/// - Unpinned merge cards (`head_sha == None`/empty): returns the title with
+///   [`MERGE_UNPINNED_SHA_BADGE`] attached so passthrough merges remain explicitly marked.
+pub fn enriched_card_title(card: &ap_core::github::GitHubCard) -> Option<String> {
+    if card.action_class != "github.pull_request.merge" {
+        return card.pr_title.clone();
+    }
+    let sanitized_pr_title = card
+        .pr_title
+        .as_deref()
+        .map(sanitize_card_title)
+        .filter(|s| !s.is_empty());
+    if let Some(sha) = card
+        .head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return match sanitized_pr_title {
+            Some(title) => Some(title),
+            None => {
+                let short_sha: String = sha.chars().take(7).collect();
+                Some(format!("SHA {short_sha}"))
+            }
+        };
+    }
+    let base = sanitized_pr_title.unwrap_or_else(|| {
+        if card.graphql_mutation.as_deref() == Some("mergePullRequest") {
+            "GraphQL mergePullRequest".to_string()
+        } else {
+            String::new()
+        }
+    });
+    Some(append_unpinned_sha_badge(&base))
 }
 
 /// Deterministically map a held request into human-readable [`CardDisplay`] fields.
@@ -3630,6 +3711,128 @@ mod tests {
             assert_eq!(zh.target, en.target);
             assert_eq!(zh.raw_action, en.raw_action);
             assert_eq!(zh.visibility, en.visibility);
+        }
+    }
+
+    #[test]
+    fn unpinned_merge_card_title_shows_explicit_sha_not_locked_badge() {
+        // REST merge without head_sha -> badge fills empty title slot
+        let rest_unpinned =
+            ap_core::github::classify_card_base("PUT", "/repos/org/demo/pulls/42/merge", None);
+        assert_eq!(rest_unpinned.action_class, "github.pull_request.merge");
+        assert!(rest_unpinned.head_sha.is_none());
+        let display = build_card_display(
+            "PUT",
+            "/repos/org/demo/pulls/42/merge",
+            None,
+            "api.example.test",
+            None,
+            None,
+        );
+        assert_eq!(
+            merge_card_title_for_card(&display.title, &rest_unpinned),
+            MERGE_UNPINNED_SHA_BADGE
+        );
+        assert_eq!(
+            enriched_card_title(&rest_unpinned).as_deref(),
+            Some(MERGE_UNPINNED_SHA_BADGE)
+        );
+
+        // Partial enrichment: pr_title resolved, but head_sha still None -> badge preserved
+        let mut partial = rest_unpinned.clone();
+        partial.pr_title = Some("Ship feature".to_string());
+        let partial_title = enriched_card_title(&partial).expect("partial title");
+        assert_eq!(
+            partial_title,
+            format!("Ship feature · {MERGE_UNPINNED_SHA_BADGE}")
+        );
+
+        // Very long pr_title with head_sha == None -> badge is NEVER truncated by sanitize_card_title
+        let mut long_partial = rest_unpinned.clone();
+        long_partial.pr_title = Some("A".repeat(160));
+        let long_title = enriched_card_title(&long_partial).expect("long title");
+        assert!(long_title.chars().count() <= MAX_DISPLAY_TITLE_CHARS);
+        assert!(
+            long_title.ends_with(MERGE_UNPINNED_SHA_BADGE),
+            "{long_title}"
+        );
+        assert_eq!(sanitize_card_title(&long_title), long_title);
+
+        // GraphQL mergePullRequest without head_sha -> preserves GraphQL label + badge
+        let gql_body = br#"{"query":"mutation { mergePullRequest(input:{pullRequestId:\"PR_9\"}) { clientMutationId } }"}"#;
+        let gql_unpinned = ap_core::github::classify_card_base("POST", "/graphql", Some(gql_body));
+        assert_eq!(gql_unpinned.action_class, "github.pull_request.merge");
+        let gql_display = build_card_display(
+            "POST",
+            "/graphql",
+            Some(gql_body),
+            "api.example.test",
+            None,
+            None,
+        );
+        let expected_gql = format!("GraphQL mergePullRequest · {MERGE_UNPINNED_SHA_BADGE}");
+        assert_eq!(
+            merge_card_title_for_card(&gql_display.title, &gql_unpinned),
+            expected_gql
+        );
+        assert_eq!(
+            enriched_card_title(&gql_unpinned).as_deref(),
+            Some(expected_gql.as_str())
+        );
+
+        // Idempotent: applying twice does not duplicate the badge
+        assert_eq!(
+            merge_card_title_for_card(&expected_gql, &gql_unpinned),
+            expected_gql
+        );
+    }
+
+    #[test]
+    fn pinned_merge_card_and_non_merge_cards_omit_unpinned_sha_badge() {
+        // Pinned merge with pr_title -> shows PR title only, NO unpinned badge
+        let mut pinned =
+            ap_core::github::classify_card_base("PUT", "/repos/org/demo/pulls/42/merge", None);
+        pinned.head_sha = Some("deadbeef12345678".to_string());
+        pinned.pr_title = Some("Ship feature".to_string());
+        assert_eq!(
+            merge_card_title_for_card("Ship feature", &pinned),
+            "Ship feature"
+        );
+        assert_eq!(
+            enriched_card_title(&pinned).as_deref(),
+            Some("Ship feature")
+        );
+
+        // Pinned merge without pr_title -> clears Stage 1 unpinned badge with short SHA
+        let mut pinned_no_title = pinned.clone();
+        pinned_no_title.pr_title = None;
+        let cleared = enriched_card_title(&pinned_no_title).expect("short sha fallback");
+        assert_eq!(cleared, "SHA deadbee");
+        assert!(!cleared.contains(MERGE_UNPINNED_SHA_BADGE));
+
+        // Non-merge cards (head_sha == None) -> completely unaffected
+        let non_merge_cases: &[(&str, &str, Option<&[u8]>)] = &[
+            ("POST", "/repos/org/demo/issues", Some(br#"{"title":"Bug"}"#)),
+            ("PATCH", "/repos/org/demo/pulls/42", Some(br#"{"state":"closed"}"#)),
+            ("POST", "/repos/org/demo/issues/42/comments", Some(br#"{"body":"hi"}"#)),
+            ("DELETE", "/repos/org/demo/git/refs/heads/feat", None),
+            (
+                "POST",
+                "/graphql",
+                Some(br#"{"query":"mutation { closePullRequest(input:{pullRequestId:\"PR_9\"}) { clientMutationId } }"}"#),
+            ),
+        ];
+        for &(method, path, body) in non_merge_cases {
+            let card = ap_core::github::classify_card_base(method, path, body);
+            assert_ne!(card.action_class, "github.pull_request.merge");
+            let display = build_card_display(method, path, body, "api.example.test", None, None);
+            let applied = merge_card_title_for_card(&display.title, &card);
+            assert_eq!(applied, display.title);
+            assert!(
+                !applied.contains(MERGE_UNPINNED_SHA_BADGE),
+                "non-merge {method} {path} must not carry unpinned SHA badge"
+            );
+            assert_eq!(enriched_card_title(&card), card.pr_title);
         }
     }
 }

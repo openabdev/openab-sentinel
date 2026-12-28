@@ -5411,6 +5411,12 @@ decision = "hold"
         assert_eq!(ev.action, "合併 PR #42");
         assert_eq!(ev.target, "s4-org/s4-private");
         assert_eq!(ev.title, "S4 Private PR");
+        assert!(
+            !ev.title
+                .contains(crate::card_display::MERGE_UNPINNED_SHA_BADGE),
+            "pinned merge card must not display unpinned SHA badge: {}",
+            ev.title
+        );
         assert_eq!(ev.reason, "Fix retry backoff");
         assert_eq!(ev.visibility.as_deref(), Some("private"));
         assert_eq!(ev.github_login.as_deref(), Some("demo-actor-login"));
@@ -6435,6 +6441,102 @@ autopilot_tiers = ["green"]
                 .filter(|l| l.contains(&held_id))
                 .any(|l| l.contains("autopilot")),
             "muse-pilot held_id must never appear on an autopilot audit line: {audit_after_other}"
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_card_gate_event_shows_unpinned_sha_badge_only_for_unpinned_merges() {
+        let mock = Mock::start().await;
+        let port = mock.up.addr.port();
+        // No enrichment_token_file configured -> merge cards are unpinned passthrough.
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT", "POST"]
+path_patterns = ["/repos/*/*/pulls/*/merge", "/repos/*/*/issues/*/comments"]
+decision = "hold"
+"#
+        );
+        let opts = Opts {
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f = Ht::with("unpinned_merge_badge", &mock.up, opts).await;
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: true,
+            require_passkey_session: false,
+        });
+        let _apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+            .expect("attach GateStore");
+
+        // 1. Unpinned merge card (no_credential) -> GateEvent.title carries explicit badge
+        let merge_req = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/enrich-org/enrich-repo/pulls/7/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        let (p, b) = f.send(merge_req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let merge_id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let now = time::OffsetDateTime::now_utc();
+        let merge_ev = store.get_event(&merge_id, now).unwrap();
+        assert_eq!(merge_ev.action, "合併 PR #7");
+        assert_eq!(
+            merge_ev.title,
+            crate::card_display::MERGE_UNPINNED_SHA_BADGE
+        );
+
+        // 2. Non-merge card on the same route (no enrichment credential) -> NO unpinned badge
+        let comment_req = f
+            .builder(
+                &f.key,
+                "POST",
+                "/github/repos/enrich-org/enrich-repo/issues/7/comments",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"body":"hello"}"#))
+            .unwrap();
+        let (p2, b2) = f.send(comment_req).await.unwrap();
+        assert_eq!(p2.status.as_u16(), 202);
+        let comment_id = serde_json::from_slice::<serde_json::Value>(&b2).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let comment_ev = store.get_event(&comment_id, now).unwrap();
+        assert!(
+            !comment_ev
+                .title
+                .contains(crate::card_display::MERGE_UNPINNED_SHA_BADGE),
+            "non-merge card must not display unpinned SHA badge: {}",
+            comment_ev.title
         );
     }
 }

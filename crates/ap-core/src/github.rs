@@ -734,6 +734,11 @@ pub fn format_diff_stat(
 /// Explicit truncation marker appended whenever any card field or total card output is capped.
 pub const TRUNCATION_MARKER: &str = "… [truncated]";
 
+/// Explicit badge/label shown on unpinned PR merge cards (`action_class == "github.pull_request.merge"`
+/// with `head_sha == None`) so approvers can distinguish passthrough merges from SHA-pinned merges
+/// at a glance (`#436`).
+pub const MERGE_UNPINNED_SHA_BADGE: &str = "passthrough - SHA not locked";
+
 /// Maximum total characters emitted by [`GitHubCard::format_notification_text`].
 /// Well below Telegram's 4096-character message limit, leaving headroom for notifier suffixes.
 pub const MAX_CARD_TEXT_CHARS: usize = 3500;
@@ -1101,7 +1106,7 @@ impl GitHubCard {
                     .as_deref()
                     .map(|s| cap_single_line(s, MAX_SHA_CHARS))
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| unresolved.clone());
+                    .unwrap_or_else(|| format!("{unresolved} [{MERGE_UNPINNED_SHA_BADGE}]"));
                 let ci = match self.ci_state {
                     Some(c) => c.as_str().to_string(),
                     None => unresolved.clone(),
@@ -2074,6 +2079,75 @@ Reuses Discord gate.",
             assert!(once.chars().all(|ch| !is_disallowed_card_char(ch)));
             assert!(!once.contains('@'));
             assert_eq!(sanitize_single_line(&once), once);
+        }
+    }
+
+    #[test]
+    fn merge_notification_marks_unpinned_head_sha_and_leaves_pinned_and_non_merge_clean() {
+        // Unpinned merge (no_credential) -> explicit badge on Head line
+        let no_cred = classify_card_base("PUT", "/repos/o/r/pulls/42/merge", None);
+        assert_eq!(no_cred.action_class, "github.pull_request.merge");
+        assert!(no_cred.head_sha.is_none());
+        let no_cred_text = no_cred.format_notification_text();
+        assert!(
+            no_cred_text.contains(&format!(
+                "Head: unresolved (no_credential) [{MERGE_UNPINNED_SHA_BADGE}]"
+            )),
+            "unpinned no_credential merge must show explicit badge: {no_cred_text}"
+        );
+
+        // Unpinned merge (lookup_failed) -> explicit badge on Head line
+        let mut failed = no_cred.clone();
+        failed.enrichment_status = "lookup_failed".into();
+        let failed_text = failed.format_notification_text();
+        assert!(
+            failed_text.contains(&format!(
+                "Head: unresolved (lookup_failed) [{MERGE_UNPINNED_SHA_BADGE}]"
+            )),
+            "unpinned lookup_failed merge must show explicit badge: {failed_text}"
+        );
+
+        // Unpinned merge with whitespace-only head_sha -> still treated as unpinned
+        let mut blank_sha = no_cred.clone();
+        blank_sha.head_sha = Some("   ".into());
+        let blank_text = blank_sha.format_notification_text();
+        assert!(
+            blank_text.contains(MERGE_UNPINNED_SHA_BADGE),
+            "blank head_sha merge must show explicit badge: {blank_text}"
+        );
+
+        // Pinned merge (head_sha = Some) -> NO unpinned badge
+        let mut pinned = no_cred;
+        pinned.head_sha = Some("deadbeef12345678".into());
+        pinned.enrichment_status = "resolved".into();
+        let pinned_text = pinned.format_notification_text();
+        assert!(
+            pinned_text.contains("Head: deadbeef12345678"),
+            "{pinned_text}"
+        );
+        assert!(
+            !pinned_text.contains(MERGE_UNPINNED_SHA_BADGE),
+            "pinned merge must NOT show unpinned badge: {pinned_text}"
+        );
+
+        // Non-merge cards (with head_sha == None) -> NO unpinned badge
+        for card in [
+            classify_card_base("PATCH", "/repos/o/r/pulls/42", Some(br#"{"state":"closed"}"#)),
+            classify_card_base("PATCH", "/repos/o/r/issues/7", Some(br#"{"state":"closed"}"#)),
+            classify_card_base("DELETE", "/repos/o/r/git/refs/heads/feat", None),
+            classify_card_base(
+                "POST",
+                "/graphql",
+                Some(br#"{"query":"mutation { closePullRequest(input:{pullRequestId:\"PR_9\"}) { clientMutationId } }"}"#),
+            ),
+        ] {
+            assert_ne!(card.action_class, "github.pull_request.merge");
+            let text = card.format_notification_text();
+            assert!(
+                !text.contains(MERGE_UNPINNED_SHA_BADGE),
+                "non-merge card {} must NOT show unpinned badge: {text}",
+                card.action_class
+            );
         }
     }
 }

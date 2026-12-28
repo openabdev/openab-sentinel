@@ -175,14 +175,17 @@ fn announce(
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
         .map(|(_, val)| val.clone());
-    if github_route {
+    let base_card = if github_route {
         let base_card =
             ap_core::github::classify_card_base(&req.method, &req.path, Some(&req.body));
-        app.hold.set_github_card(&held.id, base_card);
-    }
+        app.hold.set_github_card(&held.id, base_card.clone());
+        Some(base_card)
+    } else {
+        None
+    };
     if let Some(ref apns) = app.apns {
         let now = time::OffsetDateTime::now_utc();
-        let display = crate::card_display::map_card_display_localized(
+        let mut display = crate::card_display::map_card_display_localized(
             &req.method,
             &req.path,
             Some(&req.body),
@@ -191,6 +194,9 @@ fn announce(
             None,
             sentinel_gate_core::DisplayLocale::ZhHant,
         );
+        if let Some(ref card) = base_card {
+            display.title = crate::card_display::merge_card_title_for_card(&display.title, card);
+        }
         let display_en = crate::card_display::build_card_display_localized(
             &req.method,
             &req.path,
@@ -294,12 +300,9 @@ fn announce(
                     }
                 }
                 let visibility = crate::card_display::visibility_from_bool(card.repo_private);
-                let _ = apns.update_hold_display_metadata(
-                    &id,
-                    card.pr_title.clone(),
-                    visibility,
-                    github_login,
-                );
+                let updated_title = crate::card_display::enriched_card_title(&card);
+                let _ =
+                    apns.update_hold_display_metadata(&id, updated_title, visibility, github_login);
             }
             let formatted = card.format_notification_text();
             app.hold.set_github_card(&id, card);
