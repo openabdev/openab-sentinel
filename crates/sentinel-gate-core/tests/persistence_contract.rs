@@ -1230,11 +1230,13 @@ fn dual_device_first_response_wins_audit_and_online_offline_fanout() {
         now,
     );
 
-    // Legacy no-session fallback fails closed when both devices are active.
-    let ambig = store
+    // With require_passkey_session == false, no-session fallback deterministically picks the
+    // first sorted active device id.
+    let (fallback_dev, fallback_sess) = store
         .check_peer_feed_access_with_session(ALICE, None, now)
-        .unwrap_err();
-    assert_eq!(ambig.code, "session_required");
+        .expect("relaxed multi-device fallback should succeed when require_passkey_session=false");
+    assert_eq!(fallback_dev, ios_id.min(android_id));
+    assert!(fallback_sess.is_none());
 
     // 1-online (Android WS connected) / 1-offline (iOS disconnected) fan-out.
     let mut ws_rx = store.subscribe();
@@ -1369,7 +1371,7 @@ fn dual_device_first_response_wins_audit_and_online_offline_fanout() {
 }
 
 #[test]
-fn sessionless_fallback_is_history_aware_after_sibling_revocation() {
+fn sessionless_fallback_allows_single_active_after_sibling_revocation_when_unrequired() {
     let tmp = TempDir::new("multidev_history");
     let store_path = tmp.path.join("devices.json");
     let now = OffsetDateTime::now_utc();
@@ -1420,11 +1422,13 @@ fn sessionless_fallback_is_history_aware_after_sibling_revocation() {
     assert!(store.is_device_active("dev_hist_a"));
     assert!(!store.is_device_active("dev_hist_b"));
 
-    // Session-less access must now fail closed with session_required (history-aware).
-    let err = store
+    // With require_passkey_session == false, a single remaining active device is still allowed
+    // even if a sibling device record was previously revoked.
+    let (dev_after_revoke, sess_after_revoke) = store
         .check_peer_feed_access_with_session(ALICE, None, now)
-        .unwrap_err();
-    assert_eq!(err.code, "session_required");
+        .expect("single active device should be allowed when require_passkey_session=false");
+    assert_eq!(dev_after_revoke, "dev_hist_a");
+    assert!(sess_after_revoke.is_none());
 
     // Mirror assertion: a separate single-device identity with no second/revoked record
     // still permits legacy session-less access.
@@ -1566,9 +1570,10 @@ fn per_identity_device_cap_enforced_fail_closed() {
         .expect("new device should enroll after revoking one active device");
     assert!(store.is_device_active("dev_cap_8"));
 
-    // 6. Monotonic history flag preserved across revoke: session-less fallback stays fail-closed.
-    let fallback_err = store
+    // 6. With require_passkey_session == false, session-less fallback selects a deterministic active device.
+    let (fallback_dev, fallback_sess) = store
         .check_peer_feed_access_with_session(ALICE, None, now)
-        .unwrap_err();
-    assert_eq!(fallback_err.code, "session_required");
+        .expect("relaxed fallback should succeed when require_passkey_session=false");
+    assert!(store.is_device_active(&fallback_dev));
+    assert!(fallback_sess.is_none());
 }

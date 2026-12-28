@@ -784,6 +784,46 @@ async fn require_passkey_session_disables_legacy_fallback() {
 }
 
 #[tokio::test]
+async fn require_passkey_session_rejects_multidevice_without_session() {
+    let store = GateStore::new(GateConfig::new(RP_ID, RP_NAME).with_require_passkey_session(true));
+    let _kp_a = enroll_device(&store, PEER_A, "dev_a", "key_a");
+    let _kp_b = enroll_device(&store, PEER_A, "dev_b", "key_b");
+    let now = OffsetDateTime::now_utc();
+
+    let err = store
+        .check_peer_feed_access_with_session(PEER_A, None, now)
+        .unwrap_err();
+    assert_eq!(err.code, "session_required");
+}
+
+#[tokio::test]
+async fn require_passkey_session_preserves_revoked_sibling_audit_and_error() {
+    let store = GateStore::new(GateConfig::new(RP_ID, RP_NAME).with_require_passkey_session(true));
+    let _kp_a = enroll_device(&store, PEER_A, "dev_a", "key_a");
+    let _kp_b = enroll_device(&store, PEER_A, "dev_b", "key_b");
+    let now = OffsetDateTime::now_utc();
+    store.revoke_device("dev_b", PEER_A, now).unwrap();
+
+    let err = store
+        .check_peer_feed_access_with_session(PEER_A, None, now)
+        .unwrap_err();
+    assert_eq!(err.code, "session_required");
+    assert_eq!(
+        err.message,
+        "multiple or revoked device records exist for this peer; passkey session bearer is required to disambiguate device"
+    );
+
+    let audit = store
+        .audit_log()
+        .into_iter()
+        .rev()
+        .find(|r| r.kind == "session_rejected")
+        .expect("expected session_rejected audit record");
+    assert_eq!(audit.device_id, None);
+    assert_eq!(audit.reason.as_deref(), Some("session_required"));
+}
+
+#[tokio::test]
 async fn dual_device_sessions_revocation_and_ws_isolation() {
     let store = make_store();
     let app = make_app(store.clone(), Some(PEER_A));
@@ -905,11 +945,13 @@ async fn dual_device_sessions_revocation_and_ws_isolation() {
     assert_eq!(dev_from_a, "dev_a");
     assert_eq!(dev_from_b, "dev_b");
 
-    // Legacy no-session fallback fails closed when multiple active devices exist.
-    let no_sess_err = store
+    // With require_passkey_session == false, no-session fallback deterministically selects the
+    // first sorted active device id even when multiple active devices exist.
+    let (fallback_dev, fallback_sess) = store
         .check_peer_feed_access_with_session(PEER_A, None, now)
-        .unwrap_err();
-    assert_eq!(no_sess_err.code, "session_required");
+        .expect("relaxed multi-device fallback should succeed when require_passkey_session=false");
+    assert_eq!(fallback_dev, "dev_a");
+    assert!(fallback_sess.is_none());
 
     // (c) WS presence is tracked per actual connected device.
     let guard_a = store.ws_connected_device("dev_a").expect("ws dev_a");

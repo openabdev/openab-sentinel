@@ -3642,9 +3642,8 @@ impl GateStore {
             return Ok((device_id, Some(token_hash)));
         }
 
-        // Legacy session-less fallback is permitted only when this tailnet_identity has
-        // exactly one device record total, it is active (never had a second or revoked record),
-        // and passkey sessions are not required.
+        // Legacy session-less fallback is permitted when `require_passkey_session` is false.
+        // Active device selection is sorted for deterministic behavior across restarts.
         let mut total_records = 0usize;
         let mut has_revoked = false;
         let mut active_device_ids: Vec<String> = Vec::new();
@@ -3658,6 +3657,7 @@ impl GateStore {
                 }
             }
         }
+        active_device_ids.sort();
 
         match active_device_ids.as_slice() {
             [] => {
@@ -3671,7 +3671,7 @@ impl GateStore {
                 ))
             }
             [device_id] => {
-                if total_records > 1 || has_revoked {
+                if self.config.require_passkey_session && (total_records > 1 || has_revoked) {
                     Self::push_audit(
                         &mut guard,
                         now,
@@ -3709,7 +3709,10 @@ impl GateStore {
                     "passkey session bearer is required for feed access",
                 ))
             }
-            _ => {
+            [first, ..] => {
+                if !self.config.require_passkey_session {
+                    return Ok((first.clone(), None));
+                }
                 Self::push_audit(
                     &mut guard,
                     now,
