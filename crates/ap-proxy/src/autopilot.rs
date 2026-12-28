@@ -303,13 +303,6 @@ pub fn classify_operation_categories(
                                 push_unique("comment");
                                 matched = true;
                             }
-                            if matches!(
-                                f.as_str(),
-                                "addLabelsToLabelable" | "removeLabelsFromLabelable"
-                            ) {
-                                push_unique("label");
-                                matched = true;
-                            }
                             if matches!(f.as_str(), "createIssue" | "updateIssue") {
                                 push_unique("issue_create");
                                 matched = true;
@@ -624,11 +617,32 @@ pub fn scan_payload_patterns(
         }
     }
 
+    // URL path-segment and query-parameter pattern scan (deterministic, linear-time).
+    // Scans BOTH raw and percent-decoded path segments and query keys/values so secrets in
+    // path inputs (e.g. `DELETE .../issues/{n}/labels/{name}`) or query strings cannot bypass
+    // Layer 3 escalation. Never logs raw path or query values — only deterministic category names.
+    for seg in raw_path.split('/') {
+        scan_url_component(seg, false, &mut push_cat);
+    }
+    if let Some((_, query)) = path.split('#').next().unwrap_or("").split_once('?') {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (key, val) = match pair.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (pair, None),
+            };
+            scan_url_component(key, true, &mut push_cat);
+            if let Some(v) = val {
+                scan_url_component(v, true, &mut push_cat);
+            }
+        }
+    }
+
     // Payload content pattern scan (deterministic, linear-time, placeholder-allowlisted).
     // Scans BOTH the raw UTF-8 body AND recursively decoded JSON string values/keys so
     // JSON `\uXXXX` escapes (e.g. `\u0067hp_...`) cannot bypass Layer 3 scanning (`#460` B3).
-    // Coverage scope: inspects request body bytes (path/query are handled by canonicalization
-    // & route/grant policy, not body-pattern scanning).
     if let Some(bytes) = body {
         if !bytes.is_empty() {
             let raw_text = String::from_utf8_lossy(bytes);
@@ -644,6 +658,60 @@ pub fn scan_payload_patterns(
     }
 
     (tier, categories)
+}
+
+fn scan_url_component(
+    raw: &str,
+    plus_as_space: bool,
+    push_cat: &mut impl FnMut(&'static str, RiskLevel),
+) {
+    if raw.is_empty() {
+        return;
+    }
+    scan_text_patterns(raw, push_cat);
+    if raw.contains('%') || (plus_as_space && raw.contains('+')) {
+        let decoded = percent_decode_lossy(raw, plus_as_space);
+        if decoded != raw {
+            scan_text_patterns(&decoded, push_cat);
+            if decoded.contains('%') {
+                let decoded2 = percent_decode_lossy(&decoded, false);
+                if decoded2 != decoded {
+                    scan_text_patterns(&decoded2, push_cat);
+                }
+            }
+        }
+    }
+}
+
+fn percent_decode_lossy(input: &str, plus_as_space: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        if plus_as_space && bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn collect_json_strings(val: &serde_json::Value, out: &mut Vec<String>) {
@@ -1827,7 +1895,6 @@ pending_window_secs = 10
         for query in [
             r#"mutation { addComment(input:{subjectId:"x",body:"hi"}) { clientMutationId } }"#,
             r#"mutation { updateIssueComment(input:{id:"x",body:"hi"}) { clientMutationId } }"#,
-            r#"mutation { addLabelsToLabelable(input:{labelableId:"x",labelIds:[]}) { clientMutationId } }"#,
             r#"mutation { addReaction(input:{subjectId:"x",content:THUMBS_UP}) { clientMutationId } }"#,
             r#"mutation { createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } }"#,
             r#"mutation { addPullRequestReview(input:{pullRequestId:"p"}) { clientMutationId } }"#,
@@ -3546,7 +3613,7 @@ MIIEpAIBAAKCAQEA...
             );
         }
 
-        // GraphQL issue-level label operations -> "label" -> Green.
+        // Option (a): GraphQL label mutations (`Labelable` includes Discussions) stay Red (`other`).
         let gql_cases: &[(&str, &[u8])] = &[
             (
                 "addLabelsToLabelable",
@@ -3560,14 +3627,13 @@ MIIEpAIBAAKCAQEA...
 
         for (op, body) in gql_cases {
             let d = classify_tier_decision(&overrides, "POST", "/graphql", Some(body));
-            assert_eq!(d.category, "label", "GraphQL {op}");
-            assert_eq!(d.override_tier, None, "GraphQL {op}");
-            assert_eq!(d.pattern_tier, RiskLevel::None, "GraphQL {op}");
-            assert_eq!(d.final_tier, RiskLevel::None, "GraphQL {op}");
+            assert_eq!(d.category, "other", "GraphQL {op} must remain other/Red");
+            assert_eq!(d.override_tier, Some(RiskLevel::Red), "GraphQL {op}");
+            assert_eq!(d.final_tier, RiskLevel::Red, "GraphQL {op}");
             assert_eq!(
-                evaluate_autopilot(d.final_tier, AutopilotMaxTier::Green, true, false),
-                AutopilotOutcome::AutoApprove,
-                "GraphQL {op} must be autopilot-eligible under Green grant"
+                evaluate_autopilot(d.final_tier, AutopilotMaxTier::Orange, true, true),
+                AutopilotOutcome::ManualHold,
+                "GraphQL {op} must hold under ManualHold"
             );
         }
 
@@ -3622,6 +3688,93 @@ MIIEpAIBAAKCAQEA...
         assert!(d_pem
             .scan_categories
             .contains(&"credential_private_key".to_string()));
+
+        // Secret token in URL path segment on DELETE .../labels/{name} (no body) MUST escalate to Red.
+        let ghp_tok = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let path_ghp = format!("/repos/openabdev/openab-sentinel/issues/460/labels/{ghp_tok}");
+        let d_path_ghp = classify_tier_decision(&overrides, "DELETE", &path_ghp, None);
+        assert_eq!(d_path_ghp.category, "label");
+        assert_eq!(d_path_ghp.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_path_ghp.final_tier, RiskLevel::Red);
+        assert!(d_path_ghp
+            .scan_categories
+            .contains(&"credential_github_token".to_string()));
+        assert!(
+            !d_path_ghp
+                .scan_categories
+                .iter()
+                .any(|c| c.contains(ghp_tok)),
+            "scan_categories must never contain raw secret values"
+        );
+        assert_eq!(
+            evaluate_autopilot(d_path_ghp.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        // Sentinel caller key in URL path segment (within GitHub's 50-char label limit) MUST escalate to Red.
+        let apk_tok = "apk_0123456789abcdef0123456789abcdef";
+        let path_apk = format!("/repos/openabdev/openab-sentinel/issues/460/labels/{apk_tok}");
+        let d_path_apk = classify_tier_decision(&overrides, "DELETE", &path_apk, None);
+        assert_eq!(d_path_apk.category, "label");
+        assert_eq!(d_path_apk.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_path_apk.final_tier, RiskLevel::Red);
+        assert!(d_path_apk
+            .scan_categories
+            .contains(&"credential_sentinel_key".to_string()));
+        assert_eq!(
+            evaluate_autopilot(d_path_apk.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        // Percent-encoded secret in URL path segment MUST escalate to Red with credential category.
+        let path_enc_ghp =
+            "/repos/openabdev/openab-sentinel/issues/460/labels/ghp%5Fabcdefghijklmnopqrstuvwxyz0123456789";
+        let d_path_enc = classify_tier_decision(&overrides, "DELETE", path_enc_ghp, None);
+        assert_eq!(d_path_enc.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_path_enc.final_tier, RiskLevel::Red);
+        assert!(d_path_enc
+            .scan_categories
+            .contains(&"credential_github_token".to_string()));
+        assert!(d_path_enc
+            .scan_categories
+            .contains(&"ambiguous_encoding".to_string()));
+        assert_eq!(
+            evaluate_autopilot(d_path_enc.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        // Secret token in query parameter value (raw and percent-encoded) MUST escalate to Red.
+        let query_raw =
+            format!("/repos/openabdev/openab-sentinel/issues/460/labels/bug?name={ghp_tok}");
+        let d_q_raw = classify_tier_decision(&overrides, "DELETE", &query_raw, None);
+        assert_eq!(d_q_raw.category, "label");
+        assert_eq!(d_q_raw.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_q_raw.final_tier, RiskLevel::Red);
+        assert!(d_q_raw
+            .scan_categories
+            .contains(&"credential_github_token".to_string()));
+        assert_eq!(
+            evaluate_autopilot(d_q_raw.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        let query_enc = "/repos/openabdev/openab-sentinel/issues/460/labels?name=ghp%5Fabcdefghijklmnopqrstuvwxyz0123456789";
+        let d_q_enc = classify_tier_decision(
+            &overrides,
+            "POST",
+            query_enc,
+            Some(br#"{"labels":["bug"]}"#),
+        );
+        assert_eq!(d_q_enc.category, "label");
+        assert_eq!(d_q_enc.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_q_enc.final_tier, RiskLevel::Red);
+        assert!(d_q_enc
+            .scan_categories
+            .contains(&"credential_github_token".to_string()));
+        assert_eq!(
+            evaluate_autopilot(d_q_enc.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
 
         // Batched GraphQL mutation combining removeLabelsFromLabelable + deleteRepository -> Red.
         let batched = br#"{"query":"mutation { a: removeLabelsFromLabelable(input:{}) { clientMutationId } b: deleteRepository(input:{}) { clientMutationId } }"}"#;
