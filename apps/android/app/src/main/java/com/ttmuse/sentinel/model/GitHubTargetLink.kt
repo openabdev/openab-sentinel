@@ -160,7 +160,7 @@ data class GitHubTargetLink(
             val escapedRepo = Regex.escape(target.repo)
             val pattern = Regex(
                 "(?i)(?:(?<![A-Za-z0-9_./-])$escapedOwner/$escapedRepo#$num(?![0-9])" +
-                    "|(?<![A-Za-z0-9_])(?:pull\\s+request|pr|issue)\\s*#$num(?![0-9])" +
+                    "|(?<![A-Za-z0-9_])(?:pull\\s+request|pr|issue)\\s+#$num(?![0-9])" +
                     "|(?<![A-Za-z0-9_#])#$num(?![0-9]))"
             )
             return pattern.findAll(text).map { it.range }.toList()

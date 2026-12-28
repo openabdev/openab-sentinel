@@ -49,10 +49,16 @@ object WebViewOriginAllowlist {
      * - Bundled placeholder asset or active paired origin loads in WebView.
      * - Everything else is blocked (fail-closed).
      */
-    fun decideNavigation(url: String?, allowedPairedOrigin: String?): WebViewNavigationDecision {
-        val validGitHubUrl = GitHubTargetLink.validatedWebUrl(url)
-        if (validGitHubUrl != null) {
-            return WebViewNavigationDecision.OpenExternalGitHub(validGitHubUrl)
+    fun decideNavigation(
+        url: String?,
+        allowedPairedOrigin: String?,
+        hasUserGesture: Boolean = false
+    ): WebViewNavigationDecision {
+        if (hasUserGesture) {
+            val validGitHubUrl = GitHubTargetLink.validatedWebUrl(url)
+            if (validGitHubUrl != null) {
+                return WebViewNavigationDecision.OpenExternalGitHub(validGitHubUrl)
+            }
         }
         return if (isAllowedUrl(url, allowedPairedOrigin)) {
             WebViewNavigationDecision.AllowInWebView

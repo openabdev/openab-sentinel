@@ -977,7 +977,7 @@
     }
     const num = escapeRegExp(target.number);
     const ownerRepo = `${escapeRegExp(target.owner)}\/${escapeRegExp(target.repo)}`;
-    const re = new RegExp(`(${ownerRepo}#${num}|(?:pull\s+request|pr|issue)\s*#${num}|#${num})`, 'gi');
+    const re = new RegExp(`(${ownerRepo}#${num}|(?:pull\\s+request|pr|issue)\\s+#${num}|#${num})`, 'gi');
     let out = '';
     let lastIndex = 0;
     let m;

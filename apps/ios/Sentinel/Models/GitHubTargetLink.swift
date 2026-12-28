@@ -168,7 +168,7 @@ struct GitHubTargetLink: Equatable {
         let num = NSRegularExpression.escapedPattern(for: String(target.number))
         let owner = NSRegularExpression.escapedPattern(for: target.owner)
         let repo = NSRegularExpression.escapedPattern(for: target.repo)
-        let pattern = "(?i)(?:(?<![A-Za-z0-9_./-])\(owner)/\(repo)#\(num)(?![0-9])|(?<![A-Za-z0-9_])(?:pull\\s+request|pr|issue)\\s*#\(num)(?![0-9])|(?<![A-Za-z0-9_#])#\(num)(?![0-9]))"
+        let pattern = "(?i)(?:(?<![A-Za-z0-9_./-])\(owner)/\(repo)#\(num)(?![0-9])|(?<![A-Za-z0-9_])(?:pull\\s+request|pr|issue)\\s+#\(num)(?![0-9])|(?<![A-Za-z0-9_#])#\(num)(?![0-9]))"
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
         let fullNSRange = NSRange(text.startIndex..<text.endIndex, in: text)
         return regex.matches(in: text, range: fullNSRange).compactMap { Range($0.range, in: text) }

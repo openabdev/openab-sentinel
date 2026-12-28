@@ -1306,12 +1306,16 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                return handleWebViewNavigation(request?.url?.toString())
+                return handleWebViewNavigation(
+                    url = request?.url?.toString(),
+                    hasUserGesture = request?.hasGesture() == true
+                )
             }
 
             @Suppress("OVERRIDE_DEPRECATION")
             override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-                return handleWebViewNavigation(url)
+                // Fail closed: deprecated String overload lacks user-gesture verification.
+                return handleWebViewNavigation(url = url, hasUserGesture = false)
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
@@ -1332,8 +1336,14 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         webView.addJavascriptInterface(bridge.jsInterface, SentinelBridge.JS_OBJECT_NAME)
     }
 
-    private fun handleWebViewNavigation(url: String?): Boolean {
-        return when (val decision = WebViewOriginAllowlist.decideNavigation(url, activePairedOrigin())) {
+    private fun handleWebViewNavigation(url: String?, hasUserGesture: Boolean): Boolean {
+        return when (
+            val decision = WebViewOriginAllowlist.decideNavigation(
+                url = url,
+                allowedPairedOrigin = activePairedOrigin(),
+                hasUserGesture = hasUserGesture
+            )
+        ) {
             is WebViewNavigationDecision.OpenExternalGitHub -> {
                 openExternalGitHubUrl(decision.canonicalUrl)
                 true

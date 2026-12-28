@@ -1242,8 +1242,28 @@ enum SentinelWebViewNavigationDecision: Equatable {
     case block
 }
 
+/// Strict navigation policy for iOS `SentinelWebView`.
+///
+/// Intentional parity note vs. Android `WebViewOriginAllowlist`:
+/// - Both platforms require a verified user link-tap gesture (`.linkActivated` on iOS,
+///   `request.hasGesture()` on Android) before opening a strictly validated canonical
+///   `https://github.com/{owner}/{repo}/(pull|issues)/{n}` URL in the system browser.
+/// - Both platforms pin their exact bundled placeholder URL (`Bundle.main` file URL on iOS;
+///   `file:///android_asset/placeholder-card.html` on Android).
+/// - Unlike Android (which also allowlists the active paired daemon origin for a future
+///   daemon-served SPA), iOS `SentinelWebView` strictly loads only the bundled local
+///   `placeholder-card.html` and never navigates to remote paired origins inside `WKWebView`;
+///   all remote non-link navigations fail closed (`.block`).
 enum SentinelWebViewNavigationPolicy {
-    static func decide(url: URL?, navigationType: WKNavigationType) -> SentinelWebViewNavigationDecision {
+    static var bundledPlaceholderURL: URL? {
+        Bundle.main.url(forResource: "placeholder-card", withExtension: "html")?.standardizedFileURL
+    }
+
+    static func decide(
+        url: URL?,
+        navigationType: WKNavigationType,
+        allowedPlaceholderURL: URL? = bundledPlaceholderURL
+    ) -> SentinelWebViewNavigationDecision {
         if navigationType == .linkActivated {
             if let validGitHubURL = GitHubTargetLink.validatedWebUrl(url) {
                 return .openExternalGitHub(validGitHubURL)
@@ -1254,7 +1274,9 @@ enum SentinelWebViewNavigationPolicy {
         if url.absoluteString == "about:blank" {
             return .allowInWebView
         }
-        if url.isFileURL && url.lastPathComponent == "placeholder-card.html" {
+        if url.isFileURL,
+           let expectedURL = allowedPlaceholderURL?.standardizedFileURL,
+           url.standardizedFileURL == expectedURL {
             return .allowInWebView
         }
         return .block

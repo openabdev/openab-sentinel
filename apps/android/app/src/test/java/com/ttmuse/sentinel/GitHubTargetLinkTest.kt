@@ -173,6 +173,21 @@ class GitHubTargetLinkTest {
         val reactionText = "刪 issue #1875 reaction #999"
         val reactionRanges = GitHubTargetLink.findReferenceRanges(reactionText, issueTarget)
         assertEquals(listOf("issue #1875"), reactionRanges.map { reactionText.substring(it) })
+
+        // Negative boundary cases: must NOT match
+        val prNonMatches = listOf(
+            "PRs#461",
+            "##461",
+            "PR #4610",
+            "xopenabdev/openab-sentinel#461",
+            "issue#461",
+            "PR#461",
+            "reaction #999"
+        )
+        for (text in prNonMatches) {
+            assertEquals("Must not link '$text'", emptyList<IntRange>(), GitHubTargetLink.findReferenceRanges(text, prTarget))
+        }
+        assertEquals(emptyList<IntRange>(), GitHubTargetLink.findReferenceRanges("issues#1875", issueTarget))
     }
 
     // MARK: - GateEvent wiring & WebView navigation isolation
@@ -214,8 +229,9 @@ class GitHubTargetLinkTest {
         assertNotNull(SentinelBridge(delegate))
 
         val decision = WebViewOriginAllowlist.decideNavigation(
-            "https://github.com/openabdev/openab-sentinel/pull/461",
-            "https://sentinel.example"
+            url = "https://github.com/openabdev/openab-sentinel/pull/461",
+            allowedPairedOrigin = "https://sentinel.example",
+            hasUserGesture = true
         )
         assertEquals(
             WebViewNavigationDecision.OpenExternalGitHub("https://github.com/openabdev/openab-sentinel/pull/461"),
@@ -224,22 +240,39 @@ class GitHubTargetLinkTest {
         assertEquals(0, decisionCalls)
         assertEquals(0, openEventCalls)
 
-        // Malicious links are strictly blocked (never opened externally, never loaded in WebView).
+        // Fail closed when hasUserGesture is false (e.g. programmatic redirect or deprecated String overload).
         assertEquals(
             WebViewNavigationDecision.Block,
-            WebViewOriginAllowlist.decideNavigation("javascript:alert(1)", "https://sentinel.example")
+            WebViewOriginAllowlist.decideNavigation(
+                url = "https://github.com/openabdev/openab-sentinel/pull/461",
+                allowedPairedOrigin = "https://sentinel.example",
+                hasUserGesture = false
+            )
         )
         assertEquals(
             WebViewNavigationDecision.Block,
-            WebViewOriginAllowlist.decideNavigation("http://github.com/openabdev/openab-sentinel/pull/461", "https://sentinel.example")
+            WebViewOriginAllowlist.decideNavigation(
+                url = "https://github.com/openabdev/openab-sentinel/pull/461",
+                allowedPairedOrigin = "https://sentinel.example"
+            )
+        )
+
+        // Malicious links are strictly blocked even with hasUserGesture = true.
+        assertEquals(
+            WebViewNavigationDecision.Block,
+            WebViewOriginAllowlist.decideNavigation("javascript:alert(1)", "https://sentinel.example", hasUserGesture = true)
         )
         assertEquals(
             WebViewNavigationDecision.Block,
-            WebViewOriginAllowlist.decideNavigation("https://evil.com/openabdev/openab-sentinel/pull/461", "https://sentinel.example")
+            WebViewOriginAllowlist.decideNavigation("http://github.com/openabdev/openab-sentinel/pull/461", "https://sentinel.example", hasUserGesture = true)
+        )
+        assertEquals(
+            WebViewNavigationDecision.Block,
+            WebViewOriginAllowlist.decideNavigation("https://evil.com/openabdev/openab-sentinel/pull/461", "https://sentinel.example", hasUserGesture = true)
         )
         assertEquals(
             WebViewNavigationDecision.AllowInWebView,
-            WebViewOriginAllowlist.decideNavigation(WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL, null)
+            WebViewOriginAllowlist.decideNavigation(WebViewOriginAllowlist.PLACEHOLDER_ASSET_URL, null, hasUserGesture = false)
         )
     }
 

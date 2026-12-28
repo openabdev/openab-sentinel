@@ -1,3 +1,4 @@
+import JavaScriptCore
 import SwiftUI
 import WebKit
 import XCTest
@@ -155,6 +156,24 @@ final class GitHubTargetLinkTests: XCTestCase {
             GitHubTargetLink.findReferenceRanges(in: reactionText, target: issueTarget).map { String(reactionText[$0]) },
             ["issue #1875"]
         )
+
+        // Negative boundary cases: must NOT match
+        let prNonMatches = [
+            "PRs#461",
+            "##461",
+            "PR #4610",
+            "xopenabdev/openab-sentinel#461",
+            "issue#461",
+            "PR#461",
+            "reaction #999"
+        ]
+        for text in prNonMatches {
+            XCTAssertTrue(
+                GitHubTargetLink.findReferenceRanges(in: text, target: prTarget).isEmpty,
+                "Must not link '\(text)'"
+            )
+        }
+        XCTAssertTrue(GitHubTargetLink.findReferenceRanges(in: "issues#1875", target: issueTarget).isEmpty)
     }
 
     // MARK: - GateEvent decoding & SpaGateEvent forwarding
@@ -221,9 +240,88 @@ final class GitHubTargetLinkTests: XCTestCase {
         let otherPolicy = coordinator.handleNavigation(url: URL(string: "https://evil.com/openabdev/openab-sentinel/pull/461"), navigationType: .linkActivated)
         XCTAssertEqual(otherPolicy, .cancel)
 
-        // Local bundled placeholder-card.html is still allowed to load.
-        let localURL = URL(fileURLWithPath: "/tmp/placeholder-card.html")
-        XCTAssertEqual(SentinelWebViewNavigationPolicy.decide(url: localURL, navigationType: .other), .allowInWebView)
+        // Valid GitHub URL without .linkActivated user gesture must fail closed (.block).
+        XCTAssertEqual(
+            SentinelWebViewNavigationPolicy.decide(url: prURL, navigationType: .other),
+            .block
+        )
+
+        // Exact bundled placeholder-card.html file URL is allowed to load.
+        let bundledURL = Bundle.main.url(forResource: "placeholder-card", withExtension: "html")
+        XCTAssertNotNil(bundledURL)
+        XCTAssertEqual(
+            SentinelWebViewNavigationPolicy.decide(url: bundledURL, navigationType: .other),
+            .allowInWebView
+        )
+
+        // Arbitrary local file sharing the same basename MUST be blocked (pinned to exact bundle URL).
+        let spoofedLocalURL = URL(fileURLWithPath: "/tmp/placeholder-card.html")
+        XCTAssertEqual(
+            SentinelWebViewNavigationPolicy.decide(url: spoofedLocalURL, navigationType: .other),
+            .block
+        )
+
+        // Remote paired origins are intentionally blocked on iOS (bundled-only WKWebView policy).
+        let remoteOrigin = URL(string: "https://sentinel.example/")!
+        XCTAssertEqual(
+            SentinelWebViewNavigationPolicy.decide(url: remoteOrigin, navigationType: .other),
+            .block
+        )
+    }
+
+    func testPlaceholderCardHtmlExecutesLinkifyGitHubRefInJavaScriptCore() throws {
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "placeholder-card", withExtension: "html"))
+        let html = try String(contentsOf: url, encoding: .utf8)
+
+        let scriptStart = try XCTUnwrap(html.range(of: "<script>", options: .backwards))
+        let scriptEnd = try XCTUnwrap(html.range(of: "</script>", options: .backwards))
+        let script = String(html[scriptStart.upperBound..<scriptEnd.lowerBound])
+
+        let escStart = try XCTUnwrap(script.range(of: "function escapeHtml("))
+        let escEnd = try XCTUnwrap(script.range(of: "function ", range: escStart.upperBound..<script.endIndex))
+        let escapeHtmlSrc = String(script[escStart.lowerBound..<escEnd.lowerBound])
+
+        let ghStart = try XCTUnwrap(script.range(of: "const GH_HTTP_METHOD_RE ="))
+        let ghEnd = try XCTUnwrap(script.range(of: "function swipeDirectionMap()", range: ghStart.upperBound..<script.endIndex))
+        let ghHelpersSrc = String(script[ghStart.lowerBound..<ghEnd.lowerBound])
+
+        let ctx = try XCTUnwrap(JSContext())
+        var jsException: String?
+        ctx.exceptionHandler = { _, exc in jsException = exc?.toString() }
+        ctx.evaluateScript(escapeHtmlSrc + "\n" + ghHelpersSrc)
+        XCTAssertNil(jsException, "JS helper evaluation failed: \(jsException ?? "")")
+
+        let parseFn = try XCTUnwrap(ctx.objectForKeyedSubscript("parseGitHubTargetLink"))
+        let linkifyFn = try XCTUnwrap(ctx.objectForKeyedSubscript("linkifyGitHubRef"))
+
+        let prTarget = try XCTUnwrap(parseFn.call(withArguments: ["PUT /repos/openabdev/openab-sentinel/pulls/461/merge"]))
+        XCTAssertEqual(
+            linkifyFn.call(withArguments: ["合併 PR #461", prTarget])?.toString(),
+            "合併 <a class=\"sg-gh-link\" href=\"https://github.com/openabdev/openab-sentinel/pull/461\" rel=\"noopener noreferrer\">PR #461</a>"
+        )
+
+        let issueTarget = try XCTUnwrap(parseFn.call(withArguments: ["POST /repos/openabdev/openab-sentinel/issues/1875/labels"]))
+        XCTAssertEqual(
+            linkifyFn.call(withArguments: ["改 issue #1875 label staging", issueTarget])?.toString(),
+            "改 <a class=\"sg-gh-link\" href=\"https://github.com/openabdev/openab-sentinel/issues/1875\" rel=\"noopener noreferrer\">issue #1875</a> label staging"
+        )
+        XCTAssertEqual(
+            linkifyFn.call(withArguments: ["刪 issue #1875 reaction #999", issueTarget])?.toString(),
+            "刪 <a class=\"sg-gh-link\" href=\"https://github.com/openabdev/openab-sentinel/issues/1875\" rel=\"noopener noreferrer\">issue #1875</a> reaction #999"
+        )
+
+        for nonMatch in ["PRs#461", "##461", "PR #4610", "xopenabdev/openab-sentinel#461", "issue#461", "reaction #999"] {
+            XCTAssertEqual(
+                linkifyFn.call(withArguments: [nonMatch, prTarget])?.toString(),
+                nonMatch,
+                "JS linkifyGitHubRef must not link '\(nonMatch)'"
+            )
+        }
+        XCTAssertEqual(
+            linkifyFn.call(withArguments: ["issues#1875", issueTarget])?.toString(),
+            "issues#1875"
+        )
+        XCTAssertNil(jsException, "Unexpected JS exception: \(jsException ?? "")")
     }
 
     func testPlaceholderCardHtmlWiresLinkificationAndSwipeIsolation() throws {
