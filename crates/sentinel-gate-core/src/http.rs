@@ -659,6 +659,7 @@ async fn handle_ws(
                                 break;
                             }
                         }
+                        let was_sent_pending = sent_display_meta.contains_key(&event.cursor);
                         if event.status != EventStatus::Pending {
                             sent_display_meta.remove(&event.cursor);
                         }
@@ -671,7 +672,13 @@ async fn handle_ws(
                             && event.status == EventStatus::Pending
                             && (!meta.0.is_empty() || meta.1.is_some() || meta.2.is_some())
                             && sent_display_meta.get(&event.cursor) != Some(&meta);
-                        if event.cursor <= last_sent_cursor && !is_display_update {
+                        let is_status_transition = event.cursor <= last_sent_cursor
+                            && event.status != EventStatus::Pending
+                            && was_sent_pending;
+                        if event.cursor <= last_sent_cursor
+                            && !is_display_update
+                            && !is_status_transition
+                        {
                             continue;
                         }
                         let localized = store.localize_event(event, locale);
