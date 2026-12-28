@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Sentinel
 
@@ -855,5 +856,10 @@ final class DecisionDeliveryTests: XCTestCase {
         let decoded = try decoder.decode(GateEvent.self, from: json)
         XCTAssertEqual(decoded.source, .live)
         XCTAssertFalse(decoded.isLocalSimulated)
+    }
+
+    func testStatusBannerOverlayAnchorsToBottomAboveSafeArea() {
+        XCTAssertEqual(RootView.statusBannerAlignment, .bottom)
+        XCTAssertEqual(RootView.statusBannerTransitionEdge, .bottom)
     }
 }
