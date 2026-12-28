@@ -241,4 +241,7 @@
 
 /* Wake-up Notifications (generic lock-screen text only, #224) */
 "notif_wakeup_title" = "Sentinel";
+"notif_wakeup_title_green" = "🟢 Sentinel · 綠卡";
+"notif_wakeup_title_orange" = "🟠 Sentinel · 橘卡";
+"notif_wakeup_title_red" = "🔴 Sentinel · 紅卡";
 "notif_wakeup_body" = "新的核准請求";

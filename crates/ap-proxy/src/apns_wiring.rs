@@ -2606,18 +2606,92 @@ mod tests {
             json!({
                 "aps": {
                     "alert": {
-                        "title": "Sentinel",
+                        "title": "🟠 Sentinel · Orange",
                         "body": "New approval request"
                     },
                     "sound": "default"
                 },
-                "event_id": "evt_happy_159"
+                "event_id": "evt_happy_159",
+                "final_tier": "orange"
             })
         );
         assert!(!req.body.contains("content-available"));
         assert!(!req.body.contains("SENSITIVE_APPROVAL_TITLE_DO_NOT_PUSH"));
         assert!(!req.body.contains("secret"));
         assert!(!req.body.contains("api.github.com"));
+    }
+
+    #[tokio::test]
+    async fn apns_wiring_publish_propagates_final_tier_for_green_orange_red() {
+        let now = OffsetDateTime::now_utc();
+        let (endpoint, mock) = spawn_mock_apns(Duration::ZERO).await;
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        enroll_alice_with_apns(&store, "sandbox", now);
+
+        let cfg = ApnsConfig::new(
+            "HSL56UCU43",
+            "6LPQNY95AQ",
+            "dev.openab.sentinel",
+            generate_test_p8(),
+            ApnsEnvironment::Sandbox,
+        )
+        .with_endpoint_override(endpoint)
+        .with_retry_policy(0, Duration::ZERO);
+
+        let state = ApnsDaemonState::with_config(store.clone(), Some(cfg), Duration::from_secs(5))
+            .unwrap()
+            .with_publish_identity(ALICE);
+
+        let cases = [
+            (
+                "evt_482_green",
+                RiskLevel::None,
+                "green",
+                "🟢 Sentinel · Green",
+            ),
+            (
+                "evt_482_orange",
+                RiskLevel::Orange,
+                "orange",
+                "🟠 Sentinel · Orange",
+            ),
+            ("evt_482_red", RiskLevel::Red, "red", "🔴 Sentinel · Red"),
+        ];
+
+        for (evt_id, risk, expected_tier, expected_title) in cases {
+            let mut ev = make_event(evt_id, now);
+            ev.risk = risk;
+            let (_published, handle) = state.publish(ev, now).unwrap();
+            let outcomes = handle
+                .expect("expected async APNs dispatch task")
+                .await
+                .unwrap()
+                .expect("dispatch should succeed");
+            assert!(matches!(
+                outcomes[0].1,
+                ApnsSendOutcome::Sent { status: 200, .. }
+            ));
+
+            let captured = mock.captured.lock().unwrap();
+            let req = captured.last().unwrap();
+            let payload: Value = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(
+                payload,
+                json!({
+                    "aps": {
+                        "alert": {
+                            "title": expected_title,
+                            "body": "New approval request"
+                        },
+                        "sound": "default"
+                    },
+                    "event_id": evt_id,
+                    "final_tier": expected_tier
+                })
+            );
+            assert!(!req.body.contains("SENSITIVE_APPROVAL_TITLE_DO_NOT_PUSH"));
+            assert!(!req.body.contains("api.github.com"));
+        }
     }
 
     #[tokio::test]

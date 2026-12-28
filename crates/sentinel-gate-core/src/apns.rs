@@ -24,7 +24,7 @@ use time::OffsetDateTime;
 
 use crate::error::GateError;
 use crate::store::{GateStore, PublishedEvent};
-use crate::types::{EventStatus, PublishEventInput};
+use crate::types::{EventStatus, PublishEventInput, RiskLevel};
 
 /// Apple APNs production endpoint.
 pub const APNS_PRODUCTION_ENDPOINT: &str = "https://api.push.apple.com";
@@ -258,8 +258,17 @@ impl ApnsConfig {
     }
 }
 
-/// Static generic APNs alert title. Never contains card content or secrets.
+/// Static generic APNs alert title (neutral fallback). Never contains card content or secrets.
 pub const APNS_ALERT_TITLE: &str = "Sentinel";
+
+/// Static generic APNs alert title for Green tier cards (`#482`). Never contains card content or secrets.
+pub const APNS_ALERT_TITLE_GREEN: &str = "🟢 Sentinel · Green";
+
+/// Static generic APNs alert title for Orange tier cards (`#482`). Never contains card content or secrets.
+pub const APNS_ALERT_TITLE_ORANGE: &str = "🟠 Sentinel · Orange";
+
+/// Static generic APNs alert title for Red tier cards (`#482`). Never contains card content or secrets.
+pub const APNS_ALERT_TITLE_RED: &str = "🔴 Sentinel · Red";
 
 /// Static generic APNs alert body. Never contains card content or secrets.
 pub const APNS_ALERT_BODY: &str = "New approval request";
@@ -267,14 +276,38 @@ pub const APNS_ALERT_BODY: &str = "New approval request";
 /// Default APNs alert sound.
 pub const APNS_ALERT_SOUND: &str = "default";
 
+/// Normalizes a raw tier string into a canonical lowercase tier (`"green"` | `"orange"` | `"red"`).
+/// Returns `None` for empty or unknown values so callers degrade safely to neutral styling.
+pub fn normalize_final_tier(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "green" => Some("green"),
+        "orange" => Some("orange"),
+        "red" => Some("red"),
+        _ => None,
+    }
+}
+
+/// Returns the static generic APNs alert title for an optional canonical risk tier (`#482`).
+/// Unknown or missing tiers fall back cleanly to [`APNS_ALERT_TITLE`].
+pub fn apns_alert_title_for_tier(tier: Option<&str>) -> &'static str {
+    match tier.and_then(normalize_final_tier) {
+        Some("green") => APNS_ALERT_TITLE_GREEN,
+        Some("orange") => APNS_ALERT_TITLE_ORANGE,
+        Some("red") => APNS_ALERT_TITLE_RED,
+        _ => APNS_ALERT_TITLE,
+    }
+}
+
 /// Alert-type APNs wakeup payload (`apns-push-type: alert`, `apns-priority: 10`).
 /// Contains only static generic copy (`aps.alert`, `aps.sound`) and non-sensitive
-/// routing metadata (`event_id`); zero sensitive approval details.
+/// routing/display metadata (`event_id`, `final_tier`); zero sensitive approval details.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApnsWakeupPayload {
     pub aps: ApsWakeupBody,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub event_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_tier: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,15 +324,25 @@ pub struct ApsWakeupBody {
 
 impl ApnsWakeupPayload {
     pub fn wakeup(event_id: impl Into<String>) -> Self {
+        Self::wakeup_with_raw_tier(event_id, None)
+    }
+
+    pub fn wakeup_with_tier(event_id: impl Into<String>, tier: Option<RiskLevel>) -> Self {
+        Self::wakeup_with_raw_tier(event_id, tier.map(RiskLevel::final_tier))
+    }
+
+    pub fn wakeup_with_raw_tier(event_id: impl Into<String>, raw_tier: Option<&str>) -> Self {
+        let canonical = raw_tier.and_then(normalize_final_tier);
         Self {
             aps: ApsWakeupBody {
                 alert: ApsAlertBody {
-                    title: APNS_ALERT_TITLE.to_string(),
+                    title: apns_alert_title_for_tier(canonical).to_string(),
                     body: APNS_ALERT_BODY.to_string(),
                 },
                 sound: APNS_ALERT_SOUND.to_string(),
             },
             event_id: event_id.into(),
+            final_tier: canonical.map(str::to_string),
         }
     }
 }
@@ -525,6 +568,20 @@ impl ApnsClient {
     ///
     /// Never logs `device_token` or provider private key material.
     pub async fn send_wakeup(&self, device_token: &str, event_id: &str) -> ApnsSendOutcome {
+        self.send_wakeup_with_tier(device_token, event_id, None)
+            .await
+    }
+
+    /// Sends a high-priority static-copy alert push for `event_id` with optional risk tier
+    /// (`"green"` | `"orange"` | `"red"`) to `device_token` (`#482`).
+    ///
+    /// Never logs `device_token` or provider private key material.
+    pub async fn send_wakeup_with_tier(
+        &self,
+        device_token: &str,
+        event_id: &str,
+        tier: Option<RiskLevel>,
+    ) -> ApnsSendOutcome {
         let token = match validate_apns_token(device_token) {
             Ok(t) => t,
             Err(_) => {
@@ -549,7 +606,7 @@ impl ApnsClient {
 
         let url = format!("{}/3/device/{token}", self.endpoint);
         let collapse_id = truncate_collapse_id(event_id);
-        let body = match serde_json::to_vec(&ApnsWakeupPayload::wakeup(event_id)) {
+        let body = match serde_json::to_vec(&ApnsWakeupPayload::wakeup_with_tier(event_id, tier)) {
             Ok(b) => b,
             Err(_) => {
                 return ApnsSendOutcome::FailedPermanent {
@@ -768,7 +825,9 @@ impl ApnsDispatcher {
                 continue;
             }
 
-            let outcome = client.send_wakeup(&token, &published.event.id).await;
+            let outcome = client
+                .send_wakeup_with_tier(&token, &published.event.id, Some(published.event.risk))
+                .await;
             let reason = match &outcome {
                 ApnsSendOutcome::Unregistered { reason, .. } => {
                     self.store.invalidate_apns_token(device_id, &token, now);

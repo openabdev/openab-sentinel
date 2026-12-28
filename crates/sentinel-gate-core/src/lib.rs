@@ -16,12 +16,14 @@ pub mod types;
 pub mod webauthn;
 
 pub use apns::{
-    truncate_collapse_id, validate_apns_environment, validate_apns_token, ApnsClient, ApnsConfig,
-    ApnsDispatcher, ApnsEnvironment, ApnsJwtSigner, ApnsSendOutcome, ApnsWakeupPayload,
-    ApsAlertBody, ApsWakeupBody, APNS_ALERT_BODY, APNS_ALERT_SOUND, APNS_ALERT_TITLE,
-    APNS_COLLAPSE_ID_MAX_BYTES, APNS_JWT_REFRESH_SECS, APNS_PRODUCTION_ENDPOINT,
-    APNS_SANDBOX_ENDPOINT, APNS_TOKEN_MAX_LEN, APNS_TOKEN_MIN_LEN, DEFAULT_BASE_BACKOFF,
-    DEFAULT_MAX_RETRIES, DEFAULT_REQUEST_TIMEOUT, MAX_APNS_RETRIES,
+    apns_alert_title_for_tier, normalize_final_tier, truncate_collapse_id,
+    validate_apns_environment, validate_apns_token, ApnsClient, ApnsConfig, ApnsDispatcher,
+    ApnsEnvironment, ApnsJwtSigner, ApnsSendOutcome, ApnsWakeupPayload, ApsAlertBody,
+    ApsWakeupBody, APNS_ALERT_BODY, APNS_ALERT_SOUND, APNS_ALERT_TITLE, APNS_ALERT_TITLE_GREEN,
+    APNS_ALERT_TITLE_ORANGE, APNS_ALERT_TITLE_RED, APNS_COLLAPSE_ID_MAX_BYTES,
+    APNS_JWT_REFRESH_SECS, APNS_PRODUCTION_ENDPOINT, APNS_SANDBOX_ENDPOINT, APNS_TOKEN_MAX_LEN,
+    APNS_TOKEN_MIN_LEN, DEFAULT_BASE_BACKOFF, DEFAULT_MAX_RETRIES, DEFAULT_REQUEST_TIMEOUT,
+    MAX_APNS_RETRIES,
 };
 pub use auth::{verify_whois_enforce, PeerIdentity};
 pub use crypto::{

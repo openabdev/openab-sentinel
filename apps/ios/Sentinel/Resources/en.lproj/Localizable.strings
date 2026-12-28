@@ -241,4 +241,7 @@
 
 /* Wake-up Notifications (generic lock-screen text only, #224) */
 "notif_wakeup_title" = "Sentinel";
+"notif_wakeup_title_green" = "🟢 Sentinel · Green";
+"notif_wakeup_title_orange" = "🟠 Sentinel · Orange";
+"notif_wakeup_title_red" = "🔴 Sentinel · Red";
 "notif_wakeup_body" = "New approval request";

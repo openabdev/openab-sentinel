@@ -1011,4 +1011,132 @@ final class APNsServiceTests: XCTestCase {
         }
         XCTAssertEqual(tappedEventId, "evt-prod-e2e-1")
     }
+
+    @MainActor
+    func testProductionApnsPayloadsWithAllThreeFinalTiersDedupAndTapRouting() async {
+        final class SpyWakeupScheduler: WakeupNotificationScheduling {
+            var scheduled: [(identifier: String, content: UNNotificationContent)] = []
+            func schedule(identifier: String, content: UNNotificationContent) {
+                scheduled.append((identifier, content))
+            }
+        }
+
+        let cases: [(eventId: String, tier: String, title: String, risk: GateEvent.RiskLevel)] = [
+            ("evt-tier-green-1", "green", "🟢 Sentinel · Green", .none),
+            ("evt-tier-orange-1", "orange", "🟠 Sentinel · Orange", .orange),
+            ("evt-tier-red-1", "red", "🔴 Sentinel · Red", .red),
+        ]
+
+        for c in cases {
+            let gateClient = SpyGateClient()
+            let incoming = GateEvent(
+                id: c.eventId,
+                cursor: 100,
+                caller: "openab-agent",
+                target: "secret-org/secret-repo",
+                action: "github.pull_request.merge",
+                title: "Secret PR Title #482",
+                reason: "Secret reason",
+                bodyRef: "ref://\(c.eventId)",
+                scan: .init(hits: [:], escalated: false),
+                risk: c.risk,
+                expiry: Date().addingTimeInterval(600)
+            )
+            gateClient.pendingEventsResult = .success([])
+
+            let service = APNsService(
+                authorizer: StubAuthorizer(granted: true),
+                registrar: await MainActor.run { SpyRegistrar() },
+                tokenClient: SpyAPNsTokenClient(),
+                environment: .production
+            )
+            let scheduler = SpyWakeupScheduler()
+            let state = await MainActor.run {
+                let s = AppState(
+                    keyStore: APNsTestKeyStore(),
+                    gateClient: gateClient,
+                    apnsService: service,
+                    userDefaults: userDefaults
+                )
+                s.endpoint = "https://sentinel.example.ts.net"
+                s.wakeupNotificationScheduler = scheduler
+                return s
+            }
+
+            let delegate = SentinelAppDelegate()
+            delegate.apnsService = service
+            delegate.isAppInForegroundProvider = { state.isAppInForeground }
+            delegate.hasLiveFeedEventProvider = { eventId in
+                state.liveFeedState.currentEvents.contains(where: { $0.id == eventId })
+            }
+
+            _ = await state.refreshPendingEvents()
+
+            let prodPayload: [AnyHashable: Any] = [
+                "aps": [
+                    "alert": [
+                        "title": c.title,
+                        "body": "New approval request"
+                    ],
+                    "sound": "default"
+                ],
+                "event_id": c.eventId,
+                "final_tier": c.tier
+            ]
+
+            // Backgrounded: system presents APNs alert directly without scheduling duplicate local notification
+            state.handleScenePhaseChanged(.background)
+            XCTAssertEqual(delegate.foregroundPresentationOptions(for: prodPayload), [.banner, .sound])
+
+            let bgExp = expectation(description: "bg alert no-op \(c.tier)")
+            var bgResult: UIBackgroundFetchResult?
+            delegate.application(UIApplication.shared, didReceiveRemoteNotification: prodPayload) { result in
+                bgResult = result
+                bgExp.fulfill()
+            }
+            await fulfillment(of: [bgExp], timeout: 2.0)
+            XCTAssertEqual(bgResult, .noData)
+            XCTAssertEqual(scheduler.scheduled.count, 0)
+
+            // Foregrounded after event arrives in LiveFeedState: suppressed
+            state.handleScenePhaseChanged(.active)
+            gateClient.pendingEventsResult = .success([incoming])
+            _ = await state.refreshPendingEvents()
+            XCTAssertTrue(delegate.foregroundPresentationOptions(for: prodPayload).isEmpty)
+
+            // Tap routing preserves event_id and final_tier
+            var tappedEventId: String?
+            service.onOpenEvent = { tappedEventId = $0 }
+            let extractedId = APNsForegroundPresentationPolicy.extractEventId(from: prodPayload)
+            XCTAssertEqual(extractedId, c.eventId)
+            let wakePayload = APNsWakePayload(
+                eventId: extractedId ?? "",
+                action: "",
+                target: "",
+                finalTier: prodPayload["final_tier"] as? String
+            )
+            XCTAssertEqual(wakePayload.finalTier, c.tier)
+            service.handleNotificationTap(payload: wakePayload)
+            XCTAssertEqual(tappedEventId, c.eventId)
+
+            // Local wakeup notification builder includes tier title, final_tier, and zero card secrets
+            let localEn = WakeupNotificationBuilder.makeContent(
+                language: .en,
+                eventId: c.eventId,
+                risk: c.risk
+            )
+            XCTAssertEqual(localEn.title, c.title)
+            XCTAssertEqual(localEn.body, "New approval request")
+            XCTAssertEqual(localEn.userInfo["event_id"] as? String, c.eventId)
+            XCTAssertEqual(localEn.userInfo["final_tier"] as? String, c.tier)
+            XCTAssertFalse(localEn.title.contains("Secret"))
+            XCTAssertFalse(localEn.body.contains("Secret"))
+        }
+
+        // Neutral fallback when risk is nil
+        let neutral = WakeupNotificationBuilder.makeContent(language: .en, eventId: "evt-neutral", risk: nil)
+        XCTAssertEqual(neutral.title, "Sentinel")
+        XCTAssertEqual(neutral.body, "New approval request")
+        XCTAssertNil(neutral.userInfo["final_tier"])
+    }
 }

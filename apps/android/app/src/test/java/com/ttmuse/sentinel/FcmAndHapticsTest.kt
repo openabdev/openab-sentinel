@@ -3,6 +3,7 @@ package com.ttmuse.sentinel
 import android.media.AudioManager
 import com.ttmuse.sentinel.crypto.InMemoryKeyStoreProvider
 import com.ttmuse.sentinel.model.EndpointProfile
+import com.ttmuse.sentinel.R
 import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
@@ -902,5 +903,58 @@ class FcmAndHapticsTest {
             onForegroundRefresh = {}
         )
         assertEquals(0, fcmNotifyCount)
+    }
+
+    @Test
+    fun notificationStyleResolvesTitleColorAndSmallIconForAllTiersAndFallback() {
+        val green = ApprovalNotifier.resolveNotificationStyle("green")
+        assertEquals(ApprovalNotifier.GENERIC_TITLE_GREEN, green.title)
+        assertEquals(ApprovalNotifier.GENERIC_TEXT, green.text)
+        assertEquals(ApprovalNotifier.ACCENT_COLOR_GREEN, green.accentColor)
+        assertEquals(R.drawable.ic_stat_sentinel_green, green.smallIconRes)
+
+        val orange = ApprovalNotifier.resolveNotificationStyle("ORANGE")
+        assertEquals(ApprovalNotifier.GENERIC_TITLE_ORANGE, orange.title)
+        assertEquals(ApprovalNotifier.GENERIC_TEXT, orange.text)
+        assertEquals(ApprovalNotifier.ACCENT_COLOR_ORANGE, orange.accentColor)
+        assertEquals(R.drawable.ic_stat_sentinel_orange, orange.smallIconRes)
+
+        val red = ApprovalNotifier.resolveNotificationStyle(" red ")
+        assertEquals(ApprovalNotifier.GENERIC_TITLE_RED, red.title)
+        assertEquals(ApprovalNotifier.GENERIC_TEXT, red.text)
+        assertEquals(ApprovalNotifier.ACCENT_COLOR_RED, red.accentColor)
+        assertEquals(R.drawable.ic_stat_sentinel_red, red.smallIconRes)
+
+        // Missing or unknown final_tier falls back gracefully to neutral default without crashing
+        for (unknown in listOf(null, "", "   ", "purple", "critical")) {
+            val fallback = ApprovalNotifier.resolveNotificationStyle(unknown)
+            assertEquals(ApprovalNotifier.GENERIC_TITLE, fallback.title)
+            assertEquals(ApprovalNotifier.GENERIC_TEXT, fallback.text)
+            assertEquals(null, fallback.accentColor)
+            assertEquals(R.drawable.ic_stat_sentinel, fallback.smallIconRes)
+        }
+    }
+
+    @Test
+    fun backgroundWsNotificationPolicyPropagatesFinalTierForGreenOrangeRed() {
+        val nowMs = 1_798_452_000_000L
+        val dedup = NotificationDedupTracker(nowEpochMs = nowMs)
+        val events = listOf(
+            sampleEvent("evt-ws-green").copy(risk = RiskLevel.NONE, expiry = "2026-12-28T10:05:00Z"),
+            sampleEvent("evt-ws-orange").copy(risk = RiskLevel.ORANGE, expiry = "2026-12-28T10:05:00Z"),
+            sampleEvent("evt-ws-red").copy(risk = RiskLevel.RED, expiry = "2026-12-28T10:05:00Z")
+        )
+
+        val selected = BackgroundWsNotificationPolicy.selectEventsToNotify(
+            newPending = events,
+            isForeground = false,
+            nowEpochMs = nowMs,
+            dedupTracker = dedup
+        )
+
+        assertEquals(3, selected.size)
+        assertEquals("green", selected[0].finalTier)
+        assertEquals("orange", selected[1].finalTier)
+        assertEquals("red", selected[2].finalTier)
     }
 }

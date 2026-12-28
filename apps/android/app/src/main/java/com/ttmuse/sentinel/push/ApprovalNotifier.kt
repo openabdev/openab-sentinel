@@ -17,6 +17,7 @@ import android.content.SharedPreferences
 import com.ttmuse.sentinel.R
 import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
+import com.ttmuse.sentinel.model.RiskLevel
 import com.ttmuse.sentinel.model.parseRfc3339EpochMs
 import com.ttmuse.sentinel.ui.MainActivity
 import org.json.JSONObject
@@ -24,6 +25,40 @@ import org.json.JSONObject
 data class NotificationContent(
     val title: String,
     val text: String
+)
+
+/**
+ * Canonical risk tier carried in push notification payloads (`final_tier`: `"green"` | `"orange"` | `"red"`)
+ * for banner title, accent color, and small icon selection (#482).
+ */
+enum class NotificationRiskTier(val wireValue: String) {
+    GREEN("green"),
+    ORANGE("orange"),
+    RED("red");
+
+    companion object {
+        fun fromWire(raw: String?): NotificationRiskTier? =
+            when (raw?.trim()?.lowercase()) {
+                "green" -> GREEN
+                "orange" -> ORANGE
+                "red" -> RED
+                else -> null
+            }
+
+        fun fromRiskLevel(risk: RiskLevel): NotificationRiskTier =
+            when (risk) {
+                RiskLevel.NONE -> GREEN
+                RiskLevel.ORANGE -> ORANGE
+                RiskLevel.RED -> RED
+            }
+    }
+}
+
+data class NotificationStyle(
+    val title: String,
+    val text: String,
+    val smallIconRes: Int,
+    val accentColor: Int?
 )
 
 /**
@@ -256,7 +291,8 @@ class NotificationDedupTracker(
 
 data class PendingLocalNotification(
     val eventId: String,
-    val timeoutAfterMs: Long?
+    val timeoutAfterMs: Long?,
+    val finalTier: String? = null
 )
 
 /**
@@ -287,7 +323,8 @@ object BackgroundWsNotificationPolicy {
                         selected.add(
                             PendingLocalNotification(
                                 eventId = trimmedId,
-                                timeoutAfterMs = expiryDecision.timeoutAfterMs
+                                timeoutAfterMs = expiryDecision.timeoutAfterMs,
+                                finalTier = NotificationRiskTier.fromRiskLevel(evt.risk).wireValue
                             )
                         )
                     }
@@ -340,12 +377,53 @@ object ApprovalNotifier {
     val dedupTracker = NotificationDedupTracker()
 
     const val GENERIC_TITLE = "Sentinel"
+    const val GENERIC_TITLE_GREEN = "🟢 Sentinel · Green"
+    const val GENERIC_TITLE_ORANGE = "🟠 Sentinel · Orange"
+    const val GENERIC_TITLE_RED = "🔴 Sentinel · Red"
     const val GENERIC_TEXT = "New approval request"
 
-    fun buildGenericContent(): NotificationContent = NotificationContent(
-        title = GENERIC_TITLE,
-        text = GENERIC_TEXT
-    )
+    const val ACCENT_COLOR_GREEN: Int = 0xFF22C55E.toInt()
+    const val ACCENT_COLOR_ORANGE: Int = 0xFFF59E0B.toInt()
+    const val ACCENT_COLOR_RED: Int = 0xFFEF4444.toInt()
+
+    fun resolveNotificationStyle(finalTier: String? = null): NotificationStyle =
+        resolveNotificationStyle(NotificationRiskTier.fromWire(finalTier))
+
+    fun resolveNotificationStyle(tier: NotificationRiskTier?): NotificationStyle =
+        when (tier) {
+            NotificationRiskTier.GREEN -> NotificationStyle(
+                title = GENERIC_TITLE_GREEN,
+                text = GENERIC_TEXT,
+                smallIconRes = R.drawable.ic_stat_sentinel_green,
+                accentColor = ACCENT_COLOR_GREEN
+            )
+            NotificationRiskTier.ORANGE -> NotificationStyle(
+                title = GENERIC_TITLE_ORANGE,
+                text = GENERIC_TEXT,
+                smallIconRes = R.drawable.ic_stat_sentinel_orange,
+                accentColor = ACCENT_COLOR_ORANGE
+            )
+            NotificationRiskTier.RED -> NotificationStyle(
+                title = GENERIC_TITLE_RED,
+                text = GENERIC_TEXT,
+                smallIconRes = R.drawable.ic_stat_sentinel_red,
+                accentColor = ACCENT_COLOR_RED
+            )
+            null -> NotificationStyle(
+                title = GENERIC_TITLE,
+                text = GENERIC_TEXT,
+                smallIconRes = R.drawable.ic_stat_sentinel,
+                accentColor = null
+            )
+        }
+
+    fun buildGenericContent(finalTier: String? = null): NotificationContent {
+        val style = resolveNotificationStyle(finalTier)
+        return NotificationContent(
+            title = style.title,
+            text = style.text
+        )
+    }
 
     /**
      * Parses an RFC 3339 / ISO-8601 timestamp string into epoch milliseconds, or null if
@@ -518,7 +596,8 @@ object ApprovalNotifier {
         context: Context,
         eventId: String? = null,
         timeoutAfterMs: Long? = null,
-        fallbackKey: String? = null
+        fallbackKey: String? = null,
+        finalTier: String? = null
     ): Boolean {
         ensurePersistentDedup(context)
         ensureChannel(context)
@@ -529,7 +608,7 @@ object ApprovalNotifier {
             hasPermission = { hasNotificationPermission(context) },
             onPostFailure = { Log.w(TAG, "Failed to post wake-up notification") }
         ) {
-            val content = buildGenericContent()
+            val style = resolveNotificationStyle(finalTier)
             val tag = notificationTagForEvent(eventId)
             val requestCode = pendingIntentRequestCodeForEvent(eventId)
             val intent = Intent(context, MainActivity::class.java).apply {
@@ -546,19 +625,20 @@ object ApprovalNotifier {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
 
-            val publicVersion = NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_stat_sentinel)
-                .setContentTitle(content.title)
-                .setContentText(content.text)
+            val publicBuilder = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(style.smallIconRes)
+                .setContentTitle(style.title)
+                .setContentText(style.text)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setAutoCancel(true)
-                .build()
+            style.accentColor?.let { publicBuilder.setColor(it) }
+            val publicVersion = publicBuilder.build()
 
             val allowVibration = NewCardHaptics.shouldVibrate(context)
             val builder = NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_stat_sentinel)
-                .setContentTitle(content.title)
-                .setContentText(content.text)
+                .setSmallIcon(style.smallIconRes)
+                .setContentTitle(style.title)
+                .setContentText(style.text)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -567,6 +647,7 @@ object ApprovalNotifier {
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent)
                 .setDefaults(if (allowVibration) NotificationCompat.DEFAULT_ALL else NotificationCompat.DEFAULT_LIGHTS)
+            style.accentColor?.let { builder.setColor(it) }
 
             if (timeoutAfterMs != null && timeoutAfterMs > 0L) {
                 builder.setTimeoutAfter(timeoutAfterMs)
