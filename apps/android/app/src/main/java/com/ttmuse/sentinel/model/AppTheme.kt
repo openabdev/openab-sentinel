@@ -367,7 +367,7 @@ object SemanticColors {
      */
     fun riskTextHex(level: RiskLevel, isDark: Boolean): String = when (level) {
         RiskLevel.RED -> if (isDark) "#FCA5A5" else "#B91C1C"
-        RiskLevel.ORANGE -> if (isDark) "#FCD34D" else "#B45309"
+        RiskLevel.ORANGE -> if (isDark) "#FCD34D" else "#92400E"
         RiskLevel.NONE -> if (isDark) "#86EFAC" else "#166534"
     }
 
@@ -379,7 +379,7 @@ object SemanticColors {
     }
 
     fun errorTextHex(isDark: Boolean): String = if (isDark) "#FCA5A5" else "#B91C1C"
-    fun warningTextHex(isDark: Boolean): String = if (isDark) "#FCD34D" else "#B45309"
+    fun warningTextHex(isDark: Boolean): String = if (isDark) "#FCD34D" else "#92400E"
     fun expiredBannerBgHex(isDark: Boolean): String = if (isDark) "#3F1D1D" else "#FEE2E2"
     const val APPROVE_BUTTON_HEX = "#16A34A"
     const val DENY_BUTTON_HEX = "#DC2626"

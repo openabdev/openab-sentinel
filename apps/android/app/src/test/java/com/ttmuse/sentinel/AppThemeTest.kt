@@ -155,6 +155,10 @@ class AppThemeTest {
             setOf("#15803D", "#B45309", "#DC2626", "#52525B"),
             lightStatusHexes
         )
+        assertEquals("#92400E", SemanticColors.riskTextHex(RiskLevel.ORANGE, isDark = false))
+        assertEquals("#FCD34D", SemanticColors.riskTextHex(RiskLevel.ORANGE, isDark = true))
+        assertEquals("#92400E", SemanticColors.warningTextHex(isDark = false))
+        assertEquals("#FCD34D", SemanticColors.warningTextHex(isDark = true))
         for (theme in AppTheme.entries) {
             assertFalse(
                 "${theme.storageKey}.light textSecondary and textMuted must be distinct",

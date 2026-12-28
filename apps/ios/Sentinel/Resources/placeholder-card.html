@@ -48,7 +48,7 @@
     --approve: #15803d;
     --reject: #b91c1c;
     --orange: #d97706;
-    --orange-text: #b45309;
+    --orange-text: #92400e;
     --orange-bg: rgba(217,119,6,0.14);
     --orange-border: rgba(217,119,6,0.35);
     --red: #dc2626;
@@ -61,6 +61,29 @@
     --green-border: rgba(22,163,74,0.35);
     --disabled-bg: #e5e7eb;
     --disabled-text: #6b7280;
+  }
+  @media (prefers-color-scheme: light) {
+    body:not([data-mode="dark"]) {
+      --card-shadow: 0 6px 18px rgba(15,23,42,0.08);
+      --reason-bg: rgba(15, 23, 42, 0.04);
+      --reason-border: rgba(100, 116, 139, 0.45);
+      --approve: #15803d;
+      --reject: #b91c1c;
+      --orange: #d97706;
+      --orange-text: #92400e;
+      --orange-bg: rgba(217,119,6,0.14);
+      --orange-border: rgba(217,119,6,0.35);
+      --red: #dc2626;
+      --red-text: #b91c1c;
+      --red-bg: rgba(220,38,38,0.14);
+      --red-border: rgba(220,38,38,0.35);
+      --green: #16a34a;
+      --green-text: #166534;
+      --green-bg: rgba(22,163,74,0.14);
+      --green-border: rgba(22,163,74,0.35);
+      --disabled-bg: #e5e7eb;
+      --disabled-text: #6b7280;
+    }
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   body {
@@ -127,6 +150,12 @@
   body[data-mode="light"] .autopilot-countdown {
     color: #ffffff;
     background: var(--green-text);
+  }
+  @media (prefers-color-scheme: light) {
+    body:not([data-mode="dark"]) .autopilot-countdown {
+      color: #ffffff;
+      background: var(--green-text);
+    }
   }
 
   /* Layout switcher driven strictly by themeId (owned by sentinel-gate-core) */
@@ -428,6 +457,18 @@
     border: 2px solid #9ca3af;
     background: rgba(75, 85, 99, 0.35);
   }
+  body[data-mode="light"] .swipe-stamp.discard {
+    color: #374151;
+    border-color: #4b5563;
+    background: rgba(107, 114, 128, 0.16);
+  }
+  @media (prefers-color-scheme: light) {
+    body:not([data-mode="dark"]) .swipe-stamp.discard {
+      color: #374151;
+      border-color: #4b5563;
+      background: rgba(107, 114, 128, 0.16);
+    }
+  }
   .swipe-stamp.discard.left {
     left: 16px;
     transform: rotate(-8deg);
@@ -600,7 +641,7 @@
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.03em;
-    color: #9ca3af;
+    color: var(--muted);
     margin: 0 2px 6px 2px;
   }
   .btn-reject:disabled {

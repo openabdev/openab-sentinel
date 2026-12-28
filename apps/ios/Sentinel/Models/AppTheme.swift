@@ -423,7 +423,7 @@ enum SentinelSemanticColors {
     static func riskTextColor(_ risk: GateEvent.RiskLevel, isDark: Bool) -> Color {
         switch risk {
         case .red: return Color(hex: isDark ? 0xFCA5A5 : 0xB91C1C)
-        case .orange: return Color(hex: isDark ? 0xFCD34D : 0xB45309)
+        case .orange: return Color(hex: isDark ? 0xFCD34D : 0x92400E)
         case .none: return Color(hex: isDark ? 0x86EFAC : 0x166534)
         }
     }
@@ -433,7 +433,7 @@ enum SentinelSemanticColors {
     }
 
     static func warningText(isDark: Bool) -> Color {
-        Color(hex: isDark ? 0xFCD34D : 0xB45309)
+        Color(hex: isDark ? 0xFCD34D : 0x92400E)
     }
 
     static func connectionToneColor(_ tone: ConnectionIndicatorTone, isDark: Bool = true) -> Color {
