@@ -96,7 +96,7 @@ pub(super) async fn run(r: Request<'_>) -> Response<Body> {
         Admission::Refused(code) => return refuse(&app, &trail, code),
         Admission::Held(h) => h,
     };
-    maybe_spawn_autopilot(
+    let autopilot_deadline_at = maybe_spawn_autopilot(
         &app,
         &held.id,
         identity,
@@ -105,7 +105,7 @@ pub(super) async fn run(r: Request<'_>) -> Response<Body> {
         &req,
     );
     let token = app.polls.insert(&held.id, app.clock.now());
-    announce(&app, &ctx, route, &held, &req, hold);
+    announce(&app, &ctx, route, &held, &req, hold, autopilot_deadline_at);
     let started = Arc::new(Started::new());
     // If the task is cut (shutdown past the wait), a forward that already passed
     // `forward_started` is `send_unknown`, never `dropped`; before it, `dropped`.

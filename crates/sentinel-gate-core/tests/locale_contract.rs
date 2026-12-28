@@ -96,6 +96,7 @@ fn sample_localized_event(id: &str, now: OffsetDateTime) -> PublishEventInput {
         raw_action: Some("PUT /repos/org/repo/pulls/42/merge".to_string()),
         github_login: Some("octocat".to_string()),
         payload: None,
+        autopilot_deadline_at: None,
     }
 }
 

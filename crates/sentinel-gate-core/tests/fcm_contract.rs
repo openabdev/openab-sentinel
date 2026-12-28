@@ -155,6 +155,7 @@ fn make_event(id: &str, now: OffsetDateTime) -> PublishEventInput {
         github_login: Some("octocat".to_string()),
         payload: None,
         action_en: None,
+        autopilot_deadline_at: None,
     }
 }
 

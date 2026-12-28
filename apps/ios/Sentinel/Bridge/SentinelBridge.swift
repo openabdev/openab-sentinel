@@ -199,6 +199,7 @@ final class SentinelBridge: NSObject, WKScriptMessageHandler {
         let status: EventStatus
         let visibility: String?
         let payload: DecodedPayload.SpaPreview?
+        let autopilotDeadlineAt: Date?
 
         init(_ event: GateEvent) {
             self.id = event.id
@@ -215,6 +216,7 @@ final class SentinelBridge: NSObject, WKScriptMessageHandler {
             self.status = event.status
             self.visibility = event.visibility
             self.payload = event.payload?.spaPreview
+            self.autopilotDeadlineAt = event.autopilotDeadlineAt
         }
 
         enum CodingKeys: String, CodingKey {
@@ -232,13 +234,19 @@ final class SentinelBridge: NSObject, WKScriptMessageHandler {
             case status
             case visibility
             case payload
+            case autopilotDeadlineAt = "autopilot_deadline_at"
         }
     }
 
     /// Generates the JS snippet used to push Gate events to the SPA safely via JSON encoding.
     static func setEventsJavaScript(events: [GateEvent]) -> String? {
         let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        encoder.dateEncodingStrategy = .custom { date, enc in
+            var container = enc.singleValueContainer()
+            try container.encode(formatter.string(from: date))
+        }
         let spaEvents = events.map(SpaGateEvent.init)
         guard let data = try? encoder.encode(spaEvents),
               let json = String(data: data, encoding: .utf8) else {

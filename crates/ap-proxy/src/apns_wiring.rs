@@ -1164,6 +1164,51 @@ impl ApnsDaemonState {
         hold_ttl: Duration,
         now: OffsetDateTime,
     ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
+        self.publish_hold_event_with_risk_payload_and_deadline(
+            event_id,
+            hold_id,
+            caller,
+            target,
+            action,
+            action_en,
+            title,
+            payload_ref,
+            reason,
+            risk,
+            visibility,
+            raw_action,
+            github_login,
+            payload,
+            None,
+            hold_ttl,
+            now,
+        )
+    }
+
+    /// Same as [`Self::publish_hold_event_with_risk_and_payload`], additionally attaching an
+    /// optional server-provided RFC 3339 `autopilot_deadline_at` (`#308`) for Green holds
+    /// entering an Autopilot pending window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_hold_event_with_risk_payload_and_deadline(
+        &self,
+        event_id: String,
+        hold_id: String,
+        caller: String,
+        target: String,
+        action: String,
+        action_en: Option<String>,
+        title: String,
+        payload_ref: String,
+        reason: String,
+        risk: RiskLevel,
+        visibility: Option<String>,
+        raw_action: Option<String>,
+        github_login: Option<String>,
+        payload: Option<sentinel_gate_core::DecodedPayload>,
+        autopilot_deadline_at: Option<String>,
+        hold_ttl: Duration,
+        now: OffsetDateTime,
+    ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
         let ttl = time::Duration::try_from(hold_ttl).unwrap_or(time::Duration::MAX);
         let input = PublishEventInput {
             id: event_id.clone(),
@@ -1184,6 +1229,7 @@ impl ApnsDaemonState {
             github_login,
             payload,
             action_en,
+            autopilot_deadline_at,
         };
         // Register before publishing so a decision arriving immediately after
         // `publish_event_atomic` commits cannot hit `UnknownEvent` (issue #171).
@@ -1222,6 +1268,12 @@ impl ApnsDaemonState {
             }
         }
         resolved
+    }
+
+    /// Clears `autopilot_deadline_at` on a still-pending hold event when its Autopilot
+    /// pending window is cancelled, broadcasting the updated event to subscribers.
+    pub fn clear_autopilot_deadline(&self, event_id: &str) -> bool {
+        self.store.clear_autopilot_deadline(event_id)
     }
 
     /// Updates display-only metadata on a still-pending hold event after async enrichment.
@@ -1652,6 +1704,7 @@ mod tests {
             github_login: None,
             payload: None,
             action_en: None,
+            autopilot_deadline_at: None,
         }
     }
 
@@ -2633,6 +2686,7 @@ decision = "hold"
             raw_action: None,
             github_login: None,
             payload: None,
+            autopilot_deadline_at: None,
         };
         let res = state
             .apply_gate_event(&unknown_event, &table, &policy, now)
@@ -2708,6 +2762,7 @@ decision = "hold"
             raw_action: None,
             github_login: None,
             payload: None,
+            autopilot_deadline_at: None,
         };
         let mal_res = state
             .apply_gate_event(&malformed_event, &table, &policy, now)
@@ -5023,6 +5078,7 @@ paths = ["/api/"]
             raw_action: None,
             github_login: None,
             payload: None,
+            autopilot_deadline_at: None,
         };
         let mal_outcome = state
             .apply_gate_event_with_sink(&malformed_evt, &table, &policy, now, |_| {})

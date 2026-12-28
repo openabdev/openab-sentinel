@@ -917,6 +917,164 @@ final class HoldExpiryTests: XCTestCase {
         XCTAssertEqual(appState.selectedEventForDetail?.status, .expired)
         XCTAssertNil(appState.statusBanner)
     }
+
+    func testAutopilotDeadlineDecodesAndAnchorsRemainingSeconds() throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        let withDeadlineJSON = """
+        {
+          "id": "evt-ap-ios",
+          "cursor": 9,
+          "caller": "agent",
+          "target": "owner/repo",
+          "action": "留下留言",
+          "title": "Comment on #1",
+          "reason": "Automated note",
+          "risk": "none",
+          "expiry": "2030-01-01T00:10:00Z",
+          "status": "pending",
+          "autopilot_deadline_at": "2030-01-01T00:00:15Z"
+        }
+        """.data(using: .utf8)!
+        let event = try decoder.decode(GateEvent.self, from: withDeadlineJSON)
+        let deadline = try XCTUnwrap(event.autopilotDeadlineAt)
+        XCTAssertEqual(event.autopilotRemainingSeconds(at: deadline.addingTimeInterval(-15)), 15)
+        XCTAssertEqual(event.autopilotRemainingSeconds(at: deadline.addingTimeInterval(-8.8)), 9)
+        XCTAssertEqual(event.autopilotRemainingSeconds(at: deadline), 0)
+        XCTAssertEqual(event.autopilotRemainingSeconds(at: deadline.addingTimeInterval(5)), 0)
+
+        let spaJS = try XCTUnwrap(SentinelBridge.setEventsJavaScript(events: [event]))
+        XCTAssertTrue(spaJS.contains("autopilot_deadline_at"))
+
+        // Fractional seconds must survive bridge re-encoding (B5 F1) so iOS matches Android/server.
+        let fractionalEvent = GateEvent(
+            id: "evt-ap-frac",
+            cursor: 12,
+            caller: "agent",
+            target: "owner/repo",
+            action: "留下留言",
+            title: "Comment frac",
+            reason: "Automated note",
+            bodyRef: nil,
+            scan: event.scan,
+            risk: .none,
+            expiry: event.expiry,
+            status: .pending,
+            visibility: nil,
+            payload: nil,
+            autopilotDeadlineAt: deadline.addingTimeInterval(0.75)
+        )
+        let fracJS = try XCTUnwrap(SentinelBridge.setEventsJavaScript(events: [fractionalEvent]))
+        XCTAssertTrue(
+            fracJS.contains("2030-01-01T00:00:15.750Z"),
+            "Expected fractional seconds preserved in bridge JS, got: \(fracJS)"
+        )
+
+        let nonPending = GateEvent(
+            id: event.id,
+            cursor: event.cursor,
+            caller: event.caller,
+            target: event.target,
+            action: event.action,
+            title: event.title,
+            reason: event.reason,
+            bodyRef: nil,
+            scan: event.scan,
+            risk: event.risk,
+            expiry: event.expiry,
+            status: .approved,
+            visibility: nil,
+            payload: nil,
+            autopilotDeadlineAt: deadline
+        )
+        XCTAssertNil(nonPending.autopilotRemainingSeconds(at: deadline.addingTimeInterval(-10)))
+
+        let invalidDeadlineJSON = """
+        {
+          "id": "evt-ap-bad",
+          "cursor": 10,
+          "caller": "agent",
+          "target": "owner/repo",
+          "action": "留下留言",
+          "title": "Comment on #2",
+          "reason": "Note",
+          "risk": "none",
+          "expiry": "2030-01-01T00:10:00Z",
+          "status": "pending",
+          "autopilot_deadline_at": "not-a-timestamp"
+        }
+        """.data(using: .utf8)!
+        let lenientEvent = try decoder.decode(GateEvent.self, from: invalidDeadlineJSON)
+        XCTAssertNil(lenientEvent.autopilotDeadlineAt)
+        XCTAssertNil(lenientEvent.autopilotRemainingSeconds(at: deadline.addingTimeInterval(-10)))
+
+        let absentJSON = """
+        {
+          "id": "evt-ap-none",
+          "cursor": 11,
+          "caller": "agent",
+          "target": "owner/repo",
+          "action": "留下留言",
+          "title": "Comment on #3",
+          "reason": "Note",
+          "risk": "none",
+          "expiry": "2030-01-01T00:10:00Z",
+          "status": "pending"
+        }
+        """.data(using: .utf8)!
+        let absentEvent = try decoder.decode(GateEvent.self, from: absentJSON)
+        XCTAssertNil(absentEvent.autopilotDeadlineAt)
+        let absentJS = try XCTUnwrap(SentinelBridge.setEventsJavaScript(events: [absentEvent]))
+        XCTAssertFalse(absentJS.contains("autopilot_deadline_at"))
+    }
+
+    func testAutopilotCountdownTracksNonDefaultServerDeadlinesAndOmitsOrangeRed() throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let now = ISO8601DateFormatter().date(from: "2030-01-01T00:00:00Z")!
+
+        for seconds in [47, 75] {
+            let deadlineStr = ISO8601DateFormatter().string(from: now.addingTimeInterval(TimeInterval(seconds)))
+            let json = """
+            {
+              "id": "evt-ap-\(seconds)",
+              "cursor": \(seconds),
+              "caller": "agent",
+              "target": "owner/repo",
+              "action": "留下留言",
+              "title": "Comment",
+              "reason": "Note",
+              "risk": "none",
+              "expiry": "2030-01-01T00:10:00Z",
+              "status": "pending",
+              "autopilot_deadline_at": "\(deadlineStr)"
+            }
+            """.data(using: .utf8)!
+            let ev = try decoder.decode(GateEvent.self, from: json)
+            XCTAssertEqual(ev.autopilotRemainingSeconds(at: now), seconds)
+        }
+
+        for risk in ["orange", "red"] {
+            let json = """
+            {
+              "id": "evt-ap-\(risk)",
+              "cursor": 100,
+              "caller": "agent",
+              "target": "owner/repo",
+              "action": "刪除",
+              "title": "Risky",
+              "reason": "Note",
+              "risk": "\(risk)",
+              "expiry": "2030-01-01T00:10:00Z",
+              "status": "pending",
+              "autopilot_deadline_at": "2030-01-01T00:00:47Z"
+            }
+            """.data(using: .utf8)!
+            let ev = try decoder.decode(GateEvent.self, from: json)
+            XCTAssertNil(ev.autopilotRemainingSeconds(at: now))
+        }
+    }
 }
 
 private final class HoldExpiryStubGateClient: GateDiscoveryAndDecisionClientProtocol {

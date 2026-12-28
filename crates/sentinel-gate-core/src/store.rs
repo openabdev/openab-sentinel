@@ -1908,6 +1908,7 @@ impl GateStore {
             raw_action: input.raw_action,
             github_login: input.github_login,
             payload: input.payload,
+            autopilot_deadline_at: input.autopilot_deadline_at,
         };
         guard.event_cursors.insert(event.id.clone(), cursor);
         if let Some(en) = action_en {
@@ -1955,6 +1956,7 @@ impl GateStore {
         event.status = EventStatus::Approved;
         // Hold-only retention (#274): clear decoded payload immediately on autopilot decision.
         event.payload = None;
+        event.autopilot_deadline_at = None;
         let marker = status_marker.trim();
         if !marker.is_empty() && !event.title.contains(marker) {
             if event.title.trim().is_empty() {
@@ -1963,6 +1965,27 @@ impl GateStore {
                 event.title = format!("{}（{}）", event.title, marker);
             }
         }
+        let updated = event.clone();
+        let _ = guard.tx.send(updated);
+        true
+    }
+
+    /// Clears `autopilot_deadline_at` on a still-pending event (e.g. when an Autopilot
+    /// pending window is cancelled mid-flight) and broadcasts the update to subscribers.
+    /// Returns `true` if a deadline was cleared and broadcast.
+    pub fn clear_autopilot_deadline(&self, event_id: &str) -> bool {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        let Some(&cursor) = guard.event_cursors.get(event_id) else {
+            return false;
+        };
+        let Some(event) = guard.events.get_mut(&cursor) else {
+            return false;
+        };
+        Self::refresh_expiry(event, OffsetDateTime::now_utc());
+        if event.status != EventStatus::Pending || event.autopilot_deadline_at.is_none() {
+            return false;
+        }
+        event.autopilot_deadline_at = None;
         let updated = event.clone();
         let _ = guard.tx.send(updated);
         true
@@ -2442,6 +2465,7 @@ impl GateStore {
         event.resolved_at = Some(resolved_at.clone());
         // Hold-only retention (#274): clear decoded payload immediately once decided.
         event.payload = None;
+        event.autopilot_deadline_at = None;
         let updated_event = event.clone();
 
         // Echoed unauthenticated client claim (not cryptographically verified in v1).
@@ -3867,6 +3891,7 @@ impl GateStore {
                     event.status = EventStatus::Expired;
                     // Hold-only retention (#274): clear decoded payload immediately on expiry.
                     event.payload = None;
+                    event.autopilot_deadline_at = None;
                     true
                 }
             }
@@ -3974,6 +3999,7 @@ mod tests {
             raw_action: None,
             github_login: None,
             payload: None,
+            autopilot_deadline_at: None,
         }
     }
 

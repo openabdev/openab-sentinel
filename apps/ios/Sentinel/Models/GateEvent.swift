@@ -221,6 +221,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
     let status: EventStatus
     let visibility: String?
     let payload: DecodedPayload?
+    let autopilotDeadlineAt: Date?
 
     init(
         id: String,
@@ -236,7 +237,8 @@ struct GateEvent: Codable, Equatable, Identifiable {
         expiry: Date,
         status: EventStatus = .pending,
         visibility: String? = nil,
-        payload: DecodedPayload? = nil
+        payload: DecodedPayload? = nil,
+        autopilotDeadlineAt: Date? = nil
     ) {
         self.id = id
         self.cursor = cursor
@@ -252,6 +254,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         self.status = status
         self.visibility = visibility
         self.payload = payload
+        self.autopilotDeadlineAt = autopilotDeadlineAt
     }
 
     /// Display label for repo visibility, returning `nil` when unknown (never defaults to public).
@@ -302,6 +305,15 @@ struct GateEvent: Codable, Equatable, Identifiable {
         status == .expired || expiry <= now
     }
 
+    /// Remaining Autopilot pending-window seconds anchored strictly to the server-provided
+    /// `autopilotDeadlineAt` (never negative), or `nil` when not `pending` or absent/invalid.
+    func autopilotRemainingSeconds(at now: Date = Date()) -> Int? {
+        guard status == .pending, risk == .none, let deadline = autopilotDeadlineAt else { return nil }
+        let diff = deadline.timeIntervalSince(now)
+        if diff <= 0 { return 0 }
+        return Int(ceil(diff))
+    }
+
     /// `true` when the agent did not provide a reason (empty, blank, or sentinel placeholder).
     var isReasonMissing: Bool {
         let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -340,6 +352,8 @@ struct GateEvent: Codable, Equatable, Identifiable {
         // Lenient decoding matching Android (#283): a malformed payload degrades to nil
         // instead of failing the entire GateEvent decode.
         self.payload = try? container.decodeIfPresent(DecodedPayload.self, forKey: .payload)
+        // Lenient decoding for optional server-provided Autopilot pending-window deadline (#308).
+        self.autopilotDeadlineAt = try? container.decodeIfPresent(Date.self, forKey: .autopilotDeadlineAt)
     }
 
     /// Pattern scan summary matching frozen #135 contract:
@@ -395,6 +409,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         case status
         case visibility
         case payload
+        case autopilotDeadlineAt = "autopilot_deadline_at"
     }
 }
 
