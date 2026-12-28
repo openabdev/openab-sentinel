@@ -334,10 +334,10 @@ class SyncProtocolTest {
         assertEquals(43L, socket.lastSeenSeq)
         assertAckFrame(ws.sentMessages[2], 43L)
 
-        // ReplayComplete advances last_seen_seq monotonically.
-        listener.onMessage(ws, """{"type":"replay_complete","epoch":"ep-1","latest_seq":45}""")
+        // ReplayComplete at contiguous latest_seq == 43 marks replay complete without skipping.
+        listener.onMessage(ws, """{"type":"replay_complete","epoch":"ep-1","latest_seq":43}""")
         assertEquals(1, replays.size)
-        assertEquals(45L, socket.lastSeenSeq)
+        assertEquals(43L, socket.lastSeenSeq)
 
         socket.shutdown()
     }
@@ -703,6 +703,111 @@ class SyncProtocolTest {
         assertTrue(socket.sendAck(21L))
         assertAckFrame(ws.sentMessages[2], 21L)
 
+        socket.shutdown()
+    }
+
+    @Test
+    fun replayCompleteWithSeqAheadTriggersResyncWithoutFastForwarding() {
+        // B11-3: LiveFeedState must reject ReplayComplete when latestSeq > lastSeenSeq.
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val epoch = state.resetFor(endpoint)
+        assertTrue(
+            state.applySyncSnapshot(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                snapshotEpoch = "ep-1",
+                snapshotSeq = 10L,
+                pending = listOf(makeEvent("evt_10", cursor = 10L))
+            )
+        )
+        assertFalse(
+            state.applyReplayComplete(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                eventEpoch = "ep-1",
+                latestSeq = 12L
+            )
+        )
+        assertEquals("ep-1", state.currentSyncEpoch)
+        assertEquals(10L, state.currentLastSeenSeq)
+
+        // B11-3: EventFeedSocket must trigger forced resync instead of fast-forwarding lastSeenSeq.
+        val transport = SyncScriptedTransport()
+        val warnings = mutableListOf<String>()
+        val replays = mutableListOf<ServerSyncMessage.ReplayComplete>()
+        val socket = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = endpoint,
+            initialSyncEpoch = "ep-1",
+            initialLastSeenSeq = 10L,
+            onReplayComplete = { replays.add(it) },
+            onProtocolWarning = { warnings.add(it) },
+            scheduler = SyncManualScheduler()
+        )
+        socket.connect()
+        val (ws1, listener1) = transport.sockets[0]
+        listener1.onOpen(ws1, ok101())
+
+        listener1.onMessage(ws1, """{"type":"replay_complete","epoch":"ep-1","latest_seq":12}""")
+        assertTrue(replays.isEmpty())
+        assertEquals(1, warnings.size)
+        assertTrue(ws1.cancelled)
+        assertEquals(2, transport.sockets.size)
+
+        val (ws2, listener2) = transport.sockets[1]
+        listener2.onOpen(ws2, ok101())
+        assertHelloFrame(ws2.sentMessages[0], null, 0L)
+        socket.shutdown()
+    }
+
+    @Test
+    fun replayCompleteWithNullEpochTriggersResyncWithoutSettingEpochOrSeq() {
+        // B10-4: LiveFeedState must reject ReplayComplete when syncEpoch == null.
+        val state = LiveFeedState()
+        val endpoint = "https://gate.example.com"
+        val epoch = state.resetFor(endpoint)
+        assertFalse(
+            state.applyReplayComplete(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                eventEpoch = "ep-1",
+                latestSeq = 5L
+            )
+        )
+        assertNull(state.currentSyncEpoch)
+        assertEquals(0L, state.currentLastSeenSeq)
+        assertFalse(state.isSyncCaughtUp)
+
+        // B10-4: EventFeedSocket must force resync when ReplayComplete arrives before Snapshot establishes epoch.
+        val transport = SyncScriptedTransport()
+        val warnings = mutableListOf<String>()
+        val replays = mutableListOf<ServerSyncMessage.ReplayComplete>()
+        val socket = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = endpoint,
+            initialSyncEpoch = null,
+            initialLastSeenSeq = 0L,
+            onReplayComplete = { replays.add(it) },
+            onProtocolWarning = { warnings.add(it) },
+            scheduler = SyncManualScheduler()
+        )
+        socket.connect()
+        val (ws1, listener1) = transport.sockets[0]
+        listener1.onOpen(ws1, ok101())
+
+        listener1.onMessage(ws1, """{"type":"replay_complete","epoch":"ep-1","latest_seq":5}""")
+        assertTrue(replays.isEmpty())
+        assertEquals(1, warnings.size)
+        assertTrue(ws1.cancelled)
+        assertEquals(2, transport.sockets.size)
+
+        val (ws2, listener2) = transport.sockets[1]
+        listener2.onOpen(ws2, ok101())
+        assertHelloFrame(ws2.sentMessages[0], null, 0L)
         socket.shutdown()
     }
 }

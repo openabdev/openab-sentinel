@@ -1553,7 +1553,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         if (store.demoModeEnabled || activeEndpoint != endpoint) {
             return
         }
-        liveFeedState.applyReplayComplete(
+        val applied = liveFeedState.applyReplayComplete(
             endpoint = endpoint,
             epoch = sessionEpoch,
             isDemoMode = store.demoModeEnabled,
@@ -1563,6 +1563,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 store.setSyncState(endpoint, syncEpoch, lastSeenSeq)
             }
         )
+        if (!applied) {
+            Log.w("SentinelWS", "ReplayComplete rejected in LiveFeedState (epoch=${replay.epoch}, latestSeq=${replay.latestSeq}); forcing snapshot resync")
+            eventSocket?.forceSyncSnapshotReconnect()
+        }
     }
 
     private fun mergeEvents(incoming: List<GateEvent>, endpoint: String, sessionEpoch: Long) {

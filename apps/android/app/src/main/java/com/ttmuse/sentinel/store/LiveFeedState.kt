@@ -321,7 +321,10 @@ class LiveFeedState {
     }
 
     /**
-     * Marks the sync stream caught-up and advances `lastSeenSeq = max(lastSeenSeq, latestSeq)`.
+     * Marks the sync stream caught-up when `eventEpoch` matches an already-established
+     * `syncEpoch` and `latestSeq <= lastSeenSeq`.
+     * - B10-4: Returns `false` when `syncEpoch == null` (must establish epoch via Snapshot first).
+     * - B11-3: Returns `false` when `latestSeq > lastSeenSeq` (never silently fast-forwards past missed events).
      */
     fun applyReplayComplete(
         endpoint: String,
@@ -334,13 +337,15 @@ class LiveFeedState {
         if (isDemoMode || epoch != activeEpoch || activeEndpoint != endpoint) {
             return false
         }
-        if (syncEpoch != null && eventEpoch != syncEpoch) {
+        val expectedEpoch = syncEpoch ?: return false
+        if (eventEpoch != expectedEpoch) {
             return false
         }
-        syncEpoch = eventEpoch
-        lastSeenSeq = maxOf(lastSeenSeq, latestSeq.coerceAtLeast(0L))
+        if (latestSeq.coerceAtLeast(0L) > lastSeenSeq) {
+            return false
+        }
         syncCaughtUp = true
-        onSyncStateChanged(eventEpoch, lastSeenSeq)
+        onSyncStateChanged(expectedEpoch, lastSeenSeq)
         return true
     }
 

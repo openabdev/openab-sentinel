@@ -426,14 +426,22 @@ class EventFeedSocket(
                 }
             }
             is ServerSyncMessage.ReplayComplete -> {
-                if (syncEpoch != null && message.epoch != syncEpoch) {
+                val expectedEpoch = syncEpoch
+                // B10-4: Require an established epoch (from a prior Snapshot) before accepting ReplayComplete.
+                if (expectedEpoch == null || message.epoch != expectedEpoch) {
                     triggerForcedResyncLocked(
-                        "ReplayComplete epoch mismatch (expected=$syncEpoch, got=${message.epoch}); forcing resync"
+                        "ReplayComplete epoch mismatch (expected=${expectedEpoch ?: "none"}, got=${message.epoch}); forcing resync"
                     )
                     return
                 }
-                syncEpoch = message.epoch
-                lastSeenSeq = maxOf(lastSeenSeq, message.latestSeq.coerceAtLeast(0L))
+                val latestSeq = message.latestSeq.coerceAtLeast(0L)
+                // B11-3: Never silently fast-forward lastSeenSeq across missed events; force resync on gap.
+                if (latestSeq > lastSeenSeq) {
+                    triggerForcedResyncLocked(
+                        "ReplayComplete sequence gap (lastSeenSeq=$lastSeenSeq, latestSeq=$latestSeq); forcing resync"
+                    )
+                    return
+                }
                 onReplayComplete(message)
             }
             is ServerSyncMessage.Gap -> {
