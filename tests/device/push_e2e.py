@@ -271,6 +271,15 @@ class RunConfig:
             vals.append(self.ios_device_id)
         if self.server_ssh_host:
             vals.append(self.server_ssh_host)
+        if self.test_repo:
+            vals.append(self.test_repo)
+        if self.server_audit_path:
+            vals.append(self.server_audit_path)
+        if self.gate_url:
+            vals.append(self.gate_url)
+            stripped_gate = self.gate_url.rstrip("/")
+            if stripped_gate and stripped_gate != self.gate_url:
+                vals.append(stripped_gate)
         return tuple(vals)
 
 
@@ -347,14 +356,26 @@ _NOTIF_HEADER_RE = re.compile(
     r"(?:[^)]*\btag=(?P<tag>[^\s)]+))?"
     r"(?:[^)]*\bkey=(?P<key>[^\s)]+))?"
 )
-_CHANNEL_RE = re.compile(r"(?:channel|mChannelId|channelId)\s*=\s*([^\s,)]+)")
+_EFFECTIVE_CHANNEL_RE = re.compile(
+    r"""effectiveNotificationChannel\s*=\s*NotificationChannel\{[^}]*\bmId\s*=\s*(?:'([^']+)'|"([^"]+)"|([^\s,}]+))"""
+)
+_CHANNEL_RE = re.compile(
+    r"""\b(?:channel|mChannelId|channelId)\s*=\s*(?:'([^']+)'|"([^"]+)"|([^\s,)}]+))"""
+)
 _POST_TIME_RE = re.compile(r"postTime\s*=\s*(\d+)")
+_TYPED_EXTRA_VALUE_RE = re.compile(
+    r"^(?:[A-Za-z0-9_.$;\[]+(?:\[[^\]]*\])?)\s*\((?P<paren>[^\n]*)\)\s*$"
+)
+
+
 def _compile_extra_field_re(key: str) -> re.Pattern[str]:
     return re.compile(
-        rf"{re.escape(key)}\s*=\s*"
-        r"(?:(?:String|CharSequence)\s*\((?P<paren>[^)]*)\)|"
-        r"(?:String|CharSequence)\[[^\]]*\]\s*\((?P<bracket>[^)]*)\)|"
-        r"(?P<plain>[^\n]+))"
+        rf"^\s*{re.escape(key)}\s*=\s*"
+        r"(?:"
+        r"(?:[A-Za-z0-9_.$;\[]+(?:\[[^\]]*\])?)\s*\((?P<paren>[^\n]*)\)\s*$|"
+        r"(?P<plain>[^\n]+)$"
+        r")",
+        re.MULTILINE,
     )
 
 
@@ -365,9 +386,36 @@ _BIG_TEXT_RE = _compile_extra_field_re("android.bigText")
 _SUMMARY_TEXT_RE = _compile_extra_field_re("android.summaryText")
 _INFO_TEXT_RE = _compile_extra_field_re("android.infoText")
 _TICKER_RE = re.compile(r"\btickerText\s*=\s*([^\n]+)")
-_ANY_EXTRA_STR_RE = re.compile(
-    r"^\s*([A-Za-z0-9_.$]+)\s*=\s*(?:String|CharSequence)(?:\[[^\]]*\])?\s*\(([^)]*)\)",
+_ANY_EXTRA_TYPED_RE = re.compile(
+    r"^\s*([A-Za-z0-9_.$]+)\s*=\s*(?:[A-Za-z0-9_.$;\[]+(?:\[[^\]]*\])?)\s*\(([^\n]*)\)\s*$",
     re.MULTILINE,
+)
+_ANDROID_EXTRA_LINE_RE = re.compile(
+    r"^\s*(android\.[A-Za-z0-9_.$]+)\s*=\s*([^\n]+?)\s*$",
+    re.MULTILINE,
+)
+_EXTRAS_BLOCK_START_RE = re.compile(r"\bextras\s*=\s*\{")
+_RAW_KV_LINE_RE = re.compile(r"^\s*([A-Za-z0-9_.$]+)\s*=\s*([^\n]+?)\s*$")
+_NON_EXTRA_RECORD_KEYS = frozenset(
+    {
+        "icon",
+        "smallIcon",
+        "largeIcon",
+        "notification",
+        "publicVersion",
+        "key",
+        "groupKey",
+        "opPkg",
+        "pkg",
+        "contentIntent",
+        "deleteIntent",
+        "fullScreenIntent",
+        "effectiveNotificationChannel",
+        "channel",
+        "mChannelId",
+        "channelId",
+        "postTime",
+    }
 )
 _TAG_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]")
 _BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
@@ -426,13 +474,61 @@ def parse_android_notification_tap_bounds(
 def _extract_bundle_str(match: Optional[re.Match[str]]) -> Optional[str]:
     if not match:
         return None
-    for group in ("paren", "bracket", "plain"):
+    for group in ("paren", "plain"):
         val = match.group(group)
         if val is not None:
             val = val.strip()
             if val and val != "null":
                 return val
     return None
+
+
+def _unwrap_extra_value(raw_val: str) -> Optional[str]:
+    val = raw_val.strip()
+    if not val or val == "null":
+        return None
+    typed = _TYPED_EXTRA_VALUE_RE.match(val)
+    if typed:
+        inner = typed.group("paren").strip()
+        if not inner or inner == "null":
+            return None
+        return inner
+    return val
+
+
+def _extract_channel_id(chunk: str) -> Optional[str]:
+    for pat in (_EFFECTIVE_CHANNEL_RE, _CHANNEL_RE):
+        m = pat.search(chunk)
+        if m:
+            raw = next((g for g in m.groups() if g is not None), "").strip().strip("'\"")
+            if raw and raw != "null":
+                return raw
+    return None
+
+
+def _extract_extras_block_entries(chunk: str) -> list[tuple[str, str]]:
+    """Extract all key=value entries inside every `extras={ ... }` block (including publicVersion)."""
+    entries: list[tuple[str, str]] = []
+    depth = 0
+    for line in chunk.splitlines():
+        if depth == 0:
+            if _EXTRAS_BLOCK_START_RE.search(line):
+                opens = line.count("{")
+                closes = line.count("}")
+                depth = max(0, opens - closes)
+            continue
+        opens = line.count("{")
+        closes = line.count("}")
+        stripped = line.strip()
+        if stripped and not stripped.startswith("}"):
+            kv = _RAW_KV_LINE_RE.match(line)
+            if kv:
+                ekey = kv.group(1)
+                eval_str = _unwrap_extra_value(kv.group(2))
+                if eval_str is not None:
+                    entries.append((ekey, eval_str))
+        depth = max(0, depth + opens - closes)
+    return entries
 
 
 def parse_android_notifications(
@@ -457,47 +553,87 @@ def parse_android_notifications(
         tag = None if (raw_tag is None or raw_tag == "null") else raw_tag
         key = header.group("key") or f"{package}|{notif_id}|{tag}"
 
-        ch_match = _CHANNEL_RE.search(chunk)
-        channel_id = ch_match.group(1).strip("'\"") if ch_match else None
+        channel_id = _extract_channel_id(chunk)
 
         pt_match = _POST_TIME_RE.search(chunk)
         post_time = int(pt_match.group(1)) if pt_match else None
 
-        title = _extract_bundle_str(_TITLE_RE.search(chunk))
-        text = _extract_bundle_str(_TEXT_RE.search(chunk))
-        sub_text = _extract_bundle_str(_SUB_TEXT_RE.search(chunk))
-        big_text = _extract_bundle_str(_BIG_TEXT_RE.search(chunk))
-        summary_text = _extract_bundle_str(_SUMMARY_TEXT_RE.search(chunk))
-        info_text = _extract_bundle_str(_INFO_TEXT_RE.search(chunk))
-
-        ticker_m = _TICKER_RE.search(chunk)
-        ticker: Optional[str] = None
-        if ticker_m:
-            raw_ticker = ticker_m.group(1).strip()
-            if raw_ticker and raw_ticker != "null":
-                ticker = raw_ticker
-
         extra_strings: list[str] = []
         seen_extras: set[str] = set()
-        for em in _ANY_EXTRA_STR_RE.finditer(chunk):
-            ekey = em.group(1)
-            eval_str = em.group(2).strip()
-            if not eval_str or eval_str == "null":
-                continue
-            if ekey in (
-                "android.title",
-                "android.text",
-                "android.subText",
-                "android.bigText",
-                "android.summaryText",
-                "android.infoText",
-                "android.template",
-            ):
-                continue
+
+        def _add_extra(ekey: str, eval_str: str) -> None:
             entry = f"{ekey}={eval_str}"
             if entry not in seen_extras:
                 seen_extras.add(entry)
                 extra_strings.append(entry)
+
+        def _extract_all_field(pattern: re.Pattern[str], field_key: str) -> Optional[str]:
+            primary: Optional[str] = None
+            for m in pattern.finditer(chunk):
+                val = _extract_bundle_str(m)
+                if val is None:
+                    continue
+                if primary is None:
+                    primary = val
+                elif val != primary:
+                    # Capture duplicate/publicVersion values so privacy scan inspects them too.
+                    _add_extra(field_key, val)
+            return primary
+
+        title = _extract_all_field(_TITLE_RE, "android.title")
+        text = _extract_all_field(_TEXT_RE, "android.text")
+        sub_text = _extract_all_field(_SUB_TEXT_RE, "android.subText")
+        big_text = _extract_all_field(_BIG_TEXT_RE, "android.bigText")
+        summary_text = _extract_all_field(_SUMMARY_TEXT_RE, "android.summaryText")
+        info_text = _extract_all_field(_INFO_TEXT_RE, "android.infoText")
+
+        ticker: Optional[str] = None
+        for tm in _TICKER_RE.finditer(chunk):
+            raw_ticker = tm.group(1).strip()
+            if not raw_ticker or raw_ticker == "null":
+                continue
+            if ticker is None:
+                ticker = raw_ticker
+            elif raw_ticker != ticker:
+                _add_extra("tickerText", raw_ticker)
+
+        primary_values: dict[str, Optional[str]] = {
+            "android.title": title,
+            "android.text": text,
+            "android.subText": sub_text,
+            "android.bigText": big_text,
+            "android.summaryText": summary_text,
+            "android.infoText": info_text,
+            "tickerText": ticker,
+        }
+
+        # 1. All entries inside every `extras={ ... }` block (main + publicVersion, any type/array)
+        for ekey, eval_str in _extract_extras_block_entries(chunk):
+            if ekey in _NON_EXTRA_RECORD_KEYS:
+                continue
+            if ekey in primary_values and eval_str == primary_values[ekey]:
+                continue
+            _add_extra(ekey, eval_str)
+
+        # 2. Typed extra lines anywhere in the chunk (covers compact fixtures without extras={...})
+        for em in _ANY_EXTRA_TYPED_RE.finditer(chunk):
+            ekey = em.group(1)
+            eval_str = em.group(2).strip()
+            if not eval_str or eval_str == "null" or ekey in _NON_EXTRA_RECORD_KEYS:
+                continue
+            if ekey in primary_values and eval_str == primary_values[ekey]:
+                continue
+            _add_extra(ekey, eval_str)
+
+        # 3. Untyped `android.*=...` lines (e.g. android.textLines=[...]) outside extras={...}
+        for am in _ANDROID_EXTRA_LINE_RE.finditer(chunk):
+            ekey = am.group(1)
+            eval_str = _unwrap_extra_value(am.group(2))
+            if eval_str is None:
+                continue
+            if ekey in primary_values and eval_str == primary_values[ekey]:
+                continue
+            _add_extra(ekey, eval_str)
 
         records.append(
             NotificationRecord(
@@ -885,7 +1021,7 @@ def is_matching_sentinel_notification(
         expected_tag = expected_android_notification_tag(event_id)
         if record.tag != expected_tag:
             return False
-        if record.channel_id and record.channel_id != config.android_channel:
+        if record.channel_id != config.android_channel:
             return False
         return True
     if record.channel_id and record.channel_id == config.android_channel:
@@ -1045,19 +1181,24 @@ class PushE2ERunner:
                 return None, "missing --server-ssh-host / SENTINEL_SERVER_SSH_HOST (required for journalctl-ssh)"
             if not self.config.server_service:
                 return None, "missing --server-service / SENTINEL_SERVER_SERVICE (required for journalctl-ssh)"
+            remote_cmd = shlex.join(
+                [
+                    "journalctl",
+                    "-u",
+                    self.config.server_service,
+                    "--since",
+                    self.config.server_audit_since,
+                    "--no-pager",
+                    "-o",
+                    "cat",
+                ]
+            )
             argv = [
                 "ssh",
                 "-o",
                 "BatchMode=yes",
                 self.config.server_ssh_host,
-                "journalctl",
-                "-u",
-                self.config.server_service,
-                "--since",
-                self.config.server_audit_since,
-                "--no-pager",
-                "-o",
-                "cat",
+                remote_cmd,
             ]
             return self.cmd.run(argv, env_overrides=env_overrides), None
 
@@ -1066,16 +1207,21 @@ class PushE2ERunner:
                 return None, "missing --server-ssh-host / SENTINEL_SERVER_SSH_HOST (required for audit-jsonl-ssh)"
             if not self.config.server_audit_path:
                 return None, "missing --server-audit-path / SENTINEL_SERVER_AUDIT_PATH (required for audit-jsonl-ssh)"
+            remote_cmd = shlex.join(
+                [
+                    "tail",
+                    "-n",
+                    str(self.config.server_audit_tail_lines),
+                    "--",
+                    self.config.server_audit_path,
+                ]
+            )
             argv = [
                 "ssh",
                 "-o",
                 "BatchMode=yes",
                 self.config.server_ssh_host,
-                "tail",
-                "-n",
-                str(self.config.server_audit_tail_lines),
-                "--",
-                self.config.server_audit_path,
+                remote_cmd,
             ]
             return self.cmd.run(argv, env_overrides=env_overrides), None
 

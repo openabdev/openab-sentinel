@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -1213,13 +1214,13 @@ class F5AdaptersAndSelfTestTests(unittest.TestCase):
         )
         self.assertTrue(ok, detail)
         self.assertEqual(len(recs), 1)
+        self.assertEqual(jmock.calls[0][:4], ["ssh", "-o", "BatchMode=yes", "mock-gate-host"])
+        # ssh concatenates argv[4:] with spaces before passing to the remote shell; verify the flattened remote string
+        flattened_jcmd = " ".join(jmock.calls[0][4:])
+        self.assertIn("'5 minutes ago'", flattened_jcmd)
         self.assertEqual(
-            jmock.calls[0],
+            shlex.split(flattened_jcmd),
             [
-                "ssh",
-                "-o",
-                "BatchMode=yes",
-                "mock-gate-host",
                 "journalctl",
                 "-u",
                 "openab-auth-proxy",
@@ -1232,14 +1233,14 @@ class F5AdaptersAndSelfTestTests(unittest.TestCase):
         )
         self.assertIn("mock-gate-host", jcfg.extra_redactions())
 
-        # 2. audit-jsonl-ssh adapter
+        # 2. audit-jsonl-ssh adapter (including path with spaces to verify shlex.join quoting)
         amock = _SshAuditMock(
             '{"kind":"fcm_push","event_id":"ev-ssh-2","device_id":"dev-and-1","outcome":"sent"}\n'
         )
         acfg = pe.RunConfig(
             server_audit_adapter="audit-jsonl-ssh",
             server_ssh_host="mock-gate-host",
-            server_audit_path="/var/lib/sentinel/audit.jsonl",
+            server_audit_path="/var/lib/sentinel logs/audit.jsonl",
             server_audit_tail_lines=150,
             timeout_secs=2.0,
             poll_interval_secs=0.5,
@@ -1249,18 +1250,16 @@ class F5AdaptersAndSelfTestTests(unittest.TestCase):
         )
         self.assertTrue(ok2, detail2)
         self.assertEqual(len(recs2), 1)
+        self.assertEqual(amock.calls[0][:4], ["ssh", "-o", "BatchMode=yes", "mock-gate-host"])
+        flattened_acmd = " ".join(amock.calls[0][4:])
         self.assertEqual(
-            amock.calls[0],
+            shlex.split(flattened_acmd),
             [
-                "ssh",
-                "-o",
-                "BatchMode=yes",
-                "mock-gate-host",
                 "tail",
                 "-n",
                 "150",
                 "--",
-                "/var/lib/sentinel/audit.jsonl",
+                "/var/lib/sentinel logs/audit.jsonl",
             ],
         )
 
@@ -1272,6 +1271,245 @@ class F5AdaptersAndSelfTestTests(unittest.TestCase):
         self.assertFalse(ok3)
         self.assertIn("SENTINEL_SERVER_AUDIT_PATH", detail3)
 
+
+
+class Round2ReviewRegressionTests(unittest.TestCase):
+    """PR #485 R2 regression tests covering all 6 review findings with AOSP-shaped fixtures."""
+
+    @staticmethod
+    def _aosp_dump(
+        *,
+        tag: str,
+        channel_line: str = (
+            "      effectiveNotificationChannel=NotificationChannel{"
+            "mId='sentinel_approval_requests', mName=Approval Requests, mImportance=4}"
+        ),
+        private_extras: str = (
+            "            android.title=String (Sentinel)\n"
+            "            android.text=String (New approval request)\n"
+            "            android.appInfo=ApplicationInfo{1234567 com.ttmuse.sentinel}\n"
+            "            android.template=String (android.app.Notification$BigTextStyle)"
+        ),
+        private_ticker: str = "null",
+        public_extras: str = (
+            "                android.title=String (Sentinel)\n"
+            "                android.text=String (New approval request)"
+        ),
+        public_ticker: str = "null",
+    ) -> str:
+        return (
+            f"    NotificationRecord(0x9a1b2c3 pkg=com.ttmuse.sentinel user=UserHandle{{0}} "
+            f"id=22401 tag={tag} key=0|com.ttmuse.sentinel|22401|{tag}|10342: "
+            f"Notification(channel=sentinel_approval_requests vis=PRIVATE))\n"
+            f"      uid=10342 userId=0\n"
+            f"      opPkg=com.ttmuse.sentinel\n"
+            f"      icon=Icon(typ=RESOURCE pkg=com.ttmuse.sentinel id=0x7f080012)\n"
+            f"      key=0|com.ttmuse.sentinel|22401|{tag}|10342\n"
+            f"      notification=\n"
+            f"        Notification(shortcut=null contentView=null flags=0x10 vis=PRIVATE)\n"
+            f"          tickerText={private_ticker}\n"
+            f"          extras={{\n"
+            f"{private_extras}\n"
+            f"          }}\n"
+            f"          publicVersion=\n"
+            f"            Notification(shortcut=null contentView=null flags=0x0 vis=PUBLIC)\n"
+            f"              tickerText={public_ticker}\n"
+            f"              extras={{\n"
+            f"{public_extras}\n"
+            f"              }}\n"
+            f"{channel_line}\n"
+            f"      postTime=1710000000000\n"
+        )
+
+    def test_r2_1_public_version_leaks_caught_when_private_values_clean(self) -> None:
+        event_id = "ev-pub-leak-1"
+        tag = pe.expected_android_notification_tag(event_id)
+
+        # Clean AOSP notification with clean publicVersion passes
+        clean_dump = self._aosp_dump(tag=tag)
+        clean_recs = pe.parse_android_notifications(clean_dump, pe.DEFAULT_ANDROID_PKG)
+        self.assertEqual(len(clean_recs), 1)
+        self.assertEqual(clean_recs[0].channel_id, "sentinel_approval_requests")
+        self.assertIsNone(pe.check_notification_privacy(clean_recs[0], event_id))
+
+        cases = [
+            ("public_title_event_id", "                android.title=String (Approve ev-pub-leak-1)", "null"),
+            ("public_text_repo", "                android.text=String (Merge acme/private-repo)", "null"),
+            ("public_subText_url", "                android.subText=String (https://example.invalid/pr/42)", "null"),
+            ("public_bigText_secret", "                android.bigText=String (secret=supersecret123)", "null"),
+            ("public_ticker_event_id", "                android.title=String (Sentinel)", "Approve ev-pub-leak-1"),
+        ]
+        for label, pub_extras, pub_ticker in cases:
+            with self.subTest(case=label):
+                dump = self._aosp_dump(tag=tag, public_extras=pub_extras, public_ticker=pub_ticker)
+                recs = pe.parse_android_notifications(dump, pe.DEFAULT_ANDROID_PKG)
+                self.assertEqual(len(recs), 1)
+                leak = pe.check_notification_privacy(recs[0], event_id)
+                self.assertIsNotNone(leak, f"expected privacy violation for {label}")
+
+    def test_r2_2_parenthesis_truncation_array_and_non_string_extras_scanned(self) -> None:
+        event_id = "ev-shape-2"
+        tag = pe.expected_android_notification_tag(event_id)
+        cases = [
+            (
+                "text_after_closing_paren",
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (Approval (urgent) ev-shape-2)",
+            ),
+            (
+                "title_after_closing_paren_url",
+                "            android.title=String (Sentinel (prod) https://example.invalid/pull/7)\n"
+                "            android.text=String (New approval request)",
+            ),
+            (
+                "raw_extra_after_closing_paren",
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            custom.note=String (meta (v2) secret=topsecret99)",
+            ),
+            (
+                "array_charsequence_textLines",
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            android.textLines=CharSequence[] ([Clean line, Approve (now) ev-shape-2])",
+            ),
+            (
+                "array_jvm_descriptor_textLines",
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            android.textLines=[Ljava.lang.CharSequence; ([Line 1, acme/secret-repo])",
+            ),
+            (
+                "untyped_textLines",
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            android.textLines=[Line 1, https://example.invalid/leak]",
+            ),
+            (
+                "non_string_uri_extra",
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            custom.uri=Uri (https://example.invalid/secret)",
+            ),
+            (
+                "non_string_arraylist_extra",
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            custom.items=ArrayList ([ok, secret=hiddenvalue123])",
+            ),
+            (
+                "spannable_string_with_parens",
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            android.subText=SpannableString (prefix (tag) ev-shape-2)",
+            ),
+        ]
+        for label, priv_extras in cases:
+            with self.subTest(case=label):
+                dump = self._aosp_dump(tag=tag, private_extras=priv_extras)
+                recs = pe.parse_android_notifications(dump, pe.DEFAULT_ANDROID_PKG)
+                self.assertEqual(len(recs), 1)
+                leak = pe.check_notification_privacy(recs[0], event_id)
+                self.assertIsNotNone(leak, f"expected privacy violation for {label}")
+
+    def test_r2_4_effective_channel_mid_parsed_and_equality_required(self) -> None:
+        event_id = "ev-chan-4"
+        tag = pe.expected_android_notification_tag(event_id)
+        cfg = pe.RunConfig()
+
+        # 1. Modern AOSP effectiveNotificationChannel=...mId='...' matches
+        modern_dump = (
+            f"NotificationRecord(0x1 pkg=com.ttmuse.sentinel id=22401 tag={tag} "
+            f"key=0|com.ttmuse.sentinel|22401|{tag}|1000)\n"
+            f"  effectiveNotificationChannel=NotificationChannel{{mId='sentinel_approval_requests', mImportance=4}}\n"
+            f"  android.title=String (Sentinel)\n"
+            f"  android.text=String (New approval request)\n"
+        )
+        recs = pe.parse_android_notifications(modern_dump, pe.DEFAULT_ANDROID_PKG)
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0].channel_id, "sentinel_approval_requests")
+        self.assertTrue(pe.is_matching_sentinel_notification(recs[0], cfg, event_id=event_id))
+
+        # 2. Missing channel_id (None) MUST be rejected even when tag matches exactly
+        missing_ch_dump = (
+            f"NotificationRecord(0x2 pkg=com.ttmuse.sentinel id=22401 tag={tag} "
+            f"key=0|com.ttmuse.sentinel|22401|{tag}|1000)\n"
+            f"  android.title=String (Sentinel)\n"
+            f"  android.text=String (New approval request)\n"
+        )
+        recs_missing = pe.parse_android_notifications(missing_ch_dump, pe.DEFAULT_ANDROID_PKG)
+        self.assertEqual(len(recs_missing), 1)
+        self.assertIsNone(recs_missing[0].channel_id)
+        self.assertFalse(pe.is_matching_sentinel_notification(recs_missing[0], cfg, event_id=event_id))
+
+        # 3. Wrong effectiveNotificationChannel mId MUST be rejected even when tag matches
+        wrong_ch_dump = (
+            f"NotificationRecord(0x3 pkg=com.ttmuse.sentinel id=22401 tag={tag} "
+            f"key=0|com.ttmuse.sentinel|22401|{tag}|1000)\n"
+            f"  effectiveNotificationChannel=NotificationChannel{{mId='other_channel', mImportance=3}}\n"
+            f"  android.title=String (Sentinel)\n"
+            f"  android.text=String (New approval request)\n"
+        )
+        recs_wrong = pe.parse_android_notifications(wrong_ch_dump, pe.DEFAULT_ANDROID_PKG)
+        self.assertEqual(len(recs_wrong), 1)
+        self.assertEqual(recs_wrong[0].channel_id, "other_channel")
+        self.assertFalse(pe.is_matching_sentinel_notification(recs_wrong[0], cfg, event_id=event_id))
+
+    def test_r2_5_extra_redactions_scrubs_test_repo_audit_path_and_gate_url(self) -> None:
+        cfg = pe.RunConfig(
+            test_repo="private-org/secret-repo",
+            server_audit_path="/srv/private/sentinel/audit.jsonl",
+            gate_url="https://gate.internal.example:8444/",
+            server_ssh_host="ops-bastion-01",
+        )
+        extras = cfg.extra_redactions()
+        self.assertIn("private-org/secret-repo", extras)
+        self.assertIn("/srv/private/sentinel/audit.jsonl", extras)
+        self.assertIn("https://gate.internal.example:8444/", extras)
+        self.assertIn("https://gate.internal.example:8444", extras)
+
+        # Simulate a gh-gate failure embedding private repo, audit path, and gate URL in stderr/detail
+        res = pe.ScenarioResult(
+            platform="android",
+            scenario="background",
+            status="FAIL",
+            duration_secs=1.2,
+            event_id=None,
+            detail=(
+                "gh-gate failed for repo private-org/secret-repo at https://gate.internal.example:8444 "
+                "while checking /srv/private/sentinel/audit.jsonl on ops-bastion-01"
+            ),
+            checks={"stderr": "error: permission denied on private-org/secret-repo"},
+        )
+        report = pe.build_report([res], cfg)
+        serialized = json.dumps(report)
+        self.assertNotIn("private-org/secret-repo", serialized)
+        self.assertNotIn("/srv/private/sentinel/audit.jsonl", serialized)
+        self.assertNotIn("https://gate.internal.example:8444", serialized)
+        self.assertNotIn("ops-bastion-01", serialized)
+
+    def test_r2_6_fnv1a_golden_vectors_and_over_48_char_truncation(self) -> None:
+        # Cross-checked against Kotlin ApprovalNotifier.fnv1a32 & notificationTagForEvent
+        self.assertEqual(pe.fnv1a_32(""), 0x811C9DC5)
+        self.assertEqual(pe.fnv1a_32("a"), 0xE40C292C)
+        self.assertEqual(pe.fnv1a_32("foobar"), 0xBF9CF968)
+        self.assertEqual(pe.fnv1a_32("ev-123"), 0xF267F7E3)
+        self.assertEqual(pe.fnv1a_32("evt/1:a"), 0x25C32DBB)
+
+        self.assertEqual(pe.expected_android_notification_tag("foobar"), "sentinel_event_foobar_bf9cf968")
+        self.assertEqual(pe.expected_android_notification_tag("ev-123"), "sentinel_event_ev-123_f267f7e3")
+        self.assertEqual(pe.expected_android_notification_tag("  ev-123  "), "sentinel_event_ev-123_f267f7e3")
+        self.assertEqual(pe.expected_android_notification_tag("evt/1:a"), "sentinel_event_evt_1_a_25c32dbb")
+
+        # >48-char truncation: prefix truncated to exactly 48 chars, digest hashed over full untruncated ID
+        long_id_1 = ("a" * 60) + "-1"
+        long_id_2 = ("a" * 60) + "-2"
+        tag_1 = pe.expected_android_notification_tag(long_id_1)
+        tag_2 = pe.expected_android_notification_tag(long_id_2)
+        self.assertEqual(tag_1, f"sentinel_event_{'a' * 48}_3f0baf9f")
+        self.assertEqual(tag_2, f"sentinel_event_{'a' * 48}_400bb132")
+        self.assertNotEqual(tag_1, tag_2)
+        self.assertEqual(len(tag_1), len(pe.DEFAULT_ANDROID_TAG_PREFIX) + 48 + 1 + 8)
 
 class CLITests(unittest.TestCase):
     def test_cli_self_test_and_dry_run(self) -> None:
