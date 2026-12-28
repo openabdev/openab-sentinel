@@ -1145,26 +1145,26 @@ async fn ws_forwards_all_non_pending_status_transitions_without_cursor_regressio
     assert_eq!(evt_next.cursor, p_next.event.cursor);
     assert_eq!(evt_next.status, EventStatus::Pending);
 
-    // 5. Reconnect with ?since=C3 only replays C4 (does not resurrect C1/C2/C3).
+    // 5. Reconnect with ?since=C3 replays the expiry transition for p_exp AND evt_next (no silent drop).
     let replay_url = format!(
         "ws://{addr}/api/v1/events/stream?since={}",
         p_exp.event.cursor
     );
     let (mut ws_replay, _) = connect_async(&replay_url).await.expect("ws replay connect");
-    let replay_msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws_replay.next())
-        .await
-        .expect("replay should deliver evt_next")
-        .unwrap()
-        .unwrap();
-    let replay_evt: GateEvent = serde_json::from_str(&replay_msg.into_text().unwrap()).unwrap();
-    assert_eq!(replay_evt.id, "evt_next");
-    assert_eq!(replay_evt.cursor, p_next.event.cursor);
-    assert_eq!(replay_evt.status, EventStatus::Pending);
+    let mut replayed = Vec::new();
+    while let Ok(Some(Ok(msg))) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), ws_replay.next()).await
+    {
+        let evt: GateEvent = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+        replayed.push((evt.id, evt.status));
+    }
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(120), ws_replay.next())
-            .await
-            .is_err(),
-        "replay must not send extra frames or resurrect decided cards"
+        replayed.contains(&("evt_exp".to_string(), EventStatus::Expired)),
+        "replay must include terminal expiry transition after since: {replayed:?}"
+    );
+    assert!(
+        replayed.contains(&("evt_next".to_string(), EventStatus::Pending)),
+        "replay must include evt_next: {replayed:?}"
     );
 
     server.abort();
@@ -1266,14 +1266,16 @@ async fn ws_since_cursor_skips_terminal_transition_for_unseen_pending() {
     let (mut ws_ap, _) = connect_async(&url_ap).await.expect("ws connect");
 
     assert!(store.resolve_autopilot_event("evt_unseen_ap", "已由 autopilot 放行"));
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(150), ws_ap.next())
-            .await
-            .is_err(),
-        "subscriber that never received Pending for C1 must not receive Approved transition"
-    );
+    let msg_ap = tokio::time::timeout(std::time::Duration::from_secs(2), ws_ap.next())
+        .await
+        .expect("subscriber with ?since=C1 must receive Approved transition (#422)")
+        .unwrap()
+        .unwrap();
+    let evt_ap: GateEvent = serde_json::from_str(&msg_ap.into_text().unwrap()).unwrap();
+    assert_eq!(evt_ap.id, "evt_unseen_ap");
+    assert_eq!(evt_ap.status, EventStatus::Approved);
 
-    // Same negative check for expiry transition on an unseen event C2.
+    // Same positive delivery check for expiry transition on an event created before connect.
     let p_exp = store
         .publish_event_atomic(
             sample_event_input(
@@ -1294,12 +1296,14 @@ async fn ws_since_cursor_skips_terminal_transition_for_unseen_pending() {
         .get_event("evt_unseen_exp", now + Duration::seconds(60))
         .unwrap();
     assert_eq!(expired.status, EventStatus::Expired);
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(150), ws_exp.next())
-            .await
-            .is_err(),
-        "subscriber that never received Pending for C2 must not receive Expired transition"
-    );
+    let msg_exp = tokio::time::timeout(std::time::Duration::from_secs(2), ws_exp.next())
+        .await
+        .expect("subscriber with ?since=C2 must receive Expired transition (#422)")
+        .unwrap()
+        .unwrap();
+    let evt_exp: GateEvent = serde_json::from_str(&msg_exp.into_text().unwrap()).unwrap();
+    assert_eq!(evt_exp.id, "evt_unseen_exp");
+    assert_eq!(evt_exp.status, EventStatus::Expired);
 
     server.abort();
 }
@@ -1412,7 +1416,8 @@ async fn snapshot_headers_report_latest_cursor_and_stable_instance_id_when_pendi
         .to_str()
         .unwrap()
         .to_string();
-    assert_eq!(cursor1, e1.cursor.to_string());
+    // Decision transition allocates seq = e1.cursor + 1 in the shared monotonic sync space (#422).
+    assert_eq!(cursor1, (e1.cursor + 1).to_string());
     assert_eq!(inst1, inst0);
     let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
     let arr1: Value = serde_json::from_slice(&body1).unwrap();
@@ -1481,7 +1486,8 @@ async fn snapshot_headers_report_higher_latest_cursor_when_only_older_events_pen
         .unwrap()
         .parse::<u64>()
         .unwrap();
-    assert_eq!(latest, newer.cursor);
+    // Decision transition on `newer` allocates seq = newer.cursor + 1 in the shared sync space (#422).
+    assert_eq!(latest, newer.cursor + 1);
 
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let arr: Value = serde_json::from_slice(&body).unwrap();

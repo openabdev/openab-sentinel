@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
@@ -18,6 +17,7 @@ use tokio::time::Instant;
 use crate::auth::{require_trusted_peer, PeerIdentity};
 use crate::error::GateError;
 use crate::store::GateStore;
+use crate::sync::{ClientSyncMessage, ServerSyncMessage, SnapshotReason, SyncHandshake};
 use crate::types::{
     DisplayLocale, EventStatus, PairingCompleteRequest, PairingOptionsRequest,
     PairingOptionsResponse, PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest,
@@ -46,6 +46,15 @@ pub const HEADER_LATEST_CURSOR: &str = "x-sentinel-latest-cursor";
 
 /// HTTP response header carrying the ephemeral `GateStore` boot identifier on `GET /api/v1/events`.
 pub const HEADER_INSTANCE_ID: &str = "x-sentinel-instance-id";
+
+/// HTTP response header carrying the persistent SQLite sync `stream_epoch` (`#422`).
+pub const HEADER_SYNC_EPOCH: &str = "x-sentinel-sync-epoch";
+
+/// HTTP response header carrying the monotonic global `seq` at response time (`#422`).
+pub const HEADER_SYNC_SEQ: &str = "x-sentinel-sync-seq";
+
+/// HTTP response header carrying the minimum `seq` retained for replay (`#422`).
+pub const HEADER_OLDEST_RETAINED_SEQ: &str = "x-sentinel-oldest-retained-seq";
 
 const PLACEHOLDER_SPA_HTML: &str = r#"<!doctype html>
 <html lang="en">
@@ -475,6 +484,7 @@ async fn list_events(
     let locale = resolve_display_locale(&store, &device_id, query.locale.as_deref());
     let (events, latest_cursor) =
         store.list_events_with_latest_cursor(query.since, query.status, now);
+    let sync_meta = store.sync_meta();
     let events: Vec<_> = events
         .into_iter()
         .map(|ev| store.localize_event(ev, locale))
@@ -485,6 +495,15 @@ async fn list_events(
     }
     if let Ok(val) = store.instance_id().parse() {
         resp.headers_mut().insert(HEADER_INSTANCE_ID, val);
+    }
+    if let Ok(val) = sync_meta.epoch.parse() {
+        resp.headers_mut().insert(HEADER_SYNC_EPOCH, val);
+    }
+    if let Ok(val) = sync_meta.latest_seq.to_string().parse() {
+        resp.headers_mut().insert(HEADER_SYNC_SEQ, val);
+    }
+    if let Ok(val) = sync_meta.oldest_retained_seq.to_string().parse() {
+        resp.headers_mut().insert(HEADER_OLDEST_RETAINED_SEQ, val);
     }
     Ok(resp)
 }
@@ -520,6 +539,7 @@ async fn get_event(
 struct StreamQuery {
     since: Option<u64>,
     locale: Option<String>,
+    protocol: Option<String>,
 }
 
 async fn events_stream(
@@ -541,19 +561,42 @@ async fn events_stream(
     )?;
     let since = query.since;
     let locale = resolve_display_locale(&store, &device_id, query.locale.as_deref());
-    Ok(ws
-        .on_upgrade(move |socket| handle_ws(socket, store, device_id, session_hash, since, locale)))
+    let use_sync_protocol = matches!(query.protocol.as_deref(), Some("sync") | Some("v2"));
+    Ok(ws.on_upgrade(move |socket| async move {
+        if use_sync_protocol {
+            handle_ws_sync(socket, store, device_id, session_hash, locale).await;
+        } else {
+            handle_ws(socket, store, device_id, session_hash, since, locale).await;
+        }
+    }))
 }
 
-async fn handle_ws(
+async fn send_sync_msg(
+    socket: &mut WebSocket,
+    store: &GateStore,
+    locale: DisplayLocale,
+    msg: ServerSyncMessage<crate::types::GateEvent>,
+) -> bool {
+    let localized = store.localize_sync_message(msg, locale);
+    match serde_json::to_string(&localized) {
+        Ok(json) => socket.send(Message::Text(json.into())).await.is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Sync protocol v1 WebSocket handler (`#422`).
+///
+/// Waits for `ClientSyncMessage::Hello { epoch, last_seen_seq }`, performs an atomic
+/// `snapshot(N) + subscribe(N+1)` (or contiguous `replay + subscribe`) handshake against
+/// SQLite, and forwards every subsequent committed envelope in strict `seq` order.
+/// Device `last_acked_seq` is recorded solely for retention floor protection and observability.
+async fn handle_ws_sync(
     mut socket: WebSocket,
     store: GateStore,
     device_id: String,
     session_hash: Option<String>,
-    since: Option<u64>,
     locale: DisplayLocale,
 ) {
-    // Register per-device presence and receive immediate revocation signal.
     let Ok(presence) = store.ws_connected_device(&device_id) else {
         let _ = socket
             .send(Message::Close(Some(CloseFrame {
@@ -565,42 +608,101 @@ async fn handle_ws(
     };
     let mut revoke_rx = presence.revoke_receiver();
 
-    // Atomic subscribe + catch-up snapshot under the same store lock.
-    let (mut rx, backlog, _snapshot_max) =
-        store.subscribe_and_snapshot(since, None, OffsetDateTime::now_utc());
-    #[derive(PartialEq, Eq)]
-    struct SentDisplayMeta {
-        title: String,
-        visibility: Option<String>,
-        github_login: Option<String>,
-        autopilot_deadline_at: Option<String>,
+    // Flush any newly expired pending events before reading the handshake snapshot.
+    let _ = store.sweep_expired_payloads_at(OffsetDateTime::now_utc());
+
+    // Wait for the client's authoritative `Hello { epoch, last_seen_seq }`.
+    let (client_epoch, last_seen_seq) = loop {
+        match tokio::time::timeout(WS_IDLE_TIMEOUT, socket.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                match serde_json::from_str::<ClientSyncMessage>(&text) {
+                    Ok(ClientSyncMessage::Hello {
+                        epoch,
+                        last_seen_seq,
+                    }) => break (epoch, last_seen_seq),
+                    Ok(ClientSyncMessage::Ack { seq }) => {
+                        store.record_device_ack(&device_id, seq, OffsetDateTime::now_utc());
+                    }
+                    Err(_) => {
+                        let _ = socket
+                            .send(Message::Close(Some(CloseFrame {
+                                code: close_code::UNSUPPORTED,
+                                reason: "expected_hello".into(),
+                            })))
+                            .await;
+                        return;
+                    }
+                }
+            }
+            Ok(Some(Ok(Message::Ping(payload)))) => {
+                if socket.send(Message::Pong(payload)).await.is_err() {
+                    return;
+                }
+            }
+            Ok(Some(Ok(Message::Pong(_)))) => continue,
+            _ => return,
+        }
+    };
+
+    // Record `last_seen_seq` for retention floor / observability only — never gates delivery.
+    if last_seen_seq > 0 {
+        store.record_device_ack(&device_id, last_seen_seq, OffsetDateTime::now_utc());
     }
 
-    let mut last_sent_cursor = since.unwrap_or(0);
-    let mut sent_display_meta: HashMap<u64, SentDisplayMeta> = HashMap::new();
+    let Ok(handshake) = store.sync_handshake(client_epoch.as_deref(), last_seen_seq) else {
+        let _ = socket
+            .send(Message::Close(Some(CloseFrame {
+                code: close_code::ERROR,
+                reason: "sync_handshake_failed".into(),
+            })))
+            .await;
+        return;
+    };
 
-    for event in backlog {
-        let localized = store.localize_event(event, locale);
-        if let Ok(json) = serde_json::to_string(&localized) {
-            if socket.send(Message::Text(json.into())).await.is_err() {
+    let (mut rx, mut current_epoch, mut watermark) = match handshake {
+        SyncHandshake::Snapshot { snapshot, rx } => {
+            let epoch = snapshot.epoch.clone();
+            let seq = snapshot.snapshot_seq;
+            if !send_sync_msg(
+                &mut socket,
+                &store,
+                locale,
+                ServerSyncMessage::Snapshot(snapshot),
+            )
+            .await
+            {
                 return;
             }
-            if localized.cursor > last_sent_cursor {
-                last_sent_cursor = localized.cursor;
-            }
-            if localized.status == EventStatus::Pending {
-                sent_display_meta.insert(
-                    localized.cursor,
-                    SentDisplayMeta {
-                        title: localized.title.clone(),
-                        visibility: localized.visibility.clone(),
-                        github_login: localized.github_login.clone(),
-                        autopilot_deadline_at: localized.autopilot_deadline_at.clone(),
-                    },
-                );
-            }
+            (rx, epoch, seq)
         }
-    }
+        SyncHandshake::Replay {
+            epoch,
+            events,
+            latest_seq,
+            rx,
+        } => {
+            for env in events {
+                if !send_sync_msg(&mut socket, &store, locale, ServerSyncMessage::Event(env)).await
+                {
+                    return;
+                }
+            }
+            if !send_sync_msg(
+                &mut socket,
+                &store,
+                locale,
+                ServerSyncMessage::ReplayComplete {
+                    epoch: epoch.clone(),
+                    latest_seq,
+                },
+            )
+            .await
+            {
+                return;
+            }
+            (rx, epoch, latest_seq)
+        }
+    };
 
     let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
     ping_interval.tick().await;
@@ -655,7 +757,7 @@ async fn handle_ws(
             }
             recv = rx.recv() => {
                 match recv {
-                    Ok(event) => {
+                    Ok(env) => {
                         if !store.is_device_active(&device_id) {
                             let _ = socket
                                 .send(Message::Close(Some(CloseFrame {
@@ -676,49 +778,321 @@ async fn handle_ws(
                                 break;
                             }
                         }
-                        let was_sent_pending = sent_display_meta.contains_key(&event.cursor);
-                        if event.status != EventStatus::Pending {
-                            sent_display_meta.remove(&event.cursor);
-                        }
-                        let meta = SentDisplayMeta {
-                            title: event.title.clone(),
-                            visibility: event.visibility.clone(),
-                            github_login: event.github_login.clone(),
-                            autopilot_deadline_at: event.autopilot_deadline_at.clone(),
-                        };
-                        let is_display_update = event.cursor <= last_sent_cursor
-                            && event.status == EventStatus::Pending
-                            && sent_display_meta
-                                .get(&event.cursor)
-                                .is_some_and(|prev| prev != &meta);
-                        let is_status_transition = event.cursor <= last_sent_cursor
-                            && event.status != EventStatus::Pending
-                            && was_sent_pending;
-                        if event.cursor <= last_sent_cursor
-                            && !is_display_update
-                            && !is_status_transition
-                        {
+                        if env.epoch != current_epoch {
+                            if let Ok((snapshot, new_rx)) = store
+                                .sync_log()
+                                .snapshot_and_subscribe(SnapshotReason::EpochMismatch)
+                            {
+                                current_epoch = snapshot.epoch.clone();
+                                watermark = snapshot.snapshot_seq;
+                                rx = new_rx;
+                                if !send_sync_msg(
+                                    &mut socket,
+                                    &store,
+                                    locale,
+                                    ServerSyncMessage::Snapshot(snapshot),
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                            }
                             continue;
                         }
-                        let localized = store.localize_event(event, locale);
+                        if env.seq <= watermark {
+                            continue;
+                        }
+                        // Explicit gap detection — never silently skip a missing seq.
+                        if env.seq > watermark.saturating_add(1) {
+                            let _ = send_sync_msg(
+                                &mut socket,
+                                &store,
+                                locale,
+                                ServerSyncMessage::Gap {
+                                    epoch: current_epoch.clone(),
+                                    expected_seq: watermark.saturating_add(1),
+                                    received_seq: env.seq,
+                                },
+                            )
+                            .await;
+                            if let Ok((snapshot, new_rx)) = store
+                                .sync_log()
+                                .snapshot_and_subscribe(SnapshotReason::GapTooLarge)
+                            {
+                                current_epoch = snapshot.epoch.clone();
+                                watermark = snapshot.snapshot_seq;
+                                rx = new_rx;
+                                if !send_sync_msg(
+                                    &mut socket,
+                                    &store,
+                                    locale,
+                                    ServerSyncMessage::Snapshot(snapshot),
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        let seq = env.seq;
+                        if !send_sync_msg(&mut socket, &store, locale, ServerSyncMessage::Event(env)).await {
+                            break;
+                        }
+                        watermark = seq;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if let Ok((snapshot, new_rx)) = store
+                            .sync_log()
+                            .snapshot_and_subscribe(SnapshotReason::Lagged)
+                        {
+                            current_epoch = snapshot.epoch.clone();
+                            watermark = snapshot.snapshot_seq;
+                            rx = new_rx;
+                            if !send_sync_msg(
+                                &mut socket,
+                                &store,
+                                locale,
+                                ServerSyncMessage::Snapshot(snapshot),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.next() => {
+                match incoming {
+                    Some(Ok(Message::Ping(payload))) => {
+                        last_seen = Instant::now();
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        last_seen = Instant::now();
+                        if let Ok(ClientSyncMessage::Ack { seq }) = serde_json::from_str::<ClientSyncMessage>(&text) {
+                            store.record_device_ack(&device_id, seq, OffsetDateTime::now_utc());
+                        } else if let Ok(ClientSyncMessage::Hello { epoch, last_seen_seq }) = serde_json::from_str::<ClientSyncMessage>(&text) {
+                            if last_seen_seq > 0 {
+                                store.record_device_ack(&device_id, last_seen_seq, OffsetDateTime::now_utc());
+                            }
+                            if let Ok(hs) = store.sync_handshake(epoch.as_deref(), last_seen_seq) {
+                                match hs {
+                                    SyncHandshake::Snapshot { snapshot, rx: new_rx } => {
+                                        current_epoch = snapshot.epoch.clone();
+                                        watermark = snapshot.snapshot_seq;
+                                        rx = new_rx;
+                                        if !send_sync_msg(&mut socket, &store, locale, ServerSyncMessage::Snapshot(snapshot)).await {
+                                            break;
+                                        }
+                                    }
+                                    SyncHandshake::Replay { epoch: ep, events, latest_seq, rx: new_rx } => {
+                                        current_epoch = ep.clone();
+                                        watermark = latest_seq;
+                                        rx = new_rx;
+                                        for env in events {
+                                            if !send_sync_msg(&mut socket, &store, locale, ServerSyncMessage::Event(env)).await {
+                                                break;
+                                            }
+                                        }
+                                        if !send_sync_msg(&mut socket, &store, locale, ServerSyncMessage::ReplayComplete { epoch: ep, latest_seq }).await {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {
+                        last_seen = Instant::now();
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                }
+            }
+        }
+    }
+}
+
+/// Legacy WebSocket handler emitting raw `GateEvent` JSON frames.
+///
+/// No longer uses `sent_display_meta` to suppress transitions (`#422`): every committed
+/// event/update/transition with `seq > last_sent_seq` is pushed from the SQLite sync log.
+async fn handle_ws(
+    mut socket: WebSocket,
+    store: GateStore,
+    device_id: String,
+    session_hash: Option<String>,
+    since: Option<u64>,
+    locale: DisplayLocale,
+) {
+    // Register per-device presence and receive immediate revocation signal.
+    let Ok(presence) = store.ws_connected_device(&device_id) else {
+        let _ = socket
+            .send(Message::Close(Some(CloseFrame {
+                code: close_code::POLICY,
+                reason: "device_revoked".into(),
+            })))
+            .await;
+        return;
+    };
+    let mut revoke_rx = presence.revoke_receiver();
+
+    // Flush any newly expired pending events before taking the atomic snapshot.
+    let _ = store.sweep_expired_payloads_at(OffsetDateTime::now_utc());
+
+    let after_seq = since.unwrap_or(0);
+    let current_epoch = store.sync_epoch();
+    let Ok(handshake) = store.sync_handshake(Some(&current_epoch), after_seq) else {
+        let _ = socket
+            .send(Message::Close(Some(CloseFrame {
+                code: close_code::ERROR,
+                reason: "sync_handshake_failed".into(),
+            })))
+            .await;
+        return;
+    };
+
+    let (mut rx, mut last_sent_seq) = match handshake {
+        SyncHandshake::Replay {
+            events,
+            latest_seq,
+            rx,
+            ..
+        } => {
+            for env in events {
+                let localized = store.localize_event(env.payload, locale);
+                if let Ok(json) = serde_json::to_string(&localized) {
+                    if socket.send(Message::Text(json.into())).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            (rx, latest_seq)
+        }
+        SyncHandshake::Snapshot { snapshot, rx } => {
+            for event in snapshot.pending {
+                let localized = store.localize_event(event, locale);
+                if let Ok(json) = serde_json::to_string(&localized) {
+                    if socket.send(Message::Text(json.into())).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            (rx, snapshot.snapshot_seq)
+        }
+    };
+
+    let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
+    ping_interval.tick().await;
+    let mut last_seen = Instant::now();
+
+    loop {
+        tokio::select! {
+            _ = revoke_rx.changed() => {
+                if *revoke_rx.borrow() {
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: close_code::POLICY,
+                            reason: "device_revoked".into(),
+                        })))
+                        .await;
+                    break;
+                }
+            }
+            _ = ping_interval.tick() => {
+                if !store.is_device_active(&device_id) {
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: close_code::POLICY,
+                            reason: "device_revoked".into(),
+                        })))
+                        .await;
+                    break;
+                }
+                if let Some(ref hash) = session_hash {
+                    if !store.is_session_valid(hash, &device_id, OffsetDateTime::now_utc()) {
+                        let _ = socket
+                            .send(Message::Close(Some(CloseFrame {
+                                code: close_code::POLICY,
+                                reason: "session_expired".into(),
+                            })))
+                            .await;
+                        break;
+                    }
+                }
+                if last_seen.elapsed() >= WS_IDLE_TIMEOUT {
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: close_code::NORMAL,
+                            reason: "idle_timeout".into(),
+                        })))
+                        .await;
+                    break;
+                }
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            recv = rx.recv() => {
+                match recv {
+                    Ok(env) => {
+                        if !store.is_device_active(&device_id) {
+                            let _ = socket
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: close_code::POLICY,
+                                    reason: "device_revoked".into(),
+                                })))
+                                .await;
+                            break;
+                        }
+                        if let Some(ref hash) = session_hash {
+                            if !store.is_session_valid(hash, &device_id, OffsetDateTime::now_utc()) {
+                                let _ = socket
+                                    .send(Message::Close(Some(CloseFrame {
+                                        code: close_code::POLICY,
+                                        reason: "session_expired".into(),
+                                    })))
+                                    .await;
+                                break;
+                            }
+                        }
+                        if env.seq <= last_sent_seq {
+                            continue;
+                        }
+                        if env.seq > last_sent_seq.saturating_add(1) {
+                            let resync = json!({
+                                "type": "resync",
+                                "last_cursor": last_sent_seq,
+                                "expected_seq": last_sent_seq.saturating_add(1),
+                                "received_seq": env.seq,
+                            });
+                            let _ = socket.send(Message::Text(resync.to_string().into())).await;
+                            let _ = socket
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: close_code::AGAIN,
+                                    reason: "gap_resync".into(),
+                                })))
+                                .await;
+                            break;
+                        }
+                        let localized = store.localize_event(env.payload, locale);
                         if let Ok(json) = serde_json::to_string(&localized) {
                             if socket.send(Message::Text(json.into())).await.is_err() {
                                 break;
                             }
-                            if localized.cursor > last_sent_cursor {
-                                last_sent_cursor = localized.cursor;
-                            }
-                            if localized.status == EventStatus::Pending {
-                                sent_display_meta.insert(localized.cursor, meta);
-                            } else {
-                                sent_display_meta.remove(&localized.cursor);
-                            }
+                            last_sent_seq = env.seq;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         let resync = json!({
                             "type": "resync",
-                            "last_cursor": last_sent_cursor,
+                            "last_cursor": last_sent_seq,
                             "skipped": skipped,
                         });
                         let _ = socket.send(Message::Text(resync.to_string().into())).await;

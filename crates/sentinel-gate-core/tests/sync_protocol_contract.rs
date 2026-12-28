@@ -1,0 +1,789 @@
+//! Contract and concurrency tests for the `#422` Multi-Device State Sync Protocol (PR-A Server Core).
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::Extension;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use futures_util::{SinkExt, StreamExt};
+use ring::rand::SystemRandom;
+use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+use sentinel_gate_core::{
+    build_router, canonical_decision_preimage, canonical_pairing_preimage, format_rfc3339,
+    ClientSyncMessage, DecisionKind, EventStatus, GateConfig, GateEvent, GateStore,
+    PairingCompleteRequest, PeerIdentity, PublishEventInput, RiskLevel, ScanSummary,
+    ServerSyncMessage, SignedDecisionRequest, SnapshotReason, SyncConfig, SyncError, SyncEventKind,
+    SyncHandshake, SyncLog, HEADER_OLDEST_RETAINED_SEQ, HEADER_SYNC_EPOCH, HEADER_SYNC_SEQ,
+};
+use time::{Duration, OffsetDateTime};
+use tokio::net::TcpListener;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tower::ServiceExt;
+
+const RP_ID: &str = "sentinel.example.ts.net";
+const ALICE: &str = "alice@example.ts.net";
+
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "sentinel-sync-422-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct TestKey {
+    pair: EcdsaKeyPair,
+    pub_x963_b64: String,
+    rng: SystemRandom,
+}
+
+impl TestKey {
+    fn generate() -> Self {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let pub_x963_b64 = B64.encode(pair.public_key().as_ref());
+        Self {
+            pair,
+            pub_x963_b64,
+            rng,
+        }
+    }
+
+    fn sign_b64(&self, preimage: &[u8]) -> String {
+        B64.encode(self.pair.sign(&self.rng, preimage).unwrap().as_ref())
+    }
+}
+
+fn make_store() -> GateStore {
+    GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"))
+}
+
+fn enroll_device(store: &GateStore, device_id: &str, key: &TestKey) {
+    let now = OffsetDateTime::now_utc();
+    let opts = store.issue_pairing_challenge(ALICE, now).unwrap();
+    let preimage =
+        canonical_pairing_preimage(RP_ID, ALICE, device_id, "key-1", &opts.challenge).unwrap();
+    store
+        .enroll_device(
+            &PairingCompleteRequest {
+                device_id: device_id.to_string(),
+                key_id: "key-1".to_string(),
+                public_key_x963_b64: key.pub_x963_b64.clone(),
+                challenge: opts.challenge,
+                challenge_signature_der_b64: key.sign_b64(preimage.as_bytes()),
+                passkey_credential_id: None,
+                apns_token: None,
+                apns_environment: None,
+                fcm_token: None,
+                locale: None,
+                simulated: false,
+            },
+            ALICE,
+            now,
+        )
+        .unwrap();
+}
+
+fn sample_event(id: &str, expiry: OffsetDateTime) -> PublishEventInput {
+    PublishEventInput {
+        id: id.to_string(),
+        caller: "agent-a".to_string(),
+        target: "github.com".to_string(),
+        action: "create_issue".to_string(),
+        title: format!("Issue {id}"),
+        payload_ref: format!("ref:{id}"),
+        reason: "testing sync protocol".to_string(),
+        risk: RiskLevel::Orange,
+        scan: ScanSummary::default(),
+        expiry: format_rfc3339(expiry),
+        visibility: None,
+        raw_action: None,
+        github_login: None,
+        payload: None,
+        action_en: None,
+        autopilot_deadline_at: None,
+    }
+}
+
+fn make_decision(
+    device_id: &str,
+    key: &TestKey,
+    event_id: &str,
+    decision_id: &str,
+    decision: DecisionKind,
+    now: OffsetDateTime,
+) -> SignedDecisionRequest {
+    let signed_at = format_rfc3339(now);
+    let preimage = canonical_decision_preimage(
+        RP_ID,
+        device_id,
+        "key-1",
+        decision_id,
+        event_id,
+        decision,
+        &signed_at,
+    )
+    .unwrap();
+    SignedDecisionRequest {
+        rp_id: RP_ID.to_string(),
+        device_id: device_id.to_string(),
+        key_id: "key-1".to_string(),
+        decision_id: decision_id.to_string(),
+        event_id: event_id.to_string(),
+        decision,
+        signed_at,
+        signature_der_b64: key.sign_b64(preimage.as_bytes()),
+        owner_presence_verified: true,
+        simulated: false,
+    }
+}
+
+/// Helper: apply a `SyncEventEnvelope` or `SyncSnapshot` idempotently into a client-side projection.
+fn apply_envelope(state: &mut BTreeMap<String, GateEvent>, ev: &GateEvent) {
+    if ev.status == EventStatus::Pending {
+        state.insert(ev.id.clone(), ev.clone());
+    } else {
+        state.remove(&ev.id);
+    }
+}
+
+#[test]
+fn sqlite_allocate_on_commit_is_strictly_monotonic_with_no_gaps_on_rollback() {
+    let log: SyncLog<serde_json::Value> = SyncLog::in_memory(SyncConfig::default()).unwrap();
+    let now = OffsetDateTime::now_utc();
+
+    let e1 = log
+        .append(
+            "ev-1",
+            SyncEventKind::Created,
+            "pending",
+            false,
+            &serde_json::json!({"id": "ev-1"}),
+            now,
+        )
+        .unwrap();
+    assert_eq!(e1.seq, 1);
+
+    // Rolled-back write must NOT consume seq 2.
+    let err = log.append_with_check(
+        "ev-rolled-back",
+        SyncEventKind::Created,
+        "pending",
+        false,
+        &serde_json::json!({"id": "ev-rolled-back"}),
+        now,
+        || Err(SyncError::CorruptData("simulated rollback".into())),
+    );
+    assert!(err.is_err());
+
+    let e2 = log
+        .append(
+            "ev-2",
+            SyncEventKind::Created,
+            "pending",
+            false,
+            &serde_json::json!({"id": "ev-2"}),
+            now,
+        )
+        .unwrap();
+    assert_eq!(e2.seq, 2, "rolled-back write must not leave a seq gap");
+
+    let replayed = log.replay_since(0).unwrap();
+    let seqs: Vec<u64> = replayed.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, vec![1, 2]);
+    assert_eq!(replayed[0].event_id, "ev-1");
+    assert_eq!(replayed[1].event_id, "ev-2");
+}
+
+#[test]
+fn sqlite_stream_epoch_and_seq_persist_across_reopen() {
+    let dir = TempDir::new("reopen");
+    let db_path = dir.path.join("sync.sqlite");
+    let now = OffsetDateTime::now_utc();
+
+    let epoch_before;
+    {
+        let log: SyncLog<serde_json::Value> =
+            SyncLog::open(&db_path, SyncConfig::default()).unwrap();
+        let e1 = log
+            .append(
+                "ev-1",
+                SyncEventKind::Created,
+                "pending",
+                false,
+                &serde_json::json!({"id": "ev-1"}),
+                now,
+            )
+            .unwrap();
+        let e2 = log
+            .append(
+                "ev-2",
+                SyncEventKind::Transition,
+                "approved",
+                true,
+                &serde_json::json!({"id": "ev-2"}),
+                now,
+            )
+            .unwrap();
+        assert_eq!(e1.seq, 1);
+        assert_eq!(e2.seq, 2);
+        epoch_before = log.meta().unwrap().epoch;
+    }
+
+    // Reopen the exact same SQLite file: epoch MUST match and seq MUST continue at 3.
+    let reopened: SyncLog<serde_json::Value> =
+        SyncLog::open(&db_path, SyncConfig::default()).unwrap();
+    let meta = reopened.meta().unwrap();
+    assert_eq!(
+        meta.epoch, epoch_before,
+        "stream_epoch must survive restart"
+    );
+    assert_eq!(meta.latest_seq, 2);
+
+    let e3 = reopened
+        .append(
+            "ev-3",
+            SyncEventKind::Created,
+            "pending",
+            false,
+            &serde_json::json!({"id": "ev-3"}),
+            now,
+        )
+        .unwrap();
+    assert_eq!(e3.seq, 3);
+    assert_eq!(e3.epoch, epoch_before);
+}
+
+#[test]
+fn epoch_change_and_future_last_seen_seq_force_snapshot() {
+    let log: SyncLog<serde_json::Value> = SyncLog::in_memory(SyncConfig::default()).unwrap();
+    let now = OffsetDateTime::now_utc();
+    let _ = log
+        .append(
+            "ev-1",
+            SyncEventKind::Created,
+            "pending",
+            false,
+            &serde_json::json!({"id": "ev-1", "status": "pending"}),
+            now,
+        )
+        .unwrap();
+
+    // Missing epoch with non-zero seq -> Snapshot (EpochMismatch).
+    match log.handshake(None, 1).unwrap() {
+        SyncHandshake::Snapshot { snapshot, .. } => {
+            assert_eq!(snapshot.reason, SnapshotReason::EpochMismatch);
+            assert_eq!(snapshot.snapshot_seq, 1);
+            assert_eq!(snapshot.pending.len(), 1);
+        }
+        SyncHandshake::Replay { .. } => panic!("expected snapshot when epoch is missing"),
+    }
+
+    // Wrong epoch -> Snapshot (EpochMismatch).
+    match log.handshake(Some("stale-epoch-id"), 1).unwrap() {
+        SyncHandshake::Snapshot { snapshot, .. } => {
+            assert_eq!(snapshot.reason, SnapshotReason::EpochMismatch);
+            assert_eq!(snapshot.pending.len(), 1);
+        }
+        SyncHandshake::Replay { .. } => panic!("expected snapshot on epoch mismatch"),
+    }
+
+    // Rotating epoch forces snapshot even with previously valid epoch.
+    let old_epoch = log.meta().unwrap().epoch;
+    let new_epoch = log.rotate_epoch().unwrap();
+    assert_ne!(old_epoch, new_epoch);
+    match log.handshake(Some(&old_epoch), 1).unwrap() {
+        SyncHandshake::Snapshot { snapshot, .. } => {
+            assert_eq!(snapshot.epoch, new_epoch);
+            assert_eq!(snapshot.reason, SnapshotReason::EpochMismatch);
+        }
+        SyncHandshake::Replay { .. } => panic!("expected snapshot after epoch rotation"),
+    }
+
+    // Client claiming last_seen_seq > committed seq -> Snapshot.
+    match log.handshake(Some(&new_epoch), 999).unwrap() {
+        SyncHandshake::Snapshot { snapshot, .. } => {
+            assert_eq!(snapshot.reason, SnapshotReason::EpochMismatch);
+            assert_eq!(snapshot.snapshot_seq, 1);
+        }
+        SyncHandshake::Replay { .. } => panic!("expected snapshot when last_seen_seq > latest_seq"),
+    }
+}
+
+#[test]
+fn gap_over_500_triggers_snapshot() {
+    let log: SyncLog<serde_json::Value> = SyncLog::in_memory(SyncConfig::default()).unwrap();
+    let now = OffsetDateTime::now_utc();
+    let epoch = log.meta().unwrap().epoch;
+
+    for i in 1..=502 {
+        let id = format!("ev-{i}");
+        log.append(
+            &id,
+            SyncEventKind::Created,
+            "pending",
+            false,
+            &serde_json::json!({"id": id}),
+            now,
+        )
+        .unwrap();
+    }
+
+    // Gap == 500 (latest=502, last_seen=2) -> Replay allowed.
+    match log.handshake(Some(&epoch), 2).unwrap() {
+        SyncHandshake::Replay {
+            events, latest_seq, ..
+        } => {
+            assert_eq!(latest_seq, 502);
+            assert_eq!(events.len(), 500);
+        }
+        SyncHandshake::Snapshot { .. } => panic!("gap == 500 should replay"),
+    }
+
+    // Gap == 501 (latest=502, last_seen=1) -> Snapshot (GapTooLarge).
+    match log.handshake(Some(&epoch), 1).unwrap() {
+        SyncHandshake::Snapshot { snapshot, .. } => {
+            assert_eq!(snapshot.reason, SnapshotReason::GapTooLarge);
+            assert_eq!(snapshot.snapshot_seq, 502);
+            assert_eq!(snapshot.pending.len(), 502);
+        }
+        SyncHandshake::Replay { .. } => panic!("gap > 500 must trigger snapshot"),
+    }
+}
+
+#[test]
+fn retention_never_evicts_pending_and_respects_active_device_floor_with_stale_ttl() {
+    let config = SyncConfig {
+        snapshot_gap_threshold: 10_000,
+        retention_age_secs: 7 * 24 * 60 * 60,
+        retention_min_events: 2,
+        device_stale_ttl_secs: 14 * 24 * 60 * 60,
+        broadcast_capacity: 64,
+    };
+    let log: SyncLog<serde_json::Value> = SyncLog::in_memory(config).unwrap();
+    let old = OffsetDateTime::now_utc() - Duration::days(30);
+    let now = OffsetDateTime::now_utc();
+
+    // Terminal events 1, 2, 3, 4 (all old).
+    for i in 1..=4 {
+        let id = format!("term-{i}");
+        log.append(
+            &id,
+            SyncEventKind::Transition,
+            "approved",
+            true,
+            &serde_json::json!({"id": id}),
+            old,
+        )
+        .unwrap();
+    }
+
+    // Active device pinned at seq 1 blocks eviction of seq 2..4.
+    log.record_device_ack("dev-active", 1, now).unwrap();
+    let r1 = log.prune_retention(now).unwrap();
+    assert_eq!(
+        r1.events_evicted, 1,
+        "only seq <= active floor (1) may be evicted"
+    );
+    assert_eq!(r1.oldest_retained_seq, 2);
+
+    // Client with last_seen_seq=0 missed seq 1 -> Snapshot (BeforeRetentionFloor).
+    let epoch = log.meta().unwrap().epoch;
+    match log.handshake(Some(&epoch), 0).unwrap() {
+        SyncHandshake::Snapshot { snapshot, .. } => {
+            assert_eq!(snapshot.reason, SnapshotReason::BeforeRetentionFloor);
+            assert_eq!(snapshot.oldest_retained_seq, 2);
+        }
+        SyncHandshake::Replay { .. } => panic!("expected snapshot before retention floor"),
+    }
+
+    // Dead device unseen for 30 days is pruned after 14d TTL so it cannot pin history forever.
+    log.record_device_ack("dev-stale", 2, old).unwrap();
+    let r2 = log.prune_retention(now + Duration::days(15)).unwrap();
+    assert_eq!(r2.stale_devices_removed, 2, "both stale devices cleaned up");
+    assert_eq!(
+        r2.events_evicted, 1,
+        "seq 2 now evictable while keeping min_events=2 (3,4)"
+    );
+    assert_eq!(r2.oldest_retained_seq, 3);
+
+    // Pending event inserted before more terminal events must NEVER be evicted.
+    let pending_env = log
+        .append(
+            "pending-forever",
+            SyncEventKind::Created,
+            "pending",
+            false,
+            &serde_json::json!({"id": "pending-forever"}),
+            old,
+        )
+        .unwrap();
+    for i in 5..=10 {
+        let id = format!("term-{i}");
+        log.append(
+            &id,
+            SyncEventKind::Transition,
+            "denied",
+            true,
+            &serde_json::json!({"id": id}),
+            old,
+        )
+        .unwrap();
+    }
+    let _ = log.prune_retention(now + Duration::days(16)).unwrap();
+    let pending = log.pending_snapshot().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["id"], "pending-forever");
+    let replayed = log.replay_since(pending_env.seq - 1).unwrap();
+    assert!(replayed.iter().any(|e| e.event_id == "pending-forever"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_commits_broadcast_in_strict_ascending_seq_order() {
+    let log: SyncLog<serde_json::Value> = SyncLog::in_memory(SyncConfig {
+        broadcast_capacity: 1024,
+        ..SyncConfig::default()
+    })
+    .unwrap();
+    let rx1 = log.subscribe();
+    let rx2 = log.subscribe();
+
+    let tasks = 16usize;
+    let per_task = 25usize;
+    let total = tasks * per_task;
+
+    let mut handles = Vec::new();
+    for t in 0..tasks {
+        let log_clone = log.clone();
+        handles.push(tokio::spawn(async move {
+            let now = OffsetDateTime::now_utc();
+            for i in 0..per_task {
+                let id = format!("t{t}-e{i}");
+                log_clone
+                    .append(
+                        &id,
+                        SyncEventKind::Created,
+                        "pending",
+                        false,
+                        &serde_json::json!({"id": id}),
+                        now,
+                    )
+                    .unwrap();
+            }
+        }));
+    }
+
+    let collect = |mut rx: tokio::sync::broadcast::Receiver<
+        sentinel_gate_core::SyncEventEnvelope<serde_json::Value>,
+    >| {
+        tokio::spawn(async move {
+            let mut seqs = Vec::with_capacity(total);
+            for _ in 0..total {
+                let env = rx.recv().await.expect("must not lag or close");
+                seqs.push(env.seq);
+            }
+            seqs
+        })
+    };
+
+    let c1 = collect(rx1);
+    let c2 = collect(rx2);
+    for h in handles {
+        h.await.unwrap();
+    }
+    let expected: Vec<u64> = (1..=(total as u64)).collect();
+    assert_eq!(
+        c1.await.unwrap(),
+        expected,
+        "subscriber 1 must see strictly ascending seq"
+    );
+    assert_eq!(
+        c2.await.unwrap(),
+        expected,
+        "subscriber 2 must see strictly ascending seq"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn atomic_handshake_snapshot_plus_live_subscribe_has_no_gaps_or_missed_events() {
+    let log: Arc<SyncLog<serde_json::Value>> = Arc::new(
+        SyncLog::in_memory(SyncConfig {
+            broadcast_capacity: 2048,
+            ..SyncConfig::default()
+        })
+        .unwrap(),
+    );
+    let total_writes = 400usize;
+    let writer_log = Arc::clone(&log);
+    let writer = tokio::spawn(async move {
+        let now = OffsetDateTime::now_utc();
+        for i in 1..=total_writes {
+            let id = format!("ev-{i}");
+            writer_log
+                .append(
+                    &id,
+                    SyncEventKind::Created,
+                    "pending",
+                    false,
+                    &serde_json::json!({"id": id, "n": i}),
+                    now,
+                )
+                .unwrap();
+            if i % 5 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+
+    // Repeatedly handshake while the writer is actively committing.
+    for _ in 0..25 {
+        let hs = log.handshake(None, 0).unwrap();
+        let (mut rx, snapshot_seq, mut seen_ids) = match hs {
+            SyncHandshake::Snapshot { snapshot, rx } => {
+                let ids: std::collections::BTreeSet<String> = snapshot
+                    .pending
+                    .iter()
+                    .map(|v| v["id"].as_str().unwrap().to_string())
+                    .collect();
+                (rx, snapshot.snapshot_seq, ids)
+            }
+            SyncHandshake::Replay { .. } => panic!("None epoch at 0 must snapshot"),
+        };
+
+        let mut expected_next = snapshot_seq + 1;
+        while expected_next <= total_writes as u64 {
+            let env = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("timed out waiting for live envelope")
+                .expect("broadcast must not lag");
+            if env.seq <= snapshot_seq {
+                continue;
+            }
+            assert_eq!(
+                env.seq, expected_next,
+                "atomic snapshot({snapshot_seq})+subscribe must have zero gaps"
+            );
+            seen_ids.insert(env.event_id);
+            expected_next += 1;
+        }
+        assert_eq!(seen_ids.len(), total_writes);
+    }
+
+    writer.await.unwrap();
+}
+
+#[test]
+fn replay_and_snapshot_produce_identical_pending_state() {
+    let store = make_store();
+    let key = TestKey::generate();
+    enroll_device(&store, "dev-1", &key);
+    let now = OffsetDateTime::now_utc();
+    let epoch = store.sync_epoch();
+
+    // Mix of creates, metadata updates, approvals, denials, and expiries.
+    store
+        .publish_event_atomic(sample_event("e1", now + Duration::minutes(10)), now)
+        .unwrap();
+    store
+        .publish_event_atomic(sample_event("e2", now + Duration::minutes(10)), now)
+        .unwrap();
+    store
+        .publish_event_atomic(sample_event("e3", now + Duration::minutes(10)), now)
+        .unwrap();
+    store.update_event_display_metadata(
+        "e2",
+        Some("Updated title e2".to_string()),
+        Some("private".to_string()),
+        None,
+    );
+    store
+        .submit_decision(
+            &make_decision("dev-1", &key, "e1", "dec-1", DecisionKind::Approve, now),
+            ALICE,
+            now,
+        )
+        .unwrap();
+    store
+        .submit_decision(
+            &make_decision("dev-1", &key, "e3", "dec-2", DecisionKind::Deny, now),
+            ALICE,
+            now,
+        )
+        .unwrap();
+    store
+        .publish_event_atomic(sample_event("e4", now + Duration::seconds(5)), now)
+        .unwrap();
+    let _ = store.sweep_expired_payloads_at(now + Duration::seconds(30));
+
+    // Reconstruct via full replay from seq 0.
+    let mut replay_state = BTreeMap::new();
+    match store.sync_handshake(Some(&epoch), 0).unwrap() {
+        SyncHandshake::Replay { events, .. } => {
+            for env in events {
+                apply_envelope(&mut replay_state, &env.payload);
+            }
+        }
+        SyncHandshake::Snapshot { .. } => panic!("small log should replay"),
+    }
+
+    // Reconstruct via snapshot.
+    let mut snapshot_state = BTreeMap::new();
+    match store.sync_handshake(None, 0).unwrap() {
+        SyncHandshake::Snapshot { snapshot, .. } => {
+            for ev in snapshot.pending {
+                snapshot_state.insert(ev.id.clone(), ev);
+            }
+        }
+        SyncHandshake::Replay { .. } => panic!("None epoch should snapshot"),
+    }
+
+    assert_eq!(replay_state, snapshot_state);
+    assert_eq!(snapshot_state.len(), 1);
+    assert!(snapshot_state.contains_key("e2"));
+    assert_eq!(snapshot_state["e2"].title, "Updated title e2");
+}
+
+#[tokio::test]
+async fn cold_start_issue_420_boundary_sequence_delivers_transition_n_plus_1() {
+    let store = make_store();
+    let key_a = TestKey::generate();
+    let key_b = TestKey::generate();
+    enroll_device(&store, "pixel-4a", &key_a);
+    enroll_device(&store, "pixel-10a", &key_b);
+    let now = OffsetDateTime::now_utc();
+
+    let app = build_router(store.clone()).layer(Extension(PeerIdentity::new(ALICE, None)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // 1. Publish pending event at seq N.
+    let pub_ev = store
+        .publish_event_atomic(sample_event("evt-420", now + Duration::minutes(10)), now)
+        .unwrap();
+    let seq_n = pub_ev.event.cursor;
+
+    // 2. Device A (cold start) fetches pending via REST and observes epoch + seq N.
+    let app_rest = build_router(store.clone()).layer(Extension(PeerIdentity::new(ALICE, None)));
+    let resp = app_rest
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/events?status=pending")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let epoch = resp
+        .headers()
+        .get(HEADER_SYNC_EPOCH)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let rest_seq: u64 = resp
+        .headers()
+        .get(HEADER_SYNC_SEQ)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(rest_seq, seq_n);
+    assert!(resp.headers().contains_key(HEADER_OLDEST_RETAINED_SEQ));
+
+    // 3. Device B approves evt-420 -> commits transition at seq N + 1.
+    store
+        .submit_decision(
+            &make_decision(
+                "pixel-10a",
+                &key_b,
+                "evt-420",
+                "dec-420",
+                DecisionKind::Approve,
+                now,
+            ),
+            ALICE,
+            now,
+        )
+        .unwrap();
+    assert_eq!(store.latest_seq(), seq_n + 1);
+
+    // 4. Device A connects WS with ?protocol=sync and sends Hello { epoch, last_seen_seq: N }.
+    let url = format!("ws://{addr}/api/v1/events/stream?protocol=sync");
+    let (mut ws, _) = connect_async(&url).await.expect("ws connect");
+    let hello = serde_json::to_string(&ClientSyncMessage::Hello {
+        epoch: Some(epoch.clone()),
+        last_seen_seq: seq_n,
+    })
+    .unwrap();
+    ws.send(WsMessage::Text(hello.into())).await.unwrap();
+
+    // 5. Device A MUST receive the Approved transition at seq N + 1 followed by ReplayComplete.
+    let frame1 = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("timed out waiting for transition N+1")
+        .unwrap()
+        .unwrap();
+    let msg1: ServerSyncMessage<GateEvent> =
+        serde_json::from_str(&frame1.into_text().unwrap()).unwrap();
+    match msg1 {
+        ServerSyncMessage::Event(env) => {
+            assert_eq!(env.epoch, epoch);
+            assert_eq!(env.seq, seq_n + 1);
+            assert_eq!(env.event_id, "evt-420");
+            assert_eq!(env.kind, SyncEventKind::Transition);
+            assert_eq!(env.payload.status, EventStatus::Approved);
+        }
+        other => panic!("expected Event transition N+1, got {other:?}"),
+    }
+
+    let frame2 = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("timed out waiting for ReplayComplete")
+        .unwrap()
+        .unwrap();
+    let msg2: ServerSyncMessage<GateEvent> =
+        serde_json::from_str(&frame2.into_text().unwrap()).unwrap();
+    match msg2 {
+        ServerSyncMessage::ReplayComplete {
+            epoch: ep,
+            latest_seq,
+        } => {
+            assert_eq!(ep, epoch);
+            assert_eq!(latest_seq, seq_n + 1);
+        }
+        other => panic!("expected ReplayComplete, got {other:?}"),
+    }
+
+    server.abort();
+}
