@@ -20,7 +20,8 @@ data class InlineExpandedCardState(
     var dragOffsetX: Float = 0f,
     var isDraggingHorizontally: Boolean = false,
     var swipeFeedback: String? = null,
-    var swipeGeneration: Int = 0
+    var swipeGeneration: Int = 0,
+    var isPayloadExpanded: Boolean = false
 ) {
     fun resetDrag() {
         dragOffsetX = 0f
@@ -39,7 +40,13 @@ data class InlineExpandedCardState(
         this.isExpired = isExpired
         isSigning = false
         swipeFeedback = null
+        isPayloadExpanded = false
         resetDrag()
+    }
+
+    fun togglePayloadExpanded(): Boolean {
+        isPayloadExpanded = !isPayloadExpanded
+        return isPayloadExpanded
     }
 
     fun applySameEventUpdate(risk: RiskLevel, isExpired: Boolean) {
