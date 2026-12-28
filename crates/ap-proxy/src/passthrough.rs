@@ -1460,7 +1460,7 @@ pub(crate) async fn handle_inner(
             parts,
             body,
             &identity_name,
-            token_admitted,
+            keyless,
             &drain,
         )
         .await);

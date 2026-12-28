@@ -46,7 +46,7 @@ struct VendGitRequest {
 }
 
 fn default_permission() -> String {
-    "write".to_string()
+    "read".to_string()
 }
 
 fn random_vend_id() -> String {
@@ -96,7 +96,7 @@ pub(crate) async fn handle_vend_git(
     parts: Parts,
     body: Body,
     identity: &str,
-    token_admitted: bool,
+    keyless: bool,
     drain: &Drain,
 ) -> Response<Body> {
     trail.path = VEND_GIT_PATH.to_string();
@@ -114,8 +114,9 @@ pub(crate) async fn handle_vend_git(
         );
     }
 
-    // 2. Vend requires X-Ap-Caller-Key (no Option B / unauthenticated mode).
-    if token_admitted {
+    // 2. Vend strictly requires a caller key (X-Ap-Caller-Key or /ap/<key>/); reject any
+    //    keyless authentication (including `authorization_sha256` and `token_identity`).
+    if keyless {
         return refuse_unread(app, &trail, Code::CallerRejected, body, drain).await;
     }
 
@@ -596,10 +597,11 @@ path_patterns = ["/vend/git/repos/openabdev/openab-sentinel"]
         )
         .await;
         assert_eq!(st, StatusCode::LOCKED);
+        // Omitting `permission` defaults to `read` (least privilege; `write` must be explicit).
         let (st, _, body) = send_vend(
             &app,
             Some(&read_key),
-            r#"{"repo":"openabdev/openab-sentinel","permission":"read"}"#,
+            r#"{"repo":"openabdev/openab-sentinel"}"#,
         )
         .await;
         assert_eq!(st, StatusCode::OK, "body={body}");
@@ -651,7 +653,7 @@ autopilot_tiers = ["green"]
         let (st, hdrs, body) = send_vend(
             &app,
             Some(&write_key),
-            r#"{"repo":"openabdev/openab-sentinel"}"#,
+            r#"{"repo":"openabdev/openab-sentinel","permission":"write"}"#,
         )
         .await;
         assert_eq!(st, StatusCode::OK, "body={body}");
@@ -684,7 +686,7 @@ autopilot_tiers = ["green"]
         let (st, _, _) = send_vend(
             &app_red,
             Some(&write_key2),
-            r#"{"repo":"openabdev/openab-sentinel"}"#,
+            r#"{"repo":"openabdev/openab-sentinel","permission":"write"}"#,
         )
         .await;
         assert_eq!(st, StatusCode::LOCKED);
@@ -712,7 +714,7 @@ path_patterns = ["/vend/git/repos/openabdev/*"]
         let (st, _, _) = send_vend(
             &app,
             Some(&write_key),
-            r#"{"repo":"openabdev/openab-sentinel"}"#,
+            r#"{"repo":"openabdev/openab-sentinel","permission":"write"}"#,
         )
         .await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
@@ -790,5 +792,103 @@ paths = ["/"]
         let resp2 = passthrough::handle(Arc::clone(&app), req2).await.unwrap();
         assert_eq!(resp2.status(), StatusCode::LOCKED);
         assert_eq!(mock.mint_calls.load(Ordering::SeqCst), calls_before);
+    }
+    #[tokio::test]
+    async fn vend_rejects_authorization_sha256_keyless_caller() {
+        let mock = start_mock_mint().await;
+        let sink = MemSink::default();
+        let auth_header_val = "Bearer ghp_keyless_auth_sha256_test_token";
+        let auth_sha = sha256_hex(auth_header_val);
+        let (app, _, _, _s) = build_test_app(
+            &mock,
+            "api.github.com",
+            443,
+            reqwest::Client::new(),
+            &format!(
+                r#"
+[[identity]]
+name = "keyless-auth"
+authorization_sha256 = "{auth_sha}"
+[[grant]]
+identity = "keyless-auth"
+route = "github"
+methods = ["GET", "POST"]
+path_patterns = ["/vend/git/repos/openabdev/*"]
+"#
+            ),
+            AuditSink::new(Box::new(sink)),
+        );
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(VEND_GIT_PATH)
+            .header(header::HOST, "gate.test")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, auth_header_val)
+            .body(Body::from(
+                r#"{"repo":"openabdev/openab-sentinel","permission":"read"}"#,
+            ))
+            .unwrap();
+        let resp = passthrough::handle(Arc::clone(&app), req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            mock.mint_calls.load(Ordering::SeqCst),
+            0,
+            "keyless authorization_sha256 caller must never mint a vend token"
+        );
+    }
+
+    #[tokio::test]
+    async fn vend_fails_closed_when_durable_sink_append_fails() {
+        use crate::durable::fault::MemFs;
+        use crate::durable::{DurableSink, Params};
+
+        let mock = start_mock_mint().await;
+        let fs = MemFs::new();
+        let params = Params::from_config(&ap_core::config::Audit {
+            mode: ap_core::config::AuditMode::FailClosed,
+            sink: ap_core::config::AuditSinkKind::File,
+            dir: Some("/tmp".into()),
+            fsync: Some(ap_core::config::AuditFsync::PerRecord),
+            write_timeout_ms: 200,
+            retry_ms: 20,
+            channel_capacity: 16,
+            max_record_bytes: 4096,
+            max_total_bytes: 1_048_576,
+            shutdown_grace_ms: 200,
+        });
+        let durable = DurableSink::start(Box::new(fs.clone()), params, Arc::new(|_| {})).unwrap();
+        // Inject persistent write failure on the durable audit backend.
+        fs.fail_writes_forever(libc::ENOSPC);
+
+        let (mut app, write_key, _, _s) = build_test_app(
+            &mock,
+            "api.github.com",
+            443,
+            reqwest::Client::new(),
+            r#"
+[[grant]]
+identity = "agy"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/vend/git/repos/openabdev/*"]
+"#,
+            AuditSink::new(Box::new(MemSink::default())),
+        );
+        PtApp::set_durable(&mut app, Arc::clone(&durable));
+
+        let (st, _, _) = send_vend(
+            &app,
+            Some(&write_key),
+            r#"{"repo":"openabdev/openab-sentinel","permission":"write"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            mock.mint_calls.load(Ordering::SeqCst),
+            0,
+            "must NEVER mint a token when durable audit append fails"
+        );
+        let _ = durable.shutdown().await;
     }
 }

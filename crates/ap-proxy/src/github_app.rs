@@ -3,9 +3,11 @@
 //! Mints short-lived (<=1h), repo-scoped GitHub App installation tokens via RS256 JWTs signed
 //! with the proxy-held RSA private key. Supports:
 //! - Strict cache isolation between `Proxy` and `Vend` token purposes (never shared).
-//! - Per-key singleflight locking so concurrent cache misses coalesce into one upstream mint.
+//! - True per-key singleflight coalescing for BOTH success and error outcomes so concurrent
+//!   callers share a single upstream mint call even on upstream 5xx failures.
 //! - Hard mint timeout (default 30s) and early refresh margin (default 300s).
-//! - Zero-leak secret handling (`SecretToken` redacts `Debug` and zeroes memory on `Drop`).
+//! - Zero-leak secret handling (`SecretToken`, `ZeroizeBytes`, `ZeroizeString` redact `Debug`
+//!   and zeroize memory on `Drop`).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -20,6 +22,7 @@ use http::HeaderValue;
 use ring::rand::SystemRandom;
 use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
 use serde::Deserialize;
+use tokio::sync::Notify;
 
 /// Maximum cached installation tokens across all `(purpose, repo, scope)` keys.
 const MAX_CACHE_ENTRIES: usize = 512;
@@ -76,6 +79,43 @@ impl GitPermission {
     }
 }
 
+/// Sensitive byte buffer zeroized on `Drop`.
+struct ZeroizeBytes(Vec<u8>);
+
+impl ZeroizeBytes {
+    fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizeBytes {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+/// Sensitive UTF-8 string zeroized on `Drop`.
+struct ZeroizeString(String);
+
+impl ZeroizeString {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizeString {
+    fn drop(&mut self) {
+        // SAFETY: zeroing all bytes of a String with 0x00 leaves valid UTF-8 (all NULs).
+        unsafe {
+            zeroize_bytes(self.0.as_bytes_mut());
+        }
+    }
+}
+
 /// Sensitive token string that redacts `Debug` and zeroes its backing buffer on `Drop`.
 #[derive(Clone)]
 pub struct SecretToken {
@@ -96,12 +136,11 @@ impl SecretToken {
 
     /// Build a sensitive `Authorization: Bearer <token>` header value.
     pub fn to_bearer_header(&self) -> Result<HeaderValue, AppTokenError> {
-        let mut raw = Vec::with_capacity("Bearer ".len() + self.bytes.len());
-        raw.extend_from_slice(b"Bearer ");
-        raw.extend_from_slice(&self.bytes);
-        let res = HeaderValue::from_bytes(&raw).map_err(|_| AppTokenError::InvalidTokenHeader);
-        zeroize_bytes(&mut raw);
-        let mut hv = res?;
+        let mut raw = ZeroizeBytes(Vec::with_capacity("Bearer ".len() + self.bytes.len()));
+        raw.0.extend_from_slice(b"Bearer ");
+        raw.0.extend_from_slice(&self.bytes);
+        let mut hv = HeaderValue::from_bytes(raw.as_slice())
+            .map_err(|_| AppTokenError::InvalidTokenHeader)?;
         hv.set_sensitive(true);
         Ok(hv)
     }
@@ -137,7 +176,7 @@ pub struct MintedToken {
     pub expires_epoch: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppTokenError {
     KeyFileRead(String),
     KeyFilePermissions(String),
@@ -181,14 +220,101 @@ struct CachedEntry {
     minted: MintedToken,
 }
 
-/// GitHub App token minter with isolated per-purpose caching and per-key singleflight locking.
+/// Shared singleflight state for one in-flight upstream mint.
+///
+/// Both `Ok(MintedToken)` and `Err(AppTokenError)` are broadcast to all waiters that joined
+/// this flight, preventing upstream retry storms on 5xx errors.
+struct InFlight {
+    done: Notify,
+    result: Mutex<Option<Result<MintedToken, AppTokenError>>>,
+}
+
+impl InFlight {
+    fn new() -> Self {
+        Self {
+            done: Notify::new(),
+            result: Mutex::new(None),
+        }
+    }
+
+    fn complete(&self, res: Result<MintedToken, AppTokenError>) {
+        let mut guard = self.result.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_none() {
+            *guard = Some(res);
+        }
+        drop(guard);
+        self.done.notify_waiters();
+    }
+
+    async fn wait(&self) -> Result<MintedToken, AppTokenError> {
+        loop {
+            let notified = self.done.notified();
+            {
+                let guard = self.result.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(res) = guard.as_ref() {
+                    return res.clone();
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Ensures an in-flight entry is always removed and waiters woken even if the leader future is
+/// dropped/cancelled before completion.
+struct FlightLeaderGuard<'a> {
+    flights: &'a Mutex<HashMap<CacheKey, Arc<InFlight>>>,
+    key: CacheKey,
+    flight: Arc<InFlight>,
+    finished: bool,
+}
+
+impl<'a> FlightLeaderGuard<'a> {
+    fn finish(
+        mut self,
+        res: Result<MintedToken, AppTokenError>,
+    ) -> Result<MintedToken, AppTokenError> {
+        self.finished = true;
+        {
+            let mut map = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+            if map
+                .get(&self.key)
+                .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
+            {
+                map.remove(&self.key);
+            }
+        }
+        self.flight.complete(res.clone());
+        res
+    }
+}
+
+impl Drop for FlightLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            {
+                let mut map = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+                if map
+                    .get(&self.key)
+                    .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
+                {
+                    map.remove(&self.key);
+                }
+            }
+            self.flight
+                .complete(Err(AppTokenError::MintHttp("mint leader cancelled".into())));
+        }
+    }
+}
+
+/// GitHub App token minter with isolated per-purpose caching and true singleflight coalescing.
 pub struct AppTokenProvider {
     cfg: GitHubApp,
     key_pair: Arc<RsaKeyPair>,
     rng: SystemRandom,
     client: reqwest::Client,
     cache: Mutex<HashMap<CacheKey, CachedEntry>>,
-    flights: Mutex<HashMap<CacheKey, Arc<tokio::sync::Mutex<()>>>>,
+    flights: Mutex<HashMap<CacheKey, Arc<InFlight>>>,
 }
 
 impl fmt::Debug for AppTokenProvider {
@@ -202,8 +328,8 @@ impl fmt::Debug for AppTokenProvider {
 }
 
 impl AppTokenProvider {
-    /// Load the RSA private key from `cfg.private_key_file` (enforcing `0600`/`0400` on Unix)
-    /// and construct a provider.
+    /// Load the RSA private key from `cfg.private_key_file` (strictly requiring `0600` or `0400`
+    /// on Unix) and construct a provider.
     pub fn from_config(cfg: &GitHubApp, client: reqwest::Client) -> Result<Self, AppTokenError> {
         let path = Path::new(&cfg.private_key_file);
         let meta = std::fs::metadata(path)
@@ -218,18 +344,18 @@ impl AppTokenProvider {
         {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = meta.permissions().mode() & 0o777;
-            if (mode & 0o077) != 0 {
+            if !matches!(mode, 0o600 | 0o400) {
                 return Err(AppTokenError::KeyFilePermissions(format!(
-                    "{}: mode {mode:04o} is group/world accessible; require 0600 or 0400",
+                    "{}: mode {mode:04o} is not allowed; require strictly 0600 or 0400",
                     path.display()
                 )));
             }
         }
-        let mut pem = std::fs::read(path)
-            .map_err(|e| AppTokenError::KeyFileRead(format!("{}: {e}", path.display())))?;
-        let res = Self::from_pem_bytes(cfg.clone(), &pem, client);
-        zeroize_bytes(&mut pem);
-        res
+        let pem = ZeroizeBytes(
+            std::fs::read(path)
+                .map_err(|e| AppTokenError::KeyFileRead(format!("{}: {e}", path.display())))?,
+        );
+        Self::from_pem_bytes(cfg.clone(), pem.as_slice(), client)
     }
 
     /// Construct a provider directly from PEM bytes (PKCS#1 or PKCS#8).
@@ -264,22 +390,28 @@ impl AppTokenProvider {
     pub fn sign_jwt(&self, now_secs: u64) -> Result<SecretToken, AppTokenError> {
         let iat = now_secs.saturating_sub(JWT_BACKDATE_SECS);
         let exp = now_secs.saturating_add(JWT_LIFETIME_SECS);
-        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
-        let payload_json = format!(r#"{{"iat":{iat},"exp":{exp},"iss":"{}"}}"#, self.cfg.app_id);
-        let payload = URL_SAFE_NO_PAD.encode(payload_json.as_bytes());
-        let signing_input = format!("{header}.{payload}");
-        let mut sig = vec![0u8; self.key_pair.public().modulus_len()];
+        let header = ZeroizeString(URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#));
+        let payload_json = ZeroizeString(format!(
+            r#"{{"iat":{iat},"exp":{exp},"iss":"{}"}}"#,
+            self.cfg.app_id
+        ));
+        let payload = ZeroizeString(URL_SAFE_NO_PAD.encode(payload_json.as_str().as_bytes()));
+        let signing_input = ZeroizeString(format!("{}.{}", header.as_str(), payload.as_str()));
+        let mut sig = ZeroizeBytes(vec![0u8; self.key_pair.public().modulus_len()]);
         self.key_pair
             .sign(
                 &RSA_PKCS1_SHA256,
                 &self.rng,
-                signing_input.as_bytes(),
-                &mut sig,
+                signing_input.as_str().as_bytes(),
+                sig.as_mut_slice(),
             )
             .map_err(|_| AppTokenError::JwtSign("RSA_PKCS1_SHA256 sign failed".into()))?;
-        let sig_b64 = URL_SAFE_NO_PAD.encode(&sig);
-        zeroize_bytes(&mut sig);
-        Ok(SecretToken::new(format!("{signing_input}.{sig_b64}")))
+        let sig_b64 = ZeroizeString(URL_SAFE_NO_PAD.encode(sig.as_slice()));
+        Ok(SecretToken::new(format!(
+            "{}.{}",
+            signing_input.as_str(),
+            sig_b64.as_str()
+        )))
     }
 
     /// Mint (or return cached) repo-scoped installation token for proxied REST/GraphQL requests.
@@ -331,29 +463,44 @@ impl AppTokenProvider {
             return Ok(hit);
         }
 
-        // Per-key singleflight lock: concurrent misses for the same key serialize here so only
-        // one upstream mint runs while other repos proceed in parallel.
-        let flight_lock = {
-            let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
-            if flights.len() >= MAX_CACHE_ENTRIES && !flights.contains_key(&key) {
-                flights.retain(|_, v| Arc::strong_count(v) > 1);
-            }
-            Arc::clone(
-                flights
-                    .entry(key.clone())
-                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-            )
-        };
-        let _guard = flight_lock.lock().await;
-
-        let now = unix_now_secs();
-        if let Some(hit) = self.lookup_fresh(&key, now) {
-            return Ok(hit);
+        // True singleflight: either join an already in-flight request (sharing both Ok and Err
+        // outcomes) or become the single leader for this key.
+        enum FlightRole {
+            Cached(MintedToken),
+            Waiter(Arc<InFlight>),
+            Leader(Arc<InFlight>),
         }
+        let role = {
+            let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = flights.get(&key) {
+                FlightRole::Waiter(Arc::clone(existing))
+            } else if let Some(hit) = self.lookup_fresh(&key, unix_now_secs()) {
+                FlightRole::Cached(hit)
+            } else {
+                let flight = Arc::new(InFlight::new());
+                flights.insert(key.clone(), Arc::clone(&flight));
+                FlightRole::Leader(flight)
+            }
+        };
 
-        let minted = self.mint_upstream(org, body, now).await?;
-        self.store_cache(key, minted.clone(), now);
-        Ok(minted)
+        match role {
+            FlightRole::Cached(hit) => Ok(hit),
+            FlightRole::Waiter(flight) => flight.wait().await,
+            FlightRole::Leader(flight) => {
+                let leader = FlightLeaderGuard {
+                    flights: &self.flights,
+                    key: key.clone(),
+                    flight,
+                    finished: false,
+                };
+                let now = unix_now_secs();
+                let res = self.mint_upstream(org, body, now).await;
+                if let Ok(ref minted) = res {
+                    self.store_cache(key, minted.clone(), now);
+                }
+                leader.finish(res)
+            }
+        }
     }
 
     fn lookup_fresh(&self, key: &CacheKey, now: u64) -> Option<MintedToken> {
@@ -423,21 +570,26 @@ impl AppTokenProvider {
             .await
             .map_err(|_| AppTokenError::MintTimeout)?
             .map_err(|e| AppTokenError::MintHttp(e.to_string()))?;
+        // Copy into a ZeroizeBytes buffer and drop the immutable `Bytes` promptly so our
+        // mutable parsing buffer is deterministically zeroized on drop.
+        let owned_resp = ZeroizeBytes(resp_bytes.to_vec());
+        drop(resp_bytes);
 
         #[derive(Deserialize)]
         struct MintResp {
             token: String,
             expires_at: String,
         }
-        let parsed: MintResp = serde_json::from_slice(&resp_bytes)
+        let parsed: MintResp = serde_json::from_slice(owned_resp.as_slice())
             .map_err(|e| AppTokenError::MintResponse(format!("invalid JSON: {e}")))?;
-        if parsed.token.is_empty() {
+        let token = SecretToken::new(parsed.token);
+        if token.as_str().is_empty() {
             return Err(AppTokenError::MintResponse("empty token".into()));
         }
         let expires_epoch = parse_rfc3339_utc_secs(&parsed.expires_at)
             .ok_or_else(|| AppTokenError::MintResponse("invalid expires_at timestamp".into()))?;
         Ok(MintedToken {
-            token: SecretToken::new(parsed.token),
+            token,
             expires_at: parsed.expires_at,
             expires_epoch,
         })
@@ -452,7 +604,7 @@ fn unix_now_secs() -> u64 {
 }
 
 /// Parse an RSA private key from PEM bytes (supports both PKCS#1 `RSA PRIVATE KEY` and
-/// PKCS#8 `PRIVATE KEY`).
+/// PKCS#8 `PRIVATE KEY`). All intermediate base64 and DER buffers are zeroized on drop.
 fn parse_rsa_pem(pem: &[u8]) -> Result<RsaKeyPair, AppTokenError> {
     let text = std::str::from_utf8(pem)
         .map_err(|_| AppTokenError::KeyParse("PEM is not valid UTF-8".into()))?;
@@ -462,32 +614,31 @@ fn parse_rsa_pem(pem: &[u8]) -> Result<RsaKeyPair, AppTokenError> {
         "-----BEGIN RSA PRIVATE KEY-----",
         "-----END RSA PRIVATE KEY-----",
     ) {
-        (true, inner)
+        (true, ZeroizeString(inner))
     } else if let Some(inner) = extract_pem_block(
         text,
         "-----BEGIN PRIVATE KEY-----",
         "-----END PRIVATE KEY-----",
     ) {
-        (false, inner)
+        (false, ZeroizeString(inner))
     } else {
         return Err(AppTokenError::KeyParse(
             "expected BEGIN RSA PRIVATE KEY or BEGIN PRIVATE KEY block".into(),
         ));
     };
 
-    let mut der = STANDARD
-        .decode(b64.as_bytes())
-        .map_err(|e| AppTokenError::KeyParse(format!("base64 decode failed: {e}")))?;
+    let der = ZeroizeBytes(
+        STANDARD
+            .decode(b64.as_str().as_bytes())
+            .map_err(|e| AppTokenError::KeyParse(format!("base64 decode failed: {e}")))?,
+    );
 
-    let pair = if is_pkcs1 {
-        RsaKeyPair::from_der(&der)
+    if is_pkcs1 {
+        RsaKeyPair::from_der(der.as_slice())
     } else {
-        RsaKeyPair::from_pkcs8(&der)
+        RsaKeyPair::from_pkcs8(der.as_slice())
     }
-    .map_err(|e| AppTokenError::KeyParse(format!("RSA key rejected: {e:?}")));
-
-    zeroize_bytes(&mut der);
-    pair
+    .map_err(|e| AppTokenError::KeyParse(format!("RSA key rejected: {e:?}")))
 }
 
 fn extract_pem_block(text: &str, begin: &str, end: &str) -> Option<String> {
@@ -669,8 +820,10 @@ pub(crate) mod test_helpers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support;
     use axum::routing::post;
     use axum::{Json, Router};
+    use http::StatusCode;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
@@ -785,6 +938,39 @@ mod tests {
         assert_eq!(parse_rfc3339_utc_secs("not-a-timestamp"), None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn key_file_permissions_strictly_require_0600_or_0400() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let scratch = test_support::Scratch::new("gh-app-key-perms");
+        let pem = test_helpers::generate_test_rsa_pem();
+        let key_path = scratch.path().join("app.pem");
+        std::fs::write(&key_path, &pem).unwrap();
+
+        let mut cfg = test_cfg("https://api.github.com".into());
+        cfg.private_key_file = key_path.to_string_lossy().into_owned();
+
+        for allowed in [0o600, 0o400] {
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(allowed)).unwrap();
+            assert!(
+                AppTokenProvider::from_config(&cfg, reqwest::Client::new()).is_ok(),
+                "expected mode {allowed:04o} to be accepted"
+            );
+        }
+
+        for rejected in [0o700, 0o200, 0o640, 0o644, 0o660] {
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(rejected)).unwrap();
+            let err = AppTokenProvider::from_config(&cfg, reqwest::Client::new()).unwrap_err();
+            assert!(
+                matches!(err, AppTokenError::KeyFilePermissions(_)),
+                "expected KeyFilePermissions for mode {rejected:04o}, got {err:?}"
+            );
+        }
+        // Restore writable mode so Scratch cleanup succeeds cleanly.
+        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+    }
+
     #[tokio::test]
     async fn cache_isolates_proxy_and_vend_and_singleflights_concurrent_misses() {
         let hits = Arc::new(AtomicUsize::new(0));
@@ -845,5 +1031,52 @@ mod tests {
         assert_ne!(v1.token.as_str(), t1);
         assert!(v1.token.as_str().starts_with("ghs_vend_"));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn singleflight_coalesces_upstream_500_errors() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/app/installations/198724496/access_tokens",
+            post(move || {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let pem = test_helpers::generate_test_rsa_pem();
+        let provider = Arc::new(
+            AppTokenProvider::from_pem_bytes(
+                test_cfg(format!("http://{addr}")),
+                &pem,
+                reqwest::Client::new(),
+            )
+            .unwrap(),
+        );
+
+        let (r1, r2, r3, r4) = tokio::join!(
+            provider.mint_for_proxy("openabdev", "openab-sentinel"),
+            provider.mint_for_proxy("openabdev", "openab-sentinel"),
+            provider.mint_for_proxy("openabdev", "openab-sentinel"),
+            provider.mint_for_proxy("openabdev", "openab-sentinel"),
+        );
+        for res in [r1, r2, r3, r4] {
+            assert_eq!(res.unwrap_err(), AppTokenError::MintStatus(500));
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "concurrent callers hitting upstream 500 must coalesce into 1 upstream call"
+        );
     }
 }

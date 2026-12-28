@@ -632,6 +632,31 @@ impl Default for Audit {
     }
 }
 
+fn valid_github_api_base_url(u: &str) -> bool {
+    if !valid_base_url(u) {
+        return false;
+    }
+    if u.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = u.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return false;
+        }
+        ipv6
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+}
+
 fn validate_github_app(g: &GitHubApp) -> Result<(), ConfigError> {
     if g.app_id == 0 {
         return Err(invalid("github_app.app_id must be non-zero"));
@@ -644,9 +669,9 @@ fn validate_github_app(g: &GitHubApp) -> Result<(), ConfigError> {
             "github_app.private_key_file must be an absolute path",
         ));
     }
-    if !valid_base_url(&g.api_base_url) {
+    if !valid_github_api_base_url(&g.api_base_url) {
         return Err(invalid(
-            "github_app.api_base_url must be a valid http or https URL without query or fragment",
+            "github_app.api_base_url must use https:// (http:// is allowed only for loopback 127.0.0.1, [::1], or localhost)",
         ));
     }
     if !valid_slug(&g.vend_route, 64) {
@@ -5068,5 +5093,26 @@ path_patterns = ["/vend/git/repos/openabdev/*"]
         // Relative private_key_file must fail.
         let rel_key = base.replace("/etc/oab-sentinel/github-app-key.pem", "relative.pem");
         assert!(load(&rel_key).is_err());
+
+        // Non-loopback http:// api_base_url must fail; loopback http:// is allowed for local tests.
+        let non_loopback_http = base.replace(
+            "private_key_file = \"/etc/oab-sentinel/github-app-key.pem\"",
+            "private_key_file = \"/etc/oab-sentinel/github-app-key.pem\"\napi_base_url = \"http://api.github.com\"",
+        );
+        assert!(load(&non_loopback_http).is_err());
+        for ok_url in [
+            "https://api.github.com",
+            "http://127.0.0.1:18080",
+            "http://[::1]:18080",
+            "http://localhost:18080",
+        ] {
+            let with_url = base.replace(
+                "private_key_file = \"/etc/oab-sentinel/github-app-key.pem\"",
+                &format!(
+                    "private_key_file = \"/etc/oab-sentinel/github-app-key.pem\"\napi_base_url = \"{ok_url}\""
+                ),
+            );
+            assert!(load(&with_url).is_ok(), "expected {ok_url} to be accepted");
+        }
     }
 }
