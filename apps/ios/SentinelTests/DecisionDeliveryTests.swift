@@ -1,6 +1,60 @@
 import XCTest
 @testable import Sentinel
 
+private final class DecisionBoundaryURLProtocol: URLProtocol {
+    typealias Handler = (URLRequest) throws -> (HTTPURLResponse, Data)
+
+    private static let lock = NSLock()
+    private static var handlers: [String: Handler] = [:]
+    static let stubIDHeader = "X-Sentinel-Decision-Boundary-Stub-ID"
+
+    static func register(_ handler: @escaping Handler) -> String {
+        let id = UUID().uuidString
+        lock.lock()
+        handlers[id] = handler
+        lock.unlock()
+        return id
+    }
+
+    static func unregister(_ id: String) {
+        lock.lock()
+        handlers.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    private static func handler(for request: URLRequest) -> Handler? {
+        guard let id = request.value(forHTTPHeaderField: stubIDHeader) else {
+            return nil
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return handlers[id]
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.value(forHTTPHeaderField: stubIDHeader) != nil
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler(for: request) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (resp, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
 private final class RecordingGateClient: GateDiscoveryAndDecisionClientProtocol {
     struct SubmitCall: Equatable {
         let request: SignedDecisionRequest
@@ -365,5 +419,144 @@ final class DecisionDeliveryTests: XCTestCase {
         XCTAssertEqual(state.decisionHistory, demoHistoryBefore)
         XCTAssertEqual(state.events, demoEventsBefore)
         XCTAssertEqual(state.statusBanner, demoBannerBefore)
+    }
+
+    private func makeRealGateClient(
+        handler: @escaping DecisionBoundaryURLProtocol.Handler
+    ) -> GateDiscoveryAndDecisionClient {
+        let stubID = DecisionBoundaryURLProtocol.register(handler)
+        addTeardownBlock {
+            DecisionBoundaryURLProtocol.unregister(stubID)
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [DecisionBoundaryURLProtocol.self]
+        cfg.httpAdditionalHeaders = [DecisionBoundaryURLProtocol.stubIDHeader: stubID]
+        return GateDiscoveryAndDecisionClient(session: URLSession(configuration: cfg))
+    }
+
+    private func makeDecisionOutcomeJSON(eventId: String, decision: DecisionKind = .approve) -> Data {
+        let status = decision == .approve ? "approved" : "denied"
+        return """
+        {
+          "decision_id": "dec-boundary-\(eventId)",
+          "event_id": "\(eventId)",
+          "decision": "\(decision.rawValue)",
+          "status": "\(status)",
+          "idempotent_replay": false,
+          "owner_presence_verified": true,
+          "resolved_at": "2026-12-28T00:00:00Z"
+        }
+        """.data(using: .utf8)!
+    }
+
+    func testRealClientAcceptsHttp201AndRecordsDecision() async throws {
+        var requestCount = 0
+        let event = makeEvent(id: "evt-201")
+        let responseBody = makeDecisionOutcomeJSON(eventId: event.id, decision: .approve)
+        let gateClient = makeRealGateClient { req in
+            requestCount += 1
+            XCTAssertEqual(req.httpMethod, "POST")
+            XCTAssertEqual(req.url?.path, "/api/v1/decisions")
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 201, httpVersion: nil, headerFields: nil)!
+            return (resp, responseBody)
+        }
+        let state = makeState(gateClient: gateClient)
+        state.appLanguage = .en
+        state.events = [event]
+        state.selectedEventForDetail = event
+
+        await state.signDecision(request: SignDecisionRequest(eventId: event.id, decision: .approve))
+
+        XCTAssertEqual(requestCount, 1)
+        XCTAssertTrue(state.events.isEmpty)
+        XCTAssertNil(state.selectedEventForDetail)
+        XCTAssertEqual(state.decisionHistory.count, 1)
+        XCTAssertEqual(state.decisionHistory[0].eventId, event.id)
+        XCTAssertFalse(state.statusBannerIsError)
+    }
+
+    func testRealClientRejectsHttp202AndKeepsCardPending() async throws {
+        var requestCount = 0
+        let event = makeEvent(id: "evt-202")
+        let responseBody = makeDecisionOutcomeJSON(eventId: event.id, decision: .approve)
+        let gateClient = makeRealGateClient { req in
+            requestCount += 1
+            XCTAssertEqual(req.httpMethod, "POST")
+            XCTAssertEqual(req.url?.path, "/api/v1/decisions")
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 202, httpVersion: nil, headerFields: nil)!
+            return (resp, responseBody)
+        }
+        let state = makeState(gateClient: gateClient)
+        state.appLanguage = .en
+        state.events = [event]
+        state.selectedEventForDetail = event
+
+        await state.signDecision(request: SignDecisionRequest(eventId: event.id, decision: .approve))
+
+        XCTAssertEqual(requestCount, 1)
+        XCTAssertEqual(state.events.map(\.id), [event.id])
+        XCTAssertEqual(state.selectedEventForDetail?.id, event.id)
+        XCTAssertTrue(state.decisionHistory.isEmpty)
+        XCTAssertTrue(state.statusBannerIsError)
+        XCTAssertEqual(state.cardRenderRevision, 1)
+        XCTAssertTrue(state.statusBanner?.contains("202") == true, "Expected error banner mentioning 202, got: \(String(describing: state.statusBanner))")
+    }
+
+    func testRealClientRejectsHttp204AndKeepsCardPending() async throws {
+        var requestCount = 0
+        let event = makeEvent(id: "evt-204")
+        let gateClient = makeRealGateClient { req in
+            requestCount += 1
+            XCTAssertEqual(req.httpMethod, "POST")
+            XCTAssertEqual(req.url?.path, "/api/v1/decisions")
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 204, httpVersion: nil, headerFields: nil)!
+            return (resp, Data())
+        }
+        let state = makeState(gateClient: gateClient)
+        state.appLanguage = .en
+        state.events = [event]
+        state.selectedEventForDetail = event
+
+        await state.signDecision(request: SignDecisionRequest(eventId: event.id, decision: .approve))
+
+        XCTAssertEqual(requestCount, 1)
+        XCTAssertEqual(state.events.map(\.id), [event.id])
+        XCTAssertEqual(state.selectedEventForDetail?.id, event.id)
+        XCTAssertTrue(state.decisionHistory.isEmpty)
+        XCTAssertTrue(state.statusBannerIsError)
+        XCTAssertEqual(state.cardRenderRevision, 1)
+        XCTAssertTrue(state.statusBanner?.contains("204") == true, "Expected error banner mentioning 204, got: \(String(describing: state.statusBanner))")
+    }
+
+    func testRealClientSubmitDecisionThrowsHttpErrorFor202And204() async throws {
+        for statusCode in [202, 204] {
+            let body = statusCode == 202 ? makeDecisionOutcomeJSON(eventId: "evt-\(statusCode)") : Data()
+            let client = makeRealGateClient { req in
+                let resp = HTTPURLResponse(url: req.url!, statusCode: statusCode, httpVersion: nil, headerFields: nil)!
+                return (resp, body)
+            }
+            let payload = SignedDecisionRequest(
+                rpId: "sentinel.example.test",
+                deviceId: "ios-dev-380",
+                keyId: "key-380",
+                decisionId: "dec-\(statusCode)",
+                eventId: "evt-\(statusCode)",
+                decision: .approve,
+                signedAt: "2026-12-28T00:00:00Z",
+                signatureDerB64: "MEQCID==",
+                ownerPresenceVerified: true,
+                simulated: false
+            )
+            do {
+                _ = try await client.submitDecision(payload, endpointRaw: "https://sentinel.example.test")
+                XCTFail("Expected httpError(\(statusCode))")
+            } catch let error as PairingError {
+                guard case .httpError(let actualStatus, _, _) = error else {
+                    XCTFail("Expected PairingError.httpError(\(statusCode)), got \(error)")
+                    continue
+                }
+                XCTAssertEqual(actualStatus, statusCode)
+            }
+        }
     }
 }
