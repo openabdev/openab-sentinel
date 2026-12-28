@@ -259,6 +259,42 @@ async fn serve(
                 .body(full(r#"{"title":"Too slow"}"#))
                 .unwrap());
         }
+        if p == "/repos/title481/demo/pulls/479" {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(
+                    r#"{"title":"fix(tests): align push_e2e audit parser with #465 logs and fail closed (F1-F3)","user":{"login":"pahud"},"head":{"sha":"deadbeef01234567"},"base":{"repo":{"private":true}}}"#,
+                ))
+                .unwrap());
+        }
+        if p == "/repos/title481/demo/pulls/478" {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(
+                    r#"{"title":"fix(tests): align push_e2e audit parser with #465 logs and fail closed (F1-F3)","user":{"login":"pahud"},"base":{"repo":{"private":true}}}"#,
+                ))
+                .unwrap());
+        }
+        if p == "/repos/title481/demo/pulls/480" {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(
+                    r#"{"user":{"login":"alice"},"base":{"repo":{"private":false}}}"#,
+                ))
+                .unwrap());
+        }
+        if p == "/repos/title481/demo/pulls/481" {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(
+                    r#"{"title":"\u200B\u202E\n\t","user":{"login":"alice"},"base":{"repo":{"private":false}}}"#,
+                ))
+                .unwrap());
+        }
         if p == "/repos/title481/demo/issues/480" {
             return Ok(hyper::Response::builder()
                 .status(200)
@@ -7666,5 +7702,237 @@ decision = "hold"
             crate::card_display::UNAVAILABLE_TITLE_LABEL,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn title_enrichment_merge_route_pinned_unpinned_unusable_and_nocred_481() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tok_dir = Scratch::new("title481_merge");
+        let tok_path = tok_dir.path().join("enrichment.tok");
+        std::fs::write(&tok_path, "ghp_title481_merge_token\n").unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mock = Mock::start().await;
+        let port = mock.up.addr.port();
+
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+enrichment_token_file = "{}"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT"]
+path_patterns = ["/repos/*/*/pulls/*/merge"]
+decision = "hold"
+"#,
+            tok_path.display()
+        );
+        let opts = Opts {
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f = Ht::with("title481_merge_hold", &mock.up, opts).await;
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: false,
+            require_passkey_session: false,
+        });
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+            .expect("attach GateStore");
+        apns.set_publish_identity(Some("alice@example.test".to_string()));
+        let mut rx = store.subscribe();
+
+        async fn wait_title(
+            rx: &mut tokio::sync::broadcast::Receiver<sentinel_gate_core::GateEvent>,
+            event_id: &str,
+            expected: &str,
+        ) -> sentinel_gate_core::GateEvent {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let ev = tokio::time::timeout_at(deadline, rx.recv())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("timed out waiting for {event_id} title {expected:?}")
+                    })
+                    .expect("broadcast closed");
+                if ev.id == event_id && ev.title == expected {
+                    return ev;
+                }
+            }
+        }
+
+        let pr_title =
+            "fix(tests): align push_e2e audit parser with #465 logs and fail closed (F1-F3)";
+
+        // 1. Pinned merge (head.sha present) -> displays real PR title without unpinned badge.
+        let req = f
+            .builder(&f.key, "PUT", "/github/repos/title481/demo/pulls/479/merge")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let id_479 = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let ev_479 = wait_title(&mut rx, &id_479, pr_title).await;
+        assert_eq!(ev_479.action, "合併 PR #479");
+        let card_479 = f
+            .app
+            .hold
+            .view(&id_479)
+            .and_then(|v| v.content)
+            .and_then(|c| c.github_card)
+            .expect("enriched github_card for #479");
+        assert!(
+            card_479
+                .format_notification_text()
+                .contains(&format!("PR: #479 — {pr_title}")),
+            "notification text must carry PR title"
+        );
+        let _ = f.app.hold.deny(&id_479, "test");
+
+        // 2. Unpinned merge (no head.sha / SHA not locked) -> displays real PR title + badge.
+        let req = f
+            .builder(&f.key, "PUT", "/github/repos/title481/demo/pulls/478/merge")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let id_478 = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected_unpinned = format!(
+            "{pr_title} · {}",
+            crate::card_display::MERGE_UNPINNED_SHA_BADGE
+        );
+        wait_title(&mut rx, &id_478, &expected_unpinned).await;
+        let card_478 = f
+            .app
+            .hold
+            .view(&id_478)
+            .and_then(|v| v.content)
+            .and_then(|c| c.github_card)
+            .expect("enriched github_card for #478");
+        let notif_478 = card_478.format_notification_text();
+        assert!(
+            notif_478.contains(&format!("PR: #478 — {pr_title}")),
+            "{notif_478}"
+        );
+        assert!(
+            notif_478.contains(crate::card_display::MERGE_UNPINNED_SHA_BADGE),
+            "{notif_478}"
+        );
+        let _ = f.app.hold.deny(&id_478, "test");
+
+        // 3. Unusable titles (missing title / sanitizes to empty) on unpinned merge -> fallback + badge.
+        let expected_fallback = format!(
+            "{} · {}",
+            crate::card_display::UNAVAILABLE_TITLE_LABEL,
+            crate::card_display::MERGE_UNPINNED_SHA_BADGE
+        );
+        for num in [480, 481] {
+            let req = f
+                .builder(
+                    &f.key,
+                    "PUT",
+                    &format!("/github/repos/title481/demo/pulls/{num}/merge"),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"merge_method":"squash"}"#))
+                .unwrap();
+            let (p, b) = f.send(req).await.unwrap();
+            assert_eq!(p.status.as_u16(), 202);
+            let id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            wait_title(&mut rx, &id, &expected_fallback).await;
+            let _ = f.app.hold.deny(&id, "test");
+        }
+
+        // 4. Merge route without enrichment_token_file (no_credential) -> honest fallback + badge.
+        let tail_nc = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT"]
+path_patterns = ["/repos/*/*/pulls/*/merge"]
+decision = "hold"
+"#
+        );
+        let opts_nc = Opts {
+            tail: tail_nc,
+            port: Some(if port >= u16::MAX - 1 {
+                port - 2
+            } else {
+                port + 2
+            }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f_nc = Ht::with("title481_merge_nocred", &mock.up, opts_nc).await;
+        let store_nc = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: false,
+            require_passkey_session: false,
+        });
+        let apns_nc =
+            crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f_nc.app, store_nc.clone())
+                .expect("attach GateStore");
+        apns_nc.set_publish_identity(Some("alice@example.test".to_string()));
+        let mut rx_nc = store_nc.subscribe();
+
+        let req = f_nc
+            .builder(
+                &f_nc.key,
+                "PUT",
+                "/github/repos/title481/demo/pulls/479/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        let (p, b) = f_nc.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let id_nc = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_title(&mut rx_nc, &id_nc, &expected_fallback).await;
     }
 }

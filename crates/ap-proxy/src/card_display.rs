@@ -5354,4 +5354,85 @@ mod tests {
             assert_eq!(without_title.title, "");
         }
     }
+
+    #[test]
+    fn put_pull_merge_card_title_matrix_pinned_unpinned_and_unusable_481() {
+        let route_with_token = test_github_route(Some("/etc/ap/github-token"));
+        let route_no_token = test_github_route(None);
+        let path = "/repos/openabdev/openab-sentinel/pulls/479/merge";
+        let body = Some(br#"{"merge_method":"squash"}"#.as_slice());
+        let pr_title =
+            "fix(tests): align push_e2e audit parser with #465 logs and fail closed (F1-F3)";
+
+        // 1. Pinned merge (head_sha resolved) + resolved PR title -> displays real PR title
+        let mut pinned = ap_core::github::classify_card_base("PUT", path, body);
+        pinned.enrichment_status = "resolved".to_string();
+        pinned.pr_title = Some(pr_title.to_string());
+        pinned.head_sha = Some("deadbeef01234567".to_string());
+        assert_eq!(
+            enriched_card_title_for_request(&route_with_token, &pinned, "PUT", path, body)
+                .as_deref(),
+            Some(pr_title)
+        );
+        let pinned_notif = pinned.format_notification_text_for_route(&route_with_token);
+        assert!(
+            pinned_notif.contains(&format!("PR: #479 — {pr_title}")),
+            "{pinned_notif}"
+        );
+
+        // 2. Unpinned merge (no head_sha / SHA not locked) + resolved PR title -> PR title + badge
+        let mut unpinned = pinned.clone();
+        unpinned.head_sha = None;
+        unpinned.enrichment_status = "partial".to_string();
+        let expected_unpinned_with_title = format!("{pr_title} · {MERGE_UNPINNED_SHA_BADGE}");
+        assert_eq!(
+            enriched_card_title_for_request(&route_with_token, &unpinned, "PUT", path, body)
+                .as_deref(),
+            Some(expected_unpinned_with_title.as_str())
+        );
+        let unpinned_notif = unpinned.format_notification_text_for_route(&route_with_token);
+        assert!(
+            unpinned_notif.contains(&format!("PR: #479 — {pr_title}")),
+            "{unpinned_notif}"
+        );
+        assert!(
+            unpinned_notif.contains(MERGE_UNPINNED_SHA_BADGE),
+            "{unpinned_notif}"
+        );
+
+        // 3. Unpinned merge + missing or sanitizes-to-empty title -> fallback + badge
+        let expected_fallback = format!("{UNAVAILABLE_TITLE_LABEL} · {MERGE_UNPINNED_SHA_BADGE}");
+        for (status, raw_title) in [
+            ("partial", None),
+            ("resolved", Some("\u{200b}\u{202e}\n\t".to_string())),
+            ("lookup_failed", None),
+        ] {
+            let mut card = ap_core::github::classify_card_base("PUT", path, body);
+            card.enrichment_status = status.to_string();
+            card.pr_title = raw_title;
+            assert_eq!(
+                enriched_card_title_for_request(&route_with_token, &card, "PUT", path, body)
+                    .as_deref(),
+                Some(expected_fallback.as_str()),
+                "status={status} should render fallback + unpinned badge"
+            );
+        }
+
+        // 4. Route without enrichment_token_file (no_credential) -> fallback + badge
+        let nocred = ap_core::github::classify_card_base("PUT", path, body);
+        assert_eq!(nocred.enrichment_status, "no_credential");
+        assert_eq!(
+            enriched_card_title_for_request(&route_no_token, &nocred, "PUT", path, body).as_deref(),
+            Some(expected_fallback.as_str())
+        );
+
+        // 5. Pinned merge (head_sha resolved) + unusable title -> SHA short fallback (#436)
+        let mut pinned_no_title = pinned.clone();
+        pinned_no_title.pr_title = Some("\u{200b}\n".to_string());
+        assert_eq!(
+            enriched_card_title_for_request(&route_with_token, &pinned_no_title, "PUT", path, body)
+                .as_deref(),
+            Some("SHA deadbee")
+        );
+    }
 }
