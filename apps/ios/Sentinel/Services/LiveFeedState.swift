@@ -353,6 +353,7 @@ final class LiveFeedState {
         }
 
         lastSeenSeq = envelope.seq
+        needsColdStartSnapshot = false
         highestCursor = max(highestCursor, Int64(clamping: envelope.seq))
         publishSyncCursorSnapshot()
         pruneRetainedExpired(now: now)
@@ -399,6 +400,7 @@ final class LiveFeedState {
             )
         }
         syncCaughtUp = true
+        needsColdStartSnapshot = false
         highestCursor = max(highestCursor, Int64(clamping: lastSeenSeq))
         onCursorPersisted(receivedEpoch, lastSeenSeq)
         return .replayComplete(epoch: receivedEpoch, latestSeq: latestSeq)
@@ -654,7 +656,11 @@ final class LiveFeedState {
             onCursorReset: onCursorReset,
             onCursorRegressed: onCursorRegressed
         )
-        return accepted ? .applied(syncEpoch: nil, lastSeenSeq: nil) : .ignoredInactive
+        if accepted {
+            needsColdStartSnapshot = false
+            return .applied(syncEpoch: nil, lastSeenSeq: nil)
+        }
+        return .ignoredInactive
     }
 
     @discardableResult

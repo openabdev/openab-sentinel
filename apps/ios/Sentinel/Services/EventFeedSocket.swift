@@ -525,6 +525,22 @@ final class EventFeedSocket {
             lock.unlock()
             return
         }
+        let (previous, attempt, exhausted) = scheduleSyncResyncLocked(forceSnapshot: forceSnapshot)
+        lock.unlock()
+        previous?.cancel(with: .normalClosure, reason: nil)
+        if exhausted {
+            Self.logger.warning("Sync resync circuit breaker tripped after \(attempt + 1) consecutive resyncs")
+            onReconnectExhausted()
+        }
+    }
+
+    /// Must be called with `lock` held and `!stopped`.
+    /// Retires the active handle, advances `socketGeneration`, cancels ping/reconnect timers,
+    /// increments `consecutiveSyncResyncs`, and schedules an exponential-backoff reconnect or
+    /// trips the sync resync circuit breaker into low-frequency retry (B10-F2, B2-F1).
+    private func scheduleSyncResyncLocked(
+        forceSnapshot: Bool
+    ) -> (previous: EventFeedWebSocketHandle?, attempt: Int, exhausted: Bool) {
         if forceSnapshot {
             _forceSnapshotNextOpen = true
         }
@@ -560,12 +576,7 @@ final class EventFeedSocket {
             }
             exhausted = false
         }
-        lock.unlock()
-        previous?.cancel(with: .normalClosure, reason: nil)
-        if exhausted {
-            Self.logger.warning("Sync resync circuit breaker tripped after \(attempt + 1) consecutive resyncs")
-            onReconnectExhausted()
-        }
+        return (previous, attempt, exhausted)
     }
 
     /// Resets `lastCursor` and immediately reconnects with `since=<cursor>` so the server
@@ -732,36 +743,26 @@ final class EventFeedSocket {
             lock.unlock()
             return
         }
-        // B11-F2: If an authoritative Snapshot has already committed since this Hello was sent,
-        // the server received the handshake. Never resurrect forced-snapshot intent or tear down
-        // the active synced connection on a late write-error completion.
-        guard _snapshotCommitRevision == commitRevision else {
-            lock.unlock()
-            return
-        }
-        if forceSnapshot {
-            _forceSnapshotNextOpen = true
-        }
-        // B11-F1: Treat a failed Hello send as a transport failure for this generation:
-        // cancel/retire the active handle, advance generation so late callbacks from the
-        // retired handle cannot race, and schedule a reconnect.
-        pingWorkItem?.cancel()
-        pingWorkItem = nil
-        let failedHandle = activeHandle
-        activeHandle = nil
-        socketGeneration &+= 1
-        let reconnectGeneration = socketGeneration
+        // B11 R2-F1 + B11-F2: Always retire and reconnect the active handle on a current-generation
+        // Hello write error (a concurrent REST snapshot advancing `_snapshotCommitRevision` does not
+        // prove WS Hello delivery). Use `_snapshotCommitRevision == commitRevision` solely to decide
+        // whether forced-snapshot intent should be re-armed; if an authoritative Snapshot already
+        // committed, the retry naturally sends a delta Hello.
+        // B2-F1: Route through `scheduleSyncResyncLocked` so repeated Hello write failures advance
+        // `consecutiveSyncResyncs` exponential backoff and trip `maxSyncResyncAttempts` (instead of
+        // resetting at `reconnectAttempt = 0` on every `handleOpen`).
+        let shouldForceSnapshot = forceSnapshot && _snapshotCommitRevision == commitRevision
         let detail = Self.formatFailureDetail(error: error, httpStatusCode: nil)
-        needsResyncOnOpen = true
-        let exhausted = scheduleReconnectLocked(generation: reconnectGeneration)
+        let (failedHandle, attempt, exhausted) = scheduleSyncResyncLocked(forceSnapshot: shouldForceSnapshot)
         lock.unlock()
 
         failedHandle?.cancel(with: .abnormalClosure, reason: nil)
-        Self.logger.warning("WS Hello send failed; retiring socket and scheduling reconnect: \(detail, privacy: .public)")
+        Self.logger.warning("WS Hello send failed; retiring socket and scheduling sync resync: \(detail, privacy: .public)")
         onTransportError(error)
         onDisconnectDetail(detail)
         onStateChange(false)
         if exhausted {
+            Self.logger.warning("Sync resync circuit breaker tripped after \(attempt + 1) consecutive Hello send failures")
             onReconnectExhausted()
         }
     }
