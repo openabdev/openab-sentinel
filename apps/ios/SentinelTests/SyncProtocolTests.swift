@@ -3156,4 +3156,305 @@ final class SyncProtocolTests: XCTestCase {
 
         socket.disconnect()
     }
+
+    // MARK: - #450 Hardening: B11-F5 (applySyncGap epoch check) & B10-F4 (snapshot.pending cap)
+
+    func testApplySyncGapRejectsUnestablishedEpochWithoutMutatingState() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1)
+
+        let result = feed.applySyncGap(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            syncEpoch: "ep-unknown",
+            expectedSeq: 1,
+            receivedSeq: 5
+        )
+        XCTAssertEqual(
+            result,
+            .resyncRequired(
+                reason: .unestablishedEpoch(frameType: "gap", receivedEpoch: "ep-unknown"),
+                forceSnapshot: true
+            )
+        )
+        XCTAssertNil(feed.syncEpoch)
+        XCTAssertEqual(feed.lastSeenSeq, 0)
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+    }
+
+    func testApplySyncGapRejectsMismatchedEpochWithoutMutatingState() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-1", initialLastSeenSeq: 10)
+        _ = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-1",
+                snapshotSeq: 10,
+                oldestRetainedSeq: 1,
+                reason: .initial,
+                pending: [makeEvent(id: "evt-keep", cursor: 10, status: .pending)]
+            ),
+            now: now
+        )
+
+        let result = feed.applySyncGap(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            syncEpoch: "ep-foreign",
+            expectedSeq: 11,
+            receivedSeq: 15
+        )
+        XCTAssertEqual(
+            result,
+            .resyncRequired(
+                reason: .epochMismatch(expected: "ep-1", received: "ep-foreign"),
+                forceSnapshot: true
+            )
+        )
+        XCTAssertEqual(feed.syncEpoch, "ep-1")
+        XCTAssertEqual(feed.lastSeenSeq, 10)
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-keep"])
+    }
+
+    func testApplySyncGapAcceptsMatchingEpochAfterNormalization() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-1", initialLastSeenSeq: 10)
+
+        let result = feed.applySyncGap(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            syncEpoch: "  ep-1  ",
+            expectedSeq: 11,
+            receivedSeq: 15
+        )
+        XCTAssertEqual(
+            result,
+            .resyncRequired(
+                reason: .serverGap(epoch: "ep-1", expected: 11, received: 15),
+                forceSnapshot: true
+            )
+        )
+        XCTAssertEqual(feed.syncEpoch, "ep-1")
+        XCTAssertEqual(feed.lastSeenSeq, 10)
+    }
+
+    func testApplySyncSnapshotAcceptsExactPendingCountCap() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1)
+
+        let cap = LiveFeedState.maxSnapshotPendingCount
+        let pending = (1...cap).map { idx in
+            makeEvent(id: "evt-cap-\(idx)", cursor: Int64(idx), status: .pending)
+        }
+        var persisted: (String, UInt64)?
+        var ackedSeq: UInt64?
+
+        let result = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-cap",
+                snapshotSeq: UInt64(cap),
+                oldestRetainedSeq: 1,
+                reason: .initial,
+                pending: pending
+            ),
+            now: now,
+            onCursorPersisted: { persisted = ($0, $1) },
+            onAck: { ackedSeq = $0 }
+        )
+
+        XCTAssertEqual(result, .snapshotApplied(epoch: "ep-cap", snapshotSeq: UInt64(cap)))
+        XCTAssertEqual(feed.currentEvents.count, cap)
+        XCTAssertEqual(feed.syncEpoch, "ep-cap")
+        XCTAssertEqual(feed.lastSeenSeq, UInt64(cap))
+        XCTAssertEqual(persisted?.0, "ep-cap")
+        XCTAssertEqual(persisted?.1, UInt64(cap))
+        XCTAssertEqual(ackedSeq, UInt64(cap))
+    }
+
+    func testApplySyncSnapshotRejectsPendingCountAboveCapFailClosed() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1)
+
+        // Seed valid baseline state so we verify fail-closed preserves all existing state.
+        let baseline = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-base",
+                snapshotSeq: 25,
+                oldestRetainedSeq: 1,
+                reason: .initial,
+                pending: [makeEvent(id: "evt-base", cursor: 25, status: .pending)]
+            ),
+            now: now
+        )
+        XCTAssertEqual(baseline, .snapshotApplied(epoch: "ep-base", snapshotSeq: 25))
+
+        let cap = LiveFeedState.maxSnapshotPendingCount
+        let oversized = (1...(cap + 1)).map { idx in
+            makeEvent(id: "evt-over-\(idx)", cursor: Int64(idx), status: .pending)
+        }
+        var persistedCalled = false
+        var ackCalled = false
+
+        let result = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-new",
+                snapshotSeq: 9_999,
+                oldestRetainedSeq: 1,
+                reason: .requested,
+                pending: oversized
+            ),
+            now: now,
+            onCursorPersisted: { _, _ in persistedCalled = true },
+            onAck: { _ in ackCalled = true }
+        )
+
+        XCTAssertEqual(
+            result,
+            .resyncRequired(
+                reason: .snapshotPendingOverflow(count: cap + 1, limit: cap, snapshotSeq: 9_999),
+                forceSnapshot: true
+            )
+        )
+        XCTAssertEqual(
+            SyncResyncReason.snapshotPendingOverflow(count: cap + 1, limit: cap, snapshotSeq: 9_999).description,
+            "snapshot_pending_overflow(count=\(cap + 1), limit=\(cap), snapshot_seq=9999)"
+        )
+        // Fail-closed assertions: cursor, epoch, events, and callbacks must remain untouched.
+        XCTAssertEqual(feed.syncEpoch, "ep-base")
+        XCTAssertEqual(feed.lastSeenSeq, 25)
+        XCTAssertEqual(feed.highestCursor, 25)
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-base"])
+        XCTAssertFalse(persistedCalled)
+        XCTAssertFalse(ackCalled)
+    }
+
+    @MainActor
+    private func makeConnectedSyncAppState(
+        suiteSuffix: String
+    ) -> (AppState, SyncRecordingTransport, UserDefaults, String) {
+        let suiteName = "sentinel.test.450.\(suiteSuffix).\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.set(endpoint, forKey: "sentinel.endpoint")
+        defaults.set("dev-450-01", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-sync-01", forKey: "sentinel.paired_key_id")
+
+        let transport = SyncRecordingTransport()
+        let appState = AppState(
+            passkeySessionStore: SyncInMemoryPasskeySessionStore(),
+            keyStore: SyncStubKeyStore(),
+            gateClient: SyncStubGateClient(),
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+        transport.opened[0].listener.onOpen(nil)
+        return (appState, transport, defaults, suiteName)
+    }
+
+    @MainActor
+    func testAppStateEmitsDiagnosticForUnestablishedAndMismatchedGapAndOversizedSnapshot() async {
+        // 1. Gap before any snapshot establishes epoch -> unestablishedEpoch diagnostic.
+        do {
+            let (appState, transport, defaults, suiteName) = makeConnectedSyncAppState(suiteSuffix: "unestablished")
+            defer {
+                appState.disconnectEventFeed()
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+            let unestablishedGapJSON = #"{"type":"gap","epoch":"ep-early","expected_seq":1,"received_seq":3}"#
+            transport.opened[0].listener.onMessage(unestablishedGapJSON)
+            for _ in 0..<40 {
+                if appState.syncResyncCount == 1 { break }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertEqual(appState.syncResyncCount, 1)
+            XCTAssertEqual(
+                appState.lastSyncResync?.reason,
+                .unestablishedEpoch(frameType: "gap", receivedEpoch: "ep-early")
+            )
+            XCTAssertEqual(appState.lastSyncResync?.forceSnapshot, true)
+            XCTAssertNil(appState.liveFeedState.syncEpoch)
+        }
+
+        // 2. Mismatched-epoch gap after valid snapshot -> epochMismatch diagnostic, state preserved.
+        do {
+            let (appState, transport, defaults, suiteName) = makeConnectedSyncAppState(suiteSuffix: "mismatch")
+            defer {
+                appState.disconnectEventFeed()
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+            let validSnapJSON = #"{"type":"snapshot","epoch":"ep-450","snapshot_seq":10,"oldest_retained_seq":1,"reason":"initial","pending":[\#(makeEventJSON(id: "evt-450", seq: 10, status: "pending"))]}"#
+            transport.opened[0].listener.onMessage(validSnapJSON)
+            for _ in 0..<40 {
+                if appState.liveFeedState.syncEpoch == "ep-450" && appState.events.map(\.id) == ["evt-450"] { break }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertEqual(appState.liveFeedState.syncEpoch, "ep-450")
+
+            let mismatchGapJSON = #"{"type":"gap","epoch":"ep-wrong","expected_seq":11,"received_seq":15}"#
+            transport.opened[0].listener.onMessage(mismatchGapJSON)
+            for _ in 0..<40 {
+                if appState.syncResyncCount == 1 { break }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertEqual(appState.syncResyncCount, 1)
+            XCTAssertEqual(
+                appState.lastSyncResync?.reason,
+                .epochMismatch(expected: "ep-450", received: "ep-wrong")
+            )
+            XCTAssertEqual(appState.lastSyncResync?.forceSnapshot, true)
+            XCTAssertEqual(appState.events.map(\.id), ["evt-450"])
+            XCTAssertEqual(appState.liveFeedState.lastSeenSeq, 10)
+        }
+
+        // 3. Oversized snapshot (cap + 1) after valid snapshot -> snapshotPendingOverflow diagnostic, state preserved.
+        do {
+            let (appState, transport, defaults, suiteName) = makeConnectedSyncAppState(suiteSuffix: "overflow")
+            defer {
+                appState.disconnectEventFeed()
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+            let validSnapJSON = #"{"type":"snapshot","epoch":"ep-450","snapshot_seq":10,"oldest_retained_seq":1,"reason":"initial","pending":[\#(makeEventJSON(id: "evt-450", seq: 10, status: "pending"))]}"#
+            transport.opened[0].listener.onMessage(validSnapJSON)
+            for _ in 0..<40 {
+                if appState.liveFeedState.syncEpoch == "ep-450" && appState.events.map(\.id) == ["evt-450"] { break }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertEqual(appState.liveFeedState.syncEpoch, "ep-450")
+
+            let cap = LiveFeedState.maxSnapshotPendingCount
+            let oversizedItems = (1...(cap + 1))
+                .map { idx in makeEventJSON(id: "evt-over-\(idx)", seq: UInt64(idx), status: "pending") }
+                .joined(separator: ",")
+            let oversizedSnapJSON = #"{"type":"snapshot","epoch":"ep-450","snapshot_seq":9999,"oldest_retained_seq":1,"reason":"requested","pending":[\#(oversizedItems)]}"#
+            transport.opened[0].listener.onMessage(oversizedSnapJSON)
+            for _ in 0..<40 {
+                if appState.syncResyncCount == 1 { break }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertEqual(appState.syncResyncCount, 1)
+            XCTAssertEqual(
+                appState.lastSyncResync?.reason,
+                .snapshotPendingOverflow(count: cap + 1, limit: cap, snapshotSeq: 9_999)
+            )
+            XCTAssertEqual(appState.lastSyncResync?.forceSnapshot, true)
+            XCTAssertEqual(appState.events.map(\.id), ["evt-450"])
+            XCTAssertEqual(appState.liveFeedState.lastSeenSeq, 10)
+        }
+    }
 }

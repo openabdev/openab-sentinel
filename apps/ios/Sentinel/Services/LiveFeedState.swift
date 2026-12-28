@@ -12,6 +12,12 @@ struct RetainedExpiredCard: Equatable {
 /// `status=pending` snapshot reconcile, ghost pruning, E13 non-resurrection, post-snapshot
 /// live WS preservation, daemon cursor reset handling, and inert grey expired cards (#304).
 final class LiveFeedState {
+    /// Defense-in-depth cap on `snapshot.pending` count (`#450`, B10-F4).
+    /// Matches the server's `passthrough.max_held_total` hard upper bound (`1_024`)
+    /// and exceeds `DEFAULT_SNAPSHOT_GAP_THRESHOLD` (`500`) so legitimate full
+    /// snapshots are accepted while malformed/hostile payloads fail closed.
+    static let maxSnapshotPendingCount: Int = 1_024
+
     private(set) var activeEndpoint: String = ""
     private(set) var activeEpoch: UInt64 = 0
     private(set) var highestCursor: Int64 = 0
@@ -190,6 +196,17 @@ final class LiveFeedState {
     ) -> SyncApplyResult {
         guard !isDemoMode, epoch == activeEpoch, activeEndpoint == endpoint else {
             return .ignoredInactive
+        }
+        // Fail closed on oversized snapshot.pending before any state mutation (B10-F4, #450).
+        if snapshot.pending.count > Self.maxSnapshotPendingCount {
+            return .resyncRequired(
+                reason: .snapshotPendingOverflow(
+                    count: snapshot.pending.count,
+                    limit: Self.maxSnapshotPendingCount,
+                    snapshotSeq: snapshot.snapshotSeq
+                ),
+                forceSnapshot: true
+            )
         }
         let normalizedEpoch = Self.normalizeInstanceId(snapshot.epoch) ?? snapshot.epoch
         // Reject same-epoch rollback (B5-F2): never rewind lastSeenSeq or overwrite newer state.
@@ -406,18 +423,34 @@ final class LiveFeedState {
         return .replayComplete(epoch: receivedEpoch, latestSeq: latestSeq)
     }
 
-    /// Handles a `ServerSyncMessage.gap` frame from the server (`#422`).
+    /// Handles a `ServerSyncMessage.gap` frame from the server (`#422`, hardened in `#450` B11-F5).
+    /// Independently verifies `syncEpoch` before reporting a server gap so frames on an
+    /// unestablished or mismatched epoch emit the exact epoch diagnostic and never mutate state.
     @discardableResult
     func applySyncGap(
         endpoint: String,
         epoch: UInt64,
         isDemoMode: Bool,
-        syncEpoch receivedEpoch: String,
+        syncEpoch receivedEpochRaw: String,
         expectedSeq: UInt64,
         receivedSeq: UInt64
     ) -> SyncApplyResult {
         guard !isDemoMode, epoch == activeEpoch, activeEndpoint == endpoint else {
             return .ignoredInactive
+        }
+        let receivedEpoch = Self.normalizeInstanceId(receivedEpochRaw) ?? receivedEpochRaw
+        // Only Snapshot may establish syncEpoch (B10-F3 / B11-F5).
+        guard let expectedEpoch = syncEpoch else {
+            return .resyncRequired(
+                reason: .unestablishedEpoch(frameType: "gap", receivedEpoch: receivedEpoch),
+                forceSnapshot: true
+            )
+        }
+        if receivedEpoch != expectedEpoch {
+            return .resyncRequired(
+                reason: .epochMismatch(expected: expectedEpoch, received: receivedEpoch),
+                forceSnapshot: true
+            )
         }
         return .resyncRequired(
             reason: .serverGap(epoch: receivedEpoch, expected: expectedSeq, received: receivedSeq),
