@@ -86,8 +86,10 @@ import com.ttmuse.sentinel.push.ApprovalNotifier
 import com.ttmuse.sentinel.push.FcmRegistration
 import com.ttmuse.sentinel.push.NewCardHaptics
 import com.ttmuse.sentinel.push.NewCardTracker
+import com.ttmuse.sentinel.store.DecisionSubmitErrorAction
 import com.ttmuse.sentinel.store.ExpiryPolicy
 import com.ttmuse.sentinel.store.LiveFeedState
+import com.ttmuse.sentinel.store.applyDecisionSubmitErrorToFeed
 import com.ttmuse.sentinel.store.ProfileStore
 import com.ttmuse.sentinel.store.UnpairResult
 import com.ttmuse.sentinel.store.removeLocalProfileOnly
@@ -1986,23 +1988,34 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             pushStateToWebView()
             Toast.makeText(this@MainActivity, e.message, Toast.LENGTH_LONG).show()
         } catch (e: Exception) {
-            if (ExpiryPolicy.isExpiredHttpError(e)) {
-                discardExpiredLocally(
-                    eventId = event.id,
-                    fallbackEvent = event,
-                    showToast = false,
-                    refreshHistory = drawerState.selectedDestination == DrawerDestination.HISTORY
-                )
-                if (::expandedCardView.isInitialized && expandedCardView.activeEventId() == event.id) {
-                    expandedCardView.finishDecision(eventStillPending = false, expiredNow = true)
+            when (applyDecisionSubmitErrorToFeed(liveFeedState, event.id, e)) {
+                DecisionSubmitErrorAction.DISCARD_EXPIRED -> {
+                    discardExpiredLocally(
+                        eventId = event.id,
+                        fallbackEvent = event,
+                        showToast = false,
+                        refreshHistory = drawerState.selectedDestination == DrawerDestination.HISTORY
+                    )
+                    if (::expandedCardView.isInitialized && expandedCardView.activeEventId() == event.id) {
+                        expandedCardView.finishDecision(eventStillPending = false, expiredNow = true)
+                    }
+                    Toast.makeText(this@MainActivity, lctx().getString(R.string.detail_expired_banner), Toast.LENGTH_LONG).show()
                 }
-                Toast.makeText(this@MainActivity, lctx().getString(R.string.detail_expired_banner), Toast.LENGTH_LONG).show()
-            } else {
-                if (::expandedCardView.isInitialized && expandedCardView.activeEventId() == event.id) {
-                    expandedCardView.finishDecision(eventStillPending = true, expiredNow = false)
+                DecisionSubmitErrorAction.DISCARD_ALREADY_GONE -> {
+                    ApprovalNotifier.cancelNotification(this@MainActivity, event.id)
+                    if (::expandedCardView.isInitialized && expandedCardView.activeEventId() == event.id) {
+                        expandedCardView.finishDecision(eventStillPending = false, expiredNow = false)
+                        expandedCardView.clearAndHide()
+                    }
+                    pushStateToWebView()
                 }
-                pushStateToWebView()
-                Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_submit_failed, e.message ?: ""), Toast.LENGTH_LONG).show()
+                DecisionSubmitErrorAction.KEEP_PENDING_AND_SHOW_ERROR -> {
+                    if (::expandedCardView.isInitialized && expandedCardView.activeEventId() == event.id) {
+                        expandedCardView.finishDecision(eventStillPending = true, expiredNow = false)
+                    }
+                    pushStateToWebView()
+                    Toast.makeText(this@MainActivity, lctx().getString(R.string.toast_submit_failed, e.message ?: ""), Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
