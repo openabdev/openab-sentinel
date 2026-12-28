@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -14,11 +15,13 @@ use sentinel_gate_core::{
     build_router, canonical_decision_preimage, canonical_pairing_preimage, format_rfc3339,
     validate_signed_at, verify_decision_signature, verify_whois_enforce, DecisionKind, EventStatus,
     GateConfig, GateEvent, GateStore, PairingCompleteRequest, PeerIdentity, PublishEventInput,
-    RiskLevel, ScanSummary, SignedDecisionRequest, PAIRING_COMPLETE_MAX_BYTES,
+    RiskLevel, ScanSummary, SignedDecisionRequest, DEFAULT_SYNC_BROADCAST_CAPACITY,
+    PAIRING_CHALLENGE_TTL_SECS, PAIRING_COMPLETE_MAX_BYTES,
 };
 use serde_json::{json, Value};
 use time::{Duration, OffsetDateTime};
 use tokio::net::TcpListener;
+use tokio::sync::Barrier;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tower::ServiceExt;
@@ -1905,4 +1908,262 @@ async fn websocket_same_cursor_autopilot_deadline_clear_is_forwarded() {
     );
 
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ws_concurrent_connect_publish_loop_delivers_all_events_without_gaps_or_duplicates() {
+    const ROUNDS: usize = 12;
+    const EVENTS_PER_ROUND: usize = 32;
+
+    let store = make_store();
+    let key = TestKey::generate();
+    enroll_alice(&store, &key);
+
+    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    for round in 0..ROUNDS {
+        let since = (round * EVENTS_PER_ROUND) as u64;
+        let barrier = Arc::new(Barrier::new(2));
+        let pub_barrier = Arc::clone(&barrier);
+        let pub_store = store.clone();
+
+        let pub_handle = tokio::spawn(async move {
+            let now = OffsetDateTime::now_utc();
+            pub_barrier.wait().await;
+            let mut published_cursors = Vec::with_capacity(EVENTS_PER_ROUND);
+            for i in 0..EVENTS_PER_ROUND {
+                let id = format!("evt_conc_r{round}_{i}");
+                let published = pub_store
+                    .publish_event_atomic(
+                        sample_event_input(&id, now + Duration::minutes(10), RiskLevel::Orange),
+                        now,
+                    )
+                    .expect("concurrent publish must succeed");
+                published_cursors.push(published.event.cursor);
+                if i % 2 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            published_cursors
+        });
+
+        barrier.wait().await;
+        for _ in 0..(round % 4) {
+            tokio::task::yield_now().await;
+        }
+
+        let url = format!("ws://{addr}/api/v1/events/stream?since={since}");
+        let (mut ws, _) = connect_async(&url).await.expect("ws connect");
+
+        let mut seen = HashSet::with_capacity(EVENTS_PER_ROUND);
+        for i in 0..EVENTS_PER_ROUND {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+                .await
+                .unwrap_or_else(|_| panic!("round {round} event {i} timed out"))
+                .expect("ws stream ended prematurely")
+                .expect("ws frame error");
+            let text = msg
+                .into_text()
+                .unwrap_or_else(|e| panic!("round {round} event {i} non-text frame: {e}"));
+            let evt: GateEvent = serde_json::from_str(&text)
+                .unwrap_or_else(|e| panic!("round {round} event {i} invalid GateEvent JSON: {e}"));
+            let expected_cursor = since + (i as u64) + 1;
+            let expected_id = format!("evt_conc_r{round}_{i}");
+            assert_eq!(
+                evt.cursor, expected_cursor,
+                "round {round} cursor mismatch (gap or reorder)"
+            );
+            assert_eq!(evt.id, expected_id, "round {round} event id mismatch");
+            assert!(
+                seen.insert(evt.id),
+                "round {round} duplicate event delivered"
+            );
+        }
+
+        let published_cursors = pub_handle.await.expect("publisher task panicked");
+        let expected_cursors: Vec<u64> =
+            ((since + 1)..=(since + EVENTS_PER_ROUND as u64)).collect();
+        assert_eq!(published_cursors, expected_cursors);
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), ws.next())
+                .await
+                .is_err(),
+            "round {round} must not emit duplicate trailing frames"
+        );
+        drop(ws);
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn ws_lagged_broadcast_buffer_emits_resync_and_closes_1013() {
+    assert_eq!(DEFAULT_SYNC_BROADCAST_CAPACITY, 256);
+
+    let store = make_store();
+    let key = TestKey::generate();
+    let now = OffsetDateTime::now_utc();
+    enroll_alice(&store, &key);
+
+    let app = make_app(store.clone(), Some(PeerIdentity::new(ALICE, None)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let url = format!("ws://{addr}/api/v1/events/stream");
+    let (mut ws, _) = connect_async(&url).await.expect("ws connect");
+
+    // Publish and read one seed event so the server handler is definitely parked in the live
+    // broadcast select! loop with `last_sent_seq == seed.event.cursor`.
+    let seed = store
+        .publish_event_atomic(
+            sample_event_input("evt_lag_seed", now + Duration::minutes(10), RiskLevel::None),
+            now,
+        )
+        .unwrap();
+    let seed_msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("seed event should arrive")
+        .unwrap()
+        .unwrap();
+    let seed_evt: GateEvent = serde_json::from_str(&seed_msg.into_text().unwrap()).unwrap();
+    assert_eq!(seed_evt.id, "evt_lag_seed");
+    assert_eq!(seed_evt.cursor, seed.event.cursor);
+
+    // Overflow the 256-slot broadcast buffer synchronously without yielding to the current-thread
+    // runtime so `rx.recv()` deterministically hits `RecvError::Lagged`.
+    const OVERFLOW: usize = 64;
+    let total_burst = DEFAULT_SYNC_BROADCAST_CAPACITY + OVERFLOW;
+    for i in 0..total_burst {
+        store
+            .publish_event_atomic(
+                sample_event_input(
+                    &format!("evt_lag_burst_{i}"),
+                    now + Duration::minutes(10),
+                    RiskLevel::Orange,
+                ),
+                now,
+            )
+            .unwrap();
+    }
+
+    // Server must emit a `type: "resync"` frame followed by Close(1013, "lagged_resync").
+    let resync_msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("expected resync text frame on broadcast lag")
+        .expect("stream closed before resync frame")
+        .expect("ws error reading resync frame");
+    let resync_val: Value = serde_json::from_str(&resync_msg.into_text().unwrap()).unwrap();
+    assert_eq!(resync_val["type"], json!("resync"));
+    assert_eq!(resync_val["last_cursor"], json!(seed.event.cursor));
+    assert_eq!(resync_val["skipped"], json!(OVERFLOW));
+
+    let close_msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("expected 1013 close frame after resync")
+        .expect("stream ended without close frame")
+        .expect("ws error reading close frame");
+    match close_msg {
+        WsMessage::Close(Some(frame)) => {
+            assert_eq!(
+                u16::from(frame.code),
+                1013,
+                "expected WebSocket 1013 Try Again Later close code"
+            );
+            assert_eq!(frame.reason.as_str(), "lagged_resync");
+        }
+        other => panic!("expected Close(1013, lagged_resync), got {other:?}"),
+    }
+
+    server.abort();
+}
+
+#[test]
+fn pairing_challenge_ttl_expiry_boundary() {
+    assert_eq!(PAIRING_CHALLENGE_TTL_SECS, 300);
+
+    let store = make_store();
+    let t0 = OffsetDateTime::now_utc();
+
+    let build_signed_req = |key: &TestKey, device_id: &str, key_id: &str, challenge: String| {
+        let preimage = canonical_pairing_preimage(
+            RP_ID,
+            &ALICE.to_ascii_lowercase(),
+            device_id,
+            key_id,
+            &challenge,
+        )
+        .unwrap();
+        PairingCompleteRequest {
+            device_id: device_id.to_string(),
+            key_id: key_id.to_string(),
+            public_key_x963_b64: key.pub_x963_b64.clone(),
+            challenge,
+            challenge_signature_der_b64: key.sign_der_b64(preimage.as_bytes()),
+            passkey_credential_id: None,
+            apns_token: None,
+            apns_environment: None,
+            fcm_token: None,
+            locale: None,
+            simulated: false,
+        }
+    };
+
+    // Boundary 1: completing at exactly t0 + 300s succeeds.
+    let key_ok = TestKey::generate();
+    let opts_ok = store.issue_pairing_challenge(ALICE, t0).unwrap();
+    let req_ok = build_signed_req(
+        &key_ok,
+        "dev_ttl_exact_300",
+        "key_ttl_ok",
+        opts_ok.challenge,
+    );
+    let enrolled = store
+        .enroll_device(
+            &req_ok,
+            ALICE,
+            t0 + Duration::seconds(PAIRING_CHALLENGE_TTL_SECS),
+        )
+        .expect("pairing completion at exactly t0+300s must succeed");
+    assert_eq!(enrolled.device_id, "dev_ttl_exact_300");
+    assert!(store.is_device_active("dev_ttl_exact_300"));
+
+    // Boundary 2: completing at t0 + 301s fails closed with 401 invalid_challenge.
+    let key_exp = TestKey::generate();
+    let opts_exp = store.issue_pairing_challenge(ALICE, t0).unwrap();
+    let req_exp = build_signed_req(
+        &key_exp,
+        "dev_ttl_expired_301",
+        "key_ttl_exp",
+        opts_exp.challenge,
+    );
+    let err = store
+        .enroll_device(
+            &req_exp,
+            ALICE,
+            t0 + Duration::seconds(PAIRING_CHALLENGE_TTL_SECS + 1),
+        )
+        .expect_err("pairing completion at t0+301s must fail");
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(err.code, "invalid_challenge");
+    assert!(!store.is_device_active("dev_ttl_expired_301"));
+
+    // Expired challenge must also be single-use consumed (cannot be replayed even at t0+300s).
+    let replay_err = store
+        .enroll_device(
+            &req_exp,
+            ALICE,
+            t0 + Duration::seconds(PAIRING_CHALLENGE_TTL_SECS),
+        )
+        .expect_err("consumed expired challenge must not be replayable");
+    assert_eq!(replay_err.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(replay_err.code, "invalid_challenge");
 }
