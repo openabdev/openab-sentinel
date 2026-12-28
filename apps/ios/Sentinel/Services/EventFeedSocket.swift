@@ -181,6 +181,7 @@ final class EventFeedSocket {
 
     private let lock = NSRecursiveLock()
     private var _lastCursor: Int64
+    private var _lastOpenedSinceCursor: Int64 = 0
     private var _bearerToken: String?
     private let locale: String?
     private var stopped = false
@@ -195,6 +196,12 @@ final class EventFeedSocket {
         lock.lock()
         defer { lock.unlock() }
         return _lastCursor
+    }
+
+    var lastOpenedSinceCursor: Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastOpenedSinceCursor
     }
 
     var bearerToken: String? {
@@ -427,6 +434,41 @@ final class EventFeedSocket {
         lock.unlock()
     }
 
+    /// Updates `lastCursor` to the effective `since` cursor for `pendingEvents`.
+    /// If the currently active socket was opened with `since >= minPendingCursor`
+    /// (so server `sent_display_meta` could not include that pending card), forces
+    /// a single fresh reconnect at the lower effective cursor without looping resync.
+    /// Returns `true` if a reconnect was triggered.
+    @discardableResult
+    func ensureCursorCoversPending(latestCursor: Int64, pendingEvents: [GateEvent]) -> Bool {
+        let effectiveSince = AppState.effectiveWsSinceCursor(
+            lastCursor: latestCursor,
+            pendingEvents: pendingEvents
+        )
+        let minPendingCursor = pendingEvents
+            .filter { $0.status == .pending && $0.cursor > 0 }
+            .map(\.cursor)
+            .min()
+
+        lock.lock()
+        _lastCursor = max(0, effectiveSince)
+        guard let minPendingCursor,
+              !stopped,
+              activeHandle != nil,
+              minPendingCursor <= _lastOpenedSinceCursor else {
+            lock.unlock()
+            return false
+        }
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        reconnectAttempt = 0
+        needsResyncOnOpen = false
+        let previous = openSocketLocked()
+        lock.unlock()
+        previous?.cancel(with: .normalClosure, reason: nil)
+        return true
+    }
+
     /// Resets `lastCursor` and immediately reconnects with `since=<cursor>` so the server
     /// replays from the new cursor after a daemon restart.
     func resetCursorAndReconnect(_ cursor: Int64) {
@@ -453,11 +495,12 @@ final class EventFeedSocket {
         let previous = activeHandle
         activeHandle = nil
 
+        let sinceCursor = max(0, _lastCursor)
         let request: URLRequest
         do {
             request = try Self.buildStreamRequest(
                 baseUrl: baseUrl,
-                since: _lastCursor,
+                since: sinceCursor,
                 bearerToken: _bearerToken,
                 locale: locale
             )
@@ -494,6 +537,7 @@ final class EventFeedSocket {
             }
         )
 
+        _lastOpenedSinceCursor = sinceCursor
         let handle = feedTransport.openWebSocket(request: request, listener: listener)
         activeHandle = handle
         receiveNext(handle: handle, generation: generation)

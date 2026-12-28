@@ -156,61 +156,111 @@ enum ConnectionStatusFormatter {
             return (.disconnected, "Device key missing — re-pair required")
         }
 
+        let ws = resolveWebSocketPhase(
+            transportBoundToActiveEndpoint: transportBoundToActiveEndpoint,
+            wsConnected: wsConnected,
+            wsConnecting: wsConnecting,
+            wsHasConnectedInSession: wsHasConnectedInSession,
+            wsReconnectExhausted: wsReconnectExhausted,
+            wsDisconnectDetail: wsDisconnectDetail
+        )
+
         switch connectionMode {
         case .websocket:
-            if wsConnected {
-                if transportBoundToActiveEndpoint {
-                    return (.connected, nil)
-                }
-                return (.disconnected, "Transport endpoint mismatch")
-            }
-            let detail = wsDisconnectDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let cleanDetail = (detail?.isEmpty == false) ? detail : nil
-            if wsReconnectExhausted {
-                let detailText = cleanDetail ?? "Connection failed"
-                return (.disconnected, "\(detailText) — Retrying automatically…")
-            }
-            if wsConnecting && wsHasConnectedInSession {
-                return (.reconnecting, cleanDetail)
-            }
-            if wsConnecting {
-                return (cleanDetail != nil ? .reconnecting : .connecting, cleanDetail)
-            }
-            return (.disconnected, cleanDetail)
+            return ws
 
         case .apns:
-            let notSyncedMessage = "APNs token not synced for active endpoint"
-            switch apnsRegistrationState {
-            case .registered(let registeredToken):
-                switch apnsTokenSyncState {
-                case .synced(let syncedToken):
-                    if apnsSyncMatchesActiveTarget && syncedToken == registeredToken {
-                        return (.connected, nil)
-                    }
-                    return apnsSyncInFlightMatchesActiveTarget
-                        ? (.connecting, nil)
-                        : (.disconnected, notSyncedMessage)
-                case .idle:
-                    return apnsSyncInFlightMatchesActiveTarget
-                        ? (.connecting, nil)
-                        : (.disconnected, notSyncedMessage)
-                case .failed(let message):
-                    if apnsFailureMatchesActiveTarget {
-                        return (.disconnected, message)
-                    }
-                    return apnsSyncInFlightMatchesActiveTarget
-                        ? (.connecting, nil)
-                        : (.disconnected, notSyncedMessage)
+            let apns = resolveAPNsPhase(
+                apnsRegistrationState: apnsRegistrationState,
+                apnsTokenSyncState: apnsTokenSyncState,
+                apnsSyncMatchesActiveTarget: apnsSyncMatchesActiveTarget,
+                apnsFailureMatchesActiveTarget: apnsFailureMatchesActiveTarget,
+                apnsSyncInFlightMatchesActiveTarget: apnsSyncInFlightMatchesActiveTarget
+            )
+            // In .apns mode, foreground live transitions require the foreground WebSocket
+            // AND background wakeups require APNs token sync. Never show green .connected
+            // unless both are healthy; surface the worst phase (.disconnected > .reconnecting
+            // > .connecting > .connected).
+            if ws.phase == .disconnected {
+                return (.disconnected, ws.lastError ?? apns.lastError ?? "Event stream disconnected")
+            }
+            if apns.phase == .disconnected {
+                return apns
+            }
+            if ws.phase == .reconnecting || ws.phase == .connecting {
+                return ws
+            }
+            return apns
+        }
+    }
+
+    private static func resolveWebSocketPhase(
+        transportBoundToActiveEndpoint: Bool,
+        wsConnected: Bool,
+        wsConnecting: Bool,
+        wsHasConnectedInSession: Bool,
+        wsReconnectExhausted: Bool,
+        wsDisconnectDetail: String?
+    ) -> (phase: ConnectionPhase, lastError: String?) {
+        if wsConnected {
+            if transportBoundToActiveEndpoint {
+                return (.connected, nil)
+            }
+            return (.disconnected, "Transport endpoint mismatch")
+        }
+        let detail = wsDisconnectDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDetail = (detail?.isEmpty == false) ? detail : nil
+        if wsReconnectExhausted {
+            let detailText = cleanDetail ?? "Connection failed"
+            return (.disconnected, "\(detailText) — Retrying automatically…")
+        }
+        if wsConnecting && wsHasConnectedInSession {
+            return (.reconnecting, cleanDetail)
+        }
+        if wsConnecting {
+            return (cleanDetail != nil ? .reconnecting : .connecting, cleanDetail)
+        }
+        return (.disconnected, cleanDetail)
+    }
+
+    private static func resolveAPNsPhase(
+        apnsRegistrationState: APNsRegistrationState,
+        apnsTokenSyncState: APNsTokenSyncState,
+        apnsSyncMatchesActiveTarget: Bool,
+        apnsFailureMatchesActiveTarget: Bool,
+        apnsSyncInFlightMatchesActiveTarget: Bool
+    ) -> (phase: ConnectionPhase, lastError: String?) {
+        let notSyncedMessage = "APNs token not synced for active endpoint"
+        switch apnsRegistrationState {
+        case .registered(let registeredToken):
+            switch apnsTokenSyncState {
+            case .synced(let syncedToken):
+                if apnsSyncMatchesActiveTarget && syncedToken == registeredToken {
+                    return (.connected, nil)
                 }
+                return apnsSyncInFlightMatchesActiveTarget
+                    ? (.connecting, nil)
+                    : (.disconnected, notSyncedMessage)
             case .idle:
                 return apnsSyncInFlightMatchesActiveTarget
                     ? (.connecting, nil)
                     : (.disconnected, notSyncedMessage)
-            case .denied:
-                return (.disconnected, "Push notifications denied")
             case .failed(let message):
-                return (.disconnected, message)
+                if apnsFailureMatchesActiveTarget {
+                    return (.disconnected, message)
+                }
+                return apnsSyncInFlightMatchesActiveTarget
+                    ? (.connecting, nil)
+                    : (.disconnected, notSyncedMessage)
             }
+        case .idle:
+            return apnsSyncInFlightMatchesActiveTarget
+                ? (.connecting, nil)
+                : (.disconnected, notSyncedMessage)
+        case .denied:
+            return (.disconnected, "Push notifications denied")
+        case .failed(let message):
+            return (.disconnected, message)
         }
     }
 

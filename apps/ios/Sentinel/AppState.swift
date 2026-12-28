@@ -209,9 +209,10 @@ final class AppState: ObservableObject {
             activePreferences.set(endpoint, forKey: DefaultsKeys.endpoint)
             if oldValue != endpoint {
                 disconnectEventFeed()
-                if !isDemoMode, isAuthenticated, connectionMode == .websocket {
+                if !isDemoMode, isAuthenticated {
                     connectEventFeedIfNeeded()
-                } else if !isDemoMode, connectionMode == .apns, activePairedDeviceId != nil {
+                }
+                if !isDemoMode, connectionMode == .apns, activePairedDeviceId != nil {
                     Task { @MainActor [weak self] in
                         await self?.syncAPNsTokenIfAvailable()
                     }
@@ -249,14 +250,10 @@ final class AppState: ObservableObject {
         didSet {
             guard !isSwitchingProfile else { return }
             activePreferences.set(connectionMode.rawValue, forKey: DefaultsKeys.connectionMode)
-            if connectionMode == .websocket {
-                connectEventFeedIfNeeded()
-            } else {
-                disconnectEventFeed()
-                if !isDemoMode, activePairedDeviceId != nil {
-                    Task { @MainActor [weak self] in
-                        await self?.syncAPNsTokenIfAvailable()
-                    }
+            connectEventFeedIfNeeded()
+            if connectionMode == .apns, !isDemoMode, activePairedDeviceId != nil {
+                Task { @MainActor [weak self] in
+                    await self?.syncAPNsTokenIfAvailable()
                 }
             }
         }
@@ -1808,7 +1805,7 @@ final class AppState: ObservableObject {
     }
 
     /// Foreground entry point: reconciles pending events via full `status=pending` snapshot
-    /// and reconnects the foreground WebSocket when `connectionMode == .websocket`.
+    /// and maintains the foreground WebSocket regardless of `connectionMode`.
     func handleSceneDidBecomeActive() {
         bootstrapForegroundFeedIfNeeded()
     }
@@ -1823,8 +1820,9 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Connects the dedicated foreground WebSocket feed when paired, not in Demo Mode,
-    /// and configured for `ConnectionMode.websocket`.
+    /// Connects the dedicated foreground WebSocket feed when paired and not in Demo Mode,
+    /// regardless of `connectionMode` (APNs handles background wakeups; foreground WS
+    /// delivers real-time state transitions including Autopilot auto-approvals).
     private var isPasskeyBlockedForFeed: Bool {
         switch passkeyState {
         case .expired, .credentialLost:
@@ -1852,7 +1850,6 @@ final class AppState: ObservableObject {
 
     func connectEventFeedIfNeeded(resyncOnOpen: Bool = false) {
         guard !isDemoMode,
-              connectionMode == .websocket,
               activePairedDeviceId != nil,
               !isPasskeyBlockedForFeed else {
             return
@@ -2033,7 +2030,6 @@ final class AppState: ObservableObject {
     private func startNetworkPathMonitorIfNeeded() {
         guard !isNetworkPathMonitorActive,
               !isDemoMode,
-              connectionMode == .websocket,
               activePairedDeviceId != nil,
               !isPasskeyBlockedForFeed else {
             return
@@ -2089,7 +2085,6 @@ final class AppState: ObservableObject {
             lastAppliedNetworkPathEventSequence = eventSequence
         }
         guard !isDemoMode,
-              connectionMode == .websocket,
               activePairedDeviceId != nil,
               !isPasskeyBlockedForFeed else {
             return
@@ -2118,7 +2113,6 @@ final class AppState: ObservableObject {
             lastAppliedNetworkPathEventSequence = eventSequence
         }
         guard !isDemoMode,
-              connectionMode == .websocket,
               activePairedDeviceId != nil,
               !isPasskeyBlockedForFeed,
               !wsConnected else {
@@ -2219,6 +2213,7 @@ final class AppState: ObservableObject {
             guard profileGeneration == capturedGeneration else { return .noData }
             let previousIds = Set(events.map(\.id))
             let now = nowProvider()
+            var didReconnectForPending = false
             let accepted = liveFeedState.reconcileSnapshotIfActive(
                 endpoint: trimmedEndpoint,
                 epoch: capturedGeneration,
@@ -2236,15 +2231,13 @@ final class AppState: ObservableObject {
                         cursor: cursor,
                         instanceId: snapshot.instanceId
                     )
-                    self.eventSocket?.setCursor(
-                        Self.effectiveWsSinceCursor(
-                            lastCursor: cursor,
-                            pendingEvents: self.liveFeedState.currentEvents
-                        )
-                    )
+                    didReconnectForPending = self.eventSocket?.ensureCursorCoversPending(
+                        latestCursor: cursor,
+                        pendingEvents: self.liveFeedState.currentEvents
+                    ) ?? false
                 },
                 onCursorRegressed: { [weak self] resetCursor in
-                    guard let self else { return }
+                    guard let self, !didReconnectForPending else { return }
                     self.eventSocket?.resetCursorAndReconnect(
                         Self.effectiveWsSinceCursor(
                             lastCursor: resetCursor,

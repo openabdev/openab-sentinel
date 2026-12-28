@@ -154,6 +154,20 @@ final class ConnectionStatusTests: XCTestCase {
             isDemoMode: false,
             isPaired: true,
             connectionMode: .apns,
+            wsConnected: true,
+            wsConnecting: false,
+            wsHasConnectedInSession: true,
+            wsDisconnectDetail: nil,
+            apnsRegistrationState: .registered(tokenHex: "abc"),
+            apnsTokenSyncState: .synced(tokenHex: "abc")
+        )
+        XCTAssertEqual(apnsSynced.phase, .connected)
+        XCTAssertNil(apnsSynced.lastError)
+
+        let apnsSyncedWsDisconnected = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode: false,
+            isPaired: true,
+            connectionMode: .apns,
             wsConnected: false,
             wsConnecting: false,
             wsHasConnectedInSession: false,
@@ -161,15 +175,30 @@ final class ConnectionStatusTests: XCTestCase {
             apnsRegistrationState: .registered(tokenHex: "abc"),
             apnsTokenSyncState: .synced(tokenHex: "abc")
         )
-        XCTAssertEqual(apnsSynced.phase, .connected)
+        XCTAssertEqual(apnsSyncedWsDisconnected.phase, .disconnected)
+        XCTAssertEqual(apnsSyncedWsDisconnected.lastError, "Event stream disconnected")
+
+        let apnsSyncedWsReconnecting = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode: false,
+            isPaired: true,
+            connectionMode: .apns,
+            wsConnected: false,
+            wsConnecting: true,
+            wsHasConnectedInSession: true,
+            wsDisconnectDetail: "closed 1006",
+            apnsRegistrationState: .registered(tokenHex: "abc"),
+            apnsTokenSyncState: .synced(tokenHex: "abc")
+        )
+        XCTAssertEqual(apnsSyncedWsReconnecting.phase, .reconnecting)
+        XCTAssertEqual(apnsSyncedWsReconnecting.lastError, "closed 1006")
 
         let apnsSyncing = ConnectionStatusFormatter.resolvePhase(
             isDemoMode: false,
             isPaired: true,
             connectionMode: .apns,
-            wsConnected: false,
+            wsConnected: true,
             wsConnecting: false,
-            wsHasConnectedInSession: false,
+            wsHasConnectedInSession: true,
             wsDisconnectDetail: nil,
             apnsRegistrationState: .registered(tokenHex: "abc"),
             apnsTokenSyncState: .idle,
@@ -400,10 +429,10 @@ final class ConnectionStatusTests: XCTestCase {
             isPaired: true,
             keyPresent: true,
             connectionMode: .apns,
-            transportBoundToActiveEndpoint: false,
-            wsConnected: false,
+            transportBoundToActiveEndpoint: true,
+            wsConnected: true,
             wsConnecting: false,
-            wsHasConnectedInSession: false,
+            wsHasConnectedInSession: true,
             wsDisconnectDetail: nil,
             apnsRegistrationState: .registered(tokenHex: "tok-a"),
             apnsTokenSyncState: .failed("HTTP 502"),
@@ -413,6 +442,60 @@ final class ConnectionStatusTests: XCTestCase {
         )
         XCTAssertEqual(foreignFailureWhileInFlight.phase, .connecting)
         XCTAssertNil(foreignFailureWhileInFlight.lastError)
+    }
+
+    func testResolvePhaseAPNsNeverShowsGreenWhenForegroundWSIsDown() {
+        let wsDeadWithDetail = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode: false,
+            isPaired: true,
+            keyPresent: true,
+            connectionMode: .apns,
+            transportBoundToActiveEndpoint: true,
+            wsConnected: false,
+            wsConnecting: false,
+            wsHasConnectedInSession: true,
+            wsReconnectExhausted: true,
+            wsDisconnectDetail: "HTTP 502 Bad Gateway",
+            apnsRegistrationState: .registered(tokenHex: "tok-a"),
+            apnsTokenSyncState: .synced(tokenHex: "tok-a"),
+            apnsSyncMatchesActiveTarget: true
+        )
+        XCTAssertEqual(wsDeadWithDetail.phase, .disconnected)
+        XCTAssertEqual(wsDeadWithDetail.lastError, "HTTP 502 Bad Gateway — Retrying automatically…")
+
+        let wsConnecting = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode: false,
+            isPaired: true,
+            keyPresent: true,
+            connectionMode: .apns,
+            transportBoundToActiveEndpoint: true,
+            wsConnected: false,
+            wsConnecting: true,
+            wsHasConnectedInSession: false,
+            wsDisconnectDetail: nil,
+            apnsRegistrationState: .registered(tokenHex: "tok-a"),
+            apnsTokenSyncState: .synced(tokenHex: "tok-a"),
+            apnsSyncMatchesActiveTarget: true
+        )
+        XCTAssertEqual(wsConnecting.phase, .connecting)
+        XCTAssertNil(wsConnecting.lastError)
+
+        let wsEndpointMismatch = ConnectionStatusFormatter.resolvePhase(
+            isDemoMode: false,
+            isPaired: true,
+            keyPresent: true,
+            connectionMode: .apns,
+            transportBoundToActiveEndpoint: false,
+            wsConnected: true,
+            wsConnecting: false,
+            wsHasConnectedInSession: true,
+            wsDisconnectDetail: nil,
+            apnsRegistrationState: .registered(tokenHex: "tok-a"),
+            apnsTokenSyncState: .synced(tokenHex: "tok-a"),
+            apnsSyncMatchesActiveTarget: true
+        )
+        XCTAssertEqual(wsEndpointMismatch.phase, .disconnected)
+        XCTAssertEqual(wsEndpointMismatch.lastError, "Transport endpoint mismatch")
     }
 
     func testFormatTimestampFormatsPositiveDate() {
