@@ -33,7 +33,8 @@
     <string name="settings_demo_switch">離線 Demo 模式（零網路呼叫）</string>
     <string name="settings_demo_rate">假請求頻率：每小時 %1$d 筆（平均約 %2$d 分鐘）</string>
     <string name="settings_section_biometric">生物辨識政策（#130）</string>
-    <string name="settings_section_theme">卡片主題（預設 Style B）</string>
+    <string name="settings_display_style_label">顯示方式</string>
+    <string name="settings_section_theme">顯示方式（預設 Style B）</string>
     <string name="settings_section_swipe">滑動方向</string>
     <string name="settings_swipe_swap">交換滑動方向（左滑＝駁回、右滑＝核准）</string>
     <string name="settings_section_app_icon">App 圖示（#141）</string>
@@ -165,7 +166,6 @@
     <string name="drawer_subtitle_live">Gate 客戶端</string>
     <string name="drawer_subtitle_demo">離線 Demo 模式</string>
     <string name="drawer_simulate_event">模擬事件</string>
-    <string name="drawer_theme">主題</string>
     <string name="drawer_exit_demo">離開 Demo</string>
     <string name="toast_simulated_event">已新增模擬事件：%1$s</string>
     <string name="toast_theme_updated">主題：%1$s</string>

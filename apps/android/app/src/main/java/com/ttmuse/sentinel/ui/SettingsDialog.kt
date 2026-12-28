@@ -867,6 +867,26 @@ object SettingsDialog {
         }
         root.addView(appearanceRow)
 
+        root.addView(TextView(context).apply {
+            text = lctx.getString(R.string.settings_display_style_label)
+            textSize = 12f
+            setTextColor(currentPalette.textSecondary)
+            setPadding(0, (10 * density).toInt(), 0, (4 * density).toInt())
+            secondaryTextViews.add(this)
+        })
+        val themeGroup = buildSingleChoiceRadioGroup(
+            context = context,
+            options = ThemeID.entries,
+            initialSelection = store.themeId,
+            labelOf = { AppLocalizer.themeLabel(lctx, it) },
+            palette = currentPalette,
+            primaryTextViews = primaryTextViews
+        ) { theme ->
+            store.themeId = theme
+            listener.onThemeChanged(theme)
+        }
+        root.addView(themeGroup)
+
         root.addView(spacer(context, gap))
         root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_demo), currentPalette).also { sectionTitleViews.add(it) })
         val rateLabel = TextView(context).apply {
@@ -964,22 +984,6 @@ object SettingsDialog {
 
         }
         root.addView(bioGroup)
-
-        root.addView(spacer(context, gap))
-        root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_theme), currentPalette).also { sectionTitleViews.add(it) })
-        val themeGroup = buildSingleChoiceRadioGroup(
-            context = context,
-            options = ThemeID.entries,
-            initialSelection = store.themeId,
-            labelOf = { AppLocalizer.themeLabel(lctx, it) },
-            palette = currentPalette,
-            primaryTextViews = primaryTextViews
-        ) { theme ->
-            store.themeId = theme
-            listener.onThemeChanged(theme)
-
-        }
-        root.addView(themeGroup)
 
         root.addView(spacer(context, gap))
         root.addView(sectionTitle(context, lctx.getString(R.string.settings_section_swipe), currentPalette).also { sectionTitleViews.add(it) })

@@ -25,7 +25,6 @@
 "drawer_subtitle_live" = "Gate 客戶端";
 "drawer_subtitle_demo" = "離線 Demo 模式";
 "drawer_simulate_event" = "模擬事件";
-"drawer_theme" = "主題";
 "drawer_exit_demo" = "離開 Demo";
 
 /* Demo Banner */
@@ -58,8 +57,8 @@
 "settings_unpair_button" = "解除配對（Unpair Device）";
 "settings_retry_unpair_button" = "重試解除配對（Retry Unpair）";
 "settings_clear_key_button" = "清除本機金鑰（Clear Local Key）";
-"settings_section_theme" = "2. 卡片 Theme（sentinel-gate-core 擁有定義）";
-"settings_theme_picker" = "主題";
+"settings_section_swipe" = "2. 滑動方向";
+"settings_theme_picker" = "顯示方式";
 "settings_theme_hint" = "切換後立即透過 bridge 通知 WKWebView 重新渲染。預設為 Style B「動作領銜」。";
 "settings_swipe_swap" = "交換左右滑動方向";
 "settings_swipe_swapped_hint" = "目前：右滑 = 准 (Go) · 左滑 = 駁 (No Go)";

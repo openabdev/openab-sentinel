@@ -156,6 +156,51 @@ struct SettingsView: View {
                             .accessibilityAddTraits(selected ? .isSelected : [])
                         }
                     }
+
+                    Text(L10n.t("settings_theme_picker", appState.appLanguage))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.textSecondary)
+                        .padding(.top, 4)
+
+                    VStack(spacing: 6) {
+                        ForEach([ThemeID.styleB, ThemeID.styleA]) { theme in
+                            let selected = appState.themeID == theme
+                            Button {
+                                appState.themeID = theme
+                            } label: {
+                                HStack {
+                                    Text(L10n.themeName(theme, appState.appLanguage))
+                                        .font(.subheadline.weight(selected ? .semibold : .regular))
+                                        .foregroundStyle(selected ? palette.onPrimary : palette.textPrimary)
+                                    Spacer()
+                                    if selected {
+                                        Image(systemName: "checkmark")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(palette.onPrimary)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(selected ? palette.primary : palette.appBackground)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(selected ? palette.primary : palette.surfaceBorder, lineWidth: selected ? 1.5 : 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("displayStyle_\(theme.rawValue)")
+                            .accessibilityLabel(L10n.themeName(theme, appState.appLanguage))
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+
+                    Text(L10n.t("settings_theme_hint", appState.appLanguage))
+                        .font(.caption)
+                        .foregroundStyle(palette.textSecondary)
                 }
                 .padding(.vertical, 4)
             }
@@ -324,18 +369,7 @@ struct SettingsView: View {
             }
             .listRowBackground(palette.surfaceBackground)
 
-            Section(L10n.t("settings_section_theme", appState.appLanguage)) {
-                Picker(L10n.t("settings_theme_picker", appState.appLanguage), selection: $appState.themeID) {
-                    ForEach([ThemeID.styleB, ThemeID.styleA]) { theme in
-                        Text(L10n.themeName(theme, appState.appLanguage)).tag(theme)
-                    }
-                }
-                .pickerStyle(.inline)
-
-                Text(L10n.t("settings_theme_hint", appState.appLanguage))
-                    .font(.caption)
-                    .foregroundStyle(palette.textSecondary)
-
+            Section(L10n.t("settings_section_swipe", appState.appLanguage)) {
                 Toggle(L10n.t("settings_swipe_swap", appState.appLanguage), isOn: $appState.swapSwipeDirection)
                 Text(
                     L10n.t(

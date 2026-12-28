@@ -82,6 +82,10 @@ final class AppLanguageTests: XCTestCase {
 
         XCTAssertEqual(L10n.t("settings_section_autopilot", .zhHant), "7. 自動允許模式（#296）")
         XCTAssertEqual(L10n.t("settings_section_autopilot", .en), "7. Autopilot (#296)")
+        XCTAssertEqual(L10n.t("settings_theme_picker", .zhHant), "顯示方式")
+        XCTAssertEqual(L10n.t("settings_theme_picker", .en), "Display Style")
+        XCTAssertEqual(L10n.t("settings_section_swipe", .zhHant), "2. 滑動方向")
+        XCTAssertEqual(L10n.t("settings_section_swipe", .en), "2. Swipe Direction")
         XCTAssertFalse(L10n.t("settings_section_autopilot", .zhHant).localizedCaseInsensitiveContains("Autopilot"))
         XCTAssertFalse(L10n.t("settings_autopilot_note", .zhHant).localizedCaseInsensitiveContains("Autopilot"))
         XCTAssertNil(L10n.t("settings_section_autopilot", .en).range(of: "[\\u4e00-\\u9fff]", options: .regularExpression))

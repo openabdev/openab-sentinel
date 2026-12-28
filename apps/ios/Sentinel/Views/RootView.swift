@@ -345,34 +345,6 @@ struct RootView: View {
                     .accessibilityIdentifier("drawerItem_simulateEvent")
                 }
 
-                Button {
-                    appState.themeID = appState.themeID == .styleB ? .styleA : .styleB
-                    closeDrawer()
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "paintbrush")
-                            .font(.body)
-                            .frame(width: 24)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(L10n.t("drawer_theme", appState.appLanguage))
-                                .font(.body)
-                            Text(L10n.themeName(appState.themeID, appState.appLanguage))
-                                .font(.caption2)
-                                .foregroundStyle(palette.textSecondary)
-                        }
-                        Spacer()
-                        Image(systemName: "arrow.left.arrow.right")
-                            .font(.caption)
-                            .foregroundStyle(palette.textSecondary)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .foregroundStyle(palette.textPrimary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("drawerItem_theme")
-
                 if appState.isDemoMode {
                     Rectangle()
                         .fill(palette.divider)

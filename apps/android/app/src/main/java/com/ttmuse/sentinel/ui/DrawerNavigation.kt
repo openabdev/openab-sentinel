@@ -1,7 +1,6 @@
 package com.ttmuse.sentinel.ui
 
 import com.ttmuse.sentinel.model.GateEvent
-import com.ttmuse.sentinel.model.ThemeID
 import com.ttmuse.sentinel.store.LiveFeedState
 
 /**
@@ -20,22 +19,19 @@ enum class DrawerDestination(val accessibilityId: String) {
  *   2. History (紀錄)
  *   3. Settings (設定)
  *   4. Simulate Event (模擬事件)
- *   5. Theme (主題)
  */
 enum class DrawerMenuEntry(val accessibilityId: String) {
     CARDS("drawerItem_cards"),
     HISTORY("drawerItem_history"),
     SETTINGS("drawerItem_settings"),
-    SIMULATE_EVENT("drawerItem_simulateEvent"),
-    THEME("drawerItem_theme");
+    SIMULATE_EVENT("drawerItem_simulateEvent");
 
     companion object {
         val orderedEntries: List<DrawerMenuEntry> = listOf(
             CARDS,
             HISTORY,
             SETTINGS,
-            SIMULATE_EVENT,
-            THEME
+            SIMULATE_EVENT
         )
     }
 }
@@ -47,8 +43,7 @@ enum class DrawerAction {
     SHOW_CARDS,
     SHOW_HISTORY,
     OPEN_SETTINGS,
-    SIMULATE_EVENT,
-    TOGGLE_THEME
+    SIMULATE_EVENT
 }
 
 /**
@@ -94,7 +89,6 @@ class DrawerNavigationState(
                 selectedDestination = DrawerDestination.CARDS
                 DrawerAction.SIMULATE_EVENT
             }
-            DrawerMenuEntry.THEME -> DrawerAction.TOGGLE_THEME
         }
         isDrawerOpen = false
         return action
@@ -117,13 +111,6 @@ class DrawerNavigationState(
     }
 
     companion object {
-        /**
-         * Matches iOS drawer quick toggle: `styleB` <-> `styleA`.
-         * Any other layout theme (`styleC` / `styleD`) toggles back to `styleB` (default).
-         */
-        fun nextDrawerTheme(current: ThemeID): ThemeID =
-            if (current == ThemeID.STYLE_B) ThemeID.STYLE_A else ThemeID.STYLE_B
-
         /**
          * Single entry point for expired-event discard routing (#327 R1 B5, #339).
          * Ownership of locally simulated events is decided by the explicit

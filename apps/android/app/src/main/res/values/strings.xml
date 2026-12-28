@@ -33,7 +33,8 @@
     <string name="settings_demo_switch">Offline Demo Mode (zero network calls)</string>
     <string name="settings_demo_rate">Fake request rate: %1$d / hour (~%2$d min avg)</string>
     <string name="settings_section_biometric">Biometric Policy (#130)</string>
-    <string name="settings_section_theme">Card Theme (Style B Default)</string>
+    <string name="settings_display_style_label">Display Style</string>
+    <string name="settings_section_theme">Display Style (Style B Default)</string>
     <string name="settings_section_swipe">Swipe Direction</string>
     <string name="settings_swipe_swap">Swap swipe direction (left = deny, right = approve)</string>
     <string name="settings_section_app_icon">App Icon (#141)</string>
@@ -165,7 +166,6 @@
     <string name="drawer_subtitle_live">Gate Client</string>
     <string name="drawer_subtitle_demo">Offline Demo Mode</string>
     <string name="drawer_simulate_event">Simulate Event</string>
-    <string name="drawer_theme">Theme</string>
     <string name="drawer_exit_demo">Exit Demo</string>
     <string name="toast_simulated_event">Simulated event added: %1$s</string>
     <string name="toast_theme_updated">Theme: %1$s</string>
