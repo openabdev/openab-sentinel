@@ -121,7 +121,12 @@ fn claim_policy_ok(
     ) else {
         return false;
     };
-    let risk = crate::autopilot::classify_autopilot_risk(&req.method, &req.path, Some(&req.body));
+    let risk = crate::autopilot::classify_autopilot_risk_for_caller(
+        identity,
+        &req.method,
+        &req.path,
+        Some(&req.body),
+    );
     crate::autopilot::evaluate_autopilot(risk, max_tier, g.allows_green, g.allows_orange)
         == crate::autopilot::AutopilotOutcome::AutoApprove
 }
@@ -475,6 +480,189 @@ pending_window_secs = 10
             );
             let _ = sink.shutdown().await;
             let _ = fs;
+        }
+    }
+
+    async fn setup_for_caller(
+        identity: &str,
+        path: &str,
+        async_mode: bool,
+    ) -> (
+        Arc<PtApp>,
+        Arc<DurableSink>,
+        MemFs,
+        PathBuf,
+        TempDir,
+        Arc<HeldRequest>,
+        Guard,
+    ) {
+        let dir = temp_dir();
+        let policy_path = dir.0.join("policy.toml");
+        let mode_line = if async_mode {
+            "hold_mode = \"async\"\n"
+        } else {
+            ""
+        };
+        let text = format!(
+            r#"version = 1
+[listen]
+proxy = "127.0.0.1:8080"
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "agy"
+caller_key_sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
+[[identity]]
+name = "agent-a"
+caller_key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+[[route]]
+name = "github"
+host = "api.github.com"
+mode = "passthrough"
+{mode_line}[[grant]]
+identity = "agy"
+route = "github"
+methods = ["POST"]
+decision = "hold"
+path_patterns = ["/repos/*/*/issues"]
+autopilot_tiers = ["green"]
+[[grant]]
+identity = "agent-a"
+route = "github"
+methods = ["POST"]
+decision = "hold"
+path_patterns = ["/repos/*/*/issues"]
+autopilot_tiers = ["green"]
+[autopilot]
+max_tier = "green"
+pending_window_secs = 10
+"#
+        );
+        std::fs::write(&policy_path, &text).unwrap();
+        let cfg = config::load(&text).unwrap();
+        let fs = MemFs::new();
+        let sink =
+            DurableSink::start(Box::new(fs.clone()), durable_params(), Arc::new(|_| {})).unwrap();
+        let limits = Limits {
+            hold: Duration::from_secs(30),
+            max_total: 16,
+            max_per_identity: 8,
+            cooldown: Duration::from_secs(0),
+        };
+        let mut app_val = PtApp::build(
+            policy_path.clone(),
+            cfg,
+            &text,
+            AuditSink::new(Box::new(std::io::sink())),
+            reqwest::Client::new(),
+            reqwest::Client::new(),
+            limits,
+        );
+        Arc::get_mut(&mut app_val).unwrap().durable = Some(Arc::clone(&sink));
+        let app = app_val;
+        let risk = crate::autopilot::classify_autopilot_risk_for_caller(
+            identity,
+            "POST",
+            path,
+            Some(br#"{"title":"hi"}"#),
+        );
+        let req = Arc::new(HeldRequest {
+            method: "POST".into(),
+            route: "github".into(),
+            upstream: Upstream {
+                scheme: "https".into(),
+                host: "api.github.com".into(),
+                port: 443,
+                keep_auth: vec![],
+            },
+            generation: 1,
+            path: path.into(),
+            query: None,
+            headers: vec![],
+            body: Bytes::from_static(br#"{"title":"hi"}"#),
+            token_admitted: false,
+            risk,
+        });
+        let ctx = Ctx {
+            identity: identity.into(),
+            route: Some("github".into()),
+            method: "POST".into(),
+            path: path.into(),
+            auth_present: true,
+            started: Instant::now(),
+            peer: None,
+            caller_reason: None,
+        };
+        let guard = Guard {
+            app: Arc::clone(&app),
+            ctx,
+            id: "0123456789abcdef0123456789abcdef".into(),
+            digest: "deadbeef".into(),
+            phase: Phase::Done,
+            rx: None,
+            started: Arc::new(Started::new()),
+        };
+        (app, sink, fs, policy_path, dir, req, guard)
+    }
+
+    #[tokio::test]
+    async fn durable_claim_allows_agy_daily_action_under_green() {
+        for async_mode in [false, true] {
+            let (app, sink, fs, _policy_path, _dir, req, guard) =
+                setup_for_caller("agy", "/repos/org/repo/issues", async_mode).await;
+            let res = claim(
+                &app,
+                &sink,
+                &guard,
+                &req,
+                crate::autopilot::APPROVER_AUTOPILOT,
+            )
+            .await;
+            assert_eq!(
+                res,
+                Ok(()),
+                "async_mode={async_mode}: agy daily issue create must pass durable claim under green"
+            );
+            assert!(
+                fs.records()
+                    .iter()
+                    .any(|r| { r.get("kind").and_then(|v| v.as_str()) == Some("forward_started") }),
+                "async_mode={async_mode}: forward_started must be persisted"
+            );
+            let _ = sink.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_claim_refuses_non_agy_daily_action_under_green() {
+        for async_mode in [false, true] {
+            let (app, sink, fs, _policy_path, _dir, req, guard) =
+                setup_for_caller("agent-a", "/repos/org/repo/issues", async_mode).await;
+            let res = claim(
+                &app,
+                &sink,
+                &guard,
+                &req,
+                crate::autopilot::APPROVER_AUTOPILOT,
+            )
+            .await;
+            assert_eq!(
+                res,
+                Err(Refusal::Policy {
+                    after_persist: false
+                }),
+                "async_mode={async_mode}: non-agy daily issue create must be refused in durable claim under green"
+            );
+            assert!(
+                !fs.records().iter().any(|r| {
+                    matches!(
+                        r.get("kind").and_then(|v| v.as_str()),
+                        Some("approved" | "forward_started")
+                    )
+                }),
+                "async_mode={async_mode}: no approved/forward_started record may be persisted"
+            );
+            let _ = sink.shutdown().await;
         }
     }
 }

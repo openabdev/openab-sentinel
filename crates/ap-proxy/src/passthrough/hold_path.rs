@@ -730,7 +730,12 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
     let query = parts.uri.query().map(str::to_string);
     // Compute the card's displayed risk tier via the same classifier that governs Autopilot
     // so the approval card never shows a lower tier than the governing decision (#358).
-    let risk = crate::autopilot::classify_autopilot_risk(parts.method.as_str(), rel, Some(&bytes));
+    let risk = crate::autopilot::classify_autopilot_risk_for_caller(
+        identity,
+        parts.method.as_str(),
+        rel,
+        Some(&bytes),
+    );
     let req = Arc::new(HeldRequest {
         method: parts.method.as_str().to_string(),
         route: route.name.clone(),
