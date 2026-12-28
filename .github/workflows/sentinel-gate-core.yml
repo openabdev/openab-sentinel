@@ -5,6 +5,7 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "crates/oab-tailnet-identity/**"
       - "crates/sentinel-gate-core/**"
       - "docs/design/sentinel-gate-api-contract.md"
       - ".github/workflows/sentinel-gate-core.yml"
@@ -12,6 +13,7 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "crates/oab-tailnet-identity/**"
       - "crates/sentinel-gate-core/**"
       - "docs/design/sentinel-gate-api-contract.md"
       - ".github/workflows/sentinel-gate-core.yml"
