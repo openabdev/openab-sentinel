@@ -921,6 +921,90 @@ class Round2FailClosedRegressionTests(unittest.TestCase):
         self.assertIn("timed out", and_res[0].detail)
 
 
+class Round3UnparseableStatusFailClosedTests(unittest.TestCase):
+    """R3 regression tests: present-but-unparseable JSON status values must fail closed."""
+
+    def test_unparseable_wrapper_and_non_numeric_json_status_fails_closed(self) -> None:
+        invalid_statuses = [
+            "Some(503)",
+            "Some(200)",
+            "Ok(200)",
+            "abc",
+            "",
+            "   ",
+            "-200",
+            "200ms",
+            True,
+            False,
+            200.0,
+            {"code": 200},
+            [200],
+        ]
+        for bad_status in invalid_statuses:
+            with self.subTest(status=bad_status):
+                raw = json.dumps(
+                    {
+                        "kind": "apns_push",
+                        "event_id": "ev-r3",
+                        "device_id": "dev-1",
+                        "outcome": "sent",
+                        "status": bad_status,
+                    }
+                )
+                recs = pe.parse_push_audit_records(raw, event_id="ev-r3")
+                self.assertEqual(len(recs), 1)
+                self.assertIsNone(recs[0].status)
+                self.assertTrue(recs[0].status_invalid)
+                self.assertFalse(pe.is_push_audit_sent_ok(recs[0]))
+                self.assertTrue(pe.is_push_audit_terminal_failure(recs[0]))
+                self.assertIn("status=invalid", pe._format_audit_failure(recs[0]))
+
+    def test_absent_null_and_valid_numeric_json_status_preserved(self) -> None:
+        ok_cases = [
+            {"kind": "apns_push", "event_id": "ev-r3-ok", "outcome": "sent"},
+            {"kind": "apns_push", "event_id": "ev-r3-ok", "outcome": "sent", "status": None},
+            {"kind": "apns_push", "event_id": "ev-r3-ok", "outcome": "sent", "status": 200},
+            {"kind": "apns_push", "event_id": "ev-r3-ok", "outcome": "sent", "status": "200"},
+        ]
+        for payload in ok_cases:
+            with self.subTest(payload=payload):
+                recs = pe.parse_push_audit_records(json.dumps(payload), event_id="ev-r3-ok")
+                self.assertEqual(len(recs), 1)
+                self.assertFalse(recs[0].status_invalid)
+                self.assertTrue(pe.is_push_audit_sent_ok(recs[0]))
+                self.assertFalse(pe.is_push_audit_terminal_failure(recs[0]))
+
+        for bad_code in (503, "503"):
+            with self.subTest(status=bad_code):
+                payload = {"kind": "fcm_push", "event_id": "ev-r3-err", "outcome": "sent", "status": bad_code}
+                recs = pe.parse_push_audit_records(json.dumps(payload), event_id="ev-r3-err")
+                self.assertEqual(len(recs), 1)
+                self.assertEqual(recs[0].status, 503)
+                self.assertFalse(recs[0].status_invalid)
+                self.assertFalse(pe.is_push_audit_sent_ok(recs[0]))
+                self.assertTrue(pe.is_push_audit_terminal_failure(recs[0]))
+
+    def test_poll_server_push_audit_fails_fast_on_unparseable_status(self) -> None:
+        and_mock = MockAndroidRunner(
+            fcm_audit_line='{"kind":"fcm_push","event_id":"{event_id}","outcome":"sent","status":"Some(503)"}\n'
+        )
+        and_cfg = pe.RunConfig(
+            platforms=("android",),
+            scenarios=("background",),
+            trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
+            verify_card_cmd="mock-verify",
+            timeout_secs=30.0,
+            poll_interval_secs=1.0,
+        )
+        res = pe.PushE2ERunner(
+            and_cfg, cmd=and_mock, clock=lambda: and_mock.now, sleeper=and_mock.sleep
+        ).run_all()
+        self.assertEqual(res[0].status, "FAIL")
+        self.assertIn("status=invalid", res[0].detail)
+        self.assertLess(res[0].duration_secs, 5.0)
+
+
 class CLITests(unittest.TestCase):
     def test_cli_self_test_and_dry_run(self) -> None:
         script = os.path.join(HERE, "push_e2e.py")

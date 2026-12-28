@@ -163,6 +163,7 @@ class PushAuditRecord:
     device_id: Optional[str] = None
     reason: Optional[str] = None
     status: Optional[int] = None
+    status_invalid: bool = False
 
 
 @dataclasses.dataclass
@@ -475,21 +476,32 @@ _WAKEUP_OUTCOME_RE = re.compile(
 )
 
 
-def _parse_optional_status(value: Any) -> Optional[int]:
-    if isinstance(value, bool) or value is None:
-        return None
+def _parse_optional_status(value: Any) -> tuple[Optional[int], bool]:
+    """Parse an optional JSON status field into (status_code, status_invalid).
+
+    Absent/None status returns (None, False). Any present value that is not an
+    integer (excluding bool) or ASCII decimal digit string returns (None, True)
+    so callers fail closed instead of treating unparseable values as absent.
+    """
+    if value is None:
+        return None, False
+    if isinstance(value, bool):
+        return None, True
     if isinstance(value, int):
-        return value
+        return value, False
     if isinstance(value, str):
         text = value.strip()
-        if text.isdigit():
-            return int(text)
-    return None
+        if text.isascii() and text.isdigit():
+            return int(text), False
+        return None, True
+    return None, True
 
 
 def is_push_audit_sent_ok(record: PushAuditRecord) -> bool:
     """Return True iff the record confirms a successful push send (sent + 2xx or unset status)."""
     if record.outcome != "sent":
+        return False
+    if record.status_invalid:
         return False
     if record.status is not None and not (200 <= record.status < 300):
         return False
@@ -498,6 +510,8 @@ def is_push_audit_sent_ok(record: PushAuditRecord) -> bool:
 
 def is_push_audit_terminal_failure(record: PushAuditRecord) -> bool:
     """Return True iff the record represents a terminal push failure that must fail fast."""
+    if record.status_invalid:
+        return True
     if record.status is not None and not (200 <= record.status < 300):
         return True
     outcome = record.outcome.lower()
@@ -510,7 +524,9 @@ def is_push_audit_terminal_failure(record: PushAuditRecord) -> bool:
 
 def _format_audit_failure(record: PushAuditRecord) -> str:
     details: list[str] = []
-    if record.status is not None:
+    if record.status_invalid:
+        details.append("status=invalid")
+    elif record.status is not None:
         details.append(f"status={record.status}")
     if record.reason:
         details.append(f"reason={record.reason}")
@@ -549,13 +565,15 @@ def parse_push_audit_records(
                         else:
                             plat = ""
                     if plat in ("apns", "fcm"):
+                        status_val, status_invalid = _parse_optional_status(obj.get("status"))
                         parsed = PushAuditRecord(
                             platform=plat,
                             outcome=str(obj["outcome"]).lower(),
                             event_id=obj.get("event_id"),
                             device_id=obj.get("device_id"),
                             reason=obj.get("reason"),
-                            status=_parse_optional_status(obj.get("status")),
+                            status=status_val,
+                            status_invalid=status_invalid,
                         )
             except ValueError:
                 parsed = None
