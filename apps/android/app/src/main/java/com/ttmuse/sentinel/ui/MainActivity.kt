@@ -458,6 +458,17 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         }
     }
 
+    private fun applyPairingRejectedState(endpoint: String, detail: String) {
+        activeTransportEndpoint = null
+        wsConnected = false
+        wsConnecting = false
+        wsHasConnectedInSession = false
+        wsReconnectExhausted = false
+        wsLastError = detail.take(64).ifBlank { "HTTP 403 Forbidden" }
+        store.clearPairingKeepEndpoint(endpoint)
+        updateConnectionIndicator()
+    }
+
     private fun currentConnectionPresentation(): com.ttmuse.sentinel.model.ConnectionStatusPresentation {
         val profile = if (store.demoModeEnabled) null else store.getActiveProfile()
         val isPaired = profile != null && profile.isPaired
@@ -1464,13 +1475,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                         catchUpJob?.cancel()
                         eventSocket?.disconnect()
                         eventSocket = null
-                        wsConnected = false
-                        store.clearPairingKeepEndpoint(profile.endpoint)
+                        applyPairingRejectedState(profile.endpoint, detail)
                         keyLostBanner.text = "配對已失效（HTTP 403），請點擊「重新配對」。"
                         keyLostBanner.visibility = View.VISIBLE
                         repairEndpointLabel.text = profile.endpoint
                         repairContainer.visibility = View.VISIBLE
-                        statusLabel.text = "Pairing invalid — re-pair required"
                     }
                 }
             },

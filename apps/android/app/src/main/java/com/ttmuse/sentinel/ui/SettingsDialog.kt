@@ -1338,78 +1338,8 @@ object SettingsDialog {
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { marginEnd = (8 * density).toInt() }
+                    )
                 })
-                val canSelect = state.canSelect(p.endpoint)
-                val menuItems = state.splitMenuItems(p.endpoint)
-                val splitButton = createProfileSplitButton(
-                    context = context,
-                    density = density,
-                    useLabel = lctx.getString(R.string.action_use),
-                    canSelect = canSelect,
-                    chevronContentDescription = lctx.getString(R.string.cd_more_profile_actions),
-                    onUse = { listener.onSelectProfile(p.endpoint) },
-                    onOpenMenu = { anchor ->
-                        PopupMenu(context, anchor).apply {
-                            menuItems.forEachIndexed { idx, item ->
-                                val title = when (item.action) {
-                                    ProfileMenuAction.UNPAIR -> if (unpairing) {
-                                        lctx.getString(R.string.action_unpairing)
-                                    } else {
-                                        lctx.getString(R.string.action_unpair)
-                                    }
-                                    ProfileMenuAction.DETAILS -> lctx.getString(R.string.action_details)
-                                    ProfileMenuAction.DELETE -> lctx.getString(R.string.action_delete)
-                                }
-                                menu.add(0, item.action.ordinal, idx, title).isEnabled = item.enabled
-                            }
-                            setOnMenuItemClickListener { menuItem ->
-                                when (ProfileMenuAction.entries.getOrNull(menuItem.itemId)) {
-                                    ProfileMenuAction.UNPAIR -> {
-                                        listener.onUnpairProfile(p.endpoint)
-                                        true
-                                    }
-                                    ProfileMenuAction.DETAILS -> {
-                                        AlertDialog.Builder(context)
-                                            .setTitle(lctx.getString(R.string.dialog_profile_details_title))
-                                            .setMessage(
-                                                lctx.getString(
-                                                    R.string.dialog_profile_details_message,
-                                                    p.endpoint,
-                                                    p.rpId,
-                                                    p.keyId ?: noneLabel,
-                                                    p.deviceId ?: noneLabel
-                                                )
-                                            )
-                                            .setPositiveButton(lctx.getString(R.string.action_close), null)
-                                            .show()
-                                        true
-                                    }
-                                    ProfileMenuAction.DELETE -> {
-                                        // Reuses #323's exact local-only delete confirmation & callback.
-                                        AlertDialog.Builder(context)
-                                            .setTitle(lctx.getString(R.string.dialog_remove_local_title))
-                                            .setMessage(
-                                                lctx.getString(
-                                                    R.string.dialog_remove_local_message,
-                                                    p.endpoint
-                                                )
-                                            )
-                                            .setNegativeButton(lctx.getString(R.string.action_cancel), null)
-                                            .setPositiveButton(lctx.getString(R.string.action_delete)) { _, _ ->
-                                                listener.onRemoveLocalProfileOnly(p.endpoint)
-                                            }
-                                            .show()
-                                        true
-                                    }
-                                    null -> false
-                                }
-                            }
-                            show()
-                        }
-                    }
-                )
-                actionRow.addView(splitButton)
                 card.addView(actionRow)
                 if (!rowError.isNullOrBlank()) {
                     card.addView(TextView(context).apply {
