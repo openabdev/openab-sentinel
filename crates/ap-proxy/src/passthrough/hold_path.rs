@@ -302,7 +302,13 @@ fn announce(
                 }
             }
             let visibility = crate::card_display::visibility_from_bool(card.repo_private);
-            let updated_title = crate::card_display::enriched_card_title(&route_clone, &card);
+            let updated_title = crate::card_display::enriched_card_title_for_request(
+                &route_clone,
+                &card,
+                &req_method,
+                &req_path,
+                Some(&req_body),
+            );
             let formatted = card.format_notification_text_for_route(&route_clone);
             // Store the enriched enforcement card BEFORE publishing display metadata so
             // displayed pin state can never lead approval enforcement state (B11-F3).

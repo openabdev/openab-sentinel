@@ -1097,7 +1097,12 @@ pub fn classify_card_base(method: &str, path: &str, body: Option<&[u8]>) -> GitH
     let clean_path = path.split(['?', '#']).next().unwrap_or("");
     let segs: Vec<&str> = clean_path.split('/').skip(1).collect();
 
-    let issue_number = if action.action_class == "github.issue.update" && segs.len() >= 5 {
+    let issue_number = if segs.len() >= 5
+        && segs[0] == "repos"
+        && !segs[1].is_empty()
+        && !segs[2].is_empty()
+        && segs[3] == "issues"
+    {
         parse_pr_number(segs[4])
     } else {
         None
@@ -1137,6 +1142,12 @@ pub fn classify_card_base(method: &str, path: &str, body: Option<&[u8]>) -> GitH
             }
         }
         "github.graphql.mutation" if action.pull_request_id.is_some() => "no_credential",
+        "github.hold"
+            if action.org_repo.is_some()
+                && (action.pr_number.is_some() || issue_number.is_some()) =>
+        {
+            "no_credential"
+        }
         _ => "not_applicable",
     };
 
@@ -1372,8 +1383,22 @@ impl GitHubCard {
                     .as_deref()
                     .map(|s| cap_single_line(s, MAX_SUMMARY_CHARS))
                     .unwrap_or_else(|| "held by policy".to_string());
+                let title_line = match self
+                    .pr_title
+                    .as_deref()
+                    .map(|t| cap_single_line(t, MAX_TITLE_CHARS))
+                    .filter(|t| !t.is_empty())
+                {
+                    Some(title) => format!("\nTitle: {title}"),
+                    None if (self.pr_number.is_some() || self.issue_number.is_some())
+                        && self.enrichment_status == "lookup_failed" =>
+                    {
+                        format!("\nTitle: {unresolved}")
+                    }
+                    None => String::new(),
+                };
                 format!(
-                    "GitHub approval required: {}\nRepo: {repo}\nTarget: {} {}\nDetails: {details}\nEnrichment: {status}",
+                    "GitHub approval required: {}\nRepo: {repo}\nTarget: {} {}{title_line}\nDetails: {details}\nEnrichment: {status}",
                     cap_single_line(&self.action_class, MAX_ACTION_CLASS_CHARS),
                     cap_single_line(&self.method, MAX_METHOD_CHARS),
                     cap_single_line(&self.path, MAX_PATH_CHARS)
@@ -2358,5 +2383,111 @@ Reuses Discord gate.",
             "pinned merge notification must not contain spoofed badge: {text}"
         );
         assert!(text.contains("PR: #42 — urgent fix"), "got: {text}");
+    }
+
+    #[test]
+    fn classify_card_base_extracts_issue_and_pr_numbers_for_enrichment_481() {
+        for (method, path, expected_issue, expected_pr, expected_status) in [
+            (
+                "POST",
+                "/repos/org/demo/issues/42/comments",
+                Some(42),
+                None,
+                "no_credential",
+            ),
+            (
+                "POST",
+                "/repos/org/demo/issues/42/labels",
+                Some(42),
+                None,
+                "no_credential",
+            ),
+            (
+                "PUT",
+                "/repos/org/demo/issues/42/labels",
+                Some(42),
+                None,
+                "no_credential",
+            ),
+            (
+                "DELETE",
+                "/repos/org/demo/issues/42/labels/bug",
+                Some(42),
+                None,
+                "no_credential",
+            ),
+            (
+                "DELETE",
+                "/repos/org/demo/issues/42",
+                Some(42),
+                None,
+                "no_credential",
+            ),
+            (
+                "POST",
+                "/repos/org/demo/issues/42/assignees",
+                Some(42),
+                None,
+                "no_credential",
+            ),
+            (
+                "POST",
+                "/repos/org/demo/pulls/77/reviews",
+                None,
+                Some(77),
+                "no_credential",
+            ),
+            (
+                "POST",
+                "/repos/org/demo/pulls/77/comments",
+                None,
+                Some(77),
+                "no_credential",
+            ),
+            (
+                "PUT",
+                "/repos/org/demo/pulls/77/update-branch",
+                None,
+                Some(77),
+                "no_credential",
+            ),
+            (
+                "PATCH",
+                "/repos/org/demo/issues/comments/999",
+                None,
+                None,
+                "not_applicable",
+            ),
+            (
+                "DELETE",
+                "/repos/org/demo/labels/bug",
+                None,
+                None,
+                "not_applicable",
+            ),
+        ] {
+            let card = classify_card_base(method, path, None);
+            assert_eq!(card.issue_number, expected_issue, "{method} {path}");
+            assert_eq!(card.pr_number, expected_pr, "{method} {path}");
+            assert_eq!(card.enrichment_status, expected_status, "{method} {path}");
+        }
+
+        let mut comment_card =
+            classify_card_base("POST", "/repos/org/demo/issues/42/comments", None);
+        comment_card.pr_title = Some("Fix flaky retry".to_string());
+        comment_card.enrichment_status = "resolved".to_string();
+        let resolved_text = comment_card.format_notification_text();
+        assert!(
+            resolved_text.contains("Title: Fix flaky retry"),
+            "{resolved_text}"
+        );
+
+        comment_card.pr_title = None;
+        comment_card.enrichment_status = "lookup_failed".to_string();
+        let failed_text = comment_card.format_notification_text();
+        assert!(
+            failed_text.contains("Title: unresolved (lookup_failed)"),
+            "{failed_text}"
+        );
     }
 }

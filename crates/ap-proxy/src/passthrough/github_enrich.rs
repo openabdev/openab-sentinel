@@ -26,7 +26,7 @@ use http::header;
 use super::PtApp;
 use crate::forward;
 
-const ENRICH_TIMEOUT: Duration = Duration::from_secs(2);
+const ENRICH_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_CHECK_RUN_PAGES: usize = 10;
 
 /// Maximum number of concurrent background dry-run enrichment lookups.
@@ -91,6 +91,42 @@ fn enrichment_request(
         .header(header::ACCEPT, "application/vnd.github+json")
 }
 
+/// Validate a single GitHub path segment (`owner` or `repo`) strictly to prevent path traversal
+/// or SSRF when constructing upstream enrichment URLs.
+fn is_valid_github_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 100
+        && seg != "."
+        && seg != ".."
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Strictly validate an `owner/repo` pair before interpolating into a GitHub API path.
+fn validate_org_repo(org_repo: &str) -> Option<(&str, &str)> {
+    let (owner, repo) = org_repo.split_once('/')?;
+    if repo.contains('/') {
+        return None;
+    }
+    if is_valid_github_segment(owner) && is_valid_github_segment(repo) {
+        Some((owner, repo))
+    } else {
+        None
+    }
+}
+
+/// Strictly validate a Git commit SHA / ref token (single ASCII alphanumeric/`-`/`_` segment,
+/// bounded length, no path/query/fragment delimiters) before interpolating into commit status /
+/// check-runs enrichment URLs.
+fn is_valid_git_sha(sha: &str) -> bool {
+    !sha.is_empty()
+        && sha.len() <= 64
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 /// Resolve a pagination `Link: rel="next"` URL only if it is relative or matches the configured
 /// route upstream's exact origin (scheme, case-insensitive host, and effective port via
 /// `port_or_known_default`), preventing `Authorization` leakage to foreign hosts or ports.
@@ -128,6 +164,7 @@ pub(super) async fn enrich_card(
             | "github.pull_request.update"
             | "github.issue.update"
             | "github.graphql.mutation"
+            | "github.hold"
     ) && (card.pull_request_id.is_some()
         || (card.org_repo.is_some() && (card.pr_number.is_some() || card.issue_number.is_some())));
 
@@ -149,19 +186,20 @@ pub(super) async fn enrich_card(
     let Some(org_repo) = card.org_repo.clone() else {
         return card;
     };
+    if validate_org_repo(&org_repo).is_none() {
+        return card;
+    }
 
-    if card.action_class == "github.issue.update" {
-        if let Some(issue_num) = card.issue_number {
-            enrich_rest_issue(
-                &app.client,
-                route,
-                &enrichment_auth,
-                &org_repo,
-                issue_num,
-                &mut card,
-            )
-            .await;
-        }
+    if let Some(issue_num) = card.issue_number {
+        enrich_rest_issue(
+            &app.client,
+            route,
+            &enrichment_auth,
+            &org_repo,
+            issue_num,
+            &mut card,
+        )
+        .await;
         return card;
     }
 
@@ -185,8 +223,9 @@ pub(super) async fn enrich_card(
 /// Fetch repository visibility (`private` boolean) via `GET /repos/{org_repo}` using only
 /// the route's proxy-owned `enrichment_token_file`. Returns `None` on missing credential or error.
 pub(super) async fn fetch_repo_private(app: &PtApp, route: &Route, org_repo: &str) -> Option<bool> {
+    let (owner, repo) = validate_org_repo(org_repo)?;
     let enrichment_auth = app.enrichment_token_for_route(route)?;
-    let url = forward::upstream_url(route, &format!("/repos/{org_repo}"));
+    let url = forward::upstream_url(route, &format!("/repos/{owner}/{repo}"));
     let req = enrichment_request(&app.client, reqwest::Method::GET, &url, &enrichment_auth);
     let resp = tokio::time::timeout(ENRICH_TIMEOUT, req.send())
         .await
@@ -401,7 +440,8 @@ pub(super) async fn fetch_current_head_sha(
     }
 
     let (org_repo, pr_number) = (card.org_repo.as_deref()?, card.pr_number?);
-    let pr_url = forward::upstream_url(route, &format!("/repos/{org_repo}/pulls/{pr_number}"));
+    let (owner, repo) = validate_org_repo(org_repo)?;
+    let pr_url = forward::upstream_url(route, &format!("/repos/{owner}/{repo}/pulls/{pr_number}"));
     let req = enrichment_request(&app.client, reqwest::Method::GET, &pr_url, &enrichment_auth);
     let resp = tokio::time::timeout(ENRICH_TIMEOUT, req.send())
         .await
@@ -522,8 +562,13 @@ async fn enrich_rest_issue(
     issue_number: u64,
     card: &mut GitHubCard,
 ) {
-    let issue_url =
-        forward::upstream_url(route, &format!("/repos/{org_repo}/issues/{issue_number}"));
+    let Some((owner, repo)) = validate_org_repo(org_repo) else {
+        return;
+    };
+    let issue_url = forward::upstream_url(
+        route,
+        &format!("/repos/{owner}/{repo}/issues/{issue_number}"),
+    );
     let _ = tokio::time::timeout(ENRICH_TIMEOUT, async {
         let req = enrichment_request(client, reqwest::Method::GET, &issue_url, enrichment_auth);
         let Ok(resp) = req.send().await else {
@@ -541,6 +586,7 @@ async fn enrich_rest_issue(
         card.pr_title = json
             .get("title")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
             .map(str::to_string);
         card.pr_author = json
             .get("user")
@@ -568,7 +614,10 @@ async fn enrich_rest_pr(
     include_ci: bool,
     card: &mut GitHubCard,
 ) {
-    let pr_url = forward::upstream_url(route, &format!("/repos/{org_repo}/pulls/{pr_number}"));
+    let Some((owner, repo)) = validate_org_repo(org_repo) else {
+        return;
+    };
+    let pr_url = forward::upstream_url(route, &format!("/repos/{owner}/{repo}/pulls/{pr_number}"));
     let _ = tokio::time::timeout(ENRICH_TIMEOUT, async {
         let req = enrichment_request(client, reqwest::Method::GET, &pr_url, enrichment_auth);
         let Ok(resp) = req.send().await else {
@@ -586,6 +635,7 @@ async fn enrich_rest_pr(
         card.pr_title = pr_json
             .get("title")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
             .map(str::to_string);
         card.pr_author = pr_json
             .get("user")
@@ -605,12 +655,19 @@ async fn enrich_rest_pr(
         );
         card.body_excerpt = format_body_excerpt(pr_json.get("body").and_then(|v| v.as_str()));
         card.repo_private = extract_pr_repo_private(&pr_json);
+        if card.pr_title.is_some() || card.pr_author.is_some() {
+            card.enrichment_status = if include_ci {
+                "partial".to_string()
+            } else {
+                "resolved".to_string()
+            };
+        }
 
         if include_ci {
-            if let Some(sha) = card.head_sha.as_deref() {
+            if let Some(sha) = card.head_sha.as_deref().filter(|s| is_valid_git_sha(s)) {
                 let status_url = forward::upstream_url(
                     route,
-                    &format!("/repos/{org_repo}/commits/{sha}/status"),
+                    &format!("/repos/{owner}/{repo}/commits/{sha}/status"),
                 );
                 let sreq =
                     enrichment_request(client, reqwest::Method::GET, &status_url, enrichment_auth);
@@ -625,7 +682,7 @@ async fn enrich_rest_pr(
 
                 let mut next_url = Some(forward::upstream_url(
                     route,
-                    &format!("/repos/{org_repo}/commits/{sha}/check-runs?per_page=100"),
+                    &format!("/repos/{owner}/{repo}/commits/{sha}/check-runs?per_page=100"),
                 ));
                 let mut all_runs: Vec<serde_json::Value> = Vec::new();
                 let mut cr_ok = true;
@@ -1021,5 +1078,50 @@ mod tests {
         assert!(enrich_auths
             .iter()
             .all(|a| !a.contains("caller-outbound-tok")));
+    }
+
+    #[test]
+    fn validate_org_repo_and_sha_reject_path_traversal_and_ssrf() {
+        assert_eq!(
+            validate_org_repo("openabdev/openab-sentinel"),
+            Some(("openabdev", "openab-sentinel"))
+        );
+        assert_eq!(
+            validate_org_repo("org.1/repo_2.rs"),
+            Some(("org.1", "repo_2.rs"))
+        );
+
+        for bad in [
+            "",
+            "onlyowner",
+            "owner/",
+            "/repo",
+            "../admin",
+            "owner/..",
+            "./repo",
+            "owner/.",
+            "owner/repo/extra",
+            "owner/repo?foo=bar",
+            "owner/repo#frag",
+            "owner/repo@evil.test",
+            "owner%2f2/repo",
+            "owner/repo with space",
+        ] {
+            assert_eq!(validate_org_repo(bad), None, "must reject {bad:?}");
+        }
+
+        assert!(is_valid_git_sha("deadbeef0123456789"));
+        assert!(is_valid_git_sha("sha1"));
+        for bad_sha in [
+            "",
+            "../other",
+            "abc/def",
+            "abc?x=1",
+            "abc#frag",
+            "abc@evil",
+            &"a".repeat(65),
+        ] {
+            assert!(!is_valid_git_sha(bad_sha), "must reject sha {bad_sha:?}");
+        }
     }
 }

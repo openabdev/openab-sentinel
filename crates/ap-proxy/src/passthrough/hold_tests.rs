@@ -202,6 +202,73 @@ async fn serve(
             )
             .unwrap());
     }
+    if parts.method == hyper::Method::GET && parts.uri.path().starts_with("/repos/title481/") {
+        let p = parts.uri.path();
+        if p == "/repos/title481/demo/pulls/475" {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(
+                    r#"{"title":"Ship card title enrichment #481","user":{"login":"pahud"},"head":{"sha":"deadbeef01234567"},"base":{"repo":{"private":true}}}"#,
+                ))
+                .unwrap());
+        }
+        if p == "/repos/title481/demo/issues/475" {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(
+                    r#"{"title":"Issue 475: title enrichment","user":{"login":"pahud"},"repository":{"private":true}}"#,
+                ))
+                .unwrap());
+        }
+        if p == "/repos/title481/demo/issues/476" {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(
+                    r#"{"title":"Untrusted\n\u202Etitle\twith\u0007ctrl 🚀","user":{"login":"pahud"}}"#,
+                ))
+                .unwrap());
+        }
+        if p == "/repos/title481/demo/pulls/404" || p == "/repos/title481/demo/issues/404" {
+            return Ok(hyper::Response::builder()
+                .status(404)
+                .header("content-type", "application/json")
+                .body(full(r#"{"message":"Not Found"}"#))
+                .unwrap());
+        }
+        if p == "/repos/title481/demo/issues/500" {
+            return Ok(hyper::Response::builder()
+                .status(500)
+                .body(full("internal error"))
+                .unwrap());
+        }
+        if p == "/repos/title481/demo/issues/502" {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full("<<<not valid json>>>"))
+                .unwrap());
+        }
+        if p == "/repos/title481/demo/issues/504" {
+            tokio::time::sleep(Duration::from_millis(2200)).await;
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(r#"{"title":"Too slow"}"#))
+                .unwrap());
+        }
+        if p.contains("/commits/") {
+            return Ok(hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(full(
+                    r#"{"state":"success","total_count":1,"check_runs":[]}"#,
+                ))
+                .unwrap());
+        }
+    }
     if parts.method == hyper::Method::GET
         && (parts.uri.path().starts_with("/repos/pag-fail/")
             || parts.uri.path().starts_with("/repos/pag-pend/")
@@ -6848,5 +6915,357 @@ decision = "hold"
         .expect("pinned merge enforcement must succeed");
         let parsed: serde_json::Value = serde_json::from_slice(&pinned_bytes).unwrap();
         assert_eq!(parsed["sha"].as_str(), Some(pinned_sha));
+    }
+
+    #[tokio::test]
+    async fn title_enrichment_populates_gate_event_for_merge_comment_review_and_label_481() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tok_dir = Scratch::new("title481_ok");
+        let tok_path = tok_dir.path().join("enrichment.tok");
+        std::fs::write(&tok_path, "ghp_title481_proxy_readonly\n").unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mock = Mock::start().await;
+        let port = mock.up.addr.port();
+
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+enrichment_token_file = "{}"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT", "POST"]
+path_patterns = [
+    "/repos/*/*/pulls/*/merge",
+    "/repos/*/*/issues/*/comments",
+    "/repos/*/*/pulls/*/reviews",
+    "/repos/*/*/issues/*/labels",
+]
+decision = "hold"
+"#,
+            tok_path.display()
+        );
+        let opts = Opts {
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f = Ht::with("title481_ok_hold", &mock.up, opts).await;
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: false,
+            require_passkey_session: false,
+        });
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+            .expect("attach GateStore");
+        apns.set_publish_identity(Some("alice@example.test".to_string()));
+        let mut rx = store.subscribe();
+
+        async fn wait_title(
+            rx: &mut tokio::sync::broadcast::Receiver<sentinel_gate_core::GateEvent>,
+            event_id: &str,
+            expected: &str,
+        ) -> sentinel_gate_core::GateEvent {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let ev = tokio::time::timeout_at(deadline, rx.recv())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("timed out waiting for {event_id} title {expected:?}")
+                    })
+                    .expect("broadcast closed");
+                if ev.id == event_id && ev.title == expected {
+                    return ev;
+                }
+            }
+        }
+
+        // 1. Merge PR -> displays PR title (no unpinned badge since head_sha resolved)
+        let req = f
+            .builder(&f.key, "PUT", "/github/repos/title481/demo/pulls/475/merge")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let merge_id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let merge_ev = wait_title(&mut rx, &merge_id, "Ship card title enrichment #481").await;
+        assert_eq!(merge_ev.action, "合併 PR #475");
+        assert_eq!(merge_ev.visibility.as_deref(), Some("private"));
+        let _ = f.app.hold.deny(&merge_id, "test");
+
+        // 2. Issue comment -> displays issue title
+        let req = f
+            .builder(
+                &f.key,
+                "POST",
+                "/github/repos/title481/demo/issues/475/comments",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"body":"hello"}"#))
+            .unwrap();
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let comment_id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let comment_ev = wait_title(&mut rx, &comment_id, "Issue 475: title enrichment").await;
+        assert_eq!(comment_ev.action, "開 issue #475 評論");
+        let _ = f.app.hold.deny(&comment_id, "test");
+
+        // 3. PR review -> preserves APPROVE prefix + PR title
+        let req = f
+            .builder(
+                &f.key,
+                "POST",
+                "/github/repos/title481/demo/pulls/475/reviews",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"event":"APPROVE","body":"LGTM"}"#))
+            .unwrap();
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let review_id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let review_ev = wait_title(
+            &mut rx,
+            &review_id,
+            "APPROVE · Ship card title enrichment #481",
+        )
+        .await;
+        assert_eq!(review_ev.action, "開 PR #475 review");
+        let _ = f.app.hold.deny(&review_id, "test");
+
+        // 4. Issue labels -> displays issue title
+        let req = f
+            .builder(
+                &f.key,
+                "POST",
+                "/github/repos/title481/demo/issues/475/labels",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"labels":["p2"]}"#))
+            .unwrap();
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let label_id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let label_ev = wait_title(&mut rx, &label_id, "Issue 475: title enrichment").await;
+        assert_eq!(label_ev.action, "開 issue #475 label p2");
+        let _ = f.app.hold.deny(&label_id, "test");
+
+        // 5. Untrusted control/bidi/emoji title is sanitized cleanly
+        let req = f
+            .builder(
+                &f.key,
+                "POST",
+                "/github/repos/title481/demo/issues/476/comments",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"body":"hi"}"#))
+            .unwrap();
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let untrusted_id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let untrusted_ev = wait_title(&mut rx, &untrusted_id, "Untrusted title with ctrl 🚀").await;
+        assert!(!untrusted_ev.title.contains('\n'));
+        assert!(!untrusted_ev.title.contains('\u{202E}'));
+
+        // Verify enrichment GETs used ONLY proxy-owned enrichment_token_file, never caller auth.
+        let enrich_gets: Vec<_> = mock
+            .recorded()
+            .into_iter()
+            .filter(|r| r.method == "GET" && r.uri.starts_with("/repos/title481/"))
+            .collect();
+        assert!(!enrich_gets.is_empty());
+        for rec in &enrich_gets {
+            let auth = rec
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .and_then(|(_, v)| std::str::from_utf8(v).ok());
+            assert_eq!(
+                auth,
+                Some("Bearer ghp_title481_proxy_readonly"),
+                "enrichment GET {} must use only proxy enrichment_token_file",
+                rec.uri
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn title_enrichment_graceful_fallback_on_404_500_malformed_json_and_timeout_481() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tok_dir = Scratch::new("title481_fail");
+        let tok_path = tok_dir.path().join("enrichment.tok");
+        std::fs::write(&tok_path, "ghp_title481_fail_token\n").unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mock = Mock::start().await;
+        let port = mock.up.addr.port();
+
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+enrichment_token_file = "{}"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT", "POST"]
+path_patterns = [
+    "/repos/*/*/pulls/*/merge",
+    "/repos/*/*/issues/*/comments",
+]
+decision = "hold"
+"#,
+            tok_path.display()
+        );
+        let opts = Opts {
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f = Ht::with("title481_fail_hold", &mock.up, opts).await;
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: false,
+            require_passkey_session: false,
+        });
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+            .expect("attach GateStore");
+        apns.set_publish_identity(Some("alice@example.test".to_string()));
+        let mut rx = store.subscribe();
+
+        async fn wait_title(
+            rx: &mut tokio::sync::broadcast::Receiver<sentinel_gate_core::GateEvent>,
+            event_id: &str,
+            expected: &str,
+        ) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let ev = tokio::time::timeout_at(deadline, rx.recv())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("timed out waiting for {event_id} title {expected:?}")
+                    })
+                    .expect("broadcast closed");
+                if ev.id == event_id && ev.title == expected {
+                    return;
+                }
+            }
+        }
+
+        // 1. 404 on merge PR -> hold succeeds (202), card honestly shows unavailable title + unpinned SHA badge
+        let req = f
+            .builder(&f.key, "PUT", "/github/repos/title481/demo/pulls/404/merge")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let id_404_merge = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected_merge_fallback = format!(
+            "{} · {}",
+            crate::card_display::UNAVAILABLE_TITLE_LABEL,
+            crate::card_display::MERGE_UNPINNED_SHA_BADGE
+        );
+        wait_title(&mut rx, &id_404_merge, &expected_merge_fallback).await;
+        let _ = f.app.hold.deny(&id_404_merge, "test");
+
+        // 2. 404, 500, malformed JSON on issue comment -> hold succeeds (202), graceful fallback to 未取得標題
+        for num in [404, 500, 502] {
+            let req = f
+                .builder(
+                    &f.key,
+                    "POST",
+                    &format!("/github/repos/title481/demo/issues/{num}/comments"),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"body":"test"}"#))
+                .unwrap();
+            let (p, b) = f.send(req).await.unwrap();
+            assert_eq!(p.status.as_u16(), 202);
+            let id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            wait_title(&mut rx, &id, crate::card_display::UNAVAILABLE_TITLE_LABEL).await;
+            let _ = f.app.hold.deny(&id, "test");
+        }
+
+        // 3. Slow upstream (> 1500ms ENRICH_TIMEOUT) -> hold returns 202 immediately without blocking,
+        //    and after timeout elapses GateEvent degrades gracefully to 未取得標題.
+        let started = std::time::Instant::now();
+        let req = f
+            .builder(
+                &f.key,
+                "POST",
+                "/github/repos/title481/demo/issues/504/comments",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"body":"slow"}"#))
+            .unwrap();
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "hold path must not block on slow enrichment (took {:?})",
+            started.elapsed()
+        );
+        let id_timeout = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_title(
+            &mut rx,
+            &id_timeout,
+            crate::card_display::UNAVAILABLE_TITLE_LABEL,
+        )
+        .await;
     }
 }
