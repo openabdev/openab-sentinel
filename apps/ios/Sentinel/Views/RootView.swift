@@ -33,27 +33,30 @@ enum AppDestination: String, CaseIterable, Identifiable {
     }
 }
 
-struct ShellTopBar<Trailing: View>: View {
+struct ShellTopBar<Subhead: View, Trailing: View>: View {
     @Environment(\.sentinelPalette) private var palette
     let title: String
     let onOpenDrawer: (() -> Void)?
     var menuAccessibilityLabel: String = "選單"
+    @ViewBuilder let subhead: () -> Subhead
     @ViewBuilder let trailing: () -> Trailing
 
     init(
         title: String,
         onOpenDrawer: (() -> Void)? = nil,
         menuAccessibilityLabel: String = "選單",
+        @ViewBuilder subhead: @escaping () -> Subhead = { EmptyView() },
         @ViewBuilder trailing: @escaping () -> Trailing = { EmptyView() }
     ) {
         self.title = title
         self.onOpenDrawer = onOpenDrawer
         self.menuAccessibilityLabel = menuAccessibilityLabel
+        self.subhead = subhead
         self.trailing = trailing
     }
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(alignment: .center, spacing: 4) {
             if let onOpenDrawer {
                 Button(action: onOpenDrawer) {
                     Image(systemName: "line.3.horizontal")
@@ -70,18 +73,25 @@ struct ShellTopBar<Trailing: View>: View {
                     .frame(width: 16, height: 44)
             }
 
-            Text(title)
-                .font(.headline.weight(.semibold))
-                .foregroundStyle(palette.titleText)
-                .lineLimit(1)
-                .accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(palette.titleText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .accessibilityAddTraits(.isHeader)
+
+                subhead()
+            }
 
             Spacer(minLength: 8)
 
             trailing()
         }
         .frame(maxWidth: .infinity, minHeight: 44)
-        .padding(.horizontal, 4)
+        .padding(.leading, 4)
+        .padding(.trailing, 12)
+        .padding(.vertical, 6)
         .background(palette.surfaceBackground)
     }
 }
@@ -114,17 +124,17 @@ struct RootView: View {
 
                             if selectedDestination == .cards {
                                 ShellTopBar(
-                                    title: L10n.t(appState.isDemoMode ? "nav_title_cards_demo" : "nav_title_cards", appState.appLanguage),
+                                    title: L10n.t("app_name", appState.appLanguage),
                                     onOpenDrawer: openDrawer,
-                                    menuAccessibilityLabel: L10n.t("action_menu", appState.appLanguage)
-                                ) {
-                                    ConnectionStatusPill(
-                                        presentation: appState.connectionStatusPresentation
-                                    ) {
-                                        isConnectionDetailPresented = true
+                                    menuAccessibilityLabel: L10n.t("action_menu", appState.appLanguage),
+                                    subhead: {
+                                        ConnectionStatusPill(
+                                            presentation: appState.connectionStatusPresentation
+                                        ) {
+                                            isConnectionDetailPresented = true
+                                        }
                                     }
-                                    .padding(.trailing, 8)
-                                }
+                                )
                             } else {
                                 Color.clear
                                     .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
@@ -199,7 +209,8 @@ struct RootView: View {
                     DecisionHistoryView(
                         appState: appState,
                         onOpenDrawer: openDrawer,
-                        isTopBarActive: selectedDestination == .history
+                        isTopBarActive: selectedDestination == .history,
+                        onShowConnectionDetail: { isConnectionDetailPresented = true }
                     )
                 }
                 .opacity(selectedDestination == .history ? 1 : 0)
@@ -210,7 +221,8 @@ struct RootView: View {
                     SettingsView(
                         appState: appState,
                         onOpenDrawer: openDrawer,
-                        isTopBarActive: selectedDestination == .settings
+                        isTopBarActive: selectedDestination == .settings,
+                        onShowConnectionDetail: { isConnectionDetailPresented = true }
                     )
                 }
                 .opacity(selectedDestination == .settings ? 1 : 0)
@@ -1426,7 +1438,7 @@ struct SentinelWebView: UIViewRepresentable {
 }
 
 
-private struct ConnectionStatusPill: View {
+struct ConnectionStatusPill: View {
     @Environment(\.sentinelPalette) private var palette
     @Environment(\.sentinelIsDark) private var isDark
     let presentation: ConnectionStatusPresentation
@@ -1438,13 +1450,14 @@ private struct ConnectionStatusPill: View {
                 Circle()
                     .fill(dotColor)
                     .frame(width: 8, height: 8)
-                Text(presentation.endpointShortLabel)
-                    .font(.caption.weight(.medium))
+                Text(presentation.chipText)
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(palette.textPrimary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
             .background(palette.appBackground)
             .overlay(
                 Capsule()

@@ -5,6 +5,7 @@ struct DecisionHistoryView: View {
     @Environment(\.sentinelPalette) private var palette
     var onOpenDrawer: (() -> Void)? = nil
     var isTopBarActive: Bool = true
+    var onShowConnectionDetail: () -> Void = {}
 
     private static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -27,25 +28,43 @@ struct DecisionHistoryView: View {
 
                 if isTopBarActive {
                     ShellTopBar(
-                        title: L10n.t(appState.isDemoMode ? "nav_title_history_demo" : "nav_title_history", appState.appLanguage),
+                        title: L10n.t("app_name", appState.appLanguage),
                         onOpenDrawer: onOpenDrawer,
-                        menuAccessibilityLabel: L10n.t("action_menu", appState.appLanguage)
-                    ) {
-                        if !appState.decisionHistory.isEmpty {
-                            Button(L10n.t("action_clear", appState.appLanguage), role: .destructive) {
-                                appState.clearHistory()
+                        menuAccessibilityLabel: L10n.t("action_menu", appState.appLanguage),
+                        subhead: {
+                            ConnectionStatusPill(
+                                presentation: appState.connectionStatusPresentation,
+                                onTap: onShowConnectionDetail
+                            )
+                        },
+                        trailing: {
+                            if !appState.decisionHistory.isEmpty {
+                                Button(L10n.t("action_clear", appState.appLanguage), role: .destructive) {
+                                    appState.clearHistory()
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.red)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(.red)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
                         }
-                    }
+                    )
                 } else {
                     Color.clear
                         .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
                 }
+
+                HStack {
+                    Text(L10n.t(appState.isDemoMode ? "nav_title_history_demo" : "nav_title_history", appState.appLanguage))
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(palette.titleText)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 4)
 
                 List {
             if appState.decisionHistory.isEmpty {

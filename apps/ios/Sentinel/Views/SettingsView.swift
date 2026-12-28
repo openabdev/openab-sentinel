@@ -30,6 +30,7 @@ struct SettingsView: View {
     @Environment(\.sentinelIsDark) private var isDark
     var onOpenDrawer: (() -> Void)? = nil
     var isTopBarActive: Bool = true
+    var onShowConnectionDetail: () -> Void = {}
     @State private var pairingMessage: String?
     @State private var activeAlternateIconName: String? = UIApplication.shared.alternateIconName
 
@@ -47,14 +48,31 @@ struct SettingsView: View {
 
                 if isTopBarActive {
                     ShellTopBar(
-                        title: L10n.t(appState.isDemoMode ? "nav_title_settings_demo" : "nav_title_settings", appState.appLanguage),
+                        title: L10n.t("app_name", appState.appLanguage),
                         onOpenDrawer: onOpenDrawer,
-                        menuAccessibilityLabel: L10n.t("action_menu", appState.appLanguage)
+                        menuAccessibilityLabel: L10n.t("action_menu", appState.appLanguage),
+                        subhead: {
+                            ConnectionStatusPill(
+                                presentation: appState.connectionStatusPresentation,
+                                onTap: onShowConnectionDetail
+                            )
+                        }
                     )
                 } else {
                     Color.clear
                         .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
                 }
+
+                HStack {
+                    Text(L10n.t(appState.isDemoMode ? "nav_title_settings_demo" : "nav_title_settings", appState.appLanguage))
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(palette.titleText)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 4)
 
                 Form {
             Section(L10n.t("settings_section_language", appState.appLanguage)) {
