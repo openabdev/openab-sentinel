@@ -171,6 +171,24 @@ enum PairingError: LocalizedError, Equatable {
         return statusCode == 410 || code?.lowercased() == "event_expired"
     }
 
+    /// Returns `true` when the server rejected a decision because the event was already resolved
+    /// by another device or autopilot (`HTTP 409 Conflict` with error envelope code `already_resolved`).
+    var isAlreadyResolvedError: Bool {
+        guard case .httpError(let statusCode, let code, _) = self else {
+            return false
+        }
+        return statusCode == 409 && code == "already_resolved"
+    }
+
+    /// Returns `true` when the server rejected a decision because the event no longer exists
+    /// (`HTTP 404 Not Found` with error envelope code `event_not_found`, `not_found`, or no code).
+    var isEventNotFoundError: Bool {
+        guard case .httpError(let statusCode, let code, _) = self else {
+            return false
+        }
+        return statusCode == 404 && (code == nil || code == "event_not_found" || code == "not_found")
+    }
+
     var errorDescription: String? {
         switch self {
         case .invalidEndpoint(let raw):

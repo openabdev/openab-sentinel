@@ -1313,7 +1313,8 @@ final class AppState: ObservableObject {
                 ? .init(hits: ["credential_pattern": 1], escalated: true)
                 : .init(hits: ["node_name": 1], escalated: false),
             risk: isRed ? .red : .orange,
-            expiry: Date().addingTimeInterval(1800)
+            expiry: Date().addingTimeInterval(1800),
+            source: .localSimulated
         )
         events.insert(newEvent, at: 0)
         setStatusBanner(L10n.f("banner_simulated_event", appLanguage, newEvent.id), isError: false)
@@ -1459,7 +1460,7 @@ final class AppState: ObservableObject {
             discardExpiredEvent(eventId: request.eventId)
             return
         }
-        if !capturedDemoMode, capturedEndpoint.isEmpty {
+        if !capturedDemoMode, !initialEvent.isLocalSimulated, capturedEndpoint.isEmpty {
             cardRenderRevision &+= 1
             setStatusBanner(L10n.t("banner_submit_endpoint_missing", appLanguage), isError: true)
             return
@@ -1511,8 +1512,8 @@ final class AppState: ObservableObject {
             ? L10n.t("decision_approve_short", appLanguage)
             : L10n.t("decision_deny_short", appLanguage)
 
-        if capturedDemoMode {
-            // Demo Mode is strictly local-only and never invokes network delivery.
+        if capturedDemoMode || latestEvent.isLocalSimulated {
+            // Demo Mode and locally simulated events (#414) are strictly local-only and never invoke network delivery.
             do {
                 try capturedQueue.enqueue(signed)
             } catch {
@@ -1586,13 +1587,35 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Locally discards a card whose decision returned `409 already_resolved` (#411) or
+    /// `404 event_not_found` (#414) so it disappears immediately without a blocking error
+    /// banner and won't resurface from stale frames.
+    private func discardRemotelyClosedEvent(eventId: String) {
+        liveFeedState.removeEvent(eventId: eventId)
+        events.removeAll { $0.id == eventId }
+        if selectedEventForDetail?.id == eventId {
+            selectedEventForDetail = nil
+        }
+        cardRenderRevision &+= 1
+        ensureExpiryTicker()
+        if statusBannerIsError {
+            dismissStatusBanner()
+        }
+    }
+
     /// Handles errors thrown during decision signing or submission.
     /// When the server responds `410` / `event_expired`, retires the card locally to an inert grey
     /// `"已過期"` card and displays the explicit expired message instead of a generic failure banner (#220, #304).
+    /// When the server responds `409` / `already_resolved` (#411) or `404` / `event_not_found` (#414),
+    /// discards the card locally without a blocking error banner.
     func handleDecisionSubmissionError(_ error: Error, eventId: String, isDeliveryPhase: Bool = false) {
         if let pairingError = error as? PairingError {
             if pairingError.isEventExpiredError {
                 discardExpiredEvent(eventId: eventId, showBanner: true)
+                return
+            }
+            if pairingError.isAlreadyResolvedError || pairingError.isEventNotFoundError {
+                discardRemotelyClosedEvent(eventId: eventId)
                 return
             }
             if case .httpError(let statusCode, let code, let message) = pairingError {
