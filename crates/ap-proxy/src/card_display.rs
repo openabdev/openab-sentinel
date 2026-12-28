@@ -30,6 +30,8 @@ pub const MAX_PAYLOAD_FIELD_BYTES: usize = 262_144;
 /// Set to 512 KiB (fits 2× full 65,536-char 3-byte CJK GitHub bodies untruncated) while
 /// capping worst-case per-event memory and WebSocket frame size strictly at 512 KiB.
 pub const MAX_PAYLOAD_TOTAL_BYTES: usize = 512 * 1024;
+/// Maximum UTF-8 bytes stored for a decoded single-line URL payload field (`#463`).
+pub const MAX_PAYLOAD_URL_BYTES: usize = 4096;
 pub const SENTINEL_REASON_HEADER: &str = "x-sentinel-reason";
 pub const MISSING_REASON_LABEL: &str = "未提供理由";
 
@@ -940,8 +942,10 @@ pub fn build_card_display_localized(
                 } else {
                     "改 commit status"
                 };
+                let strict_json =
+                    body.and_then(|b| ap_core::policy::parse_json_no_dup_keys(b).ok());
                 let title =
-                    format_commit_status_title(sha, json_body.as_ref(), enriched.as_deref());
+                    format_commit_status_title(sha, strict_json.as_ref(), enriched.as_deref());
                 Some((action.to_string(), title))
             }
 
@@ -1016,50 +1020,106 @@ pub fn build_card_display_localized(
     }
 }
 
-/// Returns `true` when a path segment looks like a raw opaque identifier or hash
-/// (numeric ID, hex commit SHA / digest, or UUID) rather than a human-readable resource noun.
+/// Static allowlist of known GitHub REST collection and sub-action path segments (`#463`).
 ///
-/// Used by [`parse_resource_type`] so unmapped fallback card headlines never degrade to
-/// `METHOD <40-char-sha>` or `METHOD <numeric-id>` (`#463`).
-fn is_raw_id_or_hash(seg: &str) -> bool {
-    if seg.is_empty() {
-        return true;
-    }
-    if seg.bytes().all(|b| b.is_ascii_digit()) {
-        return true;
-    }
-    if seg.len() >= 7 && seg.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return true;
-    }
-    if seg.len() == 36 {
-        let bytes = seg.as_bytes();
-        if bytes[8] == b'-'
-            && bytes[13] == b'-'
-            && bytes[18] == b'-'
-            && bytes[23] == b'-'
-            && bytes
-                .iter()
-                .enumerate()
-                .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
-        {
-            return true;
-        }
-    }
-    false
-}
+/// Used by [`parse_resource_type`] so unmapped fallback card headlines never reflect
+/// arbitrary dynamic object names (e.g. `production`, team slugs), raw hashes, UUIDs,
+/// or numeric IDs — failing closed to `"resource"` when no known static keyword matches.
+const KNOWN_GITHUB_RESOURCE_SEGMENTS: &[&str] = &[
+    "actions",
+    "alerts",
+    "artifacts",
+    "assets",
+    "assignees",
+    "autolinks",
+    "automated-security-fixes",
+    "blobs",
+    "branches",
+    "caches",
+    "cards",
+    "check-runs",
+    "check-suites",
+    "code-scanning",
+    "collaborators",
+    "columns",
+    "comments",
+    "commits",
+    "contents",
+    "dependabot",
+    "deployments",
+    "discussions",
+    "dismissals",
+    "dispatches",
+    "environments",
+    "events",
+    "forks",
+    "gists",
+    "git",
+    "hooks",
+    "invitations",
+    "issues",
+    "jobs",
+    "keys",
+    "labels",
+    "lock",
+    "members",
+    "merges",
+    "milestones",
+    "notifications",
+    "orgs",
+    "packages",
+    "pages",
+    "projects",
+    "protection",
+    "pulls",
+    "refs",
+    "releases",
+    "rename",
+    "required-pull-request-reviews",
+    "required-status-checks",
+    "restrictions",
+    "reviews",
+    "rulesets",
+    "runners",
+    "runs",
+    "secret-scanning",
+    "secrets",
+    "stargazers",
+    "statuses",
+    "subscription",
+    "tags",
+    "tarball",
+    "teams",
+    "topics",
+    "transfer",
+    "trees",
+    "users",
+    "variables",
+    "vulnerability-alerts",
+    "webhooks",
+    "workflows",
+    "zipball",
+];
 
-/// Extract a concise resource type segment from a path slice for unmapped fallback titles.
-/// Always returns a non-empty human-readable token (e.g. `issues`, `check-runs`, `pulls`,
-/// or `resource`) and never returns a raw numeric ID, hex SHA, or UUID (`#463`).
+/// Extract a deterministic static resource type segment from a path slice for unmapped fallback
+/// titles (`#463`).
+///
+/// Matches only known static GitHub REST collection/sub-action keywords from
+/// [`KNOWN_GITHUB_RESOURCE_SEGMENTS`] and fails closed to `"resource"` so arbitrary dynamic
+/// object names (such as `environments/production`), hashes, UUIDs, and numeric IDs are never
+/// surfaced as the card resource type.
 fn parse_resource_type(segs: &[&str]) -> String {
-    if segs.is_empty() {
-        return "resource".to_string();
-    }
     segs.iter()
         .rev()
-        .map(|s| sanitize_single_line(&percent_decode_utf8(s), MAX_REF_CHARS))
-        .find(|s| !is_raw_id_or_hash(s))
-        .unwrap_or_else(|| "resource".to_string())
+        .find_map(|raw| {
+            let lower = raw.to_ascii_lowercase();
+            KNOWN_GITHUB_RESOURCE_SEGMENTS
+                .iter()
+                .copied()
+                .find(|&known| known == lower)
+        })
+        .unwrap_or("resource")
+        .to_string()
 }
 
 /// Shorten a hex commit SHA (>= 7 hex chars) to 7 chars, or sanitize a non-SHA ref up to 32 chars.
@@ -1072,11 +1132,63 @@ fn short_commit_ref(raw_sha: &str) -> String {
     }
 }
 
+/// Sanitize an untrusted commit-status text segment (`context` or enriched label) for card titles.
+///
+/// Strips control/bidi chars, rejects banned vague titles, and neutralizes structural delimiters
+/// (`:`, `(`, `)`, `·`) so untrusted text cannot visually forge a trusted status prefix/suffix.
+fn sanitize_commit_status_segment(raw: &str) -> Option<String> {
+    let base = sanitize_card_title(raw);
+    if base.is_empty() {
+        return None;
+    }
+    let neutralized: String = base
+        .chars()
+        .map(|c| match c {
+            ':' | '(' | ')' | '·' => ' ',
+            _ => c,
+        })
+        .collect();
+    let collapsed = neutralized.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || BANNED_VAGUE_TITLES.contains(&collapsed.as_str()) {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+/// Append `segment` to `out` (with ` · ` separator when `out` is non-empty), strictly respecting
+/// `MAX_DISPLAY_TITLE_CHARS`. Truncates `segment` with `…` if it does not fit completely, or drops
+/// it when insufficient budget remains.
+fn push_bounded_title_segment(out: &mut String, segment: &str) {
+    if segment.is_empty() {
+        return;
+    }
+    let used = out.chars().count();
+    let sep = if out.is_empty() { "" } else { " · " };
+    let sep_len = sep.chars().count();
+    let remaining = MAX_DISPLAY_TITLE_CHARS.saturating_sub(used + sep_len);
+    if remaining == 0 {
+        return;
+    }
+    let seg_len = segment.chars().count();
+    if seg_len <= remaining {
+        out.push_str(sep);
+        out.push_str(segment);
+    } else if remaining >= 2 {
+        let bounded = sanitize_single_line(segment, remaining - 1);
+        if !bounded.is_empty() {
+            out.push_str(sep);
+            out.push_str(&bounded);
+        }
+    }
+}
+
 /// Format a sanitized, bounded card-face title for `POST /repos/{owner}/{repo}/statuses/{sha}` (`#463`).
 ///
-/// Includes status `context`, validated `state` (`error` | `failure` | `pending` | `success`),
-/// short commit SHA, and optional enriched PR/branch label while strictly respecting
-/// [`MAX_DISPLAY_TITLE_CHARS`] even when `context` is attacker-controlled and overlong.
+/// Priority order within [`MAX_DISPLAY_TITLE_CHARS`]:
+/// 1. Trusted `state` + `short_sha` (always placed first and never evicted)
+/// 2. Bounded, delimiter-neutralized `context`
+/// 3. Optional, delimiter-neutralized enriched PR/branch label (bounded or dropped with remaining budget)
 fn format_commit_status_title(
     sha: &str,
     json_body: Option<&Value>,
@@ -1086,55 +1198,31 @@ fn format_commit_status_title(
     let state = json_str_field(json_body, "state", 16)
         .map(|s| s.to_ascii_lowercase())
         .filter(|s| matches!(s.as_str(), "error" | "failure" | "pending" | "success"));
-    let context = json_card_title_field(json_body, "context");
-    let prefix = enriched
-        .map(sanitize_card_title)
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("{s} · "))
-        .unwrap_or_default();
-    let sha_suffix = if short_ref.is_empty() {
-        String::new()
-    } else {
-        format!(" ({short_ref})")
+    let context = json_body
+        .and_then(|v| v.get("context"))
+        .and_then(|v| v.as_str())
+        .and_then(sanitize_commit_status_segment);
+    let enriched_clean = enriched.and_then(sanitize_commit_status_segment);
+
+    // 1. Reserve trusted state + short SHA first.
+    let mut out = match (state, short_ref.is_empty()) {
+        (Some(st), false) => format!("{st} ({short_ref})"),
+        (Some(st), true) => st,
+        (None, false) => format!("commit {short_ref}"),
+        (None, true) => String::new(),
     };
 
-    let combined = match (context, state) {
-        (Some(ctx), Some(st)) => {
-            let tail = format!(": {st}{sha_suffix}");
-            let reserved = prefix.chars().count() + tail.chars().count();
-            if reserved + 2 >= MAX_DISPLAY_TITLE_CHARS {
-                format!("{prefix}{st}{sha_suffix}")
-            } else {
-                let budget = MAX_DISPLAY_TITLE_CHARS - reserved - 1;
-                let bounded_ctx = sanitize_single_line(&ctx, budget);
-                format!("{prefix}{bounded_ctx}{tail}")
-            }
-        }
-        (None, Some(st)) => format!("{prefix}{st}{sha_suffix}"),
-        (Some(ctx), None) => {
-            let reserved = prefix.chars().count() + sha_suffix.chars().count();
-            if reserved + 2 >= MAX_DISPLAY_TITLE_CHARS {
-                format!("{prefix}commit {short_ref}")
-            } else {
-                let budget = MAX_DISPLAY_TITLE_CHARS - reserved - 1;
-                let bounded_ctx = sanitize_single_line(&ctx, budget);
-                format!("{prefix}{bounded_ctx}{sha_suffix}")
-            }
-        }
-        (None, None) => {
-            if short_ref.is_empty() {
-                prefix.trim_end_matches(" · ").to_string()
-            } else {
-                format!("{prefix}commit {short_ref}")
-            }
-        }
-    };
-
-    if combined.chars().count() <= MAX_DISPLAY_TITLE_CHARS {
-        combined
-    } else {
-        sanitize_single_line(&combined, MAX_DISPLAY_TITLE_CHARS.saturating_sub(1))
+    // 2. Append bounded context with remaining budget.
+    if let Some(ctx) = context {
+        push_bounded_title_segment(&mut out, &ctx);
     }
+
+    // 3. Append optional enriched label only with whatever budget remains.
+    if let Some(enr) = enriched_clean {
+        push_bounded_title_segment(&mut out, &enr);
+    }
+
+    out
 }
 
 /// Map `POST /graphql` mutations using `ap-core`'s AST-based GraphQL parser.
@@ -1474,6 +1562,74 @@ fn extract_all_label_names(body: &Value) -> Option<String> {
     }
 }
 
+/// Sanitize untrusted single-line text while strictly enforcing a UTF-8 byte cap (`#463`).
+///
+/// Strips Unicode format/bidi (`Cf`) characters, collapses control characters and whitespace runs
+/// to single ASCII spaces, and truncates on UTF-8 char boundaries so the returned string's byte
+/// length (including any trailing `…`) is guaranteed `<= max_bytes`.
+fn sanitize_single_line_bytes(input: &str, max_bytes: usize) -> (String, bool) {
+    let mut out = String::new();
+    let mut truncated = false;
+    let mut pending_space = false;
+
+    for ch in input.chars() {
+        if is_unicode_format_char(ch) {
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        let space_bytes = usize::from(pending_space);
+        let ch_bytes = ch.len_utf8();
+        if out.len() + space_bytes + ch_bytes > max_bytes {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+
+    if truncated {
+        let ellipsis_bytes = '…'.len_utf8();
+        while out.len() + ellipsis_bytes > max_bytes {
+            if out.pop().is_none() {
+                break;
+            }
+        }
+        let trimmed = out.trim_end();
+        let mut final_out = trimmed.to_string();
+        if final_out.len() + ellipsis_bytes <= max_bytes {
+            final_out.push('…');
+        }
+        (final_out, true)
+    } else {
+        (out, false)
+    }
+}
+
+fn push_bounded_single_line_field(
+    fields: &mut Vec<PayloadField>,
+    truncated: &mut bool,
+    label: &str,
+    raw: &str,
+    max_bytes: usize,
+) {
+    let (value, was_trunc) = sanitize_single_line_bytes(raw, max_bytes);
+    if !value.is_empty() {
+        *truncated |= was_trunc;
+        fields.push(PayloadField {
+            label: label.to_string(),
+            value,
+        });
+    }
+}
+
 fn push_multiline_field(
     fields: &mut Vec<PayloadField>,
     truncated: &mut bool,
@@ -1799,79 +1955,102 @@ fn decode_request_payload_inner(
 
             // 6. Commit status (`POST /repos/{o}/{r}/statuses/{sha}`, `#463`)
             ("POST", ["statuses", sha]) => {
-                if let Some(obj) = json_body.as_ref().and_then(|v| v.as_object()) {
-                    let mut fields = Vec::new();
-                    let mut truncated = false;
-                    let mut preview = None;
+                if let Some(raw_bytes) = body.filter(|b| !b.iter().all(|c| c.is_ascii_whitespace()))
+                {
+                    let strict_json = ap_core::policy::parse_json_no_dup_keys(raw_bytes).ok();
+                    if let Some(obj) = strict_json.as_ref().and_then(|v| v.as_object()) {
+                        let mut fields = Vec::new();
+                        let mut truncated = false;
+                        let mut preview = None;
 
-                    let state = obj
-                        .get("state")
-                        .and_then(|v| v.as_str())
-                        .map(|s| sanitize_single_line(s, 32))
-                        .filter(|s| !s.is_empty());
-                    let context = obj
-                        .get("context")
-                        .and_then(|v| v.as_str())
-                        .map(|s| sanitize_single_line(s, MAX_REF_CHARS))
-                        .filter(|s| !s.is_empty());
+                        let state = obj
+                            .get("state")
+                            .and_then(|v| v.as_str())
+                            .map(|s| sanitize_single_line(s, 32))
+                            .filter(|s| !s.is_empty());
+                        let context = obj
+                            .get("context")
+                            .and_then(|v| v.as_str())
+                            .map(|s| sanitize_single_line(s, MAX_REF_CHARS))
+                            .filter(|s| !s.is_empty());
 
-                    if let Some(ref st) = state {
-                        fields.push(PayloadField {
-                            label: "State".to_string(),
-                            value: st.clone(),
-                        });
-                    }
-                    if let Some(ref ctx) = context {
-                        fields.push(PayloadField {
-                            label: "Context".to_string(),
-                            value: ctx.clone(),
-                        });
-                    }
-                    if let Some(desc) = obj.get("description").and_then(|v| v.as_str()) {
-                        let s = sanitize_single_line(desc, MAX_PAYLOAD_PREVIEW_CHARS);
-                        if !s.is_empty() {
-                            preview = Some(s);
-                        }
-                        push_multiline_field(&mut fields, &mut truncated, "Description", desc);
-                    }
-                    if let Some(url) = obj.get("target_url").and_then(|v| v.as_str()) {
-                        let s = sanitize_single_line(url, MAX_PAYLOAD_FIELD_BYTES);
-                        if !s.is_empty() {
+                        if let Some(ref st) = state {
                             fields.push(PayloadField {
-                                label: "Target URL".to_string(),
-                                value: s,
+                                label: "State".to_string(),
+                                value: st.clone(),
                             });
                         }
-                    }
-                    let clean_sha = sanitize_single_line(&percent_decode_utf8(sha), 64);
-                    if !clean_sha.is_empty() {
-                        fields.push(PayloadField {
-                            label: "Commit".to_string(),
-                            value: clean_sha,
-                        });
-                    }
-                    if preview.is_none() {
-                        preview = match (context.as_deref(), state.as_deref()) {
-                            (Some(c), Some(s)) => Some(sanitize_single_line(
-                                &format!("{c}: {s}"),
-                                MAX_PAYLOAD_PREVIEW_CHARS,
-                            )),
-                            (Some(c), None) => {
-                                Some(sanitize_single_line(c, MAX_PAYLOAD_PREVIEW_CHARS))
+                        if let Some(ref ctx) = context {
+                            fields.push(PayloadField {
+                                label: "Context".to_string(),
+                                value: ctx.clone(),
+                            });
+                        }
+                        if let Some(desc) = obj.get("description").and_then(|v| v.as_str()) {
+                            let s = sanitize_single_line(desc, MAX_PAYLOAD_PREVIEW_CHARS);
+                            if !s.is_empty() {
+                                preview = Some(s);
                             }
-                            (None, Some(s)) => {
-                                Some(sanitize_single_line(s, MAX_PAYLOAD_PREVIEW_CHARS))
-                            }
-                            (None, None) => None,
-                        };
-                    }
-                    if !fields.is_empty() {
-                        return Some(DecodedPayload {
-                            kind: "commit_status".to_string(),
-                            preview,
-                            fields,
-                            truncated,
-                        });
+                            push_multiline_field(&mut fields, &mut truncated, "Description", desc);
+                        }
+                        if let Some(url) = obj.get("target_url").and_then(|v| v.as_str()) {
+                            push_bounded_single_line_field(
+                                &mut fields,
+                                &mut truncated,
+                                "Target URL",
+                                url,
+                                MAX_PAYLOAD_URL_BYTES,
+                            );
+                        }
+                        let clean_sha = sanitize_single_line(&percent_decode_utf8(sha), 64);
+                        if !clean_sha.is_empty() {
+                            fields.push(PayloadField {
+                                label: "Commit".to_string(),
+                                value: clean_sha,
+                            });
+                        }
+                        if preview.is_none() {
+                            let safe_ctx =
+                                context.as_deref().and_then(sanitize_commit_status_segment);
+                            preview = match (state.as_deref(), safe_ctx.as_deref()) {
+                                (Some(s), Some(c)) => Some(sanitize_single_line(
+                                    &format!("{s} · {c}"),
+                                    MAX_PAYLOAD_PREVIEW_CHARS,
+                                )),
+                                (Some(s), None) => {
+                                    Some(sanitize_single_line(s, MAX_PAYLOAD_PREVIEW_CHARS))
+                                }
+                                (None, Some(c)) => {
+                                    Some(sanitize_single_line(c, MAX_PAYLOAD_PREVIEW_CHARS))
+                                }
+                                (None, None) => None,
+                            };
+                        }
+                        if !fields.is_empty() {
+                            return Some(DecodedPayload {
+                                kind: "commit_status".to_string(),
+                                preview,
+                                fields,
+                                truncated,
+                            });
+                        }
+                    } else {
+                        // Strict JSON parsing failed (e.g. duplicate keys or malformed JSON):
+                        // show raw UTF-8 payload instead of letting lenient JSON drop duplicate keys.
+                        let lossy = String::from_utf8_lossy(raw_bytes);
+                        let (value, truncated) =
+                            sanitize_multiline_plain_text(&lossy, MAX_PAYLOAD_FIELD_BYTES);
+                        if !value.is_empty() {
+                            return Some(DecodedPayload {
+                                kind: "json_fallback".to_string(),
+                                preview: None,
+                                fields: vec![PayloadField {
+                                    label: "Payload".to_string(),
+                                    value,
+                                }],
+                                truncated,
+                            });
+                        }
                     }
                 }
             }
@@ -2550,7 +2729,7 @@ mod tests {
             None,
         );
         assert!(!other.mapped);
-        assert_eq!(other.action, "PATCH core");
+        assert_eq!(other.action, "PATCH teams");
         assert_eq!(other.target, "service.example.test");
         assert_not_vague(&other.action);
 
@@ -3894,8 +4073,8 @@ mod tests {
                 method: "POST",
                 path: "/repos/org/demo/unknown-op",
                 body: None,
-                want_zh: "POST unknown-op",
-                want_en: "POST unknown-op",
+                want_zh: "POST resource",
+                want_en: "POST resource",
                 want_mapped: false,
             },
         ];
@@ -4177,7 +4356,7 @@ mod tests {
         assert!(zh.mapped);
         assert_eq!(zh.target, "openabdev/openab-sentinel");
         assert_eq!(zh.action, "改 commit status");
-        assert_eq!(zh.title, "OpenAB PR Review: success (4d4d7fa)");
+        assert_eq!(zh.title, "success (4d4d7fa) · OpenAB PR Review");
         assert_closed_verb_grammar(&zh.action);
         assert_not_vague(&zh.action);
 
@@ -4192,7 +4371,7 @@ mod tests {
         );
         assert!(en.mapped);
         assert_eq!(en.action, "Update commit status");
-        assert_eq!(en.title, "OpenAB PR Review: success (4d4d7fa)");
+        assert_eq!(en.title, "success (4d4d7fa) · OpenAB PR Review");
         assert!(ALLOWED_ACTION_VERBS_EN.contains(&en.action.split_whitespace().next().unwrap()));
 
         let payload = zh.payload.expect("commit status payload decoded");
@@ -4222,7 +4401,7 @@ mod tests {
         );
         assert_eq!(
             with_enriched.title,
-            "PR #457 · OpenAB PR Review: success (4d4d7fa)"
+            "success (4d4d7fa) · OpenAB PR Review · PR #457"
         );
 
         // Case-insensitive valid states normalize to lowercase
@@ -4239,7 +4418,7 @@ mod tests {
             assert!(d.mapped);
             assert_eq!(
                 d.title,
-                format!("ci/test: {} (4d4d7fa)", state.to_ascii_lowercase())
+                format!("{} (4d4d7fa) · ci/test", state.to_ascii_lowercase())
             );
         }
     }
@@ -4270,7 +4449,7 @@ mod tests {
             None,
         );
         assert!(context_only.mapped);
-        assert_eq!(context_only.title, "ci/lint (4d4d7fa)");
+        assert_eq!(context_only.title, "commit 4d4d7fa · ci/lint");
 
         let spoofed_state = build_card_display(
             "POST",
@@ -4281,7 +4460,7 @@ mod tests {
             None,
         );
         assert!(spoofed_state.mapped);
-        assert_eq!(spoofed_state.title, "ci/lint (4d4d7fa)");
+        assert_eq!(spoofed_state.title, "commit 4d4d7fa · ci/lint");
 
         for bad_body in [None, Some(b"".as_slice()), Some(b"{not-json".as_slice())] {
             let d = build_card_display("POST", &path, bad_body, "api.github.com", None, None);
@@ -4307,7 +4486,7 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(d.title, "OpenAB PR Review: success (4d4d7fa)");
+        assert_eq!(d.title, "success (4d4d7fa) · OpenAB PR Review");
 
         // Banned vague string in context falls back cleanly without blanking state + short SHA
         let vague = "{\"state\":\"success\",\"context\":\"調整設定\"}".as_bytes();
@@ -4331,7 +4510,7 @@ mod tests {
             dol.title
         );
         assert!(
-            dol.title.ends_with(": success (4d4d7fa)"),
+            dol.title.starts_with("success (4d4d7fa) · "),
             "overlong context must not truncate state/short_sha: {}",
             dol.title
         );
@@ -4391,6 +4570,217 @@ mod tests {
             assert!(!d.action.contains(sha256));
             assert!(!d.action.contains(uuid));
             assert_not_vague(&d.action);
+        }
+    }
+
+    #[test]
+    fn commit_status_title_reserves_state_and_sha_before_long_enriched_label() {
+        let sha = "4d4d7fa1234567890abcdef1234567890abcdef0";
+        let path = format!("/repos/org/demo/statuses/{sha}");
+        let long_enriched = "E".repeat(MAX_DISPLAY_TITLE_CHARS);
+        let body = br#"{"state":"failure","context":"ci"}"#;
+
+        let d = build_card_display(
+            "POST",
+            &path,
+            Some(body),
+            "api.github.com",
+            Some(&long_enriched),
+            None,
+        );
+        assert!(d.mapped);
+        assert!(
+            d.title.chars().count() <= MAX_DISPLAY_TITLE_CHARS,
+            "title exceeded MAX_DISPLAY_TITLE_CHARS: {} ({})",
+            d.title.chars().count(),
+            d.title
+        );
+        assert!(
+            d.title.contains("failure"),
+            "long enriched label evicted state: {}",
+            d.title
+        );
+        assert!(
+            d.title.contains("(4d4d7fa)"),
+            "long enriched label evicted short SHA: {}",
+            d.title
+        );
+        assert!(
+            d.title.starts_with("failure (4d4d7fa) · ci"),
+            "state + short SHA + context must take priority over enriched label: {}",
+            d.title
+        );
+
+        // When context itself exhausts the remaining budget, enriched label is dropped cleanly
+        // while state + short SHA remain intact.
+        let long_ctx = format!(r#"{{"state":"failure","context":"{}"}}"#, "C".repeat(200));
+        let d2 = build_card_display(
+            "POST",
+            &path,
+            Some(long_ctx.as_bytes()),
+            "api.github.com",
+            Some(&long_enriched),
+            None,
+        );
+        assert!(d2.title.chars().count() <= MAX_DISPLAY_TITLE_CHARS);
+        assert!(d2.title.starts_with("failure (4d4d7fa) · "));
+        assert!(!d2.title.contains('E'));
+    }
+
+    #[test]
+    fn commit_status_target_url_respects_payload_byte_budgets() {
+        let sha = "4d4d7fa1234567890abcdef1234567890abcdef0";
+        let path = format!("/repos/org/demo/statuses/{sha}");
+        let huge_emoji_url = "\u{1F600}".repeat(100_000);
+        let body = serde_json::json!({
+            "state": "success",
+            "context": "ci/test",
+            "target_url": huge_emoji_url,
+        });
+        let body_bytes = serde_json::to_vec(&body).expect("serialize json");
+
+        let d = build_card_display(
+            "POST",
+            &path,
+            Some(&body_bytes),
+            "api.github.com",
+            None,
+            None,
+        );
+        let payload = d.payload.expect("commit status payload decoded");
+        assert_eq!(payload.kind, "commit_status");
+        assert!(
+            payload.truncated,
+            "oversized multi-byte target_url must set truncated == true"
+        );
+        let total_bytes: usize = payload.fields.iter().map(|f| f.value.len()).sum();
+        assert!(
+            total_bytes <= MAX_PAYLOAD_TOTAL_BYTES,
+            "total payload field bytes {total_bytes} exceeded MAX_PAYLOAD_TOTAL_BYTES ({MAX_PAYLOAD_TOTAL_BYTES})"
+        );
+        let url_field = payload
+            .fields
+            .iter()
+            .find(|f| f.label == "Target URL")
+            .expect("Target URL field present");
+        assert!(
+            url_field.value.len() <= MAX_PAYLOAD_URL_BYTES,
+            "Target URL field bytes {} exceeded MAX_PAYLOAD_URL_BYTES ({MAX_PAYLOAD_URL_BYTES})",
+            url_field.value.len()
+        );
+        assert!(url_field.value.len() <= MAX_PAYLOAD_FIELD_BYTES);
+    }
+
+    #[test]
+    fn commit_status_neutralizes_delimiter_injection_in_context_and_enriched() {
+        let sha = "4d4d7fa1234567890abcdef1234567890abcdef0";
+        let path = format!("/repos/org/demo/statuses/{sha}");
+        let body = br#"{"state":"failure","context":"ci/test: success (0000000)"}"#;
+
+        let d = build_card_display(
+            "POST",
+            &path,
+            Some(body),
+            "api.github.com",
+            Some("PR #9: success (1111111) · spoof"),
+            None,
+        );
+        assert!(d.mapped);
+        assert!(
+            d.title.starts_with("failure (4d4d7fa) · "),
+            "trusted failure state + short SHA must come first: {}",
+            d.title
+        );
+        assert!(
+            !d.title.contains(": success ("),
+            "untrusted context must never render unescaped ': success (' suffix: {}",
+            d.title
+        );
+        assert!(
+            !d.title.contains("(0000000)"),
+            "untrusted context must never render forged parenthesized SHA: {}",
+            d.title
+        );
+        assert!(
+            !d.title.contains("(1111111)"),
+            "untrusted enriched text must never render forged parenthesized SHA: {}",
+            d.title
+        );
+        assert_eq!(
+            d.title,
+            "failure (4d4d7fa) · ci/test success 0000000 · PR #9 success 1111111 spoof"
+        );
+    }
+
+    #[test]
+    fn unmapped_routes_never_surface_dynamic_object_names() {
+        let cases = [
+            (
+                "DELETE",
+                "/repos/o/r/environments/production",
+                "DELETE environments",
+                "production",
+            ),
+            (
+                "DELETE",
+                "/repos/o/r/actions/secrets/PROD_API_KEY",
+                "DELETE secrets",
+                "PROD_API_KEY",
+            ),
+            (
+                "PATCH",
+                "/repos/o/r/actions/variables/DEPLOY_TARGET",
+                "PATCH variables",
+                "DEPLOY_TARGET",
+            ),
+            (
+                "POST",
+                "/repos/o/r/attacker-controlled-segment",
+                "POST resource",
+                "attacker-controlled-segment",
+            ),
+        ];
+
+        for (method, path, want_action, forbidden_object_name) in cases {
+            let d = build_card_display(method, path, None, "api.github.com", None, None);
+            assert!(!d.mapped, "{method} {path} should remain unmapped");
+            assert_eq!(d.action, want_action, "mismatch for {method} {path}");
+            assert!(
+                !d.action.contains(forbidden_object_name),
+                "unmapped action leaked dynamic object name {forbidden_object_name:?}: {}",
+                d.action
+            );
+            assert_not_vague(&d.action);
+        }
+    }
+
+    #[test]
+    fn commit_status_rejects_duplicate_json_keys_consistently() {
+        let sha = "4d4d7fa1234567890abcdef1234567890abcdef0";
+        let path = format!("/repos/org/demo/statuses/{sha}");
+
+        for dup_body in [
+            br#"{"state":"failure","state":"success"}"#.as_slice(),
+            br#"{"state":"failure","state":"success","context":"ci/test"}"#.as_slice(),
+        ] {
+            let d = build_card_display("POST", &path, Some(dup_body), "api.github.com", None, None);
+            assert!(d.mapped);
+            assert_eq!(d.action, "改 commit status");
+            assert_eq!(
+                d.title, "commit 4d4d7fa",
+                "duplicate-key payload must fail closed and never trust second state"
+            );
+            assert!(!d.title.contains("success"));
+
+            let payload = d.payload.expect("duplicate-key payload falls back to raw");
+            assert_eq!(payload.kind, "json_fallback");
+            assert!(
+                !payload
+                    .fields
+                    .iter()
+                    .any(|f| f.label == "State" && f.value == "success"),
+                "payload must never surface trusted State=success from duplicate-key JSON"
+            );
         }
     }
 }
