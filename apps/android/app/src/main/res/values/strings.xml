@@ -145,6 +145,18 @@
     <string name="autopilot_status_unauthorized">Unauthorized (HTTP 401/403)</string>
     <string name="autopilot_status_not_configured">Control not configured (HTTP 503)</string>
     <string name="autopilot_status_network_error">Network or server error</string>
+    <string name="autopilot_indicator_green">Green</string>
+    <string name="autopilot_indicator_green_window">Green · %1$d s</string>
+    <string name="autopilot_indicator_off">Autopilot Off</string>
+    <string name="autopilot_indicator_orange_locked">Orange Locked</string>
+    <string name="autopilot_indicator_orange">Orange</string>
+    <string name="autopilot_indicator_unavailable">Autopilot —</string>
+    <string name="autopilot_indicator_a11y_green">Autopilot status: Green</string>
+    <string name="autopilot_indicator_a11y_green_window">Autopilot status: Green, %1$d seconds pending window</string>
+    <string name="autopilot_indicator_a11y_off">Autopilot status: Off</string>
+    <string name="autopilot_indicator_a11y_orange_locked">Autopilot status: Orange, locked off</string>
+    <string name="autopilot_indicator_a11y_orange">Autopilot status: Orange</string>
+    <string name="autopilot_indicator_a11y_unavailable">Autopilot status: unavailable</string>
 
     <!-- Drawer navigation (#326) -->
     <string name="action_menu">Menu</string>

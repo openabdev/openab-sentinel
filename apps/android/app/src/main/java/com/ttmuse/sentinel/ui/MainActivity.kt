@@ -59,7 +59,10 @@ import com.ttmuse.sentinel.model.AppIconChoice
 import com.ttmuse.sentinel.model.AppLanguage
 import com.ttmuse.sentinel.model.AppTheme
 import com.ttmuse.sentinel.model.AppearanceMode
+import com.ttmuse.sentinel.model.AutopilotIndicatorFormatter
+import com.ttmuse.sentinel.model.AutopilotIndicatorStrings
 import com.ttmuse.sentinel.model.AutopilotMode
+import com.ttmuse.sentinel.model.AutopilotStatusResponse
 import com.ttmuse.sentinel.model.BiometricPolicy
 import com.ttmuse.sentinel.model.CanonicalPalette
 import com.ttmuse.sentinel.model.ConnectionPhase
@@ -131,6 +134,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private val unpairCoordinator = UnpairCoordinator(UnpairSessionRegistry.shared)
     private var settingsDialogHandle: SettingsDialog.Handle? = null
     private var autopilotToggleInFlight: Boolean = false
+    private var latestAutopilotStatus: AutopilotStatusResponse? = null
+    private var autopilotStatusEndpoint: String? = null
+    private var autopilotRefreshJob: Job? = null
     private var webViewReady = false
 
     @Volatile
@@ -143,6 +149,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
     private lateinit var statusChip: LinearLayout
+    private lateinit var autopilotDot: View
+    private lateinit var autopilotLabel: TextView
+    private lateinit var autopilotChip: LinearLayout
     private lateinit var topBarTitle: TextView
     private lateinit var hamburgerButton: ImageButton
     private lateinit var clearHistoryButton: Button
@@ -278,6 +287,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             isAppearanceLightNavigationBars = !isDark
         }
         updateConnectionIndicator()
+        updateAutopilotIndicator()
     }
 
     override fun onStart() {
@@ -288,6 +298,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         pruneExpiredEventsIfNeeded()
         ensureExpiryTicker()
         startNetworkMonitorIfNeeded()
+        refreshAutopilotStatus()
     }
 
     override fun onStop() {
@@ -319,6 +330,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         if (store.demoModeEnabled) return
         val profile = store.getActiveProfile() ?: return
         if (!profile.isPaired) return
+        refreshAutopilotStatus()
         val sessionEpoch = liveFeedState.currentEpoch
         val snapshotStartSeq = liveFeedState.markSnapshotStart()
         resyncJob?.cancel()
@@ -488,6 +500,43 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         statusChip.contentDescription = "Connection status: $chipText"
     }
 
+    private fun updateAutopilotIndicator() {
+        if (!::autopilotChip.isInitialized) return
+        val profile = store.getActiveProfile()
+        val isPaired = profile?.isPaired == true
+        val effectiveStatus = if (profile != null && autopilotStatusEndpoint == profile.endpoint) {
+            latestAutopilotStatus
+        } else {
+            null
+        }
+        val presentation = AutopilotIndicatorFormatter.present(
+            status = effectiveStatus,
+            isPaired = isPaired,
+            isDemoMode = store.demoModeEnabled,
+            strings = AutopilotIndicatorStrings.fromContext(lctx())
+        )
+        val isDark = currentIsDark()
+        val density = resources.displayMetrics.density
+        val dotColor = Color.parseColor(SemanticColors.autopilotDotHex(presentation.tone, isDark))
+        val textColor = Color.parseColor(SemanticColors.autopilotTextHex(presentation.tone, isDark))
+        val bgColor = Color.parseColor(SemanticColors.autopilotBgHex(presentation.tone, isDark))
+        val borderColor = Color.parseColor(SemanticColors.autopilotBorderHex(presentation.tone, isDark))
+        (autopilotDot.background as? GradientDrawable)?.setColor(dotColor)
+        autopilotLabel.text = presentation.labelText
+        autopilotLabel.setTextColor(textColor)
+        autopilotChip.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f * density
+            setColor(bgColor)
+            setStroke((1 * density).toInt().coerceAtLeast(1), borderColor)
+        }
+        autopilotChip.contentDescription = presentation.contentDescription
+    }
+
+    private fun refreshAutopilotStatus() {
+        onRefreshAutopilot()
+    }
+
     private fun activePairedOrigin(): String? =
         if (store.demoModeEnabled) null else store.getActiveProfile()?.endpoint
 
@@ -590,18 +639,66 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             text = ""
             textSize = 11f
             maxLines = 1
+            maxWidth = (170 * density).toInt()
             ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(currentPalette().textPrimary)
         }
         statusChip.addView(statusDot)
         statusChip.addView(statusLabel)
-        val chipParams = LinearLayout.LayoutParams(
+        autopilotChip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((8 * density).toInt(), (3 * density).toInt(), (8 * density).toInt(), (3 * density).toInt())
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { openSettings() }
+        }
+        autopilotDot = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dotSize, dotSize).apply {
+                marginEnd = (6 * density).toInt()
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#6B7280"))
+            }
+        }
+        autopilotLabel = TextView(this).apply {
+            text = ""
+            textSize = 11f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setTextColor(currentPalette().textMuted)
+        }
+        autopilotChip.addView(autopilotDot)
+        autopilotChip.addView(autopilotLabel)
+        val chipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        chipRow.addView(
+            statusChip,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        chipRow.addView(
+            autopilotChip,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = (6 * density).toInt()
+            }
+        )
+        val chipRowParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply {
             topMargin = (2 * density).toInt()
         }
-        titleCol.addView(statusChip, chipParams)
+        titleCol.addView(chipRow, chipRowParams)
+        updateAutopilotIndicator()
         topBar.addView(titleCol)
 
         clearHistoryButton = Button(this).apply {
@@ -1226,6 +1323,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
         refreshDrawerLabels()
         applyDestinationUiState()
+        autopilotRefreshJob?.cancel()
+        autopilotRefreshJob = null
+        latestAutopilotStatus = null
+        autopilotStatusEndpoint = null
+        updateAutopilotIndicator()
         if (store.demoModeEnabled) {
             liveFeedState.resetFor(null)
             liveSimulatedEvents.clear()
@@ -1370,6 +1472,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                             wsConnecting = false
                             wsHasConnectedInSession = true
                             wsReconnectExhausted = false
+                            refreshAutopilotStatus()
                             wsLastConnectedAtMillis = System.currentTimeMillis()
                             wsLastError = null
                         } else {
@@ -1615,7 +1718,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             listener = this,
             initialUnpairingEndpoints = unpairCoordinator.inFlightEndpoints,
             initialUnpairErrors = unpairCoordinator.errorsByEndpoint,
-            initialAutopilotState = AutopilotUiState(isLoading = !store.demoModeEnabled && store.getActiveProfile()?.isPaired == true),
+            initialAutopilotState = AutopilotUiState(
+                status = store.getActiveProfile()?.takeIf { !store.demoModeEnabled && it.isPaired && autopilotStatusEndpoint == it.endpoint }?.let { latestAutopilotStatus },
+                isLoading = !store.demoModeEnabled && store.getActiveProfile()?.isPaired == true
+            ),
             onDismiss = { dismissed ->
                 if (settingsDialogHandle === dismissed) {
                     settingsDialogHandle = null
@@ -1628,27 +1734,47 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     }
 
     override fun onRefreshAutopilot() {
-        if (store.demoModeEnabled) return
+        if (store.demoModeEnabled) {
+            latestAutopilotStatus = null
+            autopilotStatusEndpoint = null
+            updateAutopilotIndicator()
+            return
+        }
         val profile = store.getActiveProfile()
         if (profile == null || !profile.isPaired) {
+            latestAutopilotStatus = null
+            autopilotStatusEndpoint = null
+            updateAutopilotIndicator()
             settingsDialogHandle?.updateAutopilotState(
                 AutopilotUiState(errorMessage = "Pair an endpoint first to inspect Autopilot status.")
             )
             return
         }
+        val requestedEndpoint = profile.endpoint
         val prev = settingsDialogHandle?.autopilotState ?: AutopilotUiState()
         settingsDialogHandle?.updateAutopilotState(prev.copy(isLoading = true, errorMessage = null, errorClass = null))
-        scope.launch {
+        autopilotRefreshJob?.cancel()
+        autopilotRefreshJob = scope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching { sessionRouter.activeGateClient().getAutopilotStatus(profile.endpoint) }
+                runCatching { sessionRouter.activeGateClient().getAutopilotStatus(requestedEndpoint) }
+            }
+            if (store.demoModeEnabled || store.getActiveProfile()?.endpoint != requestedEndpoint) {
+                return@launch
             }
             result.onSuccess { status ->
+                latestAutopilotStatus = status
+                autopilotStatusEndpoint = requestedEndpoint
+                updateAutopilotIndicator()
                 settingsDialogHandle?.updateAutopilotState(
                     AutopilotUiState(status = status, isLoading = false, isUpdating = false)
                 )
             }.onFailure { err ->
+                latestAutopilotStatus = null
+                autopilotStatusEndpoint = null
+                updateAutopilotIndicator()
                 settingsDialogHandle?.updateAutopilotState(
                     prev.copy(
+                        status = null,
                         isLoading = false,
                         isUpdating = false,
                         errorMessage = "Failed to load Autopilot status: ${err.message}",
@@ -1720,6 +1846,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     }
                 }
                 result.onSuccess { refreshed ->
+                    latestAutopilotStatus = refreshed
+                    autopilotStatusEndpoint = profile.endpoint
+                    updateAutopilotIndicator()
                     settingsDialogHandle?.updateAutopilotState(
                         AutopilotUiState(status = refreshed, isLoading = false, isUpdating = false)
                     )
@@ -2032,6 +2161,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             }
         }
         AppLocalizer.applyAppLocale(language)
+        updateAutopilotIndicator()
         pushStateToWebView()
         Toast.makeText(this, ctx.getString(R.string.toast_language_updated), Toast.LENGTH_SHORT).show()
         // Re-render the open Settings dialog immediately in the new language.
