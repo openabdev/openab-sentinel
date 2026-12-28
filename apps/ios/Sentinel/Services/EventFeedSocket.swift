@@ -196,6 +196,7 @@ final class EventFeedSocket {
     private let lock = NSRecursiveLock()
     private var _lastCursor: Int64
     private var _forceSnapshotNextOpen = false
+    private var _snapshotCommitRevision: UInt64 = 0
     private var _bearerToken: String?
     private let locale: String?
     private var stopped = false
@@ -235,6 +236,7 @@ final class EventFeedSocket {
         bearerToken: String? = nil,
         initialCursor: Int64 = 0,
         useSyncProtocol: Bool = false,
+        initialForceSnapshot: Bool = false,
         helloProvider: @escaping () -> ClientSyncMessage = { .hello(epoch: nil, lastSeenSeq: 0) },
         locale: String? = nil,
         pingInterval: TimeInterval = SentinelTransport.webSocketPingInterval,
@@ -264,6 +266,7 @@ final class EventFeedSocket {
         let trimmedLocale = locale?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.locale = (trimmedLocale?.isEmpty == false) ? trimmedLocale : nil
         self._lastCursor = max(0, initialCursor)
+        self._forceSnapshotNextOpen = initialForceSnapshot
         self.helloProvider = helloProvider
         self.pingInterval = pingInterval
         self.onEvent = onEvent
@@ -501,11 +504,13 @@ final class EventFeedSocket {
         lock.unlock()
     }
 
-    /// Confirms an authoritative `Snapshot` was applied, clearing both forced-snapshot intent
-    /// (B11-F2 / B5-F1) and consecutive sync resync backoff.
+    /// Confirms an authoritative `Snapshot` was applied, clearing forced-snapshot intent
+    /// (`Hello(epoch: nil, last_seen_seq: 0)`), advancing `_snapshotCommitRevision` so late
+    /// `Hello` send-error completions cannot resurrect it (B11-F2), and resetting sync resync backoff.
     func confirmSnapshotReceived() {
         lock.lock()
         _forceSnapshotNextOpen = false
+        _snapshotCommitRevision &+= 1
         consecutiveSyncResyncs = 0
         lock.unlock()
     }
@@ -520,6 +525,22 @@ final class EventFeedSocket {
             lock.unlock()
             return
         }
+        let (previous, attempt, exhausted) = scheduleSyncResyncLocked(forceSnapshot: forceSnapshot)
+        lock.unlock()
+        previous?.cancel(with: .normalClosure, reason: nil)
+        if exhausted {
+            Self.logger.warning("Sync resync circuit breaker tripped after \(attempt + 1) consecutive resyncs")
+            onReconnectExhausted()
+        }
+    }
+
+    /// Must be called with `lock` held and `!stopped`.
+    /// Retires the active handle, advances `socketGeneration`, cancels ping/reconnect timers,
+    /// increments `consecutiveSyncResyncs`, and schedules an exponential-backoff reconnect or
+    /// trips the sync resync circuit breaker into low-frequency retry (B10-F2, B2-F1).
+    private func scheduleSyncResyncLocked(
+        forceSnapshot: Bool
+    ) -> (previous: EventFeedWebSocketHandle?, attempt: Int, exhausted: Bool) {
         if forceSnapshot {
             _forceSnapshotNextOpen = true
         }
@@ -555,12 +576,7 @@ final class EventFeedSocket {
             }
             exhausted = false
         }
-        lock.unlock()
-        previous?.cancel(with: .normalClosure, reason: nil)
-        if exhausted {
-            Self.logger.warning("Sync resync circuit breaker tripped after \(attempt + 1) consecutive resyncs")
-            onReconnectExhausted()
-        }
+        return (previous, attempt, exhausted)
     }
 
     /// Resets `lastCursor` and immediately reconnects with `since=<cursor>` so the server
@@ -687,6 +703,7 @@ final class EventFeedSocket {
         let handle = activeHandle
         let sendHello = useSyncProtocol
         let forceSnapshot = _forceSnapshotNextOpen
+        let commitRevision = _snapshotCommitRevision
         schedulePingLocked(generation: generation)
         lock.unlock()
 
@@ -695,18 +712,58 @@ final class EventFeedSocket {
             let hello: ClientSyncMessage = forceSnapshot
                 ? .hello(epoch: nil, lastSeenSeq: 0)
                 : helloProvider()
-            // Keep forced-snapshot intent armed until an authoritative Snapshot commits
-            // via confirmSnapshotReceived() (B11-F2 / B5-F1), and defensively re-arm on send error.
-            sendSyncMessage(hello, on: handle) { [weak self] _ in
-                guard let self, forceSnapshot else { return }
-                self.lock.lock()
-                self._forceSnapshotNextOpen = true
-                self.lock.unlock()
+            // Keep forced-snapshot intent (`Hello(epoch: nil, last_seen_seq: 0)`) armed until an
+            // authoritative Snapshot commits via confirmSnapshotReceived(). Treat a Hello send error
+            // as a transport failure for this generation (B11-F1), fenced by generation and
+            // `_snapshotCommitRevision` so late write errors cannot resurrect the flag or tear down
+            // an already-synced generation (B11-F2).
+            sendSyncMessage(hello, on: handle) { [weak self] error in
+                self?.handleHelloSendFailure(
+                    error: error,
+                    generation: generation,
+                    commitRevision: commitRevision,
+                    forceSnapshot: forceSnapshot
+                )
             }
         }
         // In sync protocol mode, Hello handles catch-up/resync; never trigger legacy REST refresh (B10-F1, B5-F3).
         if shouldResync && !sendHello {
             onResyncRequested(cursor)
+        }
+    }
+
+    private func handleHelloSendFailure(
+        error: Error,
+        generation: UInt64,
+        commitRevision: UInt64,
+        forceSnapshot: Bool
+    ) {
+        lock.lock()
+        guard !stopped, socketGeneration == generation else {
+            lock.unlock()
+            return
+        }
+        // B11 R2-F1 + B11-F2: Always retire and reconnect the active handle on a current-generation
+        // Hello write error (a concurrent REST snapshot advancing `_snapshotCommitRevision` does not
+        // prove WS Hello delivery). Use `_snapshotCommitRevision == commitRevision` solely to decide
+        // whether forced-snapshot intent should be re-armed; if an authoritative Snapshot already
+        // committed, the retry naturally sends a delta Hello.
+        // B2-F1: Route through `scheduleSyncResyncLocked` so repeated Hello write failures advance
+        // `consecutiveSyncResyncs` exponential backoff and trip `maxSyncResyncAttempts` (instead of
+        // resetting at `reconnectAttempt = 0` on every `handleOpen`).
+        let shouldForceSnapshot = forceSnapshot && _snapshotCommitRevision == commitRevision
+        let detail = Self.formatFailureDetail(error: error, httpStatusCode: nil)
+        let (failedHandle, attempt, exhausted) = scheduleSyncResyncLocked(forceSnapshot: shouldForceSnapshot)
+        lock.unlock()
+
+        failedHandle?.cancel(with: .abnormalClosure, reason: nil)
+        Self.logger.warning("WS Hello send failed; retiring socket and scheduling sync resync: \(detail, privacy: .public)")
+        onTransportError(error)
+        onDisconnectDetail(detail)
+        onStateChange(false)
+        if exhausted {
+            Self.logger.warning("Sync resync circuit breaker tripped after \(attempt + 1) consecutive Hello send failures")
+            onReconnectExhausted()
         }
     }
 
