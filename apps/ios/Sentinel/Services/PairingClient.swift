@@ -181,12 +181,12 @@ enum PairingError: LocalizedError, Equatable {
     }
 
     /// Returns `true` when the server rejected a decision because the event no longer exists
-    /// (`HTTP 404 Not Found` with error envelope code `event_not_found`, `not_found`, or no code).
+    /// (`HTTP 404 Not Found` with exact error envelope code `event_not_found`).
     var isEventNotFoundError: Bool {
         guard case .httpError(let statusCode, let code, _) = self else {
             return false
         }
-        return statusCode == 404 && (code == nil || code == "event_not_found" || code == "not_found")
+        return statusCode == 404 && code == "event_not_found"
     }
 
     var errorDescription: String? {
