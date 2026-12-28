@@ -76,6 +76,7 @@ import com.ttmuse.sentinel.model.SignedAutopilotToggleRequest
 import com.ttmuse.sentinel.model.SignedDecisionRequest
 import com.ttmuse.sentinel.model.ThemeID
 import com.ttmuse.sentinel.net.EventFeedSocket
+import com.ttmuse.sentinel.net.effectiveWsSinceCursor
 import com.ttmuse.sentinel.net.GateHttpException
 import com.ttmuse.sentinel.net.NetworkRecoveryGate
 import com.ttmuse.sentinel.net.NetworkRecoveryMonitor
@@ -1327,7 +1328,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         eventSocket = EventFeedSocket(
             feedTransport = activeFeed,
             baseUrl = profile.endpoint,
-            initialCursor = profile.lastCursor,
+            initialCursor = effectiveWsSinceCursor(profile.lastCursor, liveFeedState.currentEvents),
             locale = store.appLanguage.wireValue,
             onEvent = { evt ->
                 runOnUiThread { mergeEvents(listOf(evt), profile.endpoint, sessionEpoch) }
@@ -1467,6 +1468,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             return
         }
         val previousPendingIds = liveFeedState.currentEvents.mapTo(mutableSetOf()) { it.id }
+        var reconnectedForPending = false
         val accepted = liveFeedState.reconcileSnapshotIfActive(
             endpoint = endpoint,
             epoch = sessionEpoch,
@@ -1478,11 +1480,16 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             instanceId = instanceId,
             onCursorReset = { cursor ->
                 store.setCursorAndInstanceId(endpoint, cursor, instanceId)
-                eventSocket?.setCursor(cursor)
+                reconnectedForPending =
+                    eventSocket?.ensureCursorCoversPending(cursor, liveFeedState.currentEvents) == true
             },
             onCursorRegressed = { resetCursor ->
-                Log.w("SentinelWS", "Cursor regression detected (new=$resetCursor); reconnecting WS")
-                eventSocket?.resetCursorAndReconnect(resetCursor)
+                if (!reconnectedForPending) {
+                    Log.w("SentinelWS", "Cursor regression detected (new=$resetCursor); reconnecting WS")
+                    eventSocket?.resetCursorAndReconnect(
+                        effectiveWsSinceCursor(resetCursor, liveFeedState.currentEvents)
+                    )
+                }
             }
         )
         if (accepted) {
