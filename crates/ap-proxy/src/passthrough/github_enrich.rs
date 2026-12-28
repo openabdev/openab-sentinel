@@ -348,7 +348,8 @@ async fn resolve_github_login_url(
 
 /// Revalidate the live PR head SHA for a held merge card using only the route's proxy-owned
 /// read-only credential. Returns `None` if the credential is absent, the request fails, or the
-/// response does not contain a head SHA (callers must fail closed).
+/// response does not contain a head SHA (pinned cards must fail closed; unpinned cards bypass
+/// revalidation and pass through cleanly).
 pub(super) async fn fetch_current_head_sha(
     app: &PtApp,
     route: &Route,
