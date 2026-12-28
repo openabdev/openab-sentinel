@@ -86,7 +86,9 @@ pub struct PtApp {
     pub(crate) clock: Arc<dyn Clock + Send + Sync>,
     /// Optional proxy-owned read-only credentials keyed by route name for dry-run PR enrichment.
     /// Never populated from caller `Authorization` headers.
-    pub(crate) enrichment_tokens: std::collections::HashMap<String, http::HeaderValue>,
+    pub(crate) enrichment_tokens:
+        std::sync::RwLock<std::collections::HashMap<String, http::HeaderValue>>,
+    enrichment_tokens_generation: std::sync::atomic::AtomicU64,
     /// Bounds concurrent background dry-run enrichment lookups so callers cannot exhaust
     /// the proxy's upstream budget.
     pub(crate) enrichment_slots: Arc<tokio::sync::Semaphore>,
@@ -262,9 +264,67 @@ impl PtApp {
         app: &mut Arc<PtApp>,
         tokens: std::collections::HashMap<String, http::HeaderValue>,
     ) {
-        Arc::get_mut(app)
-            .expect("enrichment tokens are set before the app is shared")
-            .enrichment_tokens = tokens;
+        let gen = app.policy.current().map(|l| l.generation).unwrap_or(0);
+        let inner = Arc::get_mut(app).expect("enrichment tokens are set before the app is shared");
+        inner.enrichment_tokens = std::sync::RwLock::new(tokens);
+        inner
+            .enrichment_tokens_generation
+            .store(gen, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Rebuild `enrichment_tokens` from `loaded.cfg.routes` when policy generation changes so
+    /// removing or changing `enrichment_token_file` on reload never leaves a stale token behind
+    /// (B11-F1).
+    pub(crate) fn sync_enrichment_tokens(&self, loaded: &crate::policy_store::Loaded) {
+        let prev = self
+            .enrichment_tokens_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if prev == loaded.generation {
+            return;
+        }
+        let mut refreshed = std::collections::HashMap::new();
+        for route in &loaded.cfg.routes {
+            match load_enrichment_token_for_route(route) {
+                Ok(Some(val)) => {
+                    refreshed.insert(route.name.clone(), val);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("auth-proxy: reload enrichment_token_file skipped: {err}");
+                }
+            }
+        }
+        if let Ok(mut guard) = self.enrichment_tokens.write() {
+            *guard = refreshed;
+            self.enrichment_tokens_generation
+                .store(loaded.generation, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn clear_enrichment_tokens(&self) {
+        if let Ok(mut guard) = self.enrichment_tokens.write() {
+            guard.clear();
+            self.enrichment_tokens_generation
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Return the proxy-owned read-only enrichment credential for `route` iff `route` currently
+    /// configures `enrichment_token_file` AND a matching token is loaded for the live policy
+    /// generation. Always returns `None` when `route.enrichment_token_file` is `None`.
+    pub(crate) fn enrichment_token_for_route(
+        &self,
+        route: &ap_core::config::Route,
+    ) -> Option<http::HeaderValue> {
+        route.enrichment_token_file.as_ref()?;
+        if let Some(loaded) = self.policy.current() {
+            self.sync_enrichment_tokens(&loaded);
+        }
+        self.enrichment_tokens
+            .read()
+            .ok()?
+            .get(&route.name)
+            .cloned()
     }
 
     /// One non-gating record of a held request. In `fail_closed` it goes to the durable file on
@@ -309,10 +369,15 @@ impl PtApp {
     /// route, method or path). Returns the number dropped. Entries already approved are past the table and are not touched.
     pub fn reload_tick(&self) -> usize {
         match self.policy.current() {
-            None => self.hold.drop_all(),
-            Some(l) => self
-                .hold
-                .drop_unless(|identity, req| still_held(&l.snap, identity, req)),
+            None => {
+                self.clear_enrichment_tokens();
+                self.hold.drop_all()
+            }
+            Some(l) => {
+                self.sync_enrichment_tokens(&l);
+                self.hold
+                    .drop_unless(|identity, req| still_held(&l.snap, identity, req))
+            }
         }
     }
 
@@ -436,7 +501,8 @@ impl PtApp {
             view_base: None,
             durable: None,
             clock: Arc::new(SystemClock),
-            enrichment_tokens: std::collections::HashMap::new(),
+            enrichment_tokens: std::sync::RwLock::new(std::collections::HashMap::new()),
+            enrichment_tokens_generation: std::sync::atomic::AtomicU64::new(0),
             enrichment_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENRICHMENTS)),
             enrichment_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             cap_notify_limiter: Arc::new(std::sync::Mutex::new(CapNotifyLimiter::new(
@@ -449,25 +515,33 @@ impl PtApp {
     }
 }
 
+fn load_enrichment_token_for_route(
+    r: &ap_core::config::Route,
+) -> Result<Option<http::HeaderValue>, String> {
+    let Some(ref path) = r.enrichment_token_file else {
+        return Ok(None);
+    };
+    let secret = crate::notify::read_secret_file(std::path::Path::new(path))
+        .map_err(|e| format!("route {:?} enrichment_token_file: {e}", r.name))?;
+    let mut val = http::HeaderValue::from_str(&format!("Bearer {secret}")).map_err(|_| {
+        format!(
+            "route {:?} enrichment_token_file: invalid header value",
+            r.name
+        )
+    })?;
+    val.set_sensitive(true);
+    Ok(Some(val))
+}
+
 /// Read configured per-route `enrichment_token_file` secrets at startup.
 pub(crate) fn load_enrichment_tokens(
     routes: &[ap_core::config::Route],
 ) -> Result<std::collections::HashMap<String, http::HeaderValue>, String> {
     let mut tokens = std::collections::HashMap::new();
     for r in routes {
-        let Some(ref path) = r.enrichment_token_file else {
-            continue;
-        };
-        let secret = crate::notify::read_secret_file(std::path::Path::new(path))
-            .map_err(|e| format!("route {:?} enrichment_token_file: {e}", r.name))?;
-        let mut val = http::HeaderValue::from_str(&format!("Bearer {secret}")).map_err(|_| {
-            format!(
-                "route {:?} enrichment_token_file: invalid header value",
-                r.name
-            )
-        })?;
-        val.set_sensitive(true);
-        tokens.insert(r.name.clone(), val);
+        if let Some(val) = load_enrichment_token_for_route(r)? {
+            tokens.insert(r.name.clone(), val);
+        }
     }
     Ok(tokens)
 }
@@ -1427,7 +1501,7 @@ fn emit_dry_run_would_hold(
         }),
     };
 
-    if !is_merge || !has_pr_id || !app.enrichment_tokens.contains_key(&route.name) {
+    if !is_merge || !has_pr_id || app.enrichment_token_for_route(route).is_none() {
         app.audit.write_would_hold(&rec);
         return;
     }

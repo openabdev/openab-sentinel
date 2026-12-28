@@ -739,6 +739,76 @@ pub const TRUNCATION_MARKER: &str = "… [truncated]";
 /// at a glance (`#436`).
 pub const MERGE_UNPINNED_SHA_BADGE: &str = "passthrough - SHA not locked";
 
+/// Return the trimmed non-empty pinned `head_sha` for a `github.pull_request.merge` card when
+/// the route has `enrichment_token_file` configured.
+///
+/// Single source of truth shared by `#436` badge rendering and `#435` merge enforcement:
+/// - Non-merge cards return `None`.
+/// - Merge cards on routes without `enrichment_token_file` return `None` (unpinned passthrough).
+/// - Merge cards whose `head_sha` is `None` or whitespace-only return `None` (unpinned passthrough).
+/// - Otherwise returns `Some(trimmed_sha)`.
+pub fn pinned_merge_head_sha<'a>(
+    route: &crate::config::Route,
+    card: &'a GitHubCard,
+) -> Option<&'a str> {
+    if card.action_class != "github.pull_request.merge" {
+        return None;
+    }
+    route.enrichment_token_file.as_ref()?;
+    card.head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Returns `true` when `card` is a `github.pull_request.merge` that will execute as unpinned
+/// passthrough (no `#435` head SHA pinning/revalidation) on `route`.
+///
+/// Shared predicate used by both `#436` badge rendering and `#435` merge enforcement so the
+/// badge and enforcement boundary can never diverge.
+pub fn merge_is_unpinned_passthrough(route: &crate::config::Route, card: &GitHubCard) -> bool {
+    card.action_class == "github.pull_request.merge" && pinned_merge_head_sha(route, card).is_none()
+}
+
+/// Strip any attacker-controlled occurrences of [`MERGE_UNPINNED_SHA_BADGE`] from untrusted
+/// text (such as a GitHub PR title) so a pinned merge card can never be spoofed into displaying
+/// the unpinned badge and an unpinned card always receives one canonical server-controlled suffix.
+///
+/// Handles case variations, extra internal whitespace, Unicode format/control smuggling, and
+/// nested/repeated spoofing attempts (e.g. `"passthroug<badge>h - SHA not locked"`).
+pub fn strip_reserved_unpinned_badge(raw: &str) -> String {
+    let needle = MERGE_UNPINNED_SHA_BADGE.to_ascii_lowercase();
+    let mut cur: String = raw
+        .chars()
+        .filter(|&c| !is_disallowed_card_char(c))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    loop {
+        let lower = cur.to_ascii_lowercase();
+        let Some(pos) = lower.find(&needle) else {
+            break;
+        };
+        let mut next = String::with_capacity(cur.len().saturating_sub(needle.len()));
+        next.push_str(&cur[..pos]);
+        next.push_str(&cur[pos + needle.len()..]);
+        cur = next.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+
+    // Clean up empty bracket/separator artifacts left behind if the spoofed badge was wrapped
+    // in `· <badge>` or `[<badge>]`.
+    cur = cur.replace("[]", "");
+    cur.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(|c: char| c.is_whitespace() || c == '·')
+        .trim()
+        .to_string()
+}
+
 /// Maximum total characters emitted by [`GitHubCard::format_notification_text`].
 /// Well below Telegram's 4096-character message limit, leaving headroom for notifier suffixes.
 pub const MAX_CARD_TEXT_CHARS: usize = 3500;
@@ -1071,6 +1141,17 @@ impl GitHubCard {
     /// blank. Non-merge action classes render their equivalent identifying fields (never a bare
     /// ID or number).
     pub fn format_notification_text(&self) -> String {
+        self.format_notification_text_inner(None)
+    }
+
+    /// Format notification text using the shared [`merge_is_unpinned_passthrough`] predicate
+    /// so route-level passthrough (`enrichment_token_file == None`) always displays
+    /// [`MERGE_UNPINNED_SHA_BADGE`].
+    pub fn format_notification_text_for_route(&self, route: &crate::config::Route) -> String {
+        self.format_notification_text_inner(Some(merge_is_unpinned_passthrough(route, self)))
+    }
+
+    fn format_notification_text_inner(&self, unpinned_override: Option<bool>) -> String {
         let status = cap_single_line(&self.enrichment_status, MAX_STATUS_CHARS);
         let unresolved = format!("unresolved ({status})");
         let unavailable = format!("unavailable ({status})");
@@ -1094,19 +1175,25 @@ impl GitHubCard {
                 let title = self
                     .pr_title
                     .as_deref()
-                    .map(|s| cap_single_line(s, MAX_TITLE_CHARS))
+                    .map(sanitize_single_line)
+                    .map(|s| strip_reserved_unpinned_badge(&s))
+                    .map(|s| cap_single_line(&s, MAX_TITLE_CHARS))
+                    .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| unresolved.clone());
                 let author = self
                     .pr_author
                     .as_deref()
                     .map(|a| cap_single_line(a, MAX_AUTHOR_CHARS))
                     .unwrap_or_else(|| unresolved.clone());
-                let head = self
-                    .head_sha
-                    .as_deref()
-                    .map(|s| cap_single_line(s, MAX_SHA_CHARS))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("{unresolved} [{MERGE_UNPINNED_SHA_BADGE}]"));
+                let head = if unpinned_override == Some(true) {
+                    format!("{unresolved} [{MERGE_UNPINNED_SHA_BADGE}]")
+                } else {
+                    self.head_sha
+                        .as_deref()
+                        .map(|s| cap_single_line(s, MAX_SHA_CHARS))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("{unresolved} [{MERGE_UNPINNED_SHA_BADGE}]"))
+                };
                 let ci = match self.ci_state {
                     Some(c) => c.as_str().to_string(),
                     None => unresolved.clone(),
@@ -2149,5 +2236,88 @@ Reuses Discord gate.",
                 card.action_class
             );
         }
+    }
+
+    #[test]
+    fn shared_merge_unpinned_predicate_handles_route_token_and_whitespace_sha() {
+        let mut route = crate::config::Route {
+            name: "github".to_string(),
+            host: "api.github.com".to_string(),
+            port: 443,
+            error_shape: crate::config::ErrorShape::default(),
+            surrogate_header: "authorization".to_string(),
+            credential_header: "authorization".to_string(),
+            credential_scheme: "Bearer".to_string(),
+            pass_headers: vec![],
+            mode: crate::config::RouteMode::Passthrough,
+            keep_auth_headers: vec![],
+            hold_mode: crate::config::HoldMode::Async,
+            async_hold_secs: 30,
+            dry_run: false,
+            enrichment_token_file: None,
+        };
+        let mut card = classify_card_base("PUT", "/repos/org/demo/pulls/42/merge", None);
+        card.head_sha = Some("deadbeef12345678".to_string());
+
+        // Route without enrichment_token_file -> unpinned passthrough even if head_sha is set
+        assert!(merge_is_unpinned_passthrough(&route, &card));
+        assert_eq!(pinned_merge_head_sha(&route, &card), None);
+        let text_no_token = card.format_notification_text_for_route(&route);
+        assert!(
+            text_no_token.contains(MERGE_UNPINNED_SHA_BADGE),
+            "route without enrichment_token_file must show unpinned badge: {text_no_token}"
+        );
+
+        // Route with enrichment_token_file + whitespace-only head_sha -> unpinned passthrough
+        route.enrichment_token_file = Some("/etc/ap/github-token".to_string());
+        card.head_sha = Some("   \t  ".to_string());
+        assert!(merge_is_unpinned_passthrough(&route, &card));
+        assert_eq!(pinned_merge_head_sha(&route, &card), None);
+
+        // Route with enrichment_token_file + trimmed non-empty head_sha -> pinned
+        card.head_sha = Some("  deadbeef12345678  ".to_string());
+        assert!(!merge_is_unpinned_passthrough(&route, &card));
+        assert_eq!(
+            pinned_merge_head_sha(&route, &card),
+            Some("deadbeef12345678")
+        );
+
+        // Non-merge card -> never unpinned merge passthrough
+        let non_merge = classify_card_base("POST", "/repos/org/demo/issues/42/comments", None);
+        assert!(!merge_is_unpinned_passthrough(&route, &non_merge));
+        assert_eq!(pinned_merge_head_sha(&route, &non_merge), None);
+    }
+
+    #[test]
+    fn strip_reserved_unpinned_badge_blocks_spoofing_variants() {
+        assert_eq!(
+            strip_reserved_unpinned_badge("urgent fix passthrough - SHA not locked"),
+            "urgent fix"
+        );
+        assert_eq!(
+            strip_reserved_unpinned_badge("urgent fix · passthrough - SHA not locked"),
+            "urgent fix"
+        );
+        assert_eq!(
+            strip_reserved_unpinned_badge("urgent fix [PASSTHROUGH   -   SHA   not   LOCKED]"),
+            "urgent fix"
+        );
+        assert_eq!(
+            strip_reserved_unpinned_badge(
+                "passthrougpassthrough - SHA not lockedh - SHA not locked"
+            ),
+            ""
+        );
+
+        // Pinned merge notification text must never carry spoofed badge from pr_title
+        let mut pinned = classify_card_base("PUT", "/repos/org/demo/pulls/42/merge", None);
+        pinned.head_sha = Some("deadbeef12345678".to_string());
+        pinned.pr_title = Some("urgent fix passthrough - SHA not locked".to_string());
+        let text = pinned.format_notification_text();
+        assert!(
+            !text.contains(MERGE_UNPINNED_SHA_BADGE),
+            "pinned merge notification must not contain spoofed badge: {text}"
+        );
+        assert!(text.contains("PR: #42 — urgent fix"), "got: {text}");
     }
 }

@@ -195,7 +195,8 @@ fn announce(
             sentinel_gate_core::DisplayLocale::ZhHant,
         );
         if let Some(ref card) = base_card {
-            display.title = crate::card_display::merge_card_title_for_card(&display.title, card);
+            display.title =
+                crate::card_display::merge_card_title_for_card(&display.title, route, card);
         }
         let display_en = crate::card_display::build_card_display_localized(
             &req.method,
@@ -291,21 +292,23 @@ fn announce(
                 }
             };
             let (mut card, github_login) = tokio::join!(enrich_fut, login_fut);
-            if let Some(ref apns) = app.apns {
-                if card.repo_private.is_none() {
-                    if let Some(org_repo) = card.org_repo.as_deref() {
-                        card.repo_private =
-                            super::github_enrich::fetch_repo_private(&app, &route_clone, org_repo)
-                                .await;
-                    }
+            if app.apns.is_some() && card.repo_private.is_none() {
+                if let Some(org_repo) = card.org_repo.as_deref() {
+                    card.repo_private =
+                        super::github_enrich::fetch_repo_private(&app, &route_clone, org_repo)
+                            .await;
                 }
-                let visibility = crate::card_display::visibility_from_bool(card.repo_private);
-                let updated_title = crate::card_display::enriched_card_title(&card);
+            }
+            let visibility = crate::card_display::visibility_from_bool(card.repo_private);
+            let updated_title = crate::card_display::enriched_card_title(&route_clone, &card);
+            let formatted = card.format_notification_text_for_route(&route_clone);
+            // Store the enriched enforcement card BEFORE publishing display metadata so
+            // displayed pin state can never lead approval enforcement state (B11-F3).
+            app.hold.set_github_card(&id, card);
+            if let Some(ref apns) = app.apns {
                 let _ =
                     apns.update_hold_display_metadata(&id, updated_title, visibility, github_login);
             }
-            let formatted = card.format_notification_text();
-            app.hold.set_github_card(&id, card);
             formatted
         } else {
             crate::notify::TEXT.to_string()
@@ -1142,10 +1145,10 @@ pub(super) async fn enforce_merge_head_sha(
     if card.action_class != "github.pull_request.merge" {
         return Ok(bytes);
     }
-    if route.enrichment_token_file.is_none() {
+    if ap_core::github::merge_is_unpinned_passthrough(route, card) {
         return Ok(bytes);
     }
-    let Some(pinned_sha) = card.head_sha.as_deref().filter(|s| !s.is_empty()) else {
+    let Some(pinned_sha) = ap_core::github::pinned_merge_head_sha(route, card) else {
         return Ok(bytes);
     };
 

@@ -135,7 +135,7 @@ pub(super) async fn enrich_card(
         return card;
     }
 
-    let Some(enrichment_auth) = app.enrichment_tokens.get(&route.name).cloned() else {
+    let Some(enrichment_auth) = app.enrichment_token_for_route(route) else {
         return card;
     };
 
@@ -185,9 +185,9 @@ pub(super) async fn enrich_card(
 /// Fetch repository visibility (`private` boolean) via `GET /repos/{org_repo}` using only
 /// the route's proxy-owned `enrichment_token_file`. Returns `None` on missing credential or error.
 pub(super) async fn fetch_repo_private(app: &PtApp, route: &Route, org_repo: &str) -> Option<bool> {
-    let enrichment_auth = app.enrichment_tokens.get(&route.name)?;
+    let enrichment_auth = app.enrichment_token_for_route(route)?;
     let url = forward::upstream_url(route, &format!("/repos/{org_repo}"));
-    let req = enrichment_request(&app.client, reqwest::Method::GET, &url, enrichment_auth);
+    let req = enrichment_request(&app.client, reqwest::Method::GET, &url, &enrichment_auth);
     let resp = tokio::time::timeout(ENRICH_TIMEOUT, req.send())
         .await
         .ok()?
@@ -355,7 +355,7 @@ pub(super) async fn fetch_current_head_sha(
     route: &Route,
     card: &GitHubCard,
 ) -> Option<String> {
-    let enrichment_auth = app.enrichment_tokens.get(&route.name)?;
+    let enrichment_auth = app.enrichment_token_for_route(route)?;
     if let Some(pr_id) = card.pull_request_id.as_deref() {
         let gql_url = forward::upstream_url(route, "/graphql");
         let query = serde_json::json!({
@@ -366,7 +366,7 @@ pub(super) async fn fetch_current_head_sha(
             &app.client,
             reqwest::Method::POST,
             &gql_url,
-            enrichment_auth,
+            &enrichment_auth,
         )
         .header(header::CONTENT_TYPE, "application/json")
         .body(query.to_string());
@@ -402,7 +402,7 @@ pub(super) async fn fetch_current_head_sha(
 
     let (org_repo, pr_number) = (card.org_repo.as_deref()?, card.pr_number?);
     let pr_url = forward::upstream_url(route, &format!("/repos/{org_repo}/pulls/{pr_number}"));
-    let req = enrichment_request(&app.client, reqwest::Method::GET, &pr_url, enrichment_auth);
+    let req = enrichment_request(&app.client, reqwest::Method::GET, &pr_url, &enrichment_auth);
     let resp = tokio::time::timeout(ENRICH_TIMEOUT, req.send())
         .await
         .ok()?
