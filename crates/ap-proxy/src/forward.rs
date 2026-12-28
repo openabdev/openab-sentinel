@@ -182,10 +182,13 @@ pub fn passthrough_headers(inbound: &HeaderMap, route: &Route, pt: &Passthrough)
     let mut out = HeaderMap::new();
     for (name, value) in inbound {
         let n = name.as_str();
+        let strip_auth_for_app = route.upstream_auth == ap_core::config::UpstreamAuth::GithubApp
+            && n == AUTHORIZATION.as_str();
         let drop = n == pt.caller_key_header
             || n.starts_with("x-ap-")
             || n.starts_with("x-sentinel-")
             || n == "expect"
+            || strip_auth_for_app
             || HOP_HEADERS.contains(&n)
             || nominated.iter().any(|c| c == n)
             || pt.front_strip_headers.iter().any(|p| matches_pattern(n, p))

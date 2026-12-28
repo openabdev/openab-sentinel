@@ -4637,6 +4637,7 @@ mod tests {
             async_hold_secs: 30,
             dry_run: false,
             enrichment_token_file: enrichment_token_file.map(str::to_string),
+            upstream_auth: ap_core::config::UpstreamAuth::Passthrough,
         }
     }
 

@@ -2343,6 +2343,7 @@ Reuses Discord gate.",
             async_hold_secs: 30,
             dry_run: false,
             enrichment_token_file: None,
+            upstream_auth: crate::config::UpstreamAuth::Passthrough,
         };
         let mut card = classify_card_base("PUT", "/repos/org/demo/pulls/42/merge", None);
         card.head_sha = Some("deadbeef12345678".to_string());

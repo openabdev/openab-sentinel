@@ -310,6 +310,36 @@ impl TierOverrideChangeRec {
     }
 }
 
+/// Fail-closed pre-flight audit record for `POST /api/v1/vend/git` (`openabdev/openab-sentinel#476`).
+///
+/// Records caller, repo, permission ceiling, tier, and decision. NEVER contains any token value.
+#[derive(Debug, Clone, Serialize)]
+pub struct VendGitRec {
+    pub event: &'static str,
+    pub request_id: String,
+    pub identity: String,
+    pub repo: String,
+    pub permissions: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    pub tier: &'static str,
+    pub decision: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+    pub policy_generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerAudit>,
+}
+
+impl VendGitRec {
+    /// Serialize as one JSON line with a trailing newline.
+    pub fn to_json_line(&self) -> String {
+        let mut line = serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string());
+        line.push('\n');
+        line
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

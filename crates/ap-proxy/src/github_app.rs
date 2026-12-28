@@ -1,0 +1,849 @@
+//! GitHub App installation token minter (`openabdev/openab-sentinel#476`).
+//!
+//! Mints short-lived (<=1h), repo-scoped GitHub App installation tokens via RS256 JWTs signed
+//! with the proxy-held RSA private key. Supports:
+//! - Strict cache isolation between `Proxy` and `Vend` token purposes (never shared).
+//! - Per-key singleflight locking so concurrent cache misses coalesce into one upstream mint.
+//! - Hard mint timeout (default 30s) and early refresh margin (default 300s).
+//! - Zero-leak secret handling (`SecretToken` redacts `Debug` and zeroes memory on `Drop`).
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ap_core::config::GitHubApp;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine as _;
+use http::HeaderValue;
+use ring::rand::SystemRandom;
+use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
+use serde::Deserialize;
+
+/// Maximum cached installation tokens across all `(purpose, repo, scope)` keys.
+const MAX_CACHE_ENTRIES: usize = 512;
+/// JWT lifetime in seconds (GitHub maximum is 600s = 10 minutes).
+const JWT_LIFETIME_SECS: u64 = 600;
+/// Clock-skew backdate for JWT `iat` in seconds.
+const JWT_BACKDATE_SECS: u64 = 60;
+/// Maximum allowed length for a GitHub owner or repository name segment.
+const MAX_SEGMENT_LEN: usize = 100;
+
+/// Purpose of a minted installation token.
+///
+/// `Proxy` and `Vend` MUST remain strictly isolated in the cache so proxied API tokens
+/// and vended git-push tokens never share cache entries or permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TokenPurpose {
+    Proxy,
+    Vend,
+}
+
+/// Ceiling-enforced git credential permission level for `/api/v1/vend/git`.
+///
+/// Only `contents: read` and `contents: write` are representable; no higher or broader
+/// GitHub App permission can ever be requested by the vend endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GitPermission {
+    Read,
+    Write,
+}
+
+impl GitPermission {
+    /// GitHub App `permissions.contents` value (`"read"` or `"write"`).
+    pub fn level(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+
+    /// Audit label (`"contents:read"` or `"contents:write"`).
+    pub fn audit_str(self) -> &'static str {
+        match self {
+            Self::Read => "contents:read",
+            Self::Write => "contents:write",
+        }
+    }
+
+    /// Virtual HTTP method used to evaluate `policy.toml` grants for `/vend/git/repos/<org>/<repo>`.
+    pub fn policy_method(self) -> &'static str {
+        match self {
+            Self::Read => "GET",
+            Self::Write => "POST",
+        }
+    }
+}
+
+/// Sensitive token string that redacts `Debug` and zeroes its backing buffer on `Drop`.
+#[derive(Clone)]
+pub struct SecretToken {
+    bytes: Vec<u8>,
+}
+
+impl SecretToken {
+    pub fn new(s: String) -> Self {
+        Self {
+            bytes: s.into_bytes(),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        // SAFETY: always constructed from a valid UTF-8 `String`.
+        std::str::from_utf8(&self.bytes).unwrap_or("")
+    }
+
+    /// Build a sensitive `Authorization: Bearer <token>` header value.
+    pub fn to_bearer_header(&self) -> Result<HeaderValue, AppTokenError> {
+        let mut raw = Vec::with_capacity("Bearer ".len() + self.bytes.len());
+        raw.extend_from_slice(b"Bearer ");
+        raw.extend_from_slice(&self.bytes);
+        let res = HeaderValue::from_bytes(&raw).map_err(|_| AppTokenError::InvalidTokenHeader);
+        zeroize_bytes(&mut raw);
+        let mut hv = res?;
+        hv.set_sensitive(true);
+        Ok(hv)
+    }
+}
+
+impl fmt::Debug for SecretToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl Drop for SecretToken {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.bytes);
+    }
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: valid mutable reference to an initialized u8.
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A minted installation token and its UTC expiry.
+#[derive(Clone, Debug)]
+pub struct MintedToken {
+    pub token: SecretToken,
+    pub expires_at: String,
+    pub expires_epoch: u64,
+}
+
+#[derive(Debug)]
+pub enum AppTokenError {
+    KeyFileRead(String),
+    KeyFilePermissions(String),
+    KeyParse(String),
+    JwtSign(String),
+    MintTimeout,
+    MintHttp(String),
+    MintStatus(u16),
+    MintResponse(String),
+    InvalidTokenHeader,
+}
+
+impl fmt::Display for AppTokenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::KeyFileRead(m) => write!(f, "github_app key read error: {m}"),
+            Self::KeyFilePermissions(m) => write!(f, "github_app key permissions error: {m}"),
+            Self::KeyParse(m) => write!(f, "github_app key parse error: {m}"),
+            Self::JwtSign(m) => write!(f, "github_app jwt sign error: {m}"),
+            Self::MintTimeout => f.write_str("github_app installation token mint timed out"),
+            Self::MintHttp(m) => write!(f, "github_app mint request failed: {m}"),
+            Self::MintStatus(code) => write!(f, "github_app mint returned HTTP {code}"),
+            Self::MintResponse(m) => write!(f, "github_app mint response invalid: {m}"),
+            Self::InvalidTokenHeader => {
+                f.write_str("github_app token contains invalid header bytes")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AppTokenError {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    purpose: TokenPurpose,
+    org_repo: String,
+    scope: &'static str,
+}
+
+struct CachedEntry {
+    minted: MintedToken,
+}
+
+/// GitHub App token minter with isolated per-purpose caching and per-key singleflight locking.
+pub struct AppTokenProvider {
+    cfg: GitHubApp,
+    key_pair: Arc<RsaKeyPair>,
+    rng: SystemRandom,
+    client: reqwest::Client,
+    cache: Mutex<HashMap<CacheKey, CachedEntry>>,
+    flights: Mutex<HashMap<CacheKey, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl fmt::Debug for AppTokenProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppTokenProvider")
+            .field("app_id", &self.cfg.app_id)
+            .field("installation_id", &self.cfg.installation_id)
+            .field("api_base_url", &self.cfg.api_base_url)
+            .finish()
+    }
+}
+
+impl AppTokenProvider {
+    /// Load the RSA private key from `cfg.private_key_file` (enforcing `0600`/`0400` on Unix)
+    /// and construct a provider.
+    pub fn from_config(cfg: &GitHubApp, client: reqwest::Client) -> Result<Self, AppTokenError> {
+        let path = Path::new(&cfg.private_key_file);
+        let meta = std::fs::metadata(path)
+            .map_err(|e| AppTokenError::KeyFileRead(format!("{}: {e}", path.display())))?;
+        if !meta.is_file() {
+            return Err(AppTokenError::KeyFileRead(format!(
+                "{}: not a regular file",
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(AppTokenError::KeyFilePermissions(format!(
+                    "{}: mode {mode:04o} is group/world accessible; require 0600 or 0400",
+                    path.display()
+                )));
+            }
+        }
+        let mut pem = std::fs::read(path)
+            .map_err(|e| AppTokenError::KeyFileRead(format!("{}: {e}", path.display())))?;
+        let res = Self::from_pem_bytes(cfg.clone(), &pem, client);
+        zeroize_bytes(&mut pem);
+        res
+    }
+
+    /// Construct a provider directly from PEM bytes (PKCS#1 or PKCS#8).
+    pub fn from_pem_bytes(
+        cfg: GitHubApp,
+        pem: &[u8],
+        client: reqwest::Client,
+    ) -> Result<Self, AppTokenError> {
+        let key_pair = parse_rsa_pem(pem)?;
+        Ok(Self {
+            cfg,
+            key_pair: Arc::new(key_pair),
+            rng: SystemRandom::new(),
+            client,
+            cache: Mutex::new(HashMap::new()),
+            flights: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Resolve the installation ID for `org` (case-insensitive per-org override, falling back
+    /// to the default `installation_id`).
+    pub fn installation_id_for_org(&self, org: &str) -> u64 {
+        for (k, &v) in &self.cfg.installations {
+            if k.eq_ignore_ascii_case(org) {
+                return v;
+            }
+        }
+        self.cfg.installation_id
+    }
+
+    /// Sign a short-lived RS256 GitHub App JWT (`iat = now - 60`, `exp = now + 600`).
+    pub fn sign_jwt(&self, now_secs: u64) -> Result<SecretToken, AppTokenError> {
+        let iat = now_secs.saturating_sub(JWT_BACKDATE_SECS);
+        let exp = now_secs.saturating_add(JWT_LIFETIME_SECS);
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload_json = format!(r#"{{"iat":{iat},"exp":{exp},"iss":"{}"}}"#, self.cfg.app_id);
+        let payload = URL_SAFE_NO_PAD.encode(payload_json.as_bytes());
+        let signing_input = format!("{header}.{payload}");
+        let mut sig = vec![0u8; self.key_pair.public().modulus_len()];
+        self.key_pair
+            .sign(
+                &RSA_PKCS1_SHA256,
+                &self.rng,
+                signing_input.as_bytes(),
+                &mut sig,
+            )
+            .map_err(|_| AppTokenError::JwtSign("RSA_PKCS1_SHA256 sign failed".into()))?;
+        let sig_b64 = URL_SAFE_NO_PAD.encode(&sig);
+        zeroize_bytes(&mut sig);
+        Ok(SecretToken::new(format!("{signing_input}.{sig_b64}")))
+    }
+
+    /// Mint (or return cached) repo-scoped installation token for proxied REST/GraphQL requests.
+    pub async fn mint_for_proxy(
+        &self,
+        org: &str,
+        repo: &str,
+    ) -> Result<MintedToken, AppTokenError> {
+        let key = CacheKey {
+            purpose: TokenPurpose::Proxy,
+            org_repo: format!("{org}/{repo}").to_ascii_lowercase(),
+            scope: "proxy_default",
+        };
+        let body = serde_json::json!({
+            "repositories": [repo],
+        });
+        self.get_or_mint(key, org, body).await
+    }
+
+    /// Mint (or return cached) single-repo, `contents`-only installation token for `/api/v1/vend/git`.
+    pub async fn mint_for_vend(
+        &self,
+        org: &str,
+        repo: &str,
+        perm: GitPermission,
+    ) -> Result<MintedToken, AppTokenError> {
+        let key = CacheKey {
+            purpose: TokenPurpose::Vend,
+            org_repo: format!("{org}/{repo}").to_ascii_lowercase(),
+            scope: perm.audit_str(),
+        };
+        let body = serde_json::json!({
+            "repositories": [repo],
+            "permissions": {
+                "contents": perm.level(),
+            },
+        });
+        self.get_or_mint(key, org, body).await
+    }
+
+    async fn get_or_mint(
+        &self,
+        key: CacheKey,
+        org: &str,
+        body: serde_json::Value,
+    ) -> Result<MintedToken, AppTokenError> {
+        let now = unix_now_secs();
+        if let Some(hit) = self.lookup_fresh(&key, now) {
+            return Ok(hit);
+        }
+
+        // Per-key singleflight lock: concurrent misses for the same key serialize here so only
+        // one upstream mint runs while other repos proceed in parallel.
+        let flight_lock = {
+            let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+            if flights.len() >= MAX_CACHE_ENTRIES && !flights.contains_key(&key) {
+                flights.retain(|_, v| Arc::strong_count(v) > 1);
+            }
+            Arc::clone(
+                flights
+                    .entry(key.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let _guard = flight_lock.lock().await;
+
+        let now = unix_now_secs();
+        if let Some(hit) = self.lookup_fresh(&key, now) {
+            return Ok(hit);
+        }
+
+        let minted = self.mint_upstream(org, body, now).await?;
+        self.store_cache(key, minted.clone(), now);
+        Ok(minted)
+    }
+
+    fn lookup_fresh(&self, key: &CacheKey, now: u64) -> Option<MintedToken> {
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = cache.get(key)?;
+        if now.saturating_add(self.cfg.token_refresh_margin_secs) < entry.minted.expires_epoch {
+            Some(entry.minted.clone())
+        } else {
+            None
+        }
+    }
+
+    fn store_cache(&self, key: CacheKey, minted: MintedToken, now: u64) {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(&key) {
+            let margin = self.cfg.token_refresh_margin_secs;
+            cache.retain(|_, e| now.saturating_add(margin) < e.minted.expires_epoch);
+            if cache.len() >= MAX_CACHE_ENTRIES {
+                if let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, e)| e.minted.expires_epoch)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+        }
+        cache.insert(key, CachedEntry { minted });
+    }
+
+    async fn mint_upstream(
+        &self,
+        org: &str,
+        body: serde_json::Value,
+        now: u64,
+    ) -> Result<MintedToken, AppTokenError> {
+        let jwt = self.sign_jwt(now)?;
+        let auth_header = jwt.to_bearer_header()?;
+        let installation_id = self.installation_id_for_org(org);
+        let base = self.cfg.api_base_url.trim_end_matches('/');
+        let url = format!("{base}/app/installations/{installation_id}/access_tokens");
+        let body_bytes = serde_json::to_vec(&body)
+            .map_err(|e| AppTokenError::MintResponse(format!("serialize request: {e}")))?;
+
+        let timeout = Duration::from_secs(self.cfg.mint_timeout_secs);
+        let req = self
+            .client
+            .post(url)
+            .header(http::header::AUTHORIZATION, auth_header)
+            .header(http::header::ACCEPT, "application/vnd.github+json")
+            .header("x-github-api-version", "2022-11-28")
+            .header(http::header::USER_AGENT, "oab-sentinel")
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(body_bytes);
+
+        let resp = tokio::time::timeout(timeout, req.send())
+            .await
+            .map_err(|_| AppTokenError::MintTimeout)?
+            .map_err(|e| AppTokenError::MintHttp(e.to_string()))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(AppTokenError::MintStatus(status.as_u16()));
+        }
+
+        let resp_bytes = tokio::time::timeout(timeout, resp.bytes())
+            .await
+            .map_err(|_| AppTokenError::MintTimeout)?
+            .map_err(|e| AppTokenError::MintHttp(e.to_string()))?;
+
+        #[derive(Deserialize)]
+        struct MintResp {
+            token: String,
+            expires_at: String,
+        }
+        let parsed: MintResp = serde_json::from_slice(&resp_bytes)
+            .map_err(|e| AppTokenError::MintResponse(format!("invalid JSON: {e}")))?;
+        if parsed.token.is_empty() {
+            return Err(AppTokenError::MintResponse("empty token".into()));
+        }
+        let expires_epoch = parse_rfc3339_utc_secs(&parsed.expires_at)
+            .ok_or_else(|| AppTokenError::MintResponse("invalid expires_at timestamp".into()))?;
+        Ok(MintedToken {
+            token: SecretToken::new(parsed.token),
+            expires_at: parsed.expires_at,
+            expires_epoch,
+        })
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Parse an RSA private key from PEM bytes (supports both PKCS#1 `RSA PRIVATE KEY` and
+/// PKCS#8 `PRIVATE KEY`).
+fn parse_rsa_pem(pem: &[u8]) -> Result<RsaKeyPair, AppTokenError> {
+    let text = std::str::from_utf8(pem)
+        .map_err(|_| AppTokenError::KeyParse("PEM is not valid UTF-8".into()))?;
+
+    let (is_pkcs1, b64) = if let Some(inner) = extract_pem_block(
+        text,
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----END RSA PRIVATE KEY-----",
+    ) {
+        (true, inner)
+    } else if let Some(inner) = extract_pem_block(
+        text,
+        "-----BEGIN PRIVATE KEY-----",
+        "-----END PRIVATE KEY-----",
+    ) {
+        (false, inner)
+    } else {
+        return Err(AppTokenError::KeyParse(
+            "expected BEGIN RSA PRIVATE KEY or BEGIN PRIVATE KEY block".into(),
+        ));
+    };
+
+    let mut der = STANDARD
+        .decode(b64.as_bytes())
+        .map_err(|e| AppTokenError::KeyParse(format!("base64 decode failed: {e}")))?;
+
+    let pair = if is_pkcs1 {
+        RsaKeyPair::from_der(&der)
+    } else {
+        RsaKeyPair::from_pkcs8(&der)
+    }
+    .map_err(|e| AppTokenError::KeyParse(format!("RSA key rejected: {e:?}")));
+
+    zeroize_bytes(&mut der);
+    pair
+}
+
+fn extract_pem_block(text: &str, begin: &str, end: &str) -> Option<String> {
+    let start = text.find(begin)? + begin.len();
+    let rest = &text[start..];
+    let stop = rest.find(end)?;
+    let body: String = rest[..stop]
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if body.is_empty() {
+        None
+    } else {
+        Some(body)
+    }
+}
+
+/// Strictly validate a single GitHub `<org>` or `<repo>` segment.
+///
+/// Rejects empty strings, lengths > 100, `.`, `..`, `..` substrings, leading/trailing `.`,
+/// percent-encoding (`%`), slashes, backslashes, whitespace, and any non-`[A-Za-z0-9._-]` byte.
+pub fn validate_repo_segment(seg: &str) -> Result<(), &'static str> {
+    if seg.is_empty() || seg.len() > MAX_SEGMENT_LEN {
+        return Err("segment length must be 1..=100");
+    }
+    if seg == "." || seg == ".." || seg.contains("..") {
+        return Err("path traversal segment is forbidden");
+    }
+    if seg.starts_with('.') || seg.ends_with('.') {
+        return Err("segment must not start or end with '.'");
+    }
+    if !seg
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("segment contains forbidden characters");
+    }
+    Ok(())
+}
+
+/// Strictly validate a canonical `<org>/<repo>` identifier for `/api/v1/vend/git`.
+///
+/// Rejects multi-repo inputs, path traversal, percent-encoding, query/fragment markers,
+/// and `.git` suffixes (callers must pass canonical `<org>/<repo>`).
+pub fn parse_and_validate_repo(input: &str) -> Result<(String, String), &'static str> {
+    if input.contains('%') || input.contains('?') || input.contains('#') || input.contains('\\') {
+        return Err("repo contains forbidden delimiters or percent-encoding");
+    }
+    let mut parts = input.split('/');
+    let Some(org) = parts.next() else {
+        return Err("missing org");
+    };
+    let Some(repo) = parts.next() else {
+        return Err("expected <org>/<repo>");
+    };
+    if parts.next().is_some() {
+        return Err("repo must contain exactly one '/'");
+    }
+    if repo.ends_with(".git") {
+        return Err("repo must not include .git suffix");
+    }
+    validate_repo_segment(org)?;
+    validate_repo_segment(repo)?;
+    Ok((org.to_string(), repo.to_string()))
+}
+
+/// Extract `(org, repo)` from a proxied GitHub REST path (`/repos/<org>/<repo>...`) or
+/// GraphQL JSON body (`variables.owner`/`repositoryOwner` + `variables.name`/`repo`/`repositoryName`).
+///
+/// Returns `None` when no valid `<org>/<repo>` can be determined (callers fail closed).
+pub fn extract_github_repo(path: &str, body: Option<&[u8]>) -> Option<(String, String)> {
+    let raw_path = path.split(['?', '#']).next().unwrap_or("");
+    let segs: Vec<&str> = raw_path.split('/').skip(1).collect();
+    if segs.len() >= 3 && segs[0] == "repos" {
+        let org = segs[1];
+        let repo = segs[2];
+        if validate_repo_segment(org).is_ok() && validate_repo_segment(repo).is_ok() {
+            return Some((org.to_string(), repo.to_string()));
+        }
+        return None;
+    }
+
+    if raw_path.eq_ignore_ascii_case("/graphql") {
+        let bytes = body?;
+        let val: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let vars = val.get("variables")?.as_object()?;
+        let owner = vars
+            .get("owner")
+            .or_else(|| vars.get("repositoryOwner"))
+            .or_else(|| vars.get("repoOwner"))
+            .and_then(|v| v.as_str())?;
+        let repo = vars
+            .get("repo")
+            .or_else(|| vars.get("name"))
+            .or_else(|| vars.get("repositoryName"))
+            .and_then(|v| v.as_str())?;
+        if validate_repo_segment(owner).is_ok() && validate_repo_segment(repo).is_ok() {
+            return Some((owner.to_string(), repo.to_string()));
+        }
+    }
+    None
+}
+
+/// Parse an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ` or with fractional seconds)
+/// into Unix epoch seconds.
+pub fn parse_rfc3339_utc_secs(s: &str) -> Option<u64> {
+    let s = s.strip_suffix('Z')?;
+    let (date, time_part) = s.split_once('T')?;
+    let time_hms = time_part.split('.').next()?;
+    if date.len() != 10 || time_hms.len() != 8 {
+        return None;
+    }
+    if date.as_bytes()[4] != b'-'
+        || date.as_bytes()[7] != b'-'
+        || time_hms.as_bytes()[2] != b':'
+        || time_hms.as_bytes()[5] != b':'
+    {
+        return None;
+    }
+    let parse_u = |slice: &str| -> Option<i64> {
+        if slice.bytes().all(|b| b.is_ascii_digit()) {
+            slice.parse().ok()
+        } else {
+            None
+        }
+    };
+    let y = parse_u(&date[0..4])?;
+    let m = u32::try_from(parse_u(&date[5..7])?).ok()?;
+    let d = u32::try_from(parse_u(&date[8..10])?).ok()?;
+    let hh = parse_u(&time_hms[0..2])?;
+    let mm = parse_u(&time_hms[3..5])?;
+    let ss = parse_u(&time_hms[6..8])?;
+    if !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m) {
+        return None;
+    }
+    if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=59).contains(&ss) {
+        return None;
+    }
+    let days = days_from_civil(y, m, d);
+    let secs = days.checked_mul(86_400)? + hh * 3600 + mm * 60 + ss;
+    u64::try_from(secs).ok()
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        _ => 28,
+    }
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = (if y >= 0 { y } else { y - 399 }) / 400;
+    let yoe = y - era * 400;
+    let mp = i64::from((m + 9) % 12);
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    use std::process::Command;
+
+    /// Generate a fresh throwaway 2048-bit RSA private key in PEM format using `openssl`
+    /// (for unit/integration tests only; never persisted).
+    pub(crate) fn generate_test_rsa_pem() -> Vec<u8> {
+        let out = Command::new("openssl")
+            .args(["genrsa", "2048"])
+            .output()
+            .expect("openssl genrsa failed");
+        assert!(out.status.success(), "openssl genrsa returned non-zero");
+        out.stdout
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    fn test_cfg(base_url: String) -> GitHubApp {
+        GitHubApp {
+            app_id: 6439765,
+            installation_id: 198724496,
+            private_key_file: "/etc/oab-sentinel/github-app-key.pem".into(),
+            api_base_url: base_url,
+            vend_route: "github".into(),
+            token_refresh_margin_secs: 300,
+            mint_timeout_secs: 10,
+            installations: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn secret_token_debug_is_redacted() {
+        let tok = SecretToken::new("ghs_super_secret_token_value".into());
+        let dbg = format!("{tok:?}");
+        assert_eq!(dbg, "[REDACTED]");
+        assert!(!dbg.contains("ghs_"));
+        let hv = tok.to_bearer_header().unwrap();
+        assert!(hv.is_sensitive());
+    }
+
+    #[test]
+    fn sign_jwt_produces_valid_three_part_rs256_token() {
+        let pem = test_helpers::generate_test_rsa_pem();
+        let provider = AppTokenProvider::from_pem_bytes(
+            test_cfg("https://api.github.com".into()),
+            &pem,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        let jwt = provider.sign_jwt(1_800_000_000).unwrap();
+        let parts: Vec<&str> = jwt.as_str().split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let hdr: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+        let pay: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+        assert_eq!(hdr["alg"], "RS256");
+        assert_eq!(pay["iss"], "6439765");
+        assert_eq!(pay["iat"], 1_800_000_000 - 60);
+        assert_eq!(pay["exp"], 1_800_000_000 + 600);
+        assert!(!parts[2].is_empty());
+    }
+
+    #[test]
+    fn parse_and_validate_repo_enforces_strict_grammar() {
+        assert_eq!(
+            parse_and_validate_repo("openabdev/openab-sentinel").unwrap(),
+            ("openabdev".into(), "openab-sentinel".into())
+        );
+        assert_eq!(
+            parse_and_validate_repo("org_1/repo.name-2").unwrap(),
+            ("org_1".into(), "repo.name-2".into())
+        );
+        for bad in [
+            "",
+            "openabdev",
+            "openabdev/",
+            "/repo",
+            "a/b/c",
+            "openabdev/..",
+            "../openab-sentinel",
+            "openabdev/foo..bar",
+            "openabdev/%2e%2e",
+            "openabdev/repo.git",
+            "openabdev/repo?x=1",
+            "openabdev/repo#frag",
+            "openabdev/repo name",
+            "openabdev/.hidden",
+        ] {
+            assert!(
+                parse_and_validate_repo(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_github_repo_handles_rest_and_graphql() {
+        assert_eq!(
+            extract_github_repo("/repos/openabdev/openab-sentinel/issues?state=open", None),
+            Some(("openabdev".into(), "openab-sentinel".into()))
+        );
+        assert_eq!(extract_github_repo("/user", None), None);
+        assert_eq!(extract_github_repo("/repos/openabdev", None), None);
+        let gql = br#"{"query":"query($owner:String!,$name:String!){...}","variables":{"owner":"openabdev","name":"openab-sentinel"}}"#;
+        assert_eq!(
+            extract_github_repo("/graphql", Some(gql)),
+            Some(("openabdev".into(), "openab-sentinel".into()))
+        );
+        let gql_missing = br#"{"query":"query{viewer{login}}"}"#;
+        assert_eq!(extract_github_repo("/graphql", Some(gql_missing)), None);
+    }
+
+    #[test]
+    fn parse_rfc3339_utc_secs_parses_github_timestamps() {
+        assert_eq!(parse_rfc3339_utc_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_utc_secs("2026-12-28T23:15:00Z"),
+            Some(1_798_499_700)
+        );
+        assert_eq!(
+            parse_rfc3339_utc_secs("2026-12-28T23:15:00.123Z"),
+            Some(1_798_499_700)
+        );
+        assert_eq!(parse_rfc3339_utc_secs("not-a-timestamp"), None);
+    }
+
+    #[tokio::test]
+    async fn cache_isolates_proxy_and_vend_and_singleflights_concurrent_misses() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/app/installations/198724496/access_tokens",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    let scope = if body.get("permissions").is_some() {
+                        "vend"
+                    } else {
+                        "proxy"
+                    };
+                    Json(serde_json::json!({
+                        "token": format!("ghs_{scope}_{n}"),
+                        "expires_at": "2099-01-01T00:00:00Z"
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let pem = test_helpers::generate_test_rsa_pem();
+        let provider = Arc::new(
+            AppTokenProvider::from_pem_bytes(
+                test_cfg(format!("http://{addr}")),
+                &pem,
+                reqwest::Client::new(),
+            )
+            .unwrap(),
+        );
+
+        // 4 concurrent proxy requests for the same repo should coalesce into 1 upstream mint.
+        let (r1, r2, r3, r4) = tokio::join!(
+            provider.mint_for_proxy("openabdev", "openab-sentinel"),
+            provider.mint_for_proxy("openabdev", "openab-sentinel"),
+            provider.mint_for_proxy("openabdev", "openab-sentinel"),
+            provider.mint_for_proxy("openabdev", "openab-sentinel"),
+        );
+        let t1 = r1.unwrap().token.as_str().to_string();
+        assert_eq!(t1, r2.unwrap().token.as_str());
+        assert_eq!(t1, r3.unwrap().token.as_str());
+        assert_eq!(t1, r4.unwrap().token.as_str());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Vend request for the SAME repo MUST NOT reuse the proxy cache entry.
+        let v1 = provider
+            .mint_for_vend("openabdev", "openab-sentinel", GitPermission::Write)
+            .await
+            .unwrap();
+        assert_ne!(v1.token.as_str(), t1);
+        assert!(v1.token.as_str().starts_with("ghs_vend_"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+}
