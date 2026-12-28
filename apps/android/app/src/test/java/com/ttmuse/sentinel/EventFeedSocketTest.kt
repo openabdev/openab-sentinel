@@ -1,11 +1,14 @@
 package com.ttmuse.sentinel
 
+import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
+import com.ttmuse.sentinel.model.RiskLevel
 import com.ttmuse.sentinel.net.EventFeedSocket
 import com.ttmuse.sentinel.net.EventFeedTransport
 import com.ttmuse.sentinel.net.NetworkRecoveryGate
 import com.ttmuse.sentinel.net.NetworkRecoveryMonitor
 import com.ttmuse.sentinel.net.OkHttpTransport
+import com.ttmuse.sentinel.net.effectiveWsSinceCursor
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
@@ -738,5 +741,95 @@ class EventFeedSocketTest {
         assertFalse(NetworkRecoveryMonitor.shouldNotifyNetworkAvailable(previousAvailable = true, currentAvailable = false))
         assertFalse(NetworkRecoveryMonitor.shouldNotifyNetworkAvailable(previousAvailable = false, currentAvailable = false))
         assertTrue(NetworkRecoveryMonitor.shouldNotifyNetworkAvailable(previousAvailable = false, currentAvailable = true))
+    }
+
+    private fun gateEvent(id: String, cursor: Long, status: EventStatus = EventStatus.PENDING) = GateEvent(
+        id = id,
+        cursor = cursor,
+        caller = "tester",
+        target = "demo-org/demo-repo",
+        action = "approve",
+        title = "Approval $id",
+        reason = "test",
+        risk = RiskLevel.NONE,
+        expiry = "2099-01-01T00:00:00Z",
+        status = status
+    )
+
+    @Test
+    fun effectiveWsSinceCursorStaysBelowPendingCardsAndPreservesLastWhenEmpty() {
+        // Exact #420 case: REST catch-up fetched pending cursor 42, advancing lastCursor to 42.
+        assertEquals(41L, effectiveWsSinceCursor(42L, listOf(gateEvent("evt_42", 42L))))
+        // Multiple pending cards: stay below the smallest positive pending cursor.
+        assertEquals(
+            39L,
+            effectiveWsSinceCursor(
+                45L,
+                listOf(
+                    gateEvent("evt_45", 45L),
+                    gateEvent("evt_40", 40L),
+                    gateEvent("evt_42", 42L)
+                )
+            )
+        )
+        // Minimum positive pending cursor == 1 clamps cleanly to 0.
+        assertEquals(0L, effectiveWsSinceCursor(1L, listOf(gateEvent("evt_1", 1L))))
+        // When lastCursor is already below minPending - 1, do not jump forward.
+        assertEquals(10L, effectiveWsSinceCursor(10L, listOf(gateEvent("evt_42", 42L))))
+        // No pending events -> preserve lastCursor unchanged (#395 AC3).
+        assertEquals(42L, effectiveWsSinceCursor(42L, emptyList()))
+        // Non-pending events do not pull since backwards.
+        assertEquals(42L, effectiveWsSinceCursor(42L, listOf(gateEvent("evt_40", 40L, EventStatus.APPROVED))))
+        // Zero/negative cursor pending events are ignored.
+        assertEquals(42L, effectiveWsSinceCursor(42L, listOf(gateEvent("evt_0", 0L, EventStatus.PENDING))))
+        // Negative lastCursor clamps to 0.
+        assertEquals(0L, effectiveWsSinceCursor(-5L, emptyList()))
+    }
+
+    @Test
+    fun coldStartPendingCursorReconnectsOnceBelowPendingWithoutResyncLoop() {
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        val resyncCursors = mutableListOf<Long>()
+
+        val feed = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate.example.com",
+            initialCursor = 42L,
+            onEvent = {},
+            onResyncRequested = { resyncCursors.add(it) },
+            reconnectDelayMillis = { 0L },
+            scheduler = scheduler
+        )
+
+        // Cold start opened before REST catch-up finished with persisted lastCursor=42.
+        feed.connect()
+        assertEquals("wss://gate.example.com/api/v1/events/stream?since=42", transport.openedUrls[0])
+        val (ws1, listener1) = transport.openedSockets[0]
+        listener1.onOpen(ws1, ok101Response())
+
+        // REST catch-up returns pending card at cursor 42 -> must reconnect once with ?since=41.
+        val pending42 = listOf(gateEvent("evt_42", 42L, EventStatus.PENDING))
+        assertTrue(feed.ensureCursorCoversPending(42L, pending42))
+        assertTrue("Old socket opened at since=42 must be cancelled", ws1.cancelled)
+        assertEquals(41L, feed.lastCursor)
+        assertEquals(2, transport.openedSockets.size)
+        assertEquals("wss://gate.example.com/api/v1/events/stream?since=41", transport.openedUrls[1])
+
+        // Reconnect opened with since=41 does not trigger a resync loop.
+        val (ws2, listener2) = transport.openedSockets[1]
+        listener2.onOpen(ws2, ok101Response())
+        assertTrue(resyncCursors.isEmpty())
+
+        // Subsequent snapshot containing the same pending card does NOT reconnect again.
+        assertFalse(feed.ensureCursorCoversPending(42L, pending42))
+        assertEquals(2, transport.openedSockets.size)
+
+        // Empty snapshot keeps lastCursor unchanged and does NOT reconnect (#395 AC3).
+        assertFalse(feed.ensureCursorCoversPending(42L, emptyList()))
+        assertEquals(42L, feed.lastCursor)
+        assertEquals(2, transport.openedSockets.size)
+
+        feed.shutdown()
     }
 }

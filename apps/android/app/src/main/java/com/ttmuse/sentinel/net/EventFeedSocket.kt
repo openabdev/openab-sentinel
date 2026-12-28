@@ -1,5 +1,6 @@
 package com.ttmuse.sentinel.net
 
+import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -12,6 +13,27 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import kotlin.math.min
+
+/**
+ * Computes the WebSocket `?since=` cursor for `/api/v1/events/stream`.
+ *
+ * When any currently-pending live events exist with positive cursors, returns
+ * `minOf(lastCursor, minPendingCursor - 1).coerceAtLeast(0L)` so the server's
+ * `handle_ws` backlog includes every pending cursor, records it in
+ * `sent_display_meta`, and forwards its terminal status transition.
+ *
+ * When there are no pending events, returns `lastCursor.coerceAtLeast(0L)` unchanged
+ * (preserving the `#395` AC3 contract).
+ */
+fun effectiveWsSinceCursor(lastCursor: Long, pendingEvents: List<GateEvent>): Long {
+    val safeLast = lastCursor.coerceAtLeast(0L)
+    val minPendingCursor = pendingEvents
+        .asSequence()
+        .filter { it.status == EventStatus.PENDING && it.cursor > 0L }
+        .minOfOrNull { it.cursor }
+        ?: return safeLast
+    return minOf(safeLast, minPendingCursor - 1L).coerceAtLeast(0L)
+}
 
 /**
  * WebSocket transport abstraction so Demo Mode and tests can enforce zero real egress
@@ -110,6 +132,7 @@ class EventFeedSocket(
     private var exhaustedNotified = false
     private var authFailed = false
     private var needsResyncOnOpen = false
+    private var lastOpenedSinceCursor = 0L
     private var reconnectFuture: ScheduledFuture<*>? = null
 
     fun connect() {
@@ -164,6 +187,35 @@ class EventFeedSocket(
     }
 
     /**
+     * Updates [lastCursor] to the effective `since` cursor for [pendingEvents].
+     * If the currently open socket was opened with `since >= minPendingCursor`
+     * (so server `sent_display_meta` could not include that pending card), forces
+     * a single fresh reconnect at the lower effective cursor without looping resync.
+     * Returns `true` if a reconnect was triggered.
+     */
+    fun ensureCursorCoversPending(cursor: Long, pendingEvents: List<GateEvent>): Boolean {
+        val effectiveSince = effectiveWsSinceCursor(cursor, pendingEvents)
+        val minPendingCursor = pendingEvents
+            .asSequence()
+            .filter { it.status == EventStatus.PENDING && it.cursor > 0L }
+            .minOfOrNull { it.cursor }
+        synchronized(lock) {
+            lastCursor = effectiveSince
+            if (minPendingCursor == null || lastOpenedSinceCursor < minPendingCursor) {
+                return false
+            }
+            if (stopped || authFailed) return false
+            reconnectAttempt = 0
+            exhaustedNotified = false
+            needsResyncOnOpen = false
+            reconnectFuture?.cancel(false)
+            reconnectFuture = null
+            openSocketLocked()
+            return true
+        }
+    }
+
+    /**
      * Resets [lastCursor] (for example, after a daemon restart regressed cursors)
      * and forces a fresh WebSocket reconnect using the reset `since` cursor so the
      * server stream does not remain stuck filtering against its old `last_sent_cursor`.
@@ -209,6 +261,7 @@ class EventFeedSocket(
         val gen = ++socketGeneration
         previous?.cancel()
 
+        lastOpenedSinceCursor = lastCursor
         val wsUrl = UrlNormalizer.buildEventsStreamUrl(baseUrl, lastCursor, locale)
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {

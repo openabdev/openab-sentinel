@@ -629,4 +629,80 @@ class LiveFeedAndUnpairTest {
         assertNull(legacySnap.latestCursor)
         assertNull(legacySnap.instanceId)
     }
+
+    @Test
+    fun offlineReconnectClearsStalePendingCardOnEmptySnapshotAndStatusTransition() {
+        val store = ProfileStore(InMemoryPreferencesStore())
+        val endpoint = "https://gate.example.com"
+        store.saveProfile(
+            EndpointProfile(
+                endpoint = endpoint,
+                rpId = "gate.example.com",
+                deviceId = "android-test-1",
+                keyId = "key-1",
+                lastCursor = 42L
+            )
+        )
+
+        val state = LiveFeedState()
+        val epoch = state.resetFor(endpoint, initialInstanceId = "boot-aaa")
+
+        // Device holds pending card 42 before going offline.
+        val pending42 = event("evt_42", 42L, "Pending before offline")
+        assertTrue(
+            state.mergeIfActive(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                incoming = listOf(pending42),
+                onCursorAdvanced = { store.updateCursor(endpoint, it) }
+            )
+        )
+        assertEquals(listOf("evt_42"), state.currentEvents.map { it.id })
+
+        // Device goes offline while evt_42 is approved elsewhere, then reconnects and
+        // onOpen resync fetches an empty pending snapshot [] with latestCursor=42.
+        val resyncStartSeq = state.markSnapshotStart()
+        var regressedCalls = 0
+        assertTrue(
+            state.reconcileSnapshotIfActive(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                snapshot = emptyList(),
+                snapshotStartSeq = resyncStartSeq,
+                previousCursor = store.getProfile(endpoint)?.lastCursor ?: 0L,
+                latestCursor = 42L,
+                instanceId = "boot-aaa",
+                onCursorReset = { cursor -> store.setCursor(endpoint, cursor) },
+                onCursorRegressed = { regressedCalls += 1 }
+            )
+        )
+        assertEquals(0, regressedCalls)
+        assertTrue("Stale pending card must be cleared after empty reconnect snapshot", state.currentEvents.isEmpty())
+        assertEquals(42L, store.getProfile(endpoint)?.lastCursor)
+
+        // Variant: device holding pending card 43 receives a non-pending status transition over WS.
+        val pending43 = event("evt_43", 43L, "Pending before WS transition")
+        assertTrue(
+            state.mergeIfActive(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                incoming = listOf(pending43)
+            )
+        )
+        assertEquals(listOf("evt_43"), state.currentEvents.map { it.id })
+
+        val approved43 = pending43.copy(status = EventStatus.APPROVED)
+        assertTrue(
+            state.mergeIfActive(
+                endpoint = endpoint,
+                epoch = epoch,
+                isDemoMode = false,
+                incoming = listOf(approved43)
+            )
+        )
+        assertTrue("Non-pending status transition must clear card cleanly", state.currentEvents.isEmpty())
+    }
 }
