@@ -6,7 +6,6 @@ import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
 import com.ttmuse.sentinel.model.ScanSummary
-import com.ttmuse.sentinel.model.ThemeID
 import com.ttmuse.sentinel.store.LiveFeedState
 import com.ttmuse.sentinel.ui.ExpiredDiscardTarget
 import com.ttmuse.sentinel.ui.DrawerAction
@@ -28,8 +27,7 @@ class DrawerNavigationTest {
                 DrawerMenuEntry.CARDS,
                 DrawerMenuEntry.HISTORY,
                 DrawerMenuEntry.SETTINGS,
-                DrawerMenuEntry.SIMULATE_EVENT,
-                DrawerMenuEntry.THEME
+                DrawerMenuEntry.SIMULATE_EVENT
             ),
             state.entries
         )
@@ -37,7 +35,6 @@ class DrawerNavigationTest {
         assertEquals("drawerItem_history", DrawerMenuEntry.HISTORY.accessibilityId)
         assertEquals("drawerItem_settings", DrawerMenuEntry.SETTINGS.accessibilityId)
         assertEquals("drawerItem_simulateEvent", DrawerMenuEntry.SIMULATE_EVENT.accessibilityId)
-        assertEquals("drawerItem_theme", DrawerMenuEntry.THEME.accessibilityId)
     }
 
     @Test
@@ -65,11 +62,6 @@ class DrawerNavigationTest {
         assertEquals(DrawerAction.SIMULATE_EVENT, simAction)
         assertEquals(DrawerDestination.CARDS, state.selectedDestination)
         assertFalse(state.isDrawerOpen)
-
-        state.openDrawer()
-        val themeAction = state.select(DrawerMenuEntry.THEME)
-        assertEquals(DrawerAction.TOGGLE_THEME, themeAction)
-        assertFalse(state.isDrawerOpen)
     }
 
     @Test
@@ -90,14 +82,6 @@ class DrawerNavigationTest {
         assertEquals(DrawerDestination.CARDS, state.selectedDestination)
 
         assertFalse(state.handleBackPress())
-    }
-
-    @Test
-    fun nextDrawerThemeMatchesIosStyleToggle() {
-        assertEquals(ThemeID.STYLE_A, DrawerNavigationState.nextDrawerTheme(ThemeID.STYLE_B))
-        assertEquals(ThemeID.STYLE_B, DrawerNavigationState.nextDrawerTheme(ThemeID.STYLE_A))
-        assertEquals(ThemeID.STYLE_B, DrawerNavigationState.nextDrawerTheme(ThemeID.STYLE_C))
-        assertEquals(ThemeID.STYLE_B, DrawerNavigationState.nextDrawerTheme(ThemeID.STYLE_D))
     }
 
     @Test

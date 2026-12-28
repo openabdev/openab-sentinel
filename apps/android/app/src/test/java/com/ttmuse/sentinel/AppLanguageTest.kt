@@ -179,8 +179,8 @@ class AppLanguageTest {
         assertEquals("設定", zhMap["nav_settings"])
         assertEquals("Simulate Event", enMap["drawer_simulate_event"])
         assertEquals("模擬事件", zhMap["drawer_simulate_event"])
-        assertEquals("Theme", enMap["drawer_theme"])
-        assertEquals("主題", zhMap["drawer_theme"])
+        assertEquals("Display Style", enMap["settings_display_style_label"])
+        assertEquals("顯示方式", zhMap["settings_display_style_label"])
         assertEquals("Exit Demo", enMap["drawer_exit_demo"])
         assertEquals("離開 Demo", zhMap["drawer_exit_demo"])
     }

@@ -154,7 +154,6 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private lateinit var drawerPanel: LinearLayout
     private lateinit var drawerHeaderTitle: TextView
     private lateinit var drawerHeaderSubtitle: TextView
-    private lateinit var drawerThemeSubtitle: TextView
     private lateinit var drawerExitDemoDivider: View
     private lateinit var drawerExitDemoRow: LinearLayout
     private val drawerRowViews = mutableMapOf<DrawerMenuEntry, LinearLayout>()
@@ -789,14 +788,13 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
         panel.addView(makeDrawerDivider(density, horizontalMarginDp = 12))
 
-        // Group 2: Simulate Event / Theme (exact iOS order)
+        // Group 2: Simulate Event (exact iOS order)
         val actionGroup = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val groupPad = (12 * density).toInt()
             setPadding(groupPad, groupPad, groupPad, groupPad)
         }
         actionGroup.addView(buildDrawerRow(DrawerMenuEntry.SIMULATE_EVENT, R.drawable.ic_drawer_simulate, density))
-        actionGroup.addView(buildDrawerRow(DrawerMenuEntry.THEME, R.drawable.ic_drawer_theme, density, includeThemeSubtitle = true))
 
         drawerExitDemoDivider = makeDrawerDivider(density, horizontalMarginDp = 0).apply {
             val lp = LinearLayout.LayoutParams(
@@ -861,8 +859,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private fun buildDrawerRow(
         entry: DrawerMenuEntry,
         iconRes: Int,
-        density: Float,
-        includeThemeSubtitle: Boolean = false
+        density: Float
     ): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -900,24 +897,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             setTextColor(Color.parseColor("#F3F4F6"))
         }
         textCol.addView(label)
-
-        if (includeThemeSubtitle) {
-            drawerThemeSubtitle = TextView(this).apply {
-                textSize = 11f
-                setTextColor(Color.parseColor("#9CA3AF"))
-            }
-            textCol.addView(drawerThemeSubtitle)
-        }
         row.addView(textCol)
 
-        if (includeThemeSubtitle) {
-            val swapIcon = ImageView(this).apply {
-                setImageResource(R.drawable.ic_drawer_swap)
-                setColorFilter(Color.parseColor("#9CA3AF"))
-                layoutParams = LinearLayout.LayoutParams((16 * density).toInt(), (16 * density).toInt())
-            }
-            row.addView(swapIcon)
-        } else if (entry == DrawerMenuEntry.CARDS || entry == DrawerMenuEntry.HISTORY) {
+        if (entry == DrawerMenuEntry.CARDS || entry == DrawerMenuEntry.HISTORY) {
             val indicator = View(this).apply {
                 val dot = (6 * density).toInt()
                 layoutParams = LinearLayout.LayoutParams(dot, dot)
@@ -947,17 +929,6 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             DrawerAction.SIMULATE_EVENT -> {
                 applyDestinationUiState()
                 simulateEventFromDrawer()
-            }
-            DrawerAction.TOGGLE_THEME -> {
-                val nextTheme = DrawerNavigationState.nextDrawerTheme(store.themeId)
-                store.themeId = nextTheme
-                refreshDrawerLabels()
-                pushStateToWebView()
-                Toast.makeText(
-                    this,
-                    lctx().getString(R.string.toast_theme_updated, AppLocalizer.themeLabel(lctx(), nextTheme)),
-                    Toast.LENGTH_SHORT
-                ).show()
             }
         }
     }
@@ -1053,8 +1024,6 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         drawerRowLabels[DrawerMenuEntry.HISTORY]?.text = ctx.getString(R.string.nav_history)
         drawerRowLabels[DrawerMenuEntry.SETTINGS]?.text = ctx.getString(R.string.nav_settings)
         drawerRowLabels[DrawerMenuEntry.SIMULATE_EVENT]?.text = ctx.getString(R.string.drawer_simulate_event)
-        drawerRowLabels[DrawerMenuEntry.THEME]?.text = ctx.getString(R.string.drawer_theme)
-        drawerThemeSubtitle.text = AppLocalizer.themeLabel(ctx, store.themeId)
 
         drawerExitDemoDivider.visibility = if (isDemo) View.VISIBLE else View.GONE
         drawerExitDemoRow.visibility = if (isDemo) View.VISIBLE else View.GONE

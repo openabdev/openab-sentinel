@@ -25,7 +25,6 @@
 "drawer_subtitle_live" = "Gate Client";
 "drawer_subtitle_demo" = "Offline Demo Mode";
 "drawer_simulate_event" = "Simulate Event";
-"drawer_theme" = "Theme";
 "drawer_exit_demo" = "Exit Demo";
 
 /* Demo Banner */
@@ -58,8 +57,8 @@
 "settings_unpair_button" = "Unpair Device";
 "settings_retry_unpair_button" = "Retry Unpair";
 "settings_clear_key_button" = "Clear Local Key";
-"settings_section_theme" = "2. Card Theme (Owned by sentinel-gate-core)";
-"settings_theme_picker" = "Theme";
+"settings_section_swipe" = "2. Swipe Direction";
+"settings_theme_picker" = "Display Style";
 "settings_theme_hint" = "Re-renders WKWebView immediately via the bridge. Default is Style B (Action-first).";
 "settings_swipe_swap" = "Swap swipe direction";
 "settings_swipe_swapped_hint" = "Current: Right = Approve (Go) · Left = Deny (No Go)";
