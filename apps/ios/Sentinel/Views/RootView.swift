@@ -97,6 +97,9 @@ struct ShellTopBar<Subhead: View, Trailing: View>: View {
 }
 
 struct RootView: View {
+    static let statusBannerAlignment: Alignment = .bottom
+    static let statusBannerTransitionEdge: Edge = .bottom
+
     @ObservedObject var appState: AppState
     @Environment(\.sentinelPalette) private var palette
     @Environment(\.sentinelIsDark) private var isDark
@@ -189,9 +192,11 @@ struct RootView: View {
                                     .zIndex(5)
                                 }
 
+                            }
+                            .overlay(alignment: Self.statusBannerAlignment) {
                                 if let banner = appState.statusBanner {
                                     statusBannerOverlay(banner, isError: appState.statusBannerIsError)
-                                        .transition(.move(edge: .top).combined(with: .opacity))
+                                        .transition(.move(edge: Self.statusBannerTransitionEdge).combined(with: .opacity))
                                         .zIndex(6)
                                 }
                             }
@@ -431,7 +436,7 @@ struct RootView: View {
         )
         .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
         .padding(.horizontal, 12)
-        .padding(.top, 8)
+        .padding(.bottom, 12)
     }
 
     private func openDrawer() {
