@@ -112,6 +112,10 @@
     <string name="detail_scan_hits">Scan Hits</string>
     <string name="detail_scan_escalated"> (Escalated)</string>
     <string name="detail_payload_heading">Request payload (untrusted input)</string>
+    <string name="detail_payload_expand">Show payload</string>
+    <string name="detail_payload_collapse">Hide payload</string>
+    <string name="detail_payload_state_expanded">Expanded</string>
+    <string name="detail_payload_state_collapsed">Collapsed</string>
     <string name="detail_payload_truncated">(Truncated by server)</string>
     <string name="detail_expired_banner">This request has expired</string>
     <string name="detail_expired_label">Expired</string>
@@ -191,4 +195,11 @@
     <string name="history_signature">Signature: %1$s</string>
     <string name="history_cleared_demo">Cleared DEMO local decision history</string>
     <string name="history_cleared_live">Cleared local decision history</string>
+
+    <!-- Push notification risk tier banners (#482) -->
+    <string name="notif_wakeup_title">Sentinel</string>
+    <string name="notif_wakeup_title_green">🟢 Sentinel · Green</string>
+    <string name="notif_wakeup_title_orange">🟠 Sentinel · Orange</string>
+    <string name="notif_wakeup_title_red">🔴 Sentinel · Red</string>
+    <string name="notif_wakeup_body">New approval request</string>
 </resources>

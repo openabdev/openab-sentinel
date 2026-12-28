@@ -112,6 +112,10 @@
     <string name="detail_scan_hits">掃描命中</string>
     <string name="detail_scan_escalated">（已升級）</string>
     <string name="detail_payload_heading">請求內容（未信任輸入）</string>
+    <string name="detail_payload_expand">顯示 payload</string>
+    <string name="detail_payload_collapse">收合 payload</string>
+    <string name="detail_payload_state_expanded">已展開</string>
+    <string name="detail_payload_state_collapsed">已收合</string>
     <string name="detail_payload_truncated">（伺服器已截斷超長內容）</string>
     <string name="detail_expired_banner">此請求已過期</string>
     <string name="detail_expired_label">已過期</string>
@@ -191,4 +195,11 @@
     <string name="history_signature">簽章：%1$s</string>
     <string name="history_cleared_demo">已清除 DEMO 本機決定紀錄</string>
     <string name="history_cleared_live">已清除本機決定紀錄</string>
+
+    <!-- Push notification risk tier banners (#482) -->
+    <string name="notif_wakeup_title">Sentinel</string>
+    <string name="notif_wakeup_title_green">🟢 Sentinel · 綠卡</string>
+    <string name="notif_wakeup_title_orange">🟠 Sentinel · 橘卡</string>
+    <string name="notif_wakeup_title_red">🔴 Sentinel · 紅卡</string>
+    <string name="notif_wakeup_body">新的核准請求</string>
 </resources>

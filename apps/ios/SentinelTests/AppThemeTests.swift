@@ -239,4 +239,91 @@ final class AppThemeTests: XCTestCase {
         ])
         XCTAssertEqual(lightColors.count, 4)
     }
+
+    func testAutopilotBannerUsesAdaptiveGreenTokensWithWCAGAAContrast() throws {
+        let root = repoRootURL()
+        let iosHtml = try String(
+            contentsOf: root.appendingPathComponent("apps/ios/Sentinel/Resources/placeholder-card.html"),
+            encoding: .utf8
+        )
+
+        let bannerCss = try extractSection(from: iosHtml, startMarker: ".autopilot-banner {", endMarker: "}")
+        XCTAssertTrue(bannerCss.contains("color: var(--green-text);"), "Banner text must use adaptive --green-text")
+        XCTAssertTrue(bannerCss.contains("background: var(--green-bg);"), "Banner background must use adaptive --green-bg")
+        XCTAssertTrue(bannerCss.contains("border: 1px solid var(--green-border);"), "Banner border must use adaptive --green-border")
+        XCTAssertFalse(bannerCss.contains("#a7f3d0"), "Hardcoded pale green #a7f3d0 washes out in light mode")
+
+        let lightCountdownCss = try extractSection(
+            from: iosHtml,
+            startMarker: "body[data-mode=\"light\"] .autopilot-countdown {",
+            endMarker: "}"
+        )
+        XCTAssertTrue(lightCountdownCss.contains("color: #ffffff;"))
+        XCTAssertTrue(lightCountdownCss.contains("background: var(--green-text);"))
+
+        func rgb(_ hex: UInt32) -> (Double, Double, Double) {
+            (
+                Double((hex >> 16) & 0xFF),
+                Double((hex >> 8) & 0xFF),
+                Double(hex & 0xFF)
+            )
+        }
+        func composite(fg: (Double, Double, Double), alpha: Double, bg: (Double, Double, Double)) -> (Double, Double, Double) {
+            (
+                fg.0 * alpha + bg.0 * (1.0 - alpha),
+                fg.1 * alpha + bg.1 * (1.0 - alpha),
+                fg.2 * alpha + bg.2 * (1.0 - alpha)
+            )
+        }
+        func luminance(_ c: (Double, Double, Double)) -> Double {
+            func ch(_ v: Double) -> Double {
+                let s = v / 255.0
+                return s <= 0.03928 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * ch(c.0) + 0.7152 * ch(c.1) + 0.0722 * ch(c.2)
+        }
+        func contrast(_ a: (Double, Double, Double), _ b: (Double, Double, Double)) -> Double {
+            let la = luminance(a)
+            let lb = luminance(b)
+            return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+        }
+
+        // Verify WCAG AA (>= 4.5:1) across all 6 canonical themes in both light and dark modes
+        for theme in AppTheme.allCases {
+            let lightBannerBg = composite(fg: rgb(0x16A34A), alpha: 0.14, bg: rgb(theme.lightPalette.surfaceBackgroundHex))
+            let lightRatio = contrast(rgb(0x166534), lightBannerBg)
+            XCTAssertGreaterThanOrEqual(
+                lightRatio,
+                4.5,
+                "\(theme.rawValue).light autopilot banner contrast \(lightRatio) < 4.5:1"
+            )
+
+            let darkBannerBg = composite(fg: rgb(0x22C55E), alpha: 0.18, bg: rgb(theme.darkPalette.surfaceBackgroundHex))
+            let darkRatio = contrast(rgb(0x86EFAC), darkBannerBg)
+            XCTAssertGreaterThanOrEqual(
+                darkRatio,
+                4.5,
+                "\(theme.rawValue).dark autopilot banner contrast \(darkRatio) < 4.5:1"
+            )
+        }
+
+        let lightPillRatio = contrast(rgb(0xFFFFFF), rgb(0x166534))
+        XCTAssertGreaterThanOrEqual(lightPillRatio, 4.5, "Light mode countdown pill contrast must be >= 4.5:1")
+    }
+
+    func testRiskBadgeStaysSingleLineWithoutWrapping() throws {
+        let root = repoRootURL()
+        let iosHtml = try String(
+            contentsOf: root.appendingPathComponent("apps/ios/Sentinel/Resources/placeholder-card.html"),
+            encoding: .utf8
+        )
+
+        let riskBadgeCss = try extractSection(from: iosHtml, startMarker: ".risk-badge {", endMarker: "}")
+        XCTAssertTrue(riskBadgeCss.contains("white-space: nowrap;"), ".risk-badge must not wrap across lines")
+        XCTAssertTrue(riskBadgeCss.contains("flex-shrink: 0;"), ".risk-badge must not shrink in flex header")
+
+        let headerMetaCss = try extractSection(from: iosHtml, startMarker: ".header-row .meta-line {", endMarker: "}")
+        XCTAssertTrue(headerMetaCss.contains("min-width: 0;"))
+        XCTAssertTrue(headerMetaCss.contains("text-overflow: ellipsis;"))
+    }
 }

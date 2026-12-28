@@ -976,3 +976,138 @@ async fn tokenless_device_emits_skipped_no_token_fcm_audit_record() {
             && r.reason.as_deref() == Some("missing_fcm_token")
     }));
 }
+
+#[tokio::test]
+async fn fcm_dispatcher_sends_final_tier_for_all_three_tiers_with_zero_secrets() {
+    let (priv_pem, _) = generate_test_rsa_keypair();
+    let (base_url, state) = start_mock_fcm(vec![]).await;
+
+    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+    let key = TestDeviceKey::generate();
+    let now = OffsetDateTime::from_unix_timestamp(1_750_000_000).unwrap();
+    enroll_device(
+        &store,
+        "alice@example.com",
+        "dev-fcm-tier",
+        &key,
+        Some(FCM_TOKEN_A),
+        now,
+    );
+
+    let cfg = FcmConfig::new(TEST_PROJECT_ID, TEST_SA_EMAIL, priv_pem)
+        .with_token_uri(format!("{base_url}/token"))
+        .with_endpoint_override(&base_url)
+        .with_retry_policy(1, Duration::from_millis(1));
+    let dispatcher = FcmDispatcher::new(store.clone(), Some(cfg)).unwrap();
+
+    let cases = [
+        (
+            "evt_fcm_green",
+            RiskLevel::None,
+            Some("2099-01-01T00:01:00Z".to_string()),
+            "green",
+        ),
+        ("evt_fcm_orange", RiskLevel::Orange, None, "orange"),
+        ("evt_fcm_red", RiskLevel::Red, None, "red"),
+    ];
+
+    for (evt_id, risk, autopilot_deadline, _expected_tier) in &cases {
+        let mut ev = make_event(evt_id, now);
+        ev.risk = *risk;
+        ev.autopilot_deadline_at = autopilot_deadline.clone();
+        ev.title = "SECRET_PR_TITLE_482".to_string();
+        ev.target = "secret-org/private-repo".to_string();
+        ev.reason = "SECRET_REASON_482".to_string();
+
+        let (_published, outcomes) = dispatcher.publish_and_notify(ev, now).await.unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(
+            outcomes[0].1,
+            FcmSendOutcome::Sent { status: 200, .. }
+        ));
+    }
+
+    let reqs = state.fcm_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    for ((_, body, _), (evt_id, _, _, expected_tier)) in reqs.iter().zip(cases.iter()) {
+        assert!(body["message"].get("notification").is_none());
+        let data = body["message"]["data"].as_object().unwrap();
+        assert_eq!(
+            data.get("type").and_then(Value::as_str),
+            Some("approval_wakeup")
+        );
+        assert_eq!(data.get("event_id").and_then(Value::as_str), Some(*evt_id));
+        assert_eq!(
+            data.get("final_tier").and_then(Value::as_str),
+            Some(*expected_tier)
+        );
+        assert!(data.contains_key("expires_at"));
+        assert_eq!(data.len(), 4);
+
+        let serialized = serde_json::to_string(body).unwrap();
+        for secret in [
+            "SECRET_PR_TITLE_482",
+            "secret-org/private-repo",
+            "SECRET_REASON_482",
+            "github.pull_request.merge",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "sensitive field {secret} leaked into FCM payload"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn fcm_wakeup_with_none_tier_omits_final_tier_on_wire() {
+    let (priv_pem, _) = generate_test_rsa_keypair();
+    let (base_url, state) = start_mock_fcm(vec![]).await;
+
+    let cfg = FcmConfig::new(TEST_PROJECT_ID, TEST_SA_EMAIL, priv_pem)
+        .with_token_uri(format!("{base_url}/token"))
+        .with_endpoint_override(&base_url)
+        .with_retry_policy(1, Duration::from_millis(1));
+    let client = FcmClient::new(cfg).unwrap();
+
+    let now = OffsetDateTime::from_unix_timestamp(1_750_000_000).unwrap();
+    let exp = sentinel_gate_core::format_rfc3339(now + time::Duration::seconds(120));
+
+    let payload = FcmWakeupPayload::wakeup_with_expiry_and_tier(
+        FCM_TOKEN_A,
+        "evt_none_tier",
+        Some(&exp),
+        None,
+        now,
+    )
+    .expect("payload with None tier");
+    let val = serde_json::to_value(&payload).unwrap();
+    let data = val["message"]["data"].as_object().unwrap();
+    assert!(!data.contains_key("final_tier"));
+    assert_eq!(
+        data.get("event_id").and_then(Value::as_str),
+        Some("evt_none_tier")
+    );
+
+    let outcome = client
+        .send_wakeup_with_expiry_and_tier(FCM_TOKEN_A, "evt_none_tier_http", Some(&exp), None, now)
+        .await;
+    assert!(matches!(outcome, FcmSendOutcome::Sent { status: 200, .. }));
+
+    let reqs = state.fcm_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    let wire_data = reqs[0].1["message"]["data"].as_object().unwrap();
+    assert!(!wire_data.contains_key("final_tier"));
+    assert_eq!(
+        wire_data.get("type").and_then(Value::as_str),
+        Some("approval_wakeup")
+    );
+    assert_eq!(
+        wire_data.get("event_id").and_then(Value::as_str),
+        Some("evt_none_tier_http")
+    );
+    assert_eq!(
+        wire_data.get("expires_at").and_then(Value::as_str),
+        Some(exp.as_str())
+    );
+}

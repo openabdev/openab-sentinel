@@ -83,7 +83,7 @@
   .card.risk-red { border-left: 4px solid var(--red); }
   .card.risk-none { border-left: 4px solid var(--green); }
   .card.is-autopilot {
-    box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.45), 0 8px 24px rgba(0, 0, 0, 0.35);
+    box-shadow: 0 0 0 1px var(--green-border), var(--card-shadow);
   }
   .autopilot-banner {
     display: flex;
@@ -93,15 +93,16 @@
     padding: 5px 10px;
     margin: 0 0 8px 0;
     border-radius: 8px;
-    background: rgba(16, 185, 129, 0.14);
-    border: 1px solid rgba(52, 211, 153, 0.45);
+    background: var(--green-bg);
+    border: 1px solid var(--green-border);
     font-size: 12px;
     font-weight: 600;
-    color: #a7f3d0;
+    color: var(--green-text);
   }
   .autopilot-badge {
     display: inline-flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 5px;
     letter-spacing: 0.01em;
   }
@@ -110,16 +111,22 @@
     width: 7px;
     height: 7px;
     border-radius: 50%;
-    background: #34d399;
+    background: var(--green);
     display: inline-block;
+    flex-shrink: 0;
   }
   .autopilot-countdown {
     font-variant-numeric: tabular-nums;
     font-weight: 700;
     color: #ecfdf5;
-    background: rgba(5, 150, 105, 0.45);
+    background: rgba(5, 150, 105, 0.55);
     padding: 1px 7px;
     border-radius: 999px;
+    white-space: nowrap;
+  }
+  body[data-mode="light"] .autopilot-countdown {
+    color: #ffffff;
+    background: var(--green-text);
   }
 
   /* Layout switcher driven strictly by themeId (owned by sentinel-gate-core) */
@@ -129,6 +136,12 @@
     align-items: center;
     gap: 8px;
     margin-bottom: 10px;
+  }
+  .header-row .meta-line {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .action-badge {
     display: inline-flex;
@@ -143,6 +156,10 @@
     color: var(--badge-text);
   }
   .risk-badge {
+    display: inline-flex;
+    align-items: center;
+    white-space: nowrap;
+    flex-shrink: 0;
     font-size: 11px;
     font-weight: 700;
     padding: 3px 8px;
@@ -478,6 +495,9 @@
     margin: 10px 0 12px 0;
   }
   .scan-chip {
+    display: inline-flex;
+    align-items: center;
+    white-space: nowrap;
     font-size: 11px;
     font-weight: 600;
     padding: 4px 8px;
@@ -562,6 +582,7 @@
   .expired-badge {
     display: inline-flex;
     align-items: center;
+    white-space: nowrap;
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.02em;
