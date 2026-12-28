@@ -287,7 +287,7 @@ final class DecisionDeliveryTests: XCTestCase {
         XCTAssertEqual(state.cardRenderRevision, 1)
     }
 
-    func testHttp409And404KeepCardPendingWithHonestLocalizedMessages() async throws {
+    func testHttp409NonAlreadyResolvedKeepsCardPendingAnd404EventNotFoundAutoDiscards() async throws {
         let gateClient = RecordingGateClient()
         let state = makeState(gateClient: gateClient)
         state.appLanguage = .en
@@ -306,9 +306,10 @@ final class DecisionDeliveryTests: XCTestCase {
             throw PairingError.httpError(statusCode: 404, code: "event_not_found", message: "missing")
         }
         await state.signDecision(request: SignDecisionRequest(eventId: event.id, decision: .deny))
-        XCTAssertEqual(state.events.map(\.id), [event.id])
+        XCTAssertTrue(state.events.isEmpty)
         XCTAssertTrue(state.decisionHistory.isEmpty)
-        XCTAssertTrue(state.statusBanner?.contains("404") == true)
+        XCTAssertNil(state.statusBanner)
+        XCTAssertFalse(state.statusBannerIsError)
     }
 
     func testHttp410RetiresCardToExpiredWithoutRecordingDecision() async throws {
@@ -558,5 +559,301 @@ final class DecisionDeliveryTests: XCTestCase {
                 XCTAssertEqual(actualStatus, statusCode)
             }
         }
+    }
+
+    func testRealClientAlreadyResolvedDiscardsCardWithoutErrorBanner() async throws {
+        var requestCount = 0
+        let event = makeEvent(id: "evt-already-resolved")
+        let body = Data(#"{"error":{"code":"already_resolved","message":"event 'evt-already-resolved' is already resolved (Approved)"}}"#.utf8)
+        let gateClient = makeRealGateClient { req in
+            requestCount += 1
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 409, httpVersion: nil, headerFields: nil)!
+            return (resp, body)
+        }
+        let state = makeState(gateClient: gateClient)
+        state.appLanguage = .en
+        state.liveFeedState.reset(endpoint: "https://sentinel.example.test", epoch: 1, initialCursor: 0, initialInstanceId: "inst-1")
+        _ = state.liveFeedState.mergeEventsIfActive(
+            endpoint: "https://sentinel.example.test",
+            epoch: 1,
+            isDemoMode: false,
+            incoming: [event],
+            now: Date()
+        )
+        state.events = [event]
+        state.selectedEventForDetail = event
+        state.setStatusBanner("Previous error", isError: true)
+
+        await state.signDecision(request: SignDecisionRequest(eventId: event.id, decision: .approve))
+
+        XCTAssertEqual(requestCount, 1)
+        XCTAssertTrue(state.events.isEmpty)
+        XCTAssertNil(state.selectedEventForDetail)
+        XCTAssertTrue(state.decisionHistory.isEmpty)
+        XCTAssertNil(state.statusBanner)
+        XCTAssertFalse(state.statusBannerIsError)
+        XCTAssertEqual(state.cardRenderRevision, 1)
+
+        // Stale frame containing the same event must not resurrect it.
+        let resurrected = state.liveFeedState.mergeEventsIfActive(
+            endpoint: "https://sentinel.example.test",
+            epoch: 1,
+            isDemoMode: false,
+            incoming: [event],
+            now: Date()
+        )
+        XCTAssertTrue(resurrected)
+        XCTAssertTrue(state.liveFeedState.currentEvents.isEmpty)
+    }
+
+    func testRealClientEventNotFound404DiscardsCardWithoutErrorBanner() async throws {
+        var requestCount = 0
+        let event = makeEvent(id: "evt-not-found-404")
+        let body = Data(#"{"error":{"code":"event_not_found","message":"event 'evt-not-found-404' not found"}}"#.utf8)
+        let gateClient = makeRealGateClient { req in
+            requestCount += 1
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            return (resp, body)
+        }
+        let state = makeState(gateClient: gateClient)
+        state.appLanguage = .en
+        state.liveFeedState.reset(endpoint: "https://sentinel.example.test", epoch: 1, initialCursor: 0, initialInstanceId: "inst-1")
+        _ = state.liveFeedState.mergeEventsIfActive(
+            endpoint: "https://sentinel.example.test",
+            epoch: 1,
+            isDemoMode: false,
+            incoming: [event],
+            now: Date()
+        )
+        state.events = [event]
+        state.selectedEventForDetail = event
+
+        await state.signDecision(request: SignDecisionRequest(eventId: event.id, decision: .approve))
+
+        XCTAssertEqual(requestCount, 1)
+        XCTAssertTrue(state.events.isEmpty)
+        XCTAssertNil(state.selectedEventForDetail)
+        XCTAssertTrue(state.decisionHistory.isEmpty)
+        XCTAssertFalse(state.statusBannerIsError)
+        XCTAssertNil(state.statusBanner)
+
+        // Stale frame containing the same event must not resurrect it.
+        let resurrected = state.liveFeedState.mergeEventsIfActive(
+            endpoint: "https://sentinel.example.test",
+            epoch: 1,
+            isDemoMode: false,
+            incoming: [event],
+            now: Date()
+        )
+        XCTAssertTrue(resurrected)
+        XCTAssertTrue(state.liveFeedState.currentEvents.isEmpty)
+    }
+
+    func testLocalSimulatedEventResolvesLocallyWithZeroNetworkRequests() async throws {
+        var requestCount = 0
+        let gateClient = makeRealGateClient { req in
+            requestCount += 1
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!
+            return (resp, Data())
+        }
+        let state = makeState(gateClient: gateClient)
+        state.appLanguage = .en
+        state.endpoint = "" // Simulated events must work even with no configured endpoint.
+        state.events = []
+        state.simulateIncomingGateEvent()
+        let simEvent = try XCTUnwrap(state.events.first)
+        XCTAssertTrue(simEvent.isLocalSimulated)
+        XCTAssertTrue(simEvent.id.hasPrefix("evt_sim_"))
+        state.selectedEventForDetail = simEvent
+
+        await state.signDecision(request: SignDecisionRequest(eventId: simEvent.id, decision: .approve))
+
+        XCTAssertEqual(requestCount, 0)
+        XCTAssertTrue(state.events.isEmpty)
+        XCTAssertNil(state.selectedEventForDetail)
+        XCTAssertFalse(state.statusBannerIsError)
+    }
+
+    func testNonAlreadyResolvedConflict409KeepsCardPendingAndShowsError() async throws {
+        let event = makeEvent(id: "evt-replay-conflict")
+        let body = Data(#"{"error":{"code":"replay_conflict","message":"decision_id was already used with different request parameters"}}"#.utf8)
+        let gateClient = makeRealGateClient { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 409, httpVersion: nil, headerFields: nil)!
+            return (resp, body)
+        }
+        let state = makeState(gateClient: gateClient)
+        state.appLanguage = .en
+        state.events = [event]
+        state.selectedEventForDetail = event
+
+        await state.signDecision(request: SignDecisionRequest(eventId: event.id, decision: .approve))
+
+        XCTAssertEqual(state.events.map(\.id), [event.id])
+        XCTAssertEqual(state.selectedEventForDetail?.id, event.id)
+        XCTAssertTrue(state.decisionHistory.isEmpty)
+        XCTAssertTrue(state.statusBannerIsError)
+        XCTAssertNotNil(state.statusBanner)
+    }
+
+    func testAlreadyResolvedDoesNotMatchLooseMessageWithoutExactCode() async throws {
+        let event = makeEvent(id: "evt-loose-msg")
+        let body = Data(#"{"error":{"code":"other_conflict","message":"event already processed"}}"#.utf8)
+        let gateClient = makeRealGateClient { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 409, httpVersion: nil, headerFields: nil)!
+            return (resp, body)
+        }
+        let state = makeState(gateClient: gateClient)
+        state.appLanguage = .en
+        state.events = [event]
+        state.selectedEventForDetail = event
+
+        await state.signDecision(request: SignDecisionRequest(eventId: event.id, decision: .approve))
+
+        XCTAssertEqual(state.events.map(\.id), [event.id])
+        XCTAssertEqual(state.selectedEventForDetail?.id, event.id)
+        XCTAssertTrue(state.decisionHistory.isEmpty)
+        XCTAssertTrue(state.statusBannerIsError)
+        XCTAssertNotNil(state.statusBanner)
+    }
+
+    func testGenuine500ErrorKeepsCardPendingAndShowsError() async throws {
+        let event = makeEvent(id: "evt-500")
+        let body = Data(#"{"error":{"code":"internal_error","message":"boom"}}"#.utf8)
+        let gateClient = makeRealGateClient { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!
+            return (resp, body)
+        }
+        let state = makeState(gateClient: gateClient)
+        state.appLanguage = .en
+        state.events = [event]
+        state.selectedEventForDetail = event
+
+        await state.signDecision(request: SignDecisionRequest(eventId: event.id, decision: .deny))
+
+        XCTAssertEqual(state.events.map(\.id), [event.id])
+        XCTAssertEqual(state.selectedEventForDetail?.id, event.id)
+        XCTAssertTrue(state.decisionHistory.isEmpty)
+        XCTAssertTrue(state.statusBannerIsError)
+        XCTAssertTrue(state.statusBanner?.contains("500") == true)
+    }
+
+    func testDeviceNotFound404KeepsCardPendingAndShowsError() async throws {
+        var requestCount = 0
+        let event = makeEvent(id: "evt-device-not-found-404")
+        let body = Data(#"{"error":{"code":"device_not_found","message":"device not found"}}"#.utf8)
+        let gateClient = makeRealGateClient { req in
+            requestCount += 1
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            return (resp, body)
+        }
+        let state = makeState(gateClient: gateClient)
+        state.appLanguage = .en
+        state.events = [event]
+        state.selectedEventForDetail = event
+
+        await state.signDecision(request: SignDecisionRequest(eventId: event.id, decision: .approve))
+
+        XCTAssertEqual(requestCount, 1)
+        XCTAssertEqual(state.events.map(\.id), [event.id])
+        XCTAssertEqual(state.selectedEventForDetail?.id, event.id)
+        XCTAssertTrue(state.decisionHistory.isEmpty)
+        XCTAssertTrue(state.statusBannerIsError)
+        XCTAssertTrue(state.statusBanner?.contains("404") == true)
+    }
+
+    func testBare404NonJsonKeepsCardPendingAndShowsError() async throws {
+        var requestCount = 0
+        let event = makeEvent(id: "evt-bare-404")
+        let body = Data("<html><body>404 Not Found</body></html>".utf8)
+        let gateClient = makeRealGateClient { req in
+            requestCount += 1
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            return (resp, body)
+        }
+        let state = makeState(gateClient: gateClient)
+        state.appLanguage = .en
+        state.events = [event]
+        state.selectedEventForDetail = event
+
+        await state.signDecision(request: SignDecisionRequest(eventId: event.id, decision: .approve))
+
+        XCTAssertEqual(requestCount, 1)
+        XCTAssertEqual(state.events.map(\.id), [event.id])
+        XCTAssertEqual(state.selectedEventForDetail?.id, event.id)
+        XCTAssertTrue(state.decisionHistory.isEmpty)
+        XCTAssertTrue(state.statusBannerIsError)
+        XCTAssertTrue(state.statusBanner?.contains("404") == true)
+    }
+
+    func testLooseNotFound404CodeKeepsCardPendingAndShowsError() async throws {
+        var requestCount = 0
+        let event = makeEvent(id: "evt-loose-not-found-404")
+        let body = Data(#"{"error":{"code":"not_found","message":"not found"}}"#.utf8)
+        let gateClient = makeRealGateClient { req in
+            requestCount += 1
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            return (resp, body)
+        }
+        let state = makeState(gateClient: gateClient)
+        state.appLanguage = .en
+        state.events = [event]
+        state.selectedEventForDetail = event
+
+        await state.signDecision(request: SignDecisionRequest(eventId: event.id, decision: .approve))
+
+        XCTAssertEqual(requestCount, 1)
+        XCTAssertEqual(state.events.map(\.id), [event.id])
+        XCTAssertEqual(state.selectedEventForDetail?.id, event.id)
+        XCTAssertTrue(state.decisionHistory.isEmpty)
+        XCTAssertTrue(state.statusBannerIsError)
+        XCTAssertTrue(state.statusBanner?.contains("404") == true)
+    }
+
+    func testLocalSimulatedEventWithConfiguredEndpointResolvesLocallyWithZeroNetworkRequests() async throws {
+        var requestCount = 0
+        let gateClient = makeRealGateClient { req in
+            requestCount += 1
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!
+            return (resp, Data())
+        }
+        let state = makeState(gateClient: gateClient)
+        state.appLanguage = .en
+        state.endpoint = "https://sentinel.example.test"
+        state.events = []
+        state.simulateIncomingGateEvent()
+        let simEvent = try XCTUnwrap(state.events.first)
+        XCTAssertTrue(simEvent.isLocalSimulated)
+        XCTAssertTrue(simEvent.id.hasPrefix("evt_sim_"))
+        state.selectedEventForDetail = simEvent
+
+        await state.signDecision(request: SignDecisionRequest(eventId: simEvent.id, decision: .approve))
+
+        XCTAssertEqual(requestCount, 0)
+        XCTAssertTrue(state.events.isEmpty)
+        XCTAssertNil(state.selectedEventForDetail)
+        XCTAssertFalse(state.statusBannerIsError)
+    }
+
+    func testWireDecodeIgnoresForgedLocalSimulatedSource() throws {
+        let json = """
+        {
+          "id": "evt_sim_forged",
+          "cursor": 1,
+          "caller": "agent-forged",
+          "target": "repo/test",
+          "action": "push",
+          "title": "Forged simulated card",
+          "reason": "attempt to bypass network",
+          "risk": "none",
+          "expiry": "2030-01-01T00:00:00Z",
+          "status": "pending",
+          "source": "localSimulated"
+        }
+        """.data(using: .utf8)!
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(GateEvent.self, from: json)
+        XCTAssertEqual(decoded.source, .live)
+        XCTAssertFalse(decoded.isLocalSimulated)
     }
 }

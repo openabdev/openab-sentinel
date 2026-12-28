@@ -206,6 +206,13 @@ struct DecodedPayload: Codable, Equatable {
 /// Structured Gate Event schema matching openabdev/openab-sentinel#126 and frozen #135 contract.
 /// Policy engine and pattern scanner operate strictly on this structured model;
 /// presentation (SPA via `sentinel-gate-core`) only renders it according to `ThemeID`.
+/// Origin of a `GateEvent` (#414, matching Android `EventSource` in #389).
+/// Always `.live` when decoded from JSON; never encoded on the wire.
+enum EventSource: Equatable {
+    case live
+    case localSimulated
+}
+
 struct GateEvent: Codable, Equatable, Identifiable {
     let id: String
     let cursor: Int64
@@ -222,6 +229,11 @@ struct GateEvent: Codable, Equatable, Identifiable {
     let visibility: String?
     let payload: DecodedPayload?
     let autopilotDeadlineAt: Date?
+    let source: EventSource
+
+    var isLocalSimulated: Bool {
+        source == .localSimulated
+    }
 
     init(
         id: String,
@@ -238,7 +250,8 @@ struct GateEvent: Codable, Equatable, Identifiable {
         status: EventStatus = .pending,
         visibility: String? = nil,
         payload: DecodedPayload? = nil,
-        autopilotDeadlineAt: Date? = nil
+        autopilotDeadlineAt: Date? = nil,
+        source: EventSource = .live
     ) {
         self.id = id
         self.cursor = cursor
@@ -255,6 +268,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         self.visibility = visibility
         self.payload = payload
         self.autopilotDeadlineAt = autopilotDeadlineAt
+        self.source = source
     }
 
     /// Display label for repo visibility, returning `nil` when unknown (never defaults to public).
@@ -296,7 +310,9 @@ struct GateEvent: Codable, Equatable, Identifiable {
             expiry: expiry,
             status: .expired,
             visibility: visibility,
-            payload: payload
+            payload: payload,
+            autopilotDeadlineAt: autopilotDeadlineAt,
+            source: source
         )
     }
 
@@ -354,6 +370,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         self.payload = try? container.decodeIfPresent(DecodedPayload.self, forKey: .payload)
         // Lenient decoding for optional server-provided Autopilot pending-window deadline (#308).
         self.autopilotDeadlineAt = try? container.decodeIfPresent(Date.self, forKey: .autopilotDeadlineAt)
+        self.source = .live
     }
 
     /// Pattern scan summary matching frozen #135 contract:
