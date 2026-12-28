@@ -3577,8 +3577,8 @@ final class SyncProtocolTests: XCTestCase {
         }
     }
 
-    /// #466 item 1: Oscillating/decreasing WS snapshots (40 -> 30 -> 40 -> 30) reset the
-    /// consecutive counter and NEVER trigger recovery; stale REST snapshots remain
+    /// #466 item 1: Oscillating/decreasing WS snapshots (40 -> 30 -> 40 -> 30) re-seed the
+    /// consecutive counter to 1 on each new low and NEVER trigger recovery; stale REST snapshots remain
     /// `.staleIgnored` and never contribute to cold-start recovery.
     func testColdStartCorruptedPersistedCursorOscillatingSnapshotsAndStaleRestNeverRecover() {
         let feed = LiveFeedState()
@@ -3643,5 +3643,471 @@ final class SyncProtocolTests: XCTestCase {
         XCTAssertEqual(feed.lastSeenSeq, 0)
         XCTAssertEqual(feed.syncCursorSnapshot, SyncCursorSnapshot(epoch: nil, lastSeenSeq: 0))
         XCTAssertFalse(feed.needsColdStartSnapshot)
+    }
+
+    /// #468 R2 Finding 1 (B11 F1): Wire decode MUST reject negative seq fields and blank/whitespace
+    /// epochs on all sync frame types, and LiveFeedState ingress MUST fail-closed on blank epochs
+    /// without advancing the cold-start recovery counter or confirming session state.
+    func testMalformedNegativeSeqAndBlankEpochFramesFailClosedWithoutDrivingRecovery() {
+        let decoder = GateDiscoveryAndDecisionClient.makeDecoder()
+        let malformedPayloads: [String] = [
+            // Negative sequence fields (rejected by UInt64 decode)
+            #"{"type":"snapshot","epoch":"ep-1","snapshot_seq":-1,"oldest_retained_seq":0,"reason":"initial","pending":[]}"#,
+            #"{"type":"snapshot","epoch":"ep-1","snapshot_seq":0,"oldest_retained_seq":-1,"reason":"initial","pending":[]}"#,
+            #"{"type":"event","epoch":"ep-1","seq":-1,"event_id":"evt-1","kind":"created","payload":\#(makeEventJSON(id: "evt-1", seq: 1, status: "pending"))}"#,
+            #"{"type":"replay_complete","epoch":"ep-1","latest_seq":-1}"#,
+            #"{"type":"gap","epoch":"ep-1","expected_seq":-1,"received_seq":1}"#,
+            #"{"type":"gap","epoch":"ep-1","expected_seq":1,"received_seq":-1}"#,
+            // Blank / whitespace epochs
+            #"{"type":"snapshot","epoch":"   ","snapshot_seq":10,"oldest_retained_seq":0,"reason":"initial","pending":[]}"#,
+            #"{"type":"event","epoch":"   ","seq":1,"event_id":"evt-1","kind":"created","payload":\#(makeEventJSON(id: "evt-1", seq: 1, status: "pending"))}"#,
+            #"{"type":"replay_complete","epoch":"  \t ","latest_seq":10}"#,
+            #"{"type":"gap","epoch":"   ","expected_seq":1,"received_seq":2}"#
+        ]
+        for raw in malformedPayloads {
+            XCTAssertThrowsError(
+                try decoder.decode(ServerSyncMessage.self, from: Data(raw.utf8)),
+                "Expected decode failure for malformed frame: \(raw)"
+            )
+        }
+
+        // Direct LiveFeedState ingress: blank/whitespace epoch MUST NOT transition epoch,
+        // confirm session state, or drive recovery count.
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-1", initialLastSeenSeq: 100)
+        for _ in 0..<5 {
+            let res = feed.applySyncSnapshot(
+                endpoint: endpoint,
+                epoch: 1,
+                isDemoMode: false,
+                snapshot: SyncSnapshot(
+                    epoch: "   ",
+                    snapshotSeq: 40,
+                    oldestRetainedSeq: 0,
+                    reason: .initial,
+                    pending: []
+                ),
+                now: now
+            )
+            XCTAssertEqual(
+                res,
+                .resyncRequired(
+                    reason: .malformedFrame(frameType: "snapshot", detail: "blank_epoch"),
+                    forceSnapshot: true
+                )
+            )
+            XCTAssertEqual(feed.syncEpoch, "ep-1")
+            XCTAssertEqual(feed.lastSeenSeq, 100)
+            XCTAssertTrue(feed.needsColdStartSnapshot)
+        }
+
+        // Blank epoch interleaved after 2 valid regressed snapshots MUST NOT trigger recovery,
+        // while the 3rd valid regressed snapshot still recovers cleanly.
+        for _ in 0..<2 {
+            let res = feed.applySyncSnapshot(
+                endpoint: endpoint,
+                epoch: 1,
+                isDemoMode: false,
+                snapshot: SyncSnapshot(epoch: "ep-1", snapshotSeq: 40, oldestRetainedSeq: 1, reason: .initial, pending: []),
+                now: now
+            )
+            XCTAssertEqual(
+                res,
+                .resyncRequired(reason: .snapshotRegression(epoch: "ep-1", currentSeq: 100, snapshotSeq: 40), forceSnapshot: true)
+            )
+        }
+        let blankRes = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(epoch: "   ", snapshotSeq: 40, oldestRetainedSeq: 1, reason: .initial, pending: []),
+            now: now
+        )
+        XCTAssertEqual(
+            blankRes,
+            .resyncRequired(reason: .malformedFrame(frameType: "snapshot", detail: "blank_epoch"), forceSnapshot: true)
+        )
+        XCTAssertEqual(feed.lastSeenSeq, 100)
+
+        let recovered = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-1",
+                snapshotSeq: 40,
+                oldestRetainedSeq: 1,
+                reason: .initial,
+                pending: [makeEvent(id: "evt-40", cursor: 40, status: .pending)]
+            ),
+            now: now
+        )
+        XCTAssertEqual(recovered, .snapshotApplied(epoch: "ep-1", snapshotSeq: 40))
+        XCTAssertEqual(feed.lastSeenSeq, 40)
+    }
+
+    /// #468 R2 Finding 1 (B11 F1 + B4 residual lock): Partial recovery count (2) in ep-1
+    /// followed by an epoch switch to ep-2 clears unconfirmed state & counter permanently;
+    /// neither ep-2 nor a subsequent WS rollback to ep-1 can re-enter the cold-start branch.
+    func testColdStartPartialRecoveryCountClearedOnEpochSwitchAndRetiredEpochRollback() {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-1", initialLastSeenSeq: 100)
+
+        for _ in 0..<2 {
+            let res = feed.applySyncSnapshot(
+                endpoint: endpoint,
+                epoch: 1,
+                isDemoMode: false,
+                snapshot: SyncSnapshot(epoch: "ep-1", snapshotSeq: 40, oldestRetainedSeq: 1, reason: .initial, pending: []),
+                now: now
+            )
+            XCTAssertEqual(
+                res,
+                .resyncRequired(reason: .snapshotRegression(epoch: "ep-1", currentSeq: 100, snapshotSeq: 40), forceSnapshot: true)
+            )
+        }
+
+        // Epoch switch to ep-2 applies immediately and confirms the session cursor.
+        let switched = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(epoch: "ep-2", snapshotSeq: 5, oldestRetainedSeq: 1, reason: .epochMismatch, pending: []),
+            now: now
+        )
+        XCTAssertEqual(switched, .snapshotApplied(epoch: "ep-2", snapshotSeq: 5))
+        XCTAssertEqual(feed.syncEpoch, "ep-2")
+        XCTAssertEqual(feed.lastSeenSeq, 5)
+        XCTAssertFalse(feed.needsColdStartSnapshot)
+
+        // Regressions in ep-2 are rejected indefinitely (no carry-over from partial ep-1 count).
+        for _ in 0..<5 {
+            let reg = feed.applySyncSnapshot(
+                endpoint: endpoint,
+                epoch: 1,
+                isDemoMode: false,
+                snapshot: SyncSnapshot(epoch: "ep-2", snapshotSeq: 2, oldestRetainedSeq: 1, reason: .requested, pending: []),
+                now: now
+            )
+            XCTAssertEqual(
+                reg,
+                .resyncRequired(reason: .snapshotRegression(epoch: "ep-2", currentSeq: 5, snapshotSeq: 2), forceSnapshot: true)
+            )
+            XCTAssertEqual(feed.lastSeenSeq, 5)
+        }
+
+        // Even if server rolls back to ep-1 via WS Snapshot, regressions in ep-1 remain rejected indefinitely.
+        let rolledBack = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(epoch: "ep-1", snapshotSeq: 10, oldestRetainedSeq: 1, reason: .epochMismatch, pending: []),
+            now: now
+        )
+        XCTAssertEqual(rolledBack, .snapshotApplied(epoch: "ep-1", snapshotSeq: 10))
+        for _ in 0..<5 {
+            let reg = feed.applySyncSnapshot(
+                endpoint: endpoint,
+                epoch: 1,
+                isDemoMode: false,
+                snapshot: SyncSnapshot(epoch: "ep-1", snapshotSeq: 4, oldestRetainedSeq: 1, reason: .requested, pending: []),
+                now: now
+            )
+            XCTAssertEqual(
+                reg,
+                .resyncRequired(reason: .snapshotRegression(epoch: "ep-1", currentSeq: 10, snapshotSeq: 4), forceSnapshot: true)
+            )
+            XCTAssertEqual(feed.lastSeenSeq, 10)
+        }
+    }
+
+    /// #468 R2 Finding 2 (B5 F1): Verify exact new-low re-seed semantics:
+    /// (a) 40 -> 40 -> 30 re-seeds count = 1 on 30 without recovering;
+    /// (b) 40 -> 30 -> 40 -> 50 recovers on the exact 4th sample (50);
+    /// (c) stale REST snapshots interleaved between WS regressions do not disturb WS count.
+    func testColdStartOscillationReseedAndInterleavedStaleRestSequenceSemantics() {
+        // (a) 40 -> 40 -> 30 must NOT recover on 30.
+        do {
+            let feed = LiveFeedState()
+            feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-1", initialLastSeenSeq: 100)
+            for seq: UInt64 in [40, 40, 30] {
+                let res = feed.applySyncSnapshot(
+                    endpoint: endpoint,
+                    epoch: 1,
+                    isDemoMode: false,
+                    snapshot: SyncSnapshot(epoch: "ep-1", snapshotSeq: seq, oldestRetainedSeq: 1, reason: .initial, pending: []),
+                    now: now
+                )
+                XCTAssertEqual(
+                    res,
+                    .resyncRequired(reason: .snapshotRegression(epoch: "ep-1", currentSeq: 100, snapshotSeq: seq), forceSnapshot: true)
+                )
+                XCTAssertEqual(feed.lastSeenSeq, 100)
+            }
+        }
+
+        // (b) 40 -> 30 -> 40 -> 50: recovers on exact 4th sample (50).
+        do {
+            let feed = LiveFeedState()
+            feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-1", initialLastSeenSeq: 100)
+            for seq: UInt64 in [40, 30, 40] {
+                let res = feed.applySyncSnapshot(
+                    endpoint: endpoint,
+                    epoch: 1,
+                    isDemoMode: false,
+                    snapshot: SyncSnapshot(epoch: "ep-1", snapshotSeq: seq, oldestRetainedSeq: 1, reason: .initial, pending: []),
+                    now: now
+                )
+                XCTAssertEqual(
+                    res,
+                    .resyncRequired(reason: .snapshotRegression(epoch: "ep-1", currentSeq: 100, snapshotSeq: seq), forceSnapshot: true)
+                )
+                XCTAssertEqual(feed.lastSeenSeq, 100)
+            }
+            let recovered = feed.applySyncSnapshot(
+                endpoint: endpoint,
+                epoch: 1,
+                isDemoMode: false,
+                snapshot: SyncSnapshot(
+                    epoch: "ep-1",
+                    snapshotSeq: 50,
+                    oldestRetainedSeq: 1,
+                    reason: .initial,
+                    pending: [makeEvent(id: "evt-50", cursor: 50, status: .pending)]
+                ),
+                now: now
+            )
+            XCTAssertEqual(recovered, .snapshotApplied(epoch: "ep-1", snapshotSeq: 50))
+            XCTAssertEqual(feed.lastSeenSeq, 50)
+            XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-50"])
+        }
+
+        // (c) Stale REST interleaved between WS regressions does not disturb WS count.
+        do {
+            let feed = LiveFeedState()
+            feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-1", initialLastSeenSeq: 100)
+            XCTAssertEqual(
+                feed.applySyncSnapshot(
+                    endpoint: endpoint,
+                    epoch: 1,
+                    isDemoMode: false,
+                    snapshot: SyncSnapshot(epoch: "ep-1", snapshotSeq: 40, oldestRetainedSeq: 1, reason: .initial, pending: []),
+                    now: now
+                ),
+                .resyncRequired(reason: .snapshotRegression(epoch: "ep-1", currentSeq: 100, snapshotSeq: 40), forceSnapshot: true)
+            )
+            XCTAssertEqual(
+                feed.applyRestSnapshot(endpoint: endpoint, epoch: 1, isDemoMode: false, syncEpoch: "ep-1", syncSeq: 40, snapshot: [], now: now),
+                .staleIgnored(currentEpoch: "ep-1", currentSeq: 100, receivedSeq: 40)
+            )
+            XCTAssertEqual(
+                feed.applySyncSnapshot(
+                    endpoint: endpoint,
+                    epoch: 1,
+                    isDemoMode: false,
+                    snapshot: SyncSnapshot(epoch: "ep-1", snapshotSeq: 40, oldestRetainedSeq: 1, reason: .initial, pending: []),
+                    now: now
+                ),
+                .resyncRequired(reason: .snapshotRegression(epoch: "ep-1", currentSeq: 100, snapshotSeq: 40), forceSnapshot: true)
+            )
+            XCTAssertEqual(
+                feed.applyRestSnapshot(endpoint: endpoint, epoch: 1, isDemoMode: false, syncEpoch: "ep-1", syncSeq: 30, snapshot: [], now: now),
+                .staleIgnored(currentEpoch: "ep-1", currentSeq: 100, receivedSeq: 30)
+            )
+            let recovered = feed.applySyncSnapshot(
+                endpoint: endpoint,
+                epoch: 1,
+                isDemoMode: false,
+                snapshot: SyncSnapshot(
+                    epoch: "ep-1",
+                    snapshotSeq: 40,
+                    oldestRetainedSeq: 1,
+                    reason: .initial,
+                    pending: [makeEvent(id: "evt-40", cursor: 40, status: .pending)]
+                ),
+                now: now
+            )
+            XCTAssertEqual(recovered, .snapshotApplied(epoch: "ep-1", snapshotSeq: 40))
+            XCTAssertEqual(feed.lastSeenSeq, 40)
+        }
+    }
+
+    /// #468 R2 Finding 3 (B5 F2): Coordinator-level recovery test matching Android's
+    /// `coldStartCorruptedPersistedCursorCoordinatorRecoversBeforeCircuitBreaker`.
+    func testColdStartCorruptedPersistedCursorCoordinatorRecoversBeforeCircuitBreaker() throws {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-1", initialLastSeenSeq: 100)
+        XCTAssertTrue(feed.needsColdStartSnapshot)
+
+        let transport = SyncRecordingTransport()
+        var scheduledDelays: [TimeInterval] = []
+        var scheduledWorks: [() -> Void] = []
+        var exhaustedCount = 0
+
+        var socketRef: EventFeedSocket?
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: endpoint,
+            useSyncProtocol: true,
+            initialForceSnapshot: feed.needsColdStartSnapshot && feed.currentEvents.isEmpty,
+            helloProvider: { feed.syncCursorSnapshot.helloMessage },
+            pingInterval: 0,
+            onEvent: { _ in },
+            onSyncMessage: { message, generation in
+                let outcome = feed.applySyncMessage(
+                    endpoint: self.endpoint,
+                    epoch: 1,
+                    isDemoMode: false,
+                    message: message,
+                    now: self.now
+                )
+                switch outcome {
+                case .snapshotApplied:
+                    socketRef?.confirmSnapshotReceived()
+                case .resyncRequired(_, let forceSnapshot):
+                    socketRef?.requestSyncResync(forceSnapshot: forceSnapshot)
+                default:
+                    break
+                }
+            },
+            onResyncRequested: { _ in },
+            maxSyncResyncAttempts: 5,
+            lowFrequencyRetryInterval: 45.0,
+            onReconnectExhausted: { exhaustedCount += 1 },
+            scheduleWork: { delay, work in
+                scheduledDelays.append(delay)
+                scheduledWorks.append(work)
+                return DispatchWorkItem {}
+            }
+        )
+        socketRef = socket
+
+        let snapshotJson = #"{"type":"snapshot","epoch":"ep-1","snapshot_seq":12,"oldest_retained_seq":1,"reason":"initial","pending":[\#(makeEventJSON(id: "evt-12", seq: 12, status: "pending"))]}"#
+
+        socket.connect()
+        // Attempts 0 and 1: forced Hello(nil, 0) -> Snapshot(ep-1, 12) -> resync with 1.0s, 2.0s backoff.
+        for i in 0..<2 {
+            let opened = transport.opened[i]
+            opened.listener.onOpen(nil)
+            let helloObj = try XCTUnwrap(
+                try JSONSerialization.jsonObject(with: Data(opened.handle.sentStrings[0].utf8)) as? [String: Any]
+            )
+            XCTAssertTrue(helloObj["epoch"] is NSNull)
+            XCTAssertEqual(helloObj["last_seen_seq"] as? UInt64, 0)
+            opened.listener.onMessage(snapshotJson)
+            XCTAssertEqual(socket.syncResyncAttempts, i + 1)
+            XCTAssertEqual(scheduledWorks.count, 1)
+            scheduledWorks.removeFirst()()
+        }
+
+        // Attempt 2 (3rd consecutive consistent snapshot): recovers, re-anchors to 12, resets backoff.
+        let opened3 = transport.opened[2]
+        opened3.listener.onOpen(nil)
+        let hello3 = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(opened3.handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertTrue(hello3["epoch"] is NSNull)
+        XCTAssertEqual(hello3["last_seen_seq"] as? UInt64, 0)
+        opened3.listener.onMessage(snapshotJson)
+
+        XCTAssertEqual(exhaustedCount, 0)
+        XCTAssertEqual(socket.syncResyncAttempts, 0)
+        XCTAssertEqual(scheduledDelays, [1.0, 2.0])
+        XCTAssertEqual(feed.syncCursorSnapshot, SyncCursorSnapshot(epoch: "ep-1", lastSeenSeq: 12))
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-12"])
+        XCTAssertFalse(feed.needsColdStartSnapshot)
+
+        // Subsequent warm reconnect sends normal delta Hello("ep-1", 12).
+        opened3.listener.onClosed(1001, "idle")
+        XCTAssertEqual(scheduledWorks.count, 1)
+        scheduledWorks.removeFirst()()
+        let opened4 = transport.opened[3]
+        opened4.listener.onOpen(nil)
+        let warmHello = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(opened4.handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(warmHello["epoch"] as? String, "ep-1")
+        XCTAssertEqual(warmHello["last_seen_seq"] as? UInt64, 12)
+
+        socket.disconnect()
+    }
+
+    /// #468 R2 Finding 3 (B5 F2): ReplayComplete boundary tests:
+    /// - `latestSeq < lastSeenSeq` keeps cursor unconfirmed (cold-start recovery remains available).
+    /// - `latestSeq == lastSeenSeq` confirms session cursor (locks live-session anti-rollback).
+    func testReplayCompleteBoundaryLatestSeqLessThanVsEqualLastSeenSeq() {
+        // Case 1: latestSeq < lastSeenSeq -> cursor stays unconfirmed.
+        do {
+            let feed = LiveFeedState()
+            feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-1", initialLastSeenSeq: 100)
+            let rc = feed.applySyncReplayComplete(
+                endpoint: endpoint,
+                epoch: 1,
+                isDemoMode: false,
+                syncEpoch: "ep-1",
+                latestSeq: 42
+            )
+            XCTAssertEqual(rc, .replayComplete(epoch: "ep-1", latestSeq: 42))
+            XCTAssertFalse(feed.needsColdStartSnapshot)
+            XCTAssertEqual(feed.lastSeenSeq, 100)
+
+            for _ in 0..<2 {
+                XCTAssertEqual(
+                    feed.applySyncSnapshot(
+                        endpoint: endpoint,
+                        epoch: 1,
+                        isDemoMode: false,
+                        snapshot: SyncSnapshot(epoch: "ep-1", snapshotSeq: 42, oldestRetainedSeq: 1, reason: .requested, pending: []),
+                        now: now
+                    ),
+                    .resyncRequired(reason: .snapshotRegression(epoch: "ep-1", currentSeq: 100, snapshotSeq: 42), forceSnapshot: true)
+                )
+            }
+            let recovered = feed.applySyncSnapshot(
+                endpoint: endpoint,
+                epoch: 1,
+                isDemoMode: false,
+                snapshot: SyncSnapshot(
+                    epoch: "ep-1",
+                    snapshotSeq: 42,
+                    oldestRetainedSeq: 1,
+                    reason: .requested,
+                    pending: [makeEvent(id: "evt-42", cursor: 42, status: .pending)]
+                ),
+                now: now
+            )
+            XCTAssertEqual(recovered, .snapshotApplied(epoch: "ep-1", snapshotSeq: 42))
+            XCTAssertEqual(feed.lastSeenSeq, 42)
+        }
+
+        // Case 2: latestSeq == lastSeenSeq -> cursor is confirmed; regressions rejected indefinitely.
+        do {
+            let feed = LiveFeedState()
+            feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-1", initialLastSeenSeq: 100)
+            let rc = feed.applySyncReplayComplete(
+                endpoint: endpoint,
+                epoch: 1,
+                isDemoMode: false,
+                syncEpoch: "ep-1",
+                latestSeq: 100
+            )
+            XCTAssertEqual(rc, .replayComplete(epoch: "ep-1", latestSeq: 100))
+            XCTAssertFalse(feed.needsColdStartSnapshot)
+            XCTAssertEqual(feed.lastSeenSeq, 100)
+
+            for _ in 0..<5 {
+                XCTAssertEqual(
+                    feed.applySyncSnapshot(
+                        endpoint: endpoint,
+                        epoch: 1,
+                        isDemoMode: false,
+                        snapshot: SyncSnapshot(epoch: "ep-1", snapshotSeq: 42, oldestRetainedSeq: 1, reason: .requested, pending: []),
+                        now: now
+                    ),
+                    .resyncRequired(reason: .snapshotRegression(epoch: "ep-1", currentSeq: 100, snapshotSeq: 42), forceSnapshot: true)
+                )
+                XCTAssertEqual(feed.lastSeenSeq, 100)
+            }
+        }
     }
 }

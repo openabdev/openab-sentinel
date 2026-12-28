@@ -393,7 +393,6 @@ class LiveFeedState {
             onCursorRegressed = onCursorRegressed
         )
         _needsColdStartSnapshot = false
-        markSessionCursorConfirmed()
         return SyncTransitionOutcome.Applied(
             persistCursor = null,
             ackSeq = null,
@@ -417,7 +416,13 @@ class LiveFeedState {
                 reason = "Sync snapshot missing epoch; forcing resync"
             )
         }
-        val normalizedSnapshotSeq = snapshotSeqRaw.coerceAtLeast(0L)
+        if (snapshotSeqRaw < 0L) {
+            return SyncTransitionOutcome.RequestResync(
+                forceSnapshot = true,
+                reason = "Sync snapshot has negative snapshot_seq=$snapshotSeqRaw; forcing resync"
+            )
+        }
+        val normalizedSnapshotSeq = snapshotSeqRaw
         // B11-F4 + B4 twin parity (#453): reject delayed REST snapshots from already-retired epochs
         // OR carrying an epoch transition raced against a newer committed epoch (e.g. A -> C via WS
         // while delayed REST carrying unseen epoch B arrives), while keeping authoritative WS
@@ -451,7 +456,7 @@ class LiveFeedState {
                 if (hasUnconfirmedPersistedCursor) {
                     val prevObserved = lastColdStartRegressionSeq
                     if (prevObserved != null && normalizedSnapshotSeq < prevObserved) {
-                        // Server itself regressed/oscillated between retries: reset count.
+                        // Server itself regressed/oscillated between retries: re-seed count = 1 from this new low.
                         coldStartRegressionCount = 1
                     } else {
                         coldStartRegressionCount += 1
@@ -531,8 +536,14 @@ class LiveFeedState {
         message: ServerSyncMessage.Event,
         nowEpochMs: Long
     ): SyncTransitionOutcome {
+        if (message.seq < 0L) {
+            return SyncTransitionOutcome.RequestResync(
+                forceSnapshot = true,
+                reason = "Sync event has negative seq=${message.seq}; forcing resync"
+            )
+        }
         val expectedEpoch = syncEpoch
-        if (expectedEpoch == null || message.epoch != expectedEpoch) {
+        if (expectedEpoch == null || message.epoch.trim() != expectedEpoch) {
             return SyncTransitionOutcome.RequestResync(
                 forceSnapshot = true,
                 reason = "Sync epoch mismatch (expected=${expectedEpoch ?: "none"}, got=${message.epoch}); forcing resync"
@@ -611,13 +622,19 @@ class LiveFeedState {
             forceSnapshot = true,
             reason = "ReplayComplete received before epoch established (got=${message.epoch}); forcing resync"
         )
-        if (message.epoch != expectedEpoch) {
+        if (message.latestSeq < 0L) {
+            return SyncTransitionOutcome.RequestResync(
+                forceSnapshot = true,
+                reason = "ReplayComplete has negative latest_seq=${message.latestSeq}; forcing resync"
+            )
+        }
+        if (message.epoch.trim() != expectedEpoch) {
             return SyncTransitionOutcome.RequestResync(
                 forceSnapshot = true,
                 reason = "ReplayComplete epoch mismatch (expected=$expectedEpoch, got=${message.epoch}); forcing resync"
             )
         }
-        val latestSeq = message.latestSeq.coerceAtLeast(0L)
+        val latestSeq = message.latestSeq
         // B11-3: Never silently fast-forward lastSeenSeq across missed events; force resync on gap.
         if (latestSeq > lastSeenSeq) {
             return SyncTransitionOutcome.RequestResync(

@@ -231,7 +231,12 @@ final class LiveFeedState {
                 forceSnapshot: true
             )
         }
-        let normalizedEpoch = Self.normalizeInstanceId(snapshot.epoch) ?? snapshot.epoch
+        guard let normalizedEpoch = Self.normalizeInstanceId(snapshot.epoch) else {
+            return .resyncRequired(
+                reason: .malformedFrame(frameType: "snapshot", detail: "blank_epoch"),
+                forceSnapshot: true
+            )
+        }
         // Reject same-epoch rollback (B5-F2): never rewind lastSeenSeq or overwrite newer state.
         // Exception (#466): if the cursor came only from local disk on cold start (never confirmed
         // by any server message in this session) and the server delivers
@@ -243,7 +248,7 @@ final class LiveFeedState {
             var recoveredFromCorruptPersistedCursor = false
             if hasUnconfirmedPersistedCursor {
                 if let prevObserved = lastColdStartRegressionSeq, snapshot.snapshotSeq < prevObserved {
-                    // Server itself regressed/oscillated between retries: reset count.
+                    // Server itself regressed/oscillated between retries: re-seed count = 1 from this new low.
                     coldStartRegressionCount = 1
                 } else {
                     coldStartRegressionCount += 1
@@ -347,7 +352,12 @@ final class LiveFeedState {
                 forceSnapshot: true
             )
         }
-        let receivedEpoch = Self.normalizeInstanceId(envelope.epoch) ?? envelope.epoch
+        guard let receivedEpoch = Self.normalizeInstanceId(envelope.epoch) else {
+            return .resyncRequired(
+                reason: .malformedFrame(frameType: "event", detail: "blank_epoch"),
+                forceSnapshot: true
+            )
+        }
         // Only Snapshot may establish syncEpoch (B10-F3).
         guard let expectedEpoch = syncEpoch else {
             return .resyncRequired(
@@ -441,7 +451,12 @@ final class LiveFeedState {
         guard !isDemoMode, epoch == activeEpoch, activeEndpoint == endpoint else {
             return .ignoredInactive
         }
-        let receivedEpoch = Self.normalizeInstanceId(receivedEpochRaw) ?? receivedEpochRaw
+        guard let receivedEpoch = Self.normalizeInstanceId(receivedEpochRaw) else {
+            return .resyncRequired(
+                reason: .malformedFrame(frameType: "replay_complete", detail: "blank_epoch"),
+                forceSnapshot: true
+            )
+        }
         // Only Snapshot may establish syncEpoch (B10-F3).
         guard let expectedEpoch = syncEpoch else {
             return .resyncRequired(
@@ -740,7 +755,6 @@ final class LiveFeedState {
         )
         if accepted {
             needsColdStartSnapshot = false
-            markSessionCursorConfirmed()
             return .applied(syncEpoch: nil, lastSeenSeq: nil)
         }
         return .ignoredInactive
