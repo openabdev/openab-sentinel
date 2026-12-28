@@ -4110,4 +4110,143 @@ final class SyncProtocolTests: XCTestCase {
             }
         }
     }
+
+    /// #468 R3 Finding B11 R2-F1: In sync mode (`useSyncProtocol == true`), malformed sync frames
+    /// rejected at decode (both negative `seq` and blank/whitespace `epoch`) MUST retire the active
+    /// socket and schedule a generation-safe forced-snapshot sync resync (never calling legacy
+    /// `onResyncRequested`), while leaving `LiveFeedState` state, `lastSeenSeq`, and cold-start
+    /// recovery count completely unchanged and unconfirmed.
+    func testMalformedSyncFramesTriggerGenerationSafeResyncWithoutMutatingState() throws {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-1", initialLastSeenSeq: 100)
+        XCTAssertTrue(feed.needsColdStartSnapshot)
+
+        let transport = SyncRecordingTransport()
+        var scheduledWorks: [() -> Void] = []
+        var warnings: [String] = []
+        var legacyResyncCount = 0
+        var syncMessageCount = 0
+
+        var socketRef: EventFeedSocket?
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: endpoint,
+            useSyncProtocol: true,
+            initialForceSnapshot: feed.needsColdStartSnapshot && feed.currentEvents.isEmpty,
+            helloProvider: { feed.syncCursorSnapshot.helloMessage },
+            pingInterval: 0,
+            onEvent: { _ in },
+            onSyncMessage: { message, _ in
+                syncMessageCount += 1
+                let outcome = feed.applySyncMessage(
+                    endpoint: self.endpoint,
+                    epoch: 1,
+                    isDemoMode: false,
+                    message: message,
+                    now: self.now
+                )
+                switch outcome {
+                case .snapshotApplied:
+                    socketRef?.confirmSnapshotReceived()
+                case .resyncRequired(_, let forceSnapshot):
+                    socketRef?.requestSyncResync(forceSnapshot: forceSnapshot)
+                default:
+                    break
+                }
+            },
+            onResyncRequested: { _ in legacyResyncCount += 1 },
+            onProtocolWarning: { warnings.append($0) },
+            maxSyncResyncAttempts: 10,
+            lowFrequencyRetryInterval: 45.0,
+            scheduleWork: { _, work in
+                scheduledWorks.append(work)
+                return DispatchWorkItem {}
+            }
+        )
+        socketRef = socket
+
+        let validRegressedSnap = #"{"type":"snapshot","epoch":"ep-1","snapshot_seq":40,"oldest_retained_seq":1,"reason":"initial","pending":[\#(makeEventJSON(id: "evt-40", seq: 40, status: "pending"))]}"#
+        let negativeSeqSnap = #"{"type":"snapshot","epoch":"ep-1","snapshot_seq":-1,"oldest_retained_seq":0,"reason":"initial","pending":[]}"#
+        let blankEpochSnap = #"{"type":"snapshot","epoch":"   ","snapshot_seq":40,"oldest_retained_seq":1,"reason":"initial","pending":[]}"#
+
+        // Seed 2 valid regressed WS snapshots so coldStartRegressionCount == 2 (still unconfirmed).
+        socket.connect()
+        for i in 0..<2 {
+            let opened = transport.opened[i]
+            opened.listener.onOpen(nil)
+            opened.listener.onMessage(validRegressedSnap)
+            XCTAssertEqual(socket.syncResyncAttempts, i + 1)
+            XCTAssertEqual(scheduledWorks.count, 1)
+            scheduledWorks.removeFirst()()
+        }
+        XCTAssertEqual(syncMessageCount, 2)
+        XCTAssertEqual(feed.lastSeenSeq, 100)
+        XCTAssertTrue(feed.needsColdStartSnapshot)
+
+        // 1. Deliver malformed negative-seq frame on socket[2]: must retire socket[2], schedule
+        //    forced-snapshot resync, never invoke onSyncMessage or legacy onResyncRequested, and
+        //    preserve LiveFeedState cursor/state/count unchanged.
+        let openedNeg = transport.opened[2]
+        openedNeg.listener.onOpen(nil)
+        openedNeg.listener.onMessage(negativeSeqSnap)
+        XCTAssertEqual(warnings.count, 1)
+        XCTAssertEqual(syncMessageCount, 2, "Malformed frame must not reach onSyncMessage")
+        XCTAssertEqual(legacyResyncCount, 0, "Sync mode must not invoke legacy onResyncRequested")
+        XCTAssertTrue(openedNeg.handle.cancelled, "Active socket must be retired on malformed sync frame")
+        XCTAssertEqual(socket.syncResyncAttempts, 3)
+        XCTAssertEqual(scheduledWorks.count, 1)
+        XCTAssertEqual(feed.syncEpoch, "ep-1")
+        XCTAssertEqual(feed.lastSeenSeq, 100)
+        XCTAssertTrue(feed.needsColdStartSnapshot)
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+
+        // Advance reconnect -> opens socket[3] which MUST send forced Hello(nil, 0).
+        scheduledWorks.removeFirst()()
+        let openedBlank = transport.opened[3]
+        openedBlank.listener.onOpen(nil)
+        let helloAfterNeg = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(openedBlank.handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertTrue(helloAfterNeg["epoch"] is NSNull)
+        XCTAssertEqual(helloAfterNeg["last_seen_seq"] as? UInt64, 0)
+
+        // Generation safety: a stale malformed callback arriving on retired socket[2] must be ignored.
+        openedNeg.listener.onMessage(negativeSeqSnap)
+        XCTAssertFalse(openedBlank.handle.cancelled, "Stale generation malformed frame must not retire newer socket")
+        XCTAssertEqual(socket.syncResyncAttempts, 3)
+        XCTAssertTrue(scheduledWorks.isEmpty)
+
+        // 2. Deliver malformed blank-epoch frame on socket[3]: same fail-closed resync guarantees.
+        openedBlank.listener.onMessage(blankEpochSnap)
+        XCTAssertEqual(warnings.count, 2)
+        XCTAssertEqual(syncMessageCount, 2)
+        XCTAssertEqual(legacyResyncCount, 0)
+        XCTAssertTrue(openedBlank.handle.cancelled)
+        XCTAssertEqual(socket.syncResyncAttempts, 4)
+        XCTAssertEqual(scheduledWorks.count, 1)
+        XCTAssertEqual(feed.syncEpoch, "ep-1")
+        XCTAssertEqual(feed.lastSeenSeq, 100)
+        XCTAssertTrue(feed.needsColdStartSnapshot)
+
+        // Advance reconnect -> opens socket[4] sending forced Hello(nil, 0).
+        scheduledWorks.removeFirst()()
+        let openedFinal = transport.opened[4]
+        openedFinal.listener.onOpen(nil)
+        let helloAfterBlank = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(openedFinal.handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertTrue(helloAfterBlank["epoch"] is NSNull)
+        XCTAssertEqual(helloAfterBlank["last_seen_seq"] as? UInt64, 0)
+
+        // 3. Delivering the 3rd valid regressed snapshot now recovers immediately, proving the
+        //    2 malformed frames neither incremented nor reset the cold-start recovery count.
+        openedFinal.listener.onMessage(validRegressedSnap)
+        XCTAssertEqual(syncMessageCount, 3)
+        XCTAssertEqual(feed.lastSeenSeq, 40)
+        XCTAssertEqual(feed.currentEvents.map(\.id), ["evt-40"])
+        XCTAssertFalse(feed.needsColdStartSnapshot)
+        XCTAssertEqual(socket.syncResyncAttempts, 0)
+
+        socket.disconnect()
+    }
 }

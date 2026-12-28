@@ -918,7 +918,7 @@ final class EventFeedSocket {
             do {
                 syncMessage = try decoder.decode(ServerSyncMessage.self, from: data)
             } catch {
-                handleMalformedMessage(error.localizedDescription, generation: generation)
+                handleMalformedMessage(error.localizedDescription, generation: generation, triggerSyncResync: true)
                 return
             }
             lock.lock()
@@ -1008,19 +1008,39 @@ final class EventFeedSocket {
         }
     }
 
-    private func handleMalformedMessage(_ description: String, generation: UInt64) {
+    private func handleMalformedMessage(
+        _ description: String,
+        generation: UInt64,
+        triggerSyncResync: Bool = false
+    ) {
+        let cursor: Int64
+        var syncResyncResult: (previous: EventFeedWebSocketHandle?, attempt: Int, exhausted: Bool)? = nil
         lock.lock()
         guard !stopped, socketGeneration == generation else {
             lock.unlock()
             return
         }
-        let cursor = _lastCursor
+        cursor = _lastCursor
+        if useSyncProtocol && triggerSyncResync {
+            // B11 R2-F1 (#468): In sync mode, malformed sync frames rejected at decode MUST
+            // trigger a generation-safe forced-snapshot sync resync atomically under lock so
+            // cold-start recovery cannot stall on an open socket, without invoking legacy REST
+            // `onResyncRequested`.
+            syncResyncResult = scheduleSyncResyncLocked(forceSnapshot: true)
+        }
         lock.unlock()
 
         let warning = "Malformed WS frame: \(description)"
         Self.logger.warning("\(warning, privacy: .public)")
         onProtocolWarning(warning)
-        if !useSyncProtocol {
+        if let result = syncResyncResult {
+            result.previous?.cancel(with: .policyViolation, reason: nil)
+            onStateChange(false)
+            if result.exhausted {
+                Self.logger.warning("Sync resync circuit breaker tripped after \(result.attempt + 1) consecutive resyncs")
+                onReconnectExhausted()
+            }
+        } else if !useSyncProtocol {
             onResyncRequested(cursor)
         }
     }
