@@ -492,11 +492,11 @@ async fn mock_apns_200_jwt_headers_and_wakeup_only_payload() {
     );
     assert_eq!(
         req.headers.get("apns-push-type").unwrap().to_str().unwrap(),
-        "background"
+        "alert"
     );
     assert_eq!(
         req.headers.get("apns-priority").unwrap().to_str().unwrap(),
-        "5"
+        "10"
     );
     assert_eq!(
         req.headers
@@ -523,13 +523,23 @@ async fn mock_apns_200_jwt_headers_and_wakeup_only_payload() {
         .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig)
         .expect("JWT signature valid");
 
-    // Verify strictly wakeup-only payload with event_id and zero sensitive fields
+    // Verify alert payload with static generic copy, event_id, and zero sensitive fields
     let payload: Value = serde_json::from_slice(&req.body).unwrap();
     assert_eq!(
         payload,
-        json!({ "aps": { "content-available": 1 }, "event_id": "evt_123" })
+        json!({
+            "aps": {
+                "alert": {
+                    "title": "Sentinel",
+                    "body": "New approval request"
+                },
+                "sound": "default"
+            },
+            "event_id": "evt_123"
+        })
     );
     let raw_body = String::from_utf8(req.body.clone()).unwrap();
+    assert!(!raw_body.contains("content-available"));
     assert!(!raw_body.contains("secret"));
     assert!(!raw_body.contains("Merge"));
     assert!(!raw_body.contains("github"));

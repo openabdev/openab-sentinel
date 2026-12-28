@@ -18,7 +18,8 @@ pub mod webauthn;
 pub use apns::{
     truncate_collapse_id, validate_apns_environment, validate_apns_token, ApnsClient, ApnsConfig,
     ApnsDispatcher, ApnsEnvironment, ApnsJwtSigner, ApnsSendOutcome, ApnsWakeupPayload,
-    ApsWakeupBody, APNS_COLLAPSE_ID_MAX_BYTES, APNS_JWT_REFRESH_SECS, APNS_PRODUCTION_ENDPOINT,
+    ApsAlertBody, ApsWakeupBody, APNS_ALERT_BODY, APNS_ALERT_SOUND, APNS_ALERT_TITLE,
+    APNS_COLLAPSE_ID_MAX_BYTES, APNS_JWT_REFRESH_SECS, APNS_PRODUCTION_ENDPOINT,
     APNS_SANDBOX_ENDPOINT, APNS_TOKEN_MAX_LEN, APNS_TOKEN_MIN_LEN, DEFAULT_BASE_BACKOFF,
     DEFAULT_MAX_RETRIES, DEFAULT_REQUEST_TIMEOUT, MAX_APNS_RETRIES,
 };

@@ -1,9 +1,11 @@
 //! APNs wakeup-only push sender (HTTP/2 + ES256 JWT).
 //!
-//! Design (`openabdev/openab-sentinel#159`, `Refs #126`):
-//! - APNs is strictly a silent wake-up signal (`{"aps":{"content-available":1}}`).
-//!   No card content, request bodies, approval metadata, or secrets are ever placed
-//!   in push payloads.
+//! Design (`openabdev/openab-sentinel#159`, `Refs #126`, `#281`, `#462`):
+//! - APNs dispatches high-priority (`apns-push-type: alert`, `apns-priority: 10`)
+//!   wake-up alerts carrying only static generic copy (`aps.alert`, `aps.sound`) and
+//!   opaque routing metadata (`event_id`).
+//!   No card content, repo names, PR titles, action verbs, reasons, request bodies,
+//!   or secrets are ever placed in push payloads.
 //! - Credentials are injected via `ApnsConfig` (or loaded from environment/secret store
 //!   via `ApnsConfig::from_env`). Missing configuration degrades cleanly to disabled mode
 //!   without affecting the gate/approval path.
@@ -256,8 +258,18 @@ impl ApnsConfig {
     }
 }
 
-/// Wakeup-only silent push payload. Contains only `aps.content-available = 1` and
-/// non-sensitive routing metadata (`event_id`); zero sensitive approval details.
+/// Static generic APNs alert title. Never contains card content or secrets.
+pub const APNS_ALERT_TITLE: &str = "Sentinel";
+
+/// Static generic APNs alert body. Never contains card content or secrets.
+pub const APNS_ALERT_BODY: &str = "New approval request";
+
+/// Default APNs alert sound.
+pub const APNS_ALERT_SOUND: &str = "default";
+
+/// Alert-type APNs wakeup payload (`apns-push-type: alert`, `apns-priority: 10`).
+/// Contains only static generic copy (`aps.alert`, `aps.sound`) and non-sensitive
+/// routing metadata (`event_id`); zero sensitive approval details.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApnsWakeupPayload {
     pub aps: ApsWakeupBody,
@@ -266,16 +278,26 @@ pub struct ApnsWakeupPayload {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApsAlertBody {
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApsWakeupBody {
-    #[serde(rename = "content-available")]
-    pub content_available: u8,
+    pub alert: ApsAlertBody,
+    pub sound: String,
 }
 
 impl ApnsWakeupPayload {
     pub fn wakeup(event_id: impl Into<String>) -> Self {
         Self {
             aps: ApsWakeupBody {
-                content_available: 1,
+                alert: ApsAlertBody {
+                    title: APNS_ALERT_TITLE.to_string(),
+                    body: APNS_ALERT_BODY.to_string(),
+                },
+                sound: APNS_ALERT_SOUND.to_string(),
             },
             event_id: event_id.into(),
         }
@@ -284,12 +306,7 @@ impl ApnsWakeupPayload {
 
 impl Default for ApnsWakeupPayload {
     fn default() -> Self {
-        Self {
-            aps: ApsWakeupBody {
-                content_available: 1,
-            },
-            event_id: String::new(),
-        }
+        Self::wakeup(String::new())
     }
 }
 
@@ -504,7 +521,7 @@ impl ApnsClient {
         self.environment
     }
 
-    /// Sends a wakeup-only silent push for `event_id` to `device_token`.
+    /// Sends a high-priority static-copy alert push for `event_id` to `device_token`.
     ///
     /// Never logs `device_token` or provider private key material.
     pub async fn send_wakeup(&self, device_token: &str, event_id: &str) -> ApnsSendOutcome {
@@ -553,8 +570,8 @@ impl ApnsClient {
                 .post(&url)
                 .header("authorization", format!("bearer {jwt}"))
                 .header("apns-topic", &self.bundle_id)
-                .header("apns-push-type", "background")
-                .header("apns-priority", "5")
+                .header("apns-push-type", "alert")
+                .header("apns-priority", "10")
                 .header("apns-collapse-id", collapse_id)
                 .header("content-type", "application/json")
                 .body(body.clone())

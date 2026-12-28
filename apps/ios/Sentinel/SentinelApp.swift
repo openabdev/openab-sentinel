@@ -117,6 +117,15 @@ final class SentinelAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
         didReceiveRemoteNotification userInfo: [AnyHashable: Any],
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
+        // Alert-type pushes (`aps.alert` without `content-available: 1`) are already delivered
+        // via UNUserNotificationCenter (`willPresent` in foreground, system banner in background/lockscreen).
+        // Never re-schedule a duplicate local notification from this callback.
+        if let aps = userInfo["aps"] as? [AnyHashable: Any],
+           aps["alert"] != nil,
+           (aps["content-available"] as? Int) != 1 {
+            completionHandler(.noData)
+            return
+        }
         // Short-circuit redundant foreground silent wake-ups when the event is already in LiveFeedState.
         if isAppInForegroundProvider?() == true,
            let eventId = APNsForegroundPresentationPolicy.extractEventId(from: userInfo),
