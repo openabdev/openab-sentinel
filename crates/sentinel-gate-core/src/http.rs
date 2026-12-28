@@ -17,7 +17,9 @@ use tokio::time::Instant;
 use crate::auth::{require_trusted_peer, PeerIdentity};
 use crate::error::GateError;
 use crate::store::GateStore;
-use crate::sync::{ClientSyncMessage, ServerSyncMessage, SnapshotReason, SyncHandshake};
+use crate::sync::{
+    normalize_sync_identity, ClientSyncMessage, ServerSyncMessage, SnapshotReason, SyncHandshake,
+};
 use crate::types::{
     DisplayLocale, EventStatus, PairingCompleteRequest, PairingOptionsRequest,
     PairingOptionsResponse, PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest,
@@ -482,7 +484,12 @@ async fn list_events(
         now,
     )?;
     let locale = resolve_display_locale(&store, &device_id, query.locale.as_deref());
-    let (events, sync_meta) = store.list_events_with_sync_meta(query.since, query.status, now);
+    let (events, sync_meta) = store.list_events_with_sync_meta_for_identity(
+        &peer.tailnet_identity,
+        query.since,
+        query.status,
+        now,
+    );
     let events: Vec<_> = events
         .into_iter()
         .map(|ev| store.localize_event(ev, locale))
@@ -529,7 +536,10 @@ async fn get_event(
         now,
     )?;
     let locale = resolve_display_locale(&store, &device_id, query.locale.as_deref());
-    let event = store.localize_event(store.get_event(&event_id, now)?, locale);
+    let event = store.localize_event(
+        store.get_event_for_identity(&peer.tailnet_identity, &event_id, now)?,
+        locale,
+    );
     Ok((StatusCode::OK, Json(event)))
 }
 
@@ -559,12 +569,22 @@ async fn events_stream(
     )?;
     let since = query.since;
     let locale = resolve_display_locale(&store, &device_id, query.locale.as_deref());
+    let identity = normalize_sync_identity(&peer.tailnet_identity);
     let use_sync_protocol = matches!(query.protocol.as_deref(), Some("sync") | Some("v2"));
     Ok(ws.on_upgrade(move |socket| async move {
         if use_sync_protocol {
-            handle_ws_sync(socket, store, device_id, session_hash, locale).await;
+            handle_ws_sync(socket, store, identity, device_id, session_hash, locale).await;
         } else {
-            handle_ws(socket, store, device_id, session_hash, since, locale).await;
+            handle_ws(
+                socket,
+                store,
+                identity,
+                device_id,
+                session_hash,
+                since,
+                locale,
+            )
+            .await;
         }
     }))
 }
@@ -591,6 +611,7 @@ async fn send_sync_msg(
 async fn handle_ws_sync(
     mut socket: WebSocket,
     store: GateStore,
+    identity: String,
     device_id: String,
     session_hash: Option<String>,
     locale: DisplayLocale,
@@ -619,7 +640,12 @@ async fn handle_ws_sync(
                         last_seen_seq,
                     }) => break (epoch, last_seen_seq),
                     Ok(ClientSyncMessage::Ack { seq }) => {
-                        store.record_device_ack(&device_id, seq, OffsetDateTime::now_utc());
+                        store.record_device_ack_for_identity(
+                            &identity,
+                            &device_id,
+                            seq,
+                            OffsetDateTime::now_utc(),
+                        );
                     }
                     Err(_) => {
                         let _ = socket
@@ -644,10 +670,17 @@ async fn handle_ws_sync(
 
     // Record `last_seen_seq` for retention floor / observability only — never gates delivery.
     if last_seen_seq > 0 {
-        store.record_device_ack(&device_id, last_seen_seq, OffsetDateTime::now_utc());
+        store.record_device_ack_for_identity(
+            &identity,
+            &device_id,
+            last_seen_seq,
+            OffsetDateTime::now_utc(),
+        );
     }
 
-    let Ok(handshake) = store.sync_handshake(client_epoch.as_deref(), last_seen_seq) else {
+    let Ok(handshake) =
+        store.sync_handshake_for_identity(&identity, client_epoch.as_deref(), last_seen_seq)
+    else {
         let _ = socket
             .send(Message::Close(Some(CloseFrame {
                 code: close_code::ERROR,
@@ -755,7 +788,13 @@ async fn handle_ws_sync(
             }
             recv = rx.recv() => {
                 match recv {
-                    Ok(env) => {
+                    Ok(item) => {
+                        // Strict per-identity broadcast filter: never leak another tenant's
+                        // events or advance this connection's watermark / trigger false gaps.
+                        if item.identity != identity {
+                            continue;
+                        }
+                        let env = item.envelope;
                         if !store.is_device_active(&device_id) {
                             let _ = socket
                                 .send(Message::Close(Some(CloseFrame {
@@ -779,7 +818,7 @@ async fn handle_ws_sync(
                         if env.epoch != current_epoch {
                             if let Ok((snapshot, new_rx)) = store
                                 .sync_log()
-                                .snapshot_and_subscribe(SnapshotReason::EpochMismatch)
+                                .snapshot_and_subscribe_for_identity(&identity, SnapshotReason::EpochMismatch)
                             {
                                 current_epoch = snapshot.epoch.clone();
                                 watermark = snapshot.snapshot_seq;
@@ -815,7 +854,7 @@ async fn handle_ws_sync(
                             .await;
                             if let Ok((snapshot, new_rx)) = store
                                 .sync_log()
-                                .snapshot_and_subscribe(SnapshotReason::GapTooLarge)
+                                .snapshot_and_subscribe_for_identity(&identity, SnapshotReason::GapTooLarge)
                             {
                                 current_epoch = snapshot.epoch.clone();
                                 watermark = snapshot.snapshot_seq;
@@ -842,7 +881,7 @@ async fn handle_ws_sync(
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         if let Ok((snapshot, new_rx)) = store
                             .sync_log()
-                            .snapshot_and_subscribe(SnapshotReason::Lagged)
+                            .snapshot_and_subscribe_for_identity(&identity, SnapshotReason::Lagged)
                         {
                             current_epoch = snapshot.epoch.clone();
                             watermark = snapshot.snapshot_seq;
@@ -875,12 +914,12 @@ async fn handle_ws_sync(
                     Some(Ok(Message::Text(text))) => {
                         last_seen = Instant::now();
                         if let Ok(ClientSyncMessage::Ack { seq }) = serde_json::from_str::<ClientSyncMessage>(&text) {
-                            store.record_device_ack(&device_id, seq, OffsetDateTime::now_utc());
+                            store.record_device_ack_for_identity(&identity, &device_id, seq, OffsetDateTime::now_utc());
                         } else if let Ok(ClientSyncMessage::Hello { epoch, last_seen_seq }) = serde_json::from_str::<ClientSyncMessage>(&text) {
                             if last_seen_seq > 0 {
-                                store.record_device_ack(&device_id, last_seen_seq, OffsetDateTime::now_utc());
+                                store.record_device_ack_for_identity(&identity, &device_id, last_seen_seq, OffsetDateTime::now_utc());
                             }
-                            if let Ok(hs) = store.sync_handshake(epoch.as_deref(), last_seen_seq) {
+                            if let Ok(hs) = store.sync_handshake_for_identity(&identity, epoch.as_deref(), last_seen_seq) {
                                 match hs {
                                     SyncHandshake::Snapshot { snapshot, rx: new_rx } => {
                                         current_epoch = snapshot.epoch.clone();
@@ -924,6 +963,7 @@ async fn handle_ws_sync(
 async fn handle_ws(
     mut socket: WebSocket,
     store: GateStore,
+    identity: String,
     device_id: String,
     session_hash: Option<String>,
     since: Option<u64>,
@@ -946,7 +986,9 @@ async fn handle_ws(
 
     let after_seq = since.unwrap_or(0);
     let current_epoch = store.sync_epoch();
-    let Ok(handshake) = store.sync_handshake(Some(&current_epoch), after_seq) else {
+    let Ok(handshake) =
+        store.sync_handshake_for_identity(&identity, Some(&current_epoch), after_seq)
+    else {
         let _ = socket
             .send(Message::Close(Some(CloseFrame {
                 code: close_code::ERROR,
@@ -1039,7 +1081,11 @@ async fn handle_ws(
             }
             recv = rx.recv() => {
                 match recv {
-                    Ok(env) => {
+                    Ok(item) => {
+                        if item.identity != identity {
+                            continue;
+                        }
+                        let env = item.envelope;
                         if !store.is_device_active(&device_id) {
                             let _ = socket
                                 .send(Message::Close(Some(CloseFrame {

@@ -500,13 +500,13 @@ async fn concurrent_commits_broadcast_in_strict_ascending_seq_order() {
     }
 
     let collect = |mut rx: tokio::sync::broadcast::Receiver<
-        sentinel_gate_core::SyncEventEnvelope<serde_json::Value>,
+        sentinel_gate_core::SyncBroadcastItem<serde_json::Value>,
     >| {
         tokio::spawn(async move {
             let mut seqs = Vec::with_capacity(total);
             for _ in 0..total {
-                let env = rx.recv().await.expect("must not lag or close");
-                seqs.push(env.seq);
+                let item = rx.recv().await.expect("must not lag or close");
+                seqs.push(item.envelope.seq);
             }
             seqs
         })
@@ -578,10 +578,11 @@ async fn atomic_handshake_snapshot_plus_live_subscribe_has_no_gaps_or_missed_eve
 
         let mut expected_next = snapshot_seq + 1;
         while expected_next <= total_writes as u64 {
-            let env = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            let item = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
                 .await
                 .expect("timed out waiting for live envelope")
                 .expect("broadcast must not lag");
+            let env = item.envelope;
             if env.seq <= snapshot_seq {
                 continue;
             }
@@ -898,4 +899,328 @@ async fn rest_events_body_and_sync_headers_are_atomic_under_concurrent_writes() 
     }
 
     writer.await.unwrap();
+}
+
+fn enroll_device_for(store: &GateStore, identity: &str, device_id: &str, key: &TestKey) {
+    let now = OffsetDateTime::now_utc();
+    let opts = store.issue_pairing_challenge(identity, now).unwrap();
+    let preimage =
+        canonical_pairing_preimage(RP_ID, identity, device_id, "key-1", &opts.challenge).unwrap();
+    store
+        .enroll_device(
+            &PairingCompleteRequest {
+                device_id: device_id.to_string(),
+                key_id: "key-1".to_string(),
+                public_key_x963_b64: key.pub_x963_b64.clone(),
+                challenge: opts.challenge,
+                challenge_signature_der_b64: key.sign_b64(preimage.as_bytes()),
+                passkey_credential_id: None,
+                apns_token: None,
+                apns_environment: None,
+                fcm_token: None,
+                locale: None,
+                simulated: false,
+            },
+            identity,
+            now,
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn multi_identity_streams_are_strictly_contiguous_and_isolated() {
+    const BOB: &str = "bob@example.ts.net";
+    let store = make_store();
+    let alice_key = TestKey::generate();
+    let bob_key = TestKey::generate();
+    enroll_device_for(&store, ALICE, "alice-dev", &alice_key);
+    enroll_device_for(&store, BOB, "bob-dev", &bob_key);
+
+    let now = OffsetDateTime::now_utc();
+    let epoch = store.sync_epoch();
+
+    // Start two live ?protocol=sync WS connections concurrently (one for Alice, one for Bob).
+    let app_ws = build_router(store.clone()).layer(axum::middleware::from_fn(
+        |mut req: axum::http::Request<Body>, next: axum::middleware::Next| async move {
+            let who = req
+                .headers()
+                .get("x-test-peer")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(ALICE)
+                .to_string();
+            req.extensions_mut().insert(PeerIdentity::new(who, None));
+            next.run(req).await
+        },
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app_ws).await.unwrap();
+    });
+
+    let connect_peer = |peer: &str| {
+        let url = format!("ws://{addr}/api/v1/events/stream?protocol=sync");
+        let peer = peer.to_string();
+        async move {
+            let req = http::Request::builder()
+                .uri(url)
+                .header("Host", addr.to_string())
+                .header("Connection", "Upgrade")
+                .header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .header("x-test-peer", peer)
+                .body(())
+                .unwrap();
+            let (mut ws, _) = connect_async(req).await.expect("ws connect");
+            let hello = serde_json::to_string(&ClientSyncMessage::Hello {
+                epoch: None,
+                last_seen_seq: 0,
+            })
+            .unwrap();
+            ws.send(WsMessage::Text(hello.into())).await.unwrap();
+            // Consume initial Snapshot at seq 0.
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let snap: ServerSyncMessage<GateEvent> =
+                serde_json::from_str(&frame.into_text().unwrap()).unwrap();
+            match snap {
+                ServerSyncMessage::Snapshot(s) => {
+                    assert_eq!(s.snapshot_seq, 0);
+                    assert!(s.pending.is_empty());
+                }
+                other => panic!("expected initial Snapshot, got {other:?}"),
+            }
+            ws
+        }
+    };
+
+    let mut ws_alice = connect_peer(ALICE).await;
+    let mut ws_bob = connect_peer(BOB).await;
+
+    // Interleave publishes and decisions across Alice and Bob.
+    // Alice: a1 (seq 1), a2 (seq 2), approve a1 (seq 3).
+    // Bob:   b1 (seq 1), b2 (seq 2), deny b1 (seq 3).
+    store
+        .publish_event_atomic_for_identity(
+            ALICE,
+            sample_event("a1", now + Duration::minutes(5)),
+            now,
+        )
+        .unwrap();
+    store
+        .publish_event_atomic_for_identity(BOB, sample_event("b1", now + Duration::minutes(5)), now)
+        .unwrap();
+    store
+        .publish_event_atomic_for_identity(
+            ALICE,
+            sample_event("a2", now + Duration::minutes(5)),
+            now,
+        )
+        .unwrap();
+    store
+        .publish_event_atomic_for_identity(BOB, sample_event("b2", now + Duration::minutes(5)), now)
+        .unwrap();
+    store
+        .submit_decision(
+            &make_decision(
+                "alice-dev",
+                &alice_key,
+                "a1",
+                "dec-a1",
+                DecisionKind::Approve,
+                now,
+            ),
+            ALICE,
+            now,
+        )
+        .unwrap();
+    store
+        .submit_decision(
+            &make_decision("bob-dev", &bob_key, "b1", "dec-b1", DecisionKind::Deny, now),
+            BOB,
+            now,
+        )
+        .unwrap();
+
+    // Cross-tenant decision attempt MUST fail with event_not_found.
+    let cross_err = store
+        .submit_decision(
+            &make_decision(
+                "bob-dev",
+                &bob_key,
+                "a2",
+                "dec-cross",
+                DecisionKind::Approve,
+                now,
+            ),
+            BOB,
+            now,
+        )
+        .unwrap_err();
+    assert_eq!(cross_err.code, "event_not_found");
+
+    // Verify Alice WS sees strictly contiguous seq 1, 2, 3 and ONLY Alice events (no Gap frames!).
+    let mut alice_seen = Vec::new();
+    for expected_seq in 1..=3u64 {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), ws_alice.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let msg: ServerSyncMessage<GateEvent> =
+            serde_json::from_str(&frame.into_text().unwrap()).unwrap();
+        match msg {
+            ServerSyncMessage::Event(env) => {
+                assert_eq!(env.epoch, epoch);
+                assert_eq!(env.seq, expected_seq);
+                assert!(
+                    env.event_id.starts_with('a'),
+                    "leaked non-Alice event: {}",
+                    env.event_id
+                );
+                alice_seen.push((env.seq, env.event_id, env.payload.status));
+            }
+            other => panic!("Alice expected Event seq {expected_seq}, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        alice_seen,
+        vec![
+            (1, "a1".to_string(), EventStatus::Pending),
+            (2, "a2".to_string(), EventStatus::Pending),
+            (3, "a1".to_string(), EventStatus::Approved),
+        ]
+    );
+
+    // Verify Bob WS sees strictly contiguous seq 1, 2, 3 and ONLY Bob events (no Gap frames!).
+    let mut bob_seen = Vec::new();
+    for expected_seq in 1..=3u64 {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), ws_bob.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let msg: ServerSyncMessage<GateEvent> =
+            serde_json::from_str(&frame.into_text().unwrap()).unwrap();
+        match msg {
+            ServerSyncMessage::Event(env) => {
+                assert_eq!(env.epoch, epoch);
+                assert_eq!(env.seq, expected_seq);
+                assert!(
+                    env.event_id.starts_with('b'),
+                    "leaked non-Bob event: {}",
+                    env.event_id
+                );
+                bob_seen.push((env.seq, env.event_id, env.payload.status));
+            }
+            other => panic!("Bob expected Event seq {expected_seq}, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        bob_seen,
+        vec![
+            (1, "b1".to_string(), EventStatus::Pending),
+            (2, "b2".to_string(), EventStatus::Pending),
+            (3, "b1".to_string(), EventStatus::Denied),
+        ]
+    );
+
+    // Verify REST GET /api/v1/events and /api/v1/events/{id} isolation + headers.
+    let app_alice = build_router(store.clone()).layer(Extension(PeerIdentity::new(ALICE, None)));
+    let resp_a = app_alice
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/events?status=pending")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), StatusCode::OK);
+    assert_eq!(
+        resp_a
+            .headers()
+            .get(HEADER_SYNC_SEQ)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "3"
+    );
+    assert_eq!(
+        resp_a
+            .headers()
+            .get(sentinel_gate_core::HEADER_LATEST_CURSOR)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "3"
+    );
+    let body_a: Vec<GateEvent> =
+        serde_json::from_slice(&resp_a.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body_a.len(), 1);
+    assert_eq!(body_a[0].id, "a2");
+    assert_eq!(body_a[0].cursor, 2);
+
+    // Bob cannot GET Alice's event a2 -> 404 event_not_found.
+    let app_bob = build_router(store.clone()).layer(Extension(PeerIdentity::new(BOB, None)));
+    let resp_cross = app_bob
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/events/a2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_cross.status(), StatusCode::NOT_FOUND);
+
+    // Verify per-identity retention isolation.
+    let r_log: SyncLog<serde_json::Value> = SyncLog::in_memory(SyncConfig {
+        snapshot_gap_threshold: 100,
+        retention_age_secs: 7 * 24 * 60 * 60,
+        retention_min_events: 1,
+        device_stale_ttl_secs: 14 * 24 * 60 * 60,
+        broadcast_capacity: 64,
+    })
+    .unwrap();
+    let old = now - Duration::days(30);
+    for i in 1..=3 {
+        r_log
+            .append_for_identity(
+                BOB,
+                &format!("b-term-{i}"),
+                SyncEventKind::Transition,
+                "approved",
+                true,
+                &serde_json::json!({"id": i}),
+                old,
+            )
+            .unwrap();
+    }
+    r_log
+        .append_for_identity(
+            ALICE,
+            "a-term-1",
+            SyncEventKind::Transition,
+            "approved",
+            true,
+            &serde_json::json!({"id": 1}),
+            old,
+        )
+        .unwrap();
+    let report = r_log.prune_retention(now).unwrap();
+    assert_eq!(report.events_evicted, 2, "only Bob's excess rows evicted");
+    assert_eq!(r_log.meta_for_identity(BOB).unwrap().oldest_retained_seq, 3);
+    assert_eq!(
+        r_log.meta_for_identity(ALICE).unwrap().oldest_retained_seq,
+        1
+    );
+
+    server.abort();
 }

@@ -22,8 +22,8 @@ use crate::crypto::{
 use crate::error::GateError;
 use crate::fcm::validate_fcm_token;
 use crate::sync::{
-    ServerSyncMessage, SyncConfig, SyncError, SyncEventKind, SyncHandshake, SyncLog, SyncSnapshot,
-    SyncStreamMeta,
+    normalize_sync_identity, ServerSyncMessage, SyncConfig, SyncError, SyncEventKind,
+    SyncHandshake, SyncLog, SyncSnapshot, SyncStreamMeta, DEFAULT_SYNC_IDENTITY,
 };
 use crate::types::{
     AuditRecord, AutopilotMode, AutopilotStatusResponse, DecisionKind, DecisionOutcome,
@@ -769,6 +769,8 @@ struct StoreInner {
     challenge_order: VecDeque<String>,
     events: BTreeMap<u64, GateEvent>,
     event_cursors: HashMap<String, u64>,
+    /// Owning normalized tailnet identity keyed by `event_id` for per-identity sync isolation (`#422`).
+    event_identities: HashMap<String, String>,
     /// Display-only localized English action headlines keyed by `event_id` (`#311`).
     /// Never enters authorization, signing, risk, or decision canonicalization.
     event_localized_actions: HashMap<String, String>,
@@ -984,6 +986,7 @@ impl GateStore {
             challenge_order: VecDeque::new(),
             events: BTreeMap::new(),
             event_cursors: HashMap::new(),
+            event_identities: HashMap::new(),
             event_localized_actions: HashMap::new(),
             decisions: HashMap::new(),
             decision_order: VecDeque::new(),
@@ -1051,9 +1054,21 @@ impl GateStore {
         &self.sync_log
     }
 
+    /// Reads stream metadata (`epoch`, `latest_seq`, `oldest_retained_seq`) for `identity`.
+    pub fn sync_meta_for_identity(&self, identity: &str) -> SyncStreamMeta {
+        self.sync_log
+            .meta_for_identity(identity)
+            .expect("sync log meta read failed")
+    }
+
     /// Reads the current sync stream metadata (`epoch`, `latest_seq`, `oldest_retained_seq`).
     pub fn sync_meta(&self) -> SyncStreamMeta {
-        self.sync_log.meta().expect("sync log meta read failed")
+        let guard = self.inner.read().expect("store lock poisoned");
+        let id = Self::resolve_publish_identity(&guard, None);
+        guard
+            .sync_log
+            .meta_for_identity(&id)
+            .expect("sync log meta read failed")
     }
 
     /// Returns the persistent `stream_epoch` identifier for this store's sync log.
@@ -1061,9 +1076,19 @@ impl GateStore {
         self.sync_meta().epoch
     }
 
+    /// Monotonic high-water per-identity `seq` allocated on commit (`0` before first commit).
+    pub fn latest_seq_for_identity(&self, identity: &str) -> u64 {
+        self.sync_meta_for_identity(identity).latest_seq
+    }
+
     /// Monotonic high-water global `seq` allocated on commit (`0` before any event commits).
     pub fn latest_seq(&self) -> u64 {
         self.sync_meta().latest_seq
+    }
+
+    /// Minimum `seq` guaranteed still retained for delta replay for `identity` (starts at `1`).
+    pub fn oldest_retained_seq_for_identity(&self, identity: &str) -> u64 {
+        self.sync_meta_for_identity(identity).oldest_retained_seq
     }
 
     /// Minimum `seq` guaranteed still retained for delta replay (starts at `1`).
@@ -1071,15 +1096,39 @@ impl GateStore {
         self.sync_meta().oldest_retained_seq
     }
 
-    /// Records a device's `last_acked_seq` and `last_seen_at` solely for retention floor
-    /// protection and observability (never gates delivery semantics).
-    pub fn record_device_ack(&self, device_id: &str, last_acked_seq: u64, now: OffsetDateTime) {
-        if let Err(e) = self
-            .sync_log
-            .record_device_ack(device_id, last_acked_seq, now)
+    /// Records a device's `last_acked_seq` and `last_seen_at` scoped to `identity` solely for
+    /// retention floor protection and observability (never gates delivery semantics).
+    pub fn record_device_ack_for_identity(
+        &self,
+        identity: &str,
+        device_id: &str,
+        last_acked_seq: u64,
+        now: OffsetDateTime,
+    ) {
+        if let Err(e) =
+            self.sync_log
+                .record_device_ack_for_identity(identity, device_id, last_acked_seq, now)
         {
             eprintln!("sentinel-gate-core: failed to record device ack in sync log: {e}");
         }
+    }
+
+    /// Records a device's `last_acked_seq` and `last_seen_at` solely for retention floor
+    /// protection and observability (never gates delivery semantics).
+    pub fn record_device_ack(&self, device_id: &str, last_acked_seq: u64, now: OffsetDateTime) {
+        self.record_device_ack_for_identity(DEFAULT_SYNC_IDENTITY, device_id, last_acked_seq, now);
+    }
+
+    /// Executes an atomic per-identity `snapshot(N) + subscribe(N+1)` (or `replay + subscribe`)
+    /// handshake against the SQLite sync log.
+    pub fn sync_handshake_for_identity(
+        &self,
+        identity: &str,
+        client_epoch: Option<&str>,
+        last_seen_seq: u64,
+    ) -> Result<SyncHandshake<GateEvent>, SyncError> {
+        self.sync_log
+            .handshake_for_identity(identity, client_epoch, last_seen_seq)
     }
 
     /// Executes an atomic `snapshot(N) + subscribe(N+1)` (or `replay + subscribe`) handshake
@@ -1089,7 +1138,40 @@ impl GateStore {
         client_epoch: Option<&str>,
         last_seen_seq: u64,
     ) -> Result<SyncHandshake<GateEvent>, SyncError> {
-        self.sync_log.handshake(client_epoch, last_seen_seq)
+        let id = {
+            let guard = self.inner.read().expect("store lock poisoned");
+            Self::resolve_publish_identity(&guard, None)
+        };
+        self.sync_log
+            .handshake_for_identity(&id, client_epoch, last_seen_seq)
+    }
+
+    fn resolve_publish_identity(guard: &StoreInner, explicit: Option<&str>) -> String {
+        if let Some(id) = explicit {
+            return normalize_sync_identity(id);
+        }
+        let mut unique: Option<&str> = None;
+        for dev in guard.devices.values() {
+            if dev.revoked {
+                continue;
+            }
+            match unique {
+                None => unique = Some(dev.tailnet_identity.as_str()),
+                Some(prev) if prev == dev.tailnet_identity.as_str() => {}
+                Some(_) => return DEFAULT_SYNC_IDENTITY.to_string(),
+            }
+        }
+        unique
+            .map(normalize_sync_identity)
+            .unwrap_or_else(|| DEFAULT_SYNC_IDENTITY.to_string())
+    }
+
+    fn event_identity(guard: &StoreInner, event_id: &str) -> String {
+        guard
+            .event_identities
+            .get(event_id)
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_SYNC_IDENTITY.to_string())
     }
 
     /// Applies display-only localization across a [`ServerSyncMessage`] without altering any
@@ -1986,10 +2068,30 @@ impl GateStore {
         guard.decisions.get(decision_id).map(|d| d.outcome.clone())
     }
 
+    /// Publishes a new `GateEvent` atomically scoped to an explicit `tailnet_identity`
+    /// (`#422` per-identity contiguous `seq` isolation).
+    pub fn publish_event_atomic_for_identity(
+        &self,
+        identity: &str,
+        input: PublishEventInput,
+        now: OffsetDateTime,
+    ) -> Result<PublishedEvent, GateError> {
+        self.publish_event_atomic_inner(Some(identity), input, now)
+    }
+
     /// Publishes a new `GateEvent` atomically and returns per-device APNs suppression flags
     /// computed under the same write lock as the insert.
     pub fn publish_event_atomic(
         &self,
+        input: PublishEventInput,
+        now: OffsetDateTime,
+    ) -> Result<PublishedEvent, GateError> {
+        self.publish_event_atomic_inner(None, input, now)
+    }
+
+    fn publish_event_atomic_inner(
+        &self,
+        explicit_identity: Option<&str>,
         input: PublishEventInput,
         _now: OffsetDateTime,
     ) -> Result<PublishedEvent, GateError> {
@@ -2055,9 +2157,11 @@ impl GateStore {
             autopilot_deadline_at: input.autopilot_deadline_at,
         };
 
+        let owner_identity = Self::resolve_publish_identity(&guard, explicit_identity);
         let envelope = guard
             .sync_log
-            .append_with_seq(
+            .append_with_seq_for_identity(
+                &owner_identity,
                 &event.id.clone(),
                 SyncEventKind::Created,
                 "pending",
@@ -2070,20 +2174,25 @@ impl GateStore {
                 eprintln!("sentinel-gate-core: sync log append failed: {e}");
                 GateError::internal_error("failed to persist event to sync log")
             })?;
-        let cursor = envelope.seq;
+        let internal_key = guard.next_cursor;
+        guard.next_cursor = internal_key.saturating_add(1);
         let event = envelope.payload;
-        guard.next_cursor = cursor.saturating_add(1);
-        guard.event_cursors.insert(event.id.clone(), cursor);
+        guard.event_cursors.insert(event.id.clone(), internal_key);
+        guard
+            .event_identities
+            .insert(event.id.clone(), owner_identity.clone());
         if let Some(en) = action_en {
             guard.event_localized_actions.insert(event.id.clone(), en);
         }
-        guard.events.insert(cursor, event.clone());
+        guard.events.insert(internal_key, event.clone());
 
-        // Atomic APNs/FCM suppression decision per active enrolled device.
+        // Atomic APNs/FCM suppression decision per active enrolled device of the owning identity.
         let mut should_send_apns = BTreeMap::new();
         let mut should_send_fcm = BTreeMap::new();
         for device in guard.devices.values() {
-            if !device.revoked {
+            if !device.revoked
+                && (explicit_identity.is_none() || device.tailnet_identity == owner_identity)
+            {
                 let online = guard.active_ws.get(&device.device_id).copied().unwrap_or(0) > 0;
                 should_send_apns.insert(device.device_id.clone(), !online);
                 should_send_fcm.insert(device.device_id.clone(), !online);
@@ -2130,7 +2239,9 @@ impl GateStore {
             }
         }
         let now = OffsetDateTime::now_utc();
-        let env = match guard.sync_log.append(
+        let event_identity = Self::event_identity(&guard, &updated.id);
+        if let Err(e) = guard.sync_log.append_for_identity(
+            &event_identity,
             &updated.id,
             SyncEventKind::Transition,
             "approved",
@@ -2138,19 +2249,15 @@ impl GateStore {
             &updated,
             now,
         ) {
-            Ok(env) => env,
-            Err(e) => {
-                eprintln!(
-                    "sentinel-gate-core: failed to commit autopilot approval for '{}' to sync log: {e}",
-                    updated.id
-                );
-                return false;
-            }
-        };
+            eprintln!(
+                "sentinel-gate-core: failed to commit autopilot approval for '{}' to sync log: {e}",
+                updated.id
+            );
+            return false;
+        }
         if let Some(event_mut) = guard.events.get_mut(&cursor) {
             *event_mut = updated.clone();
         }
-        guard.next_cursor = env.seq.saturating_add(1);
         let _ = guard.tx.send(updated);
         true
     }
@@ -2173,7 +2280,9 @@ impl GateStore {
         }
         let mut updated = event.clone();
         updated.autopilot_deadline_at = None;
-        let env = match guard.sync_log.append(
+        let event_identity = Self::event_identity(&guard, &updated.id);
+        if let Err(e) = guard.sync_log.append_for_identity(
+            &event_identity,
             &updated.id,
             SyncEventKind::Updated,
             "pending",
@@ -2181,19 +2290,15 @@ impl GateStore {
             &updated,
             now,
         ) {
-            Ok(env) => env,
-            Err(e) => {
-                eprintln!(
-                    "sentinel-gate-core: failed to commit autopilot deadline clear for '{}' to sync log: {e}",
-                    updated.id
-                );
-                return false;
-            }
-        };
+            eprintln!(
+                "sentinel-gate-core: failed to commit autopilot deadline clear for '{}' to sync log: {e}",
+                updated.id
+            );
+            return false;
+        }
         if let Some(event_mut) = guard.events.get_mut(&cursor) {
             *event_mut = updated.clone();
         }
-        guard.next_cursor = env.seq.saturating_add(1);
         let _ = guard.tx.send(updated);
         true
     }
@@ -2244,7 +2349,9 @@ impl GateStore {
         }
         if changed {
             let now = OffsetDateTime::now_utc();
-            let env = match guard.sync_log.append(
+            let event_identity = Self::event_identity(&guard, &updated.id);
+            if let Err(e) = guard.sync_log.append_for_identity(
+                &event_identity,
                 &updated.id,
                 SyncEventKind::Updated,
                 "pending",
@@ -2252,19 +2359,15 @@ impl GateStore {
                 &updated,
                 now,
             ) {
-                Ok(env) => env,
-                Err(e) => {
-                    eprintln!(
-                        "sentinel-gate-core: failed to commit display metadata update for '{}' to sync log: {e}",
-                        updated.id
-                    );
-                    return false;
-                }
-            };
+                eprintln!(
+                    "sentinel-gate-core: failed to commit display metadata update for '{}' to sync log: {e}",
+                    updated.id
+                );
+                return false;
+            }
             if let Some(event_mut) = guard.events.get_mut(&cursor) {
                 *event_mut = updated.clone();
             }
-            guard.next_cursor = env.seq.saturating_add(1);
             let _ = guard.tx.send(updated);
         }
         changed
@@ -2318,33 +2421,40 @@ impl GateStore {
         (rx, out, max_cursor)
     }
 
-    /// Lists events with `cursor > since` (if provided) and optional `status` filter,
-    /// returning both the matching events and the SQLite [`SyncStreamMeta`] (`epoch`,
-    /// `latest_seq`, `oldest_retained_seq`) captured under the **same write lock** after
-    /// committing any newly expired pending events.
-    ///
-    /// This guarantees that REST response bodies and sync headers (`x-sentinel-latest-cursor`,
-    /// `x-sentinel-sync-epoch`, `x-sentinel-sync-seq`, `x-sentinel-oldest-retained-seq`)
-    /// always reflect the exact same atomic state point.
-    pub fn list_events_with_sync_meta(
+    /// Lists events scoped to `identity` with `cursor > since` and optional `status` filter,
+    /// returning both the matching events and that identity's SQLite [`SyncStreamMeta`]
+    /// (`epoch`, `latest_seq`, `oldest_retained_seq`) captured under the **same write lock**
+    /// after committing any newly expired pending events.
+    pub fn list_events_with_sync_meta_for_identity(
         &self,
+        identity: &str,
         since: Option<u64>,
         status: Option<EventStatus>,
         now: OffsetDateTime,
     ) -> (Vec<GateEvent>, SyncStreamMeta) {
+        let norm_id = normalize_sync_identity(identity);
         let mut guard = self.inner.write().expect("store lock poisoned");
         let after = since.unwrap_or(0);
         let mut transitioned = Vec::new();
-        for event in guard.events.values() {
+        for (&internal_key, event) in guard.events.iter() {
+            if Self::event_identity(&guard, &event.id) != norm_id {
+                continue;
+            }
             let mut candidate = event.clone();
             if Self::refresh_expiry(&mut candidate, now) {
-                transitioned.push((event.cursor, candidate));
+                transitioned.push((internal_key, candidate));
             }
         }
         Self::commit_expired_transitions(&mut guard, transitioned, now);
-        let sync_meta = guard.sync_log.meta().expect("sync log meta read failed");
+        let sync_meta = guard
+            .sync_log
+            .meta_for_identity(&norm_id)
+            .expect("sync log meta read failed");
         let mut out = Vec::new();
         for event in guard.events.values() {
+            if Self::event_identity(&guard, &event.id) != norm_id {
+                continue;
+            }
             if event.cursor <= after {
                 continue;
             }
@@ -2356,6 +2466,23 @@ impl GateStore {
             out.push(event.clone());
         }
         (out, sync_meta)
+    }
+
+    /// Lists events with `cursor > since` (if provided) and optional `status` filter,
+    /// returning both the matching events and the SQLite [`SyncStreamMeta`] (`epoch`,
+    /// `latest_seq`, `oldest_retained_seq`) captured under the **same write lock** after
+    /// committing any newly expired pending events.
+    pub fn list_events_with_sync_meta(
+        &self,
+        since: Option<u64>,
+        status: Option<EventStatus>,
+        now: OffsetDateTime,
+    ) -> (Vec<GateEvent>, SyncStreamMeta) {
+        let id = {
+            let guard = self.inner.read().expect("store lock poisoned");
+            Self::resolve_publish_identity(&guard, None)
+        };
+        self.list_events_with_sync_meta_for_identity(&id, since, status, now)
     }
 
     /// Lists events with `cursor > since` (if provided) and optional `status` filter,
@@ -2379,6 +2506,38 @@ impl GateStore {
         now: OffsetDateTime,
     ) -> Vec<GateEvent> {
         self.list_events_with_latest_cursor(since, status, now).0
+    }
+
+    /// Returns an event scoped to `identity`, failing with `event_not_found` on cross-tenant lookup.
+    pub fn get_event_for_identity(
+        &self,
+        identity: &str,
+        event_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<GateEvent, GateError> {
+        let norm_id = normalize_sync_identity(identity);
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        let Some(&cursor) = guard.event_cursors.get(event_id) else {
+            return Err(GateError::event_not_found(format!(
+                "event '{event_id}' not found"
+            )));
+        };
+        if Self::event_identity(&guard, event_id) != norm_id {
+            return Err(GateError::event_not_found(format!(
+                "event '{event_id}' not found"
+            )));
+        }
+        if !guard.events.contains_key(&cursor) {
+            return Err(GateError::event_not_found(format!(
+                "event '{event_id}' not found"
+            )));
+        }
+        Self::refresh_expiry_and_broadcast(&mut guard, cursor, now);
+        guard
+            .events
+            .get(&cursor)
+            .cloned()
+            .ok_or_else(|| GateError::event_not_found(format!("event '{event_id}' not found")))
     }
 
     pub fn get_event(&self, event_id: &str, now: OffsetDateTime) -> Result<GateEvent, GateError> {
@@ -2620,6 +2779,23 @@ impl GateStore {
                 req.event_id
             )));
         };
+        if Self::event_identity(&guard, &req.event_id) != norm_id {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "decision",
+                Some(&norm_id),
+                Some(&req.device_id),
+                Some(&req.event_id),
+                Some(&req.decision_id),
+                "rejected",
+                Some("event_not_found"),
+            );
+            return Err(GateError::event_not_found(format!(
+                "event '{}' not found",
+                req.event_id
+            )));
+        }
 
         // Full-field replay / conflict check by decision_id.
         if let Some(prev) = guard.decisions.get(&req.decision_id) {
@@ -2728,9 +2904,10 @@ impl GateStore {
             EventStatus::Pending => "pending",
         };
         // Commit SQLite sync log BEFORE mutating in-memory state or recording decision replay.
-        let env = guard
+        guard
             .sync_log
-            .append(
+            .append_for_identity(
+                &norm_id,
                 &updated_event.id,
                 SyncEventKind::Transition,
                 status_str,
@@ -2749,7 +2926,6 @@ impl GateStore {
         if let Some(event_mut) = guard.events.get_mut(&cursor) {
             *event_mut = updated_event.clone();
         }
-        guard.next_cursor = env.seq.saturating_add(1);
 
         // Echoed unauthenticated client claim (not cryptographically verified in v1).
         let outcome = DecisionOutcome {
@@ -4128,11 +4304,11 @@ impl GateStore {
     fn sweep_expired_payloads_locked(inner: &RwLock<StoreInner>, now: OffsetDateTime) -> usize {
         let mut guard = inner.write().expect("store lock poisoned");
         let mut transitioned = Vec::new();
-        for event in guard.events.values() {
+        for (&internal_key, event) in guard.events.iter() {
             let had_payload = event.payload.is_some();
             let mut candidate = event.clone();
             if Self::refresh_expiry(&mut candidate, now) {
-                transitioned.push((event.cursor, candidate, had_payload));
+                transitioned.push((internal_key, candidate, had_payload));
             }
         }
         let mut purged = 0usize;
@@ -4205,7 +4381,9 @@ impl GateStore {
             Self::refresh_expiry(&mut next, now).then_some(next)
         });
         if let Some(event) = candidate {
-            match guard.sync_log.append(
+            let event_identity = Self::event_identity(guard, &event.id);
+            match guard.sync_log.append_for_identity(
+                &event_identity,
                 &event.id,
                 SyncEventKind::Transition,
                 "expired",
@@ -4213,11 +4391,10 @@ impl GateStore {
                 &event,
                 now,
             ) {
-                Ok(env) => {
+                Ok(_env) => {
                     if let Some(event_mut) = guard.events.get_mut(&cursor) {
                         *event_mut = event.clone();
                     }
-                    guard.next_cursor = env.seq.saturating_add(1);
                     let _ = guard.tx.send(event);
                 }
                 Err(e) => {
@@ -4239,7 +4416,9 @@ impl GateStore {
     ) -> Vec<u64> {
         let mut committed = Vec::new();
         for (cursor, event) in transitioned {
-            match guard.sync_log.append(
+            let event_identity = Self::event_identity(guard, &event.id);
+            match guard.sync_log.append_for_identity(
+                &event_identity,
                 &event.id,
                 SyncEventKind::Transition,
                 "expired",
@@ -4247,11 +4426,10 @@ impl GateStore {
                 &event,
                 now,
             ) {
-                Ok(env) => {
+                Ok(_env) => {
                     if let Some(event_mut) = guard.events.get_mut(&cursor) {
                         *event_mut = event.clone();
                     }
-                    guard.next_cursor = env.seq.saturating_add(1);
                     let _ = guard.tx.send(event);
                     committed.push(cursor);
                 }
