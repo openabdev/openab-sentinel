@@ -210,11 +210,13 @@ class RunConfig:
     scenarios: tuple[str, ...] = ALL_SCENARIOS
     dry_run: bool = False
     android_serial: Optional[str] = None
+    android_device_id: Optional[str] = None
     android_pkg: str = DEFAULT_ANDROID_PKG
     android_activity: str = DEFAULT_ANDROID_ACTIVITY
     android_bg_pkg: str = DEFAULT_ANDROID_BG_PKG
     android_channel: str = DEFAULT_ANDROID_CHANNEL
     ios_udid: Optional[str] = None
+    ios_device_id: Optional[str] = None
     ios_bundle_id: str = DEFAULT_IOS_BUNDLE_ID
     ios_bg_bundle_id: str = DEFAULT_IOS_BG_BUNDLE_ID
     ios_lock_cmd: Optional[str] = None
@@ -232,8 +234,12 @@ class RunConfig:
         vals = []
         if self.android_serial:
             vals.append(self.android_serial)
+        if self.android_device_id:
+            vals.append(self.android_device_id)
         if self.ios_udid:
             vals.append(self.ios_udid)
+        if self.ios_device_id:
+            vals.append(self.ios_device_id)
         return tuple(vals)
 
 
@@ -397,6 +403,28 @@ def parse_android_foreground_package(dumpsys_output: str) -> Optional[str]:
     return None
 
 
+_ANDROID_LOCKED_RE = re.compile(
+    r"(?:mWakefulness=(?:Asleep|Dozing)|Display Power:\s*state=OFF|"
+    r"mShowingLockscreen=true|isStatusBarKeyguard=true|mDreamingLockscreen=true)",
+    re.IGNORECASE,
+)
+_ANDROID_UNLOCKED_RE = re.compile(
+    r"(?:mWakefulness=Awake|Display Power:\s*state=ON)",
+    re.IGNORECASE,
+)
+
+
+def parse_android_screen_locked(dumpsys_output: str) -> Optional[bool]:
+    """Parse `dumpsys power` / `dumpsys window` to prove whether Android screen is off or locked."""
+    if not dumpsys_output:
+        return None
+    if _ANDROID_LOCKED_RE.search(dumpsys_output):
+        return True
+    if _ANDROID_UNLOCKED_RE.search(dumpsys_output):
+        return False
+    return None
+
+
 def parse_ios_processes_json(raw_json: str, bundle_id: str) -> list[int]:
     """Parse `xcrun devicectl device info processes --json-output -` for matching PIDs."""
     if not raw_json.strip():
@@ -492,7 +520,9 @@ def _format_audit_failure(record: PushAuditRecord) -> str:
 
 
 def parse_push_audit_records(
-    raw_text: str, event_id: Optional[str] = None
+    raw_text: str,
+    event_id: Optional[str] = None,
+    device_id: Optional[str] = None,
 ) -> list[PushAuditRecord]:
     """Parse JSONL `audit.jsonl` rows or `auth-proxy` / `sentinel-gate-core` push log lines."""
     records: list[PushAuditRecord] = []
@@ -607,7 +637,9 @@ def parse_push_audit_records(
                 )
 
         if parsed is not None:
-            if event_id is None or parsed.event_id == event_id:
+            if (event_id is None or parsed.event_id == event_id) and (
+                device_id is None or parsed.device_id == device_id
+            ):
                 records.append(parsed)
     return records
 
@@ -712,51 +744,73 @@ class PushE2ERunner:
             return None, "trigger command succeeded but returned no event_id"
         return event_id, None
 
-    def _verify_card_in_app(self, platform: str, scenario: str, event_id: str) -> tuple[bool, str]:
-        if self.config.verify_card_cmd:
-            res = self.cmd.run_hook(
-                self.config.verify_card_cmd,
-                env_overrides={
-                    "SENTINEL_E2E_PLATFORM": platform,
-                    "SENTINEL_E2E_SCENARIO": scenario,
-                    "SENTINEL_E2E_EVENT_ID": event_id,
-                },
-            )
-            if res.returncode != 0:
-                return False, f"verify-card hook failed (rc={res.returncode}): {res.stderr.strip()}"
-            return True, "verify-card hook passed"
+    def _check_server_card_exists(self, event_id: str) -> tuple[Optional[bool], str]:
+        """Optional server-side existence check via --gate-url. Never satisfies device-side card_ok."""
+        if not self.config.gate_url:
+            return None, "gate-url not configured"
+        url = f"{self.config.gate_url.rstrip('/')}/api/v1/events/{event_id}"
+        status, body = self.cmd.http_get_json(url)
+        if status == 200 and isinstance(body, dict):
+            return True, f"gate event {event_id} exists server-side (http=200)"
+        return False, f"gate event lookup failed (http={status})"
 
+    def _verify_card_in_app(
+        self,
+        platform: str,
+        scenario: str,
+        event_id: str,
+        checks: Optional[dict[str, Any]] = None,
+    ) -> tuple[bool, str]:
         if self.config.gate_url:
-            url = f"{self.config.gate_url.rstrip('/')}/api/v1/events/{event_id}"
-            status, body = self.cmd.http_get_json(url)
-            if status == 200 and isinstance(body, dict):
-                return True, f"gate event {event_id} confirmed via API"
-            return False, f"gate event lookup failed (http={status})"
+            server_ok, server_detail = self._check_server_card_exists(event_id)
+            if checks is not None:
+                checks["server_card_exists"] = bool(server_ok)
+            if not server_ok:
+                return False, server_detail
 
-        return (
-            False,
-            "missing --verify-card-cmd / SENTINEL_VERIFY_CARD_CMD or --gate-url / SENTINEL_GATE_URL "
-            "(fail-closed: card verification requires a verification hook or gate API)",
+        if not self.config.verify_card_cmd:
+            return (
+                False,
+                "missing --verify-card-cmd / SENTINEL_VERIFY_CARD_CMD "
+                "(fail-closed: device/app-side card verification is required; "
+                "--gate-url only checks server persistence)",
+            )
+
+        res = self.cmd.run_hook(
+            self.config.verify_card_cmd,
+            env_overrides={
+                "SENTINEL_E2E_PLATFORM": platform,
+                "SENTINEL_E2E_SCENARIO": scenario,
+                "SENTINEL_E2E_EVENT_ID": event_id,
+            },
         )
+        if res.returncode != 0:
+            return False, f"verify-card hook failed (rc={res.returncode}): {res.stderr.strip()}"
+        return True, "verify-card hook passed"
 
     def _poll_server_push_audit(
-        self, platform: str, event_id: str
+        self, platform: str, event_id: str, device_id: Optional[str] = None
     ) -> tuple[bool, str, list[PushAuditRecord]]:
         if not self.config.server_audit_cmd:
             return False, "missing --server-audit-cmd / SENTINEL_AUDIT_CMD", []
 
         deadline = self.clock() + self.config.timeout_secs
         last_records: list[PushAuditRecord] = []
+        env_overrides: dict[str, str] = {
+            "SENTINEL_E2E_PLATFORM": platform,
+            "SENTINEL_E2E_EVENT_ID": event_id,
+        }
+        if device_id:
+            env_overrides["SENTINEL_E2E_DEVICE_ID"] = device_id
         while True:
             res = self.cmd.run_hook(
                 self.config.server_audit_cmd,
-                env_overrides={
-                    "SENTINEL_E2E_PLATFORM": platform,
-                    "SENTINEL_E2E_EVENT_ID": event_id,
-                },
+                env_overrides=env_overrides,
             )
             if res.returncode == 0:
-                records = parse_push_audit_records(res.stdout, event_id=event_id)
+                records = parse_push_audit_records(
+                    res.stdout, event_id=event_id, device_id=device_id
+                )
                 plat_records = [r for r in records if r.platform == platform]
                 if plat_records:
                     last_records = plat_records
@@ -795,6 +849,17 @@ class PushE2ERunner:
         res2 = self.cmd.run(self._adb("shell", "dumpsys", "window"))
         if res2.returncode == 0:
             return parse_android_foreground_package(res2.stdout)
+        return None
+
+    def _android_is_screen_locked(self) -> Optional[bool]:
+        res = self.cmd.run(self._adb("shell", "dumpsys", "power"))
+        if res.returncode == 0:
+            locked = parse_android_screen_locked(res.stdout)
+            if locked is not None:
+                return locked
+        res2 = self.cmd.run(self._adb("shell", "dumpsys", "window"))
+        if res2.returncode == 0:
+            return parse_android_screen_locked(res2.stdout)
         return None
 
     def _android_launch_app(self, pkg: str, activity: Optional[str] = None) -> CommandResult:
@@ -899,8 +964,20 @@ class PushE2ERunner:
                             checks,
                         )
                     doze_forced = True
-                checks["screen_locked"] = True
+                locked_proven = self._android_is_screen_locked()
+                checks["screen_locked_proven"] = locked_proven
                 checks["doze_forced"] = doze_forced
+                if locked_proven is not True:
+                    return ScenarioResult(
+                        "android",
+                        scenario,
+                        "FAIL",
+                        self.clock() - t0,
+                        None,
+                        f"failed to prove Android screen locked/asleep state via dumpsys (observed={locked_proven!r})",
+                        checks,
+                    )
+                checks["screen_locked"] = True
             elif scenario == "killed":
                 res = self.cmd.run(self._adb("shell", "am", "force-stop", self.config.android_pkg))
                 if res.returncode != 0:
@@ -990,7 +1067,7 @@ class PushE2ERunner:
                         f"foreground duplicate notification spam: {len(new_notifs)} system notification(s) posted",
                         checks,
                     )
-                card_ok, card_detail = self._verify_card_in_app("android", scenario, event_id)
+                card_ok, card_detail = self._verify_card_in_app("android", scenario, event_id, checks)
                 checks["card_verified"] = card_ok
                 if not card_ok:
                     return ScenarioResult(
@@ -1007,8 +1084,11 @@ class PushE2ERunner:
                 )
 
             # Background / Locked / Killed: require server FCM Sent audit confirmation (fail closed)
-            audit_ok, audit_detail, audit_records = self._poll_server_push_audit("fcm", event_id)
+            audit_ok, audit_detail, audit_records = self._poll_server_push_audit(
+                "fcm", event_id, device_id=self.config.android_device_id
+            )
             checks["fcm_audit_ok"] = audit_ok
+            checks["fcm_audit_device_id_filtered"] = bool(self.config.android_device_id)
             checks["fcm_audit_outcomes"] = [r.outcome for r in audit_records]
             if not audit_ok:
                 return ScenarioResult(
@@ -1054,7 +1134,7 @@ class PushE2ERunner:
                     checks,
                 )
 
-            card_ok, card_detail = self._verify_card_in_app("android", scenario, event_id)
+            card_ok, card_detail = self._verify_card_in_app("android", scenario, event_id, checks)
             checks["card_verified"] = card_ok
             if not card_ok:
                 return ScenarioResult(
@@ -1076,9 +1156,10 @@ class PushE2ERunner:
 
     # -- iOS helpers --
 
-    def _ios_running_pids(self) -> tuple[list[int], Optional[str]]:
+    def _ios_running_pids(self, bundle_id: Optional[str] = None) -> tuple[list[int], Optional[str]]:
         if not self.config.ios_udid:
             return [], "missing --ios-udid / IOS_UDID"
+        target_bundle = bundle_id or self.config.ios_bundle_id
         res = self.cmd.run(
             self._devicectl(
                 "device",
@@ -1092,7 +1173,7 @@ class PushE2ERunner:
         )
         if res.returncode != 0:
             return [], f"devicectl info processes failed (rc={res.returncode}): {res.stderr.strip()}"
-        return parse_ios_processes_json(res.stdout, self.config.ios_bundle_id), None
+        return parse_ios_processes_json(res.stdout, target_bundle), None
 
     def _ios_launch(self, bundle_id: str) -> CommandResult:
         assert self.config.ios_udid
@@ -1139,26 +1220,47 @@ class PushE2ERunner:
                     f"failed to launch backgrounding app {self.config.ios_bg_bundle_id} (rc={bg_res.returncode})",
                     checks,
                 )
+            bg_pids, bg_pid_err = self._ios_running_pids(bundle_id=self.config.ios_bg_bundle_id)
+            checks["background_app_pids_count"] = len(bg_pids)
+            if bg_pid_err or not bg_pids:
+                return ScenarioResult(
+                    "ios",
+                    scenario,
+                    "FAIL",
+                    self.clock() - t0,
+                    None,
+                    bg_pid_err
+                    or f"failed to prove backgrounding app {self.config.ios_bg_bundle_id} is running",
+                    checks,
+                )
             checks["backgrounded_via"] = self.config.ios_bg_bundle_id
         elif scenario == "locked":
-            if self.config.ios_lock_cmd:
-                lock_res = self.cmd.run_hook(
-                    self.config.ios_lock_cmd,
-                    env_overrides={"IOS_UDID": self.config.ios_udid},
+            if not self.config.ios_lock_cmd:
+                return ScenarioResult(
+                    "ios",
+                    scenario,
+                    "FAIL",
+                    self.clock() - t0,
+                    None,
+                    "missing --ios-lock-cmd / SENTINEL_IOS_LOCK_CMD "
+                    "(fail-closed: cannot prove iOS device lock state without a lock/verify hook)",
+                    checks,
                 )
-                if lock_res.returncode != 0:
-                    return ScenarioResult(
-                        "ios",
-                        scenario,
-                        "FAIL",
-                        self.clock() - t0,
-                        None,
-                        f"ios-lock-cmd failed (rc={lock_res.returncode})",
-                        checks,
-                    )
-                checks["lock_mode"] = "automated_hook"
-            else:
-                checks["lock_mode"] = "operator_prelocked"
+            lock_res = self.cmd.run_hook(
+                self.config.ios_lock_cmd,
+                env_overrides={"IOS_UDID": self.config.ios_udid},
+            )
+            if lock_res.returncode != 0:
+                return ScenarioResult(
+                    "ios",
+                    scenario,
+                    "FAIL",
+                    self.clock() - t0,
+                    None,
+                    f"ios-lock-cmd failed (rc={lock_res.returncode})",
+                    checks,
+                )
+            checks["lock_mode"] = "automated_hook"
         elif scenario == "killed":
             pids, pid_err = self._ios_running_pids()
             if pid_err:
@@ -1266,7 +1368,7 @@ class PushE2ERunner:
                     f"foreground notification dedup check failed: {nres.stderr.strip()}",
                     checks,
                 )
-            card_ok, card_detail = self._verify_card_in_app("ios", scenario, event_id)
+            card_ok, card_detail = self._verify_card_in_app("ios", scenario, event_id, checks)
             checks["card_verified"] = card_ok
             if not card_ok:
                 return ScenarioResult(
@@ -1282,34 +1384,49 @@ class PushE2ERunner:
                 checks,
             )
 
-        # Background / Locked / Killed: require APNs Sent audit record (+ optional device check)
-        audit_ok, audit_detail, audit_records = self._poll_server_push_audit("apns", event_id)
+        # Background / Locked / Killed: require APNs Sent audit record AND device-side push evidence
+        audit_ok, audit_detail, audit_records = self._poll_server_push_audit(
+            "apns", event_id, device_id=self.config.ios_device_id
+        )
         checks["apns_audit_ok"] = audit_ok
+        checks["apns_audit_device_id_filtered"] = bool(self.config.ios_device_id)
         checks["apns_audit_outcomes"] = [r.outcome for r in audit_records]
         if not audit_ok:
             return ScenarioResult(
                 "ios", scenario, "FAIL", self.clock() - t0, event_id, audit_detail, checks
             )
 
-        if self.config.ios_notify_check_cmd:
-            nres = self.cmd.run_hook(
-                self.config.ios_notify_check_cmd,
-                env_overrides={
-                    "SENTINEL_E2E_SCENARIO": scenario,
-                    "SENTINEL_E2E_EVENT_ID": event_id,
-                },
+        if not self.config.ios_notify_check_cmd:
+            checks["device_notify_check_ok"] = False
+            return ScenarioResult(
+                "ios",
+                scenario,
+                "FAIL",
+                self.clock() - t0,
+                event_id,
+                "missing --ios-notify-check-cmd / SENTINEL_IOS_NOTIFY_CHECK_CMD "
+                "(fail-closed: device-side push evidence is required for all iOS delivery scenarios)",
+                checks,
             )
-            checks["device_notify_check_ok"] = nres.returncode == 0
-            if nres.returncode != 0:
-                return ScenarioResult(
-                    "ios",
-                    scenario,
-                    "FAIL",
-                    self.clock() - t0,
-                    event_id,
-                    f"iOS notification check failed: {nres.stderr.strip()}",
-                    checks,
-                )
+
+        nres = self.cmd.run_hook(
+            self.config.ios_notify_check_cmd,
+            env_overrides={
+                "SENTINEL_E2E_SCENARIO": scenario,
+                "SENTINEL_E2E_EVENT_ID": event_id,
+            },
+        )
+        checks["device_notify_check_ok"] = nres.returncode == 0
+        if nres.returncode != 0:
+            return ScenarioResult(
+                "ios",
+                scenario,
+                "FAIL",
+                self.clock() - t0,
+                event_id,
+                f"iOS notification check failed: {nres.stderr.strip()}",
+                checks,
+            )
 
         # Launch Sentinel and verify process + card
         open_res = self._ios_launch(self.config.ios_bundle_id)
@@ -1336,7 +1453,7 @@ class PushE2ERunner:
                 checks,
             )
 
-        card_ok, card_detail = self._verify_card_in_app("ios", scenario, event_id)
+        card_ok, card_detail = self._verify_card_in_app("ios", scenario, event_id, checks)
         checks["card_verified"] = card_ok
         if not card_ok:
             return ScenarioResult(
@@ -1602,6 +1719,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Android device serial (default: $ANDROID_SERIAL).",
     )
     p.add_argument(
+        "--android-device-id",
+        default=os.environ.get("SENTINEL_ANDROID_DEVICE_ID"),
+        help=(
+            "Optional enrolled Sentinel device_id for Android FCM server-audit correlation "
+            "(recommended for multi-device accounts; default: $SENTINEL_ANDROID_DEVICE_ID)."
+        ),
+    )
+    p.add_argument(
         "--android-pkg",
         default=os.environ.get("SENTINEL_ANDROID_PKG", DEFAULT_ANDROID_PKG),
         help=f"Sentinel Android package name (default: {DEFAULT_ANDROID_PKG}).",
@@ -1625,6 +1750,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--ios-udid",
         default=os.environ.get("IOS_UDID"),
         help="iOS device UDID for `xcrun devicectl` (default: $IOS_UDID).",
+    )
+    p.add_argument(
+        "--ios-device-id",
+        default=os.environ.get("SENTINEL_IOS_DEVICE_ID"),
+        help=(
+            "Optional enrolled Sentinel device_id for iOS APNs server-audit correlation "
+            "(recommended for multi-device accounts; default: $SENTINEL_IOS_DEVICE_ID)."
+        ),
     )
     p.add_argument(
         "--ios-bundle-id",
@@ -1711,10 +1844,12 @@ def config_from_args(args: argparse.Namespace) -> RunConfig:
         scenarios=scenarios,
         dry_run=args.dry_run,
         android_serial=args.android_serial,
+        android_device_id=args.android_device_id,
         android_pkg=args.android_pkg,
         android_activity=args.android_activity,
         android_bg_pkg=args.android_bg_pkg,
         ios_udid=args.ios_udid,
+        ios_device_id=args.ios_device_id,
         ios_bundle_id=args.ios_bundle_id,
         ios_bg_bundle_id=args.ios_bg_bundle_id,
         ios_lock_cmd=args.ios_lock_cmd,
