@@ -4,6 +4,8 @@ import XCTest
 private final class SyncRecordingWebSocketHandle: EventFeedWebSocketHandle {
     var resumed = false
     var cancelled = false
+    var lastCancelCloseCode: URLSessionWebSocketTask.CloseCode?
+    var maximumMessageSize: Int = 0
     var sentStrings: [String] = []
     var nextSendError: Error?
     var deferNextSendCompletion = false
@@ -38,6 +40,7 @@ private final class SyncRecordingWebSocketHandle: EventFeedWebSocketHandle {
 
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
         cancelled = true
+        lastCancelCloseCode = closeCode
     }
 }
 
@@ -2800,5 +2803,160 @@ final class SyncProtocolTests: XCTestCase {
         XCTAssertEqual(hello["last_seen_seq"] as? UInt64, 21)
 
         appState.disconnectEventFeed()
+    }
+
+    // MARK: - #455 Pre-Decode WebSocket Frame Byte-Size Ceiling
+
+    func testMaxIncomingFrameBytesConstantAndTransportTaskConfiguration() throws {
+        XCTAssertEqual(EventFeedSocket.maxIncomingFrameBytes, 4 * 1024 * 1024)
+
+        // Verify URLSessionWebSocketTransport configures URLSessionWebSocketTask.maximumMessageSize.
+        let config = URLSessionConfiguration.ephemeral
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let transport = URLSessionWebSocketTransport(session: session)
+        let request = URLRequest(url: try XCTUnwrap(URL(string: "wss://127.0.0.1:1/api/v1/events/stream?protocol=sync")))
+        let handle = transport.openWebSocket(
+            request: request,
+            listener: EventFeedSocketListener(
+                onOpen: { _ in },
+                onMessage: { _ in },
+                onClosed: { _, _ in },
+                onFailure: { _, _ in }
+            )
+        )
+        defer { handle.cancel(with: .normalClosure, reason: nil) }
+        XCTAssertEqual(handle.maximumMessageSize, EventFeedSocket.maxIncomingFrameBytes)
+
+        // Verify EventFeedSocket also propagates a custom limit to the opened handle.
+        let mockTransport = SyncRecordingTransport()
+        let customLimit = 256
+        let socket = EventFeedSocket(
+            feedTransport: mockTransport,
+            baseUrl: "https://gate.example.com",
+            useSyncProtocol: true,
+            pingInterval: 0,
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            maxIncomingFrameBytes: customLimit,
+            scheduleWork: { _, _ in DispatchWorkItem {} }
+        )
+        socket.connect()
+        XCTAssertEqual(mockTransport.opened.count, 1)
+        XCTAssertEqual(mockTransport.opened[0].handle.maximumMessageSize, customLimit)
+        socket.disconnect()
+    }
+
+    func testPreDecodeFrameLimitAcceptsExactLimitAndRejectsLimitPlusOne() {
+        let validSnapshot = #"{"type":"snapshot","epoch":"ep-1","snapshot_seq":5,"oldest_retained_seq":1,"reason":"initial","pending":[]}"#
+        let exactLimit = validSnapshot.utf8.count
+        let transport = SyncRecordingTransport()
+        var receivedMessages: [ServerSyncMessage] = []
+        var warnings: [String] = []
+        var scheduledWorks: [() -> Void] = []
+
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: "https://gate.example.com",
+            useSyncProtocol: true,
+            pingInterval: 0,
+            onEvent: { _ in },
+            onSyncMessage: { message, _ in receivedMessages.append(message) },
+            onResyncRequested: { _ in },
+            onProtocolWarning: { warnings.append($0) },
+            maxIncomingFrameBytes: exactLimit,
+            scheduleWork: { _, work in
+                scheduledWorks.append(work)
+                return DispatchWorkItem {}
+            }
+        )
+
+        socket.connect()
+        XCTAssertEqual(transport.opened.count, 1)
+        transport.opened[0].listener.onOpen(nil)
+
+        // 1. Frame at exact byte ceiling (== maxIncomingFrameBytes) must be accepted.
+        transport.opened[0].listener.onMessage(validSnapshot)
+        XCTAssertEqual(receivedMessages.count, 1)
+        XCTAssertTrue(warnings.isEmpty)
+        XCTAssertFalse(transport.opened[0].handle.cancelled)
+
+        // 2. Frame at maxIncomingFrameBytes + 1 (valid JSON with 1 trailing space) must be rejected pre-decode.
+        let oversizedSnapshot = validSnapshot + " "
+        XCTAssertEqual(oversizedSnapshot.utf8.count, exactLimit + 1)
+        transport.opened[0].listener.onMessage(oversizedSnapshot)
+
+        XCTAssertEqual(receivedMessages.count, 1, "Oversized frame must not be decoded or delivered")
+        XCTAssertEqual(warnings.count, 1)
+        XCTAssertTrue(warnings[0].contains("Oversized WS frame"), "Expected oversized warning, got: \(warnings[0])")
+        XCTAssertTrue(transport.opened[0].handle.cancelled)
+        XCTAssertEqual(transport.opened[0].handle.lastCancelCloseCode, .messageTooBig)
+        XCTAssertEqual(socket.syncResyncAttempts, 1)
+        XCTAssertEqual(scheduledWorks.count, 1, "Clean backoff resync must be scheduled")
+
+        socket.disconnect()
+    }
+
+    func testPreDecodeFrameLimitRejectsMultiByteUtf8AndOversizedBinaryDataFrames() {
+        // Multi-byte UTF-8: "你" is 1 Swift Character but 3 UTF-8 bytes.
+        let multiByteSnapshot = #"{"type":"snapshot","epoch":"你好","snapshot_seq":7,"oldest_retained_seq":1,"reason":"initial","pending":[]}"#
+        let exactUtf8Bytes = multiByteSnapshot.utf8.count
+        XCTAssertGreaterThan(exactUtf8Bytes, multiByteSnapshot.count)
+
+        let transport = SyncRecordingTransport()
+        var receivedMessages: [ServerSyncMessage] = []
+        var warnings: [String] = []
+
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: "https://gate.example.com",
+            useSyncProtocol: true,
+            pingInterval: 0,
+            onEvent: { _ in },
+            onSyncMessage: { message, _ in receivedMessages.append(message) },
+            onResyncRequested: { _ in },
+            onProtocolWarning: { warnings.append($0) },
+            maxIncomingFrameBytes: exactUtf8Bytes - 1,
+            scheduleWork: { _, _ in DispatchWorkItem {} }
+        )
+
+        socket.connect()
+        transport.opened[0].listener.onOpen(nil)
+
+        // Text frame whose Character count is below limit but UTF-8 byte count exceeds limit by 1.
+        transport.opened[0].listener.onMessage(multiByteSnapshot)
+        XCTAssertTrue(receivedMessages.isEmpty, "Multi-byte UTF-8 frame exceeding byte ceiling must be rejected pre-decode")
+        XCTAssertEqual(warnings.count, 1)
+        XCTAssertTrue(transport.opened[0].handle.cancelled)
+        XCTAssertEqual(transport.opened[0].handle.lastCancelCloseCode, .messageTooBig)
+        socket.disconnect()
+
+        // Binary (.data) frame exceeding limit must be rejected before UTF-8/JSON decode.
+        let binaryTransport = SyncRecordingTransport()
+        var binaryMessages: [ServerSyncMessage] = []
+        var binaryWarnings: [String] = []
+        let binarySocket = EventFeedSocket(
+            feedTransport: binaryTransport,
+            baseUrl: "https://gate.example.com",
+            useSyncProtocol: true,
+            pingInterval: 0,
+            onEvent: { _ in },
+            onSyncMessage: { message, _ in binaryMessages.append(message) },
+            onResyncRequested: { _ in },
+            onProtocolWarning: { binaryWarnings.append($0) },
+            maxIncomingFrameBytes: 32,
+            scheduleWork: { _, _ in DispatchWorkItem {} }
+        )
+
+        binarySocket.connect()
+        let oversizedBinary = Data(repeating: 0x7b, count: 33)
+        binaryTransport.opened[0].handle.pendingReceive?(.success(.data(oversizedBinary)))
+
+        XCTAssertTrue(binaryMessages.isEmpty)
+        XCTAssertEqual(binaryWarnings.count, 1)
+        XCTAssertTrue(binaryWarnings[0].contains("Oversized WS frame"))
+        XCTAssertTrue(binaryTransport.opened[0].handle.cancelled)
+        XCTAssertEqual(binaryTransport.opened[0].handle.lastCancelCloseCode, .messageTooBig)
+        binarySocket.disconnect()
     }
 }

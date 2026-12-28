@@ -15,6 +15,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import okio.ByteString.Companion.encodeUtf8
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -968,5 +969,141 @@ class EventFeedSocketTest {
         )
         assertEquals(active, state.currentEndpointProfile)
         assertEquals("https://primary.example.com", state.currentEndpointProfile?.endpoint)
+    }
+    @Test
+    fun defaultMaxIncomingFrameBytesConstantIs4MiB() {
+        assertEquals(4 * 1024 * 1024, EventFeedSocket.MAX_INCOMING_FRAME_BYTES)
+    }
+
+    @Test
+    fun preDecodeFrameLimitAcceptsExactLimitAndRejectsLimitPlusOne() {
+        val validSnapshot = "{\"type\":\"snapshot\",\"epoch\":\"ep-1\",\"snapshot_seq\":5,\"oldest_retained_seq\":1,\"reason\":\"initial\",\"pending\":[]}"
+        val exactLimit = validSnapshot.toByteArray(Charsets.UTF_8).size
+        val transport = ScriptedFeedTransport()
+        val scheduler = ManualScheduledExecutor()
+        val snapshots = mutableListOf<com.ttmuse.sentinel.net.ServerSyncMessage.Snapshot>()
+        val events = mutableListOf<GateEvent>()
+        val warnings = mutableListOf<String>()
+
+        val socket = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = "https://gate.example.com",
+            onEvent = { events.add(it) },
+            onSyncSnapshot = { snapshots.add(it) },
+            onProtocolWarning = { warnings.add(it) },
+            maxIncomingFrameBytes = exactLimit,
+            scheduler = scheduler
+        )
+        socket.connect()
+        val (ws, listener) = transport.openedSockets[0]
+        listener.onOpen(ws, ok101Response())
+
+        // Exact limit (== maxIncomingFrameBytes) is accepted.
+        listener.onMessage(ws, validSnapshot)
+        assertEquals(1, snapshots.size)
+        assertEquals("ep-1", socket.syncEpoch)
+        assertEquals(5L, socket.lastSeenSeq)
+        assertTrue(warnings.isEmpty())
+        assertEquals(null, ws.closedCode)
+
+        // Limit + 1 (still valid JSON with 1 trailing space) is rejected pre-decode.
+        val oversizedSnapshot = "$validSnapshot "
+        assertEquals(exactLimit + 1, oversizedSnapshot.toByteArray(Charsets.UTF_8).size)
+        listener.onMessage(ws, oversizedSnapshot)
+
+        assertEquals(1, snapshots.size)
+        assertTrue(events.isEmpty())
+        assertEquals(1, warnings.size)
+        assertTrue(warnings[0].contains("Oversized WS frame"))
+        assertEquals(1009, ws.closedCode)
+        assertEquals("frame_too_large", ws.closedReason)
+        assertEquals("ep-1", socket.syncEpoch)
+        assertEquals(5L, socket.lastSeenSeq)
+        assertEquals(1, scheduler.pendingCount())
+        socket.shutdown()
+    }
+
+    @Test
+    fun preDecodeFrameLimitEnforcesMultiByteUtf8AndBinaryFrames() {
+        // Multi-byte UTF-8: each CJK char is 3 UTF-8 bytes and emoji is 4 UTF-8 bytes (2 UTF-16 code units).
+        val multiByteSnapshot = "{\"type\":\"snapshot\",\"epoch\":\"你好🚀\",\"snapshot_seq\":9,\"oldest_retained_seq\":1,\"reason\":\"initial\",\"pending\":[]}"
+        val exactUtf8Bytes = multiByteSnapshot.toByteArray(Charsets.UTF_8).size
+        assertTrue(exactUtf8Bytes > multiByteSnapshot.length)
+
+        // 1. Multi-byte UTF-8 frame at exact UTF-8 byte ceiling is accepted.
+        val okTransport = ScriptedFeedTransport()
+        val okSnapshots = mutableListOf<com.ttmuse.sentinel.net.ServerSyncMessage.Snapshot>()
+        val okWarnings = mutableListOf<String>()
+        val okSocket = EventFeedSocket(
+            feedTransport = okTransport,
+            baseUrl = "https://gate.example.com",
+            onSyncSnapshot = { okSnapshots.add(it) },
+            onProtocolWarning = { okWarnings.add(it) },
+            maxIncomingFrameBytes = exactUtf8Bytes,
+            scheduler = ManualScheduledExecutor()
+        )
+        okSocket.connect()
+        val (okWs, okListener) = okTransport.openedSockets[0]
+        okListener.onOpen(okWs, ok101Response())
+        okListener.onMessage(okWs, multiByteSnapshot)
+        assertEquals(1, okSnapshots.size)
+        assertTrue(okWarnings.isEmpty())
+        okSocket.shutdown()
+
+        // 2. Multi-byte UTF-8 frame exceeding byte ceiling by 1 (even though text.length < limit) is rejected pre-decode.
+        val rejectTransport = ScriptedFeedTransport()
+        val rejectSnapshots = mutableListOf<com.ttmuse.sentinel.net.ServerSyncMessage.Snapshot>()
+        val rejectWarnings = mutableListOf<String>()
+        val rejectScheduler = ManualScheduledExecutor()
+        val rejectSocket = EventFeedSocket(
+            feedTransport = rejectTransport,
+            baseUrl = "https://gate.example.com",
+            onSyncSnapshot = { rejectSnapshots.add(it) },
+            onProtocolWarning = { rejectWarnings.add(it) },
+            maxIncomingFrameBytes = exactUtf8Bytes - 1,
+            scheduler = rejectScheduler
+        )
+        rejectSocket.connect()
+        val (rejectWs, rejectListener) = rejectTransport.openedSockets[0]
+        rejectListener.onOpen(rejectWs, ok101Response())
+        assertTrue(multiByteSnapshot.length < exactUtf8Bytes - 1)
+        rejectListener.onMessage(rejectWs, multiByteSnapshot)
+        assertTrue(rejectSnapshots.isEmpty())
+        assertEquals(1, rejectWarnings.size)
+        assertTrue(rejectWarnings[0].contains("Oversized WS frame"))
+        assertEquals(1009, rejectWs.closedCode)
+        assertEquals(1, rejectScheduler.pendingCount())
+        rejectSocket.shutdown()
+
+        // 3. Binary ByteString frames: exact limit accepted, limit + 1 rejected pre-decode.
+        val binTransport = ScriptedFeedTransport()
+        val binSnapshots = mutableListOf<com.ttmuse.sentinel.net.ServerSyncMessage.Snapshot>()
+        val binWarnings = mutableListOf<String>()
+        val binSocket = EventFeedSocket(
+            feedTransport = binTransport,
+            baseUrl = "https://gate.example.com",
+            onSyncSnapshot = { binSnapshots.add(it) },
+            onProtocolWarning = { binWarnings.add(it) },
+            maxIncomingFrameBytes = exactUtf8Bytes,
+            scheduler = ManualScheduledExecutor()
+        )
+        binSocket.connect()
+        val (binWs, binListener) = binTransport.openedSockets[0]
+        binListener.onOpen(binWs, ok101Response())
+
+        val exactBinary = multiByteSnapshot.encodeUtf8()
+        assertEquals(exactUtf8Bytes, exactBinary.size)
+        binListener.onMessage(binWs, exactBinary)
+        assertEquals(1, binSnapshots.size)
+        assertTrue(binWarnings.isEmpty())
+
+        val oversizedBinary = "$multiByteSnapshot ".encodeUtf8()
+        assertEquals(exactUtf8Bytes + 1, oversizedBinary.size)
+        binListener.onMessage(binWs, oversizedBinary)
+        assertEquals(1, binSnapshots.size)
+        assertEquals(1, binWarnings.size)
+        assertTrue(binWarnings[0].contains("Oversized WS frame"))
+        assertEquals(1009, binWs.closedCode)
+        binSocket.shutdown()
     }
 }

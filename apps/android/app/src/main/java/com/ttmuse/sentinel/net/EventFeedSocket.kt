@@ -6,6 +6,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -65,12 +66,51 @@ class EventFeedSocket(
     private val onReconnectExhausted: () -> Unit = {},
     private val onAuthFailure: () -> Unit = {},
     private val locale: String? = null,
+    private val maxIncomingFrameBytes: Int = MAX_INCOMING_FRAME_BYTES,
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
 ) {
     companion object {
         const val DEFAULT_MAX_RECONNECT_ATTEMPTS = 5
         const val DEFAULT_MAX_SYNC_RESYNC_ATTEMPTS = 5
         const val DEFAULT_LOW_FREQUENCY_RETRY_DELAY_MILLIS = 45_000L
+
+        /**
+         * Pre-decode incoming WebSocket frame byte-size ceiling (4 MiB).
+         * Provides ~2x headroom above `maxSnapshotPendingCount = 1_024` full event cards
+         * while failing closed before JSON decode on oversized or hostile frames (`#455`).
+         */
+        const val MAX_INCOMING_FRAME_BYTES: Int = 4 * 1024 * 1024
+
+        /**
+         * Computes the UTF-8 byte length of [text], short-circuiting as soon as it exceeds [limit]
+         * without allocating a full UTF-8 byte array.
+         */
+        internal fun utf8ByteLength(text: String, limit: Int): Int {
+            // Every UTF-16 code unit encodes to at least 1 UTF-8 byte.
+            if (text.length > limit) {
+                return text.length
+            }
+            var bytes = 0
+            var i = 0
+            val len = text.length
+            while (i < len) {
+                val c = text[i]
+                when {
+                    c.code < 0x80 -> bytes += 1
+                    c.code < 0x800 -> bytes += 2
+                    Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(text[i + 1]) -> {
+                        bytes += 4
+                        i += 1
+                    }
+                    else -> bytes += 3
+                }
+                if (bytes > limit) {
+                    return bytes
+                }
+                i += 1
+            }
+            return bytes
+        }
 
         /**
          * Client WebSocket ping interval (seconds). Must stay shorter than the server
@@ -387,29 +427,22 @@ class EventFeedSocket(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                val currentCursor = synchronized(lock) {
-                    if (stopped || gen != socketGeneration) return
-                    lastCursor
+                val limit = maxIncomingFrameBytes.coerceAtLeast(1)
+                val frameBytes = utf8ByteLength(text, limit)
+                if (frameBytes > limit) {
+                    handleOversizedFrame(webSocket, gen, frameBytes, limit)
+                    return
                 }
-                try {
-                    val obj = JSONObject(text)
-                    if (ServerSyncMessage.isSyncFrame(obj)) {
-                        val decoded = ServerSyncMessage.fromJson(obj)
-                        // B11-F2: Do NOT clear pendingForcedSnapshotGen on WS decode; clear only
-                        // via confirmSnapshotReceived(gen) after authoritative LiveFeedState commit.
-                        onSyncMessage(decoded, gen)
-                        return
-                    }
-                    if (obj.optString("type") == "resync") {
-                        onResyncRequested(currentCursor, gen)
-                        return
-                    }
-                    val event = GateEvent.fromJson(obj)
-                    onEvent(event)
-                } catch (e: Exception) {
-                    val detail = e.message?.takeIf { it.isNotBlank() } ?: e::class.simpleName.orEmpty()
-                    onProtocolWarning("Malformed WS frame ignored; requesting resync ($detail)")
-                    onResyncRequested(currentCursor, gen)
+                handleTextMessage(gen, text)
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                val limit = maxIncomingFrameBytes.coerceAtLeast(1)
+                if (bytes.size > limit) {
+                    handleOversizedFrame(webSocket, gen, bytes.size, limit)
+                    return
+                }
+                handleTextMessage(gen, bytes.utf8())
                 }
             }
 
@@ -486,6 +519,51 @@ class EventFeedSocket(
         }
     }
 
+    private fun handleOversizedFrame(
+        webSocket: WebSocket,
+        expectedGen: Long,
+        byteCount: Int,
+        limit: Int
+    ) {
+        val nextGen: Long
+        synchronized(lock) {
+            if (stopped || expectedGen != socketGeneration) return
+            nextGen = ++socketGeneration
+            socket = null
+        }
+        val warning = "Oversized WS frame rejected pre-decode ($byteCount bytes > $limit byte limit)"
+        onProtocolWarning(warning)
+        webSocket.close(1009, "frame_too_large")
+        onStateChange(false)
+        scheduleReconnect(nextGen)
+    }
+
+    private fun handleTextMessage(gen: Long, text: String) {
+        val currentCursor = synchronized(lock) {
+            if (stopped || gen != socketGeneration) return
+            lastCursor
+        }
+        try {
+            val obj = JSONObject(text)
+            if (ServerSyncMessage.isSyncFrame(obj)) {
+                val decoded = ServerSyncMessage.fromJson(obj)
+                // B11-F2: Do NOT clear pendingForcedSnapshotGen on WS decode; clear only
+                // via confirmSnapshotReceived(gen) after authoritative LiveFeedState commit.
+                onSyncMessage(decoded, gen)
+                return
+            }
+            if (obj.optString("type") == "resync") {
+                onResyncRequested(currentCursor, gen)
+                return
+            }
+            val event = GateEvent.fromJson(obj)
+            onEvent(event)
+        } catch (e: Exception) {
+            val detail = e.message?.takeIf { it.isNotBlank() } ?: e::class.simpleName.orEmpty()
+            onProtocolWarning("Malformed WS frame ignored; requesting resync ($detail)")
+            onResyncRequested(currentCursor, gen)
+        }
+    }
     private fun scheduleReconnect(expectedGen: Long, responseCode: Int? = null) {
         var notifyExhausted = false
         var notifyAuthFailure = false
