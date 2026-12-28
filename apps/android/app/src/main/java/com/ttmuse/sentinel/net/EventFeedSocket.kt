@@ -147,7 +147,6 @@ class EventFeedSocket(
             stopped = false
             authFailed = false
             reconnectAttempt = 0
-            consecutiveSyncResyncs = 0
             exhaustedNotified = false
             reconnectFuture?.cancel(false)
             reconnectFuture = null
@@ -164,7 +163,6 @@ class EventFeedSocket(
         synchronized(lock) {
             if (stopped || authFailed) return
             reconnectAttempt = 0
-            consecutiveSyncResyncs = 0
             exhaustedNotified = false
             reconnectFuture?.cancel(false)
             reconnectFuture = null
@@ -323,7 +321,6 @@ class EventFeedSocket(
             socketGeneration += 1L
             forceSnapshotNextOpen = false
             pendingForcedSnapshotGen = null
-            consecutiveSyncResyncs = 0
             exhaustedNotified = false
             reconnectFuture?.cancel(false)
             reconnectFuture = null

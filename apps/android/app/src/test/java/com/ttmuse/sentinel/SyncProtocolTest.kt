@@ -1666,4 +1666,69 @@ class SyncProtocolTest {
         assertEquals(listOf("evt_d"), state.currentEvents.map { it.id })
         assertTrue(state.syncEpochGeneration > currentGen)
     }
+
+    @Test
+    fun lifecycleRecoveryDoesNotResetConsecutiveSyncResyncsUntilAuthoritativeCommit() {
+        val endpoint = "https://gate.example.com"
+        val transport = SyncScriptedTransport()
+        val scheduler = SyncManualScheduler()
+        val socket = EventFeedSocket(
+            feedTransport = transport,
+            baseUrl = endpoint,
+            helloProvider = { SyncCursorSnapshot("ep-1", 25L).toHelloMessage() },
+            reconnectDelayMillis = { attempt -> 1_000L shl attempt },
+            maxSyncResyncAttempts = 3,
+            lowFrequencyRetryDelayMillis = 45_000L,
+            scheduler = scheduler
+        )
+
+        // Attempt 0 -> schedules 1s backoff (consecutiveSyncResyncs = 1).
+        socket.connect()
+        val (ws0, listener0) = transport.sockets[0]
+        listener0.onOpen(ws0, ok101())
+        assertTrue(socket.requestResync(forceSnapshot = true, expectedGeneration = socket.currentGeneration))
+        assertEquals(1, socket.syncResyncAttempts)
+        assertEquals(listOf(1_000L), scheduler.scheduledDelaysMs)
+
+        // Foreground / network recovery MUST NOT reset consecutiveSyncResyncs or backoff sequence.
+        socket.resetReconnectBudgetAndReconnect()
+        assertEquals(1, socket.syncResyncAttempts)
+        val (ws1, listener1) = transport.sockets[1]
+        listener1.onOpen(ws1, ok101())
+        assertTrue(socket.requestResync(forceSnapshot = true, expectedGeneration = socket.currentGeneration))
+        assertEquals(2, socket.syncResyncAttempts)
+        assertEquals(listOf(1_000L, 2_000L), scheduler.scheduledDelaysMs)
+
+        // Explicit disconnect + reconnect MUST NOT reset consecutiveSyncResyncs or backoff sequence.
+        socket.disconnect()
+        assertEquals(2, socket.syncResyncAttempts)
+        socket.connect()
+        assertEquals(2, socket.syncResyncAttempts)
+        val (ws2, listener2) = transport.sockets[2]
+        listener2.onOpen(ws2, ok101())
+        assertTrue(socket.requestResync(forceSnapshot = true, expectedGeneration = socket.currentGeneration))
+        assertEquals(3, socket.syncResyncAttempts)
+        assertEquals(listOf(1_000L, 2_000L, 4_000L), scheduler.scheduledDelaysMs)
+
+        // Authoritative confirmSnapshotReceived resets consecutiveSyncResyncs and backoff sequence.
+        assertTrue(scheduler.runNext())
+        val (ws3, listener3) = transport.sockets[3]
+        listener3.onOpen(ws3, ok101())
+        assertTrue(socket.confirmSnapshotReceived(socket.currentGeneration))
+        assertEquals(0, socket.syncResyncAttempts)
+
+        // Next resync starts fresh at 1s backoff.
+        assertTrue(socket.requestResync(forceSnapshot = true, expectedGeneration = socket.currentGeneration))
+        assertEquals(1, socket.syncResyncAttempts)
+        assertEquals(listOf(1_000L, 2_000L, 4_000L, 1_000L), scheduler.scheduledDelaysMs)
+
+        // Authoritative recordSyncProgress also resets consecutiveSyncResyncs.
+        assertTrue(scheduler.runNext())
+        val (ws4, listener4) = transport.sockets[4]
+        listener4.onOpen(ws4, ok101())
+        assertTrue(socket.recordSyncProgress(socket.currentGeneration))
+        assertEquals(0, socket.syncResyncAttempts)
+
+        socket.shutdown()
+    }
 }
