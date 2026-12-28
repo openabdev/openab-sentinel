@@ -18,6 +18,17 @@ final class LiveFeedState {
     /// snapshots are accepted while malformed/hostile payloads fail closed.
     static let maxSnapshotPendingCount: Int = 1_024
 
+    /// Consecutive non-decreasing same-epoch authoritative WS snapshots with
+    /// `snapshotSeq < lastSeenSeq` required during cold start (before the persisted
+    /// cursor has ever been confirmed by the server in this session) to conclude that
+    /// the on-disk persisted `lastSeenSeq` is corrupted above the server head and
+    /// re-anchor to the authoritative WS snapshot (#466).
+    ///
+    /// Live-session anti-rollback is NEVER relaxed: once any server message confirms
+    /// the session cursor (`hasUnconfirmedPersistedCursor == false`), same-epoch
+    /// snapshot regressions are rejected indefinitely.
+    static let coldStartCorruptCursorRecoveryThreshold: Int = 3
+
     private(set) var activeEndpoint: String = ""
     private(set) var activeEpoch: UInt64 = 0
     private(set) var highestCursor: Int64 = 0
@@ -68,8 +79,17 @@ final class LiveFeedState {
 
     private var decidedIds: Set<String> = []
     private(set) var expiredEventIds: Set<String> = []
+    private var hasUnconfirmedPersistedCursor: Bool = false
+    private var coldStartRegressionCount: Int = 0
+    private var lastColdStartRegressionSeq: UInt64? = nil
     private var retiredEpochs: Set<String> = []
     private(set) var syncEpochGeneration: UInt64 = 0
+
+    private func markSessionCursorConfirmed() {
+        hasUnconfirmedPersistedCursor = false
+        coldStartRegressionCount = 0
+        lastColdStartRegressionSeq = nil
+    }
     private var liveSeq: Int64 = 0
     private var eventLiveSeq: [String: Int64] = [:]
 
@@ -169,6 +189,9 @@ final class LiveFeedState {
         // in-memory pending deck is empty arms a forced initial Snapshot so still-pending
         // cards at seq <= lastSeenSeq are rehydrated without persisting card payloads.
         needsColdStartSnapshot = (syncEpoch != nil && lastSeenSeq > 0)
+        hasUnconfirmedPersistedCursor = (syncEpoch != nil && lastSeenSeq > 0)
+        coldStartRegressionCount = 0
+        lastColdStartRegressionSeq = nil
         currentEvents.removeAll()
         retainedExpiredCards.removeAll()
         decidedIds.removeAll()
@@ -210,15 +233,36 @@ final class LiveFeedState {
         }
         let normalizedEpoch = Self.normalizeInstanceId(snapshot.epoch) ?? snapshot.epoch
         // Reject same-epoch rollback (B5-F2): never rewind lastSeenSeq or overwrite newer state.
+        // Exception (#466): if the cursor came only from local disk on cold start (never confirmed
+        // by any server message in this session) and the server delivers
+        // `coldStartCorruptCursorRecoveryThreshold` consecutive non-decreasing authoritative WS
+        // snapshots in the same epoch with `snapshotSeq < lastSeenSeq`, re-anchor to the
+        // authoritative WS snapshot instead of looping forever. Live-session anti-rollback
+        // (`hasUnconfirmedPersistedCursor == false`) is NEVER relaxed.
         if let existingEpoch = syncEpoch, existingEpoch == normalizedEpoch, snapshot.snapshotSeq < lastSeenSeq {
-            return .resyncRequired(
-                reason: .snapshotRegression(
-                    epoch: normalizedEpoch,
-                    currentSeq: lastSeenSeq,
-                    snapshotSeq: snapshot.snapshotSeq
-                ),
-                forceSnapshot: true
-            )
+            var recoveredFromCorruptPersistedCursor = false
+            if hasUnconfirmedPersistedCursor {
+                if let prevObserved = lastColdStartRegressionSeq, snapshot.snapshotSeq < prevObserved {
+                    // Server itself regressed/oscillated between retries: reset count.
+                    coldStartRegressionCount = 1
+                } else {
+                    coldStartRegressionCount += 1
+                }
+                lastColdStartRegressionSeq = snapshot.snapshotSeq
+                if coldStartRegressionCount >= Self.coldStartCorruptCursorRecoveryThreshold {
+                    recoveredFromCorruptPersistedCursor = true
+                }
+            }
+            if !recoveredFromCorruptPersistedCursor {
+                return .resyncRequired(
+                    reason: .snapshotRegression(
+                        epoch: normalizedEpoch,
+                        currentSeq: lastSeenSeq,
+                        snapshotSeq: snapshot.snapshotSeq
+                    ),
+                    forceSnapshot: true
+                )
+            }
         }
 
         let preservedSimulated = currentEvents.filter(\.isLocalSimulated)
@@ -264,6 +308,7 @@ final class LiveFeedState {
         lastSeenSeq = snapshot.snapshotSeq
         syncCaughtUp = true
         needsColdStartSnapshot = false
+        markSessionCursorConfirmed()
         highestCursor = Int64(clamping: snapshot.snapshotSeq)
         publishSyncCursorSnapshot()
         pruneRetainedExpired(now: now)
@@ -371,6 +416,7 @@ final class LiveFeedState {
 
         lastSeenSeq = envelope.seq
         needsColdStartSnapshot = false
+        markSessionCursorConfirmed()
         highestCursor = max(highestCursor, Int64(clamping: envelope.seq))
         publishSyncCursorSnapshot()
         pruneRetainedExpired(now: now)
@@ -418,6 +464,9 @@ final class LiveFeedState {
         }
         syncCaughtUp = true
         needsColdStartSnapshot = false
+        if latestSeq == lastSeenSeq {
+            markSessionCursorConfirmed()
+        }
         highestCursor = max(highestCursor, Int64(clamping: lastSeenSeq))
         onCursorPersisted(receivedEpoch, lastSeenSeq)
         return .replayComplete(epoch: receivedEpoch, latestSeq: latestSeq)
@@ -691,6 +740,7 @@ final class LiveFeedState {
         )
         if accepted {
             needsColdStartSnapshot = false
+            markSessionCursorConfirmed()
             return .applied(syncEpoch: nil, lastSeenSeq: nil)
         }
         return .ignoredInactive
