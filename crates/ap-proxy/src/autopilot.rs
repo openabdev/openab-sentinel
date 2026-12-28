@@ -1320,6 +1320,74 @@ pending_window_secs = 10
                 "deeply nested duplicate JSON key",
                 br#"{"query":"mutation { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }","variables":{"input":{"x":1,"x":2}}}"#.to_vec(),
             ),
+            (
+                "malformed JSON",
+                b"{not json".to_vec(),
+            ),
+            (
+                "empty body bytes",
+                b"".to_vec(),
+            ),
+            (
+                "non-object JSON root",
+                b"[]".to_vec(),
+            ),
+            (
+                "mismatched operationName (single op)",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation Actual { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }"#,
+                    "operationName": "Other"
+                }))
+                .unwrap(),
+            ),
+            (
+                "mismatched operationName (multi op)",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation A { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } } mutation B { addReaction(input:{subjectId:"id",content:THUMBS_UP}) { clientMutationId } }"#,
+                    "operationName": "Missing"
+                }))
+                .unwrap(),
+            ),
+            (
+                "duplicate operation names",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation Dup { addComment(input:{subjectId:"id",body:"a"}) { clientMutationId } } mutation Dup { addComment(input:{subjectId:"id",body:"b"}) { clientMutationId } }"#,
+                    "operationName": "Dup"
+                }))
+                .unwrap(),
+            ),
+            (
+                "duplicate operation names (Green first, mergePullRequest second)",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation Dup { addComment(input:{subjectId:"id",body:"a"}) { clientMutationId } } mutation Dup { mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#,
+                    "operationName": "Dup"
+                }))
+                .unwrap(),
+            ),
+            (
+                "duplicate operation names (mergePullRequest first, Green second)",
+                serde_json::to_vec(&serde_json::json!({
+                    "query": r#"mutation Dup { mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } } mutation Dup { addComment(input:{subjectId:"id",body:"a"}) { clientMutationId } }"#,
+                    "operationName": "Dup"
+                }))
+                .unwrap(),
+            ),
+            (
+                "missing fragment definition",
+                gql(r#"mutation { ...MissingFrag }"#),
+            ),
+            (
+                "cyclic fragment (self)",
+                gql(r#"mutation { ...SelfFrag } fragment SelfFrag on Mutation { ...SelfFrag }"#),
+            ),
+            (
+                "cyclic fragment (mutual)",
+                gql(r#"mutation { ...A } fragment A on Mutation { ...B } fragment B on Mutation { ...A }"#),
+            ),
+            (
+                "empty mutation selection set",
+                gql(r#"mutation {}"#),
+            ),
         ] {
             assert_eq!(
                 classify_autopilot_risk("POST", "/graphql", Some(&body)),
