@@ -5986,4 +5986,167 @@ autopilot_tiers = ["green"]
         let resp2 = handler2.await.unwrap().unwrap();
         assert_eq!(resp2.status(), StatusCode::LOCKED);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn per_caller_identity_spoof_rejected_agy_green_other_orange() {
+        let up = start_upstream().await;
+        let agy_key = caller_key();
+        let agy_sha = sha256_hex(&agy_key);
+
+        let mut o = Opts::default();
+        o.extra = "[autopilot]\nmax_tier = \"green\"\npending_window_secs = 10\n".to_string();
+        o.tail = format!(
+            r#"
+[[identity]]
+name = "agy"
+caller_key_sha256 = "{agy_sha}"
+
+[[grant]]
+identity = "agy"
+route = "discord"
+methods = ["POST"]
+decision = "hold"
+path_patterns = ["/repos/*/*/issues"]
+autopilot_tiers = ["green"]
+
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["POST"]
+decision = "hold"
+path_patterns = ["/repos/*/*/issues"]
+autopilot_tiers = ["green"]
+"#
+        );
+        let ht = Ht::with("ap-per-caller-id-e2e", &up, o).await;
+
+        // 1. Spoof attempt: literal "agy" in headers, query, body, and fake caller key
+        //    WITHOUT a bound credential must be rejected with zero Autopilot approval.
+        let spoof_req = Request::builder()
+            .method("POST")
+            .uri("/discord/repos/org/repo/issues?caller=agy&identity=agy")
+            .header("host", AUTH)
+            .header("content-type", "application/json")
+            .header("x-caller-key", "agy")
+            .header("x-caller", "agy")
+            .header("x-identity", "agy")
+            .body(Body::from(
+                r#"{"title":"spoof agy","caller":"agy","identity":"agy"}"#,
+            ))
+            .unwrap();
+        let spoof_resp = crate::passthrough::handle_inner(Arc::clone(&ht.app), spoof_req, None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                spoof_resp.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ),
+            "spoofed agy without bound credential must be rejected, got {}",
+            spoof_resp.status()
+        );
+        assert_eq!(up.hits.load(Ordering::SeqCst), 0);
+        let audit_after_spoof = String::from_utf8(ht.audit.lock().unwrap().clone()).unwrap();
+        assert!(
+            !audit_after_spoof.contains(r#""approver":"autopilot""#),
+            "spoofed request must not receive autopilot approval: {audit_after_spoof}"
+        );
+
+        // 2. Bound `agy` credential performing the daily issue create: Green -> auto-approved.
+        let agy_req = ht
+            .builder(&agy_key, "POST", "/discord/repos/org/repo/issues")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"title":"legit agy issue"}"#))
+            .unwrap();
+        crate::autopilot::set_test_pending_window(Some(Duration::from_millis(25)));
+        let agy_resp = crate::passthrough::handle_inner(Arc::clone(&ht.app), agy_req, None)
+            .await
+            .unwrap();
+        crate::autopilot::set_test_pending_window(None);
+        assert_eq!(agy_resp.status(), StatusCode::OK);
+        assert_eq!(up.hits.load(Ordering::SeqCst), 1);
+        let audit_after_agy = String::from_utf8(ht.audit.lock().unwrap().clone()).unwrap();
+        assert!(
+            audit_after_agy.contains(r#""identity":"agy""#),
+            "bound agy credential must yield exact identity agy: {audit_after_agy}"
+        );
+        assert!(
+            audit_after_agy.contains(r#""approver":"autopilot""#),
+            "bound agy daily action must be auto-approved under green: {audit_after_agy}"
+        );
+        assert!(
+            audit_after_agy.contains(r#""classifier_version":"per_caller_v1""#),
+            "audit must record bumped classifier_version: {audit_after_agy}"
+        );
+
+        // 3. Different valid bound identity (`muse-pilot`) performing the exact same daily action
+        //    (even carrying spoofed "agy" in headers/body) stays Orange and is NOT auto-approved.
+        let other_req = ht
+            .builder(&ht.key, "POST", "/discord/repos/org/repo/issues")
+            .header("content-type", "application/json")
+            .header("x-caller", "agy")
+            .header("x-identity", "agy")
+            .body(Body::from(
+                r#"{"title":"other caller issue","caller":"agy","identity":"agy"}"#,
+            ))
+            .unwrap();
+        crate::autopilot::set_test_pending_window(Some(Duration::from_millis(25)));
+        let other_task = tokio::spawn({
+            let app = Arc::clone(&ht.app);
+            async move { crate::passthrough::handle_inner(app, other_req, None).await }
+        });
+        let held_id = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(item) = ht.app.hold.list().into_iter().next() {
+                    break item.id;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "muse-pilot request was not admitted into hold"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        // Wait well past the 25ms pending window: must NOT auto-approve or forward.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::autopilot::set_test_pending_window(None);
+        assert_eq!(
+            up.hits.load(Ordering::SeqCst),
+            1,
+            "non-agy daily action must stay held (Orange) and never auto-forward under green"
+        );
+        assert_eq!(
+            ht.app.hold.deny(&held_id, "owner"),
+            crate::hold::DenyResult::Denied
+        );
+        let other_resp = other_task.await.unwrap().unwrap();
+        assert_eq!(other_resp.status(), StatusCode::LOCKED);
+        let audit_after_other = String::from_utf8(ht.audit.lock().unwrap().clone()).unwrap();
+        assert!(
+            audit_after_other.contains(r#""identity":"muse-pilot""#),
+            "audit must record bound identity muse-pilot: {audit_after_other}"
+        );
+        assert_eq!(
+            audit_after_other
+                .matches(r#""decision_source":"autopilot""#)
+                .count(),
+            1,
+            "only the bound agy request may emit decision_source=autopilot: {audit_after_other}"
+        );
+        assert_eq!(
+            audit_after_other
+                .matches(r#""transition":"approved","approver":"autopilot""#)
+                .count(),
+            1,
+            "only the bound agy request may transition to approved by autopilot: {audit_after_other}"
+        );
+        assert!(
+            !audit_after_other
+                .lines()
+                .filter(|l| l.contains(&held_id))
+                .any(|l| l.contains("autopilot")),
+            "muse-pilot held_id must never appear on an autopilot audit line: {audit_after_other}"
+        );
+    }
 }

@@ -27,7 +27,7 @@ use crate::hold::ApproveResult;
 use crate::passthrough::{still_held, PtApp};
 
 /// Classifier version recorded on every Autopilot decision audit line.
-pub const CLASSIFIER_VERSION: &str = "card_display_v2";
+pub const CLASSIFIER_VERSION: &str = "per_caller_v1";
 
 /// Authenticated caller identity eligible for the Phase 1 daily-workflow Green allowlist
 /// (`openabdev/openab-sentinel#377`).
@@ -106,6 +106,32 @@ pub fn effective_pending_window(configured_secs: u64) -> Duration {
 ///
 /// Never call this when `max_tier == AutopilotMaxTier::Off`.
 pub fn classify_autopilot_risk(method: &str, path: &str, body: Option<&[u8]>) -> RiskLevel {
+    classify_autopilot_risk_inner(None, method, path, body)
+}
+
+/// Apply the per-caller `agy` Green downgrade strictly when ALL three hold:
+/// 1. `base == RiskLevel::Orange` (never downgrades `Red`),
+/// 2. `caller == Some(AGY_CALLER_IDENTITY)` (exact, case-sensitive), AND
+/// 3. `in_agy_daily_predicate` is `true` (explicit closed list — future global
+///    Orange additions do NOT silently become unattended `agy` Green).
+fn apply_caller_policy_to_risk(
+    caller: Option<&str>,
+    base: RiskLevel,
+    in_agy_daily_predicate: bool,
+) -> RiskLevel {
+    if base == RiskLevel::Orange && caller == Some(AGY_CALLER_IDENTITY) && in_agy_daily_predicate {
+        RiskLevel::None
+    } else {
+        base
+    }
+}
+
+fn classify_autopilot_risk_inner(
+    caller: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> RiskLevel {
     #[cfg(test)]
     CLASSIFY_CALLS.with(|c| c.set(c.get() + 1));
 
@@ -134,14 +160,14 @@ pub fn classify_autopilot_risk(method: &str, path: &str, body: Option<&[u8]>) ->
         return RiskLevel::Red;
     }
 
-    // Step 2b: Repository settings / admin actions always escalate to Red.
+    // Step 2b: Repository settings / admin actions always escalate to Red (single pass).
     if is_repo_admin_rest_action(&method_upper, &segs) {
         return RiskLevel::Red;
     }
 
     // Step 3: Mutation-aware GraphQL classification (positive list per real field name).
     if method_upper == "POST" && clean_path.eq_ignore_ascii_case("/graphql") {
-        return classify_graphql_autopilot_risk(body);
+        return classify_graphql_autopilot_risk_for_caller(caller, body);
     }
 
     // Step 4: Explicit positive lists for Green and Orange REST actions.
@@ -149,7 +175,11 @@ pub fn classify_autopilot_risk(method: &str, path: &str, body: Option<&[u8]>) ->
     if is_allowlisted_green_action(&method_upper, &segs) {
         RiskLevel::None
     } else if is_allowlisted_orange_action(&method_upper, &segs) {
-        RiskLevel::Orange
+        apply_caller_policy_to_risk(
+            caller,
+            RiskLevel::Orange,
+            is_agy_daily_rest_action(&method_upper, &segs),
+        )
     } else {
         RiskLevel::Red
     }
@@ -161,9 +191,12 @@ pub fn classify_autopilot_risk(method: &str, path: &str, body: Option<&[u8]>) ->
 /// ambiguous `operationName`, fragment expansion failures, and any unclassified mutation field
 /// all fail closed to [`RiskLevel::Red`] (manual hold).
 ///
-/// For batched mutations containing multiple fields, the most restrictive tier wins:
-/// any `Red` -> `Red`, else any `Orange` -> `Orange`, else `None` (Green).
-fn classify_graphql_autopilot_risk(body: Option<&[u8]>) -> RiskLevel {
+/// For batched mutations containing multiple fields, the most restrictive **post-caller-policy**
+/// tier wins: any `Red` -> `Red`, else any `Orange` -> `Orange`, else `None` (Green).
+fn classify_graphql_autopilot_risk_for_caller(
+    caller: Option<&str>,
+    body: Option<&[u8]>,
+) -> RiskLevel {
     let Some(bytes) = body else {
         return RiskLevel::Red;
     };
@@ -179,7 +212,8 @@ fn classify_graphql_autopilot_risk(body: Option<&[u8]>) -> RiskLevel {
 
     let mut highest = RiskLevel::None;
     for field in &fields {
-        let tier = classify_graphql_mutation_field(field);
+        let base = classify_graphql_mutation_field(field);
+        let tier = apply_caller_policy_to_risk(caller, base, is_agy_daily_graphql_mutation(field));
         match tier {
             RiskLevel::Red => return RiskLevel::Red,
             RiskLevel::Orange => highest = RiskLevel::Orange,
@@ -195,10 +229,12 @@ fn classify_graphql_autopilot_risk(body: Option<&[u8]>) -> RiskLevel {
 /// - Global [`RiskLevel::Red`] actions (merge, `DELETE /repos/...`, repo settings/admin,
 ///   ambiguous encodings, malformed GraphQL, and unclassified actions) are **never**
 ///   downgraded for any caller.
-/// - For `caller == "agy"`, routine daily collaboration actions on the explicit positive
-///   list (issue/PR create & update, PR review, requested reviewers, PR review comment edit,
-///   and matching GraphQL mutations) are eligible for `Green` (`RiskLevel::None`) when
-///   permitted by the caller's grant (`autopilot_tiers`) and global `[autopilot] max_tier`.
+/// - For `caller == "agy"`, routine daily collaboration actions on the **explicit** closed
+///   predicate ([`is_agy_daily_rest_action`] / [`is_agy_daily_graphql_mutation`]) are eligible
+///   for `Green` (`RiskLevel::None`) when permitted by the caller's grant (`autopilot_tiers`)
+///   and global `[autopilot] max_tier`.
+/// - Orange actions outside the explicit `agy` daily predicate remain `RiskLevel::Orange`
+///   even for `agy`.
 /// - All other callers keep the stricter global [`classify_autopilot_risk`] tiering
 ///   (those actions remain `RiskLevel::Orange` and are not auto-approved under `green`).
 pub fn classify_autopilot_risk_for_caller(
@@ -207,14 +243,7 @@ pub fn classify_autopilot_risk_for_caller(
     path: &str,
     body: Option<&[u8]>,
 ) -> RiskLevel {
-    let base = classify_autopilot_risk(method, path, body);
-    if base == RiskLevel::Red || is_repo_admin_action(method, path, body) {
-        return RiskLevel::Red;
-    }
-    if base == RiskLevel::Orange && caller == AGY_CALLER_IDENTITY {
-        return RiskLevel::None;
-    }
-    base
+    classify_autopilot_risk_inner(Some(caller), method, path, body)
 }
 
 /// Returns `true` when the request targets GitHub repository settings or admin resources
@@ -330,6 +359,20 @@ fn is_repo_admin_graphql_mutation(field_name: &str) -> bool {
     )
 }
 
+/// Explicit closed list of GraphQL mutations eligible for `Green` for `caller == "agy"` (#377).
+fn is_agy_daily_graphql_mutation(field_name: &str) -> bool {
+    matches!(
+        field_name,
+        "createIssue"
+            | "updateIssue"
+            | "createPullRequest"
+            | "updatePullRequest"
+            | "addPullRequestReview"
+            | "requestReviews"
+            | "updatePullRequestReviewComment"
+    )
+}
+
 /// Positive-list classification for an individual GraphQL mutation field name.
 fn classify_graphql_mutation_field(field_name: &str) -> RiskLevel {
     match field_name {
@@ -340,13 +383,7 @@ fn classify_graphql_mutation_field(field_name: &str) -> RiskLevel {
         | "addReaction"
         | "addPullRequestReviewComment" => RiskLevel::None,
         // Orange: explicit positive list of non-destructive moderate-risk mutations.
-        "createIssue"
-        | "updateIssue"
-        | "createPullRequest"
-        | "updatePullRequest"
-        | "addPullRequestReview"
-        | "requestReviews"
-        | "updatePullRequestReviewComment" => RiskLevel::Orange,
+        f if is_agy_daily_graphql_mutation(f) => RiskLevel::Orange,
         // Explicit Red escalation for repo settings / admin mutations (#377).
         f if is_repo_admin_graphql_mutation(f) => RiskLevel::Red,
         // Everything else (including mergePullRequest and any unknown mutation) -> manual hold.
@@ -449,11 +486,11 @@ fn is_allowlisted_green_action(method_upper: &str, segs: &[&str]) -> bool {
     }
 }
 
-/// Returns `true` only for explicitly allowlisted moderate-risk (Orange) REST actions.
+/// Explicit closed list of REST routes eligible for `Green` for `caller == "agy"` (#377).
 ///
-/// Anything outside this positive list and [`is_allowlisted_green_action`] falls back to
-/// [`RiskLevel::Red`] (manual hold) and can never be auto-approved under any `max_tier`.
-fn is_allowlisted_orange_action(method_upper: &str, segs: &[&str]) -> bool {
+/// Any future global Orange route added to [`is_allowlisted_orange_action`] outside this
+/// predicate will remain `RiskLevel::Orange` even for `agy`.
+fn is_agy_daily_rest_action(method_upper: &str, segs: &[&str]) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let non_empty = |s: &str| !s.is_empty();
 
@@ -531,6 +568,16 @@ fn is_allowlisted_orange_action(method_upper: &str, segs: &[&str]) -> bool {
         }
         _ => false,
     }
+}
+
+/// Returns `true` only for explicitly allowlisted moderate-risk (Orange) REST actions.
+///
+/// Anything outside this positive list and [`is_allowlisted_green_action`] falls back to
+/// [`RiskLevel::Red`] (manual hold) and can never be auto-approved under any `max_tier`.
+/// Reuses [`is_agy_daily_rest_action`] so any future global Orange addition does NOT
+/// silently widen `agy`'s closed Green predicate.
+fn is_allowlisted_orange_action(method_upper: &str, segs: &[&str]) -> bool {
+    is_agy_daily_rest_action(method_upper, segs)
 }
 
 /// Pure, exhaustive Autopilot decision evaluator (NO wildcard arm!).
@@ -2491,7 +2538,7 @@ max_tier = "green"
 pending_window_secs = 10
 "#;
         let buf = SharedBuf::default();
-        let (app, _path, _dir) = make_test_app(policy, buf);
+        let (app, _path, _dir) = make_test_app(policy, buf.clone());
 
         // 1. agy creating an issue: auto-approved under green.
         let mut agy_issue = hold_one_for(
@@ -2538,6 +2585,11 @@ pending_window_secs = 10
         assert_eq!(
             t_agy.await.unwrap(),
             AutoApproveWindowOutcome::Approved(ApproveResult::Success)
+        );
+        let audit_text = buf.contents();
+        assert!(
+            audit_text.contains(r#""classifier_version":"per_caller_v1""#),
+            "expected bumped classifier_version in audit record, got: {audit_text}"
         );
 
         // 2. muse creating an issue: NOT auto-approved under green (stays Orange -> ManualHold).
@@ -2629,5 +2681,343 @@ pending_window_secs = 10
         )
         .await;
         assert_eq!(outcome, AutoApproveWindowOutcome::NotEligible);
+    }
+
+    #[test]
+    fn agy_green_explicit_predicate_does_not_downgrade_non_daily_orange() {
+        // Explicit closed predicate: an Orange action OUTSIDE the daily predicate stays Orange for agy.
+        assert_eq!(
+            apply_caller_policy_to_risk(Some(AGY_CALLER_IDENTITY), RiskLevel::Orange, false),
+            RiskLevel::Orange,
+            "Orange action outside agy daily predicate must stay Orange"
+        );
+        assert_eq!(
+            apply_caller_policy_to_risk(Some(AGY_CALLER_IDENTITY), RiskLevel::Orange, true),
+            RiskLevel::None,
+            "Orange action inside agy daily predicate downgrades to Green for agy"
+        );
+        assert_eq!(
+            apply_caller_policy_to_risk(Some("muse"), RiskLevel::Orange, true),
+            RiskLevel::Orange,
+            "Non-agy caller must stay Orange even inside daily predicate"
+        );
+        assert_eq!(
+            apply_caller_policy_to_risk(None, RiskLevel::Orange, true),
+            RiskLevel::Orange,
+            "Global classifier (no caller) must stay Orange"
+        );
+        assert_eq!(
+            apply_caller_policy_to_risk(Some(AGY_CALLER_IDENTITY), RiskLevel::Red, true),
+            RiskLevel::Red,
+            "Red invariant must never downgrade even if predicate were true"
+        );
+    }
+
+    #[test]
+    fn per_caller_graphql_batch_semantics_pinned() {
+        // Green + daily Orange: Green for agy, Orange for non-agy.
+        let green_and_daily = br#"{"query":"mutation { a: addComment(input: {}) { clientMutationId } b: createIssue(input: {}) { clientMutationId } }"}"#;
+        assert_eq!(
+            classify_autopilot_risk_for_caller(
+                AGY_CALLER_IDENTITY,
+                "POST",
+                "/graphql",
+                Some(green_and_daily)
+            ),
+            RiskLevel::None
+        );
+        assert_eq!(
+            classify_autopilot_risk_for_caller("muse", "POST", "/graphql", Some(green_and_daily)),
+            RiskLevel::Orange
+        );
+
+        // Daily Orange + admin/merge/unknown: Red for every caller (batch-with-Red fails closed).
+        let red_batches: &[&[u8]] = &[
+            br#"{"query":"mutation { a: createIssue(input: {}) { clientMutationId } b: updateRepository(input: {}) { clientMutationId } }"}"#,
+            br#"{"query":"mutation { a: createIssue(input: {}) { clientMutationId } b: mergePullRequest(input: {}) { clientMutationId } }"}"#,
+            br#"{"query":"mutation { a: createIssue(input: {}) { clientMutationId } b: someUnknownMutation(input: {}) { clientMutationId } }"}"#,
+        ];
+        for body in red_batches {
+            for caller in [AGY_CALLER_IDENTITY, "muse", "agent-a"] {
+                assert_eq!(
+                    classify_autopilot_risk_for_caller(caller, "POST", "/graphql", Some(body)),
+                    RiskLevel::Red,
+                    "batch containing Red must stay Red for caller={caller}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn per_caller_repo_admin_unlisted_surfaces_fail_closed_red() {
+        // Unlisted admin/settings REST surfaces are not enumerated in `is_repo_admin_action`
+        // (which handles explicit escalation + tagging), but MUST fail closed to Red for all callers.
+        let unlisted_rest = [
+            ("PUT", "/repos/org/repo/automated-security-fixes"),
+            ("PUT", "/repos/org/repo/vulnerability-alerts"),
+            ("POST", "/repos/org/repo/topics"),
+            ("PUT", "/repos/org/repo/interaction-limits"),
+            ("PUT", "/repos/org/repo/private-vulnerability-reporting"),
+            ("DELETE", "/repos/org/repo/branches/main/rename"),
+        ];
+        for (method, path) in unlisted_rest {
+            for caller in [AGY_CALLER_IDENTITY, "muse", "agent-a"] {
+                assert_eq!(
+                    classify_autopilot_risk_for_caller(caller, method, path, Some(br#"{}"#)),
+                    RiskLevel::Red,
+                    "unlisted admin REST surface must fail closed to Red for {caller}: {method} {path}"
+                );
+            }
+        }
+
+        // Unlisted admin/settings GraphQL mutations MUST fail closed to Red for all callers.
+        let unlisted_gql = [
+            "enablePullRequestAutoMerge",
+            "disablePullRequestAutoMerge",
+            "updateRepositoryWebCommitSignoffSetting",
+            "addDeployKey",
+            "removeDeployKey",
+        ];
+        for field in unlisted_gql {
+            let body = format!(
+                r#"{{"query":"mutation {{ {field}(input: {{}}) {{ clientMutationId }} }}"}}"#
+            );
+            for caller in [AGY_CALLER_IDENTITY, "muse", "agent-a"] {
+                assert_eq!(
+                    classify_autopilot_risk_for_caller(
+                        caller,
+                        "POST",
+                        "/graphql",
+                        Some(body.as_bytes())
+                    ),
+                    RiskLevel::Red,
+                    "unlisted admin GraphQL mutation must fail closed to Red for {caller}: {field}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_auto_approve_if_eligible_enforces_caller_scoping() {
+        let policy = r#"version = 1
+[listen]
+proxy = "127.0.0.1:8080"
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "agy"
+caller_key_sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
+[[identity]]
+name = "muse"
+caller_key_sha256 = "2222222222222222222222222222222222222222222222222222222222222222"
+[[route]]
+name = "github"
+host = "api.github.com"
+mode = "passthrough"
+[[grant]]
+identity = "agy"
+route = "github"
+methods = ["POST", "PATCH", "PUT"]
+decision = "hold"
+path_patterns = ["/repos/*/*/issues", "/repos/*/*/pulls/*/merge", "/repos/*/*"]
+autopilot_tiers = ["green"]
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST", "PATCH", "PUT"]
+decision = "hold"
+path_patterns = ["/repos/*/*/issues", "/repos/*/*/pulls/*/merge", "/repos/*/*"]
+autopilot_tiers = ["green"]
+[autopilot]
+max_tier = "green"
+pending_window_secs = 10
+"#;
+        let buf = SharedBuf::default();
+        let (app, _path, _dir) = make_test_app(policy, buf);
+
+        // Eligible: agy daily issue create spawns task.
+        let mut agy_issue = hold_one_for(
+            &app.hold,
+            "agy",
+            "POST",
+            "/repos/org/repo/issues",
+            br#"{"title":"hi"}"#,
+        );
+        let handle = spawn_auto_approve_if_eligible(
+            &app,
+            AutoApproveWindowParams {
+                held_id: agy_issue.id.clone(),
+                identity: "agy".into(),
+                route: "github".into(),
+                method: "POST".into(),
+                path: "/repos/org/repo/issues".into(),
+                body: br#"{"title":"hi"}"#.to_vec(),
+                initial_generation: 1,
+                initial_max_tier: AutopilotMaxTier::Green,
+                initial_grant: Some(MatchedHoldGrant {
+                    grant_id: "grant:agy".into(),
+                    allows_green: true,
+                    allows_orange: false,
+                }),
+                pending_window: Duration::ZERO,
+            },
+        );
+        assert!(handle.is_some(), "agy daily action must spawn auto-approve");
+        let dec = tokio::time::timeout(Duration::from_secs(2), &mut agy_issue.decision)
+            .await
+            .unwrap()
+            .unwrap();
+        match dec {
+            Decision::Approved { confirm, .. } => confirm.send(Confirm::Started),
+            other => panic!("expected Approved for agy daily issue create, got {other:?}"),
+        }
+        assert_eq!(
+            handle.unwrap().await.unwrap(),
+            AutoApproveWindowOutcome::Approved(ApproveResult::Success)
+        );
+
+        // Ineligible: muse daily issue create must NOT spawn.
+        let muse_issue = hold_one_for(
+            &app.hold,
+            "muse",
+            "POST",
+            "/repos/org/repo/issues",
+            br#"{"title":"hi"}"#,
+        );
+        assert!(spawn_auto_approve_if_eligible(
+            &app,
+            AutoApproveWindowParams {
+                held_id: muse_issue.id.clone(),
+                identity: "muse".into(),
+                route: "github".into(),
+                method: "POST".into(),
+                path: "/repos/org/repo/issues".into(),
+                body: br#"{"title":"hi"}"#.to_vec(),
+                initial_generation: 1,
+                initial_max_tier: AutopilotMaxTier::Green,
+                initial_grant: Some(MatchedHoldGrant {
+                    grant_id: "grant:muse".into(),
+                    allows_green: true,
+                    allows_orange: false,
+                }),
+                pending_window: Duration::ZERO,
+            },
+        )
+        .is_none());
+
+        // Ineligible: agy repo-admin and merge must NOT spawn.
+        for (method, path) in [
+            ("PATCH", "/repos/org/repo"),
+            ("PUT", "/repos/org/repo/pulls/7/merge"),
+        ] {
+            let held = hold_one_for(&app.hold, "agy", method, path, br#"{}"#);
+            assert!(
+                spawn_auto_approve_if_eligible(
+                    &app,
+                    AutoApproveWindowParams {
+                        held_id: held.id.clone(),
+                        identity: "agy".into(),
+                        route: "github".into(),
+                        method: method.into(),
+                        path: path.into(),
+                        body: br#"{}"#.to_vec(),
+                        initial_generation: 1,
+                        initial_max_tier: AutopilotMaxTier::Green,
+                        initial_grant: Some(MatchedHoldGrant {
+                            grant_id: "grant:agy".into(),
+                            allows_green: true,
+                            allows_orange: false,
+                        }),
+                        pending_window: Duration::ZERO,
+                    },
+                )
+                .is_none(),
+                "{method} {path} must never spawn auto-approve even for agy"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn in_window_recheck_enforces_held_entry_caller_scoping() {
+        let policy = r#"version = 1
+[listen]
+proxy = "127.0.0.1:8080"
+[passthrough]
+public_authority = "gate.example.test"
+[[identity]]
+name = "agy"
+caller_key_sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
+[[identity]]
+name = "muse"
+caller_key_sha256 = "2222222222222222222222222222222222222222222222222222222222222222"
+[[route]]
+name = "github"
+host = "api.github.com"
+mode = "passthrough"
+[[grant]]
+identity = "agy"
+route = "github"
+methods = ["POST"]
+decision = "hold"
+path_patterns = ["/repos/*/*/issues"]
+autopilot_tiers = ["green"]
+[[grant]]
+identity = "muse"
+route = "github"
+methods = ["POST"]
+decision = "hold"
+path_patterns = ["/repos/*/*/issues"]
+autopilot_tiers = ["green"]
+[autopilot]
+max_tier = "green"
+pending_window_secs = 10
+"#;
+        let buf = SharedBuf::default();
+        let (app, _path, _dir) = make_test_app(policy, buf.clone());
+
+        // Hold the entry under authenticated identity "muse", but pass params.identity = "agy"
+        // so the initial & pre-approve checks pass and ONLY the in-lock re-check (which reads
+        // the held entry's authenticated identity `id`) catches the caller mismatch.
+        let muse_issue = hold_one_for(
+            &app.hold,
+            "muse",
+            "POST",
+            "/repos/org/repo/issues",
+            br#"{"title":"hi"}"#,
+        );
+        let outcome = run_auto_approve_window(
+            &app,
+            AutoApproveWindowParams {
+                held_id: muse_issue.id.clone(),
+                identity: "agy".into(),
+                route: "github".into(),
+                method: "POST".into(),
+                path: "/repos/org/repo/issues".into(),
+                body: br#"{"title":"hi"}"#.to_vec(),
+                initial_generation: 1,
+                initial_max_tier: AutopilotMaxTier::Green,
+                initial_grant: Some(MatchedHoldGrant {
+                    grant_id: "grant:agy".into(),
+                    allows_green: true,
+                    allows_orange: false,
+                }),
+                pending_window: Duration::from_millis(10),
+            },
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            AutoApproveWindowOutcome::CancelledByPolicy,
+            "in-lock re-check must classify using held entry identity (muse -> Orange) and refuse"
+        );
+        let audit = buf.contents();
+        assert!(
+            audit.contains(r#""cancel_reason":"in_lock_recheck_cancelled""#),
+            "expected in_lock_recheck_cancelled audit line, got: {audit}"
+        );
+        assert!(
+            audit.contains(r#""classifier_version":"per_caller_v1""#),
+            "expected bumped classifier_version in cancelled audit line, got: {audit}"
+        );
     }
 }
