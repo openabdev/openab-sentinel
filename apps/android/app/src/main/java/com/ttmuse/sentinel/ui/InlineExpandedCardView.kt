@@ -19,8 +19,11 @@ import android.view.ViewConfiguration
 import android.view.animation.DecelerateInterpolator
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.TableLayout
+import android.widget.TableRow
 import android.widget.TextView
 import androidx.core.view.ViewCompat
 import com.ttmuse.sentinel.R
@@ -845,18 +848,67 @@ class InlineExpandedCardView(
                             marginEnd = (8 * density).toInt()
                         }
                     })
-                    contentRow.addView(TextView(context).apply {
-                        SafeMarkdownRenderer.configureRenderedMarkdownTextView(
-                            textView = this,
-                            renderedText = SafeMarkdownRenderer.renderToSpannable(
-                                source = field.value,
-                                style = mdStyle,
-                                onLinkClick = { url -> onOpenMarkdownUrl(url) }
-                            ),
-                            primaryTextColor = primaryText
-                        )
-                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                    })
+                    val parsedDoc = SafeMarkdownRenderer.parseCached(field.value)
+                    val hasTable = parsedDoc.blocks.any { it is SafeMarkdownBlock.Table }
+                    if (!hasTable) {
+                        contentRow.addView(TextView(context).apply {
+                            SafeMarkdownRenderer.configureRenderedMarkdownTextView(
+                                textView = this,
+                                renderedText = SafeMarkdownRenderer.renderBlocksToSpannable(
+                                    blocks = parsedDoc.blocks,
+                                    style = mdStyle,
+                                    onLinkClick = { url -> onOpenMarkdownUrl(url) }
+                                ),
+                                primaryTextColor = primaryText
+                            )
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                        })
+                    } else {
+                        val blocksColumn = LinearLayout(context).apply {
+                            orientation = LinearLayout.VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                        }
+                        val proseSegment = mutableListOf<SafeMarkdownBlock>()
+                        fun flushProseSegment() {
+                            if (proseSegment.isEmpty()) return
+                            blocksColumn.addView(TextView(context).apply {
+                                SafeMarkdownRenderer.configureRenderedMarkdownTextView(
+                                    textView = this,
+                                    renderedText = SafeMarkdownRenderer.renderBlocksToSpannable(
+                                        blocks = proseSegment.toList(),
+                                        style = mdStyle,
+                                        onLinkClick = { url -> onOpenMarkdownUrl(url) }
+                                    ),
+                                    primaryTextColor = primaryText
+                                )
+                                layoutParams = LinearLayout.LayoutParams(
+                                    LinearLayout.LayoutParams.MATCH_PARENT,
+                                    LinearLayout.LayoutParams.WRAP_CONTENT
+                                ).apply { bottomMargin = (6 * density).toInt() }
+                            })
+                            proseSegment.clear()
+                        }
+                        for (block in parsedDoc.blocks) {
+                            if (block is SafeMarkdownBlock.Table) {
+                                flushProseSegment()
+                                blocksColumn.addView(
+                                    buildNativeMarkdownTableView(
+                                        table = block,
+                                        style = mdStyle,
+                                        primaryTextColor = primaryText,
+                                        borderColor = borderColor,
+                                        headerBgColor = codeBgColor,
+                                        zebraBgColor = if (isDark) Color.argb(12, 255, 255, 255) else Color.argb(8, 0, 0, 0),
+                                        density = density
+                                    )
+                                )
+                            } else {
+                                proseSegment.add(block)
+                            }
+                        }
+                        flushProseSegment()
+                        contentRow.addView(blocksColumn)
+                    }
                     box.addView(contentRow)
                 } else {
                     box.addView(TextView(context).apply {
@@ -1173,5 +1225,100 @@ class InlineExpandedCardView(
             .setDuration(220L)
             .setInterpolator(DecelerateInterpolator())
             .start()
+    }
+
+    private fun buildNativeMarkdownTableView(
+        table: SafeMarkdownBlock.Table,
+        style: SafeMarkdownStyle,
+        primaryTextColor: Int,
+        borderColor: Int,
+        headerBgColor: Int,
+        zebraBgColor: Int,
+        density: Float
+    ): View {
+        val scrollView = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (4 * density).toInt()
+                bottomMargin = (6 * density).toInt()
+            }
+        }
+        val tableLayout = TableLayout(context).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                setStroke((1 * density).toInt().coerceAtLeast(1), borderColor)
+                cornerRadius = 6f * density
+            }
+            val padPx = (1 * density).toInt().coerceAtLeast(1)
+            setPadding(padPx, padPx, padPx, padPx)
+        }
+
+        val cellPadH = (8 * density).toInt()
+        val cellPadV = (5 * density).toInt()
+        val cellMaxWidth = (220 * density).toInt()
+        val cellMinWidth = (56 * density).toInt()
+
+        fun gravityFor(colIndex: Int): Int {
+            val align = if (colIndex < table.alignments.size) {
+                table.alignments[colIndex]
+            } else {
+                SafeMarkdownTableAlignment.LEFT
+            }
+            return when (align) {
+                SafeMarkdownTableAlignment.LEFT -> Gravity.START or Gravity.TOP
+                SafeMarkdownTableAlignment.CENTER -> Gravity.CENTER_HORIZONTAL or Gravity.TOP
+                SafeMarkdownTableAlignment.RIGHT -> Gravity.END or Gravity.TOP
+            }
+        }
+
+        fun buildRow(
+            cells: List<List<SafeMarkdownInline>>,
+            isHeader: Boolean,
+            rowBgColor: Int
+        ): TableRow {
+            return TableRow(context).apply {
+                setBackgroundColor(rowBgColor)
+                for (colIndex in table.headers.indices) {
+                    val cellInlines = if (colIndex < cells.size) cells[colIndex] else emptyList()
+                    val cellView = TextView(context).apply {
+                        SafeMarkdownRenderer.configureRenderedMarkdownTextView(
+                            textView = this,
+                            renderedText = SafeMarkdownRenderer.renderInlinesToSpannable(
+                                inlines = cellInlines,
+                                style = style,
+                                bold = isHeader,
+                                onLinkClick = { url -> onOpenMarkdownUrl(url) }
+                            ),
+                            primaryTextColor = primaryTextColor
+                        )
+                        textSize = 12f
+                        gravity = gravityFor(colIndex)
+                        minWidth = cellMinWidth
+                        maxWidth = cellMaxWidth
+                        setPadding(cellPadH, cellPadV, cellPadH, cellPadV)
+                    }
+                    addView(cellView)
+                }
+            }
+        }
+
+        tableLayout.addView(buildRow(table.headers, isHeader = true, rowBgColor = headerBgColor))
+        table.rows.forEachIndexed { rowIdx, rowCells ->
+            tableLayout.addView(View(context).apply {
+                setBackgroundColor(borderColor)
+                layoutParams = TableLayout.LayoutParams(
+                    TableLayout.LayoutParams.MATCH_PARENT,
+                    (1 * density).toInt().coerceAtLeast(1)
+                )
+            })
+            val rowBg = if (rowIdx % 2 == 1) zebraBgColor else Color.TRANSPARENT
+            tableLayout.addView(buildRow(rowCells, isHeader = false, rowBgColor = rowBg))
+        }
+
+        scrollView.addView(tableLayout)
+        return scrollView
     }
 }

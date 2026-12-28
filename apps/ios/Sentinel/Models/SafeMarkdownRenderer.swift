@@ -15,14 +15,27 @@ enum SafeMarkdownInline: Equatable {
     case image(alt: String, url: String)
 }
 
-/// Block AST node produced by `SafeMarkdownRenderer` (`#487`).
+/// Column alignment for GFM pipe tables (`#489`).
+enum SafeMarkdownTableAlignment: Equatable {
+    case left
+    case center
+    case right
+}
+
+/// Block AST node produced by `SafeMarkdownRenderer` (`#487`, `#489`).
 enum SafeMarkdownBlock: Equatable {
     case heading(level: Int, inlines: [SafeMarkdownInline])
     case paragraph(inlines: [SafeMarkdownInline])
     case codeBlock(language: String?, code: String)
     case blockquote(inlines: [SafeMarkdownInline])
     case bulletItem(indent: Int, inlines: [SafeMarkdownInline])
+    case taskItem(checked: Bool, indent: Int, inlines: [SafeMarkdownInline])
     case numberedItem(number: String, indent: Int, inlines: [SafeMarkdownInline])
+    case table(
+        headers: [[SafeMarkdownInline]],
+        alignments: [SafeMarkdownTableAlignment],
+        rows: [[[SafeMarkdownInline]]]
+    )
     case thematicBreak
 }
 
@@ -47,10 +60,10 @@ struct SafeMarkdownDocument: Equatable {
 ///   recursion depth + operation budget proportional to input length) so adversarial
 ///   untrusted payloads cannot stall the UI thread.
 ///
-/// Explicit non-goals for `#487`/`#488`:
-/// - Markdown tables (`| col |`) and GFM task lists (`- [x]`) are intentionally out of
-///   scope and tracked in a follow-up issue. The Raw toggle preserves full fidelity with
-///   zero information loss.
+/// GFM extensions (`#489`):
+/// - GFM task lists (`- [ ]` / `- [x]` / `- [X]`) render as read-only visual checkboxes.
+/// - GFM pipe tables (`| col | col |`) render natively with bounded column/row limits
+///   (`maxTableColumns`, `maxTableRows`) and strictly O(n) single-pass cell splitting.
 enum SafeMarkdownRenderer {
     private static let markdownFieldLabels: Set<String> = [
         "comment",
@@ -60,6 +73,8 @@ enum SafeMarkdownRenderer {
     ]
 
     private static let maxInlineDepth = 16
+    static let maxTableColumns = 16
+    static let maxTableRows = 100
 
     private final class CachedDocument: NSObject {
         let document: SafeMarkdownDocument
@@ -249,11 +264,17 @@ enum SafeMarkdownRenderer {
                 continue
             }
 
-            // 5. Bullet list item (- / * / + followed by space)
+            // 5. Bullet or GFM task list item (- / * / + followed by space)
             if let bullet = parseBulletItem(line) {
-                let (inlines, steps) = parseInlinesWithStats(bullet.text)
-                totalWorkSteps += steps
-                blocks.append(.bulletItem(indent: bullet.indent, inlines: inlines))
+                if let task = parseTaskPrefix(bullet.text) {
+                    let (inlines, steps) = parseInlinesWithStats(task.text)
+                    totalWorkSteps += steps
+                    blocks.append(.taskItem(checked: task.checked, indent: bullet.indent, inlines: inlines))
+                } else {
+                    let (inlines, steps) = parseInlinesWithStats(bullet.text)
+                    totalWorkSteps += steps
+                    blocks.append(.bulletItem(indent: bullet.indent, inlines: inlines))
+                }
                 index += 1
                 continue
             }
@@ -267,7 +288,14 @@ enum SafeMarkdownRenderer {
                 continue
             }
 
-            // 7. Paragraph: gather consecutive plain lines until blank or another block starter
+            // 7. GFM Pipe Table (header row + delimiter row + optional body rows)
+            if let tableResult = parseTable(lines: lines, startIndex: index, workSteps: &totalWorkSteps) {
+                blocks.append(tableResult.block)
+                index = tableResult.nextIndex
+                continue
+            }
+
+            // 8. Paragraph: gather consecutive plain lines until blank or another block starter
             var paraLines: [String] = [line]
             index += 1
             while index < lines.count {
@@ -279,7 +307,8 @@ enum SafeMarkdownRenderer {
                     || isThematicBreak(nextTrimmed)
                     || nextTrimmed.hasPrefix(">")
                     || parseBulletItem(nextLine) != nil
-                    || parseNumberedItem(nextLine) != nil {
+                    || parseNumberedItem(nextLine) != nil
+                    || isTableStart(lines: lines, at: index, workSteps: &totalWorkSteps) {
                     break
                 }
                 paraLines.append(nextLine)
@@ -388,6 +417,297 @@ enum SafeMarkdownRenderer {
         guard afterDelim.first == " " || afterDelim.first == "\t" else { return nil }
         let text = String(afterDelim.dropFirst()).trimmingCharacters(in: .whitespaces)
         return ("\(digits)\(delim)", min(indent, 4), text)
+    }
+
+    private static func parseTaskPrefix(_ text: String) -> (checked: Bool, text: String)? {
+        let chars = Array(text)
+        guard chars.count >= 3, chars[0] == "[", chars[2] == "]" else { return nil }
+        let checked: Bool
+        switch chars[1] {
+        case " ":
+            checked = false
+        case "x", "X":
+            checked = true
+        default:
+            return nil
+        }
+        if chars.count == 3 {
+            return (checked, "")
+        }
+        guard chars[3] == " " || chars[3] == "\t" else { return nil }
+        let remainder = String(chars[4...]).trimmingCharacters(in: .whitespaces)
+        return (checked, remainder)
+    }
+
+    private static func isTableStart(lines: [String], at index: Int, workSteps: inout Int) -> Bool {
+        guard index + 1 < lines.count else { return false }
+        let headerLine = lines[index]
+        guard headerLine.contains("|") else { return false }
+        guard let alignments = parseTableDelimiterRow(lines[index + 1], workSteps: &workSteps) else {
+            return false
+        }
+        guard let headerCells = splitTableRow(
+            headerLine,
+            maxCells: maxTableColumns,
+            rejectOverflow: true,
+            workSteps: &workSteps
+        ) else {
+            return false
+        }
+        return headerCells.count == alignments.count
+    }
+
+    private static func parseTable(
+        lines: [String],
+        startIndex: Int,
+        workSteps: inout Int
+    ) -> (block: SafeMarkdownBlock, nextIndex: Int)? {
+        guard startIndex + 1 < lines.count else { return nil }
+        let headerLine = lines[startIndex]
+        guard headerLine.contains("|") else { return nil }
+        guard let alignments = parseTableDelimiterRow(lines[startIndex + 1], workSteps: &workSteps) else {
+            return nil
+        }
+        guard let headerRawCells = splitTableRow(
+            headerLine,
+            maxCells: maxTableColumns,
+            rejectOverflow: true,
+            workSteps: &workSteps
+        ), headerRawCells.count == alignments.count else {
+            return nil
+        }
+
+        let columnCount = alignments.count
+        var parsedHeaders: [[SafeMarkdownInline]] = []
+        parsedHeaders.reserveCapacity(columnCount)
+        for cell in headerRawCells {
+            let (inlines, steps) = parseInlinesWithStats(cell)
+            workSteps += steps
+            parsedHeaders.append(inlines)
+        }
+
+        var parsedRows: [[[SafeMarkdownInline]]] = []
+        var rowIndex = startIndex + 2
+        while rowIndex < lines.count && parsedRows.count < maxTableRows {
+            let rowLine = lines[rowIndex]
+            let rowTrimmed = rowLine.trimmingCharacters(in: .whitespaces)
+            if rowTrimmed.isEmpty
+                || parseFenceStart(rowTrimmed) != nil
+                || parseHeading(rowTrimmed) != nil
+                || isThematicBreak(rowTrimmed)
+                || rowTrimmed.hasPrefix(">")
+                || parseBulletItem(rowLine) != nil
+                || parseNumberedItem(rowLine) != nil
+                || !rowLine.contains("|") {
+                break
+            }
+            guard let rawCells = splitTableRow(
+                rowLine,
+                maxCells: columnCount,
+                rejectOverflow: false,
+                workSteps: &workSteps
+            ) else {
+                break
+            }
+
+            var rowInlines: [[SafeMarkdownInline]] = []
+            rowInlines.reserveCapacity(columnCount)
+            for col in 0..<columnCount {
+                if col < rawCells.count && !rawCells[col].isEmpty {
+                    let (inlines, steps) = parseInlinesWithStats(rawCells[col])
+                    workSteps += steps
+                    rowInlines.append(inlines)
+                } else {
+                    rowInlines.append([])
+                }
+            }
+            parsedRows.append(rowInlines)
+            rowIndex += 1
+        }
+
+        return (.table(headers: parsedHeaders, alignments: alignments, rows: parsedRows), rowIndex)
+    }
+
+    private static func parseTableDelimiterRow(
+        _ line: String,
+        workSteps: inout Int
+    ) -> [SafeMarkdownTableAlignment]? {
+        var hasDash = false
+        var pipeCount = 0
+        for ch in line {
+            workSteps += 1
+            switch ch {
+            case "-":
+                hasDash = true
+            case "|":
+                pipeCount += 1
+                if pipeCount > maxTableColumns + 2 {
+                    return nil
+                }
+            case ":", " ", "\t":
+                break
+            default:
+                return nil
+            }
+        }
+        guard hasDash else { return nil }
+        guard let cells = splitTableRow(
+            line,
+            maxCells: maxTableColumns,
+            rejectOverflow: true,
+            workSteps: &workSteps
+        ), !cells.isEmpty else {
+            return nil
+        }
+
+        var alignments: [SafeMarkdownTableAlignment] = []
+        alignments.reserveCapacity(cells.count)
+        for cell in cells {
+            guard !cell.isEmpty else { return nil }
+            let chars = Array(cell)
+            var s = 0
+            var e = chars.count
+            let leadingColon = chars[s] == ":"
+            if leadingColon { s += 1 }
+            let trailingColon = e > s && chars[e - 1] == ":"
+            if trailingColon { e -= 1 }
+            guard s < e else { return nil }
+            for idx in s..<e {
+                if chars[idx] != "-" { return nil }
+            }
+            if leadingColon && trailingColon {
+                alignments.append(.center)
+            } else if trailingColon {
+                alignments.append(.right)
+            } else {
+                alignments.append(.left)
+            }
+        }
+        return alignments
+    }
+
+    /// Single-pass O(L) GFM table row splitter that respects escaped pipes (`\|`)
+    /// and inline code spans (`` `a | b` ``), and stops early once `maxCells` is exceeded.
+    private static func splitTableRow(
+        _ line: String,
+        maxCells: Int,
+        rejectOverflow: Bool,
+        workSteps: inout Int
+    ) -> [String]? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let chars = Array(trimmed)
+        guard !chars.isEmpty else { return nil }
+
+        var start = 0
+        var end = chars.count
+        if chars[start] == "|" {
+            start += 1
+        }
+        if end > start && chars[end - 1] == "|" {
+            var backslashes = 0
+            var k = end - 2
+            while k >= start && chars[k] == "\\" {
+                backslashes += 1
+                k -= 1
+            }
+            if backslashes % 2 == 0 {
+                end -= 1
+            }
+        }
+        if start == end && chars.count == 1 {
+            return nil
+        }
+
+        // Pre-index last occurrence of each backtick run length ONLY if line contains backticks (O(L))
+        var lastTickPos: [Int: Int] = [:]
+        var hasBacktick = false
+        var scan = start
+        while scan < end {
+            if chars[scan] == "`" {
+                hasBacktick = true
+                break
+            }
+            scan += 1
+        }
+        if hasBacktick {
+            var j = start
+            while j < end {
+                workSteps += 1
+                if chars[j] == "`" {
+                    var run = 1
+                    while j + run < end && chars[j + run] == "`" {
+                        run += 1
+                    }
+                    lastTickPos[run] = j
+                    j += run
+                } else {
+                    j += 1
+                }
+            }
+        }
+
+        var cells: [String] = []
+        var current = ""
+        var inCodeTicks = 0
+        var i = start
+
+        while i < end {
+            workSteps += 1
+            let ch = chars[i]
+
+            if inCodeTicks == 0 {
+                if ch == "`" {
+                    var run = 1
+                    while i + run < end && chars[i + run] == "`" {
+                        run += 1
+                    }
+                    if let last = lastTickPos[run], last > i {
+                        inCodeTicks = run
+                    }
+                    current.append(contentsOf: chars[i..<(i + run)])
+                    i += run
+                    continue
+                }
+                if ch == "\\" && i + 1 < end && chars[i + 1] == "|" {
+                    current.append("|")
+                    i += 2
+                    continue
+                }
+                if ch == "|" {
+                    cells.append(current.trimmingCharacters(in: .whitespaces))
+                    current = ""
+                    if cells.count >= maxCells {
+                        return rejectOverflow ? nil : cells
+                    }
+                    i += 1
+                    continue
+                }
+            } else {
+                if ch == "`" {
+                    var run = 1
+                    while i + run < end && chars[i + run] == "`" {
+                        run += 1
+                    }
+                    current.append(contentsOf: chars[i..<(i + run)])
+                    if run == inCodeTicks {
+                        inCodeTicks = 0
+                    }
+                    i += run
+                    continue
+                }
+                if ch == "\\" && i + 1 < end && chars[i + 1] == "|" {
+                    current.append("|")
+                    i += 2
+                    continue
+                }
+            }
+
+            current.append(ch)
+            i += 1
+        }
+
+        cells.append(current.trimmingCharacters(in: .whitespaces))
+        return cells
     }
 
     // MARK: - Linear / Work-Bounded Inline Parser
@@ -850,8 +1170,16 @@ enum SafeMarkdownRenderer {
                 return flattenInlines(inlines)
             case .bulletItem(_, let inlines):
                 return "• " + flattenInlines(inlines)
+            case .taskItem(let checked, _, let inlines):
+                return (checked ? "☑ " : "☐ ") + flattenInlines(inlines)
             case .numberedItem(let number, _, let inlines):
                 return "\(number) " + flattenInlines(inlines)
+            case .table(let headers, _, let rows):
+                var lines = [headers.map { flattenInlines($0) }.joined(separator: " | ")]
+                for row in rows {
+                    lines.append(row.map { flattenInlines($0) }.joined(separator: " | "))
+                }
+                return lines.joined(separator: "\n")
             case .thematicBreak:
                 return "---"
             }
