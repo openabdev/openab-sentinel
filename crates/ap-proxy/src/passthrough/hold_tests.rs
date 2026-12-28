@@ -5407,7 +5407,7 @@ decision = "hold"
         .await;
 
         let ev = store.get_event(&id, now).unwrap();
-        assert_eq!(ev.risk, sentinel_gate_core::RiskLevel::Red);
+        assert_eq!(ev.risk, sentinel_gate_core::RiskLevel::Orange);
         assert_eq!(ev.action, "合併 PR #42");
         assert_eq!(ev.target, "s4-org/s4-private");
         assert_eq!(ev.title, "S4 Private PR");

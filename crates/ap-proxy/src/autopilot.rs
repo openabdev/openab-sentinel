@@ -28,11 +28,12 @@ use crate::audit_sink::AuditSink;
 use crate::hold::ApproveResult;
 use crate::passthrough::{still_held, PtApp};
 
-/// Classifier version recorded on every Autopilot decision audit line.
-pub const CLASSIFIER_VERSION: &str = "per_caller_v1";
-
 /// Version recorded on every 3-layer Override Preference tier-decision audit line (`#460`).
 pub const TIER_PIPELINE_VERSION: &str = "override_pref_v1";
+
+/// Classifier version recorded on every Autopilot decision audit line (aligned with
+/// [`TIER_PIPELINE_VERSION`] so `TierDecisionRec` and `AutopilotDecisionRec` agree).
+pub const CLASSIFIER_VERSION: &str = TIER_PIPELINE_VERSION;
 
 /// Authenticated caller identity eligible for the Phase 1 daily-workflow Green allowlist
 /// (`openabdev/openab-sentinel#377`).
@@ -145,6 +146,7 @@ impl TierDecision {
     /// Convert this tier decision into a secret-free [`TierDecisionRec`] for structured auditing.
     pub fn to_audit_rec(
         &self,
+        request_id: &str,
         identity: &str,
         route: &str,
         method: &str,
@@ -153,6 +155,7 @@ impl TierDecision {
     ) -> TierDecisionRec {
         TierDecisionRec {
             event: "tier_decision",
+            request_id: request_id.to_string(),
             identity: identity.to_string(),
             route: route.to_string(),
             method: method.to_string(),
@@ -188,9 +191,22 @@ pub fn classify_tier_decision(
     // Layer 1: Default base tier is always GREEN.
     let base_tier = RiskLevel::None;
 
-    // Layer 2: Canonical operation category -> owner override preference table lookup.
-    let category = classify_operation_category(method, path, body);
-    let override_tier = overrides.get(category).map(tier_level_to_risk_level);
+    // Layer 2: Evaluate ALL matching canonical operation categories and take the maximum
+    // configured override tier across them so batched/multi-category operations (e.g.
+    // `mergePullRequest` + `deleteRepository` or `DELETE .../protection`) can never mask
+    // a higher-tier category behind a lower-tier one (`#460` B2).
+    let categories = classify_operation_categories(method, path, body);
+    let mut category = categories[0];
+    let mut override_level: Option<TierLevel> = None;
+    for &cat in &categories {
+        if let Some(level) = overrides.get(cat) {
+            if override_level.is_none_or(|cur| level > cur) {
+                override_level = Some(level);
+                category = cat;
+            }
+        }
+    }
+    let override_tier = override_level.map(tier_level_to_risk_level);
 
     // Layer 3: Deterministic payload & structural pattern scan (hard escalate-only invariant).
     let (pattern_tier, scan_categories) = scan_payload_patterns(method, path, body);
@@ -225,99 +241,131 @@ pub fn classify_autopilot_risk_for_caller(
     classify_tier_decision(&TierOverrides::seeded_defaults(), method, path, body).final_tier
 }
 
-/// Extract the canonical operation category for Layer 2 `[tier_overrides]` lookup (`#460`).
-pub fn classify_operation_category(method: &str, path: &str, body: Option<&[u8]>) -> &'static str {
+/// Classify an HTTP request into ALL matching canonical Layer 2 operation categories (`#460`).
+///
+/// Always returns a non-empty, deduplicated list. For batched GraphQL mutations or REST
+/// endpoints matching multiple categories (e.g. `DELETE /repos/{o}/{r}/branches/{b}/protection`
+/// matching both `delete` and `repo_settings`), every matching category is returned so
+/// [`classify_tier_decision`] takes `max(override_tier)` across all of them.
+pub fn classify_operation_categories(
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Vec<&'static str> {
     let method_upper = method.trim().to_ascii_uppercase();
     let raw_path = path.split(['?', '#']).next().unwrap_or("");
     let Some(canon) = ap_core::canon::canonicalize_for_classified_match(raw_path) else {
-        return "other";
+        return vec!["other"];
     };
     if canon.had_param_or_encoding {
-        return "other";
+        return vec!["other"];
     }
     let clean_path = canon.canonical.as_str();
     let segs: Vec<&str> = clean_path.split('/').skip(1).collect();
 
-    // 1. Merge (REST & GraphQL).
-    if is_merge_action(method, path, body) {
-        return "merge";
-    }
+    let mut cats: Vec<&'static str> = Vec::new();
+    let mut push_unique = |cat: &'static str| {
+        if !cats.contains(&cat) {
+            cats.push(cat);
+        }
+    };
 
-    // 2. Destructive HTTP DELETE operations.
-    if method_upper == "DELETE" {
-        return "delete";
-    }
-
-    // 3. Repository settings / admin REST actions.
-    if is_repo_admin_rest_action(&method_upper, &segs) {
-        return "repo_settings";
-    }
-
-    // 4. GraphQL mutations.
+    // 1. GraphQL mutations: inspect EVERY mutation field in the selected operation so
+    // batched mutations (e.g. `mergePullRequest` + `deleteRepository` or `addComment` +
+    // unknown mutation) contribute all of their categories.
     if method_upper == "POST" && clean_path.eq_ignore_ascii_case("/graphql") {
         if let Some(bytes) = body {
             if ap_core::policy::parse_json_no_dup_keys(bytes).is_ok() {
                 if let Some(fields) = ap_core::github::extract_graphql_mutation_fields(bytes) {
                     if !fields.is_empty() {
-                        if fields.iter().any(|f| f == "mergePullRequest") {
-                            return "merge";
-                        }
-                        if fields.iter().any(|f| is_repo_admin_graphql_mutation(f)) {
-                            return "repo_settings";
-                        }
-                        if fields.iter().any(|f| f.starts_with("delete")) {
-                            return "delete";
-                        }
-                        if fields.iter().all(|f| {
-                            matches!(
+                        for f in &fields {
+                            let mut matched = false;
+                            if f == "mergePullRequest" {
+                                push_unique("merge");
+                                matched = true;
+                            }
+                            if is_repo_admin_graphql_mutation(f) {
+                                push_unique("repo_settings");
+                                matched = true;
+                            }
+                            if f.starts_with("delete") {
+                                push_unique("delete");
+                                matched = true;
+                            }
+                            if matches!(
                                 f.as_str(),
                                 "addComment"
                                     | "updateIssueComment"
                                     | "addReaction"
                                     | "addPullRequestReviewComment"
                                     | "updatePullRequestReviewComment"
-                            )
-                        }) {
-                            return "comment";
+                            ) {
+                                push_unique("comment");
+                                matched = true;
+                            }
+                            if f == "addLabelsToLabelable" {
+                                push_unique("label");
+                                matched = true;
+                            }
+                            if matches!(f.as_str(), "createIssue" | "updateIssue") {
+                                push_unique("issue_create");
+                                matched = true;
+                            }
+                            if matches!(f.as_str(), "createPullRequest" | "updatePullRequest") {
+                                push_unique("pr_create");
+                                matched = true;
+                            }
+                            if f == "addPullRequestReview" {
+                                push_unique("verdict_markers");
+                                matched = true;
+                            }
+                            if !matched {
+                                push_unique("other");
+                            }
                         }
-                        if fields.iter().all(|f| f == "addLabelsToLabelable") {
-                            return "label";
-                        }
-                        if fields
-                            .iter()
-                            .all(|f| matches!(f.as_str(), "createIssue" | "updateIssue"))
-                        {
-                            return "issue_create";
-                        }
-                        if fields.iter().all(|f| {
-                            matches!(f.as_str(), "createPullRequest" | "updatePullRequest")
-                        }) {
-                            return "pr_create";
-                        }
-                        if fields.iter().all(|f| f == "addPullRequestReview") {
-                            return "verdict_markers";
-                        }
+                        return cats;
                     }
                 }
             }
         }
-        return "other";
+        return vec!["other"];
+    }
+
+    // 2. REST merge actions.
+    if is_merge_action(method, path, body) {
+        push_unique("merge");
+    }
+
+    // 3. HTTP DELETE (repo/ref/comment/branch-protection/etc.).
+    if method_upper == "DELETE" {
+        push_unique("delete");
+    }
+
+    // 4. Repository settings / admin REST actions (evaluated alongside DELETE so e.g.
+    // `DELETE /repos/{o}/{r}/branches/{b}/protection` matches both `delete` and `repo_settings`).
+    if is_repo_admin_rest_action(&method_upper, &segs) {
+        push_unique("repo_settings");
     }
 
     // 5. Git ref mutations / force-push.
     if is_git_ref_mutation(&method_upper, &segs) {
         if method_upper == "PATCH" && body_has_force_true(body) {
-            return "force_push";
+            push_unique("force_push");
+        } else {
+            push_unique("ref_mutation");
         }
-        return "ref_mutation";
     }
 
-    // 6. Verdict markers: commit statuses & PR reviews.
+    if !cats.is_empty() {
+        return cats;
+    }
+
+    // 6. Verdict markers & daily workflow REST endpoints.
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let non_empty = |s: &str| !s.is_empty();
     let hex_sha = |s: &str| (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit());
 
-    match (method_upper.as_str(), segs.as_slice()) {
+    let single = match (method_upper.as_str(), segs.as_slice()) {
         // GitHub: commit status.
         ("POST", [r, o, repo, statuses, sha])
             if r.eq_ignore_ascii_case("repos")
@@ -437,6 +485,24 @@ pub fn classify_operation_category(method: &str, path: &str, body: Option<&[u8]>
         {
             "comment"
         }
+        // Discord: post a message to a channel.
+        ("POST", [api, v, channels, chan_id, messages])
+            if api.eq_ignore_ascii_case("api")
+                && v.eq_ignore_ascii_case("v10")
+                && channels.eq_ignore_ascii_case("channels")
+                && digits(chan_id)
+                && messages.eq_ignore_ascii_case("messages") =>
+        {
+            "comment"
+        }
+        ("POST", [api, channels, chan_id, messages])
+            if api.eq_ignore_ascii_case("api")
+                && channels.eq_ignore_ascii_case("channels")
+                && digits(chan_id)
+                && messages.eq_ignore_ascii_case("messages") =>
+        {
+            "comment"
+        }
         // GitHub: labels.
         ("POST", [r, o, repo, issues, num, labels])
             if r.eq_ignore_ascii_case("repos")
@@ -449,7 +515,13 @@ pub fn classify_operation_category(method: &str, path: &str, body: Option<&[u8]>
             "label"
         }
         _ => "other",
-    }
+    };
+    vec![single]
+}
+
+/// Extract the primary canonical operation category for Layer 2 `[tier_overrides]` lookup (`#460`).
+pub fn classify_operation_category(method: &str, path: &str, body: Option<&[u8]>) -> &'static str {
+    classify_operation_categories(method, path, body)[0]
 }
 
 fn is_git_ref_mutation(method_upper: &str, segs: &[&str]) -> bool {
@@ -466,8 +538,12 @@ fn body_has_force_true(body: Option<&[u8]>) -> bool {
     let Some(bytes) = body else {
         return false;
     };
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return false;
+    }
+    let Ok(val) = ap_core::policy::parse_json_no_dup_keys(bytes) else {
+        // Fail closed: duplicate-key or malformed JSON on a git-ref PATCH is treated as force_push.
+        return true;
     };
     val.get("force").and_then(|v| v.as_bool()) == Some(true)
 }
@@ -502,7 +578,10 @@ pub fn scan_payload_patterns(
             if method_upper == "POST" && canon.canonical.eq_ignore_ascii_case("/graphql") {
                 match body {
                     None => push_cat("malformed_graphql", RiskLevel::Red),
-                    Some(bytes) if ap_core::policy::parse_json_no_dup_keys(bytes).is_err() => {
+                    Some(bytes)
+                        if ap_core::policy::parse_json_no_dup_keys(bytes).is_err()
+                            || !ap_core::github::is_valid_inspectable_graphql(bytes) =>
+                    {
                         push_cat("malformed_graphql", RiskLevel::Red);
                     }
                     Some(_) => {}
@@ -512,32 +591,20 @@ pub fn scan_payload_patterns(
     }
 
     // Payload content pattern scan (deterministic, linear-time, placeholder-allowlisted).
+    // Scans BOTH the raw UTF-8 body AND recursively decoded JSON string values/keys so
+    // JSON `\uXXXX` escapes (e.g. `\u0067hp_...`) cannot bypass Layer 3 scanning (`#460` B3).
+    // Coverage scope: inspects request body bytes (path/query are handled by canonicalization
+    // & route/grant policy, not body-pattern scanning).
     if let Some(bytes) = body {
         if !bytes.is_empty() {
-            let text = String::from_utf8_lossy(bytes);
-            if contains_private_key_block(&text) {
-                push_cat("credential_private_key", RiskLevel::Red);
-            }
-            if contains_github_token(&text) {
-                push_cat("credential_github_token", RiskLevel::Red);
-            }
-            if contains_aws_access_key(&text) {
-                push_cat("credential_aws_key", RiskLevel::Red);
-            }
-            if contains_sentinel_caller_key(&text) {
-                push_cat("credential_sentinel_key", RiskLevel::Red);
-            }
-            if contains_api_secret_token(&text) {
-                push_cat("credential_api_token", RiskLevel::Red);
-            }
-            if contains_tailnet_ip(&text) {
-                push_cat("infra_tailnet_ip", RiskLevel::Orange);
-            }
-            if contains_private_rfc1918_ip(&text) {
-                push_cat("infra_private_ip", RiskLevel::Orange);
-            }
-            if contains_tailnet_hostname(&text) {
-                push_cat("infra_tailnet_host", RiskLevel::Orange);
+            let raw_text = String::from_utf8_lossy(bytes);
+            scan_text_patterns(&raw_text, &mut push_cat);
+            if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(bytes) {
+                let mut decoded = Vec::new();
+                collect_json_strings(&json_val, &mut decoded);
+                for s in &decoded {
+                    scan_text_patterns(s, &mut push_cat);
+                }
             }
         }
     }
@@ -545,16 +612,69 @@ pub fn scan_payload_patterns(
     (tier, categories)
 }
 
+fn collect_json_strings(val: &serde_json::Value, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                out.push(k.clone());
+                collect_json_strings(v, out);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+fn scan_text_patterns(text: &str, push_cat: &mut impl FnMut(&'static str, RiskLevel)) {
+    if contains_private_key_block(text) {
+        push_cat("credential_private_key", RiskLevel::Red);
+    }
+    if contains_github_token(text) {
+        push_cat("credential_github_token", RiskLevel::Red);
+    }
+    if contains_aws_access_key(text) {
+        push_cat("credential_aws_key", RiskLevel::Red);
+    }
+    if contains_sentinel_caller_key(text) {
+        push_cat("credential_sentinel_key", RiskLevel::Red);
+    }
+    if contains_api_secret_token(text) {
+        push_cat("credential_api_token", RiskLevel::Red);
+    }
+    if contains_tailnet_ip(text) {
+        push_cat("infra_tailnet_ip", RiskLevel::Orange);
+    }
+    if contains_private_rfc1918_ip(text) {
+        push_cat("infra_private_ip", RiskLevel::Orange);
+    }
+    if contains_tailnet_hostname(text) {
+        push_cat("infra_tailnet_host", RiskLevel::Orange);
+    }
+}
+
 fn contains_private_key_block(text: &str) -> bool {
-    if let Some(start) = text.find("-----BEGIN ") {
-        let rest = &text[start + "-----BEGIN ".len()..];
-        if let Some(end) = rest.find("PRIVATE KEY-----") {
+    const BEGIN: &str = "-----BEGIN ";
+    const END: &str = "PRIVATE KEY-----";
+    let mut offset = 0;
+    while let Some(rel_start) = text[offset..].find(BEGIN) {
+        let label_start = offset + rel_start + BEGIN.len();
+        let rest = &text[label_start..];
+        if let Some(end) = rest.find(END) {
             let label = &rest[..end];
-            return label.len() <= 32
+            if label.len() <= 32
                 && label
                     .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ');
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
+            {
+                return true;
+            }
         }
+        offset = label_start;
     }
     false
 }
@@ -603,7 +723,7 @@ fn contains_aws_access_key(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i + 20 <= bytes.len() {
-        if &bytes[i..i + 4] == b"AKIA" {
+        if &bytes[i..i + 4] == b"AKIA" || &bytes[i..i + 4] == b"ASIA" {
             let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
             let after_ok = i + 20 == bytes.len() || !bytes[i + 20].is_ascii_alphanumeric();
             let tail_ok = bytes[i + 4..i + 20]
@@ -885,25 +1005,10 @@ pub fn evaluate_autopilot(
     }
 }
 
-/// Extract deterministic scan category names only (NEVER matched values or payload bytes).
+/// Extract deterministic Layer 3 pattern-scan category names only (NEVER matched values,
+/// payload bytes, or Layer 2 operation categories), aligned with [`TierDecisionRec::scan_categories`].
 pub fn extract_scan_categories(method: &str, path: &str, body: Option<&[u8]>) -> Vec<String> {
-    let mut categories = Vec::new();
-    if is_merge_action(method, path, body) {
-        categories.push("merge_action".to_string());
-    }
-    if is_repo_admin_action(method, path, body) {
-        categories.push("repo_admin_action".to_string());
-    }
-    if method.trim().eq_ignore_ascii_case("DELETE") {
-        categories.push("delete_action".to_string());
-    }
-    let (_, pattern_cats) = scan_payload_patterns(method, path, body);
-    for cat in pattern_cats {
-        if !categories.contains(&cat) {
-            categories.push(cat);
-        }
-    }
-    categories
+    scan_payload_patterns(method, path, body).1
 }
 
 /// Inputs describing one Autopilot auto-approval decision audit line.
@@ -929,7 +1034,7 @@ pub fn try_record_autopilot_decision(
         approver: APPROVER_AUTOPILOT,
         owner_presence_verified: false,
         decision_source: DECISION_SOURCE_AUTOPILOT,
-        final_tier: risk_level_str(input.final_tier),
+        final_tier: tier_display_str(input.final_tier),
         scan_categories: extract_scan_categories(input.method, input.path, input.body),
         classifier_version: CLASSIFIER_VERSION,
         policy_generation: input.policy_generation,
@@ -958,7 +1063,7 @@ fn build_autopilot_rec(
         approver: APPROVER_AUTOPILOT,
         owner_presence_verified: false,
         decision_source,
-        final_tier: risk_level_str(final_tier),
+        final_tier: tier_display_str(final_tier),
         scan_categories: extract_scan_categories(method, path, body),
         classifier_version: CLASSIFIER_VERSION,
         policy_generation,
@@ -1046,13 +1151,13 @@ pub async fn run_auto_approve_window(
     let Some(initial_grant) = params.initial_grant.as_ref() else {
         return AutoApproveWindowOutcome::NotEligible;
     };
-    let initial_overrides = app
-        .policy
-        .cached_loaded()
-        .map(|l| l.snap.tier_overrides().clone())
-        .unwrap_or_default();
+    // Fail closed when the cached policy snapshot is unavailable (`#460` B5): never fall back
+    // to `seeded_defaults()`, which could downgrade owner-raised overrides.
+    let Some(initial_loaded) = app.policy.cached_loaded() else {
+        return AutoApproveWindowOutcome::NotEligible;
+    };
     let initial_final_risk = classify_tier_decision(
-        &initial_overrides,
+        initial_loaded.snap.tier_overrides(),
         &params.method,
         &params.path,
         Some(&params.body),
@@ -1305,14 +1410,15 @@ pub fn spawn_auto_approve_with_deadline(
         return None;
     }
     let grant = params.initial_grant.as_ref()?;
-    let overrides = app
-        .policy
-        .cached_loaded()
-        .map(|l| l.snap.tier_overrides().clone())
-        .unwrap_or_default();
-    let final_risk =
-        classify_tier_decision(&overrides, &params.method, &params.path, Some(&params.body))
-            .final_tier;
+    // Fail closed when the cached policy snapshot is unavailable (`#460` B5).
+    let loaded = app.policy.cached_loaded()?;
+    let final_risk = classify_tier_decision(
+        loaded.snap.tier_overrides(),
+        &params.method,
+        &params.path,
+        Some(&params.body),
+    )
+    .final_tier;
     if evaluate_autopilot(
         final_risk,
         params.initial_max_tier,
@@ -1621,7 +1727,7 @@ pending_window_secs = 10
 
     #[test]
     fn classify_autopilot_risk_three_layer_override_defaults() {
-        // Layer 1 default GREEN: issue/PR create & edit, verdict markers, and unoverridden writes.
+        // Layer 1 default GREEN: issue/PR create & edit, verdict markers, and comments.
         for (method, path) in [
             ("POST", "/repos/org/repo/issues"),
             ("PATCH", "/repos/org/repo/issues/12"),
@@ -1632,9 +1738,7 @@ pending_window_secs = 10
                 "/repos/org/repo/statuses/0123456789abcdef0123456789abcdef01234567",
             ),
             ("POST", "/repos/org/repo/pulls/42/reviews"),
-            ("POST", "/repos/org/repo/pulls/42/requested_reviewers"),
             ("PATCH", "/repos/org/repo/pulls/comments/99"),
-            ("POST", "/repos/org/repo/releases"),
         ] {
             assert_eq!(
                 classify_autopilot_risk(method, path, Some(br#"{}"#)),
@@ -2047,7 +2151,8 @@ pending_window_secs = 10
             assert_eq!(rec["approver"], "autopilot");
             assert_eq!(rec["owner_presence_verified"], false);
             assert_eq!(rec["decision_source"], "autopilot");
-            assert_eq!(rec["final_tier"], "none");
+            assert_eq!(rec["final_tier"], "green");
+            assert_eq!(rec["classifier_version"], TIER_PIPELINE_VERSION);
         }
     }
 
@@ -2722,7 +2827,7 @@ pending_window_secs = 10
             assert!(d.scan_categories.is_empty());
         }
 
-        // Unclassified writes also default to Layer 1 GREEN unless overridden or pattern-escalated.
+        // Unclassified writes fail closed to RED via seeded `other = "red"` (`#460` B1).
         for (method, path) in [
             ("POST", "/repos/openabdev/openab-sentinel/releases"),
             (
@@ -2734,9 +2839,9 @@ pending_window_secs = 10
             let d = classify_tier_decision(&overrides, method, path, Some(br#"{}"#));
             assert_eq!(d.base_tier, RiskLevel::None);
             assert_eq!(d.category, "other");
-            assert_eq!(d.override_tier, None);
+            assert_eq!(d.override_tier, Some(RiskLevel::Red));
             assert_eq!(d.pattern_tier, RiskLevel::None);
-            assert_eq!(d.final_tier, RiskLevel::None);
+            assert_eq!(d.final_tier, RiskLevel::Red);
         }
     }
 
@@ -2958,6 +3063,7 @@ pending_window_secs = 10
             Some(body.as_bytes()),
         );
         let rec = decision.to_audit_rec(
+            "hold-req-77",
             "agy",
             "github",
             "POST",
@@ -2979,6 +3085,7 @@ pending_window_secs = 10
         );
         let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(v["event"], "tier_decision");
+        assert_eq!(v["request_id"], "hold-req-77");
         assert_eq!(v["base_tier"], "green");
         assert_eq!(v["category"], "verdict_markers");
         assert_eq!(v["override_tier"], serde_json::Value::Null);
@@ -2989,6 +3096,332 @@ pending_window_secs = 10
         assert_eq!(
             v["scan_categories"],
             serde_json::json!(["credential_github_token"])
+        );
+    }
+
+    #[test]
+    fn b1_unclassified_actions_fail_closed_to_red_under_any_grant() {
+        let overrides = TierOverrides::seeded_defaults();
+        let cases: Vec<(&str, &str, &str, Option<&[u8]>)> = vec![
+            (
+                "unknown REST write",
+                "POST",
+                "/repos/openabdev/openab-sentinel/releases",
+                Some(br#"{"tag_name":"v1.0.0"}"#),
+            ),
+            (
+                "unknown GraphQL mutation",
+                "POST",
+                "/graphql",
+                Some(br#"{"query":"mutation { createDeployment(input: {}) { clientMutationId } }"}"#),
+            ),
+            (
+                "mixed comment + unknown GraphQL batch",
+                "POST",
+                "/graphql",
+                Some(
+                    br#"{"query":"mutation { a: addComment(input: {}) { clientMutationId } b: createDeployment(input: {}) { clientMutationId } }"}"#,
+                ),
+            ),
+            ("no-body GraphQL", "POST", "/graphql", None),
+            (
+                "malformed GraphQL syntax",
+                "POST",
+                "/graphql",
+                Some(br#"{"query":"mutation { broken("}"#),
+            ),
+            (
+                "force_push seeded fail-closed",
+                "PATCH",
+                "/repos/openabdev/openab-sentinel/git/refs/heads/main",
+                Some(br#"{"sha":"deadbeef","force":true}"#),
+            ),
+            (
+                "ref_mutation seeded fail-closed",
+                "POST",
+                "/repos/openabdev/openab-sentinel/git/refs",
+                Some(br#"{"ref":"refs/heads/feat","sha":"deadbeef"}"#),
+            ),
+            (
+                "duplicate-key force_push fails closed",
+                "PATCH",
+                "/repos/openabdev/openab-sentinel/git/refs/heads/main",
+                Some(br#"{"sha":"deadbeef","force":false,"force":true}"#),
+            ),
+        ];
+
+        for (label, method, path, body) in cases {
+            let d = classify_tier_decision(&overrides, method, path, body);
+            assert_eq!(
+                d.final_tier,
+                RiskLevel::Red,
+                "{label}: expected Red, got {d:?}"
+            );
+            for max_tier in [
+                AutopilotMaxTier::Off,
+                AutopilotMaxTier::Green,
+                AutopilotMaxTier::Orange,
+            ] {
+                assert_eq!(
+                    evaluate_autopilot(d.final_tier, max_tier, true, true),
+                    AutopilotOutcome::ManualHold,
+                    "{label}: Red must always hold under max_tier={max_tier:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn b2_multi_category_batched_graphql_and_rest_take_max_override_tier() {
+        let overrides = TierOverrides::seeded_defaults();
+
+        // Batched GraphQL: mergePullRequest (Orange) + deleteRepository (Red) -> MUST be Red.
+        let batch_merge_delete = br#"{"query":"mutation { m: mergePullRequest(input: {}) { clientMutationId } d: deleteRepository(input: {}) { clientMutationId } }"}"#;
+        let d = classify_tier_decision(&overrides, "POST", "/graphql", Some(batch_merge_delete));
+        assert_eq!(d.override_tier, Some(RiskLevel::Red));
+        assert_eq!(d.final_tier, RiskLevel::Red);
+        assert_eq!(
+            evaluate_autopilot(d.final_tier, AutopilotMaxTier::Orange, true, true),
+            AutopilotOutcome::ManualHold
+        );
+
+        // Transport consistency: DELETE branch protection (REST) vs deleteBranchProtectionRule (GraphQL)
+        // both match `delete` AND `repo_settings`, so lowering one while keeping the other Red stays Red.
+        let custom = TierOverrides::seeded_defaults().with_override("delete", TierLevel::Orange);
+        let rest_del_bp = classify_tier_decision(
+            &custom,
+            "DELETE",
+            "/repos/openabdev/openab-sentinel/branches/main/protection",
+            None,
+        );
+        let gql_del_bp = classify_tier_decision(
+            &custom,
+            "POST",
+            "/graphql",
+            Some(br#"{"query":"mutation { deleteBranchProtectionRule(input: {}) { clientMutationId } }"}"#),
+        );
+        assert_eq!(rest_del_bp.final_tier, RiskLevel::Red);
+        assert_eq!(gql_del_bp.final_tier, RiskLevel::Red);
+        assert_eq!(rest_del_bp.category, "repo_settings");
+        assert_eq!(gql_del_bp.category, "repo_settings");
+    }
+
+    #[test]
+    fn b3_layer3_catches_json_unicode_escapes_and_second_private_key_block_and_asia_keys() {
+        let overrides = TierOverrides::seeded_defaults();
+
+        // (a) JSON \uXXXX escape hiding a ghp_ token (`\u0067` == 'g').
+        let escaped_ghp = format!(r#"{{"body":"ghp_{}"}}"#, "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6");
+        let d_ghp = classify_tier_decision(
+            &overrides,
+            "POST",
+            "/repos/openabdev/openab-sentinel/issues/1/comments",
+            Some(escaped_ghp.as_bytes()),
+        );
+        assert_eq!(d_ghp.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_ghp.final_tier, RiskLevel::Red);
+        assert!(
+            d_ghp
+                .scan_categories
+                .contains(&"credential_github_token".to_string()),
+            "expected credential_github_token, got {:?}",
+            d_ghp.scan_categories
+        );
+
+        // (a2) JSON \uXXXX escape hiding an AWS ASIA temporary key (`\u0041` == 'A').
+        let escaped_asia = br#"{"body":"ASIA1234567890ABCDEF"}"#;
+        let d_asia = classify_tier_decision(
+            &overrides,
+            "POST",
+            "/repos/openabdev/openab-sentinel/issues/1/comments",
+            Some(escaped_asia),
+        );
+        assert_eq!(d_asia.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_asia.final_tier, RiskLevel::Red);
+        assert!(d_asia
+            .scan_categories
+            .contains(&"credential_aws_key".to_string()));
+
+        // (b) Benign `-----BEGIN CERTIFICATE-----` followed by a real private key block.
+        let multi_pem = br#"{"body":"-----BEGIN CERTIFICATE-----
+MIIBIjAN...
+-----END CERTIFICATE-----
+-----BEGIN RSA PRIVATE KEY-----
+MIIEpAIBAAKCAQEA...
+-----END RSA PRIVATE KEY-----"}"#;
+        let d_pem = classify_tier_decision(
+            &overrides,
+            "POST",
+            "/repos/openabdev/openab-sentinel/issues/1/comments",
+            Some(multi_pem),
+        );
+        assert_eq!(d_pem.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_pem.final_tier, RiskLevel::Red);
+        assert!(
+            d_pem
+                .scan_categories
+                .contains(&"credential_private_key".to_string()),
+            "expected credential_private_key, got {:?}",
+            d_pem.scan_categories
+        );
+    }
+
+    #[test]
+    fn b4_tier_decision_and_autopilot_decision_audit_records_align_and_join() {
+        let overrides = TierOverrides::seeded_defaults();
+        let method = "PUT";
+        let path = "/repos/openabdev/openab-sentinel/pulls/42/merge";
+        let body = br#"{"merge_method":"squash","commit_message":"deploy to 100.64.1.2"}"#;
+        let req_id = "hold-join-99";
+
+        let td = classify_tier_decision(&overrides, method, path, Some(body));
+        let tier_rec = td.to_audit_rec(req_id, "agy", "github", method, path, 5);
+
+        let buf = SharedBuf::default();
+        let sink = AuditSink::new(Box::new(buf.clone()));
+        sink.write_tier_decision(&tier_rec);
+        let ap_rec = try_record_autopilot_decision(
+            DecisionRecordInput {
+                request_id: req_id,
+                grant_id: "g-orange",
+                final_tier: td.final_tier,
+                method,
+                path,
+                body: Some(body),
+                policy_generation: 5,
+            },
+            &sink,
+        )
+        .expect("autopilot audit write must succeed");
+
+        let lines: Vec<serde_json::Value> = buf
+            .contents()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        let v_tier = &lines[0];
+        let v_ap = &lines[1];
+
+        // 1-to-1 correlation on request_id and aligned version/final_tier/scan_categories.
+        assert_eq!(v_tier["request_id"], req_id);
+        assert_eq!(v_ap["request_id"], req_id);
+        assert_eq!(v_tier["classifier_version"], TIER_PIPELINE_VERSION);
+        assert_eq!(v_ap["classifier_version"], TIER_PIPELINE_VERSION);
+        assert_eq!(v_tier["final_tier"], "orange");
+        assert_eq!(v_ap["final_tier"], "orange");
+        assert_eq!(v_tier["scan_categories"], v_ap["scan_categories"]);
+        assert_eq!(
+            v_ap["scan_categories"],
+            serde_json::json!(["infra_tailnet_ip"])
+        );
+        // Never mix Layer 2 operation categories (`merge_action`, etc.) into scan_categories.
+        assert!(!ap_rec.scan_categories.iter().any(|c| c == "merge_action"));
+    }
+
+    #[tokio::test]
+    async fn b5_cached_loaded_none_fails_closed_without_falling_back_to_seeds() {
+        let buf = SharedBuf::default();
+        let toml = policy_toml("green", r#"["green"]"#);
+        let (app, policy_path, _guard) = make_test_app(&toml, buf);
+
+        // Delete the policy file and trigger `current()` so `cached_loaded()` becomes `None`.
+        std::fs::remove_file(&policy_path).unwrap();
+        assert!(app.policy.current().is_none());
+        assert!(app.policy.cached_loaded().is_none());
+
+        let grant = MatchedHoldGrant {
+            grant_id: "g1".to_string(),
+            allows_green: true,
+            allows_orange: false,
+        };
+        let make_params = || AutoApproveWindowParams {
+            held_id: "h-none".to_string(),
+            identity: "agent-a".to_string(),
+            route: "github".to_string(),
+            method: "POST".to_string(),
+            path: "/repos/org/repo/issues/1/comments".to_string(),
+            body: br#"{"body":"hello"}"#.to_vec(),
+            initial_generation: 1,
+            initial_max_tier: AutopilotMaxTier::Green,
+            initial_grant: Some(grant.clone()),
+            pending_window: Duration::ZERO,
+        };
+
+        assert!(
+            spawn_auto_approve_with_deadline(&app, make_params()).is_none(),
+            "spawn_auto_approve_with_deadline must fail closed when cached_loaded() is None"
+        );
+        assert_eq!(
+            run_auto_approve_window(&app, make_params()).await,
+            AutoApproveWindowOutcome::NotEligible,
+            "run_auto_approve_window must fail closed when cached_loaded() is None"
+        );
+    }
+
+    #[test]
+    fn b6_malformed_graphql_validates_query_presence_and_graphql_syntax() {
+        let overrides = TierOverrides::seeded_defaults();
+        let bad_bodies: &[(&str, Option<&[u8]>)] = &[
+            ("no body", None),
+            ("invalid json", Some(br#"{not json"#)),
+            ("missing query field", Some(br#"{"variables":{}}"#)),
+            ("empty query string", Some(br#"{"query":"   "}"#)),
+            ("non-string query", Some(br#"{"query":123}"#)),
+            ("broken graphql syntax", Some(br#"{"query":"mutation { broken("}"#)),
+            (
+                "duplicate json keys",
+                Some(br#"{"query":"mutation { addComment(input: {}) { clientMutationId } }","query":"mutation { deleteRepository(input: {}) { clientMutationId } }"}"#),
+            ),
+        ];
+
+        for (label, body) in bad_bodies {
+            let d = classify_tier_decision(&overrides, "POST", "/graphql", *body);
+            assert_eq!(
+                d.pattern_tier,
+                RiskLevel::Red,
+                "{label}: expected pattern_tier Red, got {d:?}"
+            );
+            assert_eq!(d.final_tier, RiskLevel::Red, "{label}");
+            assert!(
+                d.scan_categories.contains(&"malformed_graphql".to_string()),
+                "{label}: expected malformed_graphql in {:?}",
+                d.scan_categories
+            );
+        }
+
+        // Valid GraphQL mutation does NOT trip malformed_graphql.
+        let ok_gql = br#"{"query":"mutation { addComment(input: {}) { clientMutationId } }"}"#;
+        let d_ok = classify_tier_decision(&overrides, "POST", "/graphql", Some(ok_gql));
+        assert_eq!(d_ok.pattern_tier, RiskLevel::None);
+        assert_eq!(d_ok.final_tier, RiskLevel::None);
+        assert!(d_ok.scan_categories.is_empty());
+    }
+
+    #[test]
+    fn merge_holds_under_green_only_grant_and_max_tier() {
+        let overrides = TierOverrides::seeded_defaults();
+        let rest_merge = classify_tier_decision(
+            &overrides,
+            "PUT",
+            "/repos/openabdev/openab-sentinel/pulls/42/merge",
+            Some(br#"{"merge_method":"squash"}"#),
+        );
+        assert_eq!(rest_merge.final_tier, RiskLevel::Orange);
+
+        // Under a green-only grant (allows_green = true, allows_orange = false), merge MUST hold
+        // regardless of whether global max_tier is Green or Orange (Orange > Green).
+        assert_eq!(
+            evaluate_autopilot(rest_merge.final_tier, AutopilotMaxTier::Green, true, false),
+            AutopilotOutcome::ManualHold
+        );
+        assert_eq!(
+            evaluate_autopilot(rest_merge.final_tier, AutopilotMaxTier::Orange, true, false),
+            AutopilotOutcome::ManualHold
+        );
+        assert_eq!(
+            evaluate_autopilot(rest_merge.final_tier, AutopilotMaxTier::Green, true, true),
+            AutopilotOutcome::ManualHold
         );
     }
 }

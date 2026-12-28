@@ -1467,6 +1467,7 @@ pub(crate) async fn handle_inner(
                 drain,
                 token_admitted,
                 autopilot: policy.snap.autopilot().clone(),
+                tier_overrides: policy.snap.tier_overrides().clone(),
                 matched_hold_grant,
             })
             .await;

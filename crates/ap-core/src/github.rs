@@ -523,6 +523,45 @@ pub fn extract_graphql_mutation_fields(body: &[u8]) -> Option<Vec<String>> {
     }
 }
 
+/// Validate that a GraphQL HTTP JSON body contains a non-empty, syntactically valid GraphQL
+/// document whose selected operation can be unambiguously resolved and expanded (`#460`).
+///
+/// Returns `false` (fail-closed) when:
+/// - the body is not valid JSON or lacks a non-empty string `query` field,
+/// - `operationName` is non-string/non-null, ambiguous, or mismatched,
+/// - the GraphQL document fails to parse,
+/// - duplicate fragment names or cyclic/missing fragment spreads exist,
+/// - the selected operation is a subscription or expands to zero fields.
+pub fn is_valid_inspectable_graphql(body: &[u8]) -> bool {
+    let Some((val, op_name)) = parse_graphql_envelope(body) else {
+        return false;
+    };
+    let Some(query_str) = val.get("query").and_then(|q| q.as_str()) else {
+        return false;
+    };
+    if query_str.trim().is_empty() {
+        return false;
+    }
+    let Ok(doc) = parse_query::<&str>(query_str) else {
+        return false;
+    };
+    let Some((op, fragments)) = select_graphql_operation(&doc, op_name.as_deref()) else {
+        return false;
+    };
+    let selection_set = match op {
+        OperationDefinition::Mutation(m) => &m.selection_set,
+        OperationDefinition::Query(q) => &q.selection_set,
+        OperationDefinition::SelectionSet(s) => s,
+        OperationDefinition::Subscription(_) => return false,
+    };
+    let mut fields = Vec::new();
+    let mut visited = HashSet::new();
+    if expand_selection_set(selection_set, &fragments, &mut visited, &mut fields).is_err() {
+        return false;
+    }
+    !fields.is_empty()
+}
+
 /// Normalized CI state across both GitHub REST and GraphQL enrichment paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]

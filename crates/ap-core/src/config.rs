@@ -88,7 +88,8 @@ pub struct Config {
     /// Owner per-operation-category tier overrides (`openabdev/openab-sentinel#460`).
     ///
     /// Layer 2 of the 3-layer Override Preference pipeline. When omitted from `policy.toml`,
-    /// seeded defaults apply (`merge = "orange"`, `delete = "red"`, `repo_settings = "red"`).
+    /// seeded defaults apply (`merge = "orange"`, `delete = "red"`, `repo_settings = "red"`,
+    /// `force_push = "red"`, `ref_mutation = "red"`, `other = "red"`).
     /// Any key explicitly set in `[tier_overrides]` overrides its seeded default without code changes.
     #[serde(default)]
     pub tier_overrides: TierOverrides,
@@ -196,10 +197,14 @@ pub const CANONICAL_TIER_CATEGORIES: &[&str] = &[
 ///
 /// Seeded defaults (overridable in `policy.toml` without code changes):
 /// - `merge = "orange"` (owner-confirmed)
-/// - `delete = "red"` (draft default, overridable)
-/// - `repo_settings = "red"` (draft default, overridable)
+/// - `delete = "red"` (fail-closed default, overridable)
+/// - `repo_settings = "red"` (fail-closed default, overridable)
+/// - `force_push = "red"` (fail-closed default pending owner review, overridable)
+/// - `ref_mutation = "red"` (fail-closed default pending owner review, overridable)
+/// - `other = "red"` (fail-closed default for unclassified actions, overridable)
 ///
-/// All other categories default to Layer 1 (`Green`) unless explicitly overridden here.
+/// Known low-risk daily categories (`verdict_markers`, `comment`, `issue_create`, `pr_create`,
+/// `label`) fall through to Layer 1 (`Green`) unless explicitly overridden here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TierOverrides {
     entries: BTreeMap<String, TierLevel>,
@@ -207,12 +212,15 @@ pub struct TierOverrides {
 
 impl TierOverrides {
     /// Returns the seeded default override table (`merge = orange`, `delete = red`,
-    /// `repo_settings = red`).
+    /// `repo_settings = red`, `force_push = red`, `ref_mutation = red`, `other = red`).
     pub fn seeded_defaults() -> Self {
         let mut entries = BTreeMap::new();
         entries.insert("merge".to_string(), TierLevel::Orange);
         entries.insert("delete".to_string(), TierLevel::Red);
         entries.insert("repo_settings".to_string(), TierLevel::Red);
+        entries.insert("force_push".to_string(), TierLevel::Red);
+        entries.insert("ref_mutation".to_string(), TierLevel::Red);
+        entries.insert("other".to_string(), TierLevel::Red);
         Self { entries }
     }
 
@@ -4806,8 +4814,10 @@ max_tier = "green"
             cfg.tier_overrides.get("repo_settings"),
             Some(TierLevel::Red)
         );
+        assert_eq!(cfg.tier_overrides.get("force_push"), Some(TierLevel::Red));
+        assert_eq!(cfg.tier_overrides.get("ref_mutation"), Some(TierLevel::Red));
+        assert_eq!(cfg.tier_overrides.get("other"), Some(TierLevel::Red));
         assert_eq!(cfg.tier_overrides.get("verdict_markers"), None);
-        assert_eq!(cfg.tier_overrides.get("other"), None);
     }
 
     #[test]

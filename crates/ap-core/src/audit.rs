@@ -176,7 +176,7 @@ pub struct AutopilotDecisionRec {
     pub owner_presence_verified: bool,
     /// Always `"autopilot"`.
     pub decision_source: &'static str,
-    /// Final post-escalation risk tier: `"none"`, `"orange"`, or `"red"`.
+    /// Final post-escalation risk tier: `"green"`, `"orange"`, or `"red"`.
     pub final_tier: &'static str,
     /// Deterministic scan category names only (never matched values).
     pub scan_categories: Vec<String>,
@@ -208,6 +208,8 @@ impl AutopilotDecisionRec {
 pub struct TierDecisionRec {
     /// Always `"tier_decision"`.
     pub event: &'static str,
+    /// Hold entry id (`held_id`) for 1-to-1 correlation with `HoldRec` and `AutopilotDecisionRec`.
+    pub request_id: String,
     pub identity: String,
     pub route: String,
     pub method: String,
@@ -455,7 +457,7 @@ mod tests {
             approver: "autopilot",
             owner_presence_verified: false,
             decision_source: "autopilot",
-            final_tier: "none",
+            final_tier: "green",
             scan_categories: vec![],
             classifier_version: "card_display_v1",
             policy_generation: 2,
@@ -522,6 +524,7 @@ mod tests {
     fn tier_decision_rec_json_keys_and_redaction_are_exact() {
         let rec = TierDecisionRec {
             event: "tier_decision",
+            request_id: "hold-42".into(),
             identity: "agy".into(),
             route: "github".into(),
             method: "POST".into(),
@@ -555,6 +558,7 @@ mod tests {
                 "path",
                 "pattern_tier",
                 "policy_generation",
+                "request_id",
                 "route",
                 "scan_categories",
             ]
