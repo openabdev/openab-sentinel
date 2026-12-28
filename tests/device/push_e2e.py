@@ -37,8 +37,10 @@ import shlex
 import subprocess
 import sys
 import time
+import unittest
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from typing import Any, Callable, Iterable, Optional, Sequence
 
 ALL_PLATFORMS = ("android", "ios")
@@ -48,9 +50,18 @@ DEFAULT_ANDROID_PKG = "com.ttmuse.sentinel"
 DEFAULT_ANDROID_ACTIVITY = "com.ttmuse.sentinel/.ui.MainActivity"
 DEFAULT_ANDROID_BG_PKG = "com.android.settings"
 DEFAULT_ANDROID_CHANNEL = "sentinel_approval_requests"
+DEFAULT_ANDROID_NOTIFICATION_ID = 22401
 DEFAULT_ANDROID_TAG_PREFIX = "sentinel_event_"
+DEFAULT_ANDROID_FALLBACK_TAG = "sentinel_event_generic"
 DEFAULT_ANDROID_TITLE = "Sentinel"
 DEFAULT_ANDROID_TEXT = "New approval request"
+MAX_SANITIZED_TAG_LENGTH = 48
+
+TRIGGER_ADAPTERS = ("cmd", "gh-gate")
+SERVER_AUDIT_ADAPTERS = ("cmd", "journalctl-ssh", "audit-jsonl-ssh")
+DEFAULT_SERVER_SERVICE = "openab-auth-proxy"
+DEFAULT_SERVER_AUDIT_SINCE = "2 minutes ago"
+DEFAULT_SERVER_AUDIT_TAIL_LINES = 200
 
 DEFAULT_IOS_BUNDLE_ID = "com.ttmuse.sentinel"
 DEFAULT_IOS_BG_BUNDLE_ID = "com.apple.Preferences"
@@ -152,6 +163,12 @@ class NotificationRecord:
     channel_id: Optional[str] = None
     title: Optional[str] = None
     text: Optional[str] = None
+    sub_text: Optional[str] = None
+    big_text: Optional[str] = None
+    summary_text: Optional[str] = None
+    info_text: Optional[str] = None
+    ticker: Optional[str] = None
+    extra_strings: tuple[str, ...] = ()
     post_time: Optional[int] = None
 
 
@@ -216,6 +233,7 @@ class RunConfig:
     android_activity: str = DEFAULT_ANDROID_ACTIVITY
     android_bg_pkg: str = DEFAULT_ANDROID_BG_PKG
     android_channel: str = DEFAULT_ANDROID_CHANNEL
+    android_tap_cmd: Optional[str] = None
     ios_udid: Optional[str] = None
     ios_device_id: Optional[str] = None
     ios_bundle_id: str = DEFAULT_IOS_BUNDLE_ID
@@ -223,8 +241,18 @@ class RunConfig:
     ios_lock_cmd: Optional[str] = None
     ios_notify_check_cmd: Optional[str] = None
     gate_url: Optional[str] = None
+    trigger_adapter: str = "cmd"
     trigger_cmd: Optional[str] = None
+    gh_gate_bin: Optional[str] = None
+    test_repo: Optional[str] = None
+    test_issue: Optional[str] = None
+    server_audit_adapter: str = "cmd"
     server_audit_cmd: Optional[str] = None
+    server_ssh_host: Optional[str] = None
+    server_service: str = DEFAULT_SERVER_SERVICE
+    server_audit_path: Optional[str] = None
+    server_audit_since: str = DEFAULT_SERVER_AUDIT_SINCE
+    server_audit_tail_lines: int = DEFAULT_SERVER_AUDIT_TAIL_LINES
     verify_card_cmd: Optional[str] = None
     timeout_secs: float = 15.0
     poll_interval_secs: float = 1.0
@@ -241,6 +269,8 @@ class RunConfig:
             vals.append(self.ios_udid)
         if self.ios_device_id:
             vals.append(self.ios_device_id)
+        if self.server_ssh_host:
+            vals.append(self.server_ssh_host)
         return tuple(vals)
 
 
@@ -319,12 +349,78 @@ _NOTIF_HEADER_RE = re.compile(
 )
 _CHANNEL_RE = re.compile(r"(?:channel|mChannelId|channelId)\s*=\s*([^\s,)]+)")
 _POST_TIME_RE = re.compile(r"postTime\s*=\s*(\d+)")
-_TITLE_RE = re.compile(
-    r"android\.title\s*=\s*(?:String\s*\((?P<paren>[^)]*)\)|String\[[^\]]*\]\s*\((?P<bracket>[^)]*)\)|(?P<plain>[^\n]+))"
+def _compile_extra_field_re(key: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"{re.escape(key)}\s*=\s*"
+        r"(?:(?:String|CharSequence)\s*\((?P<paren>[^)]*)\)|"
+        r"(?:String|CharSequence)\[[^\]]*\]\s*\((?P<bracket>[^)]*)\)|"
+        r"(?P<plain>[^\n]+))"
+    )
+
+
+_TITLE_RE = _compile_extra_field_re("android.title")
+_TEXT_RE = _compile_extra_field_re("android.text")
+_SUB_TEXT_RE = _compile_extra_field_re("android.subText")
+_BIG_TEXT_RE = _compile_extra_field_re("android.bigText")
+_SUMMARY_TEXT_RE = _compile_extra_field_re("android.summaryText")
+_INFO_TEXT_RE = _compile_extra_field_re("android.infoText")
+_TICKER_RE = re.compile(r"\btickerText\s*=\s*([^\n]+)")
+_ANY_EXTRA_STR_RE = re.compile(
+    r"^\s*([A-Za-z0-9_.$]+)\s*=\s*(?:String|CharSequence)(?:\[[^\]]*\])?\s*\(([^)]*)\)",
+    re.MULTILINE,
 )
-_TEXT_RE = re.compile(
-    r"android\.text\s*=\s*(?:String\s*\((?P<paren>[^)]*)\)|String\[[^\]]*\]\s*\((?P<bracket>[^)]*)\)|(?P<plain>[^\n]+))"
-)
+_TAG_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]")
+_BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+
+
+def fnv1a_32(value: str) -> int:
+    """Compute unsigned 32-bit FNV-1a hash matching Android ApprovalNotifier.fnv1a32."""
+    h = 0x811C9DC5
+    for byte in value.encode("utf-8"):
+        h ^= byte
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+def expected_android_notification_tag(event_id: Optional[str]) -> str:
+    """Return exact deterministic Android notification tag matching ApprovalNotifier.notificationTagForEvent."""
+    trimmed = (event_id or "").strip()
+    if not trimmed:
+        return DEFAULT_ANDROID_FALLBACK_TAG
+    sanitized = _TAG_SANITIZE_RE.sub("_", trimmed)[:MAX_SANITIZED_TAG_LENGTH]
+    digest = f"{fnv1a_32(trimmed):08x}"
+    return f"{DEFAULT_ANDROID_TAG_PREFIX}{sanitized}_{digest}"
+
+
+def parse_android_notification_tap_bounds(
+    xml_text: str,
+    *,
+    title: str = DEFAULT_ANDROID_TITLE,
+    text: str = DEFAULT_ANDROID_TEXT,
+) -> Optional[tuple[int, int]]:
+    """Find center (x, y) of a matching Sentinel notification in an Android uiautomator XML dump."""
+    if not xml_text or not xml_text.strip():
+        return None
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+
+    # Prefer matching the notification text ("New approval request"), fallback to title ("Sentinel")
+    for target in (text, title):
+        if not target:
+            continue
+        for node in root.iter("node"):
+            node_text = (node.attrib.get("text") or "").strip()
+            node_desc = (node.attrib.get("content-desc") or "").strip()
+            if node_text == target or target in node_desc:
+                bounds = node.attrib.get("bounds") or ""
+                m = _BOUNDS_RE.search(bounds)
+                if m:
+                    x1, y1, x2, y2 = (int(m.group(i)) for i in range(1, 5))
+                    if x2 > x1 and y2 > y1:
+                        return (x1 + x2) // 2, (y1 + y2) // 2
+    return None
 
 
 def _extract_bundle_str(match: Optional[re.Match[str]]) -> Optional[str]:
@@ -369,6 +465,39 @@ def parse_android_notifications(
 
         title = _extract_bundle_str(_TITLE_RE.search(chunk))
         text = _extract_bundle_str(_TEXT_RE.search(chunk))
+        sub_text = _extract_bundle_str(_SUB_TEXT_RE.search(chunk))
+        big_text = _extract_bundle_str(_BIG_TEXT_RE.search(chunk))
+        summary_text = _extract_bundle_str(_SUMMARY_TEXT_RE.search(chunk))
+        info_text = _extract_bundle_str(_INFO_TEXT_RE.search(chunk))
+
+        ticker_m = _TICKER_RE.search(chunk)
+        ticker: Optional[str] = None
+        if ticker_m:
+            raw_ticker = ticker_m.group(1).strip()
+            if raw_ticker and raw_ticker != "null":
+                ticker = raw_ticker
+
+        extra_strings: list[str] = []
+        seen_extras: set[str] = set()
+        for em in _ANY_EXTRA_STR_RE.finditer(chunk):
+            ekey = em.group(1)
+            eval_str = em.group(2).strip()
+            if not eval_str or eval_str == "null":
+                continue
+            if ekey in (
+                "android.title",
+                "android.text",
+                "android.subText",
+                "android.bigText",
+                "android.summaryText",
+                "android.infoText",
+                "android.template",
+            ):
+                continue
+            entry = f"{ekey}={eval_str}"
+            if entry not in seen_extras:
+                seen_extras.add(entry)
+                extra_strings.append(entry)
 
         records.append(
             NotificationRecord(
@@ -379,6 +508,12 @@ def parse_android_notifications(
                 channel_id=channel_id,
                 title=title,
                 text=text,
+                sub_text=sub_text,
+                big_text=big_text,
+                summary_text=summary_text,
+                info_text=info_text,
+                ticker=ticker,
+                extra_strings=tuple(extra_strings),
                 post_time=post_time,
             )
         )
@@ -663,7 +798,7 @@ def parse_push_audit_records(
 
 
 def parse_trigger_event_id(stdout: str) -> Optional[str]:
-    """Extract event_id from trigger hook stdout (JSON object or plain single token)."""
+    """Extract event_id from trigger output (JSON object, key=value line, or plain single token)."""
     text = (stdout or "").strip()
     if not text:
         return None
@@ -677,31 +812,82 @@ def parse_trigger_event_id(stdout: str) -> Optional[str]:
                         return val.strip()
         except ValueError:
             pass
+    ev_m = _LOG_EVENT_ID_RE.search(text)
+    if ev_m:
+        return ev_m.group(1)
     first_line = text.splitlines()[0].strip()
     if first_line and " " not in first_line:
         return first_line
     return None
 
 
+_PRIVACY_SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("url", re.compile(r"https?://\S+", re.IGNORECASE)),
+    ("github_pr_ref", re.compile(r"\b(?:PR\s*#\d+|pull/\d+|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+)\b", re.IGNORECASE)),
+    ("repo_slug", re.compile(r"\b[A-Za-z0-9][A-Za-z0-9_.-]{1,38}/[A-Za-z0-9][A-Za-z0-9_.-]{1,99}\b")),
+    ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")),
+    ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{16,}\b")),
+    ("api_secret_kv", re.compile(r"(?i)\b(?:api_key|token|secret|password|caller_key)\s*[:=]\s*\S{4,}")),
+    ("fcm_token", re.compile(r"\b[A-Za-z0-9_-]{8,}:APA91b[A-Za-z0-9_-]{16,}\b")),
+    ("hex_token", re.compile(r"\b[0-9a-fA-F]{64}\b")),
+    ("tailnet_host", re.compile(r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.ts\.net\b", re.IGNORECASE)),
+    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+)
+
+
 def check_notification_privacy(
-    record: NotificationRecord, event_id: Optional[str]
+    record: NotificationRecord,
+    event_id: Optional[str],
+    extra_prohibited: Iterable[str] = (),
 ) -> Optional[str]:
-    """Verify Sentinel's privacy invariant: visible title/text must never leak event_id."""
-    if not event_id:
-        return None
-    for field_name, val in (("title", record.title), ("text", record.text)):
-        if val and event_id in val:
+    """Verify Sentinel's privacy invariant across ALL parsed notification text & extras fields."""
+    fields: list[tuple[str, Optional[str]]] = [
+        ("title", record.title),
+        ("text", record.text),
+        ("sub_text", record.sub_text),
+        ("big_text", record.big_text),
+        ("summary_text", record.summary_text),
+        ("info_text", record.info_text),
+        ("ticker", record.ticker),
+    ]
+    for idx, extra_val in enumerate(record.extra_strings):
+        fields.append((f"extra[{idx}]", extra_val))
+
+    prohibited_literals = [s for s in extra_prohibited if s]
+    for field_name, val in fields:
+        if not val:
+            continue
+        if event_id and event_id in val:
             return f"privacy violation: event_id leaked in notification {field_name}"
+        for lit in prohibited_literals:
+            if lit in val:
+                return f"privacy violation: prohibited content leaked in notification {field_name}"
+        for pat_name, pat in _PRIVACY_SENSITIVE_PATTERNS:
+            if pat.search(val):
+                return f"privacy violation: sensitive {pat_name} leaked in notification {field_name}"
     return None
 
 
 def is_matching_sentinel_notification(
     record: NotificationRecord,
     config: RunConfig,
+    event_id: Optional[str] = None,
 ) -> bool:
-    """Return True if a NotificationRecord matches Sentinel's approval notification contract."""
+    """Return True if a NotificationRecord matches Sentinel's approval notification contract.
+
+    When `event_id` is provided, requires exact deterministic tag match against
+    `expected_android_notification_tag(event_id)` (matching `ApprovalNotifier.notificationTagForEvent`)
+    so notifications belonging to other events are rejected.
+    """
     if record.package != config.android_pkg:
         return False
+    if event_id is not None:
+        expected_tag = expected_android_notification_tag(event_id)
+        if record.tag != expected_tag:
+            return False
+        if record.channel_id and record.channel_id != config.android_channel:
+            return False
+        return True
     if record.channel_id and record.channel_id == config.android_channel:
         return True
     if record.tag and record.tag.startswith(DEFAULT_ANDROID_TAG_PREFIX):
@@ -742,6 +928,43 @@ class PushE2ERunner:
         return base
 
     def _trigger_card(self, platform: str, scenario: str) -> tuple[Optional[str], Optional[str]]:
+        adapter = self.config.trigger_adapter
+        if adapter == "gh-gate":
+            if not self.config.gh_gate_bin:
+                return None, "missing --gh-gate-bin / SENTINEL_GH_GATE_BIN (required for --trigger-adapter gh-gate)"
+            if not self.config.test_repo:
+                return None, "missing --test-repo / SENTINEL_TEST_REPO (required for --trigger-adapter gh-gate)"
+            if not self.config.test_issue:
+                return None, "missing --test-issue / SENTINEL_TEST_ISSUE (required for --trigger-adapter gh-gate)"
+            payload = json.dumps({"body": f"sentinel push_e2e trigger ({platform}/{scenario})"})
+            argv = [
+                self.config.gh_gate_bin,
+                "--reason",
+                f"sentinel push_e2e {platform}/{scenario}",
+                "-X",
+                "POST",
+                f"/repos/{self.config.test_repo}/issues/{self.config.test_issue}/comments",
+                "-d",
+                payload,
+            ]
+            res = self.cmd.run(
+                argv,
+                env_overrides={
+                    "SENTINEL_E2E_PLATFORM": platform,
+                    "SENTINEL_E2E_SCENARIO": scenario,
+                    **({"SENTINEL_GATE_URL": self.config.gate_url} if self.config.gate_url else {}),
+                },
+            )
+            event_id = parse_trigger_event_id(res.stdout) or parse_trigger_event_id(res.stderr)
+            if res.returncode != 0 and not event_id:
+                return None, f"gh-gate trigger failed (rc={res.returncode}): {res.stderr.strip()}"
+            if not event_id:
+                return None, "gh-gate trigger returned no event_id"
+            return event_id, None
+
+        if adapter != "cmd":
+            return None, f"unsupported --trigger-adapter: {adapter}"
+
         if not self.config.trigger_cmd:
             return None, (
                 "missing --trigger-cmd / SENTINEL_TRIGGER_CMD "
@@ -806,25 +1029,72 @@ class PushE2ERunner:
             return False, f"verify-card hook failed (rc={res.returncode}): {res.stderr.strip()}"
         return True, "verify-card hook passed"
 
-    def _poll_server_push_audit(
+    def _fetch_server_audit_output(
         self, platform: str, event_id: str, device_id: Optional[str] = None
-    ) -> tuple[bool, str, list[PushAuditRecord]]:
-        if not self.config.server_audit_cmd:
-            return False, "missing --server-audit-cmd / SENTINEL_AUDIT_CMD", []
-
-        deadline = self.clock() + self.config.timeout_secs
-        last_records: list[PushAuditRecord] = []
+    ) -> tuple[Optional[CommandResult], Optional[str]]:
+        adapter = self.config.server_audit_adapter
         env_overrides: dict[str, str] = {
             "SENTINEL_E2E_PLATFORM": platform,
             "SENTINEL_E2E_EVENT_ID": event_id,
         }
         if device_id:
             env_overrides["SENTINEL_E2E_DEVICE_ID"] = device_id
+
+        if adapter == "journalctl-ssh":
+            if not self.config.server_ssh_host:
+                return None, "missing --server-ssh-host / SENTINEL_SERVER_SSH_HOST (required for journalctl-ssh)"
+            if not self.config.server_service:
+                return None, "missing --server-service / SENTINEL_SERVER_SERVICE (required for journalctl-ssh)"
+            argv = [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                self.config.server_ssh_host,
+                "journalctl",
+                "-u",
+                self.config.server_service,
+                "--since",
+                self.config.server_audit_since,
+                "--no-pager",
+                "-o",
+                "cat",
+            ]
+            return self.cmd.run(argv, env_overrides=env_overrides), None
+
+        if adapter == "audit-jsonl-ssh":
+            if not self.config.server_ssh_host:
+                return None, "missing --server-ssh-host / SENTINEL_SERVER_SSH_HOST (required for audit-jsonl-ssh)"
+            if not self.config.server_audit_path:
+                return None, "missing --server-audit-path / SENTINEL_SERVER_AUDIT_PATH (required for audit-jsonl-ssh)"
+            argv = [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                self.config.server_ssh_host,
+                "tail",
+                "-n",
+                str(self.config.server_audit_tail_lines),
+                "--",
+                self.config.server_audit_path,
+            ]
+            return self.cmd.run(argv, env_overrides=env_overrides), None
+
+        if adapter != "cmd":
+            return None, f"unsupported --server-audit-adapter: {adapter}"
+
+        if not self.config.server_audit_cmd:
+            return None, "missing --server-audit-cmd / SENTINEL_AUDIT_CMD"
+        return self.cmd.run_hook(self.config.server_audit_cmd, env_overrides=env_overrides), None
+
+    def _poll_server_push_audit(
+        self, platform: str, event_id: str, device_id: Optional[str] = None
+    ) -> tuple[bool, str, list[PushAuditRecord]]:
+        deadline = self.clock() + self.config.timeout_secs
+        last_records: list[PushAuditRecord] = []
         while True:
-            res = self.cmd.run_hook(
-                self.config.server_audit_cmd,
-                env_overrides=env_overrides,
-            )
+            res, cfg_err = self._fetch_server_audit_output(platform, event_id, device_id=device_id)
+            if cfg_err is not None or res is None:
+                return False, cfg_err or "server audit adapter failed", []
             if res.returncode == 0:
                 records = parse_push_audit_records(
                     res.stdout, event_id=event_id, device_id=device_id
@@ -911,8 +1181,9 @@ class PushE2ERunner:
             for rec in records:
                 if rec.key in baseline_keys:
                     continue
-                if is_matching_sentinel_notification(rec, self.config):
-                    leak = check_notification_privacy(rec, event_id)
+                if is_matching_sentinel_notification(rec, self.config, event_id=event_id):
+                    prohibited = (self.config.test_repo,) if self.config.test_repo else ()
+                    leak = check_notification_privacy(rec, event_id, extra_prohibited=prohibited)
                     if leak:
                         return rec, leak
                     return rec, None
@@ -922,6 +1193,73 @@ class PushE2ERunner:
                     f"timed out after {self.config.timeout_secs:.1f}s with no Sentinel system notification",
                 )
             self.sleeper(self.config.poll_interval_secs)
+
+    def _android_tap_notification(
+        self, notif: NotificationRecord, event_id: str
+    ) -> tuple[bool, str, str]:
+        """Tap the posted Android notification via explicit hook or uiautomator shade tap (fail-closed)."""
+        if self.config.android_tap_cmd:
+            env_overrides = {
+                "SENTINEL_E2E_EVENT_ID": event_id,
+                "SENTINEL_E2E_NOTIFICATION_TAG": notif.tag or "",
+                "SENTINEL_E2E_NOTIFICATION_KEY": notif.key,
+            }
+            if self.config.android_serial:
+                env_overrides["ANDROID_SERIAL"] = self.config.android_serial
+            res = self.cmd.run_hook(self.config.android_tap_cmd, env_overrides=env_overrides)
+            if res.returncode != 0:
+                return False, "hook", f"android-tap-cmd failed (rc={res.returncode}): {res.stderr.strip()}"
+            return True, "hook", "android-tap-cmd succeeded"
+
+        expand_res = self.cmd.run(self._adb("shell", "cmd", "statusbar", "expand-notifications"))
+        if expand_res.returncode != 0:
+            return (
+                False,
+                "uiautomator_shade_tap",
+                f"failed to expand notification shade (rc={expand_res.returncode})",
+            )
+
+        dump_path = "/sdcard/sentinel_e2e_notif_ui.xml"
+        dump_res = self.cmd.run(self._adb("shell", "uiautomator", "dump", dump_path))
+        if dump_res.returncode != 0:
+            self.cmd.run(self._adb("shell", "cmd", "statusbar", "collapse"))
+            return (
+                False,
+                "uiautomator_shade_tap",
+                f"uiautomator dump failed (rc={dump_res.returncode})",
+            )
+
+        cat_res = self.cmd.run(self._adb("shell", "cat", dump_path))
+        if cat_res.returncode != 0 or not cat_res.stdout.strip():
+            self.cmd.run(self._adb("shell", "cmd", "statusbar", "collapse"))
+            return (
+                False,
+                "uiautomator_shade_tap",
+                "uiautomator XML dump was empty; cannot locate notification to tap",
+            )
+
+        coords = parse_android_notification_tap_bounds(
+            cat_res.stdout,
+            title=notif.title or DEFAULT_ANDROID_TITLE,
+            text=notif.text or DEFAULT_ANDROID_TEXT,
+        )
+        if coords is None:
+            self.cmd.run(self._adb("shell", "cmd", "statusbar", "collapse"))
+            return (
+                False,
+                "uiautomator_shade_tap",
+                "Sentinel notification not found in notification shade UI dump (fail-closed: refusing to fake tap with app launch)",
+            )
+
+        cx, cy = coords
+        tap_res = self.cmd.run(self._adb("shell", "input", "tap", str(cx), str(cy)))
+        if tap_res.returncode != 0:
+            return (
+                False,
+                "uiautomator_shade_tap",
+                f"adb input tap ({cx},{cy}) failed (rc={tap_res.returncode})",
+            )
+        return True, "uiautomator_shade_tap", f"tapped notification at ({cx},{cy})"
 
     def _run_android_scenario(self, scenario: str) -> ScenarioResult:
         t0 = self.clock()
@@ -1138,7 +1476,20 @@ class PushE2ERunner:
                 self.cmd.run(self._adb("shell", "input", "keyevent", "KEYCODE_WAKEUP"))
                 self.cmd.run(self._adb("shell", "wm", "dismiss-keyguard"))
 
-            self._android_launch_app(self.config.android_pkg, self.config.android_activity)
+            tap_ok, tap_mode, tap_detail = self._android_tap_notification(notif, event_id)
+            checks["notification_tapped"] = tap_ok
+            checks["notification_tap_mode"] = tap_mode
+            if not tap_ok:
+                return ScenarioResult(
+                    "android",
+                    scenario,
+                    "FAIL",
+                    self.clock() - t0,
+                    event_id,
+                    f"notification received but tap failed ({tap_detail})",
+                    checks,
+                )
+
             fg_after = self._android_foreground_pkg()
             checks["opened_foreground_pkg"] = fg_after
             if fg_after != self.config.android_pkg:
@@ -1148,7 +1499,7 @@ class PushE2ERunner:
                     "FAIL",
                     self.clock() - t0,
                     event_id,
-                    f"notification received but Sentinel failed to open in foreground (observed {fg_after!r})",
+                    f"notification tapped ({tap_mode}) but Sentinel failed to open in foreground (observed {fg_after!r})",
                     checks,
                 )
 
@@ -1165,7 +1516,7 @@ class PushE2ERunner:
                 "PASS",
                 self.clock() - t0,
                 event_id,
-                f"system notification posted (channel={notif.channel_id}) and card opened ({card_detail})",
+                f"system notification posted (tag={notif.tag}), tapped ({tap_mode}), and card opened ({card_detail})",
                 checks,
             )
         finally:
@@ -1589,116 +1940,43 @@ def format_text(report: dict[str, Any]) -> str:
 
 
 def run_self_test() -> int:
-    """Offline self-test validating parser, redaction, orchestration, and FAIL detection."""
-    failures: list[str] = []
+    """Thin offline self-test delegating to sibling `test_push_e2e.py` (no duplicated test logic)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    sibling_tests = os.path.join(here, "test_push_e2e.py")
+    if os.path.isfile(sibling_tests):
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        loader = unittest.TestLoader()
+        discovered = loader.discover(start_dir=here, pattern="test_push_e2e.py")
+        filtered = unittest.TestSuite()
 
-    def check(cond: bool, msg: str) -> None:
-        if not cond:
-            failures.append(msg)
+        def _collect(suite: unittest.TestSuite) -> None:
+            for item in suite:
+                if isinstance(item, unittest.TestSuite):
+                    _collect(item)
+                elif item.__class__.__name__ != "CLITests":
+                    filtered.addTest(item)
 
-    # 1. Redaction check
-    sample_secret = (
-        "Authorization: Bearer eyJhbGciOi.secret.token "
-        "apns_token=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef "
-        "fcm=d1234567890:APA91bFakeTokenPayload1234567890abcd "
-        "host=node1.tail12345.ts.net ip=100.64.1.22 user=ops@example.com serial=SER12345"
-    )
-    scrubbed = redact_sensitive(sample_secret, extra_literals=("SER12345",))
-    for forbidden in (
-        "eyJhbGciOi",
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        "APA91bFakeTokenPayload",
-        "node1.tail12345.ts.net",
-        "100.64.1.22",
-        "ops@example.com",
-        "SER12345",
-    ):
-        check(forbidden not in scrubbed, f"redaction leaked: {forbidden}")
+        _collect(discovered)
+        runner = unittest.TextTestRunner(stream=sys.stderr, verbosity=0)
+        result = runner.run(filtered)
+        if not result.wasSuccessful():
+            print(
+                f"SELF-TEST FAIL: {len(result.failures)} failure(s), {len(result.errors)} error(s) "
+                f"out of {result.testsRun} test(s).",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"SELF-TEST PASS: {result.testsRun} offline unit tests verified via test_push_e2e.py.")
+        return 0
 
-    # 2. Android notification parser check
-    dumpsys_sample = """
-      NotificationRecord(0x111 pkg=com.other.app user=UserHandle{0} id=1 tag=null key=0|com.other.app|1|null|10001)
-        channel=other_channel
-        android.title=String (Other)
-      NotificationRecord(0x222 pkg=com.ttmuse.sentinel user=UserHandle{0} id=22401 tag=sentinel_event_abc12345 key=0|com.ttmuse.sentinel|22401|sentinel_event_abc12345|10299)
-        channel=sentinel_approval_requests
-        postTime=1735400000000
-        android.title=String (Sentinel)
-        android.text=String (New approval request)
-    """
-    parsed = parse_android_notifications(dumpsys_sample, DEFAULT_ANDROID_PKG)
-    check(len(parsed) == 1, f"expected 1 sentinel notification, got {len(parsed)}")
-    if parsed:
-        check(parsed[0].channel_id == DEFAULT_ANDROID_CHANNEL, "channel mismatch")
-        check(parsed[0].title == DEFAULT_ANDROID_TITLE, "title mismatch")
-        check(parsed[0].text == DEFAULT_ANDROID_TEXT, "text mismatch")
-        check(check_notification_privacy(parsed[0], "ev-123") is None, "unexpected privacy failure")
-
-    # 3. Push audit parser check (JSONL audit.jsonl + live #465 stderr/journalctl lines)
-    audit_sample = (
-        '{"kind":"apns_push","event_id":"ev-99","device_id":"dev-1","outcome":"sent","reason":null}\n'
-        'auth-proxy: apns wakeup sent event_id=ev-99 device_id=dev-1 status=200\n'
-        'sentinel-gate-core: fcm wakeup skipped_no_token event_id=ev-99 device_id=dev-2 reason=missing_fcm_token\n'
-        'auth-proxy: apns wakeup unregistered event_id=ev-99 device_id=dev-3 status=410\n'
-    )
-    audits = parse_push_audit_records(audit_sample, event_id="ev-99")
-    check(len(audits) == 4, f"expected 4 audit records, got {len(audits)}")
-    check(
-        any(a.platform == "apns" and is_push_audit_sent_ok(a) and a.status == 200 for a in audits),
-        "missing apns wakeup sent status=200",
-    )
-    check(
-        any(a.platform == "fcm" and a.outcome == "skipped_no_token" for a in audits),
-        "missing fcm skipped_no_token",
-    )
-    check(
-        any(a.platform == "apns" and a.outcome == "unregistered" and a.status == 410 for a in audits),
-        "missing apns unregistered status=410",
-    )
-
-    # 4. Timeout FAIL detection check (reproducing #462 silent background push bug)
-    class _SilentRunner(CommandRunner):
-        def __init__(self) -> None:
-            self.now = 0.0
-
-        def run(self, argv: Sequence[str], *, timeout: float = 30.0, env_overrides=None) -> CommandResult:
-            joined = " ".join(argv)
-            if "dumpsys activity" in joined:
-                return CommandResult(0, "mResumedActivity: ActivityRecord{1 u0 com.android.settings/.Settings}", "")
-            if "dumpsys notification" in joined:
-                return CommandResult(0, "", "")
-            if "trigger" in joined:
-                return CommandResult(0, '{"event_id":"ev-silent"}', "")
-            if "audit" in joined:
-                return CommandResult(0, "auth-proxy: fcm wakeup sent event_id=ev-silent status=200\n", "")
-            return CommandResult(0, "", "")
-
-    silent = _SilentRunner()
-
-    def _sleep(sec: float) -> None:
-        silent.now += sec
-
-    cfg = RunConfig(
-        platforms=("android",),
-        scenarios=("background",),
-        trigger_cmd="trigger",
-        server_audit_cmd="audit",
-        timeout_secs=2.0,
-        poll_interval_secs=1.0,
-    )
-    res = PushE2ERunner(cfg, cmd=silent, clock=lambda: silent.now, sleeper=_sleep).run_all()
-    check(
-        len(res) == 1 and res[0].status == "FAIL" and "timed out" in res[0].detail,
-        f"expected timeout FAIL, got {res}",
-    )
-
-    if failures:
-        for f in failures:
-            print(f"SELF-TEST FAIL: {f}", file=sys.stderr)
+    # Minimal standalone fallback if push_e2e.py is invoked without sibling test_push_e2e.py
+    tag = expected_android_notification_tag("ev-smoke")
+    if not tag.startswith(DEFAULT_ANDROID_TAG_PREFIX):
+        print("SELF-TEST FAIL: unexpected Android notification tag", file=sys.stderr)
         return 1
-    print("SELF-TEST PASS: redaction, notification parser, audit parser, and timeout FAIL detection verified.")
+    print("SELF-TEST PASS: standalone smoke check verified.")
     return 0
-
 
 # ---------------------------------------------------------------------------
 # CLI
@@ -1765,6 +2043,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Android locked scenario: also force Doze via `dumpsys deviceidle force-idle`.",
     )
     p.add_argument(
+        "--android-tap-cmd",
+        default=os.environ.get("SENTINEL_ANDROID_TAP_CMD"),
+        help="Optional command hook to tap the Android notification (default: built-in uiautomator shade tap).",
+    )
+    p.add_argument(
         "--ios-udid",
         default=os.environ.get("IOS_UDID"),
         help="iOS device UDID for `xcrun devicectl` (default: $IOS_UDID).",
@@ -1803,14 +2086,67 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional Sentinel Gate base URL (default: $SENTINEL_GATE_URL).",
     )
     p.add_argument(
+        "--trigger-adapter",
+        choices=TRIGGER_ADAPTERS,
+        default=os.environ.get("SENTINEL_TRIGGER_ADAPTER", "cmd"),
+        help="Trigger adapter mode: 'cmd' (default) or built-in 'gh-gate'.",
+    )
+    p.add_argument(
         "--trigger-cmd",
         default=os.environ.get("SENTINEL_TRIGGER_CMD"),
         help="Command hook that creates a harmless test card and prints event_id (JSON or plain text).",
     )
     p.add_argument(
+        "--gh-gate-bin",
+        default=os.environ.get("SENTINEL_GH_GATE_BIN"),
+        help="Path to gh-gate binary when --trigger-adapter=gh-gate (default: $SENTINEL_GH_GATE_BIN).",
+    )
+    p.add_argument(
+        "--test-repo",
+        default=os.environ.get("SENTINEL_TEST_REPO"),
+        help="Target owner/repo for --trigger-adapter=gh-gate (default: $SENTINEL_TEST_REPO).",
+    )
+    p.add_argument(
+        "--test-issue",
+        default=os.environ.get("SENTINEL_TEST_ISSUE"),
+        help="Target issue number for --trigger-adapter=gh-gate (default: $SENTINEL_TEST_ISSUE).",
+    )
+    p.add_argument(
+        "--server-audit-adapter",
+        choices=SERVER_AUDIT_ADAPTERS,
+        default=os.environ.get("SENTINEL_AUDIT_ADAPTER", "cmd"),
+        help="Server audit adapter mode: 'cmd' (default), 'journalctl-ssh', or 'audit-jsonl-ssh'.",
+    )
+    p.add_argument(
         "--server-audit-cmd",
         default=os.environ.get("SENTINEL_AUDIT_CMD"),
         help="Command hook that prints recent server APNs/FCM push audit/log lines.",
+    )
+    p.add_argument(
+        "--server-ssh-host",
+        default=os.environ.get("SENTINEL_SERVER_SSH_HOST"),
+        help="SSH host alias for journalctl-ssh / audit-jsonl-ssh adapters (default: $SENTINEL_SERVER_SSH_HOST).",
+    )
+    p.add_argument(
+        "--server-service",
+        default=os.environ.get("SENTINEL_SERVER_SERVICE", DEFAULT_SERVER_SERVICE),
+        help=f"Systemd service unit for journalctl-ssh adapter (default: {DEFAULT_SERVER_SERVICE}).",
+    )
+    p.add_argument(
+        "--server-audit-path",
+        default=os.environ.get("SENTINEL_SERVER_AUDIT_PATH"),
+        help="Remote audit.jsonl path for audit-jsonl-ssh adapter (default: $SENTINEL_SERVER_AUDIT_PATH).",
+    )
+    p.add_argument(
+        "--server-audit-since",
+        default=os.environ.get("SENTINEL_SERVER_AUDIT_SINCE", DEFAULT_SERVER_AUDIT_SINCE),
+        help=f"journalctl --since window for journalctl-ssh adapter (default: {DEFAULT_SERVER_AUDIT_SINCE!r}).",
+    )
+    p.add_argument(
+        "--server-audit-tail-lines",
+        type=int,
+        default=int(os.environ.get("SENTINEL_SERVER_AUDIT_TAIL_LINES", str(DEFAULT_SERVER_AUDIT_TAIL_LINES))),
+        help=f"tail -n line count for audit-jsonl-ssh adapter (default: {DEFAULT_SERVER_AUDIT_TAIL_LINES}).",
     )
     p.add_argument(
         "--verify-card-cmd",
@@ -1866,6 +2202,7 @@ def config_from_args(args: argparse.Namespace) -> RunConfig:
         android_pkg=args.android_pkg,
         android_activity=args.android_activity,
         android_bg_pkg=args.android_bg_pkg,
+        android_tap_cmd=args.android_tap_cmd,
         ios_udid=args.ios_udid,
         ios_device_id=args.ios_device_id,
         ios_bundle_id=args.ios_bundle_id,
@@ -1873,8 +2210,18 @@ def config_from_args(args: argparse.Namespace) -> RunConfig:
         ios_lock_cmd=args.ios_lock_cmd,
         ios_notify_check_cmd=args.ios_notify_check_cmd,
         gate_url=args.gate_url,
+        trigger_adapter=args.trigger_adapter,
         trigger_cmd=args.trigger_cmd,
+        gh_gate_bin=args.gh_gate_bin,
+        test_repo=args.test_repo,
+        test_issue=args.test_issue,
+        server_audit_adapter=args.server_audit_adapter,
         server_audit_cmd=args.server_audit_cmd,
+        server_ssh_host=args.server_ssh_host,
+        server_service=args.server_service,
+        server_audit_path=args.server_audit_path,
+        server_audit_since=args.server_audit_since,
+        server_audit_tail_lines=args.server_audit_tail_lines,
         verify_card_cmd=args.verify_card_cmd,
         timeout_secs=args.timeout_secs,
         poll_interval_secs=args.poll_interval_secs,

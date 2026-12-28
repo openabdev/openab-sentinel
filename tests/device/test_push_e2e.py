@@ -92,6 +92,8 @@ class MockAndroidRunner(pe.CommandRunner):
         fcm_audit_line: Optional[str] = None,
         prove_screen_locked: bool = True,
         gate_http_status: int = 200,
+        shade_has_notification: bool = True,
+        override_notif_tag: Optional[str] = None,
     ) -> None:
         self.now = 0.0
         self.fg_pkg = pe.DEFAULT_ANDROID_PKG
@@ -99,6 +101,8 @@ class MockAndroidRunner(pe.CommandRunner):
         self.screen_locked = False
         self.prove_screen_locked = prove_screen_locked
         self.gate_http_status = gate_http_status
+        self.shade_has_notification = shade_has_notification
+        self.override_notif_tag = override_notif_tag
         self.notifications: list[str] = []
         self.commands: list[list[str]] = []
         self.post_notif_on_trigger = post_notif_on_trigger
@@ -118,11 +122,12 @@ class MockAndroidRunner(pe.CommandRunner):
 
     def _add_notif(self, event_id: str) -> None:
         self._seq += 1
+        tag = self.override_notif_tag or pe.expected_android_notification_tag(event_id)
         text = f"Approve {event_id}" if self.leak_event_id_in_notif else "New approval request"
         self.notifications.append(
             f"NotificationRecord(0x{self._seq:04x} pkg=com.ttmuse.sentinel user=UserHandle{{0}} "
-            f"id=22401 tag=sentinel_event_{self._seq:08x} "
-            f"key=0|com.ttmuse.sentinel|22401|sentinel_event_{self._seq:08x}|10342)\n"
+            f"id=22401 tag={tag} "
+            f"key=0|com.ttmuse.sentinel|22401|{tag}|10342)\n"
             f"  channel=sentinel_approval_requests\n"
             f"  postTime=173540000{self._seq}\n"
             f"  android.title=String (Sentinel)\n"
@@ -189,6 +194,31 @@ class MockAndroidRunner(pe.CommandRunner):
             return pe.CommandResult(
                 0, f"auth-proxy: fcm wakeup sent event_id={self.last_event_id} status=200\n", ""
             )
+        if "uiautomator dump" in joined:
+            return pe.CommandResult(0, "UI hierchary dumped to: /sdcard/sentinel_e2e_notif_ui.xml", "")
+        if "cat /sdcard/sentinel_e2e_notif_ui.xml" in joined:
+            if self.shade_has_notification:
+                xml = (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<hierarchy rotation="0">'
+                    '<node text="Sentinel" bounds="[40,160][1040,220]" />'
+                    '<node text="New approval request" bounds="[40,200][1040,400]" />'
+                    '</hierarchy>'
+                )
+                return pe.CommandResult(0, xml, "")
+            return pe.CommandResult(
+                0,
+                '<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0"><node text="Other" bounds="[0,0][100,100]" /></hierarchy>',
+                "",
+            )
+        if "input tap " in joined:
+            self.fg_pkg = pe.DEFAULT_ANDROID_PKG
+            self.running = True
+            return pe.CommandResult(0, "", "")
+        if cmd_list[0] == "mock-android-tap":
+            self.fg_pkg = pe.DEFAULT_ANDROID_PKG
+            self.running = True
+            return pe.CommandResult(0, "tapped", "")
         if cmd_list[0] == "mock-verify":
             return pe.CommandResult(0, "ok", "")
         return pe.CommandResult(0, "", "")
@@ -1003,6 +1033,244 @@ class Round3UnparseableStatusFailClosedTests(unittest.TestCase):
         self.assertEqual(res[0].status, "FAIL")
         self.assertIn("status=invalid", res[0].detail)
         self.assertLess(res[0].duration_secs, 5.0)
+
+
+class F4PairingPrivacyTapTests(unittest.TestCase):
+    """F4: Exact event_id tag/digest matching, expanded privacy scan, and honest notification tap."""
+
+    def test_expected_android_notification_tag_matches_fnv1a_scheme(self) -> None:
+        self.assertEqual(pe.expected_android_notification_tag(""), pe.DEFAULT_ANDROID_FALLBACK_TAG)
+        self.assertEqual(pe.expected_android_notification_tag(None), pe.DEFAULT_ANDROID_FALLBACK_TAG)
+
+        tag_a = pe.expected_android_notification_tag("ev-123")
+        tag_b = pe.expected_android_notification_tag("ev-124")
+        self.assertTrue(tag_a.startswith("sentinel_event_ev-123_"))
+        self.assertEqual(len(tag_a.rsplit("_", 1)[-1]), 8)
+        self.assertNotEqual(tag_a, tag_b)
+
+        # Punctuation sanitized to underscore, distinct digests preserved
+        tag_slash = pe.expected_android_notification_tag("ev/1")
+        tag_colon = pe.expected_android_notification_tag("ev:1")
+        self.assertTrue(tag_slash.startswith("sentinel_event_ev_1_"))
+        self.assertTrue(tag_colon.startswith("sentinel_event_ev_1_"))
+        self.assertNotEqual(tag_slash, tag_colon)
+
+    def test_android_poll_rejects_unrelated_event_tag(self) -> None:
+        mock = MockAndroidRunner(override_notif_tag=pe.expected_android_notification_tag("ev-unrelated-999"))
+        cfg = pe.RunConfig(
+            platforms=("android",),
+            scenarios=("background",),
+            trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
+            verify_card_cmd="mock-verify",
+            timeout_secs=1.5,
+            poll_interval_secs=0.5,
+        )
+        res = pe.PushE2ERunner(cfg, cmd=mock, clock=lambda: mock.now, sleeper=mock.sleep).run_all()
+        self.assertEqual(res[0].status, "FAIL")
+        self.assertIn("timed out", res[0].detail)
+
+    def test_expanded_privacy_scan_catches_all_notification_fields(self) -> None:
+        tag = pe.expected_android_notification_tag("ev-priv-1")
+        cases = [
+            ("subText_repo", "android.subText=String (acme/secret-repo)"),
+            ("bigText_url", "android.bigText=String (See https://example.invalid/pull/12)"),
+            ("summaryText_pr", "android.summaryText=String (Merge PR #99)"),
+            ("infoText_token", "android.infoText=String (ghp_1234567890abcdef1234567890abcdef)"),
+            ("ticker_event_id", "tickerText=Approve ev-priv-1"),
+            ("raw_extra_secret", "custom.payload=String (secret=supersecret123)"),
+        ]
+        for label, extra_line in cases:
+            with self.subTest(case=label):
+                dump = (
+                    f"NotificationRecord(0x1 pkg=com.ttmuse.sentinel id=22401 tag={tag} "
+                    f"key=0|com.ttmuse.sentinel|22401|{tag}|1000)\n"
+                    f"  channel=sentinel_approval_requests\n"
+                    f"  android.title=String (Sentinel)\n"
+                    f"  android.text=String (New approval request)\n"
+                    f"  {extra_line}\n"
+                )
+                recs = pe.parse_android_notifications(dump, pe.DEFAULT_ANDROID_PKG)
+                self.assertEqual(len(recs), 1)
+                leak = pe.check_notification_privacy(recs[0], "ev-priv-1")
+                self.assertIsNotNone(leak, f"expected privacy violation for {label}")
+
+        # Clean generic notification passes privacy check
+        clean_dump = (
+            f"NotificationRecord(0x2 pkg=com.ttmuse.sentinel id=22401 tag={tag} "
+            f"key=0|com.ttmuse.sentinel|22401|{tag}|1000)\n"
+            f"  channel=sentinel_approval_requests\n"
+            f"  android.title=String (Sentinel)\n"
+            f"  android.text=String (New approval request)\n"
+        )
+        clean_recs = pe.parse_android_notifications(clean_dump, pe.DEFAULT_ANDROID_PKG)
+        self.assertEqual(len(clean_recs), 1)
+        self.assertIsNone(pe.check_notification_privacy(clean_recs[0], "ev-priv-1"))
+
+    def test_android_notification_tap_uiautomator_and_fail_closed(self) -> None:
+        # 1. Built-in uiautomator shade tap taps exact center (540, 300) without faking am start
+        mock = MockAndroidRunner(shade_has_notification=True)
+        cfg = pe.RunConfig(
+            platforms=("android",),
+            scenarios=("background",),
+            trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
+            verify_card_cmd="mock-verify",
+            timeout_secs=2.0,
+            poll_interval_secs=0.5,
+        )
+        res = pe.PushE2ERunner(cfg, cmd=mock, clock=lambda: mock.now, sleeper=mock.sleep).run_all()
+        self.assertEqual(res[0].status, "PASS", res[0].detail)
+        self.assertTrue(res[0].checks.get("notification_tapped"))
+        self.assertEqual(res[0].checks.get("notification_tap_mode"), "uiautomator_shade_tap")
+        joined = [" ".join(c) for c in mock.commands]
+        self.assertTrue(any("input tap 540 300" in c for c in joined))
+        self.assertFalse(any("am start -n com.ttmuse.sentinel" in c for c in joined))
+
+        # 2. Notification missing from shade -> fails closed, refuses to fake tap with am start
+        mock_missing = MockAndroidRunner(shade_has_notification=False)
+        res_missing = pe.PushE2ERunner(
+            cfg, cmd=mock_missing, clock=lambda: mock_missing.now, sleeper=mock_missing.sleep
+        ).run_all()
+        self.assertEqual(res_missing[0].status, "FAIL")
+        self.assertFalse(res_missing[0].checks.get("notification_tapped"))
+        self.assertIn("tap failed", res_missing[0].detail)
+
+        # 3. Explicit --android-tap-cmd hook succeeds
+        mock_hook = MockAndroidRunner(shade_has_notification=False)
+        cfg_hook = pe.RunConfig(
+            platforms=("android",),
+            scenarios=("background",),
+            android_tap_cmd="mock-android-tap",
+            trigger_cmd="mock-trigger",
+            server_audit_cmd="mock-audit",
+            verify_card_cmd="mock-verify",
+            timeout_secs=2.0,
+            poll_interval_secs=0.5,
+        )
+        res_hook = pe.PushE2ERunner(
+            cfg_hook, cmd=mock_hook, clock=lambda: mock_hook.now, sleeper=mock_hook.sleep
+        ).run_all()
+        self.assertEqual(res_hook[0].status, "PASS", res_hook[0].detail)
+        self.assertEqual(res_hook[0].checks.get("notification_tap_mode"), "hook")
+
+
+class F5AdaptersAndSelfTestTests(unittest.TestCase):
+    """F5: Built-in gh-gate trigger & SSH journalctl/audit-jsonl server-audit adapters."""
+
+    def test_gh_gate_trigger_adapter_invokes_expected_argv_and_fails_closed(self) -> None:
+        class _AdapterMock(pe.CommandRunner):
+            def __init__(self) -> None:
+                self.calls: list[list[str]] = []
+
+            def run(self, argv: Sequence[str], *, timeout: float = 30.0, env_overrides=None) -> pe.CommandResult:
+                self.calls.append(list(argv))
+                return pe.CommandResult(0, "", "held for approval event_id=ev-ghgate-77\n")
+
+        mock = _AdapterMock()
+        cfg = pe.RunConfig(
+            trigger_adapter="gh-gate",
+            gh_gate_bin="gh-gate",
+            test_repo="example-org/example-repo",
+            test_issue="42",
+        )
+        runner = pe.PushE2ERunner(cfg, cmd=mock)
+        event_id, err = runner._trigger_card("ios", "background")
+        self.assertIsNone(err)
+        self.assertEqual(event_id, "ev-ghgate-77")
+        self.assertEqual(len(mock.calls), 1)
+        self.assertEqual(mock.calls[0][0], "gh-gate")
+        self.assertIn("/repos/example-org/example-repo/issues/42/comments", mock.calls[0])
+
+        # Missing required gh-gate fields fail closed
+        cfg_bad = pe.RunConfig(trigger_adapter="gh-gate", gh_gate_bin="gh-gate")
+        ev_bad, err_bad = pe.PushE2ERunner(cfg_bad, cmd=mock)._trigger_card("ios", "background")
+        self.assertIsNone(ev_bad)
+        self.assertIn("SENTINEL_TEST_REPO", err_bad or "")
+
+    def test_ssh_journalctl_and_audit_jsonl_adapters(self) -> None:
+        class _SshAuditMock(pe.CommandRunner):
+            def __init__(self, stdout: str) -> None:
+                self.stdout = stdout
+                self.calls: list[list[str]] = []
+
+            def run(self, argv: Sequence[str], *, timeout: float = 30.0, env_overrides=None) -> pe.CommandResult:
+                self.calls.append(list(argv))
+                return pe.CommandResult(0, self.stdout, "")
+
+        # 1. journalctl-ssh adapter
+        jmock = _SshAuditMock("auth-proxy: apns wakeup sent event_id=ev-ssh-1 device_id=dev-1 status=200\n")
+        jcfg = pe.RunConfig(
+            server_audit_adapter="journalctl-ssh",
+            server_ssh_host="mock-gate-host",
+            server_service="openab-auth-proxy",
+            server_audit_since="5 minutes ago",
+            timeout_secs=2.0,
+            poll_interval_secs=0.5,
+        )
+        ok, detail, recs = pe.PushE2ERunner(jcfg, cmd=jmock, clock=lambda: 0.0)._poll_server_push_audit(
+            "apns", "ev-ssh-1", device_id="dev-1"
+        )
+        self.assertTrue(ok, detail)
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(
+            jmock.calls[0],
+            [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "mock-gate-host",
+                "journalctl",
+                "-u",
+                "openab-auth-proxy",
+                "--since",
+                "5 minutes ago",
+                "--no-pager",
+                "-o",
+                "cat",
+            ],
+        )
+        self.assertIn("mock-gate-host", jcfg.extra_redactions())
+
+        # 2. audit-jsonl-ssh adapter
+        amock = _SshAuditMock(
+            '{"kind":"fcm_push","event_id":"ev-ssh-2","device_id":"dev-and-1","outcome":"sent"}\n'
+        )
+        acfg = pe.RunConfig(
+            server_audit_adapter="audit-jsonl-ssh",
+            server_ssh_host="mock-gate-host",
+            server_audit_path="/var/lib/sentinel/audit.jsonl",
+            server_audit_tail_lines=150,
+            timeout_secs=2.0,
+            poll_interval_secs=0.5,
+        )
+        ok2, detail2, recs2 = pe.PushE2ERunner(acfg, cmd=amock, clock=lambda: 0.0)._poll_server_push_audit(
+            "fcm", "ev-ssh-2", device_id="dev-and-1"
+        )
+        self.assertTrue(ok2, detail2)
+        self.assertEqual(len(recs2), 1)
+        self.assertEqual(
+            amock.calls[0],
+            [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "mock-gate-host",
+                "tail",
+                "-n",
+                "150",
+                "--",
+                "/var/lib/sentinel/audit.jsonl",
+            ],
+        )
+
+        # 3. Missing SSH host or audit path fails closed
+        bad_cfg = pe.RunConfig(server_audit_adapter="audit-jsonl-ssh", server_ssh_host="mock-gate-host")
+        ok3, detail3, _ = pe.PushE2ERunner(bad_cfg, cmd=amock, clock=lambda: 0.0)._poll_server_push_audit(
+            "fcm", "ev-ssh-2"
+        )
+        self.assertFalse(ok3)
+        self.assertIn("SENTINEL_SERVER_AUDIT_PATH", detail3)
 
 
 class CLITests(unittest.TestCase):
