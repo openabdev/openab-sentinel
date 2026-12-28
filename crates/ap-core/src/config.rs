@@ -221,6 +221,7 @@ impl TierOverrides {
     pub fn seeded_defaults() -> Self {
         let mut entries = BTreeMap::new();
         entries.insert("merge".to_string(), TierLevel::Orange);
+        entries.insert("git_vend".to_string(), TierLevel::Orange);
         entries.insert("delete".to_string(), TierLevel::Red);
         entries.insert("repo_settings".to_string(), TierLevel::Red);
         entries.insert("force_push".to_string(), TierLevel::Red);
@@ -1939,6 +1940,12 @@ impl Config {
                 if self.github_app.is_none() {
                     return Err(invalid(format!(
                         "route {:?}: upstream_auth = \"github_app\" requires a [github_app] table",
+                        r.name
+                    )));
+                }
+                if r.enrichment_token_file.is_some() {
+                    return Err(invalid(format!(
+                        "route {:?}: upstream_auth = \"github_app\" cannot be combined with enrichment_token_file (long-lived token fallback is forbidden)",
                         r.name
                     )));
                 }
@@ -5114,5 +5121,15 @@ path_patterns = ["/vend/git/repos/openabdev/*"]
             );
             assert!(load(&with_url).is_ok(), "expected {ok_url} to be accepted");
         }
+
+        // Combining upstream_auth = "github_app" with enrichment_token_file must fail closed.
+        let with_enrichment = base.replace(
+            "upstream_auth = \"github_app\"",
+            "upstream_auth = \"github_app\"\nenrichment_token_file = \"/etc/oab-sentinel/enrichment.tok\"",
+        );
+        assert!(
+            load(&with_enrichment).is_err(),
+            "upstream_auth = github_app with enrichment_token_file must be rejected"
+        );
     }
 }

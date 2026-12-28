@@ -10,7 +10,8 @@ use std::sync::Mutex;
 
 use ap_core::audit::{
     AuditRec, AutopilotDecisionRec, AutopilotModeChangeRec, HoldRec, TierDecisionRec,
-    TierOverrideChangeRec, VendGitRec, WouldHoldRec,
+    AuditRec, AutopilotDecisionRec, AutopilotModeChangeRec, HoldRec, TierDecisionRec,
+    TierOverrideChangeRec, VendGitOutcomeRec, VendGitRec, WouldHoldRec,
 };
 
 /// Standard output, locked for each write.
@@ -122,6 +123,11 @@ impl AuditSink {
     /// reach the sink. Callers MUST fail closed (never mint a token) when this returns `Err`.
     pub fn try_write_vend_git(&self, rec: &VendGitRec) -> io::Result<()> {
         self.try_write_line(&rec.to_json_line())
+    }
+
+    /// Write a post-mint `vend_git_outcome` audit record (`#476`), correlated by `request_id`.
+    pub fn write_vend_git_outcome(&self, rec: &VendGitOutcomeRec) {
+        self.write_line(&rec.to_json_line());
     }
 
     /// Number of audit lines that failed to write since start.

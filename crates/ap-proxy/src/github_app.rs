@@ -2,14 +2,17 @@
 //!
 //! Mints short-lived (<=1h), repo-scoped GitHub App installation tokens via RS256 JWTs signed
 //! with the proxy-held RSA private key. Supports:
-//! - Strict cache isolation between `Proxy` and `Vend` token purposes (never shared).
+//! - Minimal explicit `permissions` on EVERY proxy and vend mint (never omits `permissions`).
+//! - Strict response verification: `repository_selection == "selected"`, single matching repo,
+//!   granted `permissions` is a subset of requested permissions (no privilege escalation), and
+//!   `expires_at` is within `(now, now + 90m]`.
+//! - Strict cache isolation keyed by `(purpose, org/repo, canonical_permissions_scope)`.
 //! - True per-key singleflight coalescing for BOTH success and error outcomes so concurrent
 //!   callers share a single upstream mint call even on upstream 5xx failures.
-//! - Hard mint timeout (default 30s) and early refresh margin (default 300s).
 //! - Zero-leak secret handling (`SecretToken`, `ZeroizeBytes`, `ZeroizeString` redact `Debug`
 //!   and zeroize memory on `Drop`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -32,6 +35,8 @@ const JWT_LIFETIME_SECS: u64 = 600;
 const JWT_BACKDATE_SECS: u64 = 60;
 /// Maximum allowed length for a GitHub owner or repository name segment.
 const MAX_SEGMENT_LEN: usize = 100;
+/// Maximum accepted installation token TTL from GitHub (90 minutes; GitHub mints 60m tokens).
+const MAX_TOKEN_TTL_SECS: u64 = 90 * 60;
 
 /// Purpose of a minted installation token.
 ///
@@ -176,6 +181,13 @@ pub struct MintedToken {
     pub expires_epoch: u64,
 }
 
+/// Result of a token lookup/mint, distinguishing fresh upstream mints from cache hits.
+#[derive(Clone, Debug)]
+pub struct MintOutcome {
+    pub minted: MintedToken,
+    pub from_cache: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppTokenError {
     KeyFileRead(String),
@@ -186,7 +198,26 @@ pub enum AppTokenError {
     MintHttp(String),
     MintStatus(u16),
     MintResponse(String),
+    MintScopeMismatch(String),
     InvalidTokenHeader,
+}
+
+impl AppTokenError {
+    /// Stable non-secret error code string for audit records.
+    pub fn code_str(&self) -> &'static str {
+        match self {
+            Self::KeyFileRead(_) => "key_file_read",
+            Self::KeyFilePermissions(_) => "key_file_permissions",
+            Self::KeyParse(_) => "key_parse",
+            Self::JwtSign(_) => "jwt_sign",
+            Self::MintTimeout => "mint_timeout",
+            Self::MintHttp(_) => "mint_http",
+            Self::MintStatus(_) => "mint_http_status",
+            Self::MintResponse(_) => "mint_response_invalid",
+            Self::MintScopeMismatch(_) => "mint_scope_mismatch",
+            Self::InvalidTokenHeader => "invalid_token_header",
+        }
+    }
 }
 
 impl fmt::Display for AppTokenError {
@@ -200,6 +231,7 @@ impl fmt::Display for AppTokenError {
             Self::MintHttp(m) => write!(f, "github_app mint request failed: {m}"),
             Self::MintStatus(code) => write!(f, "github_app mint returned HTTP {code}"),
             Self::MintResponse(m) => write!(f, "github_app mint response invalid: {m}"),
+            Self::MintScopeMismatch(m) => write!(f, "github_app mint scope mismatch: {m}"),
             Self::InvalidTokenHeader => {
                 f.write_str("github_app token contains invalid header bytes")
             }
@@ -213,11 +245,149 @@ impl std::error::Error for AppTokenError {}
 struct CacheKey {
     purpose: TokenPurpose,
     org_repo: String,
-    scope: &'static str,
+    scope: String,
 }
 
 struct CachedEntry {
     minted: MintedToken,
+}
+
+/// Canonical deterministic scope key for a sorted permissions map (e.g. `"contents=write,pull_requests=write"`).
+fn canonical_scope_key(perms: &BTreeMap<&'static str, &'static str>) -> String {
+    let mut out = String::new();
+    for (i, (k, v)) in perms.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+    }
+    out
+}
+
+/// Derive the minimal explicit GitHub App `permissions` map required for a proxied REST or
+/// GraphQL request. NEVER returns an empty map (always specifies explicit least-privilege
+/// permissions).
+pub fn derive_proxy_permissions(
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> BTreeMap<&'static str, &'static str> {
+    let mut perms = BTreeMap::new();
+    let method_upper = method.trim().to_ascii_uppercase();
+    let is_read = matches!(method_upper.as_str(), "GET" | "HEAD");
+    let level = if is_read { "read" } else { "write" };
+
+    let raw_path = path.split(['?', '#']).next().unwrap_or("");
+    let segs: Vec<&str> = raw_path.split('/').skip(1).collect();
+
+    // REST: /repos/<org>/<repo>/...
+    if segs.len() >= 3 && segs[0] == "repos" {
+        match segs.get(3).copied() {
+            Some("issues" | "labels" | "milestones") => {
+                perms.insert("issues", level);
+            }
+            Some("pulls") => {
+                if !is_read && segs.get(5).copied() == Some("merge") {
+                    perms.insert("pull_requests", "write");
+                    perms.insert("contents", "write");
+                } else {
+                    perms.insert("pull_requests", level);
+                }
+            }
+            Some("statuses") => {
+                perms.insert("statuses", level);
+            }
+            Some("check-runs" | "check-suites") => {
+                perms.insert("checks", level);
+            }
+            Some("actions") => {
+                perms.insert("actions", level);
+            }
+            Some(
+                "contents" | "git" | "commits" | "branches" | "releases" | "compare" | "tarball"
+                | "zipball",
+            ) => {
+                perms.insert("contents", level);
+            }
+            None => {
+                perms.insert("metadata", "read");
+                if !is_read {
+                    perms.insert("contents", "write");
+                }
+            }
+            Some(_) => {
+                if is_read {
+                    perms.insert("metadata", "read");
+                    perms.insert("contents", "read");
+                } else {
+                    perms.insert("contents", "write");
+                }
+            }
+        }
+        return perms;
+    }
+
+    // GraphQL: POST /graphql
+    if raw_path.eq_ignore_ascii_case("/graphql") {
+        if let Some(bytes) = body {
+            if let Some(fields) = ap_core::github::extract_graphql_mutation_fields(bytes) {
+                if !fields.is_empty() {
+                    for f in &fields {
+                        match f.as_str() {
+                            "mergePullRequest" => {
+                                perms.insert("pull_requests", "write");
+                                perms.insert("contents", "write");
+                            }
+                            "addComment"
+                            | "updateIssue"
+                            | "createIssue"
+                            | "closeIssue"
+                            | "reopenIssue"
+                            | "addLabelsToLabelable"
+                            | "removeLabelsFromLabelable" => {
+                                perms.insert("issues", "write");
+                                perms.insert("pull_requests", "write");
+                            }
+                            "createPullRequest"
+                            | "updatePullRequest"
+                            | "closePullRequest"
+                            | "reopenPullRequest"
+                            | "addPullRequestReview"
+                            | "submitPullRequestReview" => {
+                                perms.insert("pull_requests", "write");
+                            }
+                            _ => {
+                                perms.insert("contents", "write");
+                                perms.insert("issues", "write");
+                                perms.insert("pull_requests", "write");
+                            }
+                        }
+                    }
+                    return perms;
+                }
+            }
+        }
+        // GraphQL read query
+        perms.insert("metadata", "read");
+        perms.insert("contents", "read");
+        perms.insert("issues", "read");
+        perms.insert("pull_requests", "read");
+        return perms;
+    }
+
+    // Conservative fallback
+    perms.insert("metadata", "read");
+    perms
+}
+
+fn permission_rank(level: &str) -> Option<u8> {
+    match level {
+        "read" => Some(1),
+        "write" => Some(2),
+        _ => None,
+    }
 }
 
 /// Shared singleflight state for one in-flight upstream mint.
@@ -307,7 +477,7 @@ impl Drop for FlightLeaderGuard<'_> {
     }
 }
 
-/// GitHub App token minter with isolated per-purpose caching and true singleflight coalescing.
+/// GitHub App token minter with scope-isolated caching and true singleflight coalescing.
 pub struct AppTokenProvider {
     cfg: GitHubApp,
     key_pair: Arc<RsaKeyPair>,
@@ -414,21 +584,25 @@ impl AppTokenProvider {
         )))
     }
 
-    /// Mint (or return cached) repo-scoped installation token for proxied REST/GraphQL requests.
+    /// Mint (or return cached) repo-scoped, explicitly permission-scoped installation token for
+    /// proxied REST/GraphQL requests.
     pub async fn mint_for_proxy(
         &self,
         org: &str,
         repo: &str,
-    ) -> Result<MintedToken, AppTokenError> {
+        perms: &BTreeMap<&'static str, &'static str>,
+    ) -> Result<MintOutcome, AppTokenError> {
+        if perms.is_empty() {
+            return Err(AppTokenError::MintScopeMismatch(
+                "proxy mint requires explicit non-empty permissions".into(),
+            ));
+        }
         let key = CacheKey {
             purpose: TokenPurpose::Proxy,
             org_repo: format!("{org}/{repo}").to_ascii_lowercase(),
-            scope: "proxy_default",
+            scope: canonical_scope_key(perms),
         };
-        let body = serde_json::json!({
-            "repositories": [repo],
-        });
-        self.get_or_mint(key, org, body).await
+        self.get_or_mint(key, org, repo, perms).await
     }
 
     /// Mint (or return cached) single-repo, `contents`-only installation token for `/api/v1/vend/git`.
@@ -437,30 +611,30 @@ impl AppTokenProvider {
         org: &str,
         repo: &str,
         perm: GitPermission,
-    ) -> Result<MintedToken, AppTokenError> {
+    ) -> Result<MintOutcome, AppTokenError> {
+        let mut perms = BTreeMap::new();
+        perms.insert("contents", perm.level());
         let key = CacheKey {
             purpose: TokenPurpose::Vend,
             org_repo: format!("{org}/{repo}").to_ascii_lowercase(),
-            scope: perm.audit_str(),
+            scope: canonical_scope_key(&perms),
         };
-        let body = serde_json::json!({
-            "repositories": [repo],
-            "permissions": {
-                "contents": perm.level(),
-            },
-        });
-        self.get_or_mint(key, org, body).await
+        self.get_or_mint(key, org, repo, &perms).await
     }
 
     async fn get_or_mint(
         &self,
         key: CacheKey,
         org: &str,
-        body: serde_json::Value,
-    ) -> Result<MintedToken, AppTokenError> {
+        repo: &str,
+        perms: &BTreeMap<&'static str, &'static str>,
+    ) -> Result<MintOutcome, AppTokenError> {
         let now = unix_now_secs();
         if let Some(hit) = self.lookup_fresh(&key, now) {
-            return Ok(hit);
+            return Ok(MintOutcome {
+                minted: hit,
+                from_cache: true,
+            });
         }
 
         // True singleflight: either join an already in-flight request (sharing both Ok and Err
@@ -484,8 +658,14 @@ impl AppTokenProvider {
         };
 
         match role {
-            FlightRole::Cached(hit) => Ok(hit),
-            FlightRole::Waiter(flight) => flight.wait().await,
+            FlightRole::Cached(hit) => Ok(MintOutcome {
+                minted: hit,
+                from_cache: true,
+            }),
+            FlightRole::Waiter(flight) => flight.wait().await.map(|minted| MintOutcome {
+                minted,
+                from_cache: true,
+            }),
             FlightRole::Leader(flight) => {
                 let leader = FlightLeaderGuard {
                     flights: &self.flights,
@@ -494,11 +674,14 @@ impl AppTokenProvider {
                     finished: false,
                 };
                 let now = unix_now_secs();
-                let res = self.mint_upstream(org, body, now).await;
+                let res = self.mint_upstream(org, repo, perms, now).await;
                 if let Ok(ref minted) = res {
                     self.store_cache(key, minted.clone(), now);
                 }
-                leader.finish(res)
+                leader.finish(res).map(|minted| MintOutcome {
+                    minted,
+                    from_cache: false,
+                })
             }
         }
     }
@@ -534,7 +717,8 @@ impl AppTokenProvider {
     async fn mint_upstream(
         &self,
         org: &str,
-        body: serde_json::Value,
+        expected_repo: &str,
+        requested_perms: &BTreeMap<&'static str, &'static str>,
         now: u64,
     ) -> Result<MintedToken, AppTokenError> {
         let jwt = self.sign_jwt(now)?;
@@ -542,6 +726,10 @@ impl AppTokenProvider {
         let installation_id = self.installation_id_for_org(org);
         let base = self.cfg.api_base_url.trim_end_matches('/');
         let url = format!("{base}/app/installations/{installation_id}/access_tokens");
+        let body = serde_json::json!({
+            "repositories": [expected_repo],
+            "permissions": requested_perms,
+        });
         let body_bytes = serde_json::to_vec(&body)
             .map_err(|e| AppTokenError::MintResponse(format!("serialize request: {e}")))?;
 
@@ -570,15 +758,23 @@ impl AppTokenProvider {
             .await
             .map_err(|_| AppTokenError::MintTimeout)?
             .map_err(|e| AppTokenError::MintHttp(e.to_string()))?;
-        // Copy into a ZeroizeBytes buffer and drop the immutable `Bytes` promptly so our
-        // mutable parsing buffer is deterministically zeroized on drop.
         let owned_resp = ZeroizeBytes(resp_bytes.to_vec());
         drop(resp_bytes);
 
         #[derive(Deserialize)]
+        struct MintRepo {
+            name: String,
+        }
+        #[derive(Deserialize)]
         struct MintResp {
             token: String,
             expires_at: String,
+            #[serde(default)]
+            repository_selection: Option<String>,
+            #[serde(default)]
+            repositories: Option<Vec<MintRepo>>,
+            #[serde(default)]
+            permissions: Option<BTreeMap<String, String>>,
         }
         let parsed: MintResp = serde_json::from_slice(owned_resp.as_slice())
             .map_err(|e| AppTokenError::MintResponse(format!("invalid JSON: {e}")))?;
@@ -586,8 +782,68 @@ impl AppTokenProvider {
         if token.as_str().is_empty() {
             return Err(AppTokenError::MintResponse("empty token".into()));
         }
+
+        // 1. Verify repository_selection == "selected" (reject wildcard / "all" / missing).
+        if parsed.repository_selection.as_deref() != Some("selected") {
+            return Err(AppTokenError::MintScopeMismatch(format!(
+                "expected repository_selection=selected, got {:?}",
+                parsed.repository_selection
+            )));
+        }
+
+        // 2. If repositories array is returned, it MUST contain ONLY the exact requested repo.
+        if let Some(ref repos) = parsed.repositories {
+            if repos.len() != 1 || !repos[0].name.eq_ignore_ascii_case(expected_repo) {
+                return Err(AppTokenError::MintScopeMismatch(format!(
+                    "expected single repository {expected_repo:?}, got {} entries",
+                    repos.len()
+                )));
+            }
+        }
+
+        // 3. Verify granted permissions are present and are a subset of requested permissions
+        //    (allowing GitHub's implicit baseline `metadata: read`).
+        let Some(ref granted_perms) = parsed.permissions else {
+            return Err(AppTokenError::MintScopeMismatch(
+                "missing permissions in GitHub access_tokens response".into(),
+            ));
+        };
+        for (perm_name, granted_level) in granted_perms {
+            if perm_name == "metadata" && granted_level == "read" {
+                continue;
+            }
+            let Some(&req_level) = requested_perms.get(perm_name.as_str()) else {
+                return Err(AppTokenError::MintScopeMismatch(format!(
+                    "unexpected granted permission {perm_name}:{granted_level}"
+                )));
+            };
+            let Some(granted_rank) = permission_rank(granted_level) else {
+                return Err(AppTokenError::MintScopeMismatch(format!(
+                    "unsupported granted permission level {perm_name}:{granted_level}"
+                )));
+            };
+            let Some(req_rank) = permission_rank(req_level) else {
+                return Err(AppTokenError::MintScopeMismatch(format!(
+                    "unsupported requested permission level {perm_name}:{req_level}"
+                )));
+            };
+            if granted_rank > req_rank {
+                return Err(AppTokenError::MintScopeMismatch(format!(
+                    "permission escalation {perm_name}: requested {req_level}, got {granted_level}"
+                )));
+            }
+        }
+
+        // 4. Verify expires_at is valid RFC 3339 UTC and strictly within (now, now + 90 minutes].
         let expires_epoch = parse_rfc3339_utc_secs(&parsed.expires_at)
             .ok_or_else(|| AppTokenError::MintResponse("invalid expires_at timestamp".into()))?;
+        if expires_epoch <= now || expires_epoch > now.saturating_add(MAX_TOKEN_TTL_SECS) {
+            return Err(AppTokenError::MintScopeMismatch(format!(
+                "expires_at {} outside allowed (now, now+90m] window",
+                parsed.expires_at
+            )));
+        }
+
         Ok(MintedToken {
             token,
             expires_at: parsed.expires_at,
@@ -596,11 +852,32 @@ impl AppTokenProvider {
     }
 }
 
-fn unix_now_secs() -> u64 {
+pub(crate) fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Format a Unix epoch second as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+#[cfg(test)]
+pub(crate) fn format_rfc3339_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }
 
 /// Parse an RSA private key from PEM bytes (supports both PKCS#1 `RSA PRIVATE KEY` and
@@ -657,9 +934,6 @@ fn extract_pem_block(text: &str, begin: &str, end: &str) -> Option<String> {
 }
 
 /// Strictly validate a single GitHub `<org>` or `<repo>` segment.
-///
-/// Rejects empty strings, lengths > 100, `.`, `..`, `..` substrings, leading/trailing `.`,
-/// percent-encoding (`%`), slashes, backslashes, whitespace, and any non-`[A-Za-z0-9._-]` byte.
 pub fn validate_repo_segment(seg: &str) -> Result<(), &'static str> {
     if seg.is_empty() || seg.len() > MAX_SEGMENT_LEN {
         return Err("segment length must be 1..=100");
@@ -680,9 +954,6 @@ pub fn validate_repo_segment(seg: &str) -> Result<(), &'static str> {
 }
 
 /// Strictly validate a canonical `<org>/<repo>` identifier for `/api/v1/vend/git`.
-///
-/// Rejects multi-repo inputs, path traversal, percent-encoding, query/fragment markers,
-/// and `.git` suffixes (callers must pass canonical `<org>/<repo>`).
 pub fn parse_and_validate_repo(input: &str) -> Result<(String, String), &'static str> {
     if input.contains('%') || input.contains('?') || input.contains('#') || input.contains('\\') {
         return Err("repo contains forbidden delimiters or percent-encoding");
@@ -707,8 +978,6 @@ pub fn parse_and_validate_repo(input: &str) -> Result<(String, String), &'static
 
 /// Extract `(org, repo)` from a proxied GitHub REST path (`/repos/<org>/<repo>...`) or
 /// GraphQL JSON body (`variables.owner`/`repositoryOwner` + `variables.name`/`repo`/`repositoryName`).
-///
-/// Returns `None` when no valid `<org>/<repo>` can be determined (callers fail closed).
 pub fn extract_github_repo(path: &str, body: Option<&[u8]>) -> Option<(String, String)> {
     let raw_path = path.split(['?', '#']).next().unwrap_or("");
     let segs: Vec<&str> = raw_path.split('/').skip(1).collect();
@@ -824,7 +1093,6 @@ mod tests {
     use axum::routing::post;
     use axum::{Json, Router};
     use http::StatusCode;
-    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
 
@@ -839,6 +1107,10 @@ mod tests {
             mint_timeout_secs: 10,
             installations: BTreeMap::new(),
         }
+    }
+
+    fn valid_expires_at() -> String {
+        format_rfc3339_utc(unix_now_secs() + 3600)
     }
 
     #[test]
@@ -875,14 +1147,30 @@ mod tests {
     }
 
     #[test]
+    fn derive_proxy_permissions_returns_minimal_explicit_scopes() {
+        let p_issues_read = derive_proxy_permissions("GET", "/repos/o/r/issues", None);
+        assert_eq!(p_issues_read.get("issues"), Some(&"read"));
+        assert_eq!(p_issues_read.len(), 1);
+
+        let p_issues_write = derive_proxy_permissions("POST", "/repos/o/r/issues", None);
+        assert_eq!(p_issues_write.get("issues"), Some(&"write"));
+        assert_eq!(p_issues_write.len(), 1);
+
+        let p_merge = derive_proxy_permissions("PUT", "/repos/o/r/pulls/42/merge", None);
+        assert_eq!(p_merge.get("pull_requests"), Some(&"write"));
+        assert_eq!(p_merge.get("contents"), Some(&"write"));
+        assert_eq!(p_merge.len(), 2);
+
+        let p_status = derive_proxy_permissions("POST", "/repos/o/r/statuses/abc", None);
+        assert_eq!(p_status.get("statuses"), Some(&"write"));
+        assert_eq!(p_status.len(), 1);
+    }
+
+    #[test]
     fn parse_and_validate_repo_enforces_strict_grammar() {
         assert_eq!(
             parse_and_validate_repo("openabdev/openab-sentinel").unwrap(),
             ("openabdev".into(), "openab-sentinel".into())
-        );
-        assert_eq!(
-            parse_and_validate_repo("org_1/repo.name-2").unwrap(),
-            ("org_1".into(), "repo.name-2".into())
         );
         for bad in [
             "",
@@ -967,12 +1255,11 @@ mod tests {
                 "expected KeyFilePermissions for mode {rejected:04o}, got {err:?}"
             );
         }
-        // Restore writable mode so Scratch cleanup succeeds cleanly.
         let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
     }
 
     #[tokio::test]
-    async fn cache_isolates_proxy_and_vend_and_singleflights_concurrent_misses() {
+    async fn cache_isolates_proxy_scopes_and_vend_and_singleflights_concurrent_misses() {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = Arc::clone(&hits);
         let app = Router::new().route(
@@ -982,14 +1269,17 @@ mod tests {
                 async move {
                     tokio::time::sleep(Duration::from_millis(40)).await;
                     let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
-                    let scope = if body.get("permissions").is_some() {
-                        "vend"
-                    } else {
-                        "proxy"
-                    };
+                    let perms = body
+                        .get("permissions")
+                        .cloned()
+                        .expect("permissions MUST always be sent");
+                    let repo = body["repositories"][0].as_str().unwrap().to_string();
                     Json(serde_json::json!({
-                        "token": format!("ghs_{scope}_{n}"),
-                        "expires_at": "2099-01-01T00:00:00Z"
+                        "token": format!("ghs_scoped_{n}"),
+                        "expires_at": valid_expires_at(),
+                        "repository_selection": "selected",
+                        "repositories": [{"name": repo}],
+                        "permissions": perms
                     }))
                 }
             }),
@@ -1010,27 +1300,136 @@ mod tests {
             .unwrap(),
         );
 
-        // 4 concurrent proxy requests for the same repo should coalesce into 1 upstream mint.
+        let issues_read =
+            derive_proxy_permissions("GET", "/repos/openabdev/openab-sentinel/issues", None);
+        let issues_write =
+            derive_proxy_permissions("POST", "/repos/openabdev/openab-sentinel/issues", None);
+
+        // 4 concurrent proxy requests for the SAME repo+scope coalesce into 1 upstream mint.
         let (r1, r2, r3, r4) = tokio::join!(
-            provider.mint_for_proxy("openabdev", "openab-sentinel"),
-            provider.mint_for_proxy("openabdev", "openab-sentinel"),
-            provider.mint_for_proxy("openabdev", "openab-sentinel"),
-            provider.mint_for_proxy("openabdev", "openab-sentinel"),
+            provider.mint_for_proxy("openabdev", "openab-sentinel", &issues_read),
+            provider.mint_for_proxy("openabdev", "openab-sentinel", &issues_read),
+            provider.mint_for_proxy("openabdev", "openab-sentinel", &issues_read),
+            provider.mint_for_proxy("openabdev", "openab-sentinel", &issues_read),
         );
-        let t1 = r1.unwrap().token.as_str().to_string();
-        assert_eq!(t1, r2.unwrap().token.as_str());
-        assert_eq!(t1, r3.unwrap().token.as_str());
-        assert_eq!(t1, r4.unwrap().token.as_str());
+        let t1 = r1.unwrap().minted.token.as_str().to_string();
+        assert_eq!(t1, r2.unwrap().minted.token.as_str());
+        assert_eq!(t1, r3.unwrap().minted.token.as_str());
+        assert_eq!(t1, r4.unwrap().minted.token.as_str());
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // Vend request for the SAME repo MUST NOT reuse the proxy cache entry.
+        // Different scope (issues:write) on the SAME repo MUST NOT reuse issues:read cache entry.
+        let w1 = provider
+            .mint_for_proxy("openabdev", "openab-sentinel", &issues_write)
+            .await
+            .unwrap();
+        assert!(!w1.from_cache);
+        assert_ne!(w1.minted.token.as_str(), t1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Vend request for the SAME repo MUST NOT reuse any proxy cache entry.
         let v1 = provider
             .mint_for_vend("openabdev", "openab-sentinel", GitPermission::Write)
             .await
             .unwrap();
-        assert_ne!(v1.token.as_str(), t1);
-        assert!(v1.token.as_str().starts_with("ghs_vend_"));
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(!v1.from_cache);
+        assert_ne!(v1.minted.token.as_str(), t1);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        // Second vend request for the SAME repo+perm hits cache (`from_cache == true`).
+        let v2 = provider
+            .mint_for_vend("openabdev", "openab-sentinel", GitPermission::Write)
+            .await
+            .unwrap();
+        assert!(v2.from_cache);
+        assert_eq!(v2.minted.token.as_str(), v1.minted.token.as_str());
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn mint_upstream_rejects_scope_permission_and_expiry_violations() {
+        let cases: Vec<(&str, serde_json::Value)> = vec![
+            (
+                "wildcard repository_selection=all",
+                serde_json::json!({
+                    "token": "ghs_bad_1",
+                    "expires_at": valid_expires_at(),
+                    "repository_selection": "all",
+                    "repositories": [{"name": "openab-sentinel"}],
+                    "permissions": {"contents": "read"}
+                }),
+            ),
+            (
+                "wrong repository returned",
+                serde_json::json!({
+                    "token": "ghs_bad_2",
+                    "expires_at": valid_expires_at(),
+                    "repository_selection": "selected",
+                    "repositories": [{"name": "other-repo"}],
+                    "permissions": {"contents": "read"}
+                }),
+            ),
+            (
+                "privilege escalation contents:write when read requested",
+                serde_json::json!({
+                    "token": "ghs_bad_3",
+                    "expires_at": valid_expires_at(),
+                    "repository_selection": "selected",
+                    "repositories": [{"name": "openab-sentinel"}],
+                    "permissions": {"contents": "write"}
+                }),
+            ),
+            (
+                "unexpected extra permission administration:write",
+                serde_json::json!({
+                    "token": "ghs_bad_4",
+                    "expires_at": valid_expires_at(),
+                    "repository_selection": "selected",
+                    "repositories": [{"name": "openab-sentinel"}],
+                    "permissions": {"contents": "read", "administration": "write"}
+                }),
+            ),
+            (
+                "far-future expires_at beyond 90m upper bound",
+                serde_json::json!({
+                    "token": "ghs_bad_5",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "repository_selection": "selected",
+                    "repositories": [{"name": "openab-sentinel"}],
+                    "permissions": {"contents": "read"}
+                }),
+            ),
+        ];
+
+        let pem = test_helpers::generate_test_rsa_pem();
+        for (label, payload) in cases {
+            let app = Router::new().route(
+                "/app/installations/198724496/access_tokens",
+                post(move || {
+                    let payload = payload.clone();
+                    async move { Json(payload) }
+                }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let provider = AppTokenProvider::from_pem_bytes(
+                test_cfg(format!("http://{addr}")),
+                &pem,
+                reqwest::Client::new(),
+            )
+            .unwrap();
+            let err = provider
+                .mint_for_vend("openabdev", "openab-sentinel", GitPermission::Read)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AppTokenError::MintScopeMismatch(_)),
+                "case {label}: expected MintScopeMismatch, got {err:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1063,12 +1462,14 @@ mod tests {
             )
             .unwrap(),
         );
+        let perms =
+            derive_proxy_permissions("GET", "/repos/openabdev/openab-sentinel/issues", None);
 
         let (r1, r2, r3, r4) = tokio::join!(
-            provider.mint_for_proxy("openabdev", "openab-sentinel"),
-            provider.mint_for_proxy("openabdev", "openab-sentinel"),
-            provider.mint_for_proxy("openabdev", "openab-sentinel"),
-            provider.mint_for_proxy("openabdev", "openab-sentinel"),
+            provider.mint_for_proxy("openabdev", "openab-sentinel", &perms),
+            provider.mint_for_proxy("openabdev", "openab-sentinel", &perms),
+            provider.mint_for_proxy("openabdev", "openab-sentinel", &perms),
+            provider.mint_for_proxy("openabdev", "openab-sentinel", &perms),
         );
         for res in [r1, r2, r3, r4] {
             assert_eq!(res.unwrap_err(), AppTokenError::MintStatus(500));

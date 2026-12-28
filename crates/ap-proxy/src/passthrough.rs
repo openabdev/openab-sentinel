@@ -345,25 +345,36 @@ impl PtApp {
         if self.github_app_generation.load(Ordering::Acquire) == loaded.generation {
             return;
         }
-        let next = match loaded.cfg.github_app.as_ref() {
+        let (next, pin_generation) = match loaded.cfg.github_app.as_ref() {
             Some(cfg) => {
                 match crate::github_app::AppTokenProvider::from_config(cfg, self.client.clone()) {
-                    Ok(p) => Some(Arc::new(p)),
+                    Ok(p) => (Some(Arc::new(p)), true),
                     Err(e) => {
+                        // Do NOT pin `github_app_generation` on init failure so the next request
+                        // retries initialization cleanly once the key file is fixed.
+                        let line = serde_json::json!({
+                            "event": "github_app_init_failed",
+                            "code": e.code_str(),
+                            "policy_generation": loaded.generation,
+                        })
+                        .to_string();
+                        self.audit.write_line(&format!("{line}\n"));
                         eprintln!("auth-proxy: failed to initialize [github_app] provider: {e}");
-                        None
+                        (None, false)
                     }
                 }
             }
-            None => None,
+            None => (None, true),
         };
         let mut guard = self
             .github_app
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = next;
-        self.github_app_generation
-            .store(loaded.generation, Ordering::Release);
+        if pin_generation {
+            self.github_app_generation
+                .store(loaded.generation, Ordering::Release);
+        }
     }
 
     pub(crate) fn github_app_provider(
@@ -1612,7 +1623,12 @@ pub(crate) async fn handle_inner(
         let Some(provider) = app.github_app_provider(&policy) else {
             return Ok(refuse_unread(&app, &trail, Code::BrokerUnavailable, body, &drain).await);
         };
-        let minted = match provider.mint_for_proxy(&org, &repo_name).await {
+        let perms = crate::github_app::derive_proxy_permissions(
+            parts.method.as_str(),
+            &rel,
+            prebuffered_body.as_deref(),
+        );
+        let outcome = match provider.mint_for_proxy(&org, &repo_name, &perms).await {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("auth-proxy: github_app proxy mint failed for {org}/{repo_name}: {e}");
@@ -1621,7 +1637,7 @@ pub(crate) async fn handle_inner(
                 );
             }
         };
-        let Ok(auth_hv) = minted.token.to_bearer_header() else {
+        let Ok(auth_hv) = outcome.minted.token.to_bearer_header() else {
             return Ok(refuse_unread(&app, &trail, Code::BrokerUnavailable, body, &drain).await);
         };
         headers.insert(header::AUTHORIZATION, auth_hv);

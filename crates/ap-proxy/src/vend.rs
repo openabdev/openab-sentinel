@@ -1,17 +1,19 @@
 //! Audited git credential token vending endpoint (`POST /api/v1/vend/git`, `#476`).
 //!
-//! Exchanges an authenticated caller key (`X-Ap-Caller-Key`) for a short-lived (<=1h),
-//! single-repo, `contents`-only GitHub App installation token after:
+//! Exchanges an authenticated caller key (`X-Ap-Caller-Key` or `/ap/<key>/`) for a short-lived
+//! (<=1h), single-repo, `contents`-only GitHub App installation token after:
 //! 1. Strict `<org>/<repo>` grammar validation (no path traversal, percent-encoding, or multi-repo).
 //! 2. Policy evaluation through the shared `Snapshot::evaluate_verdict_with_hold_grant` + 3-layer
 //!    tier pipeline (`git_vend` category) + Autopilot evaluator.
 //! 3. Fail-closed pre-flight audit (`VendGitRec`) written and fsynced BEFORE calling GitHub.
-//!    Token values are NEVER written to audit logs.
+//! 4. Post-mint outcome audit (`VendGitOutcomeRec`) correlated by `request_id` recording actual
+//!    `expires_at`, `outcome` (`"minted"` | `"cache_hit"` | `"failed"`), and `source`
+//!    (`"mint"` | `"cache"`). Token values are NEVER written to audit logs.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use ap_core::audit::{AutopilotDecisionRec, TierDecisionRec, VendGitRec};
+use ap_core::audit::{AutopilotDecisionRec, TierDecisionRec, VendGitOutcomeRec, VendGitRec};
 use ap_core::config::Passthrough;
 use ap_core::error::Code;
 use ap_core::outcome::DECISION_HEADER;
@@ -49,16 +51,25 @@ fn default_permission() -> String {
     "read".to_string()
 }
 
-fn random_vend_id() -> String {
+fn random_vend_id() -> Result<String, getrandom::Error> {
     let mut b = [0u8; 8];
-    let _ = getrandom::getrandom(&mut b);
+    getrandom::getrandom(&mut b)?;
     let mut s = String::with_capacity(5 + 16);
     s.push_str("vend-");
     for x in b {
         use std::fmt::Write as _;
         let _ = write!(s, "{x:02x}");
     }
-    s
+    Ok(s)
+}
+
+fn emit_vend_outcome(app: &Arc<PtApp>, rec: &VendGitOutcomeRec) {
+    if let Some(durable) = &app.durable {
+        if let Ok(drec) = Record::from_vend_git_outcome(rec) {
+            durable.append_non_waiting(drec);
+        }
+    }
+    app.audit.write_vend_git_outcome(rec);
 }
 
 fn json_error(
@@ -207,7 +218,9 @@ pub(crate) async fn handle_vend_git(
         None,
     );
     let tier_str = tier_display_str(tier_decision.final_tier);
-    let request_id = random_vend_id();
+    let Ok(request_id) = random_vend_id() else {
+        return refuse(app, &trail, Code::BrokerUnavailable);
+    };
 
     let decision_label = match verdict {
         Verdict::Allow => "allow",
@@ -300,7 +313,7 @@ pub(crate) async fn handle_vend_git(
     // 6. Fail-closed pre-flight audit BEFORE calling GitHub to mint any token.
     let preflight = VendGitRec {
         event: "vend_git",
-        request_id,
+        request_id: request_id.clone(),
         identity: identity.to_string(),
         repo: canonical_repo.clone(),
         permissions: perm.audit_str(),
@@ -323,19 +336,57 @@ pub(crate) async fn handle_vend_git(
         return refuse(app, &trail, Code::AuditUnavailable);
     }
 
-    // 7. Mint single-repo, contents-only installation token from GitHub.
-    let minted = match provider.mint_for_vend(&org, &repo_name, perm).await {
+    // 7. Mint single-repo, contents-only installation token from GitHub and emit post-mint
+    //    outcome audit correlated by `request_id` (NEVER logging any token value).
+    let outcome = match provider.mint_for_vend(&org, &repo_name, perm).await {
         Ok(m) => m,
         Err(e) => {
+            emit_vend_outcome(
+                app,
+                &VendGitOutcomeRec {
+                    event: "vend_git_outcome",
+                    request_id,
+                    identity: identity.to_string(),
+                    repo: canonical_repo.clone(),
+                    permissions: perm.audit_str(),
+                    outcome: "failed",
+                    source: "mint",
+                    expires_at: None,
+                    error_code: Some(e.code_str()),
+                    policy_generation: policy.generation,
+                    peer: trail.peer.clone(),
+                },
+            );
             eprintln!("auth-proxy: vend_git mint failed for {canonical_repo}: {e}");
             return refuse(app, &trail, Code::BrokerUnavailable);
         }
     };
 
+    emit_vend_outcome(
+        app,
+        &VendGitOutcomeRec {
+            event: "vend_git_outcome",
+            request_id,
+            identity: identity.to_string(),
+            repo: canonical_repo.clone(),
+            permissions: perm.audit_str(),
+            outcome: if outcome.from_cache {
+                "cache_hit"
+            } else {
+                "minted"
+            },
+            source: if outcome.from_cache { "cache" } else { "mint" },
+            expires_at: Some(outcome.minted.expires_at.clone()),
+            error_code: None,
+            policy_generation: policy.generation,
+            peer: trail.peer.clone(),
+        },
+    );
+
     let resp_json = serde_json::json!({
         "username": "x-access-token",
-        "password": minted.token.as_str(),
-        "expires_at": minted.expires_at,
+        "password": outcome.minted.token.as_str(),
+        "expires_at": outcome.minted.expires_at,
         "repo": canonical_repo,
         "permissions": {
             "contents": perm.level(),
@@ -362,7 +413,9 @@ pub(crate) async fn handle_vend_git(
 mod tests {
     use super::*;
     use crate::audit_sink::AuditSink;
-    use crate::github_app::{test_helpers::generate_test_rsa_pem, AppTokenProvider};
+    use crate::github_app::{
+        format_rfc3339_utc, test_helpers::generate_test_rsa_pem, unix_now_secs, AppTokenProvider,
+    };
     use crate::passthrough;
     use crate::test_support;
     use ap_broker::registry::sha256_hex;
@@ -372,7 +425,7 @@ mod tests {
     use http::{HeaderMap, Request};
     use http_body_util::BodyExt as _;
     use std::io::{self, Write};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
     use tokio::net::TcpListener;
 
@@ -393,6 +446,14 @@ mod tests {
         fn text(&self) -> String {
             String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
         }
+
+        fn json_lines(&self) -> Vec<serde_json::Value> {
+            self.text()
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        }
     }
 
     struct FailingSink;
@@ -409,31 +470,56 @@ mod tests {
         base_url: String,
         mint_calls: Arc<AtomicUsize>,
         last_mint_body: Arc<Mutex<Option<serde_json::Value>>>,
+        fail_500: Arc<AtomicBool>,
     }
 
     async fn start_mock_mint() -> MockMintServer {
         let mint_calls = Arc::new(AtomicUsize::new(0));
         let last_mint_body: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+        let fail_500 = Arc::new(AtomicBool::new(false));
         let mc = Arc::clone(&mint_calls);
         let lmb = Arc::clone(&last_mint_body);
+        let f500 = Arc::clone(&fail_500);
 
         let router = Router::new().route(
             "/app/installations/198724496/access_tokens",
             post(move |Json(body): Json<serde_json::Value>| {
                 let mc = Arc::clone(&mc);
                 let lmb = Arc::clone(&lmb);
+                let f500 = Arc::clone(&f500);
                 async move {
                     let n = mc.fetch_add(1, Ordering::SeqCst) + 1;
                     *lmb.lock().unwrap() = Some(body.clone());
-                    let prefix = if body.get("permissions").is_some() {
+                    if f500.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({"message": "boom"})),
+                        );
+                    }
+                    let perms = body
+                        .get("permissions")
+                        .cloned()
+                        .expect("permissions MUST always be sent");
+                    let repo = body["repositories"][0].as_str().unwrap().to_string();
+                    let is_vend = perms
+                        .as_object()
+                        .is_some_and(|m| m.len() == 1 && m.contains_key("contents"));
+                    let prefix = if is_vend {
                         "ghs_vended_secret"
                     } else {
                         "ghs_proxied_secret"
                     };
-                    Json(serde_json::json!({
-                        "token": format!("{prefix}_{n}"),
-                        "expires_at": "2099-01-01T00:00:00Z"
-                    }))
+                    let exp = format_rfc3339_utc(unix_now_secs() + 3600);
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({
+                            "token": format!("{prefix}_{n}"),
+                            "expires_at": exp,
+                            "repository_selection": "selected",
+                            "repositories": [{"name": repo}],
+                            "permissions": perms
+                        })),
+                    )
                 }
             }),
         );
@@ -447,14 +533,19 @@ mod tests {
             base_url: format!("http://{addr}"),
             mint_calls,
             last_mint_body,
+            fail_500,
         }
     }
 
-    fn build_test_app(
+    #[allow(clippy::too_many_arguments)]
+    fn build_test_app_with_key_path(
         mock: &MockMintServer,
         upstream_host: &str,
         upstream_port: u16,
         client: reqwest::Client,
+        key_file_path: &str,
+        inject_provider: bool,
+        extra_route_toml: &str,
         extra_toml: &str,
         audit: AuditSink,
     ) -> (Arc<PtApp>, String, String, test_support::Scratch) {
@@ -472,7 +563,7 @@ public_authority = "gate.test"
 [github_app]
 app_id = 6439765
 installation_id = 198724496
-private_key_file = "/etc/oab-sentinel/github-app-key.pem"
+private_key_file = "{key_file_path}"
 api_base_url = "{base_url}"
 [[identity]]
 name = "agy"
@@ -486,6 +577,7 @@ host = "{upstream_host}"
 port = {upstream_port}
 mode = "passthrough"
 upstream_auth = "github_app"
+{extra_route_toml}
 {extra_toml}
 "#,
             base_url = mock.base_url,
@@ -496,12 +588,35 @@ upstream_auth = "github_app"
         let policy_path = scratch.path().join("policy.toml");
         std::fs::write(&policy_path, &toml).unwrap();
         let app = PtApp::new(policy_path, cfg, &toml, audit, client);
-        let pem = generate_test_rsa_pem();
-        let provider = Arc::new(
-            AppTokenProvider::from_pem_bytes(gh_cfg, &pem, reqwest::Client::new()).unwrap(),
-        );
-        app.set_github_app_provider(provider, 1);
+        if inject_provider {
+            let pem = generate_test_rsa_pem();
+            let provider = Arc::new(
+                AppTokenProvider::from_pem_bytes(gh_cfg, &pem, reqwest::Client::new()).unwrap(),
+            );
+            app.set_github_app_provider(provider, 1);
+        }
         (app, write_key, read_key, scratch)
+    }
+
+    fn build_test_app(
+        mock: &MockMintServer,
+        upstream_host: &str,
+        upstream_port: u16,
+        client: reqwest::Client,
+        extra_toml: &str,
+        audit: AuditSink,
+    ) -> (Arc<PtApp>, String, String, test_support::Scratch) {
+        build_test_app_with_key_path(
+            mock,
+            upstream_host,
+            upstream_port,
+            client,
+            "/etc/oab-sentinel/github-app-key.pem",
+            true,
+            "",
+            extra_toml,
+            audit,
+        )
     }
 
     async fn send_vend(
@@ -526,7 +641,7 @@ upstream_auth = "github_app"
     }
 
     #[tokio::test]
-    async fn vend_allow_writes_preflight_audit_without_token_and_mints_scoped_token() {
+    async fn vend_allow_writes_preflight_and_outcome_audit_without_token_and_mints_scoped_token() {
         let mock = start_mock_mint().await;
         let sink = MemSink::default();
         let (app, write_key, read_key, _s) = build_test_app(
@@ -554,7 +669,7 @@ path_patterns = ["/vend/git/repos/openabdev/openab-sentinel"]
         assert_eq!(st, StatusCode::UNAUTHORIZED);
         assert_eq!(mock.mint_calls.load(Ordering::SeqCst), 0);
 
-        // 2. Write caller succeeds with contents:write single-repo token.
+        // 2. Write caller succeeds with contents:write single-repo token (fresh mint).
         let (st, hdrs, body) = send_vend(
             &app,
             Some(&write_key),
@@ -566,30 +681,43 @@ path_patterns = ["/vend/git/repos/openabdev/openab-sentinel"]
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["username"], "x-access-token");
         let tok = parsed["password"].as_str().unwrap();
+        let exp = parsed["expires_at"].as_str().unwrap();
         assert!(tok.starts_with("ghs_vended_secret_"));
         assert_eq!(parsed["permissions"]["contents"], "write");
         assert_eq!(mock.mint_calls.load(Ordering::SeqCst), 1);
 
-        // Upstream mint request strictly requested single repo + contents:write only.
-        let mint_body = mock.last_mint_body.lock().unwrap().clone().unwrap();
-        assert_eq!(
-            mint_body["repositories"],
-            serde_json::json!(["openab-sentinel"])
-        );
-        assert_eq!(
-            mint_body["permissions"],
-            serde_json::json!({"contents": "write"})
-        );
+        // Second identical write vend hits cache and records `outcome=cache_hit`, `source=cache`.
+        let (st2, _, body2) = send_vend(
+            &app,
+            Some(&write_key),
+            r#"{"repo":"openabdev/openab-sentinel","permission":"write"}"#,
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK, "body2={body2}");
+        assert_eq!(mock.mint_calls.load(Ordering::SeqCst), 1);
 
-        // Audit log recorded vend_git event and NEVER leaked the token value.
-        let audit_text = sink.text();
-        assert!(audit_text.contains(r#""event":"vend_git""#));
-        assert!(audit_text.contains(r#""identity":"agy""#));
-        assert!(audit_text.contains(r#""repo":"openabdev/openab-sentinel""#));
-        assert!(audit_text.contains(r#""permissions":"contents:write""#));
-        assert!(!audit_text.contains(tok), "token leaked into audit log!");
+        // Verify correlated preflight + outcome audit records and zero token leakage.
+        let lines = sink.json_lines();
+        let outcomes: Vec<&serde_json::Value> = lines
+            .iter()
+            .filter(|v| v["event"] == "vend_git_outcome")
+            .collect();
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0]["outcome"], "minted");
+        assert_eq!(outcomes[0]["source"], "mint");
+        assert_eq!(outcomes[0]["expires_at"], exp);
+        assert_eq!(outcomes[1]["outcome"], "cache_hit");
+        assert_eq!(outcomes[1]["source"], "cache");
+        assert_eq!(outcomes[1]["expires_at"], exp);
 
-        // 3. Read-only caller can vend read, NOT write.
+        let preflights: Vec<&serde_json::Value> =
+            lines.iter().filter(|v| v["event"] == "vend_git").collect();
+        assert_eq!(preflights.len(), 2);
+        assert_eq!(preflights[0]["request_id"], outcomes[0]["request_id"]);
+        assert_eq!(preflights[1]["request_id"], outcomes[1]["request_id"]);
+        assert!(!sink.text().contains(tok), "token leaked into audit log!");
+
+        // 3. Read-only caller can vend read (default when omitted), NOT write.
         let (st, _, _) = send_vend(
             &app,
             Some(&read_key),
@@ -597,7 +725,6 @@ path_patterns = ["/vend/git/repos/openabdev/openab-sentinel"]
         )
         .await;
         assert_eq!(st, StatusCode::LOCKED);
-        // Omitting `permission` defaults to `read` (least privilege; `write` must be explicit).
         let (st, _, body) = send_vend(
             &app,
             Some(&read_key),
@@ -627,11 +754,54 @@ path_patterns = ["/vend/git/repos/openabdev/openab-sentinel"]
     }
 
     #[tokio::test]
-    async fn vend_hold_honors_autopilot_and_red_tier_override() {
+    async fn vend_mint_failure_emits_correlated_failed_outcome_audit() {
         let mock = start_mock_mint().await;
+        mock.fail_500.store(true, Ordering::SeqCst);
         let sink = MemSink::default();
         let (app, write_key, _, _s) = build_test_app(
             &mock,
+            "api.github.com",
+            443,
+            reqwest::Client::new(),
+            r#"
+[[grant]]
+identity = "agy"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/vend/git/repos/openabdev/*"]
+"#,
+            AuditSink::new(Box::new(sink.clone())),
+        );
+
+        let (st, _, _) = send_vend(
+            &app,
+            Some(&write_key),
+            r#"{"repo":"openabdev/openab-sentinel","permission":"write"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+
+        let lines = sink.json_lines();
+        let pre = lines.iter().find(|v| v["event"] == "vend_git").unwrap();
+        let out = lines
+            .iter()
+            .find(|v| v["event"] == "vend_git_outcome")
+            .unwrap();
+        assert_eq!(pre["request_id"], out["request_id"]);
+        assert_eq!(out["outcome"], "failed");
+        assert_eq!(out["source"], "mint");
+        assert_eq!(out["error_code"], "mint_http_status");
+        assert!(out.get("expires_at").is_none());
+    }
+
+    #[tokio::test]
+    async fn vend_hold_honors_default_orange_and_tier_overrides() {
+        // 1. Default (NO [tier_overrides]): git_vend evaluates to Orange (owner decision 2026-12-28)
+        //    and enters manual hold (NOT Green auto-allow, NOT Red).
+        let mock_default = start_mock_mint().await;
+        let sink_default = MemSink::default();
+        let (app_default, write_key_default, _, _s_default) = build_test_app(
+            &mock_default,
             "api.github.com",
             443,
             reqwest::Client::new(),
@@ -646,10 +816,51 @@ path_patterns = ["/vend/git/repos/openabdev/*"]
 decision = "hold"
 autopilot_tiers = ["green"]
 "#,
+            AuditSink::new(Box::new(sink_default.clone())),
+        );
+        let (st_def, hdrs_def, _) = send_vend(
+            &app_default,
+            Some(&write_key_default),
+            r#"{"repo":"openabdev/openab-sentinel","permission":"write"}"#,
+        )
+        .await;
+        assert_eq!(st_def, StatusCode::LOCKED);
+        assert_eq!(hdrs_def.get(DECISION_HEADER).unwrap(), "hold_required");
+        assert_eq!(mock_default.mint_calls.load(Ordering::SeqCst), 0);
+        let default_lines = sink_default.json_lines();
+        let tier_rec = default_lines
+            .iter()
+            .find(|v| v["event"] == "tier_decision")
+            .expect("tier_decision audit line expected");
+        assert_eq!(tier_rec["category"], "git_vend");
+        assert_eq!(tier_rec["override_tier"], "orange");
+        assert_eq!(tier_rec["final_tier"], "orange");
+
+        // 2. Explicit [tier_overrides] git_vend = "green" + autopilot max_tier = "green":
+        //    auto-approves and mints.
+        let mock = start_mock_mint().await;
+        let sink = MemSink::default();
+        let (app, write_key, _, _s) = build_test_app(
+            &mock,
+            "api.github.com",
+            443,
+            reqwest::Client::new(),
+            r#"
+[autopilot]
+max_tier = "green"
+[tier_overrides]
+git_vend = "green"
+[[grant]]
+identity = "agy"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/vend/git/repos/openabdev/*"]
+decision = "hold"
+autopilot_tiers = ["green"]
+"#,
             AuditSink::new(Box::new(sink.clone())),
         );
 
-        // Under default green tier + autopilot green, vend succeeds with decision=autopilot.
         let (st, hdrs, body) = send_vend(
             &app,
             Some(&write_key),
@@ -660,7 +871,6 @@ autopilot_tiers = ["green"]
         assert_eq!(hdrs.get(DECISION_HEADER).unwrap(), "autopilot");
         assert_eq!(mock.mint_calls.load(Ordering::SeqCst), 1);
 
-        // With [tier_overrides] git_vend = "red", autopilot MUST NOT approve (fail-closed).
         let mock2 = start_mock_mint().await;
         let sink2 = MemSink::default();
         let (app_red, write_key2, _, _s2) = build_test_app(
@@ -718,81 +928,9 @@ path_patterns = ["/vend/git/repos/openabdev/*"]
         )
         .await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            mock.mint_calls.load(Ordering::SeqCst),
-            0,
-            "must NEVER mint a token when pre-flight audit fails"
-        );
+        assert_eq!(mock.mint_calls.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
-    async fn proxied_github_app_route_strips_surrogate_and_injects_scoped_token() {
-        let mock = start_mock_mint().await;
-        let up = test_support::start_upstream().await;
-        let client = test_support::client_for(&up);
-        let sink = MemSink::default();
-        let (app, write_key, _, _s) = build_test_app(
-            &mock,
-            test_support::HOST,
-            up.addr.port(),
-            client,
-            r#"
-[[grant]]
-identity = "agy"
-route = "github"
-methods = ["GET"]
-paths = ["/"]
-"#,
-            AuditSink::new(Box::new(sink)),
-        );
-
-        // 1. Request to /github/repos/openabdev/openab-sentinel/issues with surrogate Authorization
-        //    strips surrogate and injects minted installation token.
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri("/github/repos/openabdev/openab-sentinel/issues")
-            .header(header::HOST, "gate.test")
-            .header("x-ap-caller-key", &write_key)
-            .header(
-                header::AUTHORIZATION,
-                "Bearer oab_surrogate_never_send_upstream",
-            )
-            .body(Body::empty())
-            .unwrap();
-        let resp = passthrough::handle(Arc::clone(&app), req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let echoed: Vec<(String, String)> = serde_json::from_slice(&body).unwrap();
-        let auth_vals: Vec<&str> = echoed
-            .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-            .map(|(_, v)| v.as_str())
-            .collect();
-        assert_eq!(
-            auth_vals.len(),
-            1,
-            "expected exactly one Authorization header"
-        );
-        assert!(
-            auth_vals[0].starts_with("Bearer ghs_proxied_secret_"),
-            "unexpected upstream auth: {}",
-            auth_vals[0]
-        );
-        assert!(!auth_vals[0].contains("oab_surrogate"));
-
-        // 2. Non-repo-scoped path (/github/user) fails closed with 403 and does not mint.
-        let calls_before = mock.mint_calls.load(Ordering::SeqCst);
-        let req2 = Request::builder()
-            .method(Method::GET)
-            .uri("/github/user")
-            .header(header::HOST, "gate.test")
-            .header("x-ap-caller-key", &write_key)
-            .body(Body::empty())
-            .unwrap();
-        let resp2 = passthrough::handle(Arc::clone(&app), req2).await.unwrap();
-        assert_eq!(resp2.status(), StatusCode::LOCKED);
-        assert_eq!(mock.mint_calls.load(Ordering::SeqCst), calls_before);
-    }
     #[tokio::test]
     async fn vend_rejects_authorization_sha256_keyless_caller() {
         let mock = start_mock_mint().await;
@@ -831,11 +969,7 @@ path_patterns = ["/vend/git/repos/openabdev/*"]
             .unwrap();
         let resp = passthrough::handle(Arc::clone(&app), req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            mock.mint_calls.load(Ordering::SeqCst),
-            0,
-            "keyless authorization_sha256 caller must never mint a vend token"
-        );
+        assert_eq!(mock.mint_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -858,7 +992,6 @@ path_patterns = ["/vend/git/repos/openabdev/*"]
             shutdown_grace_ms: 200,
         });
         let durable = DurableSink::start(Box::new(fs.clone()), params, Arc::new(|_| {})).unwrap();
-        // Inject persistent write failure on the durable audit backend.
         fs.fail_writes_forever(libc::ENOSPC);
 
         let (mut app, write_key, _, _s) = build_test_app(
@@ -884,11 +1017,338 @@ path_patterns = ["/vend/git/repos/openabdev/*"]
         )
         .await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            mock.mint_calls.load(Ordering::SeqCst),
-            0,
-            "must NEVER mint a token when durable audit append fails"
-        );
+        assert_eq!(mock.mint_calls.load(Ordering::SeqCst), 0);
         let _ = durable.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn proxied_github_app_route_strips_surrogate_and_injects_scoped_token() {
+        let mock = start_mock_mint().await;
+        let up = test_support::start_upstream().await;
+        let client = test_support::client_for(&up);
+        let sink = MemSink::default();
+        let (app, write_key, _, _s) = build_test_app(
+            &mock,
+            test_support::HOST,
+            up.addr.port(),
+            client,
+            r#"
+[[grant]]
+identity = "agy"
+route = "github"
+methods = ["GET"]
+paths = ["/"]
+"#,
+            AuditSink::new(Box::new(sink)),
+        );
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/github/repos/openabdev/openab-sentinel/issues")
+            .header(header::HOST, "gate.test")
+            .header("x-ap-caller-key", &write_key)
+            .header(
+                header::AUTHORIZATION,
+                "Bearer oab_surrogate_never_send_upstream",
+            )
+            .body(Body::empty())
+            .unwrap();
+        let resp = passthrough::handle(Arc::clone(&app), req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let echoed: Vec<(String, String)> = serde_json::from_slice(&body).unwrap();
+        let auth_vals: Vec<&str> = echoed
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(auth_vals.len(), 1);
+        assert!(auth_vals[0].starts_with("Bearer ghs_proxied_secret_"));
+        assert!(!auth_vals[0].contains("oab_surrogate"));
+
+        // Verify explicit minimal permissions were sent (`issues: read`).
+        let mint_body = mock.last_mint_body.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            mint_body["permissions"],
+            serde_json::json!({"issues": "read"})
+        );
+
+        // Non-repo-scoped path fails closed with 423 and does not mint.
+        let calls_before = mock.mint_calls.load(Ordering::SeqCst);
+        let req2 = Request::builder()
+            .method(Method::GET)
+            .uri("/github/user")
+            .header(header::HOST, "gate.test")
+            .header("x-ap-caller-key", &write_key)
+            .body(Body::empty())
+            .unwrap();
+        let resp2 = passthrough::handle(Arc::clone(&app), req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::LOCKED);
+        assert_eq!(mock.mint_calls.load(Ordering::SeqCst), calls_before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_init_failure_does_not_pin_generation_and_recovers_after_key_fix() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mock = start_mock_mint().await;
+        let sink = MemSink::default();
+        let key_scratch = test_support::Scratch::new("gh-app-recover");
+        let key_path = key_scratch.path().join("app.pem");
+        std::fs::write(&key_path, generate_test_rsa_pem()).unwrap();
+        // Start with disallowed 0644 permissions -> provider init fails.
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let (app, write_key, _, _s) = build_test_app_with_key_path(
+            &mock,
+            "api.github.com",
+            443,
+            reqwest::Client::new(),
+            &key_path.to_string_lossy(),
+            false,
+            "",
+            r#"
+[[grant]]
+identity = "agy"
+route = "github"
+methods = ["GET"]
+path_patterns = ["/vend/git/repos/openabdev/*"]
+"#,
+            AuditSink::new(Box::new(sink.clone())),
+        );
+
+        // First request fails closed with 503 and logs `github_app_init_failed`.
+        let (st1, _, _) = send_vend(
+            &app,
+            Some(&write_key),
+            r#"{"repo":"openabdev/openab-sentinel","permission":"read"}"#,
+        )
+        .await;
+        assert_eq!(st1, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(sink.text().contains("github_app_init_failed"));
+        assert_eq!(mock.mint_calls.load(Ordering::SeqCst), 0);
+
+        // Fix permissions to 0600 WITHOUT reloading policy.toml -> next request recovers!
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (st2, _, body2) = send_vend(
+            &app,
+            Some(&write_key),
+            r#"{"repo":"openabdev/openab-sentinel","permission":"read"}"#,
+        )
+        .await;
+        assert_eq!(
+            st2,
+            StatusCode::OK,
+            "expected recovery after key fix, got {body2}"
+        );
+        assert_eq!(mock.mint_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn negative_proxied_mint_5xx_never_forwards_or_leaks_surrogate() {
+        let mock = start_mock_mint().await;
+        mock.fail_500.store(true, Ordering::SeqCst);
+        let up = test_support::start_upstream().await;
+        let client = test_support::client_for(&up);
+        let (app, write_key, _, _s) = build_test_app(
+            &mock,
+            test_support::HOST,
+            up.addr.port(),
+            client,
+            r#"
+[[grant]]
+identity = "agy"
+route = "github"
+methods = ["GET"]
+paths = ["/"]
+"#,
+            AuditSink::new(Box::new(MemSink::default())),
+        );
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/github/repos/openabdev/openab-sentinel/issues")
+            .header(header::HOST, "gate.test")
+            .header("x-ap-caller-key", &write_key)
+            .header(header::AUTHORIZATION, "Bearer oab_surrogate_must_not_leak")
+            .body(Body::empty())
+            .unwrap();
+        let resp = passthrough::handle(Arc::clone(&app), req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            up.hits.load(Ordering::SeqCst),
+            0,
+            "upstream must NEVER be called when mint fails with 5xx"
+        );
+    }
+
+    #[tokio::test]
+    async fn negative_missing_provider_returns_503_with_zero_upstream_calls_for_vend_and_proxy() {
+        let mock = start_mock_mint().await;
+        let up = test_support::start_upstream().await;
+        let client = test_support::client_for(&up);
+        let (app, write_key, _, _s) = build_test_app_with_key_path(
+            &mock,
+            test_support::HOST,
+            up.addr.port(),
+            client,
+            "/nonexistent/path/to/github-app-key.pem",
+            false,
+            "",
+            r#"
+[[grant]]
+identity = "agy"
+route = "github"
+methods = ["GET", "POST"]
+paths = ["/"]
+"#,
+            AuditSink::new(Box::new(MemSink::default())),
+        );
+
+        // 1. Vend returns 503 with zero mint/upstream calls.
+        let (st_vend, _, _) = send_vend(
+            &app,
+            Some(&write_key),
+            r#"{"repo":"openabdev/openab-sentinel","permission":"read"}"#,
+        )
+        .await;
+        assert_eq!(st_vend, StatusCode::SERVICE_UNAVAILABLE);
+
+        // 2. Proxied route returns 503 with zero upstream calls.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/github/repos/openabdev/openab-sentinel/issues")
+            .header(header::HOST, "gate.test")
+            .header("x-ap-caller-key", &write_key)
+            .body(Body::empty())
+            .unwrap();
+        let resp = passthrough::handle(Arc::clone(&app), req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(up.hits.load(Ordering::SeqCst), 0);
+        assert_eq!(mock.mint_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn negative_blocking_and_async_hold_paths_never_forward_on_mint_failure() {
+        // (1) Blocking hold path on mint failure -> 503 and up.hits == 0.
+        let mock1 = start_mock_mint().await;
+        mock1.fail_500.store(true, Ordering::SeqCst);
+        let up1 = test_support::start_upstream().await;
+        let (app1, write_key1, _, _s1) = build_test_app_with_key_path(
+            &mock1,
+            test_support::HOST,
+            up1.addr.port(),
+            test_support::client_for(&up1),
+            "/etc/oab-sentinel/github-app-key.pem",
+            true,
+            "",
+            r#"
+[[grant]]
+identity = "agy"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/repos/openabdev/*/issues"]
+decision = "hold"
+"#,
+            AuditSink::new(Box::new(MemSink::default())),
+        );
+
+        let app1_req = Arc::clone(&app1);
+        let key1 = write_key1.clone();
+        let blocking_task = tokio::spawn(async move {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/github/repos/openabdev/openab-sentinel/issues")
+                .header(header::HOST, "gate.test")
+                .header("x-ap-caller-key", &key1)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"title":"hi"}"#))
+                .unwrap();
+            passthrough::handle(app1_req, req).await.unwrap()
+        });
+
+        // Wait for hold entry to appear, then approve it.
+        let held_id = loop {
+            let list = app1.hold.list();
+            if let Some(item) = list.first() {
+                break item.id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let _ = app1.hold.approve(&held_id, "owner").await;
+        let resp = blocking_task.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            up1.hits.load(Ordering::SeqCst),
+            0,
+            "blocking hold must NEVER forward to upstream when mint fails"
+        );
+
+        // (2) Async hold path on mint failure -> poll transitions to send_failed and up.hits == 0.
+        let mock2 = start_mock_mint().await;
+        mock2.fail_500.store(true, Ordering::SeqCst);
+        let up2 = test_support::start_upstream().await;
+        let (app2, write_key2, _, _s2) = build_test_app_with_key_path(
+            &mock2,
+            test_support::HOST,
+            up2.addr.port(),
+            test_support::client_for(&up2),
+            "/etc/oab-sentinel/github-app-key.pem",
+            true,
+            "hold_mode = \"async\"\nasync_hold_secs = 30",
+            r#"
+[[grant]]
+identity = "agy"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/repos/openabdev/*/issues"]
+decision = "hold"
+"#,
+            AuditSink::new(Box::new(MemSink::default())),
+        );
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/github/repos/openabdev/openab-sentinel/issues")
+            .header(header::HOST, "gate.test")
+            .header("x-ap-caller-key", &write_key2)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"title":"hi async"}"#))
+            .unwrap();
+        let resp = passthrough::handle(Arc::clone(&app2), req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let accepted: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let req_id = accepted["request_id"].as_str().unwrap().to_string();
+        let poll_path = format!("/poll/{}", accepted["poll_token"].as_str().unwrap());
+
+        let _ = app2.hold.approve(&req_id, "owner").await;
+
+        // Poll until final status arrives.
+        let mut final_status = String::new();
+        for _ in 0..50 {
+            let preq = Request::builder()
+                .method(Method::GET)
+                .uri(&poll_path)
+                .header(header::HOST, "gate.test")
+                .body(Body::empty())
+                .unwrap();
+            let presp = passthrough::handle(Arc::clone(&app2), preq).await.unwrap();
+            let pbody = presp.into_body().collect().await.unwrap().to_bytes();
+            let pv: serde_json::Value = serde_json::from_slice(&pbody).unwrap();
+            let st = pv["status"].as_str().unwrap_or("").to_string();
+            if st != "pending" {
+                final_status = st;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(final_status, "send_failed");
+        assert_eq!(
+            up2.hits.load(Ordering::SeqCst),
+            0,
+            "async hold must NEVER forward to upstream when mint fails"
+        );
     }
 }

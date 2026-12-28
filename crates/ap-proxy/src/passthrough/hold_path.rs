@@ -946,11 +946,17 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
                     let (org, repo_name) =
                         crate::github_app::extract_github_repo(rel, Some(&bytes))
                             .ok_or("repo_scope_required")?;
-                    let minted = provider
-                        .mint_for_proxy(&org, &repo_name)
+                    let perms = crate::github_app::derive_proxy_permissions(
+                        parts.method.as_str(),
+                        rel,
+                        Some(&bytes),
+                    );
+                    let outcome = provider
+                        .mint_for_proxy(&org, &repo_name, &perms)
                         .await
                         .map_err(|_| "broker_unavailable")?;
-                    minted
+                    outcome
+                        .minted
                         .token
                         .to_bearer_header()
                         .map_err(|_| "broker_unavailable")
