@@ -795,6 +795,33 @@ async fn require_passkey_session_rejects_multidevice_without_session() {
 }
 
 #[tokio::test]
+async fn require_passkey_session_preserves_revoked_sibling_audit_and_error() {
+    let store = GateStore::new(GateConfig::new(RP_ID, RP_NAME).with_require_passkey_session(true));
+    let _kp_a = enroll_device(&store, PEER_A, "dev_a", "key_a");
+    let _kp_b = enroll_device(&store, PEER_A, "dev_b", "key_b");
+    let now = OffsetDateTime::now_utc();
+    store.revoke_device("dev_b", PEER_A, now).unwrap();
+
+    let err = store
+        .check_peer_feed_access_with_session(PEER_A, None, now)
+        .unwrap_err();
+    assert_eq!(err.code, "session_required");
+    assert_eq!(
+        err.message,
+        "multiple or revoked device records exist for this peer; passkey session bearer is required to disambiguate device"
+    );
+
+    let audit = store
+        .audit_log()
+        .into_iter()
+        .rev()
+        .find(|r| r.kind == "session_rejected")
+        .expect("expected session_rejected audit record");
+    assert_eq!(audit.device_id, None);
+    assert_eq!(audit.reason.as_deref(), Some("session_required"));
+}
+
+#[tokio::test]
 async fn dual_device_sessions_revocation_and_ws_isolation() {
     let store = make_store();
     let app = make_app(store.clone(), Some(PEER_A));

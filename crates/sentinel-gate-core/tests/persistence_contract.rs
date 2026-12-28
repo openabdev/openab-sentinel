@@ -1370,7 +1370,7 @@ fn dual_device_first_response_wins_audit_and_online_offline_fanout() {
 }
 
 #[test]
-fn sessionless_fallback_is_history_aware_after_sibling_revocation() {
+fn sessionless_fallback_allows_single_active_after_sibling_revocation_when_unrequired() {
     let tmp = TempDir::new("multidev_history");
     let store_path = tmp.path.join("devices.json");
     let now = OffsetDateTime::now_utc();
