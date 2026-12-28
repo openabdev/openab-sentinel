@@ -63,15 +63,32 @@ object UrlNormalizer {
         sinceCursor: Long?,
         locale: String? = null
     ): String {
-        val wsBase = when {
-            baseUrl.startsWith("https://") -> "wss://" + baseUrl.removePrefix("https://")
-            baseUrl.startsWith("http://") -> "ws://" + baseUrl.removePrefix("http://")
-            else -> baseUrl
-        }
+        val wsBase = toWsBaseUrl(baseUrl)
         val query = buildList {
             sinceCursor?.takeIf { it > 0L }?.let { add("since=$it") }
             locale?.trim()?.takeIf { it.isNotEmpty() }?.let { add("locale=${encodeQueryValue(it)}") }
         }.joinToString("&").ifBlank { null }
         return buildUrl(wsBase, "/api/v1/events/stream", query)
+    }
+
+    /**
+     * Builds the `#422` sync protocol WebSocket URL (`/api/v1/events/stream?protocol=sync`).
+     */
+    fun buildSyncEventsStreamUrl(
+        baseUrl: String,
+        locale: String? = null
+    ): String {
+        val wsBase = toWsBaseUrl(baseUrl)
+        val query = buildList {
+            add("protocol=sync")
+            locale?.trim()?.takeIf { it.isNotEmpty() }?.let { add("locale=${encodeQueryValue(it)}") }
+        }.joinToString("&")
+        return buildUrl(wsBase, "/api/v1/events/stream", query)
+    }
+
+    private fun toWsBaseUrl(baseUrl: String): String = when {
+        baseUrl.startsWith("https://") -> "wss://" + baseUrl.removePrefix("https://")
+        baseUrl.startsWith("http://") -> "ws://" + baseUrl.removePrefix("http://")
+        else -> baseUrl
     }
 }

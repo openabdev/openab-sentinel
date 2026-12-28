@@ -13,7 +13,10 @@ import org.json.JSONObject
 data class EventsSnapshot(
     val events: List<GateEvent>,
     val latestCursor: Long? = null,
-    val instanceId: String? = null
+    val instanceId: String? = null,
+    val syncEpoch: String? = null,
+    val syncSeq: Long? = null,
+    val oldestRetainedSeq: Long? = null
 )
 
 class GateClient(
@@ -23,6 +26,9 @@ class GateClient(
     companion object {
         const val HEADER_LATEST_CURSOR = "x-sentinel-latest-cursor"
         const val HEADER_INSTANCE_ID = "x-sentinel-instance-id"
+        const val HEADER_SYNC_EPOCH = "x-sentinel-sync-epoch"
+        const val HEADER_SYNC_SEQ = "x-sentinel-sync-seq"
+        const val HEADER_OLDEST_RETAINED_SEQ = "x-sentinel-oldest-retained-seq"
     }
     fun discoverGate(endpointRaw: String): WellKnownConfig {
         val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
@@ -65,10 +71,24 @@ class GateClient(
         val instanceId = lowerHeaders[HEADER_INSTANCE_ID]
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
+        val syncEpoch = lowerHeaders[HEADER_SYNC_EPOCH]
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val syncSeq = lowerHeaders[HEADER_SYNC_SEQ]
+            ?.trim()
+            ?.toLongOrNull()
+            ?.takeIf { it >= 0L }
+        val oldestRetainedSeq = lowerHeaders[HEADER_OLDEST_RETAINED_SEQ]
+            ?.trim()
+            ?.toLongOrNull()
+            ?.takeIf { it >= 0L }
         return EventsSnapshot(
             events = events,
             latestCursor = latestCursor,
-            instanceId = instanceId
+            instanceId = instanceId,
+            syncEpoch = syncEpoch,
+            syncSeq = syncSeq,
+            oldestRetainedSeq = oldestRetainedSeq
         )
     }
 

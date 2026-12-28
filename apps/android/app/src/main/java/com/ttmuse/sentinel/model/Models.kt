@@ -49,11 +49,18 @@ enum class EventStatus(val wireValue: String) {
     PENDING("pending"),
     APPROVED("approved"),
     DENIED("denied"),
-    EXPIRED("expired");
+    EXPIRED("expired"),
+    SUPERSEDED("superseded"),
+    UNKNOWN("unknown");
 
     companion object {
+        /**
+         * Strictly parses a wire event status. Unrecognized values map to [UNKNOWN]
+         * (never failing open to [PENDING]) so future terminal statuses can never
+         * render as actionable pending cards.
+         */
         fun fromWire(value: String): EventStatus =
-            entries.firstOrNull { it.wireValue == value.lowercase() } ?: PENDING
+            entries.firstOrNull { it != UNKNOWN && it.wireValue == value.trim().lowercase() } ?: UNKNOWN
     }
 }
 
@@ -538,6 +545,8 @@ data class EndpointProfile(
     val tailnetIdentity: String? = null,
     val lastCursor: Long = 0L,
     val lastInstanceId: String? = null,
+    val syncEpoch: String? = null,
+    val lastSeenSeq: Long = 0L,
     val wellKnown: WellKnownConfig? = null
 ) {
     val isPaired: Boolean
@@ -553,6 +562,8 @@ data class EndpointProfile(
         .put("tailnet_identity", tailnetIdentity ?: JSONObject.NULL)
         .put("last_cursor", lastCursor)
         .put("last_instance_id", lastInstanceId ?: JSONObject.NULL)
+        .put("sync_epoch", syncEpoch ?: JSONObject.NULL)
+        .put("last_seen_seq", lastSeenSeq.coerceAtLeast(0L))
         .put("well_known", wellKnown?.toJson() ?: JSONObject.NULL)
 
     companion object {
@@ -566,6 +577,8 @@ data class EndpointProfile(
             tailnetIdentity = if (obj.isNull("tailnet_identity")) null else obj.optString("tailnet_identity"),
             lastCursor = obj.optLong("last_cursor", 0L),
             lastInstanceId = if (!obj.has("last_instance_id") || obj.isNull("last_instance_id")) null else obj.optString("last_instance_id").takeIf { it.isNotBlank() },
+            syncEpoch = if (!obj.has("sync_epoch") || obj.isNull("sync_epoch")) null else obj.optString("sync_epoch").takeIf { it.isNotBlank() },
+            lastSeenSeq = obj.optLong("last_seen_seq", 0L).coerceAtLeast(0L),
             wellKnown = obj.optJSONObject("well_known")?.let { WellKnownConfig.fromJson(it) }
         )
     }

@@ -2,11 +2,24 @@ package com.ttmuse.sentinel.store
 
 import com.ttmuse.sentinel.crypto.KeyAliasPolicy
 import com.ttmuse.sentinel.crypto.KeyStoreProvider
+import com.ttmuse.sentinel.model.EventSource
 import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.net.GateHttpException
 import com.ttmuse.sentinel.net.PairingClientProtocol
+import com.ttmuse.sentinel.net.SyncEventKind
 import java.io.IOException
+
+/**
+ * Outcome of applying an incremental `#422` sync protocol event envelope to [LiveFeedState].
+ */
+sealed class SyncApplyResult {
+    data object Applied : SyncApplyResult()
+    data object Duplicate : SyncApplyResult()
+    data object Inactive : SyncApplyResult()
+    data object EpochMismatch : SyncApplyResult()
+    data class Gap(val expectedSeq: Long, val receivedSeq: Long) : SyncApplyResult()
+}
 
 /**
  * An expired hold card retained in memory for display-only `"已過期"` rendering (#304).
@@ -103,11 +116,18 @@ class LiveFeedState {
     private val eventLiveSeq = mutableMapOf<String, Long>()
     private var highestCursor: Long = 0L
     private var lastKnownInstanceId: String? = null
+    private var syncEpoch: String? = null
+    private var lastSeenSeq: Long = 0L
+    private var syncCaughtUp: Boolean = false
 
     val currentEpoch: Long get() = activeEpoch
     val currentEvents: List<GateEvent> get() = events.toList()
     val retainedExpiredEvents: List<GateEvent> get() = retainedExpired.map { it.event }
     val displayEvents: List<GateEvent> get() = events + retainedExpired.map { it.event }
+    val currentSyncEpoch: String? get() = syncEpoch
+    val currentLastSeenSeq: Long get() = lastSeenSeq
+    val isSyncCaughtUp: Boolean get() = syncCaughtUp
+    val isSyncActive: Boolean get() = syncCaughtUp || syncEpoch != null
 
     fun isKnownExpired(eventId: String): Boolean =
         eventId in expiredEventIds
@@ -160,7 +180,12 @@ class LiveFeedState {
      * Clears buffered events and advances the epoch for [endpoint] (or null when
      * unpaired / Demo Mode is active). Returns the new epoch token.
      */
-    fun resetFor(endpoint: String?, initialInstanceId: String? = null): Long {
+    fun resetFor(
+        endpoint: String?,
+        initialInstanceId: String? = null,
+        initialSyncEpoch: String? = null,
+        initialLastSeenSeq: Long = 0L
+    ): Long {
         activeEpoch += 1L
         activeEndpoint = endpoint
         events.clear()
@@ -171,7 +196,157 @@ class LiveFeedState {
         eventLiveSeq.clear()
         highestCursor = 0L
         lastKnownInstanceId = initialInstanceId?.trim()?.takeIf { it.isNotEmpty() }
+        syncEpoch = initialSyncEpoch?.trim()?.takeIf { it.isNotEmpty() }
+        lastSeenSeq = initialLastSeenSeq.coerceAtLeast(0L)
+        syncCaughtUp = false
         return activeEpoch
+    }
+
+    /**
+     * Atomically replaces the local live pending deck with a `#422` sync protocol `Snapshot`.
+     * - Clears any stale local pending cards NOT present in [pending].
+     * - Preserves `LOCAL_SIMULATED` events strictly separate (never removed).
+     * - Sets `(syncEpoch, lastSeenSeq) = (snapshotEpoch, snapshotSeq)` and marks caught-up.
+     */
+    fun applySyncSnapshot(
+        endpoint: String,
+        epoch: Long,
+        isDemoMode: Boolean,
+        snapshotEpoch: String,
+        snapshotSeq: Long,
+        pending: List<GateEvent>,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        onSyncStateChanged: (epoch: String, lastSeenSeq: Long) -> Unit = { _, _ -> }
+    ): Boolean {
+        if (isDemoMode || epoch != activeEpoch || activeEndpoint != endpoint) {
+            return false
+        }
+        val normalizedSnapshotSeq = snapshotSeq.coerceAtLeast(0L)
+        if (syncEpoch != null && syncEpoch != snapshotEpoch) {
+            decidedIds.clear()
+        }
+        val preservedLocalSimulated = events.filter { it.source == EventSource.LOCAL_SIMULATED }
+        val replaced = LinkedHashMap<String, GateEvent>()
+        var snapshotMaxCursor = 0L
+        pending.forEach { evt ->
+            if (evt.cursor > snapshotMaxCursor) {
+                snapshotMaxCursor = evt.cursor
+            }
+            if (evt.id in decidedIds || evt.id in expiredEventIds || isRetainedExpired(evt.id)) {
+                return@forEach
+            }
+            if (evt.status == EventStatus.PENDING && !evt.isExpired(nowEpochMs)) {
+                replaced[evt.id] = evt
+            }
+        }
+        events.clear()
+        events.addAll(preservedLocalSimulated)
+        events.addAll(replaced.values)
+        eventLiveSeq.clear()
+        highestCursor = snapshotMaxCursor
+        syncEpoch = snapshotEpoch
+        lastSeenSeq = normalizedSnapshotSeq
+        syncCaughtUp = true
+        pruneRetainedExpired(nowEpochMs)
+        onSyncStateChanged(snapshotEpoch, normalizedSnapshotSeq)
+        return true
+    }
+
+    /**
+     * Applies a `#422` sync protocol `Event` envelope with strict epoch & sequence checks:
+     * - Epoch mismatch -> returns [SyncApplyResult.EpochMismatch] (caller must resync).
+     * - `seq <= lastSeenSeq` -> returns [SyncApplyResult.Duplicate] (idempotent no-op).
+     * - `seq > lastSeenSeq + 1` -> returns [SyncApplyResult.Gap] (caller must resync; never skips).
+     * - `seq == lastSeenSeq + 1` -> applies upsert or terminal removal idempotently and advances `lastSeenSeq`.
+     */
+    fun applySyncEvent(
+        endpoint: String,
+        epoch: Long,
+        isDemoMode: Boolean,
+        eventEpoch: String,
+        seq: Long,
+        eventId: String,
+        kind: SyncEventKind,
+        payload: GateEvent,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        onSyncStateChanged: (epoch: String, lastSeenSeq: Long) -> Unit = { _, _ -> }
+    ): SyncApplyResult {
+        if (isDemoMode || epoch != activeEpoch || activeEndpoint != endpoint) {
+            return SyncApplyResult.Inactive
+        }
+        if (syncEpoch != null && eventEpoch != syncEpoch) {
+            return SyncApplyResult.EpochMismatch
+        }
+        if (seq <= lastSeenSeq) {
+            return SyncApplyResult.Duplicate
+        }
+        val expectedSeq = lastSeenSeq + 1L
+        if (seq > expectedSeq) {
+            return SyncApplyResult.Gap(expectedSeq = expectedSeq, receivedSeq = seq)
+        }
+
+        if (payload.cursor > highestCursor) {
+            highestCursor = payload.cursor
+        }
+        val effectiveId = eventId.ifBlank { payload.id }
+        val existing = events.firstOrNull { it.id == effectiveId && it.source != EventSource.LOCAL_SIMULATED }
+        if (payload.status == EventStatus.PENDING && !payload.isExpired(nowEpochMs)) {
+            if (effectiveId !in decidedIds && effectiveId !in expiredEventIds && !isRetainedExpired(effectiveId)) {
+                events.removeAll { it.id == effectiveId && it.source != EventSource.LOCAL_SIMULATED }
+                liveSeq += 1L
+                eventLiveSeq[effectiveId] = liveSeq
+                events.add(payload)
+            }
+        } else {
+            // Terminal or unknown status (approved/denied/expired/superseded/unknown):
+            // remove card or clean no-op if unseen; never render as actionable pending.
+            events.removeAll { it.id == effectiveId && it.source != EventSource.LOCAL_SIMULATED }
+            eventLiveSeq.remove(effectiveId)
+            if (payload.status == EventStatus.EXPIRED || payload.isExpired(nowEpochMs)) {
+                decidedIds.add(effectiveId)
+                expiredEventIds.add(effectiveId)
+                if (existing != null) {
+                    retainExpired(existing, nowEpochMs)
+                }
+            } else if (kind == SyncEventKind.TRANSITION || payload.status == EventStatus.UNKNOWN) {
+                decidedIds.add(effectiveId)
+            }
+        }
+
+        syncEpoch = eventEpoch
+        lastSeenSeq = seq
+        pruneRetainedExpired(nowEpochMs)
+        onSyncStateChanged(eventEpoch, seq)
+        return SyncApplyResult.Applied
+    }
+
+    /**
+     * Marks the sync stream caught-up when `eventEpoch` matches an already-established
+     * `syncEpoch` and `latestSeq <= lastSeenSeq`.
+     * - B10-4: Returns `false` when `syncEpoch == null` (must establish epoch via Snapshot first).
+     * - B11-3: Returns `false` when `latestSeq > lastSeenSeq` (never silently fast-forwards past missed events).
+     */
+    fun applyReplayComplete(
+        endpoint: String,
+        epoch: Long,
+        isDemoMode: Boolean,
+        eventEpoch: String,
+        latestSeq: Long,
+        onSyncStateChanged: (epoch: String, lastSeenSeq: Long) -> Unit = { _, _ -> }
+    ): Boolean {
+        if (isDemoMode || epoch != activeEpoch || activeEndpoint != endpoint) {
+            return false
+        }
+        val expectedEpoch = syncEpoch ?: return false
+        if (eventEpoch != expectedEpoch) {
+            return false
+        }
+        if (latestSeq.coerceAtLeast(0L) > lastSeenSeq) {
+            return false
+        }
+        syncCaughtUp = true
+        onSyncStateChanged(expectedEpoch, lastSeenSeq)
+        return true
     }
 
     /**
@@ -247,6 +422,11 @@ class LiveFeedState {
         onCursorRegressed: (Long) -> Unit = {}
     ): Boolean {
         if (isDemoMode || epoch != activeEpoch || activeEndpoint != endpoint) {
+            return false
+        }
+        // B5-F1: Once sync protocol state is active, ignore legacy REST snapshot writes so
+        // late REST responses can never overwrite sync state or roll back lastSeenSeq.
+        if (isSyncActive) {
             return false
         }
         val normalizedInstanceId = instanceId?.trim()?.takeIf { it.isNotEmpty() }
