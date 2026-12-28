@@ -6,6 +6,9 @@ private final class SyncRecordingWebSocketHandle: EventFeedWebSocketHandle {
     var cancelled = false
     var sentStrings: [String] = []
     var nextSendError: Error?
+    var deferNextSendCompletion = false
+    var pendingSendCompletions: [(Error?) -> Void] = []
+    var pingCount = 0
     var pendingReceive: ((Result<URLSessionWebSocketTask.Message, Error>) -> Void)?
 
     func resume() { resumed = true }
@@ -14,12 +17,18 @@ private final class SyncRecordingWebSocketHandle: EventFeedWebSocketHandle {
         if case .string(let text) = message {
             sentStrings.append(text)
         }
+        if deferNextSendCompletion {
+            deferNextSendCompletion = false
+            pendingSendCompletions.append(completionHandler)
+            return
+        }
         let error = nextSendError
         nextSendError = nil
         completionHandler(error)
     }
 
     func sendPing(pongReceiveHandler: @escaping (Error?) -> Void) {
+        pingCount += 1
         pongReceiveHandler(nil)
     }
 
@@ -1965,5 +1974,468 @@ final class SyncProtocolTests: XCTestCase {
         XCTAssertEqual(warmDeltaHello["last_seen_seq"] as? UInt64, 17)
 
         socket.disconnect()
+    }
+
+    /// B11-F1 regression: When the initial forced `Hello(epoch: nil, last_seen_seq: 0)` send
+    /// completes with an error while the socket stays open and pings succeed (WITHOUT manually
+    /// injecting `onClosed` or `onFailure`), `EventFeedSocket` MUST cancel/retire the handle,
+    /// transition connection state to disconnected, and schedule a reconnect that sends forced
+    /// `Hello(epoch: nil, last_seen_seq: 0)`.
+    func testHelloSendFailureRetiresSocketAndSchedulesReconnectWithoutCloseCallback() throws {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-b11-f1", initialLastSeenSeq: 42)
+        XCTAssertTrue(feed.needsColdStartSnapshot)
+
+        let transport = SyncRecordingTransport()
+        struct ScheduledEntry {
+            let delay: TimeInterval
+            let item: DispatchWorkItem
+            let work: () -> Void
+        }
+        var scheduled: [ScheduledEntry] = []
+        var stateChanges: [Bool] = []
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: endpoint,
+            useSyncProtocol: true,
+            initialForceSnapshot: true,
+            helloProvider: { feed.syncCursorSnapshot.helloMessage },
+            pingInterval: 10,
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            onStateChange: { connected in stateChanges.append(connected) },
+            reconnectDelay: { _ in 1.0 },
+            scheduleWork: { delay, work in
+                let item = DispatchWorkItem(block: work)
+                scheduled.append(ScheduledEntry(delay: delay, item: item, work: work))
+                return item
+            }
+        )
+
+        socket.connect()
+        XCTAssertEqual(transport.opened.count, 1)
+        let firstHandle = transport.opened[0].handle
+        firstHandle.deferNextSendCompletion = true
+
+        // Open socket: schedules ping (10s) and sends forced Hello(epoch: nil, last_seen_seq: 0).
+        transport.opened[0].listener.onOpen(nil)
+        XCTAssertEqual(stateChanges, [true])
+        XCTAssertEqual(firstHandle.sentStrings.count, 1)
+        XCTAssertEqual(firstHandle.pendingSendCompletions.count, 1)
+        XCTAssertEqual(scheduled.count, 1)
+        XCTAssertEqual(scheduled[0].delay, 10)
+
+        let firstHello = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(firstHandle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertTrue(firstHello["epoch"] is NSNull)
+        XCTAssertEqual(firstHello["last_seen_seq"] as? UInt64, 0)
+
+        // Ping succeeds while socket remains open and pre-Hello.
+        let pingEntry1 = scheduled.removeFirst()
+        pingEntry1.work()
+        XCTAssertEqual(firstHandle.pingCount, 1)
+        XCTAssertEqual(scheduled.count, 1)
+        XCTAssertEqual(scheduled[0].delay, 10)
+        let activePingItem = scheduled[0].item
+
+        // Now Hello send fails — NO onClosed or onFailure injected.
+        let sendCompletion = firstHandle.pendingSendCompletions.removeFirst()
+        sendCompletion(NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(ECONNRESET),
+            userInfo: [NSLocalizedDescriptionKey: "Hello write failed while pings succeed"]
+        ))
+
+        XCTAssertTrue(firstHandle.cancelled, "Failed Hello send must cancel/retire the active socket handle")
+        XCTAssertTrue(activePingItem.isCancelled, "Retiring the failed generation must cancel its ping timer")
+        XCTAssertEqual(stateChanges, [true, false], "Failed Hello send must transition connection state to disconnected")
+
+        let reconnectEntries = scheduled.filter { $0.delay == 1.0 }
+        XCTAssertEqual(reconnectEntries.count, 1, "Failed Hello send must schedule a reconnect without waiting for onClosed")
+
+        // Late onClosed from the retired generation must be ignored (no duplicate reconnect).
+        transport.opened[0].listener.onClosed(1006, "late close after retirement")
+        XCTAssertEqual(scheduled.filter { $0.delay == 1.0 }.count, 1)
+
+        // Execute scheduled reconnect -> new socket opens and sends forced Hello(epoch: nil, last_seen_seq: 0).
+        reconnectEntries[0].work()
+        XCTAssertEqual(transport.opened.count, 2)
+        transport.opened[1].listener.onOpen(nil)
+
+        let retryHello = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport.opened[1].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(retryHello["type"] as? String, "hello")
+        XCTAssertTrue(retryHello["epoch"] is NSNull, "Reconnect after failed Hello write must still force snapshot")
+        XCTAssertEqual(retryHello["last_seen_seq"] as? UInt64, 0)
+
+        socket.disconnect()
+    }
+
+    /// B11-F2 regression: A late `Hello` write-error completion firing AFTER an authoritative
+    /// `Snapshot` has already committed via `confirmSnapshotReceived()` MUST NOT resurrect
+    /// forced-snapshot intent (`Hello(epoch: nil, last_seen_seq: 0)`) or tear down the synced
+    /// generation. The next warm reconnect MUST send delta `Hello(epoch, snapshotSeq)`.
+    func testLateHelloWriteErrorAfterSnapshotCommitDoesNotResurrectForcedSnapshot() throws {
+        let feed = LiveFeedState()
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-b11-f2", initialLastSeenSeq: 42)
+        XCTAssertTrue(feed.needsColdStartSnapshot)
+
+        let transport = SyncRecordingTransport()
+        var scheduledWorks: [() -> Void] = []
+        let socket = EventFeedSocket(
+            feedTransport: transport,
+            baseUrl: endpoint,
+            useSyncProtocol: true,
+            initialForceSnapshot: true,
+            helloProvider: { feed.syncCursorSnapshot.helloMessage },
+            pingInterval: 0,
+            onEvent: { _ in },
+            onResyncRequested: { _ in },
+            scheduleWork: { _, work in
+                scheduledWorks.append(work)
+                return DispatchWorkItem {}
+            }
+        )
+
+        socket.connect()
+        XCTAssertEqual(transport.opened.count, 1)
+        let handle0 = transport.opened[0].handle
+        handle0.deferNextSendCompletion = true
+
+        // 1. Open and capture the forced Hello(epoch: nil, last_seen_seq: 0) send completion.
+        transport.opened[0].listener.onOpen(nil)
+        XCTAssertEqual(handle0.pendingSendCompletions.count, 1)
+        let capturedCompletion = handle0.pendingSendCompletions.removeFirst()
+
+        let initialHello = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(handle0.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertTrue(initialHello["epoch"] is NSNull)
+        XCTAssertEqual(initialHello["last_seen_seq"] as? UInt64, 0)
+
+        // 2. Server received Hello and delivered authoritative Snapshot -> commit + confirmSnapshotReceived().
+        let snapResult = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 1,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-b11-f2",
+                snapshotSeq: 43,
+                oldestRetainedSeq: 1,
+                reason: .initial,
+                pending: [makeEvent(id: "evt-b11-f2", cursor: 43, status: .pending)]
+            ),
+            now: now
+        )
+        XCTAssertEqual(snapResult, .snapshotApplied(epoch: "ep-b11-f2", snapshotSeq: 43))
+        XCTAssertFalse(feed.needsColdStartSnapshot)
+        socket.confirmSnapshotReceived()
+
+        // 3. Fire the captured Hello send completion late with an error.
+        capturedCompletion(NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(ECONNRESET),
+            userInfo: [NSLocalizedDescriptionKey: "Late write completion error"]
+        ))
+        XCTAssertFalse(handle0.cancelled, "Late error after Snapshot commit must not tear down the synced socket")
+        XCTAssertTrue(scheduledWorks.isEmpty, "Late error after Snapshot commit must not schedule a spurious reconnect")
+
+        // 4. Subsequent warm reconnect MUST send delta Hello("ep-b11-f2", 43), NOT forced Hello(nil, 0).
+        transport.opened[0].listener.onClosed(1006, "warm reconnect")
+        XCTAssertEqual(scheduledWorks.count, 1)
+        scheduledWorks.removeFirst()()
+        XCTAssertEqual(transport.opened.count, 2)
+        transport.opened[1].listener.onOpen(nil)
+
+        let nextHello = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport.opened[1].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(nextHello["type"] as? String, "hello")
+        XCTAssertEqual(nextHello["epoch"] as? String, "ep-b11-f2", "Late error must not resurrect forced snapshot")
+        XCTAssertEqual(nextHello["last_seen_seq"] as? UInt64, 43)
+
+        socket.disconnect()
+    }
+
+    /// B11-F3 regression: Single contract — when `AppState.refreshPendingEvents()` commits an
+    /// authoritative sync-header REST snapshot (`syncSeq = 43` over seeded `(ep, 42)`), it clears
+    /// BOTH `LiveFeedState.needsColdStartSnapshot` AND `eventSocket.confirmSnapshotReceived()`.
+    /// Both a same-socket reconnect and a freshly recreated socket MUST send identical delta
+    /// `Hello(epoch: "ep-b11-f3", last_seen_seq: 43)`.
+    @MainActor
+    func testRestSnapshotCommitClearsForcedIntentForBothExistingAndRecreatedSockets() async throws {
+        let suiteName = "sentinel.sync.b11f3.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(endpoint, forKey: "sentinel.endpoint")
+        defaults.set("dev-b11f3", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-sync-01", forKey: "sentinel.paired_key_id")
+
+        // Session 1: persist (ep-b11-f3, 42) via an authoritative Snapshot, then tear down.
+        let seedTransport = SyncRecordingTransport()
+        let seedAppState = AppState(
+            passkeySessionStore: SyncInMemoryPasskeySessionStore(),
+            keyStore: SyncStubKeyStore(),
+            gateClient: SyncStubGateClient(),
+            userDefaults: defaults,
+            wsTransportFactory: { seedTransport }
+        )
+        seedAppState.connectEventFeedIfNeeded()
+        seedTransport.opened[0].listener.onOpen(nil)
+        seedTransport.opened[0].listener.onMessage(
+            #"{"type":"snapshot","epoch":"ep-b11-f3","snapshot_seq":42,"oldest_retained_seq":1,"reason":"initial","pending":[]}"#
+        )
+        for _ in 0..<40 {
+            if seedAppState.liveFeedState.lastSeenSeq == 42 { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(seedAppState.liveFeedState.lastSeenSeq, 42)
+        seedAppState.disconnectEventFeed()
+
+        let stubGate = SyncStubGateClient()
+        stubGate.snapshotResponse = EventsSnapshot(
+            events: [makeEvent(id: "evt-rest-43", cursor: 43, status: .pending)],
+            latestCursor: 43,
+            instanceId: "inst-f3",
+            syncEpoch: "ep-b11-f3",
+            syncSeq: 43,
+            oldestRetainedSeq: 1
+        )
+        let transport = SyncRecordingTransport()
+        let appState = AppState(
+            passkeySessionStore: SyncInMemoryPasskeySessionStore(),
+            keyStore: SyncStubKeyStore(),
+            gateClient: stubGate,
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+
+        appState.nowProvider = { self.now }
+
+        // Connect WS first so an existing EventFeedSocket is armed with initialForceSnapshot = true.
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+        XCTAssertTrue(appState.liveFeedState.needsColdStartSnapshot)
+
+        // REST snapshot lands first with syncSeq = 43.
+        _ = await appState.refreshPendingEvents()
+        XCTAssertFalse(appState.liveFeedState.needsColdStartSnapshot)
+        XCTAssertEqual(appState.liveFeedState.syncEpoch, "ep-b11-f3")
+        XCTAssertEqual(appState.liveFeedState.lastSeenSeq, 43)
+        XCTAssertEqual(appState.events.map(\.id), ["evt-rest-43"])
+
+        // 1. Same-socket reconnect (existing EventFeedSocket instance reconnects after close).
+        transport.opened[0].listener.onClosed(1006, "same-socket reconnect after REST snapshot")
+        for _ in 0..<40 {
+            if transport.opened.count >= 2 { break }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(transport.opened.count, 2, "Existing socket must schedule and open a reconnect")
+        transport.opened[1].listener.onOpen(nil)
+
+        let sameSocketHello = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport.opened[1].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(sameSocketHello["type"] as? String, "hello")
+        XCTAssertEqual(sameSocketHello["epoch"] as? String, "ep-b11-f3")
+        XCTAssertEqual(sameSocketHello["last_seen_seq"] as? UInt64, 43)
+
+        // 2. Freshly recreated socket (disconnectEventFeed + connectEventFeedIfNeeded).
+        appState.disconnectEventFeed()
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 3)
+        transport.opened[2].listener.onOpen(nil)
+
+        let recreatedSocketHello = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport.opened[2].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(recreatedSocketHello["type"] as? String, "hello")
+        XCTAssertEqual(recreatedSocketHello["epoch"] as? String, "ep-b11-f3")
+        XCTAssertEqual(recreatedSocketHello["last_seen_seq"] as? UInt64, 43)
+
+        appState.disconnectEventFeed()
+    }
+
+    /// B4(a) regression: Full AppState-layer 4-stage lifecycle:
+    /// 1. Cold start with persisted `(ep-b4, 42)` and empty deck -> Hello #1 is forced `(nil, 0)`
+    /// 2. Disconnect before any Snapshot lands -> reconnect with a NEW socket -> Hello #2 is STILL forced `(nil, 0)`
+    /// 3. Authoritative Snapshot lands (`snapshot_seq = 43`) -> disconnect & reconnect -> Hello #3 is delta `("ep-b4", 43)`
+    /// 4. Live event advances cursor to `44` -> another reconnect -> Hello #4 is delta `("ep-b4", 44)`
+    @MainActor
+    func testAppStateColdStartFourStageReconnectAndDeltaLifecycle() async throws {
+        let suiteName = "sentinel.sync.b4a.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(endpoint, forKey: "sentinel.endpoint")
+        defaults.set("dev-b4a", forKey: "sentinel.paired_device_id")
+        defaults.set("gate.example.com", forKey: "sentinel.paired_rp_id")
+        defaults.set("key-sync-01", forKey: "sentinel.paired_key_id")
+
+        // Session 1: persist (ep-b4, 42) via an authoritative Snapshot, then tear down.
+        let seedTransport = SyncRecordingTransport()
+        let seedAppState = AppState(
+            passkeySessionStore: SyncInMemoryPasskeySessionStore(),
+            keyStore: SyncStubKeyStore(),
+            gateClient: SyncStubGateClient(),
+            userDefaults: defaults,
+            wsTransportFactory: { seedTransport }
+        )
+        seedAppState.connectEventFeedIfNeeded()
+        seedTransport.opened[0].listener.onOpen(nil)
+        seedTransport.opened[0].listener.onMessage(
+            #"{"type":"snapshot","epoch":"ep-b4","snapshot_seq":42,"oldest_retained_seq":1,"reason":"initial","pending":[]}"#
+        )
+        for _ in 0..<40 {
+            if seedAppState.liveFeedState.lastSeenSeq == 42 { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(seedAppState.liveFeedState.lastSeenSeq, 42)
+        seedAppState.disconnectEventFeed()
+
+        let transport = SyncRecordingTransport()
+        let appState = AppState(
+            passkeySessionStore: SyncInMemoryPasskeySessionStore(),
+            keyStore: SyncStubKeyStore(),
+            gateClient: SyncStubGateClient(),
+            userDefaults: defaults,
+            wsTransportFactory: { transport }
+        )
+
+        // Stage 1: Cold start -> Hello #1 MUST be forced Hello(epoch: nil, last_seen_seq: 0).
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 1)
+        XCTAssertTrue(appState.liveFeedState.needsColdStartSnapshot)
+        XCTAssertTrue(appState.liveFeedState.currentEvents.isEmpty)
+        transport.opened[0].listener.onOpen(nil)
+
+        let hello1 = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport.opened[0].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(hello1["type"] as? String, "hello")
+        XCTAssertTrue(hello1["epoch"] is NSNull)
+        XCTAssertEqual(hello1["last_seen_seq"] as? UInt64, 0)
+
+        // Stage 2: Disconnect BEFORE any Snapshot lands -> reconnect with a NEW EventFeedSocket ->
+        // Hello #2 MUST STILL be forced Hello(epoch: nil, last_seen_seq: 0).
+        appState.disconnectEventFeed()
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 2)
+        XCTAssertTrue(appState.liveFeedState.needsColdStartSnapshot)
+        transport.opened[1].listener.onOpen(nil)
+
+        let hello2 = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport.opened[1].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(hello2["type"] as? String, "hello")
+        XCTAssertTrue(hello2["epoch"] is NSNull, "New socket before Snapshot must still send forced Hello(nil, 0)")
+        XCTAssertEqual(hello2["last_seen_seq"] as? UInt64, 0)
+
+        // Authoritative Snapshot lands on socket #2 (snapshot_seq = 43).
+        let snapJSON = #"{"type":"snapshot","epoch":"ep-b4","snapshot_seq":43,"oldest_retained_seq":1,"reason":"initial","pending":[\#(makeEventJSON(id: "evt-b4-40", seq: 40, status: "pending"))]}"#
+        transport.opened[1].listener.onMessage(snapJSON)
+
+        for _ in 0..<40 {
+            if appState.liveFeedState.lastSeenSeq == 43 && !appState.liveFeedState.needsColdStartSnapshot {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertFalse(appState.liveFeedState.needsColdStartSnapshot)
+        XCTAssertEqual(appState.liveFeedState.lastSeenSeq, 43)
+        XCTAssertEqual(appState.events.map(\.id), ["evt-b4-40"])
+
+        // Stage 3: Disconnect & reconnect -> Hello #3 MUST be delta Hello("ep-b4", 43).
+        appState.disconnectEventFeed()
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 3)
+        transport.opened[2].listener.onOpen(nil)
+
+        let hello3 = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport.opened[2].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(hello3["type"] as? String, "hello")
+        XCTAssertEqual(hello3["epoch"] as? String, "ep-b4")
+        XCTAssertEqual(hello3["last_seen_seq"] as? UInt64, 43)
+
+        // Deliver a live event advancing cursor to 44.
+        let event44JSON = #"{"type":"event","epoch":"ep-b4","seq":44,"event_id":"evt-b4-44","kind":"created","payload":\#(makeEventJSON(id: "evt-b4-44", seq: 44, status: "pending"))}"#
+        transport.opened[2].listener.onMessage(event44JSON)
+
+        for _ in 0..<40 {
+            if appState.liveFeedState.lastSeenSeq == 44 {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(appState.liveFeedState.lastSeenSeq, 44)
+
+        // Stage 4: Another reconnect -> Hello #4 MUST be delta Hello("ep-b4", 44).
+        appState.disconnectEventFeed()
+        appState.connectEventFeedIfNeeded()
+        XCTAssertEqual(transport.opened.count, 4)
+        transport.opened[3].listener.onOpen(nil)
+
+        let hello4 = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(transport.opened[3].handle.sentStrings[0].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(hello4["type"] as? String, "hello")
+        XCTAssertEqual(hello4["epoch"] as? String, "ep-b4")
+        XCTAssertEqual(hello4["last_seen_seq"] as? UInt64, 44)
+
+        appState.disconnectEventFeed()
+    }
+
+    /// B4(b) regression: Direct state-level assertions for both branches of `LiveFeedState.reset(...)`:
+    /// - `seq == 0` (or `nil` epoch) disarms `needsColdStartSnapshot` (`false`)
+    /// - `seq > 0` with non-nil epoch re-arms `needsColdStartSnapshot` (`true`) with empty deck
+    func testLiveFeedStateResetColdStartSnapshotFlagBranches() {
+        let feed = LiveFeedState()
+
+        // Arm via non-nil epoch + seq > 0.
+        feed.reset(endpoint: endpoint, epoch: 1, initialSyncEpoch: "ep-a", initialLastSeenSeq: 12)
+        XCTAssertTrue(feed.needsColdStartSnapshot)
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+
+        // Branch 1: Armed state + seq == 0 reset -> disarms needsColdStartSnapshot.
+        feed.reset(endpoint: endpoint, epoch: 2, initialSyncEpoch: "ep-a", initialLastSeenSeq: 0)
+        XCTAssertFalse(feed.needsColdStartSnapshot)
+        XCTAssertEqual(feed.lastSeenSeq, 0)
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+
+        // Nil epoch with non-zero seq coerces lastSeenSeq to 0 -> also disarmed.
+        feed.reset(endpoint: endpoint, epoch: 3, initialSyncEpoch: nil, initialLastSeenSeq: 9)
+        XCTAssertFalse(feed.needsColdStartSnapshot)
+        XCTAssertEqual(feed.lastSeenSeq, 0)
+        XCTAssertTrue(feed.currentEvents.isEmpty)
+
+        // Populate deck via Snapshot (clears needsColdStartSnapshot, deck non-empty).
+        let snapResult = feed.applySyncSnapshot(
+            endpoint: endpoint,
+            epoch: 3,
+            isDemoMode: false,
+            snapshot: SyncSnapshot(
+                epoch: "ep-a",
+                snapshotSeq: 15,
+                oldestRetainedSeq: 1,
+                reason: .initial,
+                pending: [makeEvent(id: "evt-deck", cursor: 15, status: .pending)]
+            ),
+            now: now
+        )
+        XCTAssertEqual(snapResult, .snapshotApplied(epoch: "ep-a", snapshotSeq: 15))
+        XCTAssertFalse(feed.needsColdStartSnapshot)
+        XCTAssertEqual(feed.currentEvents.count, 1)
+
+        // Branch 2: seq > 0 with non-nil epoch -> re-arms needsColdStartSnapshot and empties deck.
+        feed.reset(endpoint: endpoint, epoch: 4, initialSyncEpoch: "ep-b", initialLastSeenSeq: 25)
+        XCTAssertTrue(feed.needsColdStartSnapshot)
+        XCTAssertEqual(feed.syncEpoch, "ep-b")
+        XCTAssertEqual(feed.lastSeenSeq, 25)
+        XCTAssertTrue(feed.currentEvents.isEmpty)
     }
 }

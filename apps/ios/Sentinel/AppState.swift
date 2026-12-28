@@ -2381,7 +2381,14 @@ final class AppState: ObservableObject {
                     self.eventSocket?.resetCursorAndReconnect(resetCursor)
                 }
             )
-            guard case .applied = applyResult else { return .noData }
+            guard case .applied(let appliedSyncEpoch, _) = applyResult else { return .noData }
+            if appliedSyncEpoch != nil {
+                // B11-F3 single contract: an authoritative sync-header REST snapshot commits the
+                // same snapshot state as WS `Snapshot`, so clear the active socket's forced
+                // `Hello(epoch: nil, last_seen_seq: 0)` intent to keep same-socket and recreated-socket
+                // reconnects identical.
+                eventSocket?.confirmSnapshotReceived()
+            }
             events = liveFeedState.currentEvents
             syncRetainedExpiredFromLiveFeed()
             reconcileSelectedEventForDetail(removedNotice: true)

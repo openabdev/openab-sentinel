@@ -196,6 +196,7 @@ final class EventFeedSocket {
     private let lock = NSRecursiveLock()
     private var _lastCursor: Int64
     private var _forceSnapshotNextOpen = false
+    private var _snapshotCommitRevision: UInt64 = 0
     private var _bearerToken: String?
     private let locale: String?
     private var stopped = false
@@ -503,11 +504,13 @@ final class EventFeedSocket {
         lock.unlock()
     }
 
-    /// Confirms an authoritative `Snapshot` was applied, clearing both forced-snapshot intent
-    /// (B11-F2 / B5-F1) and consecutive sync resync backoff.
+    /// Confirms an authoritative `Snapshot` was applied, clearing forced-snapshot intent
+    /// (`Hello(epoch: nil, last_seen_seq: 0)`), advancing `_snapshotCommitRevision` so late
+    /// `Hello` send-error completions cannot resurrect it (B11-F2), and resetting sync resync backoff.
     func confirmSnapshotReceived() {
         lock.lock()
         _forceSnapshotNextOpen = false
+        _snapshotCommitRevision &+= 1
         consecutiveSyncResyncs = 0
         lock.unlock()
     }
@@ -689,6 +692,7 @@ final class EventFeedSocket {
         let handle = activeHandle
         let sendHello = useSyncProtocol
         let forceSnapshot = _forceSnapshotNextOpen
+        let commitRevision = _snapshotCommitRevision
         schedulePingLocked(generation: generation)
         lock.unlock()
 
@@ -697,18 +701,68 @@ final class EventFeedSocket {
             let hello: ClientSyncMessage = forceSnapshot
                 ? .hello(epoch: nil, lastSeenSeq: 0)
                 : helloProvider()
-            // Keep forced-snapshot intent armed until an authoritative Snapshot commits
-            // via confirmSnapshotReceived() (B11-F2 / B5-F1), and defensively re-arm on send error.
-            sendSyncMessage(hello, on: handle) { [weak self] _ in
-                guard let self, forceSnapshot else { return }
-                self.lock.lock()
-                self._forceSnapshotNextOpen = true
-                self.lock.unlock()
+            // Keep forced-snapshot intent (`Hello(epoch: nil, last_seen_seq: 0)`) armed until an
+            // authoritative Snapshot commits via confirmSnapshotReceived(). Treat a Hello send error
+            // as a transport failure for this generation (B11-F1), fenced by generation and
+            // `_snapshotCommitRevision` so late write errors cannot resurrect the flag or tear down
+            // an already-synced generation (B11-F2).
+            sendSyncMessage(hello, on: handle) { [weak self] error in
+                self?.handleHelloSendFailure(
+                    error: error,
+                    generation: generation,
+                    commitRevision: commitRevision,
+                    forceSnapshot: forceSnapshot
+                )
             }
         }
         // In sync protocol mode, Hello handles catch-up/resync; never trigger legacy REST refresh (B10-F1, B5-F3).
         if shouldResync && !sendHello {
             onResyncRequested(cursor)
+        }
+    }
+
+    private func handleHelloSendFailure(
+        error: Error,
+        generation: UInt64,
+        commitRevision: UInt64,
+        forceSnapshot: Bool
+    ) {
+        lock.lock()
+        guard !stopped, socketGeneration == generation else {
+            lock.unlock()
+            return
+        }
+        // B11-F2: If an authoritative Snapshot has already committed since this Hello was sent,
+        // the server received the handshake. Never resurrect forced-snapshot intent or tear down
+        // the active synced connection on a late write-error completion.
+        guard _snapshotCommitRevision == commitRevision else {
+            lock.unlock()
+            return
+        }
+        if forceSnapshot {
+            _forceSnapshotNextOpen = true
+        }
+        // B11-F1: Treat a failed Hello send as a transport failure for this generation:
+        // cancel/retire the active handle, advance generation so late callbacks from the
+        // retired handle cannot race, and schedule a reconnect.
+        pingWorkItem?.cancel()
+        pingWorkItem = nil
+        let failedHandle = activeHandle
+        activeHandle = nil
+        socketGeneration &+= 1
+        let reconnectGeneration = socketGeneration
+        let detail = Self.formatFailureDetail(error: error, httpStatusCode: nil)
+        needsResyncOnOpen = true
+        let exhausted = scheduleReconnectLocked(generation: reconnectGeneration)
+        lock.unlock()
+
+        failedHandle?.cancel(with: .abnormalClosure, reason: nil)
+        Self.logger.warning("WS Hello send failed; retiring socket and scheduling reconnect: \(detail, privacy: .public)")
+        onTransportError(error)
+        onDisconnectDetail(detail)
+        onStateChange(false)
+        if exhausted {
+            onReconnectExhausted()
         }
     }
 
