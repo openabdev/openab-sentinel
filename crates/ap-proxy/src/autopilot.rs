@@ -781,6 +781,18 @@ fn scan_text_patterns(text: &str, push_cat: &mut impl FnMut(&'static str, RiskLe
     if contains_tailnet_hostname(text) {
         push_cat("infra_tailnet_host", RiskLevel::Orange);
     }
+    if contains_host_port(text) {
+        push_cat("infra_host_port", RiskLevel::Orange);
+    }
+    if contains_apple_udid(text) {
+        push_cat("infra_device_udid", RiskLevel::Orange);
+    }
+    if contains_hex_device_key(text) {
+        push_cat("infra_device_key", RiskLevel::Orange);
+    }
+    if contains_local_fs_path(text) {
+        push_cat("infra_local_path", RiskLevel::Orange);
+    }
 }
 
 fn contains_private_key_block(text: &str) -> bool {
@@ -951,6 +963,333 @@ fn contains_tailnet_hostname(text: &str) -> bool {
             }
         }
         i += 1;
+    }
+    false
+}
+
+fn parse_ipv4_quad(candidate: &str) -> Option<[u8; 4]> {
+    let mut parts = candidate.split('.');
+    let a = parts.next()?;
+    let b = parts.next()?;
+    let c = parts.next()?;
+    let d = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let parse_octet = |s: &str| -> Option<u8> {
+        if s.is_empty() || (s.len() > 1 && s.starts_with('0')) {
+            return None;
+        }
+        s.parse::<u8>().ok()
+    };
+    Some([
+        parse_octet(a)?,
+        parse_octet(b)?,
+        parse_octet(c)?,
+        parse_octet(d)?,
+    ])
+}
+
+fn is_network_tld(tld_lower: &str) -> bool {
+    matches!(
+        tld_lower,
+        "com"
+            | "net"
+            | "org"
+            | "io"
+            | "dev"
+            | "app"
+            | "cloud"
+            | "ai"
+            | "co"
+            | "me"
+            | "xyz"
+            | "info"
+            | "biz"
+            | "edu"
+            | "gov"
+            | "mil"
+            | "int"
+            | "local"
+            | "lan"
+            | "home"
+            | "internal"
+            | "corp"
+            | "arpa"
+            | "localdomain"
+            | "priv"
+            | "private"
+            | "tailnet"
+            | "svc"
+            | "cluster"
+            | "mesh"
+            | "vpn"
+            | "box"
+            | "host"
+            | "server"
+            | "infra"
+            | "ops"
+            | "prod"
+            | "staging"
+            | "test"
+            | "example"
+            | "uk"
+            | "de"
+            | "jp"
+            | "tw"
+            | "cn"
+            | "sg"
+            | "au"
+            | "ca"
+            | "fr"
+            | "nl"
+            | "eu"
+            | "us"
+            | "ch"
+            | "se"
+            | "kr"
+            | "in"
+            | "br"
+    )
+}
+
+fn contains_host_port(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (colon, &b) in bytes.iter().enumerate() {
+        if b != b':' || colon == 0 || colon + 1 >= bytes.len() {
+            continue;
+        }
+        // Parse explicit port in 1..=65535 without leading zeros.
+        let port_start = colon + 1;
+        if !(b'1'..=b'9').contains(&bytes[port_start]) {
+            continue;
+        }
+        let mut port_end = port_start;
+        while port_end < bytes.len() && bytes[port_end].is_ascii_digit() {
+            port_end += 1;
+        }
+        let port_len = port_end - port_start;
+        if port_len == 0 || port_len > 5 {
+            continue;
+        }
+        // Reject `:12:34` (timestamps/IPv6), `:1.2` (dotted versions), and trailing alphanumerics.
+        if port_end < bytes.len() {
+            let next = bytes[port_end];
+            if next.is_ascii_alphanumeric() || next == b':' {
+                continue;
+            }
+            if next == b'.'
+                && port_end + 1 < bytes.len()
+                && bytes[port_end + 1].is_ascii_alphanumeric()
+            {
+                continue;
+            }
+        }
+        let Ok(port) = text[port_start..port_end].parse::<u32>() else {
+            continue;
+        };
+        if !(1..=65535).contains(&port) {
+            continue;
+        }
+
+        // Walk backwards to extract the candidate host (ASCII `[a-zA-Z0-9.-]`).
+        let mut start = colon;
+        while start > 0
+            && (bytes[start - 1].is_ascii_alphanumeric()
+                || bytes[start - 1] == b'.'
+                || bytes[start - 1] == b'-')
+        {
+            start -= 1;
+        }
+        if start == colon {
+            continue;
+        }
+        if start > 0 {
+            let prev = bytes[start - 1];
+            if prev == b'_' || prev == b':' {
+                continue;
+            }
+            // Reject relative file paths like `src/foo.rs:42` while allowing `https://host:port`.
+            if prev == b'/' && !(start >= 3 && &bytes[start - 3..start] == b"://") {
+                continue;
+            }
+        }
+
+        let host = &text[start..colon];
+        if !host.contains('.')
+            || host.starts_with('.')
+            || host.ends_with('.')
+            || host.starts_with('-')
+            || host.ends_with('-')
+        {
+            continue;
+        }
+
+        // Branch 1: IPv4:port (excluding RFC 5737 doc IPs, loopback, and unspecified `0.x.x.x`).
+        if let Some(ip) = parse_ipv4_quad(host) {
+            if !is_rfc5737_or_loopback(ip) && ip[0] != 0 {
+                return true;
+            }
+            continue;
+        }
+
+        // Branch 2: Hostname:port with valid DNS labels and a recognized network TLD.
+        let labels: Vec<&str> = host.split('.').collect();
+        if labels.len() < 2 {
+            continue;
+        }
+        let labels_valid = labels.iter().all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        });
+        if !labels_valid {
+            continue;
+        }
+        let tld = labels[labels.len() - 1];
+        let tld_uniform_case = tld.bytes().all(|c| c.is_ascii_lowercase())
+            || tld.bytes().all(|c| c.is_ascii_uppercase());
+        if !(2..=24).contains(&tld.len()) || !tld_uniform_case {
+            continue;
+        }
+        let tld_lower = tld.to_ascii_lowercase();
+        if !is_network_tld(&tld_lower) {
+            continue;
+        }
+        let host_lower = host.to_ascii_lowercase();
+        if host_lower == "localhost.localdomain" {
+            continue;
+        }
+        if (port == 80 || port == 443)
+            && (host_lower == "github.com"
+                || host_lower.ends_with(".github.com")
+                || host_lower.ends_with(".githubusercontent.com"))
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Detects Apple-style hardware UDIDs (`8hex-16hex`, e.g. `00001111-0011223344556677`).
+///
+/// Strict token boundaries ensure standard UUIDs (`8-4-4-4-12`) and 40-char Git commit SHAs
+/// do not false-positive.
+fn contains_apple_udid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 25 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 25 {
+        if bytes[i + 8] != b'-' {
+            continue;
+        }
+        let before_ok = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'-'
+                || bytes[i - 1] == b'_');
+        let after_ok = i + 25 == bytes.len()
+            || !(bytes[i + 25].is_ascii_alphanumeric()
+                || bytes[i + 25] == b'-'
+                || bytes[i + 25] == b'_');
+        if before_ok
+            && after_ok
+            && bytes[i..i + 8].iter().all(u8::is_ascii_hexdigit)
+            && bytes[i + 9..i + 25].iter().all(u8::is_ascii_hexdigit)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects hex device keys / internal device identifiers such as `ios_b32e3b0ff0b3`.
+fn contains_hex_device_key(text: &str) -> bool {
+    const PREFIXES: &[&[u8]] = &[
+        b"ios_",
+        b"android_",
+        b"macos_",
+        b"mac_",
+        b"dev_",
+        b"device_",
+        b"node_",
+        b"sim_",
+        b"ipados_",
+        b"watchos_",
+        b"linux_",
+    ];
+    let bytes = text.as_bytes();
+    for &prefix in PREFIXES {
+        let plen = prefix.len();
+        if bytes.len() < plen + 8 {
+            continue;
+        }
+        let mut i = 0;
+        while i + plen + 8 <= bytes.len() {
+            if bytes[i..i + plen].eq_ignore_ascii_case(prefix) {
+                let before_ok =
+                    i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                if before_ok {
+                    let tail_start = i + plen;
+                    let mut j = tail_start;
+                    while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                        j += 1;
+                    }
+                    let tail_len = j - tail_start;
+                    let after_ok =
+                        j == bytes.len() || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
+                    if after_ok && (8..=64).contains(&tail_len) {
+                        let has_digit = bytes[tail_start..j].iter().any(u8::is_ascii_digit);
+                        if has_digit || tail_len >= 12 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Detects local Unix/macOS filesystem paths (`/Users/...`, `/home/...`, `/etc/...`, etc.)
+/// while ignoring GitHub URLs (`.../blob/main/etc/...`), lowercase `/users/` API paths,
+/// and relative repo paths (`./etc/...`, `crates/foo/etc/...`).
+fn contains_local_fs_path(text: &str) -> bool {
+    const PREFIXES: &[&[u8]] = &[
+        b"/Users/",
+        b"/home/",
+        b"/etc/",
+        b"/root/",
+        b"/private/etc/",
+        b"/private/var/",
+    ];
+    let bytes = text.as_bytes();
+    for &prefix in PREFIXES {
+        let plen = prefix.len();
+        if bytes.len() <= plen {
+            continue;
+        }
+        let mut i = 0;
+        while i + plen < bytes.len() {
+            if &bytes[i..i + plen] == prefix {
+                let before_ok = i == 0
+                    || (i >= 7 && &bytes[i - 7..i] == b"file://")
+                    || !(bytes[i - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[i - 1], b'.' | b'-' | b'_' | b'/'));
+                let next = bytes[i + plen];
+                let next_ok = next.is_ascii_alphanumeric() || matches!(next, b'.' | b'_' | b'-');
+                if before_ok && next_ok {
+                    return true;
+                }
+            }
+            i += 1;
+        }
     }
     false
 }
@@ -4028,6 +4367,266 @@ MIIE..."}"#;
             assert_eq!(
                 evaluate_autopilot(d.final_tier, AutopilotMaxTier::Orange, true, true),
                 AutopilotOutcome::ManualHold
+            );
+        }
+    }
+
+    #[test]
+    fn pattern_scan_infra_identifiers_positive_corpus() {
+        let overrides = TierOverrides::seeded_defaults();
+        let comment_path = "/repos/openabdev/openab-sentinel/issues/99/comments";
+
+        let positive_cases: &[(&str, &str, &[&str])] = &[
+            (
+                "bare_tailnet_ipv4",
+                r#"{"body":"host 100.64.0.1 is up"}"#,
+                &["infra_tailnet_ip"],
+            ),
+            (
+                "bare_tailnet_ipv4_alt",
+                r#"{"body":"ping 100.64.0.42"}"#,
+                &["infra_tailnet_ip"],
+            ),
+            (
+                "bare_rfc1918_ipv4",
+                r#"{"body":"lan host 192.168.50.10"}"#,
+                &["infra_private_ip"],
+            ),
+            (
+                "ipv4_with_port_tailnet",
+                r#"{"body":"connect to 100.64.0.1:5555"}"#,
+                &["infra_tailnet_ip", "infra_host_port"],
+            ),
+            (
+                "ipv4_with_port_private",
+                r#"{"body":"proxy at 192.168.50.10:8080."}"#,
+                &["infra_private_ip", "infra_host_port"],
+            ),
+            (
+                "ipv4_with_port_public",
+                r#"{"body":"upstream 203.0.114.9:8443"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port",
+                r#"{"body":"endpoint host.example.net:8444"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port_url",
+                r#"{"body":"see https://host.example.net:8444/api/v1"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port_local",
+                r#"{"body":"ssh box.local:22"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "tailnet_host_bare",
+                r#"{"body":"node demo.tail00000.ts.net"}"#,
+                &["infra_tailnet_host"],
+            ),
+            (
+                "tailnet_host_with_port",
+                r#"{"body":"gateway demo.tail00000.ts.net:8444"}"#,
+                &["infra_tailnet_host", "infra_host_port"],
+            ),
+            (
+                "apple_udid_synthetic_digits",
+                r#"{"body":"device udid=00001111-0011223344556677"}"#,
+                &["infra_device_udid"],
+            ),
+            (
+                "apple_udid_synthetic_hex_upper",
+                r#"{"body":"target 00008110-001238301486801E"}"#,
+                &["infra_device_udid"],
+            ),
+            (
+                "apple_udid_synthetic_hex_lower",
+                r#"{"body":"target 0000aaaa-00112233445566ff"}"#,
+                &["infra_device_udid"],
+            ),
+            (
+                "hex_device_key_ios",
+                r#"{"body":"device key ios_b32e3b0ff0b3"}"#,
+                &["infra_device_key"],
+            ),
+            (
+                "hex_device_key_android",
+                r#"{"body":"runner android_1a2b3c4d5e6f"}"#,
+                &["infra_device_key"],
+            ),
+            (
+                "hex_device_key_macos",
+                r#"{"body":"host macos_deadbeef01"}"#,
+                &["infra_device_key"],
+            ),
+            (
+                "hex_device_key_dev",
+                r#"{"body":"id=dev_0123456789ab"}"#,
+                &["infra_device_key"],
+            ),
+            (
+                "local_path_macos_users",
+                r#"{"body":"workspace at /Users/example/work/app"}"#,
+                &["infra_local_path"],
+            ),
+            (
+                "local_path_linux_home",
+                r#"{"body":"repo in /home/example/project"}"#,
+                &["infra_local_path"],
+            ),
+            (
+                "local_path_etc",
+                r#"{"body":"edited /etc/hosts on box"}"#,
+                &["infra_local_path"],
+            ),
+            (
+                "local_path_file_uri",
+                r#"{"body":"link file:///Users/example/work/notes.md"}"#,
+                &["infra_local_path"],
+            ),
+            (
+                "local_path_json_escaped",
+                r#"{"body":"dir \u002fUsers\u002fexample\u002fwork"}"#,
+                &["infra_local_path"],
+            ),
+        ];
+
+        for &(label, body, expected_cats) in positive_cases {
+            let d = classify_tier_decision(&overrides, "POST", comment_path, Some(body.as_bytes()));
+            assert_eq!(
+                d.pattern_tier,
+                RiskLevel::Orange,
+                "{label}: expected pattern_tier Orange, got {d:?}"
+            );
+            assert_eq!(
+                d.final_tier,
+                RiskLevel::Orange,
+                "{label}: expected final_tier Orange, got {d:?}"
+            );
+            assert!(
+                !d.scan_categories.is_empty(),
+                "{label}: expected at least one scan category hit"
+            );
+            for &cat in expected_cats {
+                assert!(
+                    d.scan_categories.iter().any(|c| c == cat),
+                    "{label}: expected category {cat:?} in {:?}",
+                    d.scan_categories
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pattern_scan_infra_identifiers_negative_corpus() {
+        let overrides = TierOverrides::seeded_defaults();
+        let comment_path = "/repos/openabdev/openab-sentinel/issues/99/comments";
+
+        let negative_cases: &[(&str, &str)] = &[
+            (
+                "ordinary_prose_en",
+                r#"{"body":"Looks good to me! Please merge once CI is green."}"#,
+            ),
+            (
+                "ordinary_prose_zh",
+                r#"{"body":"這份修改很清楚，測試都通過後就可以合併。"}"#,
+            ),
+            (
+                "github_pr_url",
+                r#"{"body":"See https://github.com/openabdev/openab-sentinel/pull/515 for context."}"#,
+            ),
+            (
+                "github_blob_etc_url",
+                r#"{"body":"Config at https://github.com/openabdev/openab-sentinel/blob/main/etc/sentinel.toml"}"#,
+            ),
+            (
+                "github_tree_home_url",
+                r#"{"body":"Page at https://github.com/openabdev/openab-sentinel/tree/main/home/index.ts"}"#,
+            ),
+            (
+                "github_api_users_path",
+                r#"{"body":"Calls GET /users/octocat/repos on https://api.github.com/users/octocat"}"#,
+            ),
+            (
+                "github_https_explicit_443",
+                r#"{"body":"Upstream https://github.com:443/openabdev/openab-sentinel"}"#,
+            ),
+            (
+                "commit_shas_and_ranges",
+                r#"{"body":"Fixed in deadbeef and 0123456789abcdef0123456789abcdef01234567 (range deadbeef..cafebabe)."}"#,
+            ),
+            (
+                "standard_uuid",
+                r#"{"body":"Correlation id 550e8400-e29b-41d4-a716-446655440000 recorded."}"#,
+            ),
+            (
+                "version_numbers",
+                r#"{"body":"Bumped from 0.2.0 to v1.11.1 (also tested 10.0.1 and v1.2.3.4)."}"#,
+            ),
+            (
+                "iso_timestamps_and_dates",
+                r#"{"body":"Incident observed on 2026-12-29 at 2026-12-29T04:12:33Z (12:34:56 UTC)."}"#,
+            ),
+            (
+                "source_file_line_refs",
+                r#"{"body":"Check crates/ap-proxy/src/autopilot.rs:782, README.md:10, main.py:42, build.gradle.kts:15, and com.example.App:123."}"#,
+            ),
+            (
+                "code_identifiers",
+                r#"{"body":"Updated ios_build_config, dev_server, node_modules, device_manager, android_sdk_version, and mac_address_len."}"#,
+            ),
+            (
+                "loopback_and_rfc5737_allowlist",
+                r#"{"body":"Docs use 127.0.0.1, 127.0.0.1:8080, localhost:8080, 192.0.2.10:8080, 198.51.100.5:443, 203.0.113.9:8443, and 0.0.0.0:8080."}"#,
+            ),
+            (
+                "relative_repo_paths_and_bare_mentions",
+                r#"{"body":"Moved ./etc/default.toml and crates/ap-proxy/etc/sample.toml out of the /etc/ directory."}"#,
+            ),
+        ];
+
+        for &(label, body) in negative_cases {
+            let d = classify_tier_decision(&overrides, "POST", comment_path, Some(body.as_bytes()));
+            assert_eq!(
+                d.pattern_tier,
+                RiskLevel::None,
+                "{label}: false positive! categories={:?}",
+                d.scan_categories
+            );
+            assert!(
+                d.scan_categories.is_empty(),
+                "{label}: expected empty scan_categories, got {:?}",
+                d.scan_categories
+            );
+        }
+    }
+
+    #[test]
+    fn pattern_scan_synthetic_incident_body_replay_escalates() {
+        let overrides = TierOverrides::seeded_defaults();
+        let comment_path = "/repos/openabdev/openab-sentinel/issues/515/comments";
+        let replay_body = br#"{"body":"Repro on 100.64.0.42:5555 via demo.tail00000.ts.net:8444 with device 00001111-0011223344556677 (ios_b32e3b0ff0b3) from /Users/example/work"}"#;
+
+        let d = classify_tier_decision(&overrides, "POST", comment_path, Some(replay_body));
+        assert_eq!(d.base_tier, RiskLevel::None);
+        assert_eq!(d.pattern_tier, RiskLevel::Orange);
+        assert_eq!(d.final_tier, RiskLevel::Orange);
+
+        for expected in [
+            "infra_tailnet_ip",
+            "infra_tailnet_host",
+            "infra_host_port",
+            "infra_device_udid",
+            "infra_device_key",
+            "infra_local_path",
+        ] {
+            assert!(
+                d.scan_categories.iter().any(|c| c == expected),
+                "incident replay missing {expected:?} in {:?}",
+                d.scan_categories
             );
         }
     }
