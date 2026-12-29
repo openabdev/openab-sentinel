@@ -393,6 +393,13 @@ fn canonical_scope_key(perms: &BTreeMap<&'static str, &'static str>) -> String {
 /// Derive the minimal explicit GitHub App `permissions` map for a proxied REST or GraphQL
 /// request using an explicit allowlist table.
 ///
+/// Exact-path segment matching (`#531`): REST paths are split on `'/'` without stripping
+/// trailing slashes. A trailing slash produces an extra empty segment (`segs.get(4) == Some(&"")`),
+/// so non-canonical trailing-slash paths such as `POST /repos/{o}/{r}/pulls/` intentionally do
+/// **not** match the exact `POST /repos/{o}/{r}/pulls` collection rule (`segs.get(4).is_none()`)
+/// and do **not** receive `contents: read`. This exclusion is deliberate scope narrowing, not an
+/// oversight.
+///
 /// Fails closed (`Err(AppTokenError::MintScopeMismatch)`) on any unknown REST endpoint/write,
 /// unknown GraphQL mutation, unknown GraphQL query field, or unparseable GraphQL body.
 pub fn derive_proxy_permissions(
@@ -445,6 +452,8 @@ pub fn derive_proxy_permissions(
                     // Creating a PR on a private repo (`POST /repos/{o}/{r}/pulls`) requires
                     // `contents: read` alongside `pull_requests: write` so GitHub can read
                     // head/base refs; otherwise GitHub returns `422 not all refs are readable` (#528).
+                    // Exact-path match only: trailing-slash `POST /repos/{o}/{r}/pulls/` has
+                    // `segs.get(4) == Some(&"")` and intentionally does NOT receive `contents: read` (#531).
                     perms.insert("pull_requests", "write");
                     perms.insert("contents", "read");
                 } else {
