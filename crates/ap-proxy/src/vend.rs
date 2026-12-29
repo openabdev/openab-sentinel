@@ -1066,12 +1066,11 @@ paths = ["/"]
         assert!(auth_vals[0].starts_with("Bearer ghs_proxied_secret_"));
         assert!(!auth_vals[0].contains("oab_surrogate"));
 
-        // Verify explicit minimal permissions were sent (`issues: read` + `pull_requests: read`
-        // for shared REST `/issues` endpoints that also serve Pull Requests).
+        // Verify explicit minimal permissions were sent (`issues: read`).
         let mint_body = mock.last_mint_body.lock().unwrap().clone().unwrap();
         assert_eq!(
             mint_body["permissions"],
-            serde_json::json!({"issues": "read", "pull_requests": "read"})
+            serde_json::json!({"issues": "read"})
         );
 
         // Non-repo-scoped path fails closed with 423 and does not mint.
