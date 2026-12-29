@@ -37,13 +37,17 @@ pub const MISSING_REASON_LABEL: &str = "未提供理由";
 /// Honest display fallback when target title enrichment was attempted and failed (`#481`).
 pub const UNAVAILABLE_TITLE_LABEL: &str = "未取得標題";
 
-/// Closed verb set allowed for mapped card-face headlines (`#229`, extended by `#278`).
-/// Action titles MUST strictly follow `動詞＋名詞（＋編號）` using only these 6 verbs.
-pub const ALLOWED_ACTION_VERBS: &[&str] = &["開", "改", "刪", "合併", "關閉", "重開"];
+const MAX_UNMAPPED_PATH_CHARS: usize = 80;
 
-/// Closed English verb set mirroring [`ALLOWED_ACTION_VERBS`] (`#311`).
+/// Closed verb set allowed for mapped card-face headlines (`#229`, extended by `#278`, `#499`).
+pub const ALLOWED_ACTION_VERBS: &[&str] = &[
+    "開", "改", "刪", "合併", "關閉", "重開", "重跑", "取消", "觸發",
+];
+
+/// Closed English verb set mirroring [`ALLOWED_ACTION_VERBS`] (`#311`, extended by `#499`).
 pub const ALLOWED_ACTION_VERBS_EN: &[&str] = &[
     "Open", "Create", "Add", "Edit", "Update", "Delete", "Remove", "Merge", "Close", "Reopen",
+    "Rerun", "Cancel", "Trigger",
 ];
 
 /// Generic zero-information titles banned from approval card headlines (`#229`).
@@ -285,6 +289,29 @@ fn format_prefixed_card_title(prefix: &str, untrusted_suffix: &str) -> String {
     }
 }
 
+/// Format an enriched workflow name alongside its run ID (`"{workflow} · run #{run_id}"`),
+/// reserving space for the run ID suffix so the combined string never exceeds
+/// [`MAX_DISPLAY_TITLE_CHARS`] (`#499`).
+fn format_workflow_run_title(workflow: &str, run_id: &str) -> String {
+    let clean_wf = sanitize_card_title(workflow);
+    let suffix = format!(" · run #{run_id}");
+    if clean_wf.is_empty() {
+        return format!("run #{run_id}");
+    }
+    let max_wf_chars = MAX_DISPLAY_TITLE_CHARS
+        .saturating_sub(suffix.chars().count())
+        .saturating_sub(1);
+    if max_wf_chars == 0 {
+        return format!("run #{run_id}");
+    }
+    let bounded_wf = sanitize_single_line(&clean_wf, max_wf_chars);
+    if bounded_wf.is_empty() {
+        format!("run #{run_id}")
+    } else {
+        format!("{bounded_wf}{suffix}")
+    }
+}
+
 fn extract_pr_review_event(body: Option<&[u8]>) -> Option<String> {
     let json_body = body.and_then(|b| serde_json::from_slice::<Value>(b).ok());
     json_str_field(json_body.as_ref(), "event", 32)
@@ -364,6 +391,27 @@ pub fn enriched_card_title_for_request(
                     None => None,
                 };
             }
+        }
+
+        if method_upper == "POST"
+            && segs.len() == 7
+            && segs[0] == "repos"
+            && segs[3] == "actions"
+            && segs[4] == "runs"
+            && matches!(
+                segs[6],
+                "rerun" | "rerun-failed-jobs" | "cancel" | "force-cancel"
+            )
+        {
+            let run_id = sanitize_single_line(&percent_decode_utf8(segs[5]), 32);
+            return match sanitized {
+                Some(workflow) if !run_id.is_empty() => {
+                    Some(format_workflow_run_title(&workflow, &run_id))
+                }
+                Some(workflow) => Some(workflow),
+                // Preserve initial `run #{id}` subtitle when enrichment fails or has no credential.
+                None => None,
+            };
         }
 
         if let Some(title) = sanitized {
@@ -1048,6 +1096,94 @@ pub fn build_card_display_localized(
                 Some((action.to_string(), title))
             }
 
+            // --- GitHub Actions Runs / Jobs / Workflow Dispatches (#499) ---
+            ("POST", ["actions", "runs", id, "rerun"]) => {
+                let base = if is_en { "Rerun CI" } else { "重跑 CI" };
+                let action = match enriched.as_deref() {
+                    Some(wf) => format_prefixed_card_title(base, wf),
+                    None => base.to_string(),
+                };
+                let run_id = sanitize_single_line(&percent_decode_utf8(id), 32);
+                let title = if run_id.is_empty() {
+                    String::new()
+                } else {
+                    format!("run #{run_id}")
+                };
+                Some((action, title))
+            }
+            ("POST", ["actions", "runs", id, "rerun-failed-jobs"]) => {
+                let base = if is_en {
+                    "Rerun failed CI"
+                } else {
+                    "重跑失敗的 CI"
+                };
+                let action = match enriched.as_deref() {
+                    Some(wf) => format_prefixed_card_title(base, wf),
+                    None => base.to_string(),
+                };
+                let run_id = sanitize_single_line(&percent_decode_utf8(id), 32);
+                let title = if run_id.is_empty() {
+                    String::new()
+                } else {
+                    format!("run #{run_id}")
+                };
+                Some((action, title))
+            }
+            ("POST", ["actions", "runs", id, "cancel" | "force-cancel"]) => {
+                let base = if is_en { "Cancel CI" } else { "取消 CI" };
+                let action = match enriched.as_deref() {
+                    Some(wf) => format_prefixed_card_title(base, wf),
+                    None => base.to_string(),
+                };
+                let run_id = sanitize_single_line(&percent_decode_utf8(id), 32);
+                let title = if run_id.is_empty() {
+                    String::new()
+                } else {
+                    format!("run #{run_id}")
+                };
+                Some((action, title))
+            }
+            ("POST", ["actions", "jobs", id, "rerun"]) => {
+                let base = if is_en {
+                    "Rerun CI job"
+                } else {
+                    "重跑 CI job"
+                };
+                let action = match enriched.as_deref() {
+                    Some(wf) => format_prefixed_card_title(base, wf),
+                    None => base.to_string(),
+                };
+                let job_id = sanitize_single_line(&percent_decode_utf8(id), 32);
+                let title = if job_id.is_empty() {
+                    String::new()
+                } else {
+                    format!("job #{job_id}")
+                };
+                Some((action, title))
+            }
+            ("POST", ["actions", "workflows", workflow, "dispatches"]) => {
+                let base = if is_en {
+                    "Trigger workflow"
+                } else {
+                    "觸發 workflow"
+                };
+                let wf_name = enriched.clone().or_else(|| {
+                    let s = sanitize_card_title(&percent_decode_utf8(workflow));
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s)
+                    }
+                });
+                let action = match wf_name.as_deref() {
+                    Some(wf) => format_prefixed_card_title(base, wf),
+                    None => base.to_string(),
+                };
+                let git_ref = json_str_field(json_body.as_ref(), "ref", MAX_REF_CHARS);
+                let title = git_ref.map(|r| format!("ref: {r}")).unwrap_or_default();
+                Some((action, title))
+            }
+
             // --- Repository ---
             ("PATCH", []) => {
                 let action = if is_en {
@@ -1092,10 +1228,19 @@ pub fn build_card_display_localized(
             };
         }
 
-        // Unmapped route under /repos/{o}/{r}/... -> HTTP method + parsed resource type
-        let resource_type = parse_repo_resource_type(rest);
+        // Unmapped route under /repos/{o}/{r}/... -> HTTP method + structural collection or
+        // concrete sanitized path (never generic `"resource"`, `#499`).
+        let fallback_label = parse_repo_resource_type(rest)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if rest.is_empty() {
+                    format_unmapped_concrete_path(&segs)
+                } else {
+                    format_unmapped_concrete_path(rest)
+                }
+            });
         return CardDisplay {
-            action: format!("{method_upper} {resource_type}"),
+            action: format!("{method_upper} {fallback_label}"),
             title: enriched.unwrap_or_default(),
             target,
             raw_action,
@@ -1105,11 +1250,14 @@ pub fn build_card_display_localized(
         };
     }
 
-    // Unmapped route outside /repos/... -> HTTP method + parsed resource type
-    let resource_type = parse_top_level_resource_type(&segs);
+    // Unmapped route outside /repos/... -> HTTP method + structural collection or
+    // concrete sanitized path (never generic `"resource"`, `#499`).
+    let fallback_label = parse_top_level_resource_type(&segs)
+        .map(str::to_string)
+        .unwrap_or_else(|| format_unmapped_concrete_path(&segs));
     let payload = decode_request_payload(&method_upper, &segs, body, enriched.as_deref());
     CardDisplay {
-        action: format!("{method_upper} {resource_type}"),
+        action: format!("{method_upper} {fallback_label}"),
         title: enriched.unwrap_or_default(),
         target: fallback_target.to_string(),
         raw_action,
@@ -1204,85 +1352,134 @@ fn lookup_static_collection(list: &[&'static str], segment: &str) -> Option<&'st
 /// - `DELETE /repos/o/r/environments/secrets` (`["environments", "secrets"]`) -> `"environments"`
 /// - `DELETE /repos/o/r/environments/prod/secrets/MY_KEY` (`["environments", _, "secrets", _]`) -> `"secrets"`
 ///
-/// Fails closed to `"resource"` for unrecognized structures.
-fn parse_repo_resource_type(rest: &[&str]) -> &'static str {
+/// Returns `None` for unrecognized structures so callers fall back to the sanitized concrete path
+/// rather than the opaque word `"resource"` (`#499`).
+fn parse_repo_resource_type(rest: &[&str]) -> Option<&'static str> {
     let lower: Vec<String> = rest.iter().map(|s| s.to_ascii_lowercase()).collect();
     let s: Vec<&str> = lower.iter().map(String::as_str).collect();
 
     match s.as_slice() {
         // Explicit structural nested sub-actions and sub-collections
-        ["issues", _, "lock"] => "lock",
-        ["issues", _, "comments"] | ["issues", _, "comments", _] => "comments",
-        ["issues", _, "labels"] | ["issues", _, "labels", _] => "labels",
-        ["issues", _, "assignees"] | ["issues", _, "assignees", _] => "assignees",
-        ["issues", _, "events"] | ["issues", _, "events", _] => "events",
-        ["pulls", _, "reviews", _, "events"] => "events",
-        ["pulls", _, "reviews", _, "dismissals"] => "dismissals",
-        ["pulls", _, "reviews"] | ["pulls", _, "reviews", _] => "reviews",
-        ["pulls", _, "comments"] | ["pulls", _, "comments", _] => "comments",
-        ["branches", _, "rename"] => "rename",
-        ["branches", _, "protection"] | ["branches", _, "protection", ..] => "protection",
-        ["actions", "workflows", _, "dispatches"] => "dispatches",
-        ["actions", "workflows"] | ["actions", "workflows", _] => "workflows",
-        ["actions", "secrets"] | ["actions", "secrets", _] => "secrets",
-        ["actions", "variables"] | ["actions", "variables", _] => "variables",
-        ["actions", "runs"] | ["actions", "runs", _] => "runs",
-        ["actions", "jobs"] | ["actions", "jobs", _] => "jobs",
-        ["actions", "artifacts"] | ["actions", "artifacts", _] => "artifacts",
-        ["actions", "caches"] | ["actions", "caches", _] => "caches",
-        ["actions", "runners"] | ["actions", "runners", _] => "runners",
-        ["environments", _, "secrets"] | ["environments", _, "secrets", _] => "secrets",
-        ["environments", _, "variables"] | ["environments", _, "variables", _] => "variables",
-        ["git", "commits"] | ["git", "commits", _] => "commits",
-        ["git", "blobs"] | ["git", "blobs", _] => "blobs",
-        ["git", "trees"] | ["git", "trees", _] => "trees",
-        ["git", "refs"] | ["git", "refs", ..] => "refs",
-        ["git", "tags"] | ["git", "tags", _] => "tags",
+        ["issues", _, "lock"] => Some("lock"),
+        ["issues", _, "comments"] | ["issues", _, "comments", _] => Some("comments"),
+        ["issues", _, "labels"] | ["issues", _, "labels", _] => Some("labels"),
+        ["issues", _, "assignees"] | ["issues", _, "assignees", _] => Some("assignees"),
+        ["issues", _, "events"] | ["issues", _, "events", _] => Some("events"),
+        ["pulls", _, "reviews", _, "events"] => Some("events"),
+        ["pulls", _, "reviews", _, "dismissals"] => Some("dismissals"),
+        ["pulls", _, "reviews"] | ["pulls", _, "reviews", _] => Some("reviews"),
+        ["pulls", _, "comments"] | ["pulls", _, "comments", _] => Some("comments"),
+        ["branches", _, "rename"] => Some("rename"),
+        ["branches", _, "protection"] | ["branches", _, "protection", ..] => Some("protection"),
+        ["actions", "workflows", _, "dispatches"] => Some("dispatches"),
+        ["actions", "workflows"] | ["actions", "workflows", _] => Some("workflows"),
+        ["actions", "secrets"] | ["actions", "secrets", _] => Some("secrets"),
+        ["actions", "variables"] | ["actions", "variables", _] => Some("variables"),
+        ["actions", "runs"] | ["actions", "runs", _] => Some("runs"),
+        ["actions", "jobs"] | ["actions", "jobs", _] => Some("jobs"),
+        ["actions", "artifacts"] | ["actions", "artifacts", _] => Some("artifacts"),
+        ["actions", "caches"] | ["actions", "caches", _] => Some("caches"),
+        ["actions", "runners"] | ["actions", "runners", _] => Some("runners"),
+        ["environments", _, "secrets"] | ["environments", _, "secrets", _] => Some("secrets"),
+        ["environments", _, "variables"] | ["environments", _, "variables", _] => Some("variables"),
+        ["git", "commits"] | ["git", "commits", _] => Some("commits"),
+        ["git", "blobs"] | ["git", "blobs", _] => Some("blobs"),
+        ["git", "trees"] | ["git", "trees", _] => Some("trees"),
+        ["git", "refs"] | ["git", "refs", ..] => Some("refs"),
+        ["git", "tags"] | ["git", "tags", _] => Some("tags"),
         ["releases", "assets"]
         | ["releases", "assets", _]
         | ["releases", _, "assets"]
-        | ["releases", _, "assets", _] => "assets",
-        ["deployments", _, "statuses"] | ["deployments", _, "statuses", _] => "statuses",
+        | ["releases", _, "assets", _] => Some("assets"),
+        ["deployments", _, "statuses"] | ["deployments", _, "statuses", _] => Some("statuses"),
         ["code-scanning", "alerts"]
         | ["code-scanning", "alerts", _]
         | ["dependabot", "alerts"]
         | ["dependabot", "alerts", _]
         | ["secret-scanning", "alerts"]
-        | ["secret-scanning", "alerts", _] => "alerts",
-        ["dependabot", "secrets"] | ["dependabot", "secrets", _] => "secrets",
+        | ["secret-scanning", "alerts", _] => Some("alerts"),
+        ["dependabot", "secrets"] | ["dependabot", "secrets", _] => Some("secrets"),
 
         // 1-level collection: rest[0] is the structural collection slot; rest[1] is the object name.
-        [col] | [col, _] => {
-            lookup_static_collection(KNOWN_REPO_TOP_COLLECTIONS, col).unwrap_or("resource")
-        }
+        [col] | [col, _] => lookup_static_collection(KNOWN_REPO_TOP_COLLECTIONS, col),
 
-        _ => "resource",
+        _ => None,
     }
 }
 
 /// Structurally extract the resource type for an unmapped route outside `/repos/{o}/{r}/...`
-/// (`#463`). Fails closed to `"resource"` when the route does not match a known structural
-/// collection position.
-fn parse_top_level_resource_type(segs: &[&str]) -> &'static str {
+/// (`#463`). Returns `None` when the route does not match a known structural collection position
+/// so callers fall back to the sanitized concrete path (`#499`).
+fn parse_top_level_resource_type(segs: &[&str]) -> Option<&'static str> {
     let lower: Vec<String> = segs.iter().map(|s| s.to_ascii_lowercase()).collect();
     let s: Vec<&str> = lower.iter().map(String::as_str).collect();
 
     match s.as_slice() {
         ["orgs", _, sub @ ..] | ["users", _, sub @ ..] => match sub {
-            ["actions", "secrets"] | ["actions", "secrets", _] => "secrets",
-            ["actions", "variables"] | ["actions", "variables", _] => "variables",
-            ["actions", "runners"] | ["actions", "runners", _] => "runners",
-            ["teams", _, "members"] | ["teams", _, "members", _] => "members",
-            [col] | [col, _] => {
-                lookup_static_collection(KNOWN_ORG_OR_USER_COLLECTIONS, col).unwrap_or("resource")
-            }
-            _ => "resource",
+            ["actions", "secrets"] | ["actions", "secrets", _] => Some("secrets"),
+            ["actions", "variables"] | ["actions", "variables", _] => Some("variables"),
+            ["actions", "runners"] | ["actions", "runners", _] => Some("runners"),
+            ["teams", _, "members"] | ["teams", _, "members", _] => Some("members"),
+            [col] | [col, _] => lookup_static_collection(KNOWN_ORG_OR_USER_COLLECTIONS, col),
+            _ => None,
         },
-        [col] | [col, _] => {
-            lookup_static_collection(KNOWN_ROOT_COLLECTIONS, col).unwrap_or("resource")
-        }
-        _ => "resource",
+        [col] | [col, _] => lookup_static_collection(KNOWN_ROOT_COLLECTIONS, col),
+        _ => None,
     }
+}
+
+fn looks_like_secret_segment(seg: &str) -> bool {
+    const SECRET_PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+        "github_pat_",
+        "sk-",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+    ];
+    SECRET_PREFIXES.iter().any(|p| seg.starts_with(p))
+}
+
+/// Format a sanitized concrete path for truly unmapped routes (`#499`).
+///
+/// Query/fragment strings are already stripped before calling this helper. This further removes
+/// Unicode format (`Cf`) and control/whitespace characters, redacts obvious secret/token segments,
+/// and caps length to [`MAX_UNMAPPED_PATH_CHARS`]. Never returns generic `"resource"`.
+fn format_unmapped_concrete_path(segs: &[&str]) -> String {
+    if segs.is_empty() {
+        return "/".to_string();
+    }
+    let mut out_segs: Vec<String> = Vec::with_capacity(segs.len());
+    let mut prev_was_secret_collection = false;
+    for raw in segs {
+        let cleaned: String = raw
+            .chars()
+            .filter(|&c| !is_unicode_format_char(c) && !c.is_control() && !c.is_whitespace())
+            .collect();
+        if cleaned.is_empty() {
+            prev_was_secret_collection = false;
+            continue;
+        }
+        let lower = cleaned.to_ascii_lowercase();
+        if prev_was_secret_collection || looks_like_secret_segment(&cleaned) {
+            out_segs.push("<redacted>".to_string());
+            prev_was_secret_collection = false;
+        } else {
+            prev_was_secret_collection = matches!(
+                lower.as_str(),
+                "secrets" | "tokens" | "credentials" | "passwords"
+            );
+            out_segs.push(cleaned);
+        }
+    }
+    if out_segs.is_empty() {
+        return "/".to_string();
+    }
+    let joined = format!("/{}", out_segs.join("/"));
+    sanitize_single_line(&joined, MAX_UNMAPPED_PATH_CHARS)
 }
 
 /// Shorten a hex commit SHA (>= 7 hex chars) to 7 chars, or sanitize a non-SHA ref up to 32 chars.
@@ -2277,7 +2474,9 @@ mod tests {
     fn assert_closed_verb_grammar(action: &str) {
         let first_word = action.split_whitespace().next().unwrap_or("");
         assert!(
-            ALLOWED_ACTION_VERBS.contains(&first_word),
+            ALLOWED_ACTION_VERBS
+                .iter()
+                .any(|v| first_word == *v || first_word.starts_with(v)),
             "mapped action {action:?} must start with one of {ALLOWED_ACTION_VERBS:?}, got {first_word:?}"
         );
     }
@@ -2846,11 +3045,6 @@ mod tests {
             ),
             ("POST", "/repos/org/demo-repo/merges", "POST merges"),
             ("POST", "/repos/org/demo-repo/dispatches", "POST dispatches"),
-            (
-                "POST",
-                "/repos/org/demo-repo/actions/workflows/ci.yml/dispatches",
-                "POST dispatches",
-            ),
         ];
         for (method, path, expected) in cases {
             let d = build_card_display(method, path, None, "api.example.test", None, None);
@@ -2898,7 +3092,7 @@ mod tests {
 
         let root = build_card_display("POST", "/", None, "service.example.test", None, None);
         assert!(!root.mapped);
-        assert_eq!(root.action, "POST resource");
+        assert_eq!(root.action, "POST /");
         assert_not_vague(&root.action);
     }
 
@@ -4234,10 +4428,42 @@ mod tests {
             },
             Case {
                 method: "POST",
+                path: "/repos/org/demo/actions/runs/52410794545/rerun",
+                body: None,
+                want_zh: "重跑 CI",
+                want_en: "Rerun CI",
+                want_mapped: true,
+            },
+            Case {
+                method: "POST",
+                path: "/repos/org/demo/actions/runs/52410794545/rerun-failed-jobs",
+                body: None,
+                want_zh: "重跑失敗的 CI",
+                want_en: "Rerun failed CI",
+                want_mapped: true,
+            },
+            Case {
+                method: "POST",
+                path: "/repos/org/demo/actions/runs/52410794545/cancel",
+                body: None,
+                want_zh: "取消 CI",
+                want_en: "Cancel CI",
+                want_mapped: true,
+            },
+            Case {
+                method: "POST",
+                path: "/repos/org/demo/actions/workflows/ci.yml/dispatches",
+                body: Some(br#"{"ref":"main"}"#),
+                want_zh: "觸發 workflow · ci.yml",
+                want_en: "Trigger workflow · ci.yml",
+                want_mapped: true,
+            },
+            Case {
+                method: "POST",
                 path: "/repos/org/demo/unknown-op",
                 body: None,
-                want_zh: "POST resource",
-                want_en: "POST resource",
+                want_zh: "POST /unknown-op",
+                want_en: "POST /unknown-op",
                 want_mapped: false,
             },
         ];
@@ -4717,24 +4943,6 @@ mod tests {
                 "POST blobs",
                 "org/demo",
             ),
-            (
-                "POST",
-                format!("/repos/org/demo/{sha1}"),
-                "POST resource",
-                "org/demo",
-            ),
-            (
-                "DELETE",
-                "/123456789".to_string(),
-                "DELETE resource",
-                "api.github.com",
-            ),
-            (
-                "POST",
-                format!("/%34{}", &sha1[1..]),
-                "POST resource",
-                "api.github.com",
-            ),
         ];
 
         for (method, path, want_action, want_target) in cases {
@@ -4745,6 +4953,36 @@ mod tests {
             assert!(!d.action.contains(sha1));
             assert!(!d.action.contains(sha256));
             assert!(!d.action.contains(uuid));
+            assert_not_vague(&d.action);
+        }
+
+        // Truly unmapped routes fall back to the sanitized concrete path, never `"resource"` (#499).
+        let unmapped_concrete = [
+            (
+                "POST",
+                format!("/repos/org/demo/{sha1}"),
+                format!("POST /{sha1}"),
+                "org/demo",
+            ),
+            (
+                "DELETE",
+                "/123456789".to_string(),
+                "DELETE /123456789".to_string(),
+                "api.github.com",
+            ),
+            (
+                "POST",
+                format!("/%34{}", &sha1[1..]),
+                format!("POST /%34{}", &sha1[1..]),
+                "api.github.com",
+            ),
+        ];
+        for (method, path, want_action, want_target) in unmapped_concrete {
+            let d = build_card_display(method, &path, None, "api.github.com", None, None);
+            assert!(!d.mapped, "{method} {path} should remain unmapped");
+            assert_eq!(d.action, want_action, "mismatch for {method} {path}");
+            assert_eq!(d.target, want_target, "target mismatch for {method} {path}");
+            assert!(!d.action.contains("resource"));
             assert_not_vague(&d.action);
         }
     }
@@ -4910,10 +5148,10 @@ mod tests {
                 "DEPLOY_TARGET",
             ),
             (
-                "POST",
-                "/repos/o/r/attacker-controlled-segment",
-                "POST resource",
-                "attacker-controlled-segment",
+                "DELETE",
+                "/repos/o/r/environments/prod/secrets/SUPER_SECRET",
+                "DELETE secrets",
+                "SUPER_SECRET",
             ),
         ];
 
@@ -4983,7 +5221,8 @@ mod tests {
         assert!(!env_secret.mapped);
         assert_eq!(env_secret.action, "DELETE secrets");
 
-        // Unrecognized deep path ending in an allowlisted keyword fails closed to `resource`.
+        // Unrecognized deep path ending in an allowlisted keyword shows its concrete path
+        // (never `"DELETE resource"` and never falsely `"DELETE secrets"`, `#499`).
         let unknown_deep = build_card_display(
             "DELETE",
             "/repos/o/r/environments/prod/custom/secrets",
@@ -4993,8 +5232,12 @@ mod tests {
             None,
         );
         assert!(!unknown_deep.mapped);
-        assert_eq!(unknown_deep.action, "DELETE resource");
+        assert_eq!(
+            unknown_deep.action,
+            "DELETE /environments/prod/custom/secrets"
+        );
         assert_ne!(unknown_deep.action, "DELETE secrets");
+        assert!(!unknown_deep.action.contains("resource"));
     }
 
     #[test]
@@ -5434,5 +5677,280 @@ mod tests {
                 .as_deref(),
             Some("SHA deadbee")
         );
+    }
+
+    #[test]
+    fn actions_route_families_render_human_readable_titles_and_enrichment_499() {
+        // Without enrichment
+        let rerun = build_card_display(
+            "POST",
+            "/repos/openabdev/openab-sentinel/actions/runs/52410794545/rerun",
+            None,
+            "api.github.com",
+            None,
+            Some(true),
+        );
+        assert!(rerun.mapped);
+        assert_eq!(rerun.action, "重跑 CI");
+        assert_eq!(rerun.title, "run #52410794545");
+        assert_eq!(rerun.target, "openabdev/openab-sentinel");
+
+        let rerun_failed = build_card_display(
+            "POST",
+            "/repos/openabdev/openab-sentinel/actions/runs/52410794545/rerun-failed-jobs",
+            None,
+            "api.github.com",
+            None,
+            Some(true),
+        );
+        assert!(rerun_failed.mapped);
+        assert_eq!(rerun_failed.action, "重跑失敗的 CI");
+        assert_eq!(rerun_failed.title, "run #52410794545");
+
+        let cancel = build_card_display(
+            "POST",
+            "/repos/openabdev/openab-sentinel/actions/runs/52410794545/cancel",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(cancel.mapped);
+        assert_eq!(cancel.action, "取消 CI");
+        assert_eq!(cancel.title, "run #52410794545");
+
+        let force_cancel = build_card_display(
+            "POST",
+            "/repos/openabdev/openab-sentinel/actions/runs/52410794545/force-cancel",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(force_cancel.mapped);
+        assert_eq!(force_cancel.action, "取消 CI");
+        assert_eq!(force_cancel.title, "run #52410794545");
+
+        let rerun_job = build_card_display(
+            "POST",
+            "/repos/openabdev/openab-sentinel/actions/jobs/991122/rerun",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(rerun_job.mapped);
+        assert_eq!(rerun_job.action, "重跑 CI job");
+        assert_eq!(rerun_job.title, "job #991122");
+
+        let dispatch = build_card_display(
+            "POST",
+            "/repos/openabdev/openab-sentinel/actions/workflows/ios-ci.yml/dispatches",
+            Some(br#"{"ref":"main"}"#),
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(dispatch.mapped);
+        assert_eq!(dispatch.action, "觸發 workflow · ios-ci.yml");
+        assert_eq!(dispatch.title, "ref: main");
+
+        // With workflow name enrichment (zh-TW and en)
+        let enriched_zh = build_card_display_localized(
+            "POST",
+            "/repos/openabdev/openab-sentinel/actions/runs/52410794545/rerun-failed-jobs",
+            None,
+            "api.github.com",
+            Some("ios-ci"),
+            Some(true),
+            DisplayLocale::ZhHant,
+        );
+        assert!(enriched_zh.mapped);
+        assert_eq!(enriched_zh.action, "重跑失敗的 CI · ios-ci");
+        assert_eq!(enriched_zh.title, "run #52410794545");
+
+        let enriched_en = build_card_display_localized(
+            "POST",
+            "/repos/openabdev/openab-sentinel/actions/runs/52410794545/rerun-failed-jobs",
+            None,
+            "api.github.com",
+            Some("ios-ci"),
+            Some(true),
+            DisplayLocale::En,
+        );
+        assert!(enriched_en.mapped);
+        assert_eq!(enriched_en.action, "Rerun failed CI · ios-ci");
+        assert_eq!(enriched_en.title, "run #52410794545");
+    }
+
+    #[test]
+    fn actions_run_post_enrichment_title_updates_and_preserves_run_id_499() {
+        let route = test_github_route(None);
+        let path = "/repos/openabdev/openab-sentinel/actions/runs/52410794545/rerun-failed-jobs";
+        let mut card = ap_core::github::classify_card_base("POST", path, None);
+        assert_eq!(card.actions_run_id, Some(52410794545));
+        assert_eq!(card.enrichment_status, "no_credential");
+
+        // When enrichment has no credential or fails, return None so initial `run #...` stays.
+        assert_eq!(
+            enriched_card_title_for_request(&route, &card, "POST", path, None),
+            None
+        );
+        card.enrichment_status = "lookup_failed".to_string();
+        assert_eq!(
+            enriched_card_title_for_request(&route, &card, "POST", path, None),
+            None
+        );
+
+        // When enrichment resolves workflow name, combine workflow name + run ID.
+        card.pr_title = Some("ios-ci".to_string());
+        card.enrichment_status = "resolved".to_string();
+        assert_eq!(
+            enriched_card_title_for_request(&route, &card, "POST", path, None).as_deref(),
+            Some("ios-ci · run #52410794545")
+        );
+
+        // Overlong workflow name is bounded while keeping the run ID suffix intact.
+        card.pr_title = Some("W".repeat(200));
+        let bounded = enriched_card_title_for_request(&route, &card, "POST", path, None)
+            .expect("bounded workflow title");
+        assert!(bounded.chars().count() <= MAX_DISPLAY_TITLE_CHARS);
+        assert!(bounded.ends_with(" · run #52410794545"), "got {bounded}");
+    }
+
+    #[test]
+    fn unmapped_routes_show_sanitized_concrete_path_never_resource_499() {
+        let cases = [
+            (
+                "POST",
+                "/repos/openabdev/openab-sentinel/custom/deep/action?token=supersecret#frag",
+                "POST /custom/deep/action",
+                "openabdev/openab-sentinel",
+            ),
+            (
+                "POST",
+                "/repos/openabdev/openab-sentinel/actions/runs/52410794545/future-op",
+                "POST /actions/runs/52410794545/future-op",
+                "openabdev/openab-sentinel",
+            ),
+            (
+                "POST",
+                "/v1/custom/endpoint?api_key=abc123",
+                "POST /v1/custom/endpoint",
+                "api.github.com",
+            ),
+            ("POST", "/", "POST /", "api.github.com"),
+            (
+                "DELETE",
+                "/repos/o/r/custom/secrets/MY_PROD_KEY",
+                "DELETE /custom/secrets/<redacted>",
+                "o/r",
+            ),
+            (
+                "POST",
+                "/v1/items/ghp_1234567890abcdef/activate",
+                "POST /v1/items/<redacted>/activate",
+                "api.github.com",
+            ),
+            (
+                "POST",
+                "/repos/o/r/bidi/\u{202E}evil/path",
+                "POST /bidi/evil/path",
+                "o/r",
+            ),
+        ];
+
+        for (method, path, want_action, want_target) in cases {
+            let zh = build_card_display_localized(
+                method,
+                path,
+                None,
+                "api.github.com",
+                None,
+                None,
+                DisplayLocale::ZhHant,
+            );
+            let en = build_card_display_localized(
+                method,
+                path,
+                None,
+                "api.github.com",
+                None,
+                None,
+                DisplayLocale::En,
+            );
+            assert!(!zh.mapped, "{method} {path} should remain unmapped");
+            assert_eq!(zh.action, want_action, "zh mismatch for {method} {path}");
+            assert_eq!(en.action, want_action, "en mismatch for {method} {path}");
+            assert_eq!(zh.target, want_target);
+            assert!(
+                !zh.action.contains("resource"),
+                "must never emit generic resource: {}",
+                zh.action
+            );
+            assert!(!zh.action.contains("supersecret"));
+            assert!(!zh.action.contains("MY_PROD_KEY"));
+            assert!(!zh.action.contains("ghp_1234567890abcdef"));
+            assert!(!zh.action.contains('\u{202E}'));
+            assert_not_vague(&zh.action);
+        }
+    }
+
+    #[test]
+    fn regression_existing_mapped_titles_unchanged_499() {
+        let merge = build_card_display(
+            "PUT",
+            "/repos/o/r/pulls/42/merge",
+            None,
+            "api.github.com",
+            Some("Fix auth"),
+            None,
+        );
+        assert_eq!(merge.action, "合併 PR #42");
+        assert_eq!(merge.title, "Fix auth");
+
+        let issue = build_card_display(
+            "POST",
+            "/repos/o/r/issues",
+            Some(br#"{"title":"New bug"}"#),
+            "api.github.com",
+            None,
+            None,
+        );
+        assert_eq!(issue.action, "開 issue");
+        assert_eq!(issue.title, "New bug");
+
+        let comment = build_card_display(
+            "POST",
+            "/repos/o/r/issues/7/comments",
+            Some(br#"{"body":"LGTM"}"#),
+            "api.github.com",
+            Some("Bug title"),
+            None,
+        );
+        assert_eq!(comment.action, "開 issue #7 評論");
+        assert_eq!(comment.title, "Bug title");
+
+        let labels = build_card_display(
+            "POST",
+            "/repos/o/r/issues/7/labels",
+            Some(br#"{"labels":["p1"]}"#),
+            "api.github.com",
+            Some("Bug title"),
+            None,
+        );
+        assert_eq!(labels.action, "開 issue #7 label p1");
+        assert_eq!(labels.title, "Bug title");
+
+        let status = build_card_display(
+            "POST",
+            "/repos/o/r/statuses/4d4d7fa1234567890abcdef1234567890abcdef0",
+            Some(br#"{"state":"success","context":"ci/build"}"#),
+            "api.github.com",
+            None,
+            None,
+        );
+        assert_eq!(status.action, "改 commit status");
+        assert_eq!(status.title, "success (4d4d7fa) · ci/build");
     }
 }

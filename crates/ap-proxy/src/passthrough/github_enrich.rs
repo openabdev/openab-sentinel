@@ -243,7 +243,10 @@ fn card_wants_enrich(card: &GitHubCard) -> bool {
             | "github.graphql.mutation"
             | "github.hold"
     ) && (card.pull_request_id.is_some()
-        || (card.org_repo.is_some() && (card.pr_number.is_some() || card.issue_number.is_some())))
+        || (card.org_repo.is_some()
+            && (card.pr_number.is_some()
+                || card.issue_number.is_some()
+                || card.actions_run_id.is_some())))
 }
 
 fn enrichment_target_key(route: &Route, card: &GitHubCard) -> Option<(String, String)> {
@@ -257,6 +260,12 @@ fn enrichment_target_key(route: &Route, card: &GitHubCard) -> Option<(String, St
         return Some((
             route.name.clone(),
             format!("{upstream}|issue:{org_repo}#{issue_num}"),
+        ));
+    }
+    if let Some(run_id) = card.actions_run_id {
+        return Some((
+            route.name.clone(),
+            format!("{upstream}|actions_run:{org_repo}#{run_id}"),
         ));
     }
     if let Some(pr_num) = card.pr_number {
@@ -338,6 +347,11 @@ async fn enrich_card_inner(
             card,
         )
         .await;
+        return;
+    }
+
+    if let Some(run_id) = card.actions_run_id {
+        enrich_rest_actions_run(&app.client, route, enrichment_auth, &org_repo, run_id, card).await;
         return;
     }
 
@@ -847,6 +861,70 @@ async fn enrich_rest_issue(
             .and_then(|v| v.as_str())
             .map(str::to_string);
         card.body_excerpt = format_body_excerpt(json.get("body").and_then(|v| v.as_str()));
+        card.repo_private = json
+            .get("repository")
+            .and_then(|r| r.get("private"))
+            .and_then(|v| v.as_bool());
+        let has_usable_title = card
+            .pr_title
+            .as_deref()
+            .map(crate::card_display::sanitize_card_title)
+            .is_some_and(|s| !s.is_empty());
+        if has_usable_title {
+            card.enrichment_status = "resolved".to_string();
+        }
+    })
+    .await;
+}
+
+async fn enrich_rest_actions_run(
+    client: &reqwest::Client,
+    route: &Route,
+    enrichment_auth: &http::HeaderValue,
+    org_repo: &str,
+    run_id: u64,
+    card: &mut GitHubCard,
+) {
+    let Some((owner, repo)) = validate_org_repo(org_repo) else {
+        return;
+    };
+    let run_url = forward::upstream_url(
+        route,
+        &format!("/repos/{owner}/{repo}/actions/runs/{run_id}"),
+    );
+    enrich_rest_actions_run_url(client, &run_url, enrichment_auth, card).await;
+}
+
+async fn enrich_rest_actions_run_url(
+    client: &reqwest::Client,
+    run_url: &str,
+    enrichment_auth: &http::HeaderValue,
+    card: &mut GitHubCard,
+) {
+    let _ = tokio::time::timeout(ENRICH_TIMEOUT, async {
+        let req = enrichment_request(client, reqwest::Method::GET, run_url, enrichment_auth);
+        let Ok(resp) = req.send().await else {
+            return;
+        };
+        if !resp.status().is_success() {
+            return;
+        }
+        let Some(bytes) = read_bounded_body(resp, MAX_ENRICHMENT_BODY_BYTES).await else {
+            return;
+        };
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return;
+        };
+        card.pr_title = json
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                json.get("display_title")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .map(str::to_string);
         card.repo_private = json
             .get("repository")
             .and_then(|r| r.get("private"))
@@ -1428,5 +1506,75 @@ mod tests {
         ] {
             assert!(!is_valid_git_sha(bad_sha), "must reject sha {bad_sha:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn enrich_rest_actions_run_resolves_workflow_name_499() {
+        use axum::{routing::get, Json, Router};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/repos/openabdev/openab-sentinel/actions/runs/52410794545",
+            get(|| async {
+                Json(serde_json::json!({
+                    "id": 52410794545u64,
+                    "name": "ios-ci",
+                    "display_title": "feat: card titles",
+                    "repository": { "private": true }
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let route = Route {
+            name: "github".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            error_shape: ap_core::config::ErrorShape::default(),
+            surrogate_header: "authorization".to_string(),
+            credential_header: "authorization".to_string(),
+            credential_scheme: "Bearer".to_string(),
+            pass_headers: vec![],
+            mode: ap_core::config::RouteMode::Passthrough,
+            keep_auth_headers: vec![],
+            hold_mode: ap_core::config::HoldMode::Async,
+            async_hold_secs: 30,
+            dry_run: false,
+            enrichment_token_file: None,
+        };
+        let path = "/repos/openabdev/openab-sentinel/actions/runs/52410794545/rerun-failed-jobs";
+        let mut card = classify_card_base("POST", path, None);
+        assert_eq!(card.actions_run_id, Some(52410794545));
+        assert!(card_wants_enrich(&card));
+        assert!(enrichment_target_key(&route, &card)
+            .expect("target key")
+            .1
+            .contains("actions_run:openabdev/openab-sentinel#52410794545"));
+
+        let client = reqwest::Client::new();
+        let auth = http::HeaderValue::from_static("Bearer test-enrich-tok");
+        enrich_rest_actions_run_url(
+            &client,
+            &format!(
+                "http://127.0.0.1:{port}/repos/openabdev/openab-sentinel/actions/runs/52410794545"
+            ),
+            &auth,
+            &mut card,
+        )
+        .await;
+
+        assert_eq!(card.pr_title.as_deref(), Some("ios-ci"));
+        assert_eq!(card.repo_private, Some(true));
+        assert_eq!(card.enrichment_status, "resolved");
+
+        let updated =
+            crate::card_display::enriched_card_title_for_request(&route, &card, "POST", path, None);
+        assert_eq!(updated.as_deref(), Some("ios-ci · run #52410794545"));
+
+        server.abort();
     }
 }
