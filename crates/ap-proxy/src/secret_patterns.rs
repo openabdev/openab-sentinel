@@ -4,24 +4,72 @@
 //! - **gitleaks** default ruleset `v8.21.2` (`config/gitleaks.toml`)
 //! - **GitHub Secret Scanning** partner pattern specifications (2025-Q4 / 2026 baseline)
 //!
-//! ## Explicit Design Rulings (`#515` comments 8174568247 & 8174581629)
+//! ## Explicit Design Rulings (`#515` comments 8174568247 & 8174581629, R1 -> R2)
 //! - **Escalate-only**: all secret detections escalate to `RiskLevel::Red` and emit only
 //!   deterministic category names (`credential_*`), NEVER raw matched values.
-//! - **JWT (`eyJ...` 3-part base64url)**: **INCLUDED** as `credential_jwt` (`Red`) when the
-//!   header and payload both begin with `eyJ` (base64url JSON object `{"`) and the signature
-//!   segment is `>= 16` base64url chars. Non-JWT 3-part dotted strings (`v1.2.3`, `a.b.c`) and
-//!   unsigned/truncated tokens (`eyJ.short`) do NOT escalate.
+//! - **JWT (`eyJ...` 3-part base64url)**: **INCLUDED** as `credential_jwt` (`Red`) when header
+//!   and payload both begin with `eyJ` (base64url JSON object `{"`) and the 3rd signature segment
+//!   is a non-empty base64url token (no artificial minimum signature length floor). Non-JWT dotted
+//!   strings (`1.2.3`, `alpha.beta.gamma`) and unsigned 2-part/empty-signature tokens do not
+//!   escalate.
 //! - **Stripe publishable keys (`pk_live_*`, `pk_test_*`)**: **EXCLUDED** (publishable,
 //!   non-secret; pinned as negative controls).
-//! - **Doc placeholders (`sk-test`, `sk-1234`, `AKIAIOSFODNN7EXAMPLE`,
-//!   `wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY`)**: **EXCLUDED** (pinned as negative controls).
+//! - **Shared placeholder list**: a single consolidated `PLACEHOLDER_WORDS` list governs doc
+//!   placeholders across bare `sk-`, password assignments/URIs, and generic prefixed tokens.
 //! - **Generic `xxx_...` / `xxx-...` shapes**: requires an unknown lowercase prefix (`2..=12`
-//!   ASCII letters, excluding publishable/test prefixes), tail `>= 24` chars with all three
-//!   character classes (lowercase + uppercase + digit), Shannon entropy `>= 3.5` bits/char, and
-//!   non-UUID shape so ordinary `snake_case`, `kebab-case`, UUIDs, semver, dates, and Git SHAs
-//!   never false-positive.
+//!   ASCII letters, excluding known provider and publishable/test prefixes), tail `>= 24` alnum
+//!   chars, all 3 character classes (lower + upper + digit), Shannon entropy `>= 4.0` bits/char,
+//!   `is_uuid_shape` checked on the tail (after `_`/`-`), and anti-prose/CamelCase/date-run guards
+//!   (max lowercase run `< 6`, max digit run `< 6`, `< 2` PascalCase words `[A-Z][a-z]{3,}`,
+//!   `>= 3` digit/alpha transitions, and no shared placeholder substrings).
+//! - **Body-path parity & accepted residuals**: body scanning shares percent-decoding parity with
+//!   URL paths (up to 2 passes) plus a `\uXXXX` fallback for malformed JSON; secrets split across
+//!   separate JSON fields, base64-wrapped opaque blobs, or 3+ nested encoding layers are
+//!   documented accepted residuals for deterministic Layer 3 scanning.
 
 use sentinel_gate_core::RiskLevel;
+
+/// Single consolidated placeholder vocabulary shared across `sk-`, password, and generic detectors.
+const PLACEHOLDER_WORDS: &[&str] = &[
+    "test",
+    "example",
+    "dummy",
+    "fake",
+    "placeholder",
+    "sample",
+    "demo",
+    "mock",
+    "your",
+    "pass",
+    "password",
+    "passwd",
+    "secret",
+    "changeme",
+    "redacted",
+    "your_password",
+    "your-password",
+    "yoursecret",
+    "secretkey",
+    "none",
+    "null",
+    "empty",
+    "true",
+    "false",
+];
+
+/// Longer placeholder substrings rejected inside generic high-entropy candidate tails.
+const GENERIC_PLACEHOLDER_SUBSTRINGS: &[&str] = &[
+    "example",
+    "placeholder",
+    "changeme",
+    "redacted",
+    "dummy",
+    "sample",
+    "yoursecret",
+    "secretkey",
+    "yourpassword",
+    "12345678",
+];
 
 /// Scan `text` for known-provider and high-entropy generic-shape secrets.
 ///
@@ -72,6 +120,44 @@ pub(crate) fn scan_secret_patterns(text: &str, push_cat: &mut impl FnMut(&'stati
     }
 }
 
+/// Lightweight `\u00XX` ASCII JSON unicode escape decoder used as a fallback when a body is
+/// malformed JSON so `\u0067hp_...` inside truncated JSON still hits Layer 3 scanning.
+pub(crate) fn decode_ascii_unicode_escapes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 5 < bytes.len()
+            && bytes[i + 1] == b'u'
+            && bytes[i + 2] == b'0'
+            && bytes[i + 3] == b'0'
+        {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 4]), hex_nibble(bytes[i + 5])) {
+                let ch = (hi << 4) | lo;
+                if ch.is_ascii() {
+                    out.push(ch as char);
+                    i += 6;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn has_exact_prefixed_token(
     text: &str,
     prefix: &str,
@@ -109,8 +195,9 @@ fn has_exact_prefixed_token(
 
 /// Contextual AWS Secret Access Key detector (40-char base64-like charset).
 ///
-/// Requires an explicit AWS secret key context keyword nearby so standalone 40-char base64
-/// strings or Git SHAs never false-positive. Allowlists the official AWS doc placeholder.
+/// Requires an explicit AWS secret key context keyword nearby (including YAML multiline values
+/// separated by CR/LF) so standalone 40-char base64 strings or Git SHAs never false-positive.
+/// Allowlists the official AWS doc placeholder.
 fn contains_aws_secret_access_key(text: &str) -> bool {
     const AWS_SECRET_PLACEHOLDER: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
     const KEYWORDS: &[&[u8]] = &[
@@ -134,11 +221,14 @@ fn contains_aws_secret_access_key(text: &str) -> bool {
                 let kw_end = pos + kw.len();
                 let kw_after_ok = kw_end == lbytes.len() || !lbytes[kw_end].is_ascii_alphanumeric();
                 if kw_before_ok && kw_after_ok {
-                    // Skip separators (`:`, `=`, quotes, whitespace) up to 12 bytes.
+                    // Skip separators (`:`, `=`, quotes, whitespace, CR/LF, YAML `>`/`|`) up to 24 bytes.
                     let mut cur = kw_end;
-                    let limit = (kw_end + 12).min(bytes.len());
+                    let limit = (kw_end + 24).min(bytes.len());
                     while cur < limit
-                        && matches!(bytes[cur], b' ' | b'\t' | b'=' | b':' | b'"' | b'\'')
+                        && matches!(
+                            bytes[cur],
+                            b' ' | b'\t' | b'\r' | b'\n' | b'=' | b':' | b'"' | b'\'' | b'>' | b'|'
+                        )
                     {
                         cur += 1;
                     }
@@ -185,16 +275,6 @@ fn contains_google_oauth_secret(text: &str) -> bool {
 /// Explicit ruling: doc placeholders like `sk-test`, `sk-test-1234`, `sk-example-...`, and
 /// short `< 20`-char samples do NOT escalate.
 fn contains_openai_bare_sk_token(text: &str) -> bool {
-    const PLACEHOLDER_PREFIXES: &[&[u8]] = &[
-        b"test",
-        b"example",
-        b"dummy",
-        b"fake",
-        b"placeholder",
-        b"sample",
-        b"demo",
-        b"your",
-    ];
     let bytes = text.as_bytes();
     let mut i = 0;
     while i + 3 + 20 <= bytes.len() {
@@ -215,14 +295,12 @@ fn contains_openai_bare_sk_token(text: &str) -> bool {
                 let after_ok =
                     j == bytes.len() || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
                 if after_ok && tail.len() >= 20 {
-                    let tail_lower: Vec<u8> = tail.iter().map(u8::to_ascii_lowercase).collect();
-                    let is_placeholder = PLACEHOLDER_PREFIXES
-                        .iter()
-                        .any(|p| tail_lower.starts_with(p));
+                    let tail_lower = text[tail_start..j].to_ascii_lowercase();
+                    let is_placeholder =
+                        PLACEHOLDER_WORDS.iter().any(|w| tail_lower.starts_with(w));
                     let has_upper = tail.iter().any(u8::is_ascii_uppercase);
                     let has_lower = tail.iter().any(u8::is_ascii_lowercase);
                     let has_digit = tail.iter().any(u8::is_ascii_digit);
-                    // Require mixed case + digit (or standard OpenAI T3BlbkFJ marker / >= 32 alnum).
                     if !is_placeholder && has_digit && has_lower && has_upper {
                         return true;
                     }
@@ -245,19 +323,21 @@ fn contains_extended_slack_token(text: &str) -> bool {
     false
 }
 
-/// Slack incoming webhook URL: `https://hooks.slack.com/services/T.../B.../...`.
+/// Slack incoming & workflow webhook URLs:
+/// - `https://hooks.slack.com/services/T.../B.../<secret>`
+/// - `https://hooks.slack.com/workflows/T.../A.../<id>/<secret>`
 fn contains_slack_webhook_url(text: &str) -> bool {
-    const PREFIX: &str = "hooks.slack.com/services/";
+    // 1. Classic incoming webhook: `hooks.slack.com/services/T.../B.../<secret>`
+    const SERVICES_PREFIX: &str = "hooks.slack.com/services/";
     let mut offset = 0;
-    while let Some(rel) = text[offset..].find(PREFIX) {
-        let start = offset + rel + PREFIX.len();
+    while let Some(rel) = text[offset..].find(SERVICES_PREFIX) {
+        let start = offset + rel + SERVICES_PREFIX.len();
         let rest = &text[start..];
         let seg_end = rest
             .bytes()
             .position(|b| !(b.is_ascii_alphanumeric() || b == b'/'))
             .unwrap_or(rest.len());
-        let path = &rest[..seg_end];
-        let parts: Vec<&str> = path.split('/').collect();
+        let parts: Vec<&str> = rest[..seg_end].split('/').collect();
         if parts.len() == 3 {
             let (t, b_seg, secret) = (parts[0], parts[1], parts[2]);
             let t_ok = t.starts_with('T')
@@ -269,15 +349,43 @@ fn contains_slack_webhook_url(text: &str) -> bool {
                 && b_seg
                     .bytes()
                     .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
-            let s_ok = secret.len() >= 16
-                && secret.bytes().all(|c| c.is_ascii_alphanumeric())
-                && secret.bytes().any(|c| c.is_ascii_digit())
-                && secret.bytes().any(|c| c.is_ascii_alphabetic());
+            let s_ok = secret.len() >= 16 && secret.bytes().all(|c| c.is_ascii_alphanumeric());
             if t_ok && b_ok && s_ok {
                 return true;
             }
         }
         offset = start;
+    }
+
+    // 2. Workflow Builder webhook: `hooks.slack.com/workflows/T.../A.../<trigger_id>/<secret>`
+    const WORKFLOWS_PREFIX: &str = "hooks.slack.com/workflows/";
+    let mut wf_offset = 0;
+    while let Some(rel) = text[wf_offset..].find(WORKFLOWS_PREFIX) {
+        let start = wf_offset + rel + WORKFLOWS_PREFIX.len();
+        let rest = &text[start..];
+        let seg_end = rest
+            .bytes()
+            .position(|b| !(b.is_ascii_alphanumeric() || b == b'/'))
+            .unwrap_or(rest.len());
+        let parts: Vec<&str> = rest[..seg_end].split('/').collect();
+        if parts.len() == 4 {
+            let (t, a_seg, trigger_id, secret) = (parts[0], parts[1], parts[2], parts[3]);
+            let t_ok = t.starts_with('T')
+                && t.len() >= 9
+                && t.bytes()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+            let a_ok = a_seg.starts_with('A')
+                && a_seg.len() >= 9
+                && a_seg
+                    .bytes()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+            let id_ok = trigger_id.len() >= 12 && trigger_id.bytes().all(|c| c.is_ascii_digit());
+            let s_ok = secret.len() >= 16 && secret.bytes().all(|c| c.is_ascii_alphanumeric());
+            if t_ok && a_ok && id_ok && s_ok {
+                return true;
+            }
+        }
+        wf_offset = start;
     }
     false
 }
@@ -319,13 +427,14 @@ fn contains_huggingface_token(text: &str) -> bool {
     has_exact_prefixed_token(text, "hf_", 30, Some(40), |b| b.is_ascii_alphanumeric())
 }
 
-/// Discord bot token: `[MN][A-Za-z0-9_-]{23,25}.[A-Za-z0-9_-]{6}.[A-Za-z0-9_-]{27,38}`.
+/// Discord bot token: `[MNO][A-Za-z0-9_-]{22,25}.[A-Za-z0-9_-]{6}.[A-Za-z0-9_-]{27,38}`
+/// (first segment total length 23..=26, no non-format mixed-class restriction on 3rd segment).
 fn contains_discord_bot_token(text: &str) -> bool {
     let bytes = text.as_bytes();
     let is_b64 = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
     let mut i = 0;
     while i < bytes.len() {
-        if (bytes[i] == b'M' || bytes[i] == b'N')
+        if matches!(bytes[i], b'M' | b'N' | b'O')
             && (i == 0 || !(is_b64(bytes[i - 1]) || bytes[i - 1] == b'.'))
         {
             let mut j = i;
@@ -333,7 +442,7 @@ fn contains_discord_bot_token(text: &str) -> bool {
                 j += 1;
             }
             let p1_len = j - i;
-            if (24..=26).contains(&p1_len) && j < bytes.len() && bytes[j] == b'.' {
+            if (23..=26).contains(&p1_len) && j < bytes.len() && bytes[j] == b'.' {
                 let p2_start = j + 1;
                 let mut k = p2_start;
                 while k < bytes.len() && is_b64(bytes[k]) {
@@ -349,13 +458,7 @@ fn contains_discord_bot_token(text: &str) -> bool {
                     let p3_len = m - p3_start;
                     let after_ok = m == bytes.len() || !(is_b64(bytes[m]) || bytes[m] == b'.');
                     if after_ok && (27..=38).contains(&p3_len) {
-                        let p3 = &bytes[p3_start..m];
-                        let has_upper = p3.iter().any(u8::is_ascii_uppercase);
-                        let has_lower = p3.iter().any(u8::is_ascii_lowercase);
-                        let has_digit = p3.iter().any(u8::is_ascii_digit);
-                        if has_upper && has_lower && has_digit {
-                            return true;
-                        }
+                        return true;
                     }
                 }
             }
@@ -365,21 +468,20 @@ fn contains_discord_bot_token(text: &str) -> bool {
     false
 }
 
-/// Telegram bot token: `<8..=10 digits>:<35 [A-Za-z0-9_-]>` with mixed case + digit tail.
+/// Telegram bot token: `<5..=16 digits>:<35 [A-Za-z0-9_-]>` (no non-format mixed-class restriction).
 fn contains_telegram_bot_token(text: &str) -> bool {
     let bytes = text.as_bytes();
     let is_tg_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
     for (colon, &b) in bytes.iter().enumerate() {
-        if b != b':' || colon < 8 || colon + 36 > bytes.len() {
+        if b != b':' || colon < 5 || colon + 36 > bytes.len() {
             continue;
         }
-        // Walk backwards for bot id digits.
         let mut id_start = colon;
         while id_start > 0 && bytes[id_start - 1].is_ascii_digit() {
             id_start -= 1;
         }
         let id_len = colon - id_start;
-        if !(8..=10).contains(&id_len) {
+        if !(5..=16).contains(&id_len) {
             continue;
         }
         let before_ok = id_start == 0
@@ -397,13 +499,7 @@ fn contains_telegram_bot_token(text: &str) -> bool {
         let tail_len = tail_end - tail_start;
         let after_ok = tail_end == bytes.len() || !is_tg_char(bytes[tail_end]);
         if after_ok && tail_len == 35 {
-            let tail = &bytes[tail_start..tail_end];
-            let has_upper = tail.iter().any(u8::is_ascii_uppercase);
-            let has_lower = tail.iter().any(u8::is_ascii_lowercase);
-            let has_digit = tail.iter().any(u8::is_ascii_digit);
-            if has_upper && has_lower && has_digit {
-                return true;
-            }
+            return true;
         }
     }
     false
@@ -418,26 +514,7 @@ fn is_placeholder_password(val: &str) -> bool {
         return true;
     }
     let lower = val.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "pass"
-            | "password"
-            | "passwd"
-            | "secret"
-            | "changeme"
-            | "example"
-            | "redacted"
-            | "placeholder"
-            | "your_password"
-            | "your-password"
-            | "dummy"
-            | "test"
-            | "none"
-            | "null"
-            | "empty"
-            | "true"
-            | "false"
-    )
+    PLACEHOLDER_WORDS.contains(&lower.as_str())
 }
 
 /// Connection string with embedded credentials: `scheme://user:pass@host`.
@@ -559,7 +636,8 @@ fn contains_plaintext_password_assignment(text: &str) -> bool {
 /// JWT detector (explicitly INCLUDED per `#515` comment 8174568247).
 ///
 /// Matches 3-part base64url JWTs where both header and payload begin with `eyJ` (base64url
-/// `{"`) and the signature segment is `>= 16` base64url chars.
+/// `{"`) and the 3rd signature segment is a non-empty base64url token (no artificial signature
+/// length floor).
 fn contains_jwt_token(text: &str) -> bool {
     let bytes = text.as_bytes();
     let is_b64url = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
@@ -572,14 +650,14 @@ fn contains_jwt_token(text: &str) -> bool {
             while p1_end < bytes.len() && is_b64url(bytes[p1_end]) {
                 p1_end += 1;
             }
-            if p1_end - i >= 12 && p1_end + 4 < bytes.len() && bytes[p1_end] == b'.' {
+            if p1_end - i >= 4 && p1_end + 4 < bytes.len() && bytes[p1_end] == b'.' {
                 let p2_start = p1_end + 1;
                 if &bytes[p2_start..p2_start + 3] == b"eyJ" {
                     let mut p2_end = p2_start;
                     while p2_end < bytes.len() && is_b64url(bytes[p2_end]) {
                         p2_end += 1;
                     }
-                    if p2_end - p2_start >= 12 && p2_end < bytes.len() && bytes[p2_end] == b'.' {
+                    if p2_end - p2_start >= 4 && p2_end < bytes.len() && bytes[p2_end] == b'.' {
                         let p3_start = p2_end + 1;
                         let mut p3_end = p3_start;
                         while p3_end < bytes.len() && is_b64url(bytes[p3_end]) {
@@ -587,7 +665,7 @@ fn contains_jwt_token(text: &str) -> bool {
                         }
                         let after_ok = p3_end == bytes.len()
                             || !(is_b64url(bytes[p3_end]) || bytes[p3_end] == b'.');
-                        if after_ok && p3_end - p3_start >= 16 {
+                        if after_ok && p3_end > p3_start {
                             return true;
                         }
                     }
@@ -629,49 +707,88 @@ fn is_uuid_shape(s: &[u8]) -> bool {
             .all(|(idx, &b)| matches!(idx, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
 }
 
+/// Returns `true` when `alnum_bytes` looks like a human/structured CamelCase/PascalCase identifier,
+/// date-stamped slug, or placeholder rather than a random secret token.
+fn looks_like_structured_or_prose_tail(alnum_bytes: &[u8]) -> bool {
+    // 1. Long consecutive lowercase run (>= 6) catches English words (`Dashboard`, `Sentinel`, `Service`, `Handler`).
+    // 2. Long consecutive digit run (>= 6) catches dates (`20261229`) and sequences (`1234567890`).
+    let mut max_lower_run = 0usize;
+    let mut cur_lower_run = 0usize;
+    let mut max_digit_run = 0usize;
+    let mut cur_digit_run = 0usize;
+    let mut digit_alpha_transitions = 0usize;
+    let mut prev_is_digit: Option<bool> = None;
+
+    for &b in alnum_bytes {
+        if b.is_ascii_lowercase() {
+            cur_lower_run += 1;
+            max_lower_run = max_lower_run.max(cur_lower_run);
+        } else {
+            cur_lower_run = 0;
+        }
+        let is_digit = b.is_ascii_digit();
+        if is_digit {
+            cur_digit_run += 1;
+            max_digit_run = max_digit_run.max(cur_digit_run);
+        } else {
+            cur_digit_run = 0;
+        }
+        if let Some(prev) = prev_is_digit {
+            if prev != is_digit {
+                digit_alpha_transitions += 1;
+            }
+        }
+        prev_is_digit = Some(is_digit);
+    }
+
+    if max_lower_run >= 6 || max_digit_run >= 6 || digit_alpha_transitions < 3 {
+        return true;
+    }
+
+    // 3. Count PascalCase/CamelCase word segments (`[A-Z][a-z]{3,}`): >= 2 indicates structured words.
+    let mut pascal_words = 0usize;
+    let mut i = 0;
+    while i < alnum_bytes.len() {
+        if alnum_bytes[i].is_ascii_uppercase() {
+            let mut j = i + 1;
+            while j < alnum_bytes.len() && alnum_bytes[j].is_ascii_lowercase() {
+                j += 1;
+            }
+            if j - (i + 1) >= 3 {
+                pascal_words += 1;
+                if pascal_words >= 2 {
+                    return true;
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+
+    // 4. Reject shared placeholder substrings (e.g. `YourSecretKeyHere...`).
+    let lower: String = alnum_bytes
+        .iter()
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect();
+    if GENERIC_PLACEHOLDER_SUBSTRINGS
+        .iter()
+        .any(|sub| lower.contains(sub))
+    {
+        return true;
+    }
+
+    false
+}
+
 /// Generic high-entropy `xxx_xxxxxxxxxxxx` and `xxx-xxxxxxxx` secret shape detector.
-///
-/// Guards:
-/// - Prefix: `2..=12` lowercase ASCII letters, excluding known provider prefixes (which report
-///   their own provider category) and publishable/test prefixes (`pk`, `pub`, `public`, `test`,
-///   `example`, `sample`, `demo`, `mock`, `fake`, `dummy`).
-/// - Tail: `>= 24` alphanumeric chars (single unbroken segment for `_`, or 1+ hyphen-separated
-///   segments for `-`), containing ALL 3 character classes (lowercase + uppercase + digit),
-///   Shannon entropy `>= 3.5` bits/char, and NOT a UUID.
 fn contains_generic_prefixed_secret(text: &str) -> bool {
-    const EXCLUDED_PREFIXES: &[&str] = &[
-        // Publishable / non-secret / doc prefixes
-        "pk",
-        "pub",
-        "public",
-        "test",
-        "example",
-        "sample",
-        "demo",
-        "mock",
-        "fake",
-        "dummy",
-        "placeholder",
+    const KNOWN_OR_PUBLISHABLE_PREFIXES: &[&str] = &[
+        // Publishable / non-secret prefixes
+        "pk", "pub", "public",
         // Known provider prefixes (handled by dedicated provider categories)
-        "ghp",
-        "gho",
-        "ghu",
-        "ghs",
-        "ghr",
-        "github",
-        "apk",
-        "sk",
-        "rk",
-        "whsec",
-        "npm",
-        "hf",
-        "xoxb",
-        "xoxp",
-        "xoxa",
-        "xoxr",
-        "xoxs",
-        "glpat",
-        "pypi",
+        "ghp", "gho", "ghu", "ghs", "ghr", "github", "apk", "sk", "rk", "whsec", "npm", "hf",
+        "xoxb", "xoxp", "xoxa", "xoxr", "xoxs", "glpat", "pypi",
     ];
 
     let bytes = text.as_bytes();
@@ -693,7 +810,9 @@ fn contains_generic_prefixed_secret(text: &str) -> bool {
             {
                 let sep = bytes[p_end];
                 let prefix = &text[i..p_end];
-                if !EXCLUDED_PREFIXES.contains(&prefix) {
+                if !KNOWN_OR_PUBLISHABLE_PREFIXES.contains(&prefix)
+                    && !PLACEHOLDER_WORDS.contains(&prefix)
+                {
                     let tail_start = p_end + 1;
                     let mut end = tail_start;
                     if sep == b'_' {
@@ -716,9 +835,9 @@ fn contains_generic_prefixed_secret(text: &str) -> bool {
                         || !(bytes[end].is_ascii_alphanumeric()
                             || bytes[end] == b'_'
                             || bytes[end] == b'-');
-                    let full_tok = &bytes[i..end];
-                    if after_ok && end > tail_start && !is_uuid_shape(full_tok) {
-                        let tail = &bytes[tail_start..end];
+                    let tail = &bytes[tail_start..end];
+                    // Check `is_uuid_shape` on the TAIL (after prefix + `_`/`-`).
+                    if after_ok && !tail.is_empty() && !is_uuid_shape(tail) {
                         let alnum_bytes: Vec<u8> = tail
                             .iter()
                             .copied()
@@ -731,7 +850,8 @@ fn contains_generic_prefixed_secret(text: &str) -> bool {
                             if has_lower
                                 && has_upper
                                 && has_digit
-                                && shannon_entropy(&alnum_bytes) >= 3.5
+                                && !looks_like_structured_or_prose_tail(&alnum_bytes)
+                                && shannon_entropy(&alnum_bytes) >= 4.0
                             {
                                 return true;
                             }
@@ -747,6 +867,7 @@ fn contains_generic_prefixed_secret(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::scan_secret_patterns;
     use crate::autopilot::classify_tier_decision;
     use ap_core::config::TierOverrides;
     use sentinel_gate_core::RiskLevel;
@@ -760,6 +881,149 @@ mod tests {
         serde_json::json!({ "body": msg }).to_string().into_bytes()
     }
 
+    fn scan_direct(text: &str) -> (RiskLevel, Vec<String>) {
+        let mut tier = RiskLevel::None;
+        let mut cats = Vec::new();
+        let rank = |r: RiskLevel| match r {
+            RiskLevel::None => 0u8,
+            RiskLevel::Orange => 1,
+            RiskLevel::Red => 2,
+        };
+        scan_secret_patterns(text, &mut |cat, level| {
+            if rank(level) > rank(tier) {
+                tier = level;
+            }
+            if !cats.iter().any(|c| c == cat) {
+                cats.push(cat.to_string());
+            }
+        });
+        (tier, cats)
+    }
+
+    #[test]
+    fn secret_patterns_direct_module_attribution_tests() {
+        // Directly exercises `scan_secret_patterns` (isolating new detectors from legacy autopilot ones).
+        let direct_cases: Vec<(&str, String, &str)> = vec![
+            (
+                "aws_secret_yaml_multiline",
+                synth(&[
+                    "aws_secret_access_key:\n  \"",
+                    "9fK2mP8qR4vX7wZ1nB5c",
+                    "/L3jH6dG0tY8uW2aE+5Q",
+                    "\"",
+                ]),
+                "credential_aws_key",
+            ),
+            (
+                "google_api_key",
+                synth(&["AIza", "SyD9fK2mP8qR4vX7wZ1nB5cL3jH6dG0tY8u"]),
+                "credential_google_api_key",
+            ),
+            (
+                "openai_bare_sk",
+                synth(&["sk-", "9fK2mP8qR4vX7wZ1T3BlbkFJ5cL3jH6dG0tY"]),
+                "credential_api_token",
+            ),
+            (
+                "slack_workflow_webhook",
+                synth(&[
+                    "https://hooks.slack.com/",
+                    "workflows/T00001111/A00002222/1234567890123456/",
+                    "9fK2mP8qR4vX7wZ1nB5cL3jH",
+                ]),
+                "credential_slack_webhook",
+            ),
+            (
+                "stripe_sk_live",
+                synth(&["sk_live_", "9fK2mP8qR4vX7wZ1nB5cL3jH6dG0"]),
+                "credential_stripe_key",
+            ),
+            (
+                "gitlab_pat",
+                synth(&["glpat-", "9fK2mP8qR4vX7wZ1nB5cL3jH"]),
+                "credential_gitlab_token",
+            ),
+            (
+                "npm_token",
+                synth(&["npm_", "9fK2mP8qR4vX7wZ1nB5cL3jH6dG0tY8uW2aE"]),
+                "credential_npm_token",
+            ),
+            (
+                "pypi_token",
+                synth(&[
+                    "pypi-",
+                    "AgEIcHlwaS5vcmcCJDAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMA",
+                ]),
+                "credential_pypi_token",
+            ),
+            (
+                "hf_token",
+                synth(&["hf_", "9fK2mP8qR4vX7wZ1nB5cL3jH6dG0tY8uW2"]),
+                "credential_huggingface_token",
+            ),
+            (
+                "discord_o_prefix_23char",
+                synth(&[
+                    "ODAwMDAwMDAwMDAwMDAwMDA",
+                    ".",
+                    "Ab12Cd",
+                    ".",
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ]),
+                "credential_discord_token",
+            ),
+            (
+                "telegram_5digit_all_lower_tail",
+                synth(&["12345", ":", "abcdefghijabcdefghijabcdefghijabcde"]),
+                "credential_telegram_token",
+            ),
+            (
+                "telegram_16digit",
+                synth(&[
+                    "1234567890123456",
+                    ":",
+                    "AAH9fK2mP8qR4vX7wZ1nB5cL3jH6dG0tY8u",
+                ]),
+                "credential_telegram_token",
+            ),
+            (
+                "conn_str_password",
+                synth(&[
+                    "postgres://",
+                    "svcuser:",
+                    "S3cr3tP4ss99",
+                    "@db.example.com/app",
+                ]),
+                "credential_connection_password",
+            ),
+            (
+                "jwt_short_sig_no_floor",
+                synth(&[
+                    "eyJhbGciOiJIUzI1NiJ9",
+                    ".",
+                    "eyJzdWIiOiIxIn0",
+                    ".",
+                    "abc123",
+                ]),
+                "credential_jwt",
+            ),
+            (
+                "generic_prefixed_random",
+                synth(&["myorg_", "9fK2mP8qR4vX7wZ1nB5cL3jH6dG0"]),
+                "credential_generic_prefixed_token",
+            ),
+        ];
+
+        for (label, text, expected_cat) in &direct_cases {
+            let (tier, cats) = scan_direct(text);
+            assert_eq!(tier, RiskLevel::Red, "{label}: expected Red, got {tier:?}");
+            assert!(
+                cats.iter().any(|c| c == expected_cat),
+                "{label}: expected {expected_cat:?} in {cats:?}"
+            );
+        }
+    }
+
     #[test]
     fn secret_patterns_positive_corpus_all_providers_and_generic_shapes() {
         let overrides = TierOverrides::seeded_defaults();
@@ -767,7 +1031,7 @@ mod tests {
 
         // Every provider & generic shape has >= 2 synthetic positive samples.
         let positive_cases: Vec<(&str, String, &str)> = vec![
-            // 1. GitHub 6-token family (2+ samples each)
+            // 1. GitHub 6-token family (legacy autopilot detector; 2+ samples each)
             (
                 "github_ghp_1",
                 synth(&["token ", "ghp_", "9fK2mP8qR4vX7wZ1nB5cL3jH6dG0tY8uW2aE"]),
@@ -835,7 +1099,7 @@ mod tests {
                 ]),
                 "credential_github_token",
             ),
-            // 2. AWS Access Key ID + contextual Secret Access Key
+            // 2. AWS Access Key ID + contextual Secret Access Key (incl. YAML multiline)
             (
                 "aws_akia_1",
                 synth(&["key ", "AKIA", "9F2M8Q4V7W1N5C3J"]),
@@ -862,6 +1126,15 @@ mod tests {
                     "7gH2iJ8kL3mN6pQ0rS4t",
                     "+U9vW1xY5zA3bC7dE/2M",
                     "\"",
+                ]),
+                "credential_aws_key",
+            ),
+            (
+                "aws_secret_yaml_multiline_3",
+                synth(&[
+                    "aws_secret_access_key:\r\n  ",
+                    "9fK2mP8qR4vX7wZ1nB5c",
+                    "/L3jH6dG0tY8uW2aE+5Q",
                 ]),
                 "credential_aws_key",
             ),
@@ -917,7 +1190,7 @@ mod tests {
                 synth(&["sk-ant-", "admin01-a1B2c3D4e5F6g7H8i9J0k1L2"]),
                 "credential_api_token",
             ),
-            // 5. Slack `xox[baprs]-` family + webhook URL
+            // 5. Slack `xox[baprs]-` family + services & workflows webhook URLs
             (
                 "slack_xoxb_1",
                 synth(&[
@@ -964,7 +1237,7 @@ mod tests {
                 "credential_api_token",
             ),
             (
-                "slack_webhook_1",
+                "slack_webhook_services_1",
                 synth(&[
                     "https://hooks.slack.com/",
                     "services/T00001111/B00002222/",
@@ -973,10 +1246,28 @@ mod tests {
                 "credential_slack_webhook",
             ),
             (
-                "slack_webhook_2",
+                "slack_webhook_services_2",
                 synth(&[
                     "https://hooks.slack.com/",
                     "services/T123456789/B987654321/",
+                    "a1B2c3D4e5F6g7H8i9J0k1L2",
+                ]),
+                "credential_slack_webhook",
+            ),
+            (
+                "slack_webhook_workflows_1",
+                synth(&[
+                    "https://hooks.slack.com/",
+                    "workflows/T00001111/A00002222/1234567890123456/",
+                    "9fK2mP8qR4vX7wZ1nB5cL3jH",
+                ]),
+                "credential_slack_webhook",
+            ),
+            (
+                "slack_webhook_workflows_2",
+                synth(&[
+                    "https://hooks.slack.com/",
+                    "workflows/T123456789/A987654321/9876543210987654/",
                     "a1B2c3D4e5F6g7H8i9J0k1L2",
                 ]),
                 "credential_slack_webhook",
@@ -1012,7 +1303,7 @@ mod tests {
                 synth(&["whsec_", "c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"]),
                 "credential_stripe_key",
             ),
-            // 7. GitLab, npm, PyPI, HuggingFace, Discord, Telegram
+            // 7. GitLab, npm, PyPI, HuggingFace, Discord ([MNO] + 23-char), Telegram (5..=16 digits)
             (
                 "gitlab_pat_1",
                 synth(&["gl ", "glpat-", "9fK2mP8qR4vX7wZ1nB5cL3jH"]),
@@ -1065,7 +1356,7 @@ mod tests {
                 "credential_huggingface_token",
             ),
             (
-                "discord_bot_1",
+                "discord_bot_m_24",
                 synth(&[
                     "bot ",
                     "MTExMTExMTExMTExMTExMTEx",
@@ -1077,7 +1368,7 @@ mod tests {
                 "credential_discord_token",
             ),
             (
-                "discord_bot_2",
+                "discord_bot_n_24",
                 synth(&[
                     "NDIwMDAwMDAwMDAwMDAwMDAw",
                     ".",
@@ -1088,7 +1379,23 @@ mod tests {
                 "credential_discord_token",
             ),
             (
-                "telegram_bot_1",
+                "discord_bot_o_23_single_case_sig",
+                synth(&[
+                    "ODAwMDAwMDAwMDAwMDAwMDA",
+                    ".",
+                    "Ab12Cd",
+                    ".",
+                    "abcdefghijklmnopqrstuvwxyzabcde",
+                ]),
+                "credential_discord_token",
+            ),
+            (
+                "telegram_bot_5_digits",
+                synth(&["tg ", "12345", ":", "abcdefghijabcdefghijabcdefghijabcde"]),
+                "credential_telegram_token",
+            ),
+            (
+                "telegram_bot_9_digits",
                 synth(&[
                     "tg ",
                     "123456789",
@@ -1098,8 +1405,12 @@ mod tests {
                 "credential_telegram_token",
             ),
             (
-                "telegram_bot_2",
-                synth(&["9876543210", ":", "BBGa1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6"]),
+                "telegram_bot_16_digits",
+                synth(&[
+                    "1234567890123456",
+                    ":",
+                    "BBGa1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6",
+                ]),
                 "credential_telegram_token",
             ),
             // 8. PEM Private Key Blocks
@@ -1154,7 +1465,7 @@ mod tests {
                 synth(&["config ", "passwd=\"", "MyAuthVal77", "\""]),
                 "credential_connection_password",
             ),
-            // 10. JWT (explicitly included)
+            // 10. JWT (explicitly included, no artificial signature floor)
             (
                 "jwt_hs256_1",
                 synth(&[
@@ -1178,6 +1489,11 @@ mod tests {
                 ]),
                 "credential_jwt",
             ),
+            (
+                "jwt_short_sig_3",
+                synth(&["eyJhbGciOiJIUzI1NiJ9", ".", "eyJzdWIiOiIxIn0", ".", "sig1"]),
+                "credential_jwt",
+            ),
             // 11. Generic prefixed high-entropy shapes (`xxx_...` and `xxx-...`)
             (
                 "generic_underscore_1",
@@ -1199,6 +1515,12 @@ mod tests {
                 synth(&["api ", "acme-", "Ab9Cd2Ef5Gh8Jk1Mn4Pq7Rs0Tu3V"]),
                 "credential_generic_prefixed_token",
             ),
+            // 12. Body-path percent-decoding parity (B2)
+            (
+                "body_percent_encoded_github_token",
+                synth(&["leaked %67hp_", "9fK2mP8qR4vX7wZ1nB5cL3jH6dG0tY8uW2aE"]),
+                "credential_github_token",
+            ),
         ];
 
         for (label, text, expected_cat) in &positive_cases {
@@ -1219,7 +1541,6 @@ mod tests {
                 "{label}: expected category {expected_cat:?} in {:?}",
                 d.scan_categories
             );
-            // Hard invariant: category names never contain raw secret values.
             for cat in &d.scan_categories {
                 assert!(
                     cat.starts_with("credential_") || cat.starts_with("infra_"),
@@ -1230,11 +1551,55 @@ mod tests {
     }
 
     #[test]
+    fn secret_patterns_malformed_json_unicode_escape_fallback_still_escalates() {
+        let overrides = TierOverrides::seeded_defaults();
+        let comment_path = "/repos/openabdev/openab-sentinel/issues/515/comments";
+        // Truncated/malformed JSON containing a `\u0067hp_...` escape must still escalate to Red.
+        let malformed = synth(&[
+            r#"{"body":"leaked \u0067hp_"#,
+            "9fK2mP8qR4vX7wZ1nB5cL3jH6dG0tY8uW2aE",
+        ]);
+        let d =
+            classify_tier_decision(&overrides, "POST", comment_path, Some(malformed.as_bytes()));
+        assert_eq!(d.pattern_tier, RiskLevel::Red);
+        assert!(d
+            .scan_categories
+            .iter()
+            .any(|c| c == "credential_github_token"));
+    }
+
+    #[test]
     fn secret_patterns_negative_corpus_zero_false_positives() {
         let overrides = TierOverrides::seeded_defaults();
         let comment_path = "/repos/openabdev/openab-sentinel/issues/515/comments";
 
         let negative_cases: Vec<(&str, String)> = vec![
+            // B5 representative mixed-case strings (ALL 4 pinned as negative controls!)
+            (
+                "b5_api_placeholder_mixed_case",
+                "config api-YourSecretKeyHere1234567890".into(),
+            ),
+            (
+                "b5_feat_branch_date_slug",
+                "branch feat-MyDashboardWidget-20261229-v2".into(),
+            ),
+            (
+                "b5_report_slug_with_sha",
+                "artifact report-OpenABSentinel-Round1-379c28c9".into(),
+            ),
+            (
+                "b5_app_camelcase_handler_date",
+                "symbol app_MyServiceV2AuthHandler20261229".into(),
+            ),
+            // Prefixed UUIDs (verifying `is_uuid_shape` checks tail after `_`/`-`)
+            (
+                "prefixed_uuid_underscore",
+                "req_550e8400-e29b-41d4-a716-446655440000".into(),
+            ),
+            (
+                "prefixed_uuid_hyphen",
+                "trace-f47ac10b-58cc-4372-a567-0e02b2c3d479".into(),
+            ),
             // Stripe publishable keys (explicit negative control)
             (
                 "stripe_pk_live_1",
@@ -1295,14 +1660,14 @@ mod tests {
                 "kebab_case_k8s_names_2",
                 "rolled out prod-api-gateway-deployment-v2 and auth-proxy-service-account".into(),
             ),
-            // Non-JWT 3-part dotted strings & truncated eyJ (2+ samples)
+            // Non-JWT 3-part dotted strings & unsigned/2-part eyJ
             (
                 "non_jwt_three_part_1",
                 "version 1.2.3 and module alpha.beta.gamma".into(),
             ),
             (
-                "non_jwt_truncated_eyj_2",
-                "prefix eyJshort.eyJshort.sig is not a valid JWT".into(),
+                "non_jwt_unsigned_or_two_part_2",
+                "unsigned eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0. and two-part eyJhbGci.eyJzdWIi".into(),
             ),
             // Semver, dates, Git short/full SHAs (2+ samples)
             (
@@ -1344,5 +1709,37 @@ mod tests {
                 d.scan_categories
             );
         }
+    }
+
+    #[test]
+    fn secret_patterns_accepted_residuals_split_and_multilayer_encoding() {
+        // Documented B2 accepted residuals for deterministic Layer 3 scanning:
+        // 1. Secret split across distinct JSON fields.
+        // 2. Opaque base64-encoded secret without raw prefix.
+        // 3. 3+ nested layers of percent-encoding (decoder caps at 2 passes).
+        let overrides = TierOverrides::seeded_defaults();
+        let comment_path = "/repos/openabdev/openab-sentinel/issues/515/comments";
+
+        let split_body = serde_json::json!({
+            "prefix": "sk_live_",
+            "suffix": "9fK2mP8qR4vX7wZ1nB5cL3jH6dG0"
+        })
+        .to_string()
+        .into_bytes();
+        let d_split = classify_tier_decision(&overrides, "POST", comment_path, Some(&split_body));
+        assert_eq!(d_split.pattern_tier, RiskLevel::None);
+
+        let b64_wrapped =
+            comment_json("opaque blob Z2hwXzlmSzJtUDhxUjR2WDd3WjFuQjVjTDNqSDZkRzB0WTh1VzJhRQ==");
+        let d_b64 = classify_tier_decision(&overrides, "POST", comment_path, Some(&b64_wrapped));
+        assert_eq!(d_b64.pattern_tier, RiskLevel::None);
+
+        let triple_encoded = comment_json(&synth(&[
+            "triple %252567hp_",
+            "9fK2mP8qR4vX7wZ1nB5cL3jH6dG0tY8uW2aE",
+        ]));
+        let d_triple =
+            classify_tier_decision(&overrides, "POST", comment_path, Some(&triple_encoded));
+        assert_eq!(d_triple.pattern_tier, RiskLevel::None);
     }
 }

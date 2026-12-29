@@ -670,12 +670,17 @@ pub fn scan_payload_patterns(
     if let Some(bytes) = body {
         if !bytes.is_empty() {
             let raw_text = String::from_utf8_lossy(bytes);
-            scan_text_patterns(&raw_text, &mut push_cat);
+            scan_url_component(&raw_text, false, &mut push_cat);
             if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(bytes) {
                 let mut decoded = Vec::new();
                 collect_json_strings(&json_val, &mut decoded);
                 for s in &decoded {
-                    scan_text_patterns(s, &mut push_cat);
+                    scan_url_component(s, false, &mut push_cat);
+                }
+            } else if raw_text.contains(r#"\u"#) {
+                let unescaped = crate::secret_patterns::decode_ascii_unicode_escapes(&raw_text);
+                if unescaped != raw_text {
+                    scan_url_component(&unescaped, false, &mut push_cat);
                 }
             }
         }
