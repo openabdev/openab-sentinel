@@ -2517,11 +2517,26 @@ final class AppState: ObservableObject {
     /// and silent APNs wake-up. Uses full `status=pending` snapshot reconcile matching
     /// Android PR #190 (ghost pruning, E13 non-resurrection, post-snapshot live WS
     /// preservation, and daemon cursor reset with WS reconnect).
+    private struct PendingEventsRefreshOutcome {
+        let fetchResult: UIBackgroundFetchResult
+        let snapshotApplied: Bool
+    }
+
     @discardableResult
     func refreshPendingEvents(scheduleWakeupNotifications: Bool = false) async -> UIBackgroundFetchResult {
-        guard !isDemoMode else { return .noData }
+        await refreshPendingEventsDetailed(scheduleWakeupNotifications: scheduleWakeupNotifications).fetchResult
+    }
+
+    private func refreshPendingEventsDetailed(
+        scheduleWakeupNotifications: Bool = false
+    ) async -> PendingEventsRefreshOutcome {
+        guard !isDemoMode else {
+            return PendingEventsRefreshOutcome(fetchResult: .noData, snapshotApplied: false)
+        }
         let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedEndpoint.isEmpty else { return .noData }
+        guard !trimmedEndpoint.isEmpty else {
+            return PendingEventsRefreshOutcome(fetchResult: .noData, snapshotApplied: false)
+        }
 
         let capturedGeneration = profileGeneration
         if liveFeedState.activeEndpoint != trimmedEndpoint || liveFeedState.activeEpoch != capturedGeneration {
@@ -2547,7 +2562,9 @@ final class AppState: ObservableObject {
                 bearerToken: bearerToken,
                 locale: appLanguage.rawValue
             )
-            guard profileGeneration == capturedGeneration else { return .noData }
+            guard !Task.isCancelled, profileGeneration == capturedGeneration else {
+                return PendingEventsRefreshOutcome(fetchResult: .noData, snapshotApplied: false)
+            }
             let previousIds = Set(events.map(\.id))
             let now = nowProvider()
             let applyResult = liveFeedState.applyRestSnapshot(
@@ -2585,7 +2602,9 @@ final class AppState: ObservableObject {
                     self.eventSocket?.resetCursorAndReconnect(resetCursor)
                 }
             )
-            guard case .applied(let appliedSyncEpoch, _) = applyResult else { return .noData }
+            guard case .applied(let appliedSyncEpoch, _) = applyResult else {
+                return PendingEventsRefreshOutcome(fetchResult: .noData, snapshotApplied: false)
+            }
             if appliedSyncEpoch != nil {
                 // B11-F3 single contract: an authoritative sync-header REST snapshot commits the
                 // same snapshot state as WS `Snapshot`, so clear the active socket's forced
@@ -2607,15 +2626,20 @@ final class AppState: ObservableObject {
             triggerNewCardHapticsIfNeeded(for: newlyArrived)
             let fetchedIds = Set(events.map(\.id))
             let hasNewData = fetchedIds != previousIds
-            return hasNewData ? .newData : .noData
+            return PendingEventsRefreshOutcome(
+                fetchResult: hasNewData ? .newData : .noData,
+                snapshotApplied: true
+            )
         } catch let pairingError as PairingError {
-            guard profileGeneration == capturedGeneration else { return .failed }
+            guard profileGeneration == capturedGeneration else {
+                return PendingEventsRefreshOutcome(fetchResult: .failed, snapshotApplied: false)
+            }
             if case .httpError(let statusCode, _, _) = pairingError, statusCode == 401 {
                 handleFeedSessionExpired()
             }
-            return .failed
+            return PendingEventsRefreshOutcome(fetchResult: .failed, snapshotApplied: false)
         } catch {
-            return .failed
+            return PendingEventsRefreshOutcome(fetchResult: .failed, snapshotApplied: false)
         }
     }
 
@@ -2705,7 +2729,7 @@ final class AppState: ObservableObject {
         pendingOpenEventId = id
         pendingOpenEventTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let result = await self.refreshPendingEvents()
+            let outcome = await self.refreshPendingEventsDetailed()
             guard !Task.isCancelled else { return }
             let matchesPendingIntent = (self.pendingOpenEventId == id)
             if matchesPendingIntent {
@@ -2718,11 +2742,11 @@ final class AppState: ObservableObject {
                   self.endpoint.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedEndpoint else {
                 return
             }
-            self.resolvePendingOpenEvent(id: id, refreshResult: result)
+            self.resolvePendingOpenEvent(id: id, refreshOutcome: outcome)
         }
     }
 
-    private func resolvePendingOpenEvent(id: String, refreshResult: UIBackgroundFetchResult) {
+    private func resolvePendingOpenEvent(id: String, refreshOutcome: PendingEventsRefreshOutcome) {
         if let retained = retainedExpiredCards.first(where: { $0.event.id == id }) {
             selectedEventForDetail = retained.event
             return
@@ -2741,9 +2765,14 @@ final class AppState: ObservableObject {
             return
         }
         selectedEventForDetail = nil
-        if refreshResult != .failed {
-            // Authoritative snapshot confirmed the event is no longer pending and not known expired.
+        if refreshOutcome.snapshotApplied {
+            // Authoritative snapshot was applied and confirmed the event is no longer pending
+            // and not known expired (#543).
             setStatusBanner(L10n.t("detail_removed_remotely_banner", appLanguage), isError: false)
+        } else {
+            // Refresh failed or snapshot was ignored (e.g. stale/headerless while synced):
+            // do not falsely claim expiry or remote removal, and clear any lingering expired toast.
+            dismissStaleExpiredBannerIfNeeded()
         }
     }
 
