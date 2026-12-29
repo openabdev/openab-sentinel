@@ -9391,6 +9391,71 @@ decision = "hold"
         wait_title(&mut rx, &id4, crate::card_display::UNAVAILABLE_TITLE_LABEL).await;
         let _ = f.app.hold.deny(&id4, "test");
 
+        // Assert exact per-tier upstream HTTP request counts (#498 R3 item #15):
+        {
+            let recs = recorded.lock().unwrap();
+            let discovery_gets = recs
+                .iter()
+                .filter(|(m, u, _, _)| m == "GET" && u.ends_with("/installation"))
+                .count();
+            let mint_posts = recs
+                .iter()
+                .filter(|(m, u, _, _)| {
+                    m == "POST" && u == "/app/installations/777498/access_tokens"
+                })
+                .count();
+            let app_rest_gets = recs
+                .iter()
+                .filter(|(m, u, hdrs, _)| {
+                    m == "GET"
+                        && u == "/repos/app498-ttmuse/yilai/pulls/12"
+                        && hdrs.iter().any(|(k, v)| {
+                            k == "authorization" && v == "Bearer ghs_app_enrich_498_token"
+                        })
+                })
+                .count();
+            let pat_rest_gets = recs
+                .iter()
+                .filter(|(m, u, hdrs, _)| {
+                    m == "GET"
+                        && u.starts_with("/repos/app498-")
+                        && u.contains("/issues/")
+                        && hdrs.iter().any(|(k, v)| {
+                            k == "authorization" && v == "Bearer ghp_transition_pat_498"
+                        })
+                })
+                .count();
+            let keyless_rest_gets = recs
+                .iter()
+                .filter(|(m, u, hdrs, _)| {
+                    m == "GET"
+                        && u.starts_with("/repos/app498-")
+                        && u.contains("/issues/")
+                        && !hdrs.iter().any(|(k, _)| k == "authorization")
+                })
+                .count();
+            assert_eq!(
+                discovery_gets, 4,
+                "4 distinct repos must each trigger 1 discovery GET"
+            );
+            assert_eq!(
+                mint_posts, 2,
+                "1 merge enrich mint + 1 approve-time SHA revalidation mint"
+            );
+            assert_eq!(
+                app_rest_gets, 2,
+                "1 App PR enrich GET + 1 App SHA revalidation GET"
+            );
+            assert_eq!(
+                pat_rest_gets, 3,
+                "PAT fallback attempted on pat-org (200), pub-org (404), none-org (404)"
+            );
+            assert_eq!(
+                keyless_rest_gets, 2,
+                "Keyless fallback attempted on pub-org (200) and none-org (404)"
+            );
+        }
+
         // Assert exact per-source metrics (zero double-counting!)
         let snap = f.app.enrichment_metrics.snapshot();
         assert_eq!(snap.app_success_total, 1);
@@ -9967,7 +10032,21 @@ decision = "hold"
             }));
         }
         sf_entered.notified().await;
-        tokio::task::yield_now().await;
+        // Deterministically wait until all 5 sibling tasks have subscribed to the inflight broadcast.
+        loop {
+            let subs: usize = f
+                .app
+                .enrichment_hold_inflight
+                .lock()
+                .unwrap()
+                .values()
+                .map(|tx| tx.receiver_count())
+                .sum();
+            if subs >= 5 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
         sf_release.notify_one();
         for h in handles {
             let c = h.await.unwrap();

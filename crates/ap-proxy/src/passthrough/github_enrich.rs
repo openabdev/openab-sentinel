@@ -37,7 +37,8 @@ const WAITER_TIMEOUT_BUFFER: Duration = Duration::from_millis(500);
 const MULTI_TIER_WAITER_TIMEOUT: Duration = Duration::from_millis(4500);
 const MAX_CHECK_RUN_PAGES: usize = 10;
 
-/// Maximum number of concurrent background enrichment lookups (shared across dry-run and hold).
+/// Maximum number of concurrent hold-path enrichment lookups (dry-run uses a dedicated
+/// `dry_run_enrichment_slots` semaphore so dry-run bursts cannot starve real holds).
 pub(crate) const MAX_CONCURRENT_ENRICHMENTS: usize = 4;
 
 /// Short-TTL cache window for successful/partial authenticated hold-path enrichment lookups (`#481`).
@@ -667,7 +668,9 @@ fn enrichment_target_key(
         ));
     }
     if let Some(pr_num) = card.pr_number {
-        let kind = if (has_app || pat_auth.is_some()) && card.action_class == "github.pull_request.merge" {
+        let kind = if (has_app || pat_auth.is_some())
+            && card.action_class == "github.pull_request.merge"
+        {
             "pr_ci"
         } else {
             "pr"
@@ -2540,7 +2543,10 @@ mod tests {
         assert_eq!(card.enrichment_status, "not_applicable");
         assert!(!card_wants_enrich(&card));
         let auth = http::HeaderValue::from_static("Bearer test-enrich-tok");
-        assert_eq!(enrichment_target_key(&route, &card, false, Some(&auth)), None);
+        assert_eq!(
+            enrichment_target_key(&route, &card, false, Some(&auth)),
+            None
+        );
     }
 
     #[test]

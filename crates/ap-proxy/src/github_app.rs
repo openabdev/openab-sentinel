@@ -48,6 +48,10 @@ const MAX_MINT_RESPONSE_BYTES: usize = 64 * 1024;
 const INSTALLATION_CACHE_HIT_TTL: Duration = Duration::from_secs(300);
 /// Negative-cache TTL when a repo has no GitHub App installation (`404`, `#498`).
 const INSTALLATION_CACHE_MISS_TTL: Duration = Duration::from_secs(60);
+/// Total end-to-end deadline for the enrichment mint path (installation discovery and token mint)
+/// so a slow discovery/mint can never hold an enrichment semaphore permit for tens of seconds
+/// (`#498` R3). Vend and proxy paths keep full `mint_timeout_secs`.
+const ENRICH_MINT_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Purpose of a minted installation token.
 ///
@@ -554,6 +558,8 @@ pub fn derive_proxy_permissions(
 struct InFlight {
     done: Notify,
     result: Mutex<Option<Result<MintedToken, AppTokenError>>>,
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
 }
 
 impl InFlight {
@@ -561,6 +567,8 @@ impl InFlight {
         Self {
             done: Notify::new(),
             result: Mutex::new(None),
+            #[cfg(test)]
+            waiters: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -574,6 +582,8 @@ impl InFlight {
     }
 
     async fn wait(&self) -> Result<MintedToken, AppTokenError> {
+        #[cfg(test)]
+        let mut counted = false;
         loop {
             let notified = self.done.notified();
             {
@@ -581,6 +591,12 @@ impl InFlight {
                 if let Some(res) = guard.as_ref() {
                     return res.clone();
                 }
+            }
+            #[cfg(test)]
+            if !counted {
+                counted = true;
+                self.waiters
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             notified.await;
         }
@@ -647,6 +663,8 @@ pub fn normalized_origin(url: &str) -> Option<String> {
 struct InstallationInFlight {
     notify: Notify,
     result: Mutex<Option<Result<u64, AppTokenError>>>,
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
 }
 
 impl InstallationInFlight {
@@ -654,6 +672,8 @@ impl InstallationInFlight {
         Self {
             notify: Notify::new(),
             result: Mutex::new(None),
+            #[cfg(test)]
+            waiters: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -667,6 +687,8 @@ impl InstallationInFlight {
     }
 
     async fn wait(&self) -> Result<u64, AppTokenError> {
+        #[cfg(test)]
+        let mut counted = false;
         loop {
             let notified = self.notify.notified();
             if let Some(res) = self
@@ -676,6 +698,12 @@ impl InstallationInFlight {
                 .clone()
             {
                 return res;
+            }
+            #[cfg(test)]
+            if !counted {
+                counted = true;
+                self.waiters
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             notified.await;
         }
@@ -871,7 +899,7 @@ impl AppTokenProvider {
             scope: canonical_scope_key(perms),
         };
         let installation_id = self.installation_id_for_org(org);
-        self.get_or_mint_with_installation(key, installation_id, repo, perms)
+        self.get_or_mint_with_installation(key, installation_id, repo, perms, None)
             .await
     }
 
@@ -890,7 +918,7 @@ impl AppTokenProvider {
             scope: canonical_scope_key(&perms),
         };
         let installation_id = self.installation_id_for_org(org);
-        self.get_or_mint_with_installation(key, installation_id, repo, &perms)
+        self.get_or_mint_with_installation(key, installation_id, repo, &perms, None)
             .await
     }
 
@@ -963,6 +991,25 @@ impl AppTokenProvider {
         org: &str,
         repo: &str,
     ) -> Result<u64, AppTokenError> {
+        let budget = Duration::from_secs(self.cfg.mint_timeout_secs).min(ENRICH_MINT_DEADLINE);
+        let deadline = tokio::time::Instant::now() + budget;
+        match tokio::time::timeout_at(
+            deadline,
+            self.resolve_installation_for_enrich_inner(org, repo, Some(deadline)),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err(AppTokenError::MintTimeout),
+        }
+    }
+
+    async fn resolve_installation_for_enrich_inner(
+        &self,
+        org: &str,
+        repo: &str,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<u64, AppTokenError> {
         validate_repo_segment(org).map_err(|e| AppTokenError::MintResponse(e.to_string()))?;
         validate_repo_segment(repo).map_err(|e| AppTokenError::MintResponse(e.to_string()))?;
         for (k, &v) in &self.cfg.installations {
@@ -1010,7 +1057,7 @@ impl AppTokenProvider {
                     finished: false,
                 };
                 let res = self
-                    .discover_installation_upstream(org, repo, &repo_key)
+                    .discover_installation_upstream(org, repo, &repo_key, deadline)
                     .await;
                 let now_done = std::time::Instant::now();
                 match &res {
@@ -1025,18 +1072,36 @@ impl AppTokenProvider {
         }
     }
 
+    fn effective_timeout(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Duration, AppTokenError> {
+        let configured = Duration::from_secs(self.cfg.mint_timeout_secs);
+        match deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return Err(AppTokenError::MintTimeout);
+                }
+                Ok(rem.min(configured))
+            }
+            None => Ok(configured),
+        }
+    }
+
     async fn discover_installation_upstream(
         &self,
         org: &str,
         repo: &str,
         repo_key: &str,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<u64, AppTokenError> {
         let now_secs = unix_now_secs();
         let jwt = self.sign_jwt(now_secs)?;
         let auth_header = jwt.to_bearer_header()?;
         let base = self.cfg.api_base_url.trim_end_matches('/');
         let url = format!("{base}/repos/{org}/{repo}/installation");
-        let timeout = Duration::from_secs(self.cfg.mint_timeout_secs);
+        let timeout = self.effective_timeout(deadline)?;
         let req = self
             .client
             .get(url)
@@ -1055,7 +1120,8 @@ impl AppTokenProvider {
         if !status.is_success() {
             return Err(AppTokenError::MintStatus(status.as_u16()));
         }
-        let (owned_resp, _) = read_mint_response_frames(resp, timeout).await?;
+        let body_timeout = self.effective_timeout(deadline)?;
+        let (owned_resp, _) = read_mint_response_frames(resp, body_timeout).await?;
         #[derive(Deserialize)]
         struct InstallResp {
             id: u64,
@@ -1088,7 +1154,6 @@ impl AppTokenProvider {
     ) -> Result<MintOutcome, AppTokenError> {
         validate_repo_segment(org).map_err(|e| AppTokenError::MintResponse(e.to_string()))?;
         validate_repo_segment(repo).map_err(|e| AppTokenError::MintResponse(e.to_string()))?;
-        let installation_id = self.resolve_installation_for_enrich(org, repo).await?;
         let mut perms = BTreeMap::new();
         if is_issue {
             perms.insert("issues", "read");
@@ -1104,8 +1169,31 @@ impl AppTokenProvider {
             org_repo: format!("{org}/{repo}").to_ascii_lowercase(),
             scope: canonical_scope_key(&perms),
         };
-        self.get_or_mint_with_installation(key, installation_id, repo, &perms)
-            .await
+        // Check token cache BEFORE calling installation discovery (`#498` R3 Blocker 2):
+        // a valid cached token (55m lifetime) must never pay an extra discovery round-trip
+        // or fail when the 5m installation cache expires and discovery is transiently down.
+        if let Some(hit) = self.lookup_fresh(&key, unix_now_secs()) {
+            return Ok(MintOutcome {
+                minted: hit,
+                from_cache: true,
+            });
+        }
+        // Enforce a short overall deadline (<= 2s) across discovery + mint so a slow upstream
+        // cannot hold one of the 4 enrichment permits for tens of seconds (`#498` R3 Blocker 1).
+        let budget = Duration::from_secs(self.cfg.mint_timeout_secs).min(ENRICH_MINT_DEADLINE);
+        let deadline = tokio::time::Instant::now() + budget;
+        match tokio::time::timeout_at(deadline, async {
+            let installation_id = self
+                .resolve_installation_for_enrich_inner(org, repo, Some(deadline))
+                .await?;
+            self.get_or_mint_with_installation(key, installation_id, repo, &perms, Some(deadline))
+                .await
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err(AppTokenError::MintTimeout),
+        }
     }
 
     async fn get_or_mint_with_installation(
@@ -1114,6 +1202,7 @@ impl AppTokenProvider {
         installation_id: u64,
         repo: &str,
         perms: &BTreeMap<&'static str, &'static str>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<MintOutcome, AppTokenError> {
         let now = unix_now_secs();
         if let Some(hit) = self.lookup_fresh(&key, now) {
@@ -1159,7 +1248,7 @@ impl AppTokenProvider {
                 };
                 let now = unix_now_secs();
                 let res = self
-                    .mint_upstream_with_installation(installation_id, repo, perms, now)
+                    .mint_upstream_with_installation(installation_id, repo, perms, now, deadline)
                     .await;
                 if let Ok(ref minted) = res {
                     self.store_cache(key, minted.clone(), now);
@@ -1206,6 +1295,7 @@ impl AppTokenProvider {
         expected_repo: &str,
         requested_perms: &BTreeMap<&'static str, &'static str>,
         now: u64,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<MintedToken, AppTokenError> {
         let jwt = self.sign_jwt(now)?;
         let auth_header = jwt.to_bearer_header()?;
@@ -1218,7 +1308,7 @@ impl AppTokenProvider {
         let body_bytes = serde_json::to_vec(&body)
             .map_err(|e| AppTokenError::MintResponse(format!("serialize request: {e}")))?;
 
-        let timeout = Duration::from_secs(self.cfg.mint_timeout_secs);
+        let timeout = self.effective_timeout(deadline)?;
         let req = self
             .client
             .post(url)
@@ -1243,7 +1333,8 @@ impl AppTokenProvider {
         // Consume the HTTP response frame by frame via `resp.chunk()` into an RAII `ZeroizeBytes`
         // accumulator with best-effort in-place `try_into_mut()` frame zeroization, using the
         // dedicated mint client (Route B, `#476#issuecomment-8169951515`).
-        let (owned_resp, _frame_count) = read_mint_response_frames(resp, timeout).await?;
+        let body_timeout = self.effective_timeout(deadline)?;
+        let (owned_resp, _frame_count) = read_mint_response_frames(resp, body_timeout).await?;
 
         #[derive(Deserialize)]
         struct MintRepo {
@@ -1811,13 +1902,22 @@ mod tests {
     async fn cache_isolates_proxy_scopes_and_vend_and_singleflights_concurrent_misses() {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = Arc::clone(&hits);
+        let first_entered = Arc::new(tokio::sync::Notify::new());
+        let first_release = Arc::new(tokio::sync::Notify::new());
+        let fe = Arc::clone(&first_entered);
+        let fr = Arc::clone(&first_release);
         let app = Router::new().route(
             "/app/installations/198724496/access_tokens",
             post(move |Json(body): Json<serde_json::Value>| {
                 let hits = Arc::clone(&hits_clone);
+                let fe = Arc::clone(&fe);
+                let fr = Arc::clone(&fr);
                 async move {
-                    tokio::time::sleep(Duration::from_millis(40)).await;
                     let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        fe.notify_one();
+                        fr.notified().await;
+                    }
                     let mut perms = body
                         .get("permissions")
                         .cloned()
@@ -1862,16 +1962,41 @@ mod tests {
             derive_proxy_permissions("POST", "/repos/openabdev/openab-sentinel/issues", None)
                 .unwrap();
 
-        let (r1, r2, r3, r4) = tokio::join!(
-            provider.mint_for_proxy("openabdev", "openab-sentinel", &issues_read),
-            provider.mint_for_proxy("openabdev", "openab-sentinel", &issues_read),
-            provider.mint_for_proxy("openabdev", "openab-sentinel", &issues_read),
-            provider.mint_for_proxy("openabdev", "openab-sentinel", &issues_read),
-        );
-        let t1 = r1.unwrap().minted.token.as_str().to_string();
-        assert_eq!(t1, r2.unwrap().minted.token.as_str());
-        assert_eq!(t1, r3.unwrap().minted.token.as_str());
-        assert_eq!(t1, r4.unwrap().minted.token.as_str());
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let p = Arc::clone(&provider);
+            let perms = issues_read.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                p.mint_for_proxy("openabdev", "openab-sentinel", &perms)
+                    .await
+            }));
+        }
+        first_entered.notified().await;
+        loop {
+            let w = provider
+                .flights
+                .lock()
+                .unwrap()
+                .values()
+                .map(|f| f.waiters.load(Ordering::SeqCst))
+                .sum::<usize>();
+            if w >= 3 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        first_release.notify_one();
+        let mut results = Vec::new();
+        for h in handles {
+            results.push(h.await.unwrap().unwrap().minted.token.as_str().to_string());
+        }
+        let t1 = results[0].clone();
+        for t in &results[1..] {
+            assert_eq!(t, &t1);
+        }
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         let w1 = provider
@@ -2018,13 +2143,20 @@ mod tests {
     async fn singleflight_coalesces_upstream_500_errors() {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = Arc::clone(&hits);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let en = Arc::clone(&entered);
+        let rel = Arc::clone(&release);
         let app = Router::new().route(
             "/app/installations/198724496/access_tokens",
             post(move || {
                 let hits = Arc::clone(&hits_clone);
+                let en = Arc::clone(&en);
+                let rel = Arc::clone(&rel);
                 async move {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
                     hits.fetch_add(1, Ordering::SeqCst);
+                    en.notify_one();
+                    rel.notified().await;
                     StatusCode::INTERNAL_SERVER_ERROR
                 }
             }),
@@ -2048,14 +2180,38 @@ mod tests {
             derive_proxy_permissions("GET", "/repos/openabdev/openab-sentinel/issues", None)
                 .unwrap();
 
-        let (r1, r2, r3, r4) = tokio::join!(
-            provider.mint_for_proxy("openabdev", "openab-sentinel", &perms),
-            provider.mint_for_proxy("openabdev", "openab-sentinel", &perms),
-            provider.mint_for_proxy("openabdev", "openab-sentinel", &perms),
-            provider.mint_for_proxy("openabdev", "openab-sentinel", &perms),
-        );
-        for res in [r1, r2, r3, r4] {
-            assert_eq!(res.unwrap_err(), AppTokenError::MintStatus(500));
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let p = Arc::clone(&provider);
+            let perms = perms.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                p.mint_for_proxy("openabdev", "openab-sentinel", &perms)
+                    .await
+            }));
+        }
+        entered.notified().await;
+        loop {
+            let w = provider
+                .flights
+                .lock()
+                .unwrap()
+                .values()
+                .map(|f| f.waiters.load(Ordering::SeqCst))
+                .sum::<usize>();
+            if w >= 3 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        release.notify_one();
+        for h in handles {
+            assert_eq!(
+                h.await.unwrap().unwrap_err(),
+                AppTokenError::MintStatus(500)
+            );
         }
         assert_eq!(
             hits.load(Ordering::SeqCst),
@@ -2383,8 +2539,20 @@ mod tests {
             }));
         }
         sf_entered.notified().await;
-        // Let all 7 waiters subscribe before releasing the single upstream discovery call.
-        tokio::task::yield_now().await;
+        // Deterministically wait until all 7 sibling tasks have subscribed as waiters.
+        loop {
+            let w = provider
+                .installation_flights
+                .lock()
+                .unwrap()
+                .values()
+                .map(|f| f.waiters.load(Ordering::SeqCst))
+                .sum::<usize>();
+            if w >= 7 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
         sf_release.notify_one();
         for h in handles {
             assert_eq!(h.await.unwrap().unwrap(), 777002);
@@ -2720,5 +2888,155 @@ mod tests {
         assert_eq!(second.minted.token.as_str(), "ghs_enrich_v2");
         assert!(!second.from_cache);
         assert_eq!(mint_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn mint_for_enrich_enforces_short_total_deadline_even_with_long_mint_timeout_498() {
+        let app = Router::new()
+            .route(
+                "/repos/slow-disc/repo/installation",
+                axum::routing::get(|| async {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    axum::Json(serde_json::json!({ "id": 12345 }))
+                }),
+            )
+            .route(
+                "/repos/slow-mint/repo/installation",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({ "id": 54321 })) }),
+            )
+            .route(
+                "/app/installations/54321/access_tokens",
+                post(|| async {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    StatusCode::OK
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let pem = test_helpers::generate_test_rsa_pem();
+        let mut cfg = test_cfg(format!("http://{addr}"));
+        // Simulate a long configured mint_timeout_secs (30s) used for vend/proxy.
+        cfg.mint_timeout_secs = 30;
+        let provider = AppTokenProvider::from_pem_bytes(cfg, &pem, reqwest::Client::new()).unwrap();
+
+        // 1. Slow discovery must time out within ENRICH_MINT_DEADLINE (~2s), NOT 30s.
+        let t0 = std::time::Instant::now();
+        let err1 = provider
+            .mint_for_enrich("slow-disc", "repo", true, false)
+            .await
+            .unwrap_err();
+        let d1 = t0.elapsed();
+        assert_eq!(err1, AppTokenError::MintTimeout);
+        assert!(
+            d1 < Duration::from_secs(4),
+            "slow discovery on enrich path must time out near 2s, took {d1:?}"
+        );
+
+        // 2. Fast discovery + slow mint must also time out within ENRICH_MINT_DEADLINE (~2s).
+        let t1 = std::time::Instant::now();
+        let err2 = provider
+            .mint_for_enrich("slow-mint", "repo", true, false)
+            .await
+            .unwrap_err();
+        let d2 = t1.elapsed();
+        assert_eq!(err2, AppTokenError::MintTimeout);
+        assert!(
+            d2 < Duration::from_secs(4),
+            "slow mint on enrich path must time out near 2s, took {d2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mint_for_enrich_hits_token_cache_before_installation_discovery_498() {
+        let install_hits = Arc::new(AtomicUsize::new(0));
+        let mint_hits = Arc::new(AtomicUsize::new(0));
+        let fail_discovery = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ih = Arc::clone(&install_hits);
+        let mh = Arc::clone(&mint_hits);
+        let fd = Arc::clone(&fail_discovery);
+
+        let app = Router::new()
+            .route(
+                "/repos/cache-first/repo/installation",
+                axum::routing::get(move || {
+                    let ih = Arc::clone(&ih);
+                    let fd = Arc::clone(&fd);
+                    async move {
+                        ih.fetch_add(1, Ordering::SeqCst);
+                        if fd.load(Ordering::SeqCst) {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                axum::Json(serde_json::json!({ "message": "boom" })),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            axum::Json(serde_json::json!({ "id": 654321 })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/app/installations/654321/access_tokens",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let mh = Arc::clone(&mh);
+                    async move {
+                        mh.fetch_add(1, Ordering::SeqCst);
+                        let exp = format_rfc3339_utc(unix_now_secs() + 3600);
+                        Json(serde_json::json!({
+                            "token": "ghs_cached_token_first_498",
+                            "expires_at": exp,
+                            "repository_selection": "selected",
+                            "repositories": [{ "name": "repo" }],
+                            "permissions": body["permissions"]
+                        }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let pem = test_helpers::generate_test_rsa_pem();
+        let provider = AppTokenProvider::from_pem_bytes(
+            test_cfg(format!("http://{addr}")),
+            &pem,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        // 1. Cold call discovers installation + mints token.
+        let out1 = provider
+            .mint_for_enrich("cache-first", "repo", true, false)
+            .await
+            .unwrap();
+        assert!(!out1.from_cache);
+        assert_eq!(out1.minted.token.as_str(), "ghs_cached_token_first_498");
+        assert_eq!(install_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(mint_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Simulate 5-min installation cache expiry AND discovery returning 500 while the
+        //    55-min minted token is still fresh -> must hit token cache with ZERO discovery calls!
+        provider.installation_cache.lock().unwrap().clear();
+        fail_discovery.store(true, Ordering::SeqCst);
+
+        let out2 = provider
+            .mint_for_enrich("cache-first", "repo", true, false)
+            .await
+            .unwrap();
+        assert!(out2.from_cache);
+        assert_eq!(out2.minted.token.as_str(), "ghs_cached_token_first_498");
+        assert_eq!(
+            install_hits.load(Ordering::SeqCst),
+            1,
+            "fresh cached enrich token must NEVER trigger installation discovery"
+        );
+        assert_eq!(mint_hits.load(Ordering::SeqCst), 1);
     }
 }
