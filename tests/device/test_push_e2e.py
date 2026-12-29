@@ -1511,6 +1511,159 @@ class Round2ReviewRegressionTests(unittest.TestCase):
         self.assertNotEqual(tag_1, tag_2)
         self.assertEqual(len(tag_1), len(pe.DEFAULT_ANDROID_TAG_PREFIX) + 48 + 1 + 8)
 
+    def test_495_hyphenated_and_colon_bundle_keys_scanned(self) -> None:
+        event_id = "ev-hyphen-495"
+        tag = pe.expected_android_notification_tag(event_id)
+
+        # Clean benign hyphenated & colon-namespaced keys must not trigger false positives
+        clean_dump = self._aosp_dump(
+            tag=tag,
+            private_extras=(
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            custom-note=String (generic)\n"
+                "            x-sentinel:meta=ok"
+            ),
+        )
+        clean_recs = pe.parse_android_notifications(clean_dump, pe.DEFAULT_ANDROID_PKG)
+        self.assertEqual(len(clean_recs), 1)
+        self.assertIsNone(pe.check_notification_privacy(clean_recs[0], event_id))
+
+        # 1. Leaks inside extras={...} with hyphenated/colon Bundle keys
+        block_cases = [
+            (
+                "typed_hyphenated_key",
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            custom-note=String (Approve ev-hyphen-495)",
+            ),
+            (
+                "typed_colon_hyphenated_key",
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            sentinel:custom-note=String (https://example.invalid/pr/495)",
+            ),
+            (
+                "untyped_hyphenated_key",
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            x-custom-note=Merge acme/private-repo",
+            ),
+        ]
+        for label, priv_extras in block_cases:
+            with self.subTest(case=label):
+                dump = self._aosp_dump(tag=tag, private_extras=priv_extras)
+                recs = pe.parse_android_notifications(dump, pe.DEFAULT_ANDROID_PKG)
+                self.assertEqual(len(recs), 1)
+                leak = pe.check_notification_privacy(recs[0], event_id)
+                self.assertIsNotNone(leak, f"expected privacy violation for {label}")
+
+        # 2. Compact dumps without extras={...} (proves typed-line and android.* fallbacks handle hyphens)
+        compact_cases = [
+            (
+                "compact_typed_hyphenated_key",
+                "  custom-note=String (Merge acme/private-repo)\n",
+            ),
+            (
+                "compact_untyped_android_hyphenated_key",
+                "  android.custom-lines=[Line 1, secret=topsecret495]\n",
+            ),
+        ]
+        for label, extra_line in compact_cases:
+            with self.subTest(case=label):
+                compact_dump = (
+                    f"NotificationRecord(0x495 pkg=com.ttmuse.sentinel id=22401 tag={tag} "
+                    f"key=0|com.ttmuse.sentinel|22401|{tag}|1000)\n"
+                    f"  effectiveNotificationChannel=NotificationChannel{{mId='sentinel_approval_requests', mImportance=4}}\n"
+                    f"  android.title=String (Sentinel)\n"
+                    f"  android.text=String (New approval request)\n"
+                    f"{extra_line}"
+                )
+                recs = pe.parse_android_notifications(compact_dump, pe.DEFAULT_ANDROID_PKG)
+                self.assertEqual(len(recs), 1)
+                leak = pe.check_notification_privacy(recs[0], event_id)
+                self.assertIsNotNone(leak, f"expected privacy violation for {label}")
+
+    def test_495_brace_aware_extras_block_parser_catches_block_only_leaks(self) -> None:
+        event_id = "ev-block-495"
+        tag = pe.expected_android_notification_tag(event_id)
+
+        # Each leaking line is an untyped, non-android.* key=value so NEITHER
+        # _ANY_EXTRA_TYPED_RE nor _ANDROID_EXTRA_LINE_RE can match it; ONLY the
+        # brace-aware extras={...} block parser can surface the leak.
+        cases = [
+            (
+                "untyped_custom_key_in_extras_block",
+                "            custom.payload=[Line 1, Approve ev-block-495]",
+                (
+                    "            android.title=String (Sentinel)\n"
+                    "            android.text=String (New approval request)\n"
+                    "            custom.payload=[Line 1, Approve ev-block-495]"
+                ),
+                None,
+            ),
+            (
+                "untyped_custom_key_after_nested_braces",
+                "            custom-after-nested=https://example.invalid/pr/495",
+                (
+                    "            android.title=String (Sentinel)\n"
+                    "            android.text=String (New approval request)\n"
+                    "            android.appInfo=ApplicationInfo{1234567 com.ttmuse.sentinel}\n"
+                    "            custom.nested={\n"
+                    "              inner=ok\n"
+                    "            }\n"
+                    "            custom-after-nested=https://example.invalid/pr/495"
+                ),
+                None,
+            ),
+            (
+                "untyped_custom_key_in_public_version_after_nested_braces",
+                "                public-custom-note=Merge acme/private-repo",
+                None,
+                (
+                    "                android.title=String (Sentinel)\n"
+                    "                android.text=String (New approval request)\n"
+                    "                custom.nested={\n"
+                    "                  inner=ok\n"
+                    "                }\n"
+                    "                public-custom-note=Merge acme/private-repo"
+                ),
+            ),
+        ]
+
+        for label, leak_line, priv_extras, pub_extras in cases:
+            with self.subTest(case=label):
+                # Prove fallbacks cannot catch this line on their own
+                self.assertIsNone(
+                    pe._ANY_EXTRA_TYPED_RE.search(leak_line),
+                    f"{label} should not match _ANY_EXTRA_TYPED_RE",
+                )
+                self.assertIsNone(
+                    pe._ANDROID_EXTRA_LINE_RE.search(leak_line),
+                    f"{label} should not match _ANDROID_EXTRA_LINE_RE",
+                )
+
+                kwargs: dict[str, str] = {"tag": tag}
+                if priv_extras is not None:
+                    kwargs["private_extras"] = priv_extras
+                if pub_extras is not None:
+                    kwargs["public_extras"] = pub_extras
+                dump = self._aosp_dump(**kwargs)
+
+                recs = pe.parse_android_notifications(dump, pe.DEFAULT_ANDROID_PKG)
+                self.assertEqual(len(recs), 1)
+                leak = pe.check_notification_privacy(recs[0], event_id)
+                self.assertIsNotNone(leak, f"expected block parser to catch {label}")
+
+        # Boundary check: untyped non-android.* line AFTER extras={...} closes is NOT collected
+        boundary_dump = (
+            self._aosp_dump(tag=tag)
+            + "      outside-record-meta=not_an_extra_value\n"
+        )
+        block_keys = [k for k, _ in pe._extract_extras_block_entries(boundary_dump)]
+        self.assertNotIn("outside-record-meta", block_keys)
+
+
 class CLITests(unittest.TestCase):
     def test_cli_self_test_and_dry_run(self) -> None:
         script = os.path.join(HERE, "push_e2e.py")
