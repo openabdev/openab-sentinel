@@ -531,8 +531,8 @@ final class SentinelBridgeTests: XCTestCase {
         await state.signDecision(request: SignDecisionRequest(eventId: "evt_missing", decision: .approve))
         XCTAssertEqual(mockSigning.authenticateCallCount, 0, "Absent event ID must be discarded inertly without invoking Face ID (#220)")
         XCTAssertTrue(state.decisionHistory.isEmpty)
-        XCTAssertEqual(state.statusBanner, GateEvent.expiredMessage)
-        XCTAssertTrue(state.statusBannerIsError)
+        XCTAssertEqual(state.statusBanner, L10n.t("detail_removed_remotely_banner", state.appLanguage))
+        XCTAssertFalse(state.statusBannerIsError)
     }
 
     @MainActor
@@ -557,8 +557,8 @@ final class SentinelBridgeTests: XCTestCase {
 
         state.openEvent(id: "evt_unknown_xyz")
         XCTAssertNil(state.selectedEventForDetail, "openEvent must not synthesize an actionable placeholder for missing/retired event IDs")
-        XCTAssertEqual(state.statusBanner, GateEvent.expiredMessage)
-        XCTAssertTrue(state.statusBannerIsError)
+        XCTAssertEqual(state.statusBanner, L10n.t("detail_removed_remotely_banner", state.appLanguage))
+        XCTAssertFalse(state.statusBannerIsError)
 
         await state.signDecision(request: SignDecisionRequest(eventId: "evt_unknown_xyz", decision: .approve))
         XCTAssertEqual(mockSigning.authenticateCallCount, 0, "Absent event must be discarded inertly without invoking Face ID (#220)")
@@ -583,7 +583,8 @@ final class SentinelBridgeTests: XCTestCase {
         let historyBefore = failClosedState.decisionHistory.count
         await failClosedState.signDecision(request: SignDecisionRequest(eventId: "evt_unknown_xyz", decision: .approve))
         XCTAssertEqual(failClosedState.decisionHistory.count, historyBefore, "Absent/retired event must NOT record a decision")
-        XCTAssertTrue(failClosedState.statusBannerIsError, "Fail-closed error must set statusBannerIsError = true")
+        XCTAssertEqual(failClosedState.statusBanner, L10n.t("detail_removed_remotely_banner", failClosedState.appLanguage))
+        XCTAssertFalse(failClosedState.statusBannerIsError)
     }
 
     // MARK: - Reject / Deny Never Requires Face ID (#137 / #136)
@@ -656,8 +657,8 @@ final class SentinelBridgeTests: XCTestCase {
         await state.signDecision(request: SignDecisionRequest(eventId: "evt_unknown_reject_xyz", decision: .deny))
         XCTAssertEqual(mockSigning.authenticateCallCount, 0, "Deny of absent/retired event must NOT invoke Face ID")
         XCTAssertTrue(state.decisionHistory.isEmpty, "Deny of absent/retired event must be inert local discard only (#220)")
-        XCTAssertEqual(state.statusBanner, GateEvent.expiredMessage)
-        XCTAssertTrue(state.statusBannerIsError)
+        XCTAssertEqual(state.statusBanner, L10n.t("detail_removed_remotely_banner", state.appLanguage))
+        XCTAssertFalse(state.statusBannerIsError)
     }
 
     @MainActor
