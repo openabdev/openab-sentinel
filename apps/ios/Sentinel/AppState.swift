@@ -231,6 +231,7 @@ final class AppState: ObservableObject {
             guard !isSwitchingProfile else { return }
             activePreferences.set(endpoint, forKey: DefaultsKeys.endpoint)
             if oldValue != endpoint {
+                clearPendingOpenEvent()
                 disconnectEventFeed()
                 if !isDemoMode, isAuthenticated {
                     connectEventFeedIfNeeded()
@@ -2705,15 +2706,18 @@ final class AppState: ObservableObject {
         pendingOpenEventTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let result = await self.refreshPendingEvents()
-            guard !Task.isCancelled,
+            guard !Task.isCancelled else { return }
+            let matchesPendingIntent = (self.pendingOpenEventId == id)
+            if matchesPendingIntent {
+                self.pendingOpenEventId = nil
+                self.pendingOpenEventTask = nil
+            }
+            guard matchesPendingIntent,
                   self.profileGeneration == capturedGeneration,
                   !self.isDemoMode,
-                  self.endpoint.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedEndpoint,
-                  self.pendingOpenEventId == id else {
+                  self.endpoint.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedEndpoint else {
                 return
             }
-            self.pendingOpenEventId = nil
-            self.pendingOpenEventTask = nil
             self.resolvePendingOpenEvent(id: id, refreshResult: result)
         }
     }
