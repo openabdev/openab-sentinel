@@ -231,6 +231,7 @@ final class AppState: ObservableObject {
             guard !isSwitchingProfile else { return }
             activePreferences.set(endpoint, forKey: DefaultsKeys.endpoint)
             if oldValue != endpoint {
+                clearPendingOpenEvent()
                 disconnectEventFeed()
                 if !isDemoMode, isAuthenticated {
                     connectEventFeedIfNeeded()
@@ -449,6 +450,8 @@ final class AppState: ObservableObject {
     private var profileGeneration: UInt64 = 0
     private var simulatedCounter = 1
     private var bannerDismissTask: Task<Void, Never>?
+    private(set) var pendingOpenEventId: String?
+    private var pendingOpenEventTask: Task<Void, Never>?
     private var demoGeneratorTask: Task<Void, Never>?
     private let demoEventGenerator = DemoEventGenerator()
     private var expiryTickerTask: Task<Void, Never>?
@@ -1008,6 +1011,7 @@ final class AppState: ObservableObject {
             return
         }
         profileGeneration &+= 1
+        clearPendingOpenEvent()
         inFlightDecisionEventTokens.removeAll()
         disconnectEventFeed()
         newCardTracker.reset()
@@ -1085,6 +1089,7 @@ final class AppState: ObservableObject {
     func exitDemoMode() {
         guard isDemoMode else { return }
         profileGeneration &+= 1
+        clearPendingOpenEvent()
         inFlightDecisionEventTokens.removeAll()
         bannerDismissTask?.cancel()
         bannerDismissTask = nil
@@ -1458,6 +1463,7 @@ final class AppState: ObservableObject {
 
     private func clearPairingRecord() {
         profileGeneration &+= 1
+        clearPendingOpenEvent()
         inFlightDecisionEventTokens.removeAll()
         disconnectEventFeed()
         clearPasskeyState()
@@ -1741,8 +1747,11 @@ final class AppState: ObservableObject {
             discardExpiredEvent(eventId: request.eventId)
             return
         }
-        guard let initialEvent = events.first(where: { $0.id == request.eventId }),
-              !initialEvent.isExpired(at: nowProvider()) else {
+        guard let initialEvent = events.first(where: { $0.id == request.eventId }) else {
+            discardRemotelyClosedEvent(eventId: request.eventId, showBanner: true)
+            return
+        }
+        if initialEvent.isExpired(at: nowProvider()) {
             discardExpiredEvent(eventId: request.eventId)
             return
         }
@@ -1788,8 +1797,11 @@ final class AppState: ObservableObject {
             discardExpiredEvent(eventId: request.eventId)
             return
         }
-        guard let latestEvent = events.first(where: { $0.id == request.eventId }),
-              !latestEvent.isExpired(at: nowProvider()) else {
+        guard let latestEvent = events.first(where: { $0.id == request.eventId }) else {
+            discardRemotelyClosedEvent(eventId: request.eventId, showBanner: true)
+            return
+        }
+        if latestEvent.isExpired(at: nowProvider()) {
             discardExpiredEvent(eventId: request.eventId)
             return
         }
@@ -1876,7 +1888,7 @@ final class AppState: ObservableObject {
     /// Locally discards a card whose decision returned `409 already_resolved` (#411) or
     /// `404 event_not_found` (#414) so it disappears immediately without a blocking error
     /// banner and won't resurface from stale frames.
-    private func discardRemotelyClosedEvent(eventId: String) {
+    private func discardRemotelyClosedEvent(eventId: String, showBanner: Bool = false) {
         liveFeedState.removeEvent(eventId: eventId)
         events.removeAll { $0.id == eventId }
         if selectedEventForDetail?.id == eventId {
@@ -1884,7 +1896,9 @@ final class AppState: ObservableObject {
         }
         cardRenderRevision &+= 1
         ensureExpiryTicker()
-        if statusBannerIsError {
+        if showBanner {
+            setStatusBanner(L10n.t("detail_removed_remotely_banner", appLanguage), isError: false)
+        } else if statusBannerIsError {
             dismissStatusBanner()
         }
     }
@@ -2503,11 +2517,26 @@ final class AppState: ObservableObject {
     /// and silent APNs wake-up. Uses full `status=pending` snapshot reconcile matching
     /// Android PR #190 (ghost pruning, E13 non-resurrection, post-snapshot live WS
     /// preservation, and daemon cursor reset with WS reconnect).
+    private struct PendingEventsRefreshOutcome {
+        let fetchResult: UIBackgroundFetchResult
+        let snapshotApplied: Bool
+    }
+
     @discardableResult
     func refreshPendingEvents(scheduleWakeupNotifications: Bool = false) async -> UIBackgroundFetchResult {
-        guard !isDemoMode else { return .noData }
+        await refreshPendingEventsDetailed(scheduleWakeupNotifications: scheduleWakeupNotifications).fetchResult
+    }
+
+    private func refreshPendingEventsDetailed(
+        scheduleWakeupNotifications: Bool = false
+    ) async -> PendingEventsRefreshOutcome {
+        guard !isDemoMode else {
+            return PendingEventsRefreshOutcome(fetchResult: .noData, snapshotApplied: false)
+        }
         let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedEndpoint.isEmpty else { return .noData }
+        guard !trimmedEndpoint.isEmpty else {
+            return PendingEventsRefreshOutcome(fetchResult: .noData, snapshotApplied: false)
+        }
 
         let capturedGeneration = profileGeneration
         if liveFeedState.activeEndpoint != trimmedEndpoint || liveFeedState.activeEpoch != capturedGeneration {
@@ -2533,7 +2562,9 @@ final class AppState: ObservableObject {
                 bearerToken: bearerToken,
                 locale: appLanguage.rawValue
             )
-            guard profileGeneration == capturedGeneration else { return .noData }
+            guard !Task.isCancelled, profileGeneration == capturedGeneration else {
+                return PendingEventsRefreshOutcome(fetchResult: .noData, snapshotApplied: false)
+            }
             let previousIds = Set(events.map(\.id))
             let now = nowProvider()
             let applyResult = liveFeedState.applyRestSnapshot(
@@ -2571,7 +2602,9 @@ final class AppState: ObservableObject {
                     self.eventSocket?.resetCursorAndReconnect(resetCursor)
                 }
             )
-            guard case .applied(let appliedSyncEpoch, _) = applyResult else { return .noData }
+            guard case .applied(let appliedSyncEpoch, _) = applyResult else {
+                return PendingEventsRefreshOutcome(fetchResult: .noData, snapshotApplied: false)
+            }
             if appliedSyncEpoch != nil {
                 // B11-F3 single contract: an authoritative sync-header REST snapshot commits the
                 // same snapshot state as WS `Snapshot`, so clear the active socket's forced
@@ -2593,15 +2626,20 @@ final class AppState: ObservableObject {
             triggerNewCardHapticsIfNeeded(for: newlyArrived)
             let fetchedIds = Set(events.map(\.id))
             let hasNewData = fetchedIds != previousIds
-            return hasNewData ? .newData : .noData
+            return PendingEventsRefreshOutcome(
+                fetchResult: hasNewData ? .newData : .noData,
+                snapshotApplied: true
+            )
         } catch let pairingError as PairingError {
-            guard profileGeneration == capturedGeneration else { return .failed }
+            guard profileGeneration == capturedGeneration else {
+                return PendingEventsRefreshOutcome(fetchResult: .failed, snapshotApplied: false)
+            }
             if case .httpError(let statusCode, _, _) = pairingError, statusCode == 401 {
                 handleFeedSessionExpired()
             }
-            return .failed
+            return PendingEventsRefreshOutcome(fetchResult: .failed, snapshotApplied: false)
         } catch {
-            return .failed
+            return PendingEventsRefreshOutcome(fetchResult: .failed, snapshotApplied: false)
         }
     }
 
@@ -2638,7 +2676,24 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func clearPendingOpenEvent() {
+        pendingOpenEventTask?.cancel()
+        pendingOpenEventTask = nil
+        pendingOpenEventId = nil
+    }
+
+    private func dismissStaleExpiredBannerIfNeeded() {
+        guard statusBannerIsError, let banner = statusBanner else { return }
+        if banner == L10n.t("detail_expired_banner", appLanguage)
+            || banner == L10n.t("detail_expired_banner", .zhHant)
+            || banner == L10n.t("detail_expired_banner", .en) {
+            dismissStatusBanner()
+        }
+    }
+
     func openEvent(id: String) {
+        clearPendingOpenEvent()
+
         if let retained = retainedExpiredCards.first(where: { $0.event.id == id }) {
             // Read-only detail sheet: existing expired banner shows and controls are disabled (#304).
             selectedEventForDetail = retained.event
@@ -2653,13 +2708,72 @@ final class AppState: ObservableObject {
                 discardExpiredEvent(eventId: id, showBanner: true)
                 return
             }
+            dismissStaleExpiredBannerIfNeeded()
             selectedEventForDetail = found
             return
         }
+
         // Never synthesize an actionable placeholder card for missing or retired event IDs (#220).
-        // Matches Android MainActivity.onOpenEvent: do not present an actionable sheet.
         selectedEventForDetail = nil
-        setStatusBanner(L10n.t("detail_expired_banner", appLanguage), isError: true)
+
+        // When live mode has an endpoint configured, the card may simply not be synced yet (e.g.
+        // push notification tapped while waking up disconnected, #543). Trigger a snapshot refresh
+        // before deciding whether the event is still pending, expired, or handled elsewhere.
+        let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isDemoMode, !trimmedEndpoint.isEmpty else {
+            setStatusBanner(L10n.t("detail_removed_remotely_banner", appLanguage), isError: false)
+            return
+        }
+
+        let capturedGeneration = profileGeneration
+        pendingOpenEventId = id
+        pendingOpenEventTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await self.refreshPendingEventsDetailed()
+            guard !Task.isCancelled else { return }
+            let matchesPendingIntent = (self.pendingOpenEventId == id)
+            if matchesPendingIntent {
+                self.pendingOpenEventId = nil
+                self.pendingOpenEventTask = nil
+            }
+            guard matchesPendingIntent,
+                  self.profileGeneration == capturedGeneration,
+                  !self.isDemoMode,
+                  self.endpoint.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedEndpoint else {
+                return
+            }
+            self.resolvePendingOpenEvent(id: id, refreshOutcome: outcome)
+        }
+    }
+
+    private func resolvePendingOpenEvent(id: String, refreshOutcome: PendingEventsRefreshOutcome) {
+        if let retained = retainedExpiredCards.first(where: { $0.event.id == id }) {
+            selectedEventForDetail = retained.event
+            return
+        }
+        if isEventKnownExpired(id: id) {
+            discardExpiredEvent(eventId: id, showBanner: true)
+            return
+        }
+        if let found = events.first(where: { $0.id == id }) {
+            if found.isExpired(at: nowProvider()) {
+                discardExpiredEvent(eventId: id, showBanner: true)
+                return
+            }
+            dismissStaleExpiredBannerIfNeeded()
+            selectedEventForDetail = found
+            return
+        }
+        selectedEventForDetail = nil
+        if refreshOutcome.snapshotApplied {
+            // Authoritative snapshot was applied and confirmed the event is no longer pending
+            // and not known expired (#543).
+            setStatusBanner(L10n.t("detail_removed_remotely_banner", appLanguage), isError: false)
+        } else {
+            // Refresh failed or snapshot was ignored (e.g. stale/headerless while synced):
+            // do not falsely claim expiry or remote removal, and clear any lingering expired toast.
+            dismissStaleExpiredBannerIfNeeded()
+        }
     }
 
     func clearHistory() {

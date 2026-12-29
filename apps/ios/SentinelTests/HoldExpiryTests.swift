@@ -213,8 +213,9 @@ final class HoldExpiryTests: XCTestCase {
 
         appState.openEvent(id: "evt-never-seen")
         XCTAssertNil(appState.selectedEventForDetail)
-        XCTAssertEqual(appState.statusBanner, GateEvent.expiredMessage)
-        XCTAssertTrue(appState.statusBannerIsError)
+        XCTAssertEqual(appState.statusBanner, L10n.t("detail_removed_remotely_banner", appState.appLanguage))
+        XCTAssertFalse(appState.statusBannerIsError)
+        XCTAssertFalse(appState.isEventKnownExpired(id: "evt-never-seen"))
     }
 
     func testSnapshotOmittedEventIsInertForApproveAndDeny() async throws {
@@ -253,8 +254,9 @@ final class HoldExpiryTests: XCTestCase {
         XCTAssertTrue(appState.decisionHistory.isEmpty, "Snapshot-omitted event must never record history")
         let queued = try appState.decisionQueue.load()
         XCTAssertTrue(queued.isEmpty, "Snapshot-omitted event must never enqueue a signed decision")
-        XCTAssertEqual(appState.statusBanner, GateEvent.expiredMessage)
-        XCTAssertTrue(appState.statusBannerIsError)
+        XCTAssertEqual(appState.statusBanner, L10n.t("detail_removed_remotely_banner", appState.appLanguage))
+        XCTAssertFalse(appState.statusBannerIsError)
+        XCTAssertFalse(appState.isEventKnownExpired(id: "evt-omitted"))
     }
 
     func testSnapshotOmittedEventWithStaleDetailCopyIsInertForApproveAndDeny() async throws {
@@ -293,8 +295,10 @@ final class HoldExpiryTests: XCTestCase {
         XCTAssertTrue(appState.decisionHistory.isEmpty, "Stale detail copy must never record history")
         let queued = try appState.decisionQueue.load()
         XCTAssertTrue(queued.isEmpty, "Stale detail copy must never enqueue a signed decision")
-        XCTAssertEqual(appState.statusBanner, GateEvent.expiredMessage)
-        XCTAssertTrue(appState.statusBannerIsError)
+        XCTAssertNil(appState.selectedEventForDetail)
+        XCTAssertEqual(appState.statusBanner, L10n.t("detail_removed_remotely_banner", appState.appLanguage))
+        XCTAssertFalse(appState.statusBannerIsError)
+        XCTAssertFalse(appState.isEventKnownExpired(id: "evt-omitted-detail"))
     }
 
     func testExpiredCardTransitionsToRetainedGreyCardWithOriginalSummary() {
@@ -1075,13 +1079,504 @@ final class HoldExpiryTests: XCTestCase {
             XCTAssertNil(ev.autopilotRemainingSeconds(at: now))
         }
     }
+
+    // MARK: - Push-Open Sync & False Expired Banner Regression Tests (#543)
+
+    private func waitUntil(
+        timeoutNanoseconds: UInt64 = 2_000_000_000,
+        condition: @MainActor () -> Bool
+    ) async {
+        let step: UInt64 = 10_000_000
+        var elapsed: UInt64 = 0
+        while !condition() && elapsed < timeoutNanoseconds {
+            try? await Task.sleep(nanoseconds: step)
+            elapsed += step
+        }
+    }
+
+    func testPushOpenWhileUnsyncedRefreshesAndOpensValidCardWithoutExpiredBanner() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let endpoint = "https://gate.example.com"
+        let suiteName = "sentinel.holdexpiry.pushopen.sync.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(endpoint, forKey: "sentinel.endpoint")
+
+        let fresh = makeEvent(id: "evt-push-fresh", expiry: now.addingTimeInterval(600), cursor: 1, risk: .orange)
+        let stub = HoldExpiryStubGateClient(
+            nextSnapshot: EventsSnapshot(
+                events: [fresh],
+                latestCursor: 1,
+                instanceId: "boot-1"
+            )
+        )
+        let appState = AppState(
+            signingService: MockSigningService(),
+            passkeySessionStore: HoldExpiryInMemorySessionStore(),
+            gateClient: stub,
+            decisionQueue: OfflineDecisionQueue(
+                fileURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("hold-expiry-push-sync-\(UUID().uuidString).json")
+            ),
+            userDefaults: defaults
+        )
+        appState.nowProvider = { now }
+        appState.events = []
+
+        // Seed a stale expired error banner to verify the async resolve path clears it once the valid card opens.
+        appState.setStatusBanner(L10n.t("detail_expired_banner", appState.appLanguage), isError: true)
+        XCTAssertEqual(appState.statusBanner, L10n.t("detail_expired_banner", appState.appLanguage))
+        XCTAssertTrue(appState.statusBannerIsError)
+
+        // Simulate tapping push notification before local state has synced.
+        appState.openEvent(id: "evt-push-fresh")
+
+        await waitUntil {
+            appState.selectedEventForDetail?.id == "evt-push-fresh" && appState.pendingOpenEventId == nil
+        }
+
+        XCTAssertEqual(stub.fetchSnapshotCallCount, 1)
+        XCTAssertEqual(appState.selectedEventForDetail?.id, "evt-push-fresh")
+        XCTAssertNil(appState.statusBanner)
+        XCTAssertFalse(appState.statusBannerIsError)
+    }
+
+    func testPushOpenWhileUnsyncedWhenRefreshFailsDoesNotShowExpiredBanner() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let endpoint = "https://gate.example.com"
+        let suiteName = "sentinel.holdexpiry.pushopen.fail.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(endpoint, forKey: "sentinel.endpoint")
+
+        let stub = HoldExpiryStubGateClient(nextError: URLError(.notConnectedToInternet))
+        let appState = AppState(
+            signingService: MockSigningService(),
+            passkeySessionStore: HoldExpiryInMemorySessionStore(),
+            gateClient: stub,
+            decisionQueue: OfflineDecisionQueue(
+                fileURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("hold-expiry-push-fail-\(UUID().uuidString).json")
+            ),
+            userDefaults: defaults
+        )
+        appState.nowProvider = { now }
+        appState.events = []
+
+        // Pre-seed a stale expired banner to verify refresh failure clears it rather than leaving it pinned.
+        appState.setStatusBanner(L10n.t("detail_expired_banner", appState.appLanguage), isError: true)
+        XCTAssertEqual(appState.statusBanner, L10n.t("detail_expired_banner", appState.appLanguage))
+        XCTAssertTrue(appState.statusBannerIsError)
+
+        appState.openEvent(id: "evt-push-offline")
+        await waitUntil {
+            stub.fetchSnapshotCallCount >= 1 && appState.pendingOpenEventId == nil
+        }
+
+        XCTAssertNil(appState.selectedEventForDetail)
+        XCTAssertNil(appState.statusBanner)
+        XCTAssertFalse(appState.statusBannerIsError)
+        XCTAssertFalse(appState.isEventKnownExpired(id: "evt-push-offline"))
+    }
+
+    func testPushOpenRemotelyResolvedEventAfterRefreshShowsNeutralRemovedBanner() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let endpoint = "https://gate.example.com"
+        let suiteName = "sentinel.holdexpiry.pushopen.remote.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(endpoint, forKey: "sentinel.endpoint")
+
+        // Authoritative snapshot succeeds with empty pending list (event resolved elsewhere).
+        let stub = HoldExpiryStubGateClient(
+            nextSnapshot: EventsSnapshot(
+                events: [],
+                latestCursor: 5,
+                instanceId: "boot-1"
+            )
+        )
+        let appState = AppState(
+            signingService: MockSigningService(),
+            passkeySessionStore: HoldExpiryInMemorySessionStore(),
+            gateClient: stub,
+            decisionQueue: OfflineDecisionQueue(
+                fileURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("hold-expiry-push-remote-\(UUID().uuidString).json")
+            ),
+            userDefaults: defaults
+        )
+        appState.nowProvider = { now }
+        appState.events = []
+
+        appState.openEvent(id: "evt-handled-elsewhere")
+        await waitUntil {
+            stub.fetchSnapshotCallCount >= 1 && appState.pendingOpenEventId == nil
+        }
+
+        XCTAssertNil(appState.selectedEventForDetail)
+        XCTAssertEqual(appState.statusBanner, L10n.t("detail_removed_remotely_banner", appState.appLanguage))
+        XCTAssertFalse(appState.statusBannerIsError)
+        XCTAssertFalse(appState.isEventKnownExpired(id: "evt-handled-elsewhere"))
+    }
+
+    func testPushOpenTrulyExpiredEventStillShowsExpiredBanner() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let appState = makeTestAppState(now: now)
+
+        let expired = makeEvent(id: "evt-truly-expired", expiry: now.addingTimeInterval(-30), risk: .orange)
+        appState.events = [expired]
+
+        appState.openEvent(id: "evt-truly-expired")
+        XCTAssertEqual(appState.statusBanner, L10n.t("detail_expired_banner", appState.appLanguage))
+        XCTAssertTrue(appState.statusBannerIsError)
+        XCTAssertTrue(appState.isEventKnownExpired(id: "evt-truly-expired"))
+    }
+
+    func testOpeningValidCardClearsStaleExpiredErrorBanner() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let appState = makeTestAppState(now: now)
+        let valid = makeEvent(id: "evt-valid-clear", expiry: now.addingTimeInterval(600), risk: .orange)
+        appState.events = [valid]
+
+        // Seed a lingering expired error banner.
+        appState.setStatusBanner(L10n.t("detail_expired_banner", appState.appLanguage), isError: true)
+        XCTAssertEqual(appState.statusBanner, L10n.t("detail_expired_banner", appState.appLanguage))
+        XCTAssertTrue(appState.statusBannerIsError)
+
+        // Opening a valid non-expired card must clear the stale expired toast.
+        appState.openEvent(id: "evt-valid-clear")
+        XCTAssertEqual(appState.selectedEventForDetail?.id, "evt-valid-clear")
+        XCTAssertNil(appState.statusBanner)
+        XCTAssertFalse(appState.statusBannerIsError)
+    }
+
+    func testSignDecisionPostAwaitRemovedEventShowsNeutralBannerWithoutExpiredTombstone() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let endpoint = "https://gate.example.com"
+        let valid = makeEvent(id: "evt-removed-mid-sign", expiry: now.addingTimeInterval(600), risk: .orange)
+
+        var onSignStarted: (@MainActor () -> Void)?
+        let signer = HookedSigningService {
+            await MainActor.run {
+                onSignStarted?()
+            }
+        }
+        let appState = makeTestAppState(now: now, signer: signer)
+        appState.endpoint = endpoint
+        appState.events = [valid]
+        appState.selectedEventForDetail = valid
+
+        onSignStarted = {
+            // Simulate event resolved remotely while signing was in flight.
+            appState.events.removeAll { $0.id == "evt-removed-mid-sign" }
+        }
+
+        await appState.signDecision(request: SignDecisionRequest(eventId: "evt-removed-mid-sign", decision: .approve))
+
+        XCTAssertNil(appState.selectedEventForDetail)
+        XCTAssertTrue(appState.decisionHistory.isEmpty)
+        XCTAssertEqual(appState.statusBanner, L10n.t("detail_removed_remotely_banner", appState.appLanguage))
+        XCTAssertFalse(appState.statusBannerIsError)
+        XCTAssertFalse(appState.isEventKnownExpired(id: "evt-removed-mid-sign"))
+    }
+
+    func testPendingOpenCancelledWhenEndpointChangesDuringInFlightRefresh() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let endpoint = "https://gate.example.com"
+        let suiteName = "sentinel.holdexpiry.pushopen.epchange.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(endpoint, forKey: "sentinel.endpoint")
+
+        let fresh = makeEvent(id: "evt-inflight-ep", expiry: now.addingTimeInterval(600), cursor: 1, risk: .orange)
+        let stub = HoldExpiryStubGateClient(
+            nextSnapshot: EventsSnapshot(
+                events: [fresh],
+                latestCursor: 1,
+                instanceId: "boot-1"
+            )
+        )
+        var resumeFetch: CheckedContinuation<Void, Never>?
+        stub.onFetchSnapshot = {
+            await withCheckedContinuation { continuation in
+                resumeFetch = continuation
+            }
+        }
+
+        let appState = AppState(
+            signingService: MockSigningService(),
+            passkeySessionStore: HoldExpiryInMemorySessionStore(),
+            gateClient: stub,
+            decisionQueue: OfflineDecisionQueue(
+                fileURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("hold-expiry-epchange-\(UUID().uuidString).json")
+            ),
+            userDefaults: defaults
+        )
+        appState.nowProvider = { now }
+        appState.events = []
+
+        appState.openEvent(id: "evt-inflight-ep")
+        await waitUntil { stub.fetchSnapshotCallCount == 1 && resumeFetch != nil }
+
+        // Change endpoint while refreshPendingEvents() is still in flight.
+        appState.endpoint = "https://other-gate.example.com"
+        XCTAssertNil(appState.pendingOpenEventId)
+
+        // Complete the stale snapshot fetch and let any pending tasks drain.
+        resumeFetch?.resume()
+        resumeFetch = nil
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertNil(appState.selectedEventForDetail)
+        XCTAssertNil(appState.statusBanner)
+        XCTAssertFalse(appState.statusBannerIsError)
+        XCTAssertNil(appState.pendingOpenEventId)
+    }
+
+    func testPendingOpenCancelledWhenEnteringDemoModeDuringInFlightRefresh() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let endpoint = "https://gate.example.com"
+        let suiteName = "sentinel.holdexpiry.pushopen.demo.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let demoDefaults = try XCTUnwrap(UserDefaults(suiteName: "\(suiteName).demo"))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            demoDefaults.removePersistentDomain(forName: "\(suiteName).demo")
+        }
+        defaults.set(endpoint, forKey: "sentinel.endpoint")
+
+        let fresh = makeEvent(id: "evt-inflight-demo", expiry: now.addingTimeInterval(600), cursor: 1, risk: .orange)
+        let stub = HoldExpiryStubGateClient(
+            nextSnapshot: EventsSnapshot(
+                events: [fresh],
+                latestCursor: 1,
+                instanceId: "boot-1"
+            )
+        )
+        var resumeFetch: CheckedContinuation<Void, Never>?
+        stub.onFetchSnapshot = {
+            await withCheckedContinuation { continuation in
+                resumeFetch = continuation
+            }
+        }
+
+        let appState = AppState(
+            signingService: MockSigningService(),
+            passkeySessionStore: HoldExpiryInMemorySessionStore(),
+            gateClient: stub,
+            decisionQueue: OfflineDecisionQueue(
+                fileURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("hold-expiry-demo-cancel-\(UUID().uuidString).json")
+            ),
+            userDefaults: defaults,
+            demoSigningService: MockSigningService(),
+            demoDecisionQueue: OfflineDecisionQueue(
+                fileURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("hold-expiry-demo-cancel-q-\(UUID().uuidString).json")
+            ),
+            demoPreferences: demoDefaults
+        )
+        appState.nowProvider = { now }
+        appState.events = []
+
+        appState.openEvent(id: "evt-inflight-demo")
+        await waitUntil { stub.fetchSnapshotCallCount == 1 && resumeFetch != nil }
+
+        // Enter Demo Mode (bumps profileGeneration and switches mode) while refresh is in flight.
+        appState.enterDemoMode()
+        appState.dismissStatusBanner()
+        XCTAssertNil(appState.pendingOpenEventId)
+
+        // Complete the stale snapshot fetch and let any pending tasks drain.
+        resumeFetch?.resume()
+        resumeFetch = nil
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertNil(appState.selectedEventForDetail)
+        XCTAssertNil(appState.statusBanner)
+        XCTAssertFalse(appState.statusBannerIsError)
+        XCTAssertNil(appState.pendingOpenEventId)
+    }
+
+    func testPushOpenIgnoredSnapshotDoesNotShowRemovedOrExpiredBanner() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let endpoint = "https://gate.example.com"
+        let suiteName = "sentinel.holdexpiry.pushopen.ignored.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(endpoint, forKey: "sentinel.endpoint")
+
+        // First establish synced epoch/seq state via an authoritative sync-header snapshot.
+        let stub = HoldExpiryStubGateClient(
+            nextSnapshot: EventsSnapshot(
+                events: [],
+                latestCursor: 10,
+                instanceId: "boot-1",
+                syncEpoch: "epoch-1",
+                syncSeq: 10
+            )
+        )
+        let appState = AppState(
+            signingService: MockSigningService(),
+            passkeySessionStore: HoldExpiryInMemorySessionStore(),
+            gateClient: stub,
+            decisionQueue: OfflineDecisionQueue(
+                fileURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("hold-expiry-ignored-\(UUID().uuidString).json")
+            ),
+            userDefaults: defaults
+        )
+        appState.nowProvider = { now }
+        _ = await appState.refreshPendingEvents()
+        XCTAssertEqual(stub.fetchSnapshotCallCount, 1)
+
+        // Next snapshot is stale (older syncSeq on same epoch) -> LiveFeedState ignores it (snapshotApplied == false).
+        stub.nextSnapshot = EventsSnapshot(
+            events: [],
+            latestCursor: 5,
+            instanceId: "boot-1",
+            syncEpoch: "epoch-1",
+            syncSeq: 5
+        )
+        appState.setStatusBanner(L10n.t("detail_expired_banner", appState.appLanguage), isError: true)
+
+        appState.openEvent(id: "evt-ignored-snap")
+        await waitUntil {
+            stub.fetchSnapshotCallCount == 2 && appState.pendingOpenEventId == nil
+        }
+
+        XCTAssertNil(appState.selectedEventForDetail)
+        XCTAssertNil(appState.statusBanner)
+        XCTAssertFalse(appState.statusBannerIsError)
+        XCTAssertFalse(appState.isEventKnownExpired(id: "evt-ignored-snap"))
+    }
+
+    func testPushOpenUnsyncedRefreshReturnsAlreadyExpiredEventShowsExpiredBanner() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let endpoint = "https://gate.example.com"
+        let suiteName = "sentinel.holdexpiry.pushopen.expiredsnap.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(endpoint, forKey: "sentinel.endpoint")
+
+        let alreadyExpired = makeEvent(
+            id: "evt-unsynced-expired",
+            expiry: now.addingTimeInterval(-30),
+            cursor: 1,
+            risk: .orange
+        )
+        let stub = HoldExpiryStubGateClient(
+            nextSnapshot: EventsSnapshot(
+                events: [alreadyExpired],
+                latestCursor: 1,
+                instanceId: "boot-1"
+            )
+        )
+        let appState = AppState(
+            signingService: MockSigningService(),
+            passkeySessionStore: HoldExpiryInMemorySessionStore(),
+            gateClient: stub,
+            decisionQueue: OfflineDecisionQueue(
+                fileURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("hold-expiry-unsynced-exp-\(UUID().uuidString).json")
+            ),
+            userDefaults: defaults
+        )
+        appState.nowProvider = { now }
+        appState.events = []
+
+        appState.openEvent(id: "evt-unsynced-expired")
+        await waitUntil {
+            stub.fetchSnapshotCallCount == 1 && appState.pendingOpenEventId == nil
+        }
+
+        XCTAssertNil(appState.selectedEventForDetail)
+        XCTAssertEqual(appState.statusBanner, L10n.t("detail_expired_banner", appState.appLanguage))
+        XCTAssertTrue(appState.statusBannerIsError)
+        XCTAssertTrue(appState.isEventKnownExpired(id: "evt-unsynced-expired"))
+    }
+
+    func testRapidReentrantOpenEventSupersedesEarlierInFlightRefresh() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let endpoint = "https://gate.example.com"
+        let suiteName = "sentinel.holdexpiry.pushopen.reentrant.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(endpoint, forKey: "sentinel.endpoint")
+
+        let eventA = makeEvent(id: "evt-reentrant-A", expiry: now.addingTimeInterval(600), cursor: 1, risk: .orange)
+        let eventB = makeEvent(id: "evt-reentrant-B", expiry: now.addingTimeInterval(600), cursor: 2, risk: .red)
+        let stub = HoldExpiryStubGateClient(
+            nextSnapshot: EventsSnapshot(
+                events: [eventA],
+                latestCursor: 1,
+                instanceId: "boot-1"
+            )
+        )
+        var resumeFirstFetch: CheckedContinuation<Void, Never>?
+        stub.onFetchSnapshot = {
+            if stub.fetchSnapshotCallCount == 1 {
+                await withCheckedContinuation { continuation in
+                    resumeFirstFetch = continuation
+                }
+            }
+        }
+
+        let appState = AppState(
+            signingService: MockSigningService(),
+            passkeySessionStore: HoldExpiryInMemorySessionStore(),
+            gateClient: stub,
+            decisionQueue: OfflineDecisionQueue(
+                fileURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("hold-expiry-reentrant-\(UUID().uuidString).json")
+            ),
+            userDefaults: defaults
+        )
+        appState.nowProvider = { now }
+        appState.events = []
+
+        // Trigger A and pause its refresh in flight.
+        appState.openEvent(id: "evt-reentrant-A")
+        await waitUntil { stub.fetchSnapshotCallCount == 1 && resumeFirstFetch != nil }
+
+        // Immediately supersede with B, whose refresh returns [eventB] without blocking.
+        stub.nextSnapshot = EventsSnapshot(
+            events: [eventB],
+            latestCursor: 2,
+            instanceId: "boot-1"
+        )
+        appState.openEvent(id: "evt-reentrant-B")
+        await waitUntil {
+            appState.selectedEventForDetail?.id == "evt-reentrant-B" && appState.pendingOpenEventId == nil
+        }
+
+        // Now complete A's stale in-flight refresh; it must NOT overwrite or clear B.
+        stub.nextSnapshot = EventsSnapshot(
+            events: [eventA],
+            latestCursor: 1,
+            instanceId: "boot-1"
+        )
+        resumeFirstFetch?.resume()
+        resumeFirstFetch = nil
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertEqual(appState.selectedEventForDetail?.id, "evt-reentrant-B")
+        XCTAssertNil(appState.statusBanner)
+        XCTAssertFalse(appState.statusBannerIsError)
+        XCTAssertNil(appState.pendingOpenEventId)
+    }
 }
 
 private final class HoldExpiryStubGateClient: GateDiscoveryAndDecisionClientProtocol {
     var nextSnapshot: EventsSnapshot
+    var nextError: Error?
+    var fetchSnapshotCallCount: Int = 0
+    var onFetchSnapshot: (() async -> Void)?
 
-    init(nextSnapshot: EventsSnapshot = EventsSnapshot(events: [])) {
+    init(nextSnapshot: EventsSnapshot = EventsSnapshot(events: []), nextError: Error? = nil) {
         self.nextSnapshot = nextSnapshot
+        self.nextError = nextError
     }
 
     func discoverGate(endpointRaw: String) async throws -> WellKnownConfig {
@@ -1093,7 +1588,10 @@ private final class HoldExpiryStubGateClient: GateDiscoveryAndDecisionClientProt
         bearerToken: String?,
         locale: String?
     ) async throws -> [GateEvent] {
-        nextSnapshot.events
+        if let nextError {
+            throw nextError
+        }
+        return nextSnapshot.events
     }
 
     func fetchPendingEventsSnapshot(
@@ -1101,7 +1599,14 @@ private final class HoldExpiryStubGateClient: GateDiscoveryAndDecisionClientProt
         bearerToken: String?,
         locale: String?
     ) async throws -> EventsSnapshot {
-        nextSnapshot
+        fetchSnapshotCallCount += 1
+        if let onFetchSnapshot {
+            await onFetchSnapshot()
+        }
+        if let nextError {
+            throw nextError
+        }
+        return nextSnapshot
     }
 
     func submitDecision(
@@ -1121,4 +1626,36 @@ private final class HoldExpiryInMemorySessionStore: PasskeySessionStoring {
     func loadCredentialId() -> String? { credentialId }
     func saveCredentialId(_ credentialId: String) throws { self.credentialId = credentialId }
     func clearCredentialId() { credentialId = nil }
+}
+
+
+private final class HookedSigningService: SigningServiceProtocol {
+    private let base = MockSigningService()
+    private let onSign: () async -> Void
+
+    init(onSign: @escaping () async -> Void) {
+        self.onSign = onSign
+    }
+
+    func authenticateOwnerPresence(reason: String) async throws -> String {
+        try await base.authenticateOwnerPresence(reason: reason)
+    }
+
+    func signDecision(eventId: String, decision: DecisionKind) async throws -> SignedDecision {
+        await onSign()
+        return try await base.signDecision(eventId: eventId, decision: decision)
+    }
+
+    func signDecision(
+        eventId: String,
+        decision: DecisionKind,
+        requireOwnerPresence: Bool
+    ) async throws -> SignedDecision {
+        await onSign()
+        return try await base.signDecision(
+            eventId: eventId,
+            decision: decision,
+            requireOwnerPresence: requireOwnerPresence
+        )
+    }
 }

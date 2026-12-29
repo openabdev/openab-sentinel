@@ -289,6 +289,23 @@ final class PasskeyServiceTests: XCTestCase {
             decisionQueue: OfflineDecisionQueue(fileURL: tempQueueURL),
             userDefaults: defaults
         )
+        appState.endpoint = "https://sentinel.example.test"
+        appState.events = [
+            GateEvent(
+                id: "evt_1",
+                cursor: 1,
+                caller: "tester",
+                target: "demo-org/demo-repo",
+                action: "open PR",
+                title: "Pending decision",
+                reason: "Verify passkey alone cannot sign without device key",
+                bodyRef: nil,
+                scan: .init(),
+                risk: .orange,
+                expiry: Date().addingTimeInterval(600),
+                status: .pending
+            )
+        ]
         await appState.signDecision(request: SignDecisionRequest(eventId: "evt_1", decision: .approve))
         XCTAssertTrue(appState.decisionHistory.isEmpty, "Valid Passkey session alone must never sign a decision")
         XCTAssertTrue(appState.statusBannerIsError)
