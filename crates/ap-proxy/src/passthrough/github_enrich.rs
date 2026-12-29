@@ -423,13 +423,32 @@ fn card_wants_enrich(card: &GitHubCard) -> bool {
                 || card.actions_run_id.is_some())))
 }
 
+/// Derive a non-secret authorization perspective tag for enrichment cache/singleflight keys (`#510`).
+///
+/// Uses `"unauth"` when no enrichment token is present, and `"auth:<sha256_prefix>"` (first 16 hex
+/// chars of SHA-256 of the header value — never raw token bytes) when authenticated, so hot-reloading
+/// between unauthenticated, Token A, and Token B never shares cached enrichment across perspectives.
+fn enrichment_auth_tag(enrichment_auth: Option<&http::HeaderValue>) -> String {
+    let Some(hv) = enrichment_auth else {
+        return "unauth".to_string();
+    };
+    let digest = Sha256::digest(hv.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("auth:{hex}")
+}
+
 fn enrichment_target_key(
     route: &Route,
     card: &GitHubCard,
-    authenticated: bool,
+    enrichment_auth: Option<&http::HeaderValue>,
 ) -> Option<(String, String)> {
     let upstream = forward::upstream_url(route, "");
-    let auth_tag = if authenticated { "auth" } else { "unauth" };
+    let authenticated = enrichment_auth.is_some();
+    let auth_tag = enrichment_auth_tag(enrichment_auth);
     if let Some(pr_id) = card.pull_request_id.as_deref() {
         return Some((
             route.name.clone(),
@@ -447,7 +466,7 @@ fn enrichment_target_key(
     if let Some(run_id) = card.actions_run_id {
         return Some((
             route.name.clone(),
-            format!("{upstream}|actions_run:{org_repo}#{run_id}"),
+            format!("{upstream}|{auth_tag}|actions_run:{org_repo}#{run_id}"),
         ));
     }
     if let Some(pr_num) = card.pr_number {
@@ -626,7 +645,7 @@ pub(super) async fn enrich_card_budgeted(
         return card;
     }
 
-    let Some(cache_key) = enrichment_target_key(route, &card, authenticated) else {
+    let Some(cache_key) = enrichment_target_key(route, &card, enrichment_auth.as_ref()) else {
         card.enrichment_status = "lookup_failed".to_string();
         return card;
     };
@@ -2024,13 +2043,12 @@ mod tests {
         let mut card = classify_card_base("POST", path, None);
         assert_eq!(card.actions_run_id, Some(52410794545));
         assert!(card_wants_enrich(&card));
-        assert!(enrichment_target_key(&route, &card, true)
+        let client = reqwest::Client::new();
+        let auth = http::HeaderValue::from_static("Bearer test-enrich-tok");
+        assert!(enrichment_target_key(&route, &card, Some(&auth))
             .expect("target key")
             .1
             .contains("actions_run:openabdev/openab-sentinel#52410794545"));
-
-        let client = reqwest::Client::new();
-        let auth = http::HeaderValue::from_static("Bearer test-enrich-tok");
         enrich_rest_actions_run_url(
             &client,
             &format!(
@@ -2076,6 +2094,60 @@ mod tests {
         assert_eq!(card.actions_run_id, None);
         assert_eq!(card.enrichment_status, "not_applicable");
         assert!(!card_wants_enrich(&card));
-        assert_eq!(enrichment_target_key(&route, &card, true), None);
+        let auth = http::HeaderValue::from_static("Bearer test-enrich-tok");
+        assert_eq!(enrichment_target_key(&route, &card, Some(&auth)), None);
+    }
+
+    #[test]
+    fn actions_run_cache_key_isolates_auth_unauth_and_token_fingerprint_510() {
+        let route = Route {
+            name: "github".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 443,
+            error_shape: ap_core::config::ErrorShape::default(),
+            surrogate_header: "authorization".to_string(),
+            credential_header: "authorization".to_string(),
+            credential_scheme: "Bearer".to_string(),
+            pass_headers: vec![],
+            mode: ap_core::config::RouteMode::Passthrough,
+            keep_auth_headers: vec![],
+            hold_mode: ap_core::config::HoldMode::Async,
+            async_hold_secs: 30,
+            dry_run: false,
+            enrichment_token_file: None,
+            upstream_auth: ap_core::config::UpstreamAuth::Passthrough,
+        };
+        let path = "/repos/openabdev/openab-sentinel/actions/runs/52410794545/rerun-failed-jobs";
+        let card = classify_card_base("POST", path, None);
+
+        let tok_a = http::HeaderValue::from_static("Bearer ghp_secret_token_alpha_510");
+        let tok_b = http::HeaderValue::from_static("Bearer ghp_secret_token_beta_510");
+
+        let key_unauth = enrichment_target_key(&route, &card, None).expect("unauth key");
+        let key_a = enrichment_target_key(&route, &card, Some(&tok_a)).expect("auth_a key");
+        let key_b = enrichment_target_key(&route, &card, Some(&tok_b)).expect("auth_b key");
+
+        assert!(
+            key_unauth
+                .1
+                .contains("|unauth|actions_run:openabdev/openab-sentinel#52410794545"),
+            "unexpected unauth key: {}",
+            key_unauth.1
+        );
+        assert!(
+            key_a.1.contains("|auth:")
+                && key_a
+                    .1
+                    .contains("|actions_run:openabdev/openab-sentinel#52410794545"),
+            "unexpected auth_a key: {}",
+            key_a.1
+        );
+        // Raw tokens must never appear in cache keys.
+        assert!(!key_a.1.contains("ghp_secret_token_alpha_510"));
+        assert!(!key_b.1.contains("ghp_secret_token_beta_510"));
+        // All three authorization perspectives must be strictly isolated.
+        assert_ne!(key_unauth, key_a);
+        assert_ne!(key_unauth, key_b);
+        assert_ne!(key_a, key_b);
     }
 }
