@@ -381,11 +381,13 @@ final class APNsServiceTests: XCTestCase {
         )
         userDefaults.set("dev-denied-1", forKey: "sentinel.paired_device_id")
         let state = await MainActor.run {
-            AppState(
+            let s = AppState(
                 keyStore: APNsTestKeyStore(),
                 apnsService: service,
                 userDefaults: userDefaults
             )
+            s.events = [AppState.samplePrimaryEvent()]
+            return s
         }
 
         await state.registerForPushIfNeeded()
@@ -412,11 +414,13 @@ final class APNsServiceTests: XCTestCase {
         delegate.apnsService = service
 
         let state = await MainActor.run {
-            AppState(
+            let s = AppState(
                 keyStore: APNsTestKeyStore(),
                 apnsService: service,
                 userDefaults: userDefaults
             )
+            s.events = [AppState.samplePrimaryEvent()]
+            return s
         }
 
         let err = NSError(domain: "APNsTest", code: 3000, userInfo: [NSLocalizedDescriptionKey: "no valid aps-environment"])

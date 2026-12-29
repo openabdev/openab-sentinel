@@ -901,7 +901,7 @@ final class AppState: ObservableObject {
             }
         }
 
-        self.events = Self.sampleEvents()
+        self.events = []
         self.decisionHistory = (try? decisionQueue.load().reversed()) ?? []
 
         if let savedCredId = resolvedPasskeyStore.loadCredentialId(), !savedCredId.isEmpty {
@@ -1038,6 +1038,12 @@ final class AppState: ObservableObject {
         demoGeneratorTask = nil
     }
 
+    #if DEBUG
+    func dropRealProfileSnapshotForTesting() {
+        realProfileSnapshot = nil
+    }
+    #endif
+
     func exitDemoMode() {
         guard isDemoMode else { return }
         profileGeneration &+= 1
@@ -1080,7 +1086,7 @@ final class AppState: ObservableObject {
             connectionMode = userDefaults.string(forKey: DefaultsKeys.connectionMode).flatMap(ConnectionMode.init(rawValue:)) ?? .default
             swapSwipeDirection = userDefaults.bool(forKey: DefaultsKeys.swapSwipeDirection)
             faceIDPolicy = userDefaults.string(forKey: DefaultsKeys.faceIDPolicy).flatMap(FaceIDPolicy.init(rawValue:)) ?? .default
-            events = Self.sampleEvents()
+            events = []
             decisionHistory = (try? decisionQueue.load().reversed()) ?? []
             pairingState = .unpaired
             identityStatus = IdentityLayerStatus(
