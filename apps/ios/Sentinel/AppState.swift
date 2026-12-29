@@ -498,12 +498,17 @@ final class AppState: ObservableObject {
     /// so background notification filtering reflects cross-device setting changes (`#541`).
     func refreshAutopilotStatusSilently() async {
         guard !isDemoMode else { return }
-        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, activeEnrollmentRecord != nil else { return }
+        let capturedGeneration = profileGeneration
+        let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEndpoint.isEmpty, activeEnrollmentRecord != nil else { return }
         if let status = try? await gateClient.getAutopilotStatus(
-            endpointRaw: trimmed,
+            endpointRaw: trimmedEndpoint,
             bearerToken: passkeySession?.sessionToken
         ) {
+            guard !isDemoMode,
+                  profileGeneration == capturedGeneration,
+                  endpoint.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedEndpoint
+            else { return }
             autopilotStatus = status
         }
     }
@@ -2544,7 +2549,7 @@ final class AppState: ObservableObject {
             ensureExpiryTicker()
             let newlyArrived = newCardTracker.reconcileWakeupSnapshot(events, now: now)
             if scheduleWakeupNotifications && !isAppInForeground {
-                if autopilotStatus == nil && newlyArrived.contains(where: { $0.risk == .none }) {
+                if newlyArrived.contains(where: { $0.risk == .none }) {
                     await refreshAutopilotStatusSilently()
                 }
                 scheduleGenericWakeupNotifications(for: newlyArrived)
