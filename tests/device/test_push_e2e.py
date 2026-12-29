@@ -1964,6 +1964,103 @@ class Round2ReviewRegressionTests(unittest.TestCase):
                 self.assertIsNotNone(leak, f"expected fail-closed privacy error for {label}")
                 self.assertIn("malformed notification extras", leak)
 
+    def test_508_nested_typed_unbalanced_brace_and_orphan_closing_brace_fail_closed(self) -> None:
+        event_id = "ev-508-nested"
+        tag = pe.expected_android_notification_tag(event_id)
+
+        # Benign controls: balanced braces inside nested typed values + smileys/parens stay green
+        benign_dump = self._aosp_dump(
+            tag=tag,
+            private_extras=(
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            custom.nested={\n"
+                "              inner=String (ok {balanced})\n"
+                "              note=SpannableString (smile :))\n"
+                "            }\n"
+                "            k=Bundle[{\n"
+                "              a=1\n"
+                "            }]\n"
+                "            custom.after=ok"
+            ),
+        )
+        entries = pe._extract_extras_block_entries(benign_dump)
+        self.assertTrue(any(k == "custom.after" and v == "ok" for k, v in entries))
+        benign_recs = pe.parse_android_notifications(benign_dump, pe.DEFAULT_ANDROID_PKG)
+        self.assertEqual(len(benign_recs), 1)
+        self.assertIsNone(benign_recs[0].extras_parse_error)
+        self.assertIsNone(pe.check_notification_privacy(benign_recs[0], event_id))
+
+        # Malformed cases that previously ended the extras block early and hid trailing leaks
+        malformed_cases = [
+            (
+                "nested_typed_string_unbalanced_close_brace_and_bare_close",
+                self._aosp_dump(
+                    tag=tag,
+                    private_extras=(
+                        "            android.title=String (Sentinel)\n"
+                        "            android.text=String (New approval request)\n"
+                        "            custom.nested={\n"
+                        "              inner=String (a })\n"
+                        "            }\n"
+                        "            custom.after=Approve ev-508-nested"
+                    ),
+                ),
+            ),
+            (
+                "nested_typed_charsequence_unbalanced_close_brace",
+                self._aosp_dump(
+                    tag=tag,
+                    private_extras=(
+                        "            android.title=String (Sentinel)\n"
+                        "            android.text=String (New approval request)\n"
+                        "            custom.nested={\n"
+                        "              inner=CharSequence[] ([a }])\n"
+                        "            }\n"
+                        "            custom.after=Approve ev-508-nested"
+                    ),
+                ),
+            ),
+            (
+                "nested_typed_string_unbalanced_open_brace",
+                self._aosp_dump(
+                    tag=tag,
+                    private_extras=(
+                        "            android.title=String (Sentinel)\n"
+                        "            android.text=String (New approval request)\n"
+                        "            custom.nested={\n"
+                        "              inner=String (a {)\n"
+                        "            }"
+                    ),
+                ),
+            ),
+            (
+                "untyped_early_close_leaves_orphan_outer_closing_brace",
+                self._aosp_dump(
+                    tag=tag,
+                    private_extras=(
+                        "            android.title=String (Sentinel)\n"
+                        "            android.text=String (New approval request)\n"
+                        "            custom.nested={\n"
+                        "              inner=a }\n"
+                        "            }\n"
+                        "            custom.after=Approve ev-508-nested"
+                    ),
+                ),
+            ),
+        ]
+
+        for label, dump in malformed_cases:
+            with self.subTest(case=label):
+                with self.assertRaises(pe.ExtrasParseError):
+                    pe._extract_extras_block_entries(dump)
+                recs = pe.parse_android_notifications(dump, pe.DEFAULT_ANDROID_PKG)
+                self.assertEqual(len(recs), 1)
+                self.assertIsNotNone(recs[0].extras_parse_error)
+                leak = pe.check_notification_privacy(recs[0], event_id)
+                self.assertIsNotNone(leak, f"expected fail-closed privacy error for {label}")
+                self.assertIn("malformed notification extras", leak)
+
 
 class CLITests(unittest.TestCase):
     def test_cli_self_test_and_dry_run(self) -> None:
