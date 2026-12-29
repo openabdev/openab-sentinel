@@ -722,6 +722,7 @@ async fn enrich_card_inner(
     app: &PtApp,
     route: &Route,
     enrichment_auth: Option<&http::HeaderValue>,
+    allow_ci: bool,
     card: &mut GitHubCard,
 ) -> EnrichFetchOutcome {
     card.enrichment_status = "lookup_failed".to_string();
@@ -772,9 +773,11 @@ async fn enrich_card_inner(
 
     if let Some(pr_number) = card.pr_number {
         // Skip extra CI status/check-runs calls when unauthenticated to conserve the
-        // 60 req/hr/IP GitHub public API quota (#496).
-        let include_ci =
-            enrichment_auth.is_some() && card.action_class == "github.pull_request.merge";
+        // 60 req/hr/IP GitHub public API quota (#496), or when the minted App token
+        // degraded to PR-only after HTTP 422 (#534).
+        let include_ci = allow_ci
+            && enrichment_auth.is_some()
+            && card.action_class == "github.pull_request.merge";
         return enrich_rest_pr(
             &app.client,
             route,
@@ -805,7 +808,7 @@ pub(super) async fn enrich_card(
     let Some(enrichment_auth) = app.enrichment_token_for_route(route) else {
         return card;
     };
-    let _ = enrich_card_inner(app, route, Some(&enrichment_auth), &mut card).await;
+    let _ = enrich_card_inner(app, route, Some(&enrichment_auth), true, &mut card).await;
     card
 }
 
@@ -1075,15 +1078,20 @@ pub(super) async fn enrich_card_budgeted(
                         let include_ci =
                             !is_issue && base_card.action_class == "github.pull_request.merge";
                         match provider
-                            .mint_for_enrich(owner, repo, is_issue, include_ci)
+                            .mint_for_enrich_with_meta(owner, repo, is_issue, include_ci)
                             .await
                         {
                             Ok(outcome) => match outcome.minted.token.to_bearer_header() {
                                 Ok(app_auth) => {
                                     card = base_card.clone();
-                                    let fetch_outcome =
-                                        enrich_card_inner(app, route, Some(&app_auth), &mut card)
-                                            .await;
+                                    let fetch_outcome = enrich_card_inner(
+                                        app,
+                                        route,
+                                        Some(&app_auth),
+                                        outcome.ci_granted,
+                                        &mut card,
+                                    )
+                                    .await;
                                     let (_rl, status) = record_tier_fetch_outcome(
                                         app,
                                         &corr,
@@ -1139,7 +1147,8 @@ pub(super) async fn enrich_card_budgeted(
             if resolved_source.is_none() && !terminal_body_or_timeout {
                 if let Some(ref pat) = pat_auth {
                     card = base_card.clone();
-                    let fetch_outcome = enrich_card_inner(app, route, Some(pat), &mut card).await;
+                    let fetch_outcome =
+                        enrich_card_inner(app, route, Some(pat), true, &mut card).await;
                     let (_rl, status) =
                         record_tier_fetch_outcome(app, &corr, EnrichSource::Pat, fetch_outcome);
                     last_status = status;
@@ -1180,7 +1189,7 @@ pub(super) async fn enrich_card_budgeted(
                     keyless_rate_limited = true;
                 } else {
                     card = base_card.clone();
-                    let fetch_outcome = enrich_card_inner(app, route, None, &mut card).await;
+                    let fetch_outcome = enrich_card_inner(app, route, None, false, &mut card).await;
                     let (rl, status) =
                         record_tier_fetch_outcome(app, &corr, EnrichSource::Keyless, fetch_outcome);
                     last_status = status;
@@ -1812,12 +1821,13 @@ async fn enrich_rest_pr(
             .as_deref()
             .map(crate::card_display::sanitize_card_title)
             .is_some_and(|s| !s.is_empty());
+        let is_merge = card.action_class == "github.pull_request.merge";
         if include_ci {
             if has_usable_title || card.pr_author.is_some() {
                 card.enrichment_status = "partial".to_string();
             }
         } else if has_usable_title {
-            card.enrichment_status = "resolved".to_string();
+            card.enrichment_status = if is_merge { "partial" } else { "resolved" }.to_string();
         }
 
         if include_ci {
@@ -1928,7 +1938,7 @@ async fn enrich_rest_pr(
             }
             EnrichFetchOutcome::UnusableTitle
         } else if has_usable_title {
-            card.enrichment_status = "resolved".to_string();
+            card.enrichment_status = if is_merge { "partial" } else { "resolved" }.to_string();
             EnrichFetchOutcome::Resolved
         } else {
             EnrichFetchOutcome::UnusableTitle

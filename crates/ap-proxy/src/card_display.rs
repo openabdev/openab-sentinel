@@ -71,20 +71,19 @@ pub const BANNED_VAGUE_TITLES: &[&str] = &[
     "未知操作",
 ];
 
-/// Sanitize an acting GitHub login string strictly to `[A-Za-z0-9-]`, max 39 chars.
+/// Sanitize an acting GitHub login string strictly to `[A-Za-z0-9-]` (or `<slug>[bot]` for
+/// GitHub App bot identities), max 39 chars total.
 /// Returns `None` if empty, overlong, or containing invalid characters (spaces, `@`, `/`, etc.).
 pub fn sanitize_github_login(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_GITHUB_LOGIN_CHARS {
         return None;
     }
-    if trimmed.starts_with('-') || trimmed.ends_with('-') {
+    let base = trimmed.strip_suffix("[bot]").unwrap_or(trimmed);
+    if base.is_empty() || base.starts_with('-') || base.ends_with('-') {
         return None;
     }
-    if trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    {
+    if base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         Some(trimmed.to_string())
     } else {
         None
@@ -3891,6 +3890,32 @@ mod tests {
             Some("a".repeat(39).as_str())
         );
         assert_eq!(sanitize_github_login(&"a".repeat(40)), None);
+        // GitHub App bot identities (`<slug>[bot]`, #534).
+        assert_eq!(
+            sanitize_github_login("oab-sentinel-gate[bot]").as_deref(),
+            Some("oab-sentinel-gate[bot]")
+        );
+        assert_eq!(
+            sanitize_github_login("  dependabot[bot]  ").as_deref(),
+            Some("dependabot[bot]")
+        );
+        assert_eq!(
+            sanitize_github_login(&format!("{}[bot]", "a".repeat(34))).as_deref(),
+            Some(format!("{}[bot]", "a".repeat(34)).as_str())
+        );
+        assert_eq!(
+            sanitize_github_login(&format!("{}[bot]", "a".repeat(35))),
+            None
+        );
+        assert_eq!(sanitize_github_login("[bot]"), None);
+        assert_eq!(sanitize_github_login("-bad[bot]"), None);
+        assert_eq!(sanitize_github_login("bad-[bot]"), None);
+        assert_eq!(sanitize_github_login("bad[bot][bot]"), None);
+        assert_eq!(sanitize_github_login("bad[BOT]"), None);
+        assert_eq!(sanitize_github_login("bad[admin]"), None);
+        assert_eq!(sanitize_github_login("bad/login[bot]"), None);
+        assert_eq!(sanitize_github_login("bad login[bot]"), None);
+        assert_eq!(sanitize_github_login("bad[bot]extra"), None);
     }
 
     #[test]

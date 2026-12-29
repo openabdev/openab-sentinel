@@ -10266,4 +10266,415 @@ path_patterns = ["/repos/*/*/pulls/*/merge"]
         assert_eq!(ev3b.tier_source.as_deref(), Some("override: merge"));
         let _ = ht3.app.hold.deny(&id3b, "owner");
     }
+
+    #[tokio::test]
+    async fn github_app_enrich_422_fallback_resolves_private_merge_card_and_app_bot_login_534() {
+        let app_hits = Arc::new(AtomicUsize::new(0));
+        let user_hits = Arc::new(AtomicUsize::new(0));
+        let ci_hits = Arc::new(AtomicUsize::new(0));
+        let mint_ci_422_hits = Arc::new(AtomicUsize::new(0));
+        let mint_pr_ok_hits = Arc::new(AtomicUsize::new(0));
+        let live_sha = Arc::new(Mutex::new("deadbeef534".to_string()));
+        let merged_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+
+        let ah = Arc::clone(&app_hits);
+        let uh = Arc::clone(&user_hits);
+        let ch = Arc::clone(&ci_hits);
+        let m422 = Arc::clone(&mint_ci_422_hits);
+        let mok = Arc::clone(&mint_pr_ok_hits);
+        let ls = Arc::clone(&live_sha);
+        let mb = Arc::clone(&merged_bodies);
+
+        let (up, _recorded) = start_custom_https_mock(move |method, uri, headers, body| {
+            let ah = Arc::clone(&ah);
+            let uh = Arc::clone(&uh);
+            let ch = Arc::clone(&ch);
+            let m422 = Arc::clone(&m422);
+            let mok = Arc::clone(&mok);
+            let ls = Arc::clone(&ls);
+            let mb = Arc::clone(&mb);
+            async move {
+                let auth = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("");
+                let json_hdr = vec![("content-type".to_string(), "application/json".to_string())];
+
+                if method == "GET" && uri == "/app" {
+                    ah.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        200,
+                        json_hdr,
+                        serde_json::to_vec(&serde_json::json!({
+                            "id": 999534,
+                            "slug": "oab-sentinel-gate"
+                        }))
+                        .unwrap(),
+                    );
+                }
+                if method == "GET" && uri == "/user" {
+                    uh.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        200,
+                        json_hdr,
+                        br#"{"login":"should-never-be-called"}"#.to_vec(),
+                    );
+                }
+                if method == "GET" && uri == "/repos/priv-org/priv-repo/installation" {
+                    return (200, json_hdr, br#"{"id":534001}"#.to_vec());
+                }
+                if method == "POST" && uri == "/app/installations/534001/access_tokens" {
+                    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let perms = parsed["permissions"].as_object().unwrap();
+                    if perms.contains_key("checks") || perms.contains_key("statuses") {
+                        m422.fetch_add(1, Ordering::SeqCst);
+                        return (
+                            422,
+                            json_hdr,
+                            serde_json::to_vec(&serde_json::json!({
+                                "message": "The permissions requested are not granted to this installation."
+                            }))
+                            .unwrap(),
+                        );
+                    }
+                    let exp = crate::github_app::format_rfc3339_utc(
+                        crate::github_app::unix_now_secs() + 3600,
+                    );
+                    if perms.get("pull_requests").and_then(|v| v.as_str()) == Some("write") {
+                        return (
+                            201,
+                            json_hdr,
+                            serde_json::to_vec(&serde_json::json!({
+                                "token": "ghs_proxy_merge_write_534",
+                                "expires_at": exp,
+                                "repository_selection": "selected",
+                                "repositories": [{ "name": "priv-repo" }],
+                                "permissions": parsed["permissions"]
+                            }))
+                            .unwrap(),
+                        );
+                    }
+                    mok.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        201,
+                        json_hdr,
+                        serde_json::to_vec(&serde_json::json!({
+                            "token": "ghs_enrich_pr_only_534",
+                            "expires_at": exp,
+                            "repository_selection": "selected",
+                            "repositories": [{ "name": "priv-repo" }],
+                            "permissions": { "pull_requests": "read", "metadata": "read" }
+                        }))
+                        .unwrap(),
+                    );
+                }
+                if method == "GET" && uri == "/repos/priv-org/priv-repo/pulls/77" {
+                    if auth == "Bearer ghs_enrich_pr_only_534" {
+                        let sha = ls.lock().unwrap().clone();
+                        return (
+                            200,
+                            json_hdr,
+                            serde_json::to_vec(&serde_json::json!({
+                                "title": "Private PR #77 title",
+                                "user": { "login": "pr-author" },
+                                "head": { "sha": sha },
+                                "changed_files": 3,
+                                "additions": 40,
+                                "deletions": 10,
+                                "body": "PR body excerpt",
+                                "base": { "repo": { "private": true } }
+                            }))
+                            .unwrap(),
+                        );
+                    }
+                    return (404, json_hdr, br#"{"message":"Not Found"}"#.to_vec());
+                }
+                if method == "PUT" && uri == "/repos/priv-org/priv-repo/pulls/77/merge" {
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or_default();
+                    mb.lock().unwrap().push(parsed);
+                    return (200, json_hdr, br#"{"merged":true}"#.to_vec());
+                }
+                if uri.contains("/status") || uri.contains("/check-runs") {
+                    ch.fetch_add(1, Ordering::SeqCst);
+                    return (403, json_hdr, br#"{"message":"Forbidden"}"#.to_vec());
+                }
+                (404, json_hdr, br#"{"message":"Not Found"}"#.to_vec())
+            }
+        })
+        .await;
+
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = Scratch::new("app534_key");
+        let pem_path = dir.path().join("app.pem");
+        let pem = crate::github_app::test_helpers::generate_test_rsa_pem();
+        std::fs::write(&pem_path, &pem).unwrap();
+        std::fs::set_permissions(&pem_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let port = up.addr.port();
+        let tail = format!(
+            r#"
+[github_app]
+app_id = 999534
+installation_id = 534001
+private_key_file = "{}"
+api_base_url = "https://{HOST}:{port}"
+mint_timeout_secs = 5
+
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+upstream_auth = "github_app"
+hold_mode = "async"
+async_hold_secs = 30
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT"]
+path_patterns = ["/repos/*/*/pulls/*/merge"]
+decision = "hold"
+"#,
+            pem_path.display()
+        );
+        let opts = Opts {
+            limits: Limits {
+                hold: Duration::from_secs(30),
+                max_total: 32,
+                max_per_identity: 32,
+                cooldown: Duration::ZERO,
+            },
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f = Ht::with("app534_enrich_422_and_bot_login", &up, opts).await;
+        let loaded_gen = f.app.policy.current().map(|l| l.generation).unwrap_or(1);
+        let app_cfg = ap_core::config::GitHubApp {
+            app_id: 999534,
+            installation_id: 534001,
+            installations: std::collections::BTreeMap::new(),
+            private_key_file: pem_path.display().to_string(),
+            api_base_url: format!("https://{HOST}:{port}"),
+            token_refresh_margin_secs: 300,
+            mint_timeout_secs: 5,
+            vend_route: "github".to_string(),
+        };
+        *f.app.github_app.write().unwrap() = Some(Arc::new(
+            crate::github_app::AppTokenProvider::from_pem_bytes(
+                app_cfg,
+                &pem,
+                f.app.client.clone(),
+            )
+            .unwrap(),
+        ));
+        f.app
+            .github_app_generation
+            .store(loaded_gen, std::sync::atomic::Ordering::SeqCst);
+
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: true,
+            require_passkey_session: false,
+            owner_identities: Vec::new(),
+        });
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+            .expect("attach GateStore");
+        apns.set_publish_identity(Some("alice@example.ts.net".to_string()));
+
+        // 1. Cold start: PUT merge with NO Authorization header on a github_app route.
+        let mut req1 = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/priv-org/priv-repo/pulls/77/merge",
+            )
+            .header("content-type", "application/json")
+            .header("x-sentinel-reason", "Merge private PR #77")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        req1.headers_mut().remove("authorization");
+
+        let (p1, b1) = f.send(req1).await.unwrap();
+        assert_eq!(p1.status.as_u16(), 202);
+        let id1 = serde_json::from_slice::<serde_json::Value>(&b1).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let now = time::OffsetDateTime::now_utc();
+        until(
+            "GateEvent enriched via 422 fallback with title, private visibility, and bot login",
+            || {
+                store.get_event(&id1, now).is_ok_and(|ev| {
+                    ev.github_login.is_some()
+                        && ev.visibility.is_some()
+                        && ev.title.contains("Private PR #77 title")
+                })
+            },
+        )
+        .await;
+
+        let ev1 = store.get_event(&id1, now).unwrap();
+        assert_eq!(ev1.title, "Private PR #77 title");
+        assert!(
+            !ev1.title
+                .contains(crate::card_display::MERGE_UNPINNED_SHA_BADGE),
+            "422-fallback pinned merge card must NOT display unpinned SHA badge: {}",
+            ev1.title
+        );
+        assert_eq!(ev1.visibility.as_deref(), Some("private"));
+        assert_eq!(ev1.github_login.as_deref(), Some("oab-sentinel-gate[bot]"));
+
+        // Verify stored GitHubCard fields resolved via EnrichSource::App and SHA pinning is active.
+        let route = f
+            .app
+            .policy
+            .current()
+            .unwrap()
+            .cfg
+            .routes
+            .iter()
+            .find(|r| r.name == "github")
+            .unwrap()
+            .clone();
+        let card1 = f
+            .app
+            .hold
+            .view(&id1)
+            .expect("pending view")
+            .content
+            .expect("content")
+            .github_card
+            .expect("github_card");
+        assert_eq!(card1.pr_title.as_deref(), Some("Private PR #77 title"));
+        assert_eq!(card1.pr_author.as_deref(), Some("pr-author"));
+        assert_eq!(card1.head_sha.as_deref(), Some("deadbeef534"));
+        assert_eq!(card1.head_sha_authenticated, Some(true));
+        assert!(
+            !ap_core::github::merge_is_unpinned_passthrough(&route, &card1),
+            "422-fallback App enrichment must restore #435 SHA pinning (not unpinned passthrough)"
+        );
+        assert_eq!(card1.diff_stat.as_deref(), Some("3 files (+40/-10)"));
+        assert_eq!(card1.body_excerpt.as_deref(), Some("PR body excerpt"));
+        assert_eq!(card1.repo_private, Some(true));
+        assert_eq!(card1.enrichment_status, "partial");
+
+        let snap = f.app.enrichment_metrics.snapshot();
+        assert_eq!(snap.app_success_total, 1);
+        assert_eq!(snap.app_failures_total, 0);
+        assert_eq!(snap.unauth_failures_total, 0);
+        assert_eq!(mint_ci_422_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(mint_pr_ok_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ci_hits.load(Ordering::SeqCst),
+            0,
+            "downgraded PR-only token must skip /status and /check-runs sub-calls"
+        );
+        assert_eq!(
+            user_hits.load(Ordering::SeqCst),
+            0,
+            "GET /user must NEVER be called under upstream_auth=github_app"
+        );
+        assert_eq!(app_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Warm cache: PUT merge with a dummy surrogate Authorization header must immediately
+        //    publish github_login = Some("oab-sentinel-gate[bot]") and NEVER call GET /user.
+        let mut req2 = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/priv-org/priv-repo/pulls/77/merge",
+            )
+            .header("content-type", "application/json")
+            .header("x-sentinel-reason", "Second merge with surrogate header")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        req2.headers_mut().insert(
+            "authorization",
+            "Bearer dummy-surrogate-token".parse().unwrap(),
+        );
+
+        let (p2, b2) = f.send(req2).await.unwrap();
+        assert_eq!(p2.status.as_u16(), 202);
+        let id2 = serde_json::from_slice::<serde_json::Value>(&b2).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let immediate = store
+            .get_event(&id2, time::OffsetDateTime::now_utc())
+            .expect("immediate warm-cache GateEvent");
+        assert_eq!(
+            immediate.github_login.as_deref(),
+            Some("oab-sentinel-gate[bot]"),
+            "warm-cache github_app hold must carry bot login on initial publish"
+        );
+        assert_eq!(
+            user_hits.load(Ordering::SeqCst),
+            0,
+            "GET /user must NEVER be called even when caller sends dummy Authorization header"
+        );
+        assert_eq!(
+            app_hits.load(Ordering::SeqCst),
+            1,
+            "warm cache must not re-fetch GET /app"
+        );
+
+        // Wait for id2's GitHubCard enrichment (hits cache) before testing #435 SHA revalidation.
+        until("id2 enriched with head_sha", || {
+            f.app
+                .hold
+                .view(&id2)
+                .and_then(|v| v.content)
+                .and_then(|c| c.github_card)
+                .is_some_and(|c| c.head_sha.as_deref() == Some("deadbeef534"))
+        })
+        .await;
+
+        // 3. #435 enforce_merge_head_sha revalidation succeeds when live SHA matches pinned SHA.
+        assert_eq!(
+            f.app.hold.approve(&id1, "owner").await,
+            ApproveResult::Success
+        );
+        until("id1 merge forwarded with pinned sha", || {
+            merged_bodies.lock().unwrap().len() == 1
+        })
+        .await;
+        assert_eq!(
+            merged_bodies.lock().unwrap()[0]["sha"].as_str(),
+            Some("deadbeef534"),
+            "approved merge must pin the authenticated head_sha"
+        );
+
+        // 4. #435 enforce_merge_head_sha rejects approval if live head SHA moved after hold!
+        *live_sha.lock().unwrap() = "moved_sha_999".to_string();
+        assert_eq!(
+            f.app.hold.approve(&id2, "owner").await,
+            ApproveResult::ConnectFailed
+        );
+        until("id2 rejected with head_sha_mismatch", || {
+            audit_records_498(&f).iter().any(|r| {
+                r.get("request_id").and_then(|v| v.as_str()) == Some(id2.as_str())
+                    && r.get("transition").and_then(|v| v.as_str()) == Some("head_sha_mismatch")
+            })
+        })
+        .await;
+        assert_eq!(
+            merged_bodies.lock().unwrap().len(),
+            1,
+            "moved head SHA must block forwarding a second merge"
+        );
+    }
 }
