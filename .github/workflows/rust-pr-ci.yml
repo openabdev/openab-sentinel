@@ -40,4 +40,8 @@ jobs:
         run: cargo test -p sentinel-gate-core
 
       - name: Test ap-proxy (lib)
+        # Skip netguard::tests on GitHub-hosted CI runners because those tests
+        # depend on host-specific netfilter/status-file ownership, rules-path,
+        # and strict umask (non-group-writable) environment assumptions rather
+        # than indicating broken proxy code.
         run: cargo test -p ap-proxy --lib -- --test-threads=1 --skip netguard::tests
