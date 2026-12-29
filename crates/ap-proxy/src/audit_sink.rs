@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use ap_core::audit::{
-    AuditRec, AutopilotDecisionRec, AutopilotModeChangeRec, HoldRec, TierDecisionRec,
-    TierOverrideChangeRec, VendGitOutcomeRec, VendGitRec, WouldHoldRec,
+    AuditRec, AutopilotDecisionRec, AutopilotModeChangeRec, EnrichmentAuditRec, HoldRec,
+    TierDecisionRec, TierOverrideChangeRec, VendGitOutcomeRec, VendGitRec, WouldHoldRec,
 };
 
 /// Standard output, locked for each write.
@@ -126,6 +126,11 @@ impl AuditSink {
 
     /// Write a post-mint `vend_git_outcome` audit record (`#476`), correlated by `request_id`.
     pub fn write_vend_git_outcome(&self, rec: &VendGitOutcomeRec) {
+        self.write_line(&rec.to_json_line());
+    }
+
+    /// Write a structured `github_enrichment` audit record (`#498`), correlated by `request_id`.
+    pub fn write_enrichment(&self, rec: &EnrichmentAuditRec) {
         self.write_line(&rec.to_json_line());
     }
 

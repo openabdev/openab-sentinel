@@ -44,6 +44,10 @@ const MAX_SEGMENT_LEN: usize = 100;
 const MAX_TOKEN_TTL_SECS: u64 = 90 * 60;
 /// Maximum accepted byte length of a GitHub `access_tokens` JSON response (64 KiB).
 const MAX_MINT_RESPONSE_BYTES: usize = 64 * 1024;
+/// In-memory TTL for resolved per-repo GitHub App installation IDs (`#498`).
+const INSTALLATION_CACHE_HIT_TTL: Duration = Duration::from_secs(300);
+/// Negative-cache TTL when a repo has no GitHub App installation (`404`, `#498`).
+const INSTALLATION_CACHE_MISS_TTL: Duration = Duration::from_secs(60);
 
 /// Purpose of a minted installation token.
 ///
@@ -53,6 +57,7 @@ const MAX_MINT_RESPONSE_BYTES: usize = 64 * 1024;
 pub enum TokenPurpose {
     Proxy,
     Vend,
+    Enrich,
 }
 
 /// Ceiling-enforced git credential permission level for `/api/v1/vend/git`.
@@ -309,6 +314,7 @@ pub enum AppTokenError {
     MintStatus(u16),
     MintResponse(String),
     MintScopeMismatch(String),
+    InstallationNotFound(String),
     InvalidTokenHeader,
 }
 
@@ -325,6 +331,7 @@ impl AppTokenError {
             Self::MintStatus(_) => "mint_http_status",
             Self::MintResponse(_) => "mint_response_invalid",
             Self::MintScopeMismatch(_) => "mint_scope_mismatch",
+            Self::InstallationNotFound(_) => "installation_not_found",
             Self::InvalidTokenHeader => "invalid_token_header",
         }
     }
@@ -342,6 +349,9 @@ impl fmt::Display for AppTokenError {
             Self::MintStatus(code) => write!(f, "github_app mint returned HTTP {code}"),
             Self::MintResponse(m) => write!(f, "github_app mint response invalid: {m}"),
             Self::MintScopeMismatch(m) => write!(f, "github_app mint scope mismatch: {m}"),
+            Self::InstallationNotFound(target) => {
+                write!(f, "github_app installation not found for {target:?}")
+            }
             Self::InvalidTokenHeader => {
                 f.write_str("github_app token contains invalid header bytes")
             }
@@ -623,6 +633,98 @@ impl Drop for FlightLeaderGuard<'_> {
     }
 }
 
+/// Normalized `scheme://host:effective_port` origin string for strict token-to-origin binding (`#498`).
+pub fn normalized_origin(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some(format!(
+        "{}://{host}:{port}",
+        parsed.scheme().to_ascii_lowercase()
+    ))
+}
+
+struct InstallationInFlight {
+    notify: Notify,
+    result: Mutex<Option<Result<u64, AppTokenError>>>,
+}
+
+impl InstallationInFlight {
+    fn new() -> Self {
+        Self {
+            notify: Notify::new(),
+            result: Mutex::new(None),
+        }
+    }
+
+    fn complete(&self, res: Result<u64, AppTokenError>) {
+        let mut slot = self.result.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(res);
+            drop(slot);
+            self.notify.notify_waiters();
+        }
+    }
+
+    async fn wait(&self) -> Result<u64, AppTokenError> {
+        loop {
+            let notified = self.notify.notified();
+            if let Some(res) = self
+                .result
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                return res;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct InstallationFlightLeaderGuard<'a> {
+    flights: &'a Mutex<HashMap<String, Arc<InstallationInFlight>>>,
+    key: String,
+    flight: Arc<InstallationInFlight>,
+    finished: bool,
+}
+
+impl InstallationFlightLeaderGuard<'_> {
+    fn finish(mut self, res: Result<u64, AppTokenError>) -> Result<u64, AppTokenError> {
+        self.finished = true;
+        {
+            let mut map = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+            self.flight.complete(res.clone());
+            if map
+                .get(&self.key)
+                .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
+            {
+                map.remove(&self.key);
+            }
+        }
+        res
+    }
+}
+
+impl Drop for InstallationFlightLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut map = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+            self.flight.complete(Err(AppTokenError::MintHttp(
+                "installation discovery leader cancelled".into(),
+            )));
+            if map
+                .get(&self.key)
+                .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
+            {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+type InstallationCacheMap = HashMap<String, (std::time::Instant, Option<u64>)>;
+
 /// GitHub App token minter with scope-isolated caching and true singleflight coalescing.
 pub struct AppTokenProvider {
     cfg: GitHubApp,
@@ -631,6 +733,8 @@ pub struct AppTokenProvider {
     client: reqwest::Client,
     cache: Mutex<HashMap<CacheKey, CachedEntry>>,
     flights: Mutex<HashMap<CacheKey, Arc<InFlight>>>,
+    installation_cache: Mutex<InstallationCacheMap>,
+    installation_flights: Mutex<HashMap<String, Arc<InstallationInFlight>>>,
 }
 
 impl fmt::Debug for AppTokenProvider {
@@ -690,6 +794,8 @@ impl AppTokenProvider {
             client,
             cache: Mutex::new(HashMap::new()),
             flights: Mutex::new(HashMap::new()),
+            installation_cache: Mutex::new(HashMap::new()),
+            installation_flights: Mutex::new(HashMap::new()),
         })
     }
 
@@ -702,6 +808,20 @@ impl AppTokenProvider {
             }
         }
         self.cfg.installation_id
+    }
+
+    /// Normalized origin (`scheme://host:effective_port`) of this provider's `api_base_url`.
+    pub fn api_origin(&self) -> Option<String> {
+        normalized_origin(&self.cfg.api_base_url)
+    }
+
+    /// Returns `true` iff `upstream_url` has the exact same normalized origin as this provider's
+    /// `api_base_url`. Tokens minted by this provider MUST NOT be sent to any other origin (`#498`).
+    pub fn matches_upstream_origin(&self, upstream_url: &str) -> bool {
+        match (self.api_origin(), normalized_origin(upstream_url)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
     }
 
     /// Sign a short-lived RS256 GitHub App JWT (`iat = now - 60`, `exp = now + 600`).
@@ -750,7 +870,9 @@ impl AppTokenProvider {
             org_repo: format!("{org}/{repo}").to_ascii_lowercase(),
             scope: canonical_scope_key(perms),
         };
-        self.get_or_mint(key, org, repo, perms).await
+        let installation_id = self.installation_id_for_org(org);
+        self.get_or_mint_with_installation(key, installation_id, repo, perms)
+            .await
     }
 
     /// Mint (or return cached) single-repo, `contents`-only installation token for `/api/v1/vend/git`.
@@ -767,13 +889,229 @@ impl AppTokenProvider {
             org_repo: format!("{org}/{repo}").to_ascii_lowercase(),
             scope: canonical_scope_key(&perms),
         };
-        self.get_or_mint(key, org, repo, &perms).await
+        let installation_id = self.installation_id_for_org(org);
+        self.get_or_mint_with_installation(key, installation_id, repo, &perms)
+            .await
     }
 
-    async fn get_or_mint(
+    /// Lookup a fresh entry in `installation_cache` keyed by normalized `owner/repo` (`#498`).
+    fn lookup_installation_cache(
+        &self,
+        repo_key: &str,
+        now: std::time::Instant,
+    ) -> Option<Result<u64, AppTokenError>> {
+        let mut cache = self
+            .installation_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (ts, val) = *cache.get(repo_key)?;
+        let ttl = if val.is_some() {
+            INSTALLATION_CACHE_HIT_TTL
+        } else {
+            INSTALLATION_CACHE_MISS_TTL
+        };
+        if now.saturating_duration_since(ts) < ttl {
+            return Some(match val {
+                Some(id) => Ok(id),
+                None => Err(AppTokenError::InstallationNotFound(repo_key.to_string())),
+            });
+        }
+        cache.remove(repo_key);
+        None
+    }
+
+    fn store_installation_cache(
+        &self,
+        repo_key: String,
+        val: Option<u64>,
+        now: std::time::Instant,
+    ) {
+        let mut cache = self
+            .installation_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(&repo_key) {
+            cache.retain(|_, (ts, v)| {
+                let ttl = if v.is_some() {
+                    INSTALLATION_CACHE_HIT_TTL
+                } else {
+                    INSTALLATION_CACHE_MISS_TTL
+                };
+                now.saturating_duration_since(*ts) < ttl
+            });
+            if cache.len() >= MAX_CACHE_ENTRIES {
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
+                }
+            }
+        }
+        cache.insert(repo_key, (now, val));
+    }
+
+    /// Resolve the GitHub App installation ID for `org/repo` for card title enrichment (`#498`):
+    /// 1. Explicit `[github_app.installations]` entry for `org` (zero extra HTTP calls).
+    /// 2. In-memory `installation_cache` keyed strictly by `owner/repo` (5-min hit TTL, 60s
+    ///    negative TTL on 404 so a 404 on one repo never poisons other repos under the same owner).
+    /// 3. Singleflight-coalesced `GET /repos/{org}/{repo}/installation` authenticated with App JWT.
+    ///    Transient errors (500/403/429/timeout/malformed/`id == 0`) are NOT negatively cached.
+    pub async fn resolve_installation_for_enrich(
+        &self,
+        org: &str,
+        repo: &str,
+    ) -> Result<u64, AppTokenError> {
+        validate_repo_segment(org).map_err(|e| AppTokenError::MintResponse(e.to_string()))?;
+        validate_repo_segment(repo).map_err(|e| AppTokenError::MintResponse(e.to_string()))?;
+        for (k, &v) in &self.cfg.installations {
+            if k.eq_ignore_ascii_case(org) && v > 0 {
+                return Ok(v);
+            }
+        }
+        let repo_key = format!("{org}/{repo}").to_ascii_lowercase();
+        let now_inst = std::time::Instant::now();
+        if let Some(cached) = self.lookup_installation_cache(&repo_key, now_inst) {
+            return cached;
+        }
+
+        enum DiscoveryRole {
+            Cached(Result<u64, AppTokenError>),
+            Waiter(Arc<InstallationInFlight>),
+            Leader(Arc<InstallationInFlight>),
+        }
+        let role = {
+            let mut flights = self
+                .installation_flights
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = flights.get(&repo_key) {
+                DiscoveryRole::Waiter(Arc::clone(existing))
+            } else if let Some(cached) =
+                self.lookup_installation_cache(&repo_key, std::time::Instant::now())
+            {
+                DiscoveryRole::Cached(cached)
+            } else {
+                let flight = Arc::new(InstallationInFlight::new());
+                flights.insert(repo_key.clone(), Arc::clone(&flight));
+                DiscoveryRole::Leader(flight)
+            }
+        };
+
+        match role {
+            DiscoveryRole::Cached(res) => res,
+            DiscoveryRole::Waiter(flight) => flight.wait().await,
+            DiscoveryRole::Leader(flight) => {
+                let leader = InstallationFlightLeaderGuard {
+                    flights: &self.installation_flights,
+                    key: repo_key.clone(),
+                    flight,
+                    finished: false,
+                };
+                let res = self
+                    .discover_installation_upstream(org, repo, &repo_key)
+                    .await;
+                let now_done = std::time::Instant::now();
+                match &res {
+                    Ok(id) => self.store_installation_cache(repo_key.clone(), Some(*id), now_done),
+                    Err(AppTokenError::InstallationNotFound(_)) => {
+                        self.store_installation_cache(repo_key.clone(), None, now_done);
+                    }
+                    Err(_) => {}
+                }
+                leader.finish(res)
+            }
+        }
+    }
+
+    async fn discover_installation_upstream(
+        &self,
+        org: &str,
+        repo: &str,
+        repo_key: &str,
+    ) -> Result<u64, AppTokenError> {
+        let now_secs = unix_now_secs();
+        let jwt = self.sign_jwt(now_secs)?;
+        let auth_header = jwt.to_bearer_header()?;
+        let base = self.cfg.api_base_url.trim_end_matches('/');
+        let url = format!("{base}/repos/{org}/{repo}/installation");
+        let timeout = Duration::from_secs(self.cfg.mint_timeout_secs);
+        let req = self
+            .client
+            .get(url)
+            .header(http::header::AUTHORIZATION, auth_header)
+            .header(http::header::ACCEPT, "application/vnd.github+json")
+            .header("x-github-api-version", "2022-11-28")
+            .header(http::header::USER_AGENT, "oab-sentinel");
+        let resp = tokio::time::timeout(timeout, req.send())
+            .await
+            .map_err(|_| AppTokenError::MintTimeout)?
+            .map_err(|e| AppTokenError::MintHttp(e.to_string()))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(AppTokenError::InstallationNotFound(repo_key.to_string()));
+        }
+        if !status.is_success() {
+            return Err(AppTokenError::MintStatus(status.as_u16()));
+        }
+        let (owned_resp, _) = read_mint_response_frames(resp, timeout).await?;
+        #[derive(Deserialize)]
+        struct InstallResp {
+            id: u64,
+        }
+        let parsed: InstallResp = serde_json::from_slice(owned_resp.as_slice())
+            .map_err(|e| AppTokenError::MintResponse(format!("invalid installation JSON: {e}")))?;
+        if parsed.id == 0 {
+            return Err(AppTokenError::MintResponse(
+                "installation id must be non-zero".into(),
+            ));
+        }
+        Ok(parsed.id)
+    }
+
+    /// Mint (or return cached) single-repo, strictly read-only installation token for card title
+    /// enrichment (`TokenPurpose::Enrich`, `#498`).
+    ///
+    /// Exact minimal permission sets:
+    /// - Issue routes (`is_issue = true`): `{"issues": "read"}`
+    /// - Merge PR routes (`is_issue = false, include_ci = true`):
+    ///   `{"pull_requests": "read", "statuses": "read", "checks": "read"}`
+    /// - Non-merge PR routes (`is_issue = false, include_ci = false`):
+    ///   `{"pull_requests": "read"}`
+    pub async fn mint_for_enrich(
+        &self,
+        org: &str,
+        repo: &str,
+        is_issue: bool,
+        include_ci: bool,
+    ) -> Result<MintOutcome, AppTokenError> {
+        validate_repo_segment(org).map_err(|e| AppTokenError::MintResponse(e.to_string()))?;
+        validate_repo_segment(repo).map_err(|e| AppTokenError::MintResponse(e.to_string()))?;
+        let installation_id = self.resolve_installation_for_enrich(org, repo).await?;
+        let mut perms = BTreeMap::new();
+        if is_issue {
+            perms.insert("issues", "read");
+        } else {
+            perms.insert("pull_requests", "read");
+            if include_ci {
+                perms.insert("statuses", "read");
+                perms.insert("checks", "read");
+            }
+        }
+        let key = CacheKey {
+            purpose: TokenPurpose::Enrich,
+            org_repo: format!("{org}/{repo}").to_ascii_lowercase(),
+            scope: canonical_scope_key(&perms),
+        };
+        self.get_or_mint_with_installation(key, installation_id, repo, &perms)
+            .await
+    }
+
+    async fn get_or_mint_with_installation(
         &self,
         key: CacheKey,
-        org: &str,
+        installation_id: u64,
         repo: &str,
         perms: &BTreeMap<&'static str, &'static str>,
     ) -> Result<MintOutcome, AppTokenError> {
@@ -820,7 +1158,9 @@ impl AppTokenProvider {
                     finished: false,
                 };
                 let now = unix_now_secs();
-                let res = self.mint_upstream(org, repo, perms, now).await;
+                let res = self
+                    .mint_upstream_with_installation(installation_id, repo, perms, now)
+                    .await;
                 if let Ok(ref minted) = res {
                     self.store_cache(key, minted.clone(), now);
                 }
@@ -860,16 +1200,15 @@ impl AppTokenProvider {
         cache.insert(key, CachedEntry { minted });
     }
 
-    async fn mint_upstream(
+    async fn mint_upstream_with_installation(
         &self,
-        org: &str,
+        installation_id: u64,
         expected_repo: &str,
         requested_perms: &BTreeMap<&'static str, &'static str>,
         now: u64,
     ) -> Result<MintedToken, AppTokenError> {
         let jwt = self.sign_jwt(now)?;
         let auth_header = jwt.to_bearer_header()?;
-        let installation_id = self.installation_id_for_org(org);
         let base = self.cfg.api_base_url.trim_end_matches('/');
         let url = format!("{base}/app/installations/{installation_id}/access_tokens");
         let body = serde_json::json!({
@@ -1856,5 +2195,530 @@ mod tests {
             .unwrap();
         assert!(!outcome.from_cache);
         assert_eq!(outcome.minted.token.as_str(), "ghs_multiframe_secret_1");
+    }
+
+    #[test]
+    fn origin_binding_matches_exact_scheme_host_port_only_498() {
+        let pem = test_helpers::generate_test_rsa_pem();
+        let provider = AppTokenProvider::from_pem_bytes(
+            test_cfg("https://api.github.com".into()),
+            &pem,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        assert!(provider.matches_upstream_origin("https://api.github.com"));
+        assert!(provider.matches_upstream_origin("https://API.GITHUB.COM:443/repos/a/b"));
+        assert!(!provider.matches_upstream_origin("http://api.github.com"));
+        assert!(!provider.matches_upstream_origin("https://api.github.com:8443"));
+        assert!(!provider.matches_upstream_origin("https://evil.example.test:443"));
+        assert!(!provider.matches_upstream_origin("not-a-url"));
+    }
+
+    #[tokio::test]
+    async fn mint_for_enrich_exact_permission_sets_and_readonly_498() {
+        let captured = Arc::new(Mutex::new(Vec::<BTreeMap<String, String>>::new()));
+        let cap = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/app/installations/198724496/access_tokens",
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let cap = Arc::clone(&cap);
+                async move {
+                    let perms: BTreeMap<String, String> =
+                        serde_json::from_value(body["permissions"].clone()).unwrap();
+                    cap.lock().unwrap().push(perms.clone());
+                    let exp = format_rfc3339_utc(unix_now_secs() + 3600);
+                    axum::Json(serde_json::json!({
+                        "token": "ghs_enrich_perm_check",
+                        "expires_at": exp,
+                        "repository_selection": "selected",
+                        "repositories": [{ "name": "yilai" }],
+                        "permissions": body["permissions"]
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let pem = test_helpers::generate_test_rsa_pem();
+        let mut cfg = test_cfg(format!("http://{addr}"));
+        cfg.installations.insert("ttmuse".into(), 198724496);
+        let provider = AppTokenProvider::from_pem_bytes(cfg, &pem, reqwest::Client::new()).unwrap();
+
+        // 1. Merge PR (is_issue=false, include_ci=true): pull_requests + statuses + checks ONLY (no issues)
+        provider
+            .mint_for_enrich("ttmuse", "yilai", false, true)
+            .await
+            .unwrap();
+        // 2. Non-merge PR (is_issue=false, include_ci=false): pull_requests ONLY
+        provider
+            .mint_for_enrich("ttmuse", "yilai", false, false)
+            .await
+            .unwrap();
+        // 3. Issue route (is_issue=true, include_ci=false): issues ONLY
+        provider
+            .mint_for_enrich("ttmuse", "yilai", true, false)
+            .await
+            .unwrap();
+
+        let recorded = captured.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(
+            recorded[0],
+            BTreeMap::from([
+                ("checks".into(), "read".into()),
+                ("pull_requests".into(), "read".into()),
+                ("statuses".into(), "read".into()),
+            ])
+        );
+        assert!(!recorded[0].contains_key("issues"));
+        assert_eq!(
+            recorded[1],
+            BTreeMap::from([("pull_requests".into(), "read".into())])
+        );
+        assert_eq!(
+            recorded[2],
+            BTreeMap::from([("issues".into(), "read".into())])
+        );
+    }
+
+    #[tokio::test]
+    async fn mint_for_enrich_discovery_cross_repo_404_no_poisoning_and_singleflight_498() {
+        let missing_hits = Arc::new(AtomicUsize::new(0));
+        let installed_hits = Arc::new(AtomicUsize::new(0));
+        let sf_hits = Arc::new(AtomicUsize::new(0));
+        let sf_entered = Arc::new(tokio::sync::Notify::new());
+        let sf_release = Arc::new(tokio::sync::Notify::new());
+
+        let mh = Arc::clone(&missing_hits);
+        let ih = Arc::clone(&installed_hits);
+        let sh = Arc::clone(&sf_hits);
+        let sfe = Arc::clone(&sf_entered);
+        let sfr = Arc::clone(&sf_release);
+
+        let app = Router::new()
+            .route(
+                "/repos/sel-org/missing-repo/installation",
+                axum::routing::get(move || {
+                    let mh = Arc::clone(&mh);
+                    async move {
+                        mh.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::NOT_FOUND
+                    }
+                }),
+            )
+            .route(
+                "/repos/sel-org/installed-repo/installation",
+                axum::routing::get(move || {
+                    let ih = Arc::clone(&ih);
+                    async move {
+                        ih.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({ "id": 777001 }))
+                    }
+                }),
+            )
+            .route(
+                "/repos/sf-org/sf-repo/installation",
+                axum::routing::get(move || {
+                    let sh = Arc::clone(&sh);
+                    let sfe = Arc::clone(&sfe);
+                    let sfr = Arc::clone(&sfr);
+                    async move {
+                        sh.fetch_add(1, Ordering::SeqCst);
+                        sfe.notify_one();
+                        sfr.notified().await;
+                        axum::Json(serde_json::json!({ "id": 777002 }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let pem = test_helpers::generate_test_rsa_pem();
+        let provider = Arc::new(
+            AppTokenProvider::from_pem_bytes(
+                test_cfg(format!("http://{addr}")),
+                &pem,
+                reqwest::Client::new(),
+            )
+            .unwrap(),
+        );
+
+        // 1. 404 on sel-org/missing-repo is negatively cached for that repo...
+        let e1 = provider
+            .resolve_installation_for_enrich("sel-org", "missing-repo")
+            .await
+            .unwrap_err();
+        assert!(matches!(e1, AppTokenError::InstallationNotFound(_)));
+        let e2 = provider
+            .resolve_installation_for_enrich("sel-org", "missing-repo")
+            .await
+            .unwrap_err();
+        assert!(matches!(e2, AppTokenError::InstallationNotFound(_)));
+        assert_eq!(missing_hits.load(Ordering::SeqCst), 1);
+
+        // ...but NEVER poisons sel-org/installed-repo under the same owner!
+        let id = provider
+            .resolve_installation_for_enrich("sel-org", "installed-repo")
+            .await
+            .expect("selected-repo sibling must not be poisoned by 404 on another repo");
+        assert_eq!(id, 777001);
+        assert_eq!(installed_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Deterministic singleflight discovery concurrency test (8 callers -> 1 upstream GET)
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let p = Arc::clone(&provider);
+            let b = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                p.resolve_installation_for_enrich("sf-org", "sf-repo").await
+            }));
+        }
+        sf_entered.notified().await;
+        // Let all 7 waiters subscribe before releasing the single upstream discovery call.
+        tokio::task::yield_now().await;
+        sf_release.notify_one();
+        for h in handles {
+            assert_eq!(h.await.unwrap().unwrap(), 777002);
+        }
+        assert_eq!(
+            sf_hits.load(Ordering::SeqCst),
+            1,
+            "8 concurrent resolve_installation_for_enrich calls must coalesce into 1 upstream GET"
+        );
+    }
+
+    #[tokio::test]
+    async fn mint_for_enrich_discovery_negative_cases_not_negatively_cached_498() {
+        let hits_500 = Arc::new(AtomicUsize::new(0));
+        let hits_403 = Arc::new(AtomicUsize::new(0));
+        let hits_429 = Arc::new(AtomicUsize::new(0));
+        let hits_bad_json = Arc::new(AtomicUsize::new(0));
+        let hits_zero_id = Arc::new(AtomicUsize::new(0));
+
+        let h500 = Arc::clone(&hits_500);
+        let h403 = Arc::clone(&hits_403);
+        let h429 = Arc::clone(&hits_429);
+        let hbj = Arc::clone(&hits_bad_json);
+        let hzi = Arc::clone(&hits_zero_id);
+
+        let app = Router::new()
+            .route(
+                "/repos/neg/e500/installation",
+                axum::routing::get(move || {
+                    let h = Arc::clone(&h500);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            )
+            .route(
+                "/repos/neg/e403/installation",
+                axum::routing::get(move || {
+                    let h = Arc::clone(&h403);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::FORBIDDEN
+                    }
+                }),
+            )
+            .route(
+                "/repos/neg/e429/installation",
+                axum::routing::get(move || {
+                    let h = Arc::clone(&h429);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::TOO_MANY_REQUESTS
+                    }
+                }),
+            )
+            .route(
+                "/repos/neg/badjson/installation",
+                axum::routing::get(move || {
+                    let h = Arc::clone(&hbj);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        "not-json"
+                    }
+                }),
+            )
+            .route(
+                "/repos/neg/zeroid/installation",
+                axum::routing::get(move || {
+                    let h = Arc::clone(&hzi);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({ "id": 0 }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let pem = test_helpers::generate_test_rsa_pem();
+        let provider = AppTokenProvider::from_pem_bytes(
+            test_cfg(format!("http://{addr}")),
+            &pem,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        for _ in 0..2 {
+            assert_eq!(
+                provider
+                    .resolve_installation_for_enrich("neg", "e500")
+                    .await
+                    .unwrap_err(),
+                AppTokenError::MintStatus(500)
+            );
+            assert_eq!(
+                provider
+                    .resolve_installation_for_enrich("neg", "e403")
+                    .await
+                    .unwrap_err(),
+                AppTokenError::MintStatus(403)
+            );
+            assert_eq!(
+                provider
+                    .resolve_installation_for_enrich("neg", "e429")
+                    .await
+                    .unwrap_err(),
+                AppTokenError::MintStatus(429)
+            );
+            assert!(matches!(
+                provider
+                    .resolve_installation_for_enrich("neg", "badjson")
+                    .await
+                    .unwrap_err(),
+                AppTokenError::MintResponse(_)
+            ));
+            assert!(matches!(
+                provider
+                    .resolve_installation_for_enrich("neg", "zeroid")
+                    .await
+                    .unwrap_err(),
+                AppTokenError::MintResponse(_)
+            ));
+        }
+        assert_eq!(hits_500.load(Ordering::SeqCst), 2);
+        assert_eq!(hits_403.load(Ordering::SeqCst), 2);
+        assert_eq!(hits_429.load(Ordering::SeqCst), 2);
+        assert_eq!(hits_bad_json.load(Ordering::SeqCst), 2);
+        assert_eq!(hits_zero_id.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn mint_for_enrich_negative_scope_omitted_repositories_and_expiry_498() {
+        let mode = Arc::new(AtomicUsize::new(0));
+        let m = Arc::clone(&mode);
+        let app = Router::new().route(
+            "/app/installations/198724496/access_tokens",
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let m = Arc::clone(&m);
+                async move {
+                    let cur = m.load(Ordering::SeqCst);
+                    let valid_exp = format_rfc3339_utc(unix_now_secs() + 3600);
+                    let payload = match cur {
+                        // 0: omitted `repositories` field -> must fail closed with MintScopeMismatch
+                        0 => serde_json::json!({
+                            "token": "ghs_omit_repos",
+                            "expires_at": valid_exp,
+                            "repository_selection": "selected",
+                            "permissions": body["permissions"]
+                        }),
+                        // 1: repository_selection == "all"
+                        1 => serde_json::json!({
+                            "token": "ghs_sel_all",
+                            "expires_at": valid_exp,
+                            "repository_selection": "all",
+                            "repositories": [{ "name": "yilai" }],
+                            "permissions": body["permissions"]
+                        }),
+                        // 2: extra write permission granted
+                        2 => serde_json::json!({
+                            "token": "ghs_extra_perm",
+                            "expires_at": valid_exp,
+                            "repository_selection": "selected",
+                            "repositories": [{ "name": "yilai" }],
+                            "permissions": { "issues": "write" }
+                        }),
+                        // 3: expires_at in the past
+                        3 => serde_json::json!({
+                            "token": "ghs_past_exp",
+                            "expires_at": format_rfc3339_utc(unix_now_secs().saturating_sub(60)),
+                            "repository_selection": "selected",
+                            "repositories": [{ "name": "yilai" }],
+                            "permissions": body["permissions"]
+                        }),
+                        // 4: expires_at beyond 90m ceiling
+                        _ => serde_json::json!({
+                            "token": "ghs_far_exp",
+                            "expires_at": format_rfc3339_utc(unix_now_secs() + 7200),
+                            "repository_selection": "selected",
+                            "repositories": [{ "name": "yilai" }],
+                            "permissions": body["permissions"]
+                        }),
+                    };
+                    axum::Json(payload)
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let pem = test_helpers::generate_test_rsa_pem();
+        let mut cfg = test_cfg(format!("http://{addr}"));
+        cfg.installations.insert("ttmuse".into(), 198724496);
+        let provider = AppTokenProvider::from_pem_bytes(cfg, &pem, reqwest::Client::new()).unwrap();
+
+        for case in 0..5 {
+            mode.store(case, Ordering::SeqCst);
+            let err = provider
+                .mint_for_enrich("ttmuse", "yilai", true, false)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AppTokenError::MintScopeMismatch(_)),
+                "case {case} expected MintScopeMismatch, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn token_purpose_enrich_cache_isolation_498() {
+        let mint_hits = Arc::new(AtomicUsize::new(0));
+        let mh = Arc::clone(&mint_hits);
+        let app = Router::new().route(
+            "/app/installations/198724496/access_tokens",
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let mh = Arc::clone(&mh);
+                async move {
+                    let n = mh.fetch_add(1, Ordering::SeqCst) + 1;
+                    let exp = format_rfc3339_utc(unix_now_secs() + 3600);
+                    axum::Json(serde_json::json!({
+                        "token": format!("ghs_isolated_{n}"),
+                        "expires_at": exp,
+                        "repository_selection": "selected",
+                        "repositories": [{ "name": "openab-sentinel" }],
+                        "permissions": body["permissions"]
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let pem = test_helpers::generate_test_rsa_pem();
+        let mut cfg = test_cfg(format!("http://{addr}"));
+        cfg.installations.insert("openabdev".into(), 198724496);
+        let provider = AppTokenProvider::from_pem_bytes(cfg, &pem, reqwest::Client::new()).unwrap();
+
+        let proxy_perms = BTreeMap::from([("issues", "read")]);
+        let proxy_tok = provider
+            .mint_for_proxy("openabdev", "openab-sentinel", &proxy_perms)
+            .await
+            .unwrap();
+        assert!(!proxy_tok.from_cache);
+
+        let vend_tok = provider
+            .mint_for_vend("openabdev", "openab-sentinel", GitPermission::Read)
+            .await
+            .unwrap();
+        assert!(!vend_tok.from_cache);
+
+        // Enrich with identical (org, repo, issues:read) MUST NOT hit Proxy or Vend cache!
+        let enrich_tok = provider
+            .mint_for_enrich("openabdev", "openab-sentinel", true, false)
+            .await
+            .unwrap();
+        assert!(!enrich_tok.from_cache);
+        assert_ne!(
+            enrich_tok.minted.token.as_str(),
+            proxy_tok.minted.token.as_str()
+        );
+        assert_ne!(
+            enrich_tok.minted.token.as_str(),
+            vend_tok.minted.token.as_str()
+        );
+        assert_eq!(mint_hits.load(Ordering::SeqCst), 3);
+
+        // Second Enrich call hits Enrich cache.
+        let enrich_tok2 = provider
+            .mint_for_enrich("openabdev", "openab-sentinel", true, false)
+            .await
+            .unwrap();
+        assert!(enrich_tok2.from_cache);
+        assert_eq!(
+            enrich_tok2.minted.token.as_str(),
+            enrich_tok.minted.token.as_str()
+        );
+        assert_eq!(mint_hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn enrich_token_cache_refreshes_when_within_margin_498() {
+        let mint_hits = Arc::new(AtomicUsize::new(0));
+        let mth = Arc::clone(&mint_hits);
+        let app = Router::new().route(
+            "/app/installations/198724496/access_tokens",
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let mth = Arc::clone(&mth);
+                async move {
+                    let n = mth.fetch_add(1, Ordering::SeqCst) + 1;
+                    let ttl = if n == 1 { 60 } else { 3600 };
+                    let exp = format_rfc3339_utc(unix_now_secs() + ttl);
+                    axum::Json(serde_json::json!({
+                        "token": format!("ghs_enrich_v{n}"),
+                        "expires_at": exp,
+                        "repository_selection": "selected",
+                        "repositories": [{ "name": "openab-sentinel" }],
+                        "permissions": body["permissions"]
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let pem = test_helpers::generate_test_rsa_pem();
+        let mut cfg = test_cfg(format!("http://{addr}"));
+        cfg.installations.insert("openabdev".to_string(), 198724496);
+        let provider = AppTokenProvider::from_pem_bytes(cfg, &pem, reqwest::Client::new()).unwrap();
+
+        let first = provider
+            .mint_for_enrich("openabdev", "openab-sentinel", true, false)
+            .await
+            .unwrap();
+        assert_eq!(first.minted.token.as_str(), "ghs_enrich_v1");
+        assert!(!first.from_cache);
+
+        let second = provider
+            .mint_for_enrich("openabdev", "openab-sentinel", true, false)
+            .await
+            .unwrap();
+        assert_eq!(second.minted.token.as_str(), "ghs_enrich_v2");
+        assert!(!second.from_cache);
+        assert_eq!(mint_hits.load(Ordering::SeqCst), 2);
     }
 }

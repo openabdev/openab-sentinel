@@ -8717,6 +8717,7 @@ decision = "hold"
                     "POST",
                     "/repos/title481/demo/issues/482/comments",
                     Some(br#"{"body":"burst"}"#),
+                    None,
                 )
                 .await
             }));
@@ -8960,5 +8961,1022 @@ decision = "hold"
             .get_event(&id4, time::OffsetDateTime::now_utc())
             .unwrap();
         assert_eq!(ev4.title, "run #51001");
+    }
+
+    fn audit_records_498(f: &Ht) -> Vec<serde_json::Value> {
+        let text = String::from_utf8_lossy(&f.audit.lock().unwrap()).into_owned();
+        text.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .collect()
+    }
+
+    /// Helper: start a custom HTTPS mock server trusted by `Ht` (`https://localhost:{port}`)
+    /// so GitHub App discovery/mint endpoints and GitHub REST API endpoints share the EXACT
+    /// same normalized origin (`#498` R2 blocker #1).
+    async fn start_custom_https_mock<F, Fut>(
+        handler: F,
+    ) -> (
+        Upstream,
+        Arc<Mutex<Vec<(String, String, Vec<(String, String)>, Vec<u8>)>>>,
+    )
+    where
+        F: Fn(String, String, Vec<(String, String)>, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = (u16, Vec<(String, String)>, Vec<u8>)> + Send + 'static,
+    {
+        let (server, ca_der) = tls_server_config(b"http/1.1");
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind custom mock");
+        let addr = listener.local_addr().expect("custom mock addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let handler = Arc::new(handler);
+        let (h, rec) = (Arc::clone(&hits), Arc::clone(&recorded));
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                h.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                let rec = Arc::clone(&rec);
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    if let Ok(tls) = acceptor.accept(tcp).await {
+                        let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let rec = Arc::clone(&rec);
+                            let handler = Arc::clone(&handler);
+                            async move {
+                                let method = req.method().as_str().to_string();
+                                let uri = req.uri().to_string();
+                                let headers: Vec<(String, String)> = req
+                                    .headers()
+                                    .iter()
+                                    .map(|(k, v)| {
+                                        (
+                                            k.as_str().to_ascii_lowercase(),
+                                            String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                                        )
+                                    })
+                                    .collect();
+                                let body = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|c| c.to_bytes().to_vec())
+                                    .unwrap_or_default();
+                                rec.lock().unwrap().push((
+                                    method.clone(),
+                                    uri.clone(),
+                                    headers.clone(),
+                                    body.clone(),
+                                ));
+                                let (status, resp_headers, resp_body) =
+                                    handler(method, uri, headers, body).await;
+                                let mut rb = Response::builder().status(status);
+                                for (k, v) in resp_headers {
+                                    rb = rb.header(k, v);
+                                }
+                                Ok::<_, hyper::Error>(
+                                    rb.body(Full::new(Bytes::from(resp_body))).unwrap(),
+                                )
+                            }
+                        });
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(tls), svc)
+                            .await;
+                    }
+                });
+            }
+        });
+        (Upstream::from_parts(addr, hits, ca_der), recorded)
+    }
+
+    #[tokio::test]
+    async fn github_app_title_enrichment_four_step_fallback_chain_498() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let minted_perms: Arc<Mutex<Vec<std::collections::BTreeMap<String, String>>>> =
+            Arc::default();
+        let mp = Arc::clone(&minted_perms);
+        let merged_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let mb = Arc::clone(&merged_bodies);
+
+        let (up, recorded) = start_custom_https_mock(move |method, uri, headers, body| {
+            let mp = Arc::clone(&mp);
+            let mb = Arc::clone(&mb);
+            async move {
+                let auth = headers
+                    .iter()
+                    .find(|(k, _)| k == "authorization")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("");
+                let json_hdr = vec![("content-type".to_string(), "application/json".to_string())];
+
+                // App installation discovery
+                if method == "GET" && uri == "/repos/app498-ttmuse/yilai/installation" {
+                    return (200, json_hdr, br#"{"id":777498}"#.to_vec());
+                }
+                if method == "GET" && uri.ends_with("/installation") {
+                    return (404, json_hdr, br#"{"message":"Not Found"}"#.to_vec());
+                }
+
+                // App token minting
+                if method == "POST" && uri == "/app/installations/777498/access_tokens" {
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or_default();
+                    let perms: std::collections::BTreeMap<String, String> =
+                        serde_json::from_value(parsed["permissions"].clone()).unwrap_or_default();
+                    mp.lock().unwrap().push(perms);
+                    let exp = crate::github_app::format_rfc3339_utc(
+                        crate::github_app::unix_now_secs() + 3600,
+                    );
+                    let resp = serde_json::json!({
+                        "token": "ghs_app_enrich_498_token",
+                        "expires_at": exp,
+                        "repository_selection": "selected",
+                        "repositories": [{ "name": "yilai" }],
+                        "permissions": parsed["permissions"]
+                    });
+                    return (201, json_hdr, serde_json::to_vec(&resp).unwrap());
+                }
+
+                // Step 1: Private cross-owner repo (only App token succeeds; PAT returns 404)
+                if method == "GET" && uri == "/repos/app498-ttmuse/yilai/pulls/12" {
+                    if auth == "Bearer ghs_app_enrich_498_token" {
+                        let resp = serde_json::json!({
+                            "number": 12,
+                            "title": "Private Yilai App Fix",
+                            "user": { "login": "alice" },
+                            "head": { "sha": "deadbeef49800001" },
+                            "base": { "repo": { "private": true } },
+                            "additions": 10,
+                            "deletions": 2,
+                            "changed_files": 1
+                        });
+                        return (200, json_hdr, serde_json::to_vec(&resp).unwrap());
+                    }
+                    return (404, json_hdr, br#"{"message":"Not Found"}"#.to_vec());
+                }
+                if method == "GET"
+                    && uri.starts_with("/repos/app498-ttmuse/yilai/commits/deadbeef49800001/")
+                {
+                    if uri.ends_with("/status") {
+                        return (
+                            200,
+                            json_hdr,
+                            br#"{"state":"success","statuses":[]}"#.to_vec(),
+                        );
+                    }
+                    return (200, json_hdr, br#"{"check_runs":[]}"#.to_vec());
+                }
+                if method == "PUT" && uri == "/repos/app498-ttmuse/yilai/pulls/12/merge" {
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    mb.lock().unwrap().push(v);
+                    return (200, json_hdr, br#"{"merged":true}"#.to_vec());
+                }
+
+                // Step 2: PAT fallback (only PAT succeeds; App discovery 404, Keyless 404)
+                if method == "GET" && uri == "/repos/app498-pat-org/repo/issues/7" {
+                    if auth == "Bearer ghp_transition_pat_498" {
+                        return (
+                            200,
+                            json_hdr,
+                            br#"{"title":"PAT Fallback Issue Title","user":{"login":"bob"}}"#
+                                .to_vec(),
+                        );
+                    }
+                    return (404, json_hdr, br#"{"message":"Not Found"}"#.to_vec());
+                }
+
+                // Step 3: Keyless public API fallback (App discovery 404, PAT 404, Keyless 200)
+                if method == "GET" && uri == "/repos/app498-pub-org/repo/issues/9" {
+                    if auth.is_empty() {
+                        return (
+                            200,
+                            json_hdr,
+                            br#"{"title":"Public Keyless Issue Title","user":{"login":"carol"}}"#
+                                .to_vec(),
+                        );
+                    }
+                    return (404, json_hdr, br#"{"message":"Not Found"}"#.to_vec());
+                }
+
+                // Step 4: All tiers fail -> honest fallback
+                (404, json_hdr, br#"{"message":"Not Found"}"#.to_vec())
+            }
+        })
+        .await;
+
+        let port = up.addr.port();
+        let tok_dir = Scratch::new("app498_pat");
+        let tok_path = tok_dir.path().join("enrichment.tok");
+        std::fs::write(&tok_path, "ghp_transition_pat_498\n").unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+enrichment_token_file = "{}"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT", "POST"]
+path_patterns = [
+    "/repos/*/*/pulls/*/merge",
+    "/repos/*/*/issues/*/comments",
+]
+decision = "hold"
+"#,
+            tok_path.display()
+        );
+        let opts = Opts {
+            limits: Limits {
+                hold: Duration::from_secs(30),
+                max_total: 32,
+                max_per_identity: 32,
+                cooldown: Duration::ZERO,
+            },
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f = Ht::with("app498_chain_e2e", &up, opts).await;
+
+        // Wire origin-matched AppTokenProvider (SAME origin as route: https://{HOST}:{port})
+        let pem = crate::github_app::test_helpers::generate_test_rsa_pem();
+        let app_cfg = ap_core::config::GitHubApp {
+            app_id: 999498,
+            installation_id: 1,
+            installations: std::collections::BTreeMap::new(),
+            private_key_file: "/dev/null".to_string(),
+            api_base_url: format!("https://{HOST}:{port}"),
+            token_refresh_margin_secs: 300,
+            mint_timeout_secs: 5,
+            vend_route: "github".to_string(),
+        };
+        let provider = Arc::new(
+            crate::github_app::AppTokenProvider::from_pem_bytes(
+                app_cfg,
+                &pem,
+                f.app.client.clone(),
+            )
+            .expect("provider"),
+        );
+        let loaded_gen = f.app.policy.current().map(|l| l.generation).unwrap_or(1);
+        *f.app.github_app.write().unwrap() = Some(provider);
+        f.app
+            .github_app_generation
+            .store(loaded_gen, std::sync::atomic::Ordering::SeqCst);
+
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: false,
+            require_passkey_session: false,
+            owner_identities: Vec::new(),
+        });
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+            .expect("attach GateStore");
+        apns.set_publish_identity(Some("alice@example.test".to_string()));
+        let mut rx = store.subscribe();
+
+        async fn wait_title(
+            rx: &mut tokio::sync::broadcast::Receiver<sentinel_gate_core::GateEvent>,
+            event_id: &str,
+            expected: &str,
+        ) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let ev = tokio::time::timeout_at(deadline, rx.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("timeout waiting for {event_id} title {expected:?}"))
+                    .expect("broadcast closed");
+                if ev.id == event_id && ev.title == expected {
+                    return;
+                }
+            }
+        }
+
+        // 1. Step 1 (App tier): private cross-owner merge PR -> resolves title, pins SHA, AND approves cleanly!
+        let mut req1 = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/app498-ttmuse/yilai/pulls/12/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        req1.headers_mut().insert(
+            "authorization",
+            "Bearer caller_secret_AbCd_498".parse().unwrap(),
+        );
+        let (p1, b1) = f.send(req1).await.unwrap();
+        assert_eq!(p1.status.as_u16(), 202);
+        let id1 = serde_json::from_slice::<serde_json::Value>(&b1).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_title(&mut rx, &id1, "Private Yilai App Fix").await;
+        // Approve the held merge -> revalidation MUST use App token (not 404 PAT) and pin sha!
+        assert_eq!(
+            f.app.hold.approve(&id1, "alice").await,
+            crate::hold::ApproveResult::Success
+        );
+        // Wait for async merge forward to complete.
+        until("pinned merge forwarded with sha", || {
+            !merged_bodies.lock().unwrap().is_empty()
+        })
+        .await;
+        assert_eq!(
+            merged_bodies.lock().unwrap()[0]["sha"].as_str(),
+            Some("deadbeef49800001"),
+            "approved App-enriched merge must inject pinned head_sha"
+        );
+        // Exact permission key set checks:
+        // - First mint (merge enrichment): pull_requests + statuses + checks (NO issues)
+        // - Second mint (SHA revalidation): pull_requests ONLY (NO issues, NO statuses, NO checks)
+        {
+            let perms = minted_perms.lock().unwrap();
+            assert_eq!(perms.len(), 2);
+            assert_eq!(
+                perms[0],
+                std::collections::BTreeMap::from([
+                    ("checks".into(), "read".into()),
+                    ("pull_requests".into(), "read".into()),
+                    ("statuses".into(), "read".into()),
+                ])
+            );
+            assert!(!perms[0].contains_key("issues"));
+            assert_eq!(
+                perms[1],
+                std::collections::BTreeMap::from([("pull_requests".into(), "read".into())])
+            );
+        }
+
+        // 2. Step 2 (PAT fallback): App 404 -> PAT resolves; failures_total stays 0!
+        let mut req2 = f
+            .builder(
+                &f.key,
+                "POST",
+                "/github/repos/app498-pat-org/repo/issues/7/comments",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"body":"hi"}"#))
+            .unwrap();
+        req2.headers_mut().insert(
+            "authorization",
+            "token CALLER_SECRET_AbCd_498".parse().unwrap(),
+        );
+        let (p2, b2) = f.send(req2).await.unwrap();
+        assert_eq!(p2.status.as_u16(), 202);
+        let id2 = serde_json::from_slice::<serde_json::Value>(&b2).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_title(&mut rx, &id2, "PAT Fallback Issue Title").await;
+        let _ = f.app.hold.deny(&id2, "test");
+
+        // 3. Step 3 (Keyless public API fallback): App 404, PAT 404 -> Keyless resolves; failures_total stays 0!
+        let mut req3 = f
+            .builder(
+                &f.key,
+                "POST",
+                "/github/repos/app498-pub-org/repo/issues/9/comments",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"body":"hi"}"#))
+            .unwrap();
+        req3.headers_mut().insert(
+            "authorization",
+            "Basic Y2FsbGVyX3NlY3JldF9BYkNkXzQ5OA==".parse().unwrap(),
+        );
+        let (p3, b3) = f.send(req3).await.unwrap();
+        assert_eq!(p3.status.as_u16(), 202);
+        let id3 = serde_json::from_slice::<serde_json::Value>(&b3).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_title(&mut rx, &id3, "Public Keyless Issue Title").await;
+        let _ = f.app.hold.deny(&id3, "test");
+
+        // 4. Step 4 (All tiers fail -> 未取得標題, failures_total increments ONCE, not 3x!)
+        let req4 = f
+            .builder(
+                &f.key,
+                "POST",
+                "/github/repos/app498-none-org/repo/issues/11/comments",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"body":"hi"}"#))
+            .unwrap();
+        let (p4, b4) = f.send(req4).await.unwrap();
+        assert_eq!(p4.status.as_u16(), 202);
+        let id4 = serde_json::from_slice::<serde_json::Value>(&b4).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_title(&mut rx, &id4, crate::card_display::UNAVAILABLE_TITLE_LABEL).await;
+        let _ = f.app.hold.deny(&id4, "test");
+
+        // Assert exact per-source metrics (zero double-counting!)
+        let snap = f.app.enrichment_metrics.snapshot();
+        assert_eq!(snap.app_success_total, 1);
+        assert_eq!(snap.app_failures_total, 3);
+        assert_eq!(snap.pat_success_total, 1);
+        assert_eq!(snap.pat_failures_total, 2);
+        assert_eq!(snap.unauth_success_total, 1);
+        assert_eq!(snap.unauth_failures_total, 1);
+        assert_eq!(
+            snap.failures_total, 1,
+            "failures_total must increment at most once per failed request"
+        );
+        assert_eq!(snap.rate_limited_total, 0);
+
+        // Assert zero caller-credential leakage (case-insensitive substring across ALL non-merge-forward requests,
+        // including App discovery, App mint, and REST enrichment/revalidation!)
+        for (method, uri, headers, body) in recorded.lock().unwrap().iter() {
+            if (method == "PUT" && uri.ends_with("/merge")) || (method == "GET" && uri == "/user") {
+                // Approved passthrough forward and #204 acting-identity GET /user are the only
+                // paths permitted to carry caller auth; EVERY enrichment/discovery/mint/revalidation
+                // request MUST have zero caller credential!
+                continue;
+            }
+            for (_, v) in headers {
+                let lower = v.to_ascii_lowercase();
+                assert!(
+                    !lower.contains("caller_secret") && !lower.contains("y2fsbgvy"),
+                    "caller credential leaked to {method} {uri} header: {v}"
+                );
+            }
+            let body_lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+            assert!(
+                !body_lower.contains("caller_secret"),
+                "caller credential leaked in body to {method} {uri}"
+            );
+        }
+
+        // Assert structured `github_enrichment` audit records carry correlation fields + real HTTP status 404!
+        let enrich_recs: Vec<serde_json::Value> = audit_records_498(&f)
+            .into_iter()
+            .filter(|v| v["event"] == "github_enrichment")
+            .collect();
+        assert!(
+            enrich_recs.iter().any(|v| v["request_id"] == id1
+                && v["route"] == "github"
+                && v["org_repo"] == "app498-ttmuse/yilai"
+                && v["target"] == "pr#12"
+                && v["source"] == "app"
+                && v["outcome"] == "resolved"
+                && v["status"] == 200),
+            "missing correlated App resolved audit record: {enrich_recs:?}"
+        );
+        assert!(
+            enrich_recs.iter().any(|v| v["request_id"] == id2
+                && v["org_repo"] == "app498-pat-org/repo"
+                && v["source"] == "app"
+                && v["outcome"] == "failed"
+                && v["status"] == 404),
+            "missing App 404 status audit record: {enrich_recs:?}"
+        );
+        assert!(
+            enrich_recs.iter().any(|v| v["request_id"] == id4
+                && v["source"] == "none"
+                && v["outcome"] == "failed"
+                && v["failures_total"] == 1),
+            "missing final failed audit record with live metrics: {enrich_recs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_app_origin_mismatch_blocks_mint_and_app_only_merge_pin_approve_498() {
+        let live_sha = Arc::new(Mutex::new("app_only_sha_21".to_string()));
+        let ls = Arc::clone(&live_sha);
+        let merged_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let mb = Arc::clone(&merged_bodies);
+
+        let (up, recorded) = start_custom_https_mock(move |method, uri, headers, body| {
+            let ls = Arc::clone(&ls);
+            let mb = Arc::clone(&mb);
+            async move {
+                let auth = headers
+                    .iter()
+                    .find(|(k, _)| k == "authorization")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("");
+                let json_hdr = vec![("content-type".to_string(), "application/json".to_string())];
+                if method == "GET" && uri == "/repos/app498-only/repo/installation" {
+                    return (200, json_hdr, br#"{"id":888498}"#.to_vec());
+                }
+                if method == "POST" && uri == "/app/installations/888498/access_tokens" {
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or_default();
+                    let exp = crate::github_app::format_rfc3339_utc(
+                        crate::github_app::unix_now_secs() + 3600,
+                    );
+                    let resp = serde_json::json!({
+                        "token": "ghs_app_only_498_token",
+                        "expires_at": exp,
+                        "repository_selection": "selected",
+                        "repositories": [{ "name": "repo" }],
+                        "permissions": parsed["permissions"]
+                    });
+                    return (201, json_hdr, serde_json::to_vec(&resp).unwrap());
+                }
+                if method == "GET" && uri == "/repos/app498-only/repo/pulls/21" {
+                    if auth == "Bearer ghs_app_only_498_token" {
+                        let sha = ls.lock().unwrap().clone();
+                        let resp = serde_json::json!({
+                            "number": 21,
+                            "title": "App-Only Pinned Merge",
+                            "user": { "login": "alice" },
+                            "head": { "sha": sha },
+                            "base": { "repo": { "private": true } }
+                        });
+                        return (200, json_hdr, serde_json::to_vec(&resp).unwrap());
+                    }
+                    return (404, json_hdr, br#"{"message":"Not Found"}"#.to_vec());
+                }
+                if method == "GET" && uri.starts_with("/repos/app498-only/repo/commits/") {
+                    if uri.ends_with("/status") {
+                        return (
+                            200,
+                            json_hdr,
+                            br#"{"state":"success","statuses":[]}"#.to_vec(),
+                        );
+                    }
+                    return (200, json_hdr, br#"{"check_runs":[]}"#.to_vec());
+                }
+                if method == "PUT" && uri == "/repos/app498-only/repo/pulls/21/merge" {
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    mb.lock().unwrap().push(v);
+                    return (200, json_hdr, br#"{"merged":true}"#.to_vec());
+                }
+                (404, json_hdr, br#"{"message":"Not Found"}"#.to_vec())
+            }
+        })
+        .await;
+
+        // Separate mock server on a DIFFERENT port to prove origin-mismatch blocks minting!
+        let (other_up, other_recorded) = start_custom_https_mock(|_, _, _, _| async {
+            (
+                200,
+                vec![("content-type".to_string(), "application/json".to_string())],
+                br#"{"id":999999}"#.to_vec(),
+            )
+        })
+        .await;
+
+        let port = up.addr.port();
+        // App-only route: NO enrichment_token_file!
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT"]
+path_patterns = ["/repos/*/*/pulls/*/merge"]
+decision = "hold"
+"#
+        );
+        let opts = Opts {
+            limits: Limits {
+                hold: Duration::from_secs(30),
+                max_total: 32,
+                max_per_identity: 32,
+                cooldown: Duration::ZERO,
+            },
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f = Ht::with("app498_origin_and_app_only", &up, opts).await;
+        let pem = crate::github_app::test_helpers::generate_test_rsa_pem();
+        let loaded_gen = f.app.policy.current().map(|l| l.generation).unwrap_or(1);
+
+        // Part A: Mismatched origin -> MUST NOT call discovery/mint and MUST NOT send App token!
+        let mismatched_cfg = ap_core::config::GitHubApp {
+            app_id: 999498,
+            installation_id: 1,
+            installations: std::collections::BTreeMap::new(),
+            private_key_file: "/dev/null".to_string(),
+            api_base_url: format!("https://{HOST}:{}", other_up.addr.port()),
+            token_refresh_margin_secs: 300,
+            mint_timeout_secs: 5,
+            vend_route: "github".to_string(),
+        };
+        *f.app.github_app.write().unwrap() = Some(Arc::new(
+            crate::github_app::AppTokenProvider::from_pem_bytes(
+                mismatched_cfg,
+                &pem,
+                f.app.client.clone(),
+            )
+            .unwrap(),
+        ));
+        f.app
+            .github_app_generation
+            .store(loaded_gen, std::sync::atomic::Ordering::SeqCst);
+
+        let route = f
+            .app
+            .policy
+            .current()
+            .unwrap()
+            .cfg
+            .routes
+            .iter()
+            .find(|r| r.name == "github")
+            .unwrap()
+            .clone();
+        let card_mismatch = super::github_enrich::enrich_card_budgeted(
+            &f.app,
+            &route,
+            "PUT",
+            "/repos/app498-only/repo/pulls/21/merge",
+            Some(br#"{"merge_method":"squash"}"#),
+            Some("req-mismatch"),
+        )
+        .await;
+        assert_eq!(card_mismatch.enrichment_status, "lookup_failed");
+        assert!(
+            other_recorded.lock().unwrap().is_empty(),
+            "origin-mismatched AppTokenProvider must NEVER be called for another route's origin"
+        );
+        assert!(
+            !recorded.lock().unwrap().iter().any(|(_, _, hdrs, _)| {
+                hdrs.iter()
+                    .any(|(k, v)| k == "authorization" && v.contains("ghs_"))
+            }),
+            "no minted App token may be sent to an origin-mismatched route"
+        );
+
+        // Part B: Matching origin on App-only config (enrichment_token_file = None) ->
+        // pins head_sha, displays NO unpinned badge, approves with injected sha, and rejects moved sha!
+        let matched_cfg = ap_core::config::GitHubApp {
+            app_id: 999498,
+            installation_id: 1,
+            installations: std::collections::BTreeMap::new(),
+            private_key_file: "/dev/null".to_string(),
+            api_base_url: format!("https://{HOST}:{port}"),
+            token_refresh_margin_secs: 300,
+            mint_timeout_secs: 5,
+            vend_route: "github".to_string(),
+        };
+        *f.app.github_app.write().unwrap() = Some(Arc::new(
+            crate::github_app::AppTokenProvider::from_pem_bytes(
+                matched_cfg,
+                &pem,
+                f.app.client.clone(),
+            )
+            .unwrap(),
+        ));
+        f.app.enrichment_cache.lock().unwrap().clear();
+
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: false,
+            require_passkey_session: false,
+            owner_identities: Vec::new(),
+        });
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+            .expect("attach GateStore");
+        apns.set_publish_identity(Some("alice@example.test".to_string()));
+        let mut rx = store.subscribe();
+
+        let req = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/app498-only/repo/pulls/21/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        let (p, b) = f.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("title timeout")
+                .expect("closed");
+            if ev.id == id && ev.title == "App-Only Pinned Merge" {
+                assert!(
+                    !ev.title
+                        .contains(crate::card_display::MERGE_UNPINNED_SHA_BADGE),
+                    "App-only pinned merge must NOT show unpinned badge"
+                );
+                break;
+            }
+        }
+        assert_eq!(
+            f.app.hold.approve(&id, "alice").await,
+            crate::hold::ApproveResult::Success
+        );
+        until("app-only merge forwarded", || {
+            !merged_bodies.lock().unwrap().is_empty()
+        })
+        .await;
+        assert_eq!(
+            merged_bodies.lock().unwrap()[0]["sha"].as_str(),
+            Some("app_only_sha_21")
+        );
+
+        // Hold a second merge, mutate live head SHA before approval -> must fail closed (409)!
+        let req2 = f
+            .builder(
+                &f.key,
+                "PUT",
+                "/github/repos/app498-only/repo/pulls/21/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        let (p2, b2) = f.send(req2).await.unwrap();
+        assert_eq!(p2.status.as_u16(), 202);
+        let id2 = serde_json::from_slice::<serde_json::Value>(&b2).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let ev = tokio::time::timeout_at(deadline2, rx.recv())
+                .await
+                .expect("title2 timeout")
+                .expect("closed");
+            if ev.id == id2 && ev.title == "App-Only Pinned Merge" {
+                break;
+            }
+        }
+        *live_sha.lock().unwrap() = "moved_sha_99".to_string();
+        let _ = f.app.hold.approve(&id2, "alice").await;
+        until("head_sha_mismatch audit record", || {
+            audit_records_498(&f)
+                .iter()
+                .any(|v| v["request_id"] == id2 && v["code"] == "head_sha_mismatch")
+        })
+        .await;
+        assert_eq!(
+            merged_bodies.lock().unwrap().len(),
+            1,
+            "moved SHA must NOT forward merge upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_app_r2_cache_ttl_singleflight_barrier_and_dry_run_isolation_498() {
+        let sf_entered = Arc::new(tokio::sync::Notify::new());
+        let sf_release = Arc::new(tokio::sync::Notify::new());
+        let sf_hits = Arc::new(AtomicUsize::new(0));
+        let sfe = Arc::clone(&sf_entered);
+        let sfr = Arc::clone(&sf_release);
+        let sfh = Arc::clone(&sf_hits);
+
+        let (up, _recorded) = start_custom_https_mock(move |method, uri, headers, _body| {
+            let sfe = Arc::clone(&sfe);
+            let sfr = Arc::clone(&sfr);
+            let sfh = Arc::clone(&sfh);
+            async move {
+                let auth = headers
+                    .iter()
+                    .find(|(k, _)| k == "authorization")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("");
+                let json_hdr = vec![("content-type".to_string(), "application/json".to_string())];
+                // Case 1: App discovery returns 500 (transient), Keyless returns 429 (rate-limited)
+                if method == "GET" && uri == "/repos/r2-ttl/repo/installation" {
+                    return (500, json_hdr, br#"{"message":"Internal Error"}"#.to_vec());
+                }
+                if method == "GET" && uri == "/repos/r2-ttl/repo/issues/1" && auth.is_empty() {
+                    return (
+                        429,
+                        vec![
+                            ("content-type".to_string(), "application/json".to_string()),
+                            ("x-ratelimit-remaining".to_string(), "0".to_string()),
+                        ],
+                        br#"{"message":"rate limit"}"#.to_vec(),
+                    );
+                }
+                // Case 2: Barrier/Notify deterministic singleflight on keyless issue #2
+                if method == "GET" && uri == "/repos/r2-sf/repo/issues/2" {
+                    sfh.fetch_add(1, Ordering::SeqCst);
+                    sfe.notify_one();
+                    sfr.notified().await;
+                    return (
+                        200,
+                        json_hdr,
+                        br#"{"title":"Barrier Coalesced Title","user":{"login":"alice"}}"#.to_vec(),
+                    );
+                }
+                (404, json_hdr, br#"{"message":"Not Found"}"#.to_vec())
+            }
+        })
+        .await;
+
+        let port = up.addr.port();
+        let tail = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/repos/*/*/issues/*/comments"]
+decision = "hold"
+"#
+        );
+        let opts = Opts {
+            tail,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let f = Ht::with("app498_r2_semantics", &up, opts).await;
+        let route = f
+            .app
+            .policy
+            .current()
+            .unwrap()
+            .cfg
+            .routes
+            .iter()
+            .find(|r| r.name == "github")
+            .unwrap()
+            .clone();
+
+        // 1. Multi-step cache TTL (Item #8): App 500 + Keyless 429 must cache with short auth
+        //    failure TTL (5s), NOT 60s unauth rate-limit TTL, and preserve real status 500!
+        let pem = crate::github_app::test_helpers::generate_test_rsa_pem();
+        let loaded_gen = f.app.policy.current().map(|l| l.generation).unwrap_or(1);
+        let app_cfg = ap_core::config::GitHubApp {
+            app_id: 999498,
+            installation_id: 1,
+            installations: std::collections::BTreeMap::new(),
+            private_key_file: "/dev/null".to_string(),
+            api_base_url: format!("https://{HOST}:{port}"),
+            token_refresh_margin_secs: 300,
+            mint_timeout_secs: 5,
+            vend_route: "github".to_string(),
+        };
+        *f.app.github_app.write().unwrap() = Some(Arc::new(
+            crate::github_app::AppTokenProvider::from_pem_bytes(
+                app_cfg,
+                &pem,
+                f.app.client.clone(),
+            )
+            .unwrap(),
+        ));
+        f.app
+            .github_app_generation
+            .store(loaded_gen, std::sync::atomic::Ordering::SeqCst);
+
+        let card_ttl = super::github_enrich::enrich_card_budgeted(
+            &f.app,
+            &route,
+            "POST",
+            "/repos/r2-ttl/repo/issues/1/comments",
+            Some(br#"{"body":"test"}"#),
+            Some("req-ttl"),
+        )
+        .await;
+        assert_eq!(card_ttl.enrichment_status, "lookup_failed");
+        {
+            let cache = f.app.enrichment_cache.lock().unwrap();
+            let (_, entry) = cache.values().next().expect("cached failure entry");
+            assert_eq!(
+                entry.ttl,
+                Duration::from_secs(5),
+                "transient App 500 + Keyless 429 must NOT overwrite cache TTL to 60s"
+            );
+        }
+        let snap = f.app.enrichment_metrics.snapshot();
+        assert_eq!(snap.app_failures_total, 1);
+        assert_eq!(snap.unauth_failures_total, 1);
+        assert_eq!(snap.rate_limited_total, 1);
+        assert_eq!(snap.failures_total, 1);
+        assert!(
+            audit_records_498(&f).iter().any(|v| {
+                v["event"] == "github_enrichment"
+                    && v["request_id"] == "req-ttl"
+                    && v["source"] == "app"
+                    && v["status"] == 500
+            }),
+            "App MintStatus(500) must preserve real status=500 in structured audit log"
+        );
+
+        // 2. BudgetExhausted attribution (Item #11): does NOT attribute to app/pat/unauth tiers!
+        let held_permits = f
+            .app
+            .enrichment_slots
+            .clone()
+            .acquire_many_owned(super::github_enrich::MAX_CONCURRENT_ENRICHMENTS as u32)
+            .await
+            .unwrap();
+        let card_budget = super::github_enrich::enrich_card_budgeted(
+            &f.app,
+            &route,
+            "POST",
+            "/repos/r2-budget/repo/issues/99/comments",
+            Some(br#"{"body":"test"}"#),
+            Some("req-budget"),
+        )
+        .await;
+        assert_eq!(card_budget.enrichment_status, "lookup_failed");
+        let snap2 = f.app.enrichment_metrics.snapshot();
+        assert_eq!(snap2.failures_total, snap.failures_total + 1);
+        assert_eq!(snap2.app_failures_total, snap.app_failures_total);
+        assert_eq!(snap2.pat_failures_total, snap.pat_failures_total);
+        assert_eq!(snap2.unauth_failures_total, snap.unauth_failures_total);
+        drop(held_permits);
+
+        // 3. Dry-run semaphore isolation (Item #10): exhausting dry_run_enrichment_slots leaves
+        //    hold enrichment_slots completely unaffected!
+        let dry_permits = f
+            .app
+            .dry_run_enrichment_slots
+            .clone()
+            .acquire_many_owned(super::github_enrich::MAX_CONCURRENT_ENRICHMENTS as u32)
+            .await
+            .unwrap();
+        assert_eq!(
+            f.app.enrichment_slots.available_permits(),
+            super::github_enrich::MAX_CONCURRENT_ENRICHMENTS,
+            "dry-run semaphore saturation must not starve real hold enrichment_slots"
+        );
+        drop(dry_permits);
+
+        // 4. Deterministic Barrier/Notify singleflight test (Item #16): 6 concurrent callers -> 1 GET!
+        *f.app.github_app.write().unwrap() = None;
+        *f.app.enrichment_unauth_rate_limited_until.lock().unwrap() = None;
+        let barrier = Arc::new(tokio::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            let app = Arc::clone(&f.app);
+            let r = route.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                super::github_enrich::enrich_card_budgeted(
+                    &app,
+                    &r,
+                    "POST",
+                    "/repos/r2-sf/repo/issues/2/comments",
+                    Some(br#"{"body":"burst"}"#),
+                    Some(&format!("req-sf-{i}")),
+                )
+                .await
+            }));
+        }
+        sf_entered.notified().await;
+        tokio::task::yield_now().await;
+        sf_release.notify_one();
+        for h in handles {
+            let c = h.await.unwrap();
+            assert_eq!(c.pr_title.as_deref(), Some("Barrier Coalesced Title"));
+        }
+        assert_eq!(
+            sf_hits.load(Ordering::SeqCst),
+            1,
+            "6 concurrent Barrier-synchronized enrich_card_budgeted calls must coalesce into 1 upstream GET"
+        );
     }
 }
