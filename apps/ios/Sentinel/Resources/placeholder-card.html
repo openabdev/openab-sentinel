@@ -248,21 +248,55 @@
     font-weight: 800;
     letter-spacing: -0.025em;
     line-height: 1.15;
-    margin: 0 0 4px 0;
+    margin: 0 0 6px 0;
     color: var(--text);
+  }
+  body[data-theme="style-b"] .sg-tier-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 2px 9px;
+    border-radius: 999px;
+    margin: 0 0 6px 0;
+    background: var(--green-bg);
+    color: var(--green-text);
+  }
+  body[data-theme="style-b"] .sg-tier-badge.orange {
+    background: var(--orange-bg);
+    color: var(--orange-text);
+  }
+  body[data-theme="style-b"] .sg-tier-badge.red {
+    background: var(--red-bg);
+    color: var(--red-text);
   }
   body[data-theme="style-b"] .hero-repo {
     font-size: 13px;
     font-weight: 500;
     color: var(--muted);
-    margin: 0 0 10px 0;
+    margin: 0 0 3px 0;
+  }
+  body[data-theme="style-b"] .sg-github-identity {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--primary);
+    margin: 0 0 8px 0;
+  }
+  body[data-theme="style-b"] .sg-github-identity.fallback {
+    color: var(--muted);
   }
   body[data-theme="style-b"] .card-title {
-    font-size: 19px;
-    font-weight: 700;
-    line-height: 1.3;
-    color: var(--text);
-    margin: 0 0 6px 0;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.35;
+    color: var(--text-secondary);
+    margin: 0 0 8px 0;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .sg-gh-link {
     color: var(--primary);
@@ -677,6 +711,14 @@
       riskRed: '🔴 紅色鎖定',
       riskOrange: '🟠 中風險',
       riskNone: '🟢 低風險',
+      tierInfraWarning: '基礎設施警示',
+      tierMergeRule: '合併規則',
+      tierDeleteRule: '刪除規則',
+      tierPolicyRule: '規則升級',
+      tierApprovalRequired: '需核准',
+      tierLowRisk: '低風險',
+      tierLockedRed: '紅色鎖定',
+      ghIdentity: (login) => `以 GitHub 身分 ${login} 執行`,
       noHits: '無命中',
       highRiskLocked: '高風險鎖定',
       lockNote: '開啟詳情檢視後可於詳情內核准',
@@ -723,6 +765,14 @@
       riskRed: '🔴 Locked (Red)',
       riskOrange: '🟠 Medium risk',
       riskNone: '🟢 Low risk',
+      tierInfraWarning: 'Infra warning',
+      tierMergeRule: 'Merge rule',
+      tierDeleteRule: 'Delete rule',
+      tierPolicyRule: 'Policy rule',
+      tierApprovalRequired: 'Approval required',
+      tierLowRisk: 'Low risk',
+      tierLockedRed: 'Locked (Red)',
+      ghIdentity: (login) => `Acting as GitHub @${login}`,
       noHits: 'No hits',
       highRiskLocked: 'LOCKED',
       lockNote: 'Open detail view to review before approving',
@@ -948,6 +998,51 @@
       return Object.keys(scan.hits).sort().map(k => ({ category: k, count: scan.hits[k] }));
     }
     return [];
+  }
+
+  function hasInfraScanHit(scan) {
+    const hits = normalizeScanHits(scan);
+    return hits.some((h) => {
+      if (!(Number(h?.count) > 0)) return false;
+      const c = String(h?.category ?? '').trim().toLowerCase();
+      return c === 'infra'
+        || c.startsWith('infra_')
+        || c === 'node_name'
+        || c === 'internal_path'
+        || c === 'ip'
+        || c === 'storage_config';
+    });
+  }
+
+  function tierBadgeLabel(event) {
+    const t = tr();
+    const risk = event?.risk;
+    if (risk === 'red') return t.tierLockedRed;
+    if (risk === 'orange') {
+      if (hasInfraScanHit(event?.scan)) return t.tierInfraWarning;
+      const tierSource = typeof event?.tier_source === 'string' ? event.tier_source.trim() : '';
+      if (tierSource.toLowerCase().startsWith('override:')) {
+        const cat = tierSource.slice('override:'.length).trim().toLowerCase();
+        if (cat === 'merge') return t.tierMergeRule;
+        if (cat === 'delete') return t.tierDeleteRule;
+        return t.tierPolicyRule;
+      }
+      return t.tierApprovalRequired;
+    }
+    return t.tierLowRisk;
+  }
+
+  function renderIdentityHtml(event) {
+    const t = tr();
+    const ghLogin = typeof event?.github_login === 'string' ? event.github_login.trim() : '';
+    if (ghLogin) {
+      return `<div class="sg-github-identity">${escapeHtml(t.ghIdentity(ghLogin))}</div>`;
+    }
+    const caller = typeof event?.caller === 'string' ? event.caller.trim() : '';
+    if (caller) {
+      return `<div class="sg-github-identity fallback">${escapeHtml(t.callerLabel)}${escapeHtml(caller)}</div>`;
+    }
+    return '';
   }
 
   function renderScanBadges(event) {
@@ -1177,7 +1272,7 @@
           ${autopilotHtml}
           <div class="header-row">
             <span class="meta-line" style="margin:0;">${escapeHtml(t.styleAPrefix)} · ${escapeHtml(event.id)}</span>
-            ${expired ? expiredBadgeHtml : `<span class="risk-badge ${escapeHtml(event.risk)}">${riskLabel(event.risk)}</span>`}
+            ${expired ? expiredBadgeHtml : `<span class="risk-badge ${escapeHtml(event.risk)}">${escapeHtml(tierBadgeLabel(event))}</span>`}
           </div>
           <div class="card-title">${linkifyGitHubRef(event.title, ghTarget)}</div>
           <div class="meta-strip">
@@ -1203,12 +1298,17 @@
     const repoLine = repoVisibility ? `${event.target} · ${repoVisibility}` : `${event.target}`;
     const actionHeadline = String(event.action ?? '');
     const cardTitle = typeof event.title === 'string' ? event.title.trim() : '';
+    const titleHtml = cardTitle ? `<div class="card-title">${linkifyGitHubRef(cardTitle, ghTarget)}</div>` : '';
     const rawPreview = typeof event.payload?.preview === 'string'
       ? event.payload.preview.replace(/\s+/g, ' ').trim()
       : '';
     const previewHtml = (rawPreview && rawPreview !== cardTitle)
       ? `<div class="card-preview">${escapeHtml(rawPreview)}</div>`
       : '';
+    const ghIdentityHtml = renderIdentityHtml(event);
+    const tierBadgeHtml = expired
+      ? ''
+      : `<div class="sg-tier-badge ${escapeHtml(event.risk)}">${escapeHtml(tierBadgeLabel(event))}</div>`;
     return `
       <article class="card deck-card ${deckClass} ${expiredClass} risk-${escapeHtml(event.risk)} ${autopilotClass}" data-event-id="${escapeHtml(event.id)}" data-risk="${escapeHtml(event.risk)}" ${expiredAttr}>
         ${stampHtml}
@@ -1219,8 +1319,10 @@
           <span class="caller-row">${callerSvg}<span>${escapeHtml(event.caller)}</span></span>
         </div>
         <div class="hero-action">${linkifyGitHubRef(actionHeadline, ghTarget)}</div>
+        ${tierBadgeHtml}
         <div class="hero-repo">${escapeHtml(repoLine)}</div>
-        <div class="card-title">${linkifyGitHubRef(event.title, ghTarget)}</div>
+        ${ghIdentityHtml}
+        ${titleHtml}
         ${previewHtml}
         ${reasonHtml}
         <div class="sg-scan">

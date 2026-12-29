@@ -91,6 +91,19 @@ data class ScanSummary(
             return ScanSummary(hits = hits, escalated = obj.optBoolean("escalated", false))
         }
     }
+
+    /** Returns true only when at least one actual infrastructure pattern category matched (#537). */
+    val hasInfraHit: Boolean
+        get() = hits.any { (category, count) ->
+            if (count <= 0L) return@any false
+            val c = category.trim().lowercase()
+            c == "infra" ||
+                c.startsWith("infra_") ||
+                c == "node_name" ||
+                c == "internal_path" ||
+                c == "ip" ||
+                c == "storage_config"
+        }
 }
 
 data class PayloadField(

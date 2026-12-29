@@ -157,6 +157,37 @@ enum L10n {
         }
     }
 
+    /// Context-aware tier/warning badge label (`#537`).
+    /// Never displays `基礎設施警示` / `Infra warning` on a zero-hit scan; uses actual infra
+    /// scan hits or the named policy escalation source (`override: merge` / `delete`) instead.
+    static func tierBadgeLabel(for event: GateEvent, _ language: AppLanguage) -> String {
+        switch event.risk {
+        case .none:
+            return t("risk_none", language)
+        case .red:
+            return t("risk_red", language)
+        case .orange:
+            if event.scan.hasInfraHit {
+                return t("tier_badge_infra_warning", language)
+            }
+            if let rawSource = event.tierSource?.trimmingCharacters(in: .whitespacesAndNewlines),
+               rawSource.lowercased().hasPrefix("override:") {
+                let category = rawSource.dropFirst("override:".count)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                switch category {
+                case "merge":
+                    return t("tier_badge_merge_rule", language)
+                case "delete":
+                    return t("tier_badge_delete_rule", language)
+                default:
+                    return t("tier_badge_policy_rule", language)
+                }
+            }
+            return t("tier_badge_approval_required", language)
+        }
+    }
+
     static func visibilityLabel(_ raw: String?, _ language: AppLanguage) -> String? {
         guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !normalized.isEmpty else {

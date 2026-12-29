@@ -8,6 +8,7 @@ import com.ttmuse.sentinel.R
 import com.ttmuse.sentinel.model.AppIconChoice
 import com.ttmuse.sentinel.model.AppLanguage
 import com.ttmuse.sentinel.model.BiometricPolicy
+import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
 import com.ttmuse.sentinel.model.ThemeID
 import java.util.Locale
@@ -66,6 +67,32 @@ object AppLocalizer {
         RiskLevel.NONE -> ctx.getString(R.string.risk_none)
         RiskLevel.ORANGE -> ctx.getString(R.string.risk_orange)
         RiskLevel.RED -> ctx.getString(R.string.risk_red)
+    }
+
+    /**
+     * Context-aware tier/warning badge label (#537).
+     * Never displays `基礎設施警示` / `Infra warning` on a zero-hit scan; uses actual infra
+     * scan hits or the named policy escalation source (`override: merge` / `delete`) instead.
+     */
+    fun tierBadgeLabel(ctx: Context, event: GateEvent): String = when (event.risk) {
+        RiskLevel.NONE -> ctx.getString(R.string.risk_none)
+        RiskLevel.RED -> ctx.getString(R.string.risk_red)
+        RiskLevel.ORANGE -> {
+            if (event.scan.hasInfraHit) {
+                ctx.getString(R.string.tier_badge_infra_warning)
+            } else {
+                val rawSource = event.tierSource?.trim().orEmpty()
+                if (rawSource.lowercase().startsWith("override:")) {
+                    when (rawSource.substring("override:".length).trim().lowercase()) {
+                        "merge" -> ctx.getString(R.string.tier_badge_merge_rule)
+                        "delete" -> ctx.getString(R.string.tier_badge_delete_rule)
+                        else -> ctx.getString(R.string.tier_badge_policy_rule)
+                    }
+                } else {
+                    ctx.getString(R.string.tier_badge_approval_required)
+                }
+            }
+        }
     }
 
     fun themeLabel(ctx: Context, theme: ThemeID): String = when (theme) {

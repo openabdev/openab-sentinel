@@ -266,12 +266,11 @@ class InlineExpandedCardViewTest {
         assertEquals("pattern: infra_tailnet_ip, infra_tailnet_host", sourceView.text.toString())
 
         val allTextsZh = collectAllText(view)
-        assertTrue("Expected neutral zh-Hant orange label 中風險 in $allTextsZh", allTextsZh.any { it.contains("中風險") })
-        assertFalse("Must not display misleading 基礎設施警示 in $allTextsZh", allTextsZh.any { it.contains("基礎設施警示") })
+        assertTrue("Expected infra warning badge 基礎設施警示 when actual infra hits exist in $allTextsZh", allTextsZh.any { it.contains("基礎設施警示") })
         assertTrue("Expected infra tailnet ip hit in $allTextsZh", allTextsZh.any { it.contains("infra tailnet ip") })
         assertTrue("Expected infra tailnet host hit in $allTextsZh", allTextsZh.any { it.contains("infra tailnet host") })
 
-        // 2. Policy-override escalated merge card (0 scan hits) displays override: merge + neutral EN label.
+        // 2. Policy-override escalated merge card (0 scan hits) displays override: merge + Merge rule badge (never infra warning).
         val overrideEvent = sampleEvent("evt-516-override").copy(
             risk = RiskLevel.ORANGE,
             scan = ScanSummary(hits = emptyMap(), escalated = false),
@@ -291,8 +290,86 @@ class InlineExpandedCardViewTest {
         assertEquals("override: merge", overrideSourceView.text.toString())
 
         val allTextsEn = collectAllText(view)
-        assertTrue("Expected neutral EN orange label Medium risk in $allTextsEn", allTextsEn.any { it.contains("Medium risk") })
+        assertTrue("Expected Merge rule badge in $allTextsEn", allTextsEn.any { it.contains("Merge rule") })
         assertFalse("Must not display misleading Infra hit in $allTextsEn", allTextsEn.any { it.contains("Infra hit") })
+        assertFalse("Must not display misleading Infra warning in $allTextsEn", allTextsEn.any { it.contains("Infra warning") })
+    }
+
+    @Test
+    fun mergeCardReadabilityHierarchyTierBadgeAndIdentityFallback537() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val view = InlineExpandedCardView(
+            context = activity,
+            onCollapse = {},
+            onDecision = { _, _ -> },
+            onExpired = {}
+        )
+        val palette = AppTheme.entries.first().palette(isDark = false)
+
+        // 1. Zero-hit merge card with missing github_login
+        val mergeEvent = sampleEvent("evt-537-merge").copy(
+            caller = "muse-github-pilot",
+            action = "合併 PR #535",
+            title = "test(autopilot): pin GraphQL createIssue/updateIssue/createPullRequest/updatePullRequest as Green (#533) (#535)",
+            risk = RiskLevel.ORANGE,
+            scan = ScanSummary(hits = emptyMap(), escalated = false),
+            tierSource = "override: merge",
+            githubLogin = null
+        )
+        view.showEvent(
+            event = mergeEvent,
+            isDemo = false,
+            language = AppLanguage.ZH_HANT,
+            palette = palette,
+            isDark = false,
+            swapSwipeDirection = false
+        )
+
+        val actionView = view.findViewWithTag<TextView>("detailActionHeadline")
+        val badgeView = view.findViewWithTag<TextView>("detailRiskBadge")
+        val titleView = view.findViewWithTag<TextView>("detailTitleSubordinate")
+        assertNotNull("Expected primary action headline", actionView)
+        assertNotNull("Expected context-aware tier badge", badgeView)
+        assertNotNull("Expected subordinate title view", titleView)
+
+        // Primary action must be visually larger than subordinate PR title, and title is clamped.
+        assertTrue(
+            "Action textSize (${actionView.textSize}) must be larger than subordinate title (${titleView.textSize})",
+            actionView.textSize > titleView.textSize
+        )
+        assertEquals(2, titleView.maxLines)
+
+        // Zero-hit merge card must show 合併規則, NEVER 基礎設施警示.
+        assertEquals("合併規則", badgeView.text.toString())
+        val allTextsZh = collectAllText(view)
+        assertFalse("Zero-hit merge card must NOT display 基礎設施警示 in $allTextsZh", allTextsZh.any { it.contains("基礎設施警示") })
+
+        // Missing github_login must fall back cleanly to caller without showing GitHub 身分未知.
+        assertTrue("Expected caller muse-github-pilot in $allTextsZh", allTextsZh.any { it.contains("muse-github-pilot") })
+        assertFalse("Must NOT display GitHub 身分未知 in $allTextsZh", allTextsZh.any { it.contains("GitHub 身分未知") })
+
+        // 2. Zero-hit orange card without tierSource shows 需核准, never 基礎設施警示.
+        view.showEvent(
+            event = mergeEvent.copy(id = "evt-537-plain", tierSource = null),
+            isDemo = false,
+            language = AppLanguage.ZH_HANT,
+            palette = palette,
+            isDark = false,
+            swapSwipeDirection = false
+        )
+        assertEquals("需核准", view.findViewWithTag<TextView>("detailRiskBadge").text.toString())
+
+        // 3. Card with actual github_login renders it cleanly.
+        view.showEvent(
+            event = mergeEvent.copy(id = "evt-537-bot", githubLogin = "oab-sentinel-gate[bot]"),
+            isDemo = false,
+            language = AppLanguage.ZH_HANT,
+            palette = palette,
+            isDark = false,
+            swapSwipeDirection = false
+        )
+        val botTexts = collectAllText(view)
+        assertTrue("Expected oab-sentinel-gate[bot] in $botTexts", botTexts.any { it.contains("oab-sentinel-gate[bot]") })
     }
 
     private fun collectAllText(root: View): List<String> {

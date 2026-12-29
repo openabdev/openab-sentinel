@@ -126,6 +126,11 @@
 "risk_none" = "Low risk";
 "risk_orange" = "Medium risk";
 "risk_red" = "Locked (Red)";
+"tier_badge_infra_warning" = "Infra warning";
+"tier_badge_merge_rule" = "Merge rule";
+"tier_badge_delete_rule" = "Delete rule";
+"tier_badge_policy_rule" = "Policy rule";
+"tier_badge_approval_required" = "Approval required";
 
 /* Visibility */
 "visibility_private" = "Private repo";
@@ -140,6 +145,7 @@
 "detail_label_target" = "Target";
 "detail_label_visibility" = "Visibility";
 "detail_label_caller" = "Caller";
+"detail_label_github" = "GitHub";
 "detail_label_risk" = "Risk";
 "detail_section_title_reason" = "Title & Reason";
 "detail_reason_missing" = "No reason provided";

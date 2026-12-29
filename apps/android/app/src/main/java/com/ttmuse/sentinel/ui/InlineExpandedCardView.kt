@@ -533,23 +533,47 @@ class InlineExpandedCardView(
         val githubTarget = evt.githubTargetLink
         val linkColor = if (expired) secondaryText else pal.primary
 
+        // Primary action headline (#537): largest, boldest, top of card
         bodyContent.addView(TextView(context).apply {
-            val actionLine = "${evt.action}  •  ${AppLocalizer.riskLabel(lctx, evt.risk)}"
-            applyGitHubLinkSpans(this, actionLine, githubTarget, linkColor)
-            textSize = 13f
+            tag = "detailActionHeadline"
+            applyGitHubLinkSpans(this, evt.action, githubTarget, linkColor)
+            textSize = 24f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(if (expired) secondaryText else Color.parseColor(SemanticColors.riskTextHex(evt.risk, isDark)))
+            setTextColor(primaryText)
+            setPadding(0, 0, 0, (4 * density).toInt())
         })
 
-        if (evt.title.isNotBlank()) {
-            bodyContent.addView(TextView(context).apply {
-                applyGitHubLinkSpans(this, evt.title, githubTarget, linkColor)
-                textSize = 20f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(primaryText)
-                setPadding(0, smallPad / 2, 0, smallPad / 2)
-            })
+        // Context-aware tier/warning badge (#537): never shows infra warning on zero-hit scans
+        val badgeTextColor = if (expired) {
+            secondaryText
+        } else {
+            Color.parseColor(SemanticColors.riskTextHex(evt.risk, isDark))
         }
+        val badgeBgColor = if (expired) {
+            Color.argb(36, 156, 163, 175)
+        } else {
+            val base = Color.parseColor(SemanticColors.riskColorHex(evt.risk, isDark))
+            Color.argb(if (isDark) 46 else 32, Color.red(base), Color.green(base), Color.blue(base))
+        }
+        bodyContent.addView(TextView(context).apply {
+            tag = "detailRiskBadge"
+            text = AppLocalizer.tierBadgeLabel(lctx, evt)
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(badgeTextColor)
+            setPadding((9 * density).toInt(), (3 * density).toInt(), (9 * density).toInt(), (3 * density).toInt())
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 999f * density
+                setColor(badgeBgColor)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = (6 * density).toInt()
+            }
+        })
 
         val visibilityLabel = when (evt.visibility?.trim()?.lowercase()) {
             "private", "私人 repo" -> lctx.getString(R.string.detail_visibility_private)
@@ -561,8 +585,22 @@ class InlineExpandedCardView(
             text = targetLine
             textSize = 13f
             setTextColor(secondaryText)
-            setPadding(0, 0, 0, smallPad)
+            setPadding(0, 0, 0, smallPad / 2)
         })
+
+        // Subordinate PR/commit title (#537): smaller, secondary color, clamped lines
+        if (evt.title.isNotBlank()) {
+            bodyContent.addView(TextView(context).apply {
+                tag = "detailTitleSubordinate"
+                applyGitHubLinkSpans(this, evt.title.trim(), githubTarget, linkColor)
+                textSize = 14.5f
+                typeface = Typeface.DEFAULT
+                setTextColor(secondaryText)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, 0, 0, smallPad)
+            })
+        }
 
         // Reason section
         val trimmedReason = evt.reason.trim()
@@ -970,9 +1008,10 @@ class InlineExpandedCardView(
         // Metadata section
         bodyContent.addView(makeDivider(borderColor, medPad))
         val ghIdentity = evt.githubLogin?.trim()?.takeIf { it.isNotEmpty() }
-            ?: lctx.getString(R.string.detail_github_unknown)
         bodyContent.addView(metaLine(lctx.getString(R.string.detail_label_caller), evt.caller, secondaryText))
-        bodyContent.addView(metaLine(lctx.getString(R.string.detail_label_github), ghIdentity, secondaryText))
+        if (ghIdentity != null) {
+            bodyContent.addView(metaLine(lctx.getString(R.string.detail_label_github), ghIdentity, secondaryText))
+        }
         if (!evt.rawAction.isNullOrBlank()) {
             bodyContent.addView(metaLine(lctx.getString(R.string.detail_label_request), evt.rawAction, secondaryText))
         }

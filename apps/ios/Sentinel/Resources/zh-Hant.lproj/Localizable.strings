@@ -126,6 +126,11 @@
 "risk_none" = "低風險";
 "risk_orange" = "中風險";
 "risk_red" = "紅色鎖定";
+"tier_badge_infra_warning" = "基礎設施警示";
+"tier_badge_merge_rule" = "合併規則";
+"tier_badge_delete_rule" = "刪除規則";
+"tier_badge_policy_rule" = "規則升級";
+"tier_badge_approval_required" = "需核准";
 
 /* Visibility */
 "visibility_private" = "私人 repo";
@@ -140,6 +145,7 @@
 "detail_label_target" = "目標";
 "detail_label_visibility" = "可見度";
 "detail_label_caller" = "呼叫者";
+"detail_label_github" = "GitHub";
 "detail_label_risk" = "風險";
 "detail_section_title_reason" = "標題與理由";
 "detail_reason_missing" = "未提供理由";

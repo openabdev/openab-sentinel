@@ -39,9 +39,11 @@ pub const UNAVAILABLE_TITLE_LABEL: &str = "未取得標題";
 
 const MAX_UNMAPPED_PATH_CHARS: usize = 80;
 
-/// Closed verb set allowed for mapped card-face headlines (`#229`, extended by `#278`, `#499`).
+/// Closed verb set allowed for mapped card-face headlines (`#229`, extended by `#278`, `#499`, `#537`).
 pub const ALLOWED_ACTION_VERBS: &[&str] = &[
     "開",
+    "建立",
+    "貼",
     "改",
     "刪",
     "合併",
@@ -668,8 +670,8 @@ pub fn build_card_display_localized(
                 let action = match (is_en, labels) {
                     (true, Some(l)) => format!("Add label {l} to issue #{n}"),
                     (true, None) => format!("Add labels to issue #{n}"),
-                    (false, Some(l)) => format!("開 issue #{n} label {l}"),
-                    (false, None) => format!("開 issue #{n} label"),
+                    (false, Some(l)) => format!("貼 label {l} 到 issue #{n}"),
+                    (false, None) => format!("貼 label 到 issue #{n}"),
                 };
                 Some((action, enriched.clone().unwrap_or_default()))
             }
@@ -777,8 +779,8 @@ pub fn build_card_display_localized(
                 let action = match (is_en, name) {
                     (true, Some(n)) => format!("Create label {n}"),
                     (true, None) => "Create label".to_string(),
-                    (false, Some(n)) => format!("開 label {n}"),
-                    (false, None) => "開 label".to_string(),
+                    (false, Some(n)) => format!("建立 label {n}"),
+                    (false, None) => "建立 label".to_string(),
                 };
                 Some((action, String::new()))
             }
@@ -1766,7 +1768,7 @@ fn map_graphql_display_localized(
             "GraphQL deleteIssueComment".to_string(),
         )),
         "addLabelsToLabelable" => Some((
-            if is_en { "Add label" } else { "開 label" }.to_string(),
+            if is_en { "Add label" } else { "貼 label" }.to_string(),
             "GraphQL addLabelsToLabelable".to_string(),
         )),
         "removeLabelsFromLabelable" => Some((
@@ -2735,7 +2737,7 @@ mod tests {
             None,
         );
         assert!(add.mapped);
-        assert_eq!(add.action, "開 issue #12 label bug, p1");
+        assert_eq!(add.action, "貼 label bug, p1 到 issue #12");
 
         let replace = build_card_display(
             "PUT",
@@ -2779,7 +2781,7 @@ mod tests {
             None,
         );
         assert!(create_repo_label.mapped);
-        assert_eq!(create_repo_label.action, "開 label needs-triage");
+        assert_eq!(create_repo_label.action, "建立 label needs-triage");
 
         let patch_repo_label = build_card_display(
             "PATCH",
@@ -5439,7 +5441,7 @@ mod tests {
             Some("Tighten retry backoff"),
             None,
         );
-        assert_eq!(label.action, "開 issue #42 label p2");
+        assert_eq!(label.action, "貼 label p2 到 issue #42");
         assert_eq!(label.title, "Tighten retry backoff");
 
         let review = build_card_display(
@@ -6102,7 +6104,7 @@ mod tests {
             Some("Bug title"),
             None,
         );
-        assert_eq!(labels.action, "開 issue #7 label p1");
+        assert_eq!(labels.action, "貼 label p1 到 issue #7");
         assert_eq!(labels.title, "Bug title");
 
         let status = build_card_display(
@@ -6451,5 +6453,135 @@ mod tests {
         assert!(!disk_cache.mapped);
         assert_eq!(disk_cache.action, "POST /v1/custom/disk-cache/run");
         assert!(!disk_cache.action.contains("<redacted>"));
+    }
+
+    #[test]
+    fn label_create_vs_apply_action_verbs_537() {
+        // 1. Create repo label definition (with name & fallback without body, zh-Hant & en)
+        let create_named_zh = build_card_display_localized(
+            "POST",
+            "/repos/oablab/ecsctl/labels",
+            Some(br#"{"name":"pending-contributor","color":"fbca04"}"#),
+            "api.github.com",
+            None,
+            None,
+            DisplayLocale::ZhHant,
+        );
+        assert!(create_named_zh.mapped);
+        assert_eq!(create_named_zh.action, "建立 label pending-contributor");
+        assert!(!create_named_zh.action.contains("開 label"));
+
+        let create_fallback_zh = build_card_display_localized(
+            "POST",
+            "/repos/oablab/ecsctl/labels",
+            None,
+            "api.github.com",
+            None,
+            None,
+            DisplayLocale::ZhHant,
+        );
+        assert!(create_fallback_zh.mapped);
+        assert_eq!(create_fallback_zh.action, "建立 label");
+        assert!(!create_fallback_zh.action.contains("開 label"));
+
+        let create_named_en = build_card_display_localized(
+            "POST",
+            "/repos/oablab/ecsctl/labels",
+            Some(br#"{"name":"pending-contributor"}"#),
+            "api.github.com",
+            None,
+            None,
+            DisplayLocale::En,
+        );
+        assert_eq!(create_named_en.action, "Create label pending-contributor");
+
+        let create_fallback_en = build_card_display_localized(
+            "POST",
+            "/repos/oablab/ecsctl/labels",
+            None,
+            "api.github.com",
+            None,
+            None,
+            DisplayLocale::En,
+        );
+        assert_eq!(create_fallback_en.action, "Create label");
+
+        // 2. Apply existing label to issue/PR (object body, array body, fallback without body, zh-Hant & en)
+        let apply_obj_zh = build_card_display_localized(
+            "POST",
+            "/repos/oablab/ecsctl/issues/12/labels",
+            Some(br#"{"labels":["pending-contributor"]}"#),
+            "api.github.com",
+            None,
+            None,
+            DisplayLocale::ZhHant,
+        );
+        assert!(apply_obj_zh.mapped);
+        assert_eq!(
+            apply_obj_zh.action,
+            "貼 label pending-contributor 到 issue #12"
+        );
+        assert!(!apply_obj_zh.action.contains("開 label"));
+
+        let apply_arr_zh = build_card_display_localized(
+            "POST",
+            "/repos/oablab/ecsctl/issues/12/labels",
+            Some(br#"["bug","p1"]"#),
+            "api.github.com",
+            None,
+            None,
+            DisplayLocale::ZhHant,
+        );
+        assert_eq!(apply_arr_zh.action, "貼 label bug, p1 到 issue #12");
+        assert!(!apply_arr_zh.action.contains("開 label"));
+
+        let apply_fallback_zh = build_card_display_localized(
+            "POST",
+            "/repos/oablab/ecsctl/issues/12/labels",
+            None,
+            "api.github.com",
+            None,
+            None,
+            DisplayLocale::ZhHant,
+        );
+        assert_eq!(apply_fallback_zh.action, "貼 label 到 issue #12");
+        assert!(!apply_fallback_zh.action.contains("開 label"));
+
+        let apply_named_en = build_card_display_localized(
+            "POST",
+            "/repos/oablab/ecsctl/issues/12/labels",
+            Some(br#"{"labels":["foo"]}"#),
+            "api.github.com",
+            None,
+            None,
+            DisplayLocale::En,
+        );
+        assert_eq!(apply_named_en.action, "Add label foo to issue #12");
+
+        let apply_fallback_en = build_card_display_localized(
+            "POST",
+            "/repos/oablab/ecsctl/issues/12/labels",
+            None,
+            "api.github.com",
+            None,
+            None,
+            DisplayLocale::En,
+        );
+        assert_eq!(apply_fallback_en.action, "Add labels to issue #12");
+
+        // 3. GraphQL addLabelsToLabelable must also use 貼 label (never 開 label)
+        let gql_add_zh = build_card_display_localized(
+            "POST",
+            "/graphql",
+            Some(
+                br#"{"query":"mutation { addLabelsToLabelable(input:{}) { clientMutationId } }"}"#,
+            ),
+            "api.github.com",
+            None,
+            None,
+            DisplayLocale::ZhHant,
+        );
+        assert_eq!(gql_add_zh.action, "貼 label");
+        assert!(!gql_add_zh.action.contains("開 label"));
     }
 }
