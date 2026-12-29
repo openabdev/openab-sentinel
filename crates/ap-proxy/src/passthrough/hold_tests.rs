@@ -259,6 +259,33 @@ async fn serve(
                 .body(full(r#"{"title":"Too slow"}"#))
                 .unwrap());
         }
+        if p == "/repos/title481/demo/actions/runs/51001" {
+            let auth = parts
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok());
+            return match auth {
+                Some("Bearer ghp_510_tok_a") => Ok(hyper::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(full(
+                        r#"{"name":"private-release-ci","repository":{"private":true}}"#,
+                    ))
+                    .unwrap()),
+                Some("Bearer ghp_510_tok_b") => Ok(hyper::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(full(
+                        r#"{"name":"rotated-token-ci","repository":{"private":true}}"#,
+                    ))
+                    .unwrap()),
+                _ => Ok(hyper::Response::builder()
+                    .status(404)
+                    .header("content-type", "application/json")
+                    .body(full(r#"{"message":"Not Found"}"#))
+                    .unwrap()),
+            };
+        }
         if p == "/repos/title481/demo/pulls/496" {
             return Ok(hyper::Response::builder()
                 .status(200)
@@ -8713,5 +8740,197 @@ decision = "hold"
             ),
             "authenticated 403 without x-ratelimit-remaining:0 must not be classified as rate limit"
         );
+    }
+
+    #[tokio::test]
+    async fn title_enrichment_actions_run_cache_isolates_auth_perspective_across_hot_reload_510() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mock = Mock::start().await;
+        let port = mock.up.addr.port();
+
+        let tok_dir = Scratch::new("actions_run_510");
+        let tok_a_path = tok_dir.path().join("tok_a.tok");
+        std::fs::write(&tok_a_path, "ghp_510_tok_a\n").unwrap();
+        std::fs::set_permissions(&tok_a_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let tok_b_path = tok_dir.path().join("tok_b.tok");
+        std::fs::write(&tok_b_path, "ghp_510_tok_b\n").unwrap();
+        std::fs::set_permissions(&tok_b_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Start WITHOUT enrichment_token_file (unauthenticated perspective).
+        let tail_unauth = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/repos/*/*/actions/runs/*/rerun-failed-jobs"]
+decision = "hold"
+"#
+        );
+        let opts = Opts {
+            tail: tail_unauth,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f = Ht::with("actions_run_510_reload", &mock.up, opts).await;
+        let store = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: false,
+            require_passkey_session: false,
+            owner_identities: vec![],
+        });
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+            .expect("attach GateStore");
+        apns.set_publish_identity(Some("alice@example.test".to_string()));
+        let mut rx = store.subscribe();
+
+        async fn wait_title(
+            rx: &mut tokio::sync::broadcast::Receiver<sentinel_gate_core::GateEvent>,
+            event_id: &str,
+            expected: &str,
+        ) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let ev = tokio::time::timeout_at(deadline, rx.recv())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("timed out waiting for {event_id} title {expected:?}")
+                    })
+                    .expect("broadcast closed");
+                if ev.id == event_id && ev.title == expected {
+                    return;
+                }
+            }
+        }
+
+        let run_path = "/github/repos/title481/demo/actions/runs/51001/rerun-failed-jobs";
+
+        // 1. Unauthenticated lookup hits 404 (private repo) and caches negative unauth entry;
+        //    initial `run #51001` title is preserved on actions_run lookup_failed.
+        let req1 = f
+            .builder(&f.key, "POST", run_path)
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let (p1, b1) = f.send(req1).await.unwrap();
+        assert_eq!(p1.status.as_u16(), 202);
+        let id1 = serde_json::from_slice::<serde_json::Value>(&b1).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        until("unauth actions_run 404 finished", || {
+            f.app
+                .hold
+                .view(&id1)
+                .and_then(|v| v.content)
+                .and_then(|c| c.github_card)
+                .is_some_and(|c| c.enrichment_status == "lookup_failed")
+        })
+        .await;
+        let ev1 = store
+            .get_event(&id1, time::OffsetDateTime::now_utc())
+            .unwrap();
+        assert_eq!(ev1.title, "run #51001");
+        let _ = f.app.hold.deny(&id1, "test");
+
+        // 2. Hot-reload policy adding enrichment_token_file (Token A) within unauth TTL:
+        //    must NOT reuse stale unauth 404 cache entry!
+        let base_policy = std::fs::read_to_string(&f.policy).unwrap();
+        let policy_tok_a = base_policy.replace(
+            "async_hold_secs = 30",
+            &format!(
+                "async_hold_secs = 30\nenrichment_token_file = \"{}\"",
+                tok_a_path.display()
+            ),
+        );
+        std::fs::write(&f.policy, &policy_tok_a).unwrap();
+        f.app.reload_tick();
+
+        let req2 = f
+            .builder(&f.key, "POST", run_path)
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let (p2, b2) = f.send(req2).await.unwrap();
+        assert_eq!(p2.status.as_u16(), 202);
+        let id2 = serde_json::from_slice::<serde_json::Value>(&b2).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_title(&mut rx, &id2, "private-release-ci · run #51001").await;
+        let _ = f.app.hold.deny(&id2, "test");
+
+        // 3. Hot-reload policy rotating enrichment_token_file to Token B within auth TTL:
+        //    must NOT reuse Token A's cached workflow title!
+        let policy_tok_b = base_policy.replace(
+            "async_hold_secs = 30",
+            &format!(
+                "async_hold_secs = 30\nenrichment_token_file = \"{}\"",
+                tok_b_path.display()
+            ),
+        );
+        std::fs::write(&f.policy, &policy_tok_b).unwrap();
+        f.app.reload_tick();
+
+        let req3 = f
+            .builder(&f.key, "POST", run_path)
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let (p3, b3) = f.send(req3).await.unwrap();
+        assert_eq!(p3.status.as_u16(), 202);
+        let id3 = serde_json::from_slice::<serde_json::Value>(&b3).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_title(&mut rx, &id3, "rotated-token-ci · run #51001").await;
+        let _ = f.app.hold.deny(&id3, "test");
+
+        // 4. Hot-reload policy removing enrichment_token_file (back to unauth) within auth TTL:
+        //    must NOT leak Token B's private workflow title into unauthenticated view!
+        std::fs::write(&f.policy, &base_policy).unwrap();
+        f.app.reload_tick();
+
+        let req4 = f
+            .builder(&f.key, "POST", run_path)
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let (p4, b4) = f.send(req4).await.unwrap();
+        assert_eq!(p4.status.as_u16(), 202);
+        let id4 = serde_json::from_slice::<serde_json::Value>(&b4).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        until("post-removal unauth actions_run 404 finished", || {
+            f.app
+                .hold
+                .view(&id4)
+                .and_then(|v| v.content)
+                .and_then(|c| c.github_card)
+                .is_some_and(|c| c.enrichment_status == "lookup_failed")
+        })
+        .await;
+        let ev4 = store
+            .get_event(&id4, time::OffsetDateTime::now_utc())
+            .unwrap();
+        assert_eq!(ev4.title, "run #51001");
     }
 }
