@@ -513,13 +513,15 @@ class ExtrasParseError(ValueError):
 
 
 _CLOSING_BRACE_LINE_RE = re.compile(r"^\}+[,;]?$")
+_TRAILING_CLOSERS_RE = re.compile(r"^[\}\]\),;\s]+$")
 
 
 def _extract_extras_block_entries(chunk: str) -> list[tuple[str, str]]:
     """Extract all key=value entries inside every `extras={ ... }` block (including publicVersion).
 
-    Fails closed by raising `ExtrasParseError` if any value contains an unbalanced `}` or if an
-    `extras={` block remains unclosed at the end of `chunk`.
+    Tracks cumulative brace depth across each `extras={ ... }` block so valid multi-line nested
+    closings such as `}]`, `})`, and `a=1}]` are accepted while failing closed (`ExtrasParseError`)
+    on unbalanced `}` inside values, over-closed blocks, or unclosed `extras={` at chunk end.
     """
     entries: list[tuple[str, str]] = []
     depth = 0
@@ -547,14 +549,21 @@ def _extract_extras_block_entries(chunk: str) -> list[tuple[str, str]]:
             continue
 
         line_balance = 0
-        for ch in line:
+        running = depth
+        for idx, ch in enumerate(line):
             if ch == "{":
                 line_balance += 1
+                running += 1
             elif ch == "}":
                 line_balance -= 1
-                if line_balance < 0:
+                running -= 1
+                if running < 1:
                     raise ExtrasParseError("unbalanced '}' inside extras value")
-        depth += line_balance
+                if line_balance < 0:
+                    rest = line[idx + 1 :].strip()
+                    if rest and not _TRAILING_CLOSERS_RE.fullmatch(rest):
+                        raise ExtrasParseError("unbalanced '}' inside extras value")
+        depth = running
 
         if stripped:
             kv = _RAW_KV_LINE_RE.match(line)
