@@ -1663,6 +1663,172 @@ class Round2ReviewRegressionTests(unittest.TestCase):
         block_keys = [k for k, _ in pe._extract_extras_block_entries(boundary_dump)]
         self.assertNotIn("outside-record-meta", block_keys)
 
+    def test_503_unbalanced_closing_brace_in_extra_value_fails_closed(self) -> None:
+        event_id = "ev-503-unbal"
+        tag = pe.expected_android_notification_tag(event_id)
+
+        # Benign control: balanced braces in values + nested block + empty public extras stay green
+        clean_dump = self._aosp_dump(
+            tag=tag,
+            private_extras=(
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            android.appInfo=ApplicationInfo{1234567 com.ttmuse.sentinel}\n"
+                "            custom.pair=Pair{a=1} Box{b=2}\n"
+                "            custom.nested={\n"
+                "              inner=ok\n"
+                "            }"
+            ),
+            public_extras=(
+                "                android.title=String (Sentinel)\n"
+                "                android.text=String (New approval request)"
+            ),
+        )
+        pe._extract_extras_block_entries(clean_dump)
+        clean_recs = pe.parse_android_notifications(clean_dump, pe.DEFAULT_ANDROID_PKG)
+        self.assertEqual(len(clean_recs), 1)
+        self.assertIsNone(clean_recs[0].extras_parse_error)
+        self.assertIsNone(pe.check_notification_privacy(clean_recs[0], event_id))
+
+        # Empty single-line extras={} is also valid
+        empty_extras_dump = (
+            f"NotificationRecord(0x503a pkg=com.ttmuse.sentinel id=22401 tag={tag} "
+            f"key=0|com.ttmuse.sentinel|22401|{tag}|1000)\n"
+            f"  effectiveNotificationChannel=NotificationChannel{{mId='sentinel_approval_requests', mImportance=4}}\n"
+            f"  extras={{}}\n"
+        )
+        self.assertEqual(pe._extract_extras_block_entries(empty_extras_dump), [])
+
+        cases = [
+            (
+                "typed_value_unbalanced_close_brace",
+                self._aosp_dump(
+                    tag=tag,
+                    private_extras=(
+                        "            android.title=String (Sentinel)\n"
+                        "            android.text=String (New approval request)\n"
+                        "            custom.note=String (a } b)\n"
+                        "            custom.after=Approve ev-503-unbal"
+                    ),
+                ),
+            ),
+            (
+                "untyped_value_unbalanced_close_brace",
+                self._aosp_dump(
+                    tag=tag,
+                    private_extras=(
+                        "            android.title=String (Sentinel)\n"
+                        "            android.text=String (New approval request)\n"
+                        "            custom.note=foo } bar\n"
+                        "            custom.after=Approve ev-503-unbal"
+                    ),
+                ),
+            ),
+            (
+                "close_before_open_brace_in_value",
+                self._aosp_dump(
+                    tag=tag,
+                    private_extras=(
+                        "            android.title=String (Sentinel)\n"
+                        "            android.text=String (New approval request)\n"
+                        "            custom.note=String (a } { b)"
+                    ),
+                ),
+            ),
+            (
+                "unbalanced_close_brace_inside_nested_block",
+                self._aosp_dump(
+                    tag=tag,
+                    private_extras=(
+                        "            android.title=String (Sentinel)\n"
+                        "            android.text=String (New approval request)\n"
+                        "            custom.nested={\n"
+                        "              inner=String (a } b)\n"
+                        "            }\n"
+                        "            custom.after=Approve ev-503-unbal"
+                    ),
+                ),
+            ),
+            (
+                "extra_close_brace_on_extras_start_line",
+                (
+                    f"NotificationRecord(0x503b pkg=com.ttmuse.sentinel id=22401 tag={tag} "
+                    f"key=0|com.ttmuse.sentinel|22401|{tag}|1000)\n"
+                    f"  effectiveNotificationChannel=NotificationChannel{{mId='sentinel_approval_requests', mImportance=4}}\n"
+                    f"  android.title=String (Sentinel)\n"
+                    f"  android.text=String (New approval request)\n"
+                    f"  extras={{}}}}\n"
+                ),
+            ),
+        ]
+
+        for label, dump in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(pe.ExtrasParseError):
+                    pe._extract_extras_block_entries(dump)
+                recs = pe.parse_android_notifications(dump, pe.DEFAULT_ANDROID_PKG)
+                self.assertEqual(len(recs), 1)
+                self.assertIsNotNone(recs[0].extras_parse_error)
+                leak = pe.check_notification_privacy(recs[0], event_id)
+                self.assertIsNotNone(leak, f"expected fail-closed privacy error for {label}")
+                self.assertIn("malformed notification extras", leak)
+
+    def test_503_unclosed_extras_block_at_chunk_end_fails_closed(self) -> None:
+        event_id = "ev-503-unclosed"
+        tag = pe.expected_android_notification_tag(event_id)
+
+        cases = [
+            (
+                "truncated_main_extras_missing_closing_brace",
+                (
+                    f"NotificationRecord(0x503c pkg=com.ttmuse.sentinel id=22401 tag={tag} "
+                    f"key=0|com.ttmuse.sentinel|22401|{tag}|1000)\n"
+                    f"  effectiveNotificationChannel=NotificationChannel{{mId='sentinel_approval_requests', mImportance=4}}\n"
+                    f"  extras={{\n"
+                    f"    android.title=String (Sentinel)\n"
+                    f"    android.text=String (New approval request)\n"
+                ),
+            ),
+            (
+                "truncated_public_version_extras_missing_closing_brace",
+                (
+                    f"NotificationRecord(0x503d pkg=com.ttmuse.sentinel id=22401 tag={tag} "
+                    f"key=0|com.ttmuse.sentinel|22401|{tag}|1000)\n"
+                    f"  effectiveNotificationChannel=NotificationChannel{{mId='sentinel_approval_requests', mImportance=4}}\n"
+                    f"  extras={{\n"
+                    f"    android.title=String (Sentinel)\n"
+                    f"    android.text=String (New approval request)\n"
+                    f"  }}\n"
+                    f"  publicVersion=\n"
+                    f"    Notification(vis=PUBLIC)\n"
+                    f"      extras={{\n"
+                    f"        android.title=String (Sentinel)\n"
+                ),
+            ),
+            (
+                "unbalanced_open_brace_in_value_leaves_block_unclosed",
+                self._aosp_dump(
+                    tag=tag,
+                    private_extras=(
+                        "            android.title=String (Sentinel)\n"
+                        "            android.text=String (New approval request)\n"
+                        "            custom.note=String (a { b)"
+                    ),
+                ),
+            ),
+        ]
+
+        for label, dump in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(pe.ExtrasParseError):
+                    pe._extract_extras_block_entries(dump)
+                recs = pe.parse_android_notifications(dump, pe.DEFAULT_ANDROID_PKG)
+                self.assertEqual(len(recs), 1)
+                self.assertIsNotNone(recs[0].extras_parse_error)
+                leak = pe.check_notification_privacy(recs[0], event_id)
+                self.assertIsNotNone(leak, f"expected fail-closed privacy error for {label}")
+                self.assertIn("malformed notification extras", leak)
+
 
 class CLITests(unittest.TestCase):
     def test_cli_self_test_and_dry_run(self) -> None:

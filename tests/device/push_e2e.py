@@ -170,6 +170,7 @@ class NotificationRecord:
     ticker: Optional[str] = None
     extra_strings: tuple[str, ...] = ()
     post_time: Optional[int] = None
+    extras_parse_error: Optional[str] = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -507,28 +508,66 @@ def _extract_channel_id(chunk: str) -> Optional[str]:
     return None
 
 
+class ExtrasParseError(ValueError):
+    """Raised when a notification `extras={ ... }` block has unbalanced or unclosed braces."""
+
+
+_CLOSING_BRACE_LINE_RE = re.compile(r"^\}+[,;]?$")
+
+
 def _extract_extras_block_entries(chunk: str) -> list[tuple[str, str]]:
-    """Extract all key=value entries inside every `extras={ ... }` block (including publicVersion)."""
+    """Extract all key=value entries inside every `extras={ ... }` block (including publicVersion).
+
+    Fails closed by raising `ExtrasParseError` if any value contains an unbalanced `}` or if an
+    `extras={` block remains unclosed at the end of `chunk`.
+    """
     entries: list[tuple[str, str]] = []
     depth = 0
     for line in chunk.splitlines():
         if depth == 0:
-            if _EXTRAS_BLOCK_START_RE.search(line):
-                opens = line.count("{")
-                closes = line.count("}")
-                depth = max(0, opens - closes)
+            start_match = _EXTRAS_BLOCK_START_RE.search(line)
+            if start_match:
+                balance = 0
+                for ch in line[start_match.end() - 1 :]:
+                    if ch == "{":
+                        balance += 1
+                    elif ch == "}":
+                        balance -= 1
+                        if balance < 0:
+                            raise ExtrasParseError("unbalanced '}' on extras block start line")
+                depth = balance
             continue
-        opens = line.count("{")
-        closes = line.count("}")
+
         stripped = line.strip()
-        if stripped and not stripped.startswith("}"):
+        if _CLOSING_BRACE_LINE_RE.match(stripped):
+            closes = stripped.count("}")
+            if closes > depth:
+                raise ExtrasParseError("unbalanced '}' closing extras block")
+            depth -= closes
+            continue
+
+        line_balance = 0
+        for ch in line:
+            if ch == "{":
+                line_balance += 1
+            elif ch == "}":
+                line_balance -= 1
+                if line_balance < 0:
+                    raise ExtrasParseError("unbalanced '}' inside extras value")
+        depth += line_balance
+
+        if stripped:
             kv = _RAW_KV_LINE_RE.match(line)
             if kv:
                 ekey = kv.group(1)
                 eval_str = _unwrap_extra_value(kv.group(2))
                 if eval_str is not None:
                     entries.append((ekey, eval_str))
-        depth = max(0, depth + opens - closes)
+
+    if depth != 0:
+        raise ExtrasParseError(
+            f"unclosed extras block at end of notification record (remaining brace depth={depth})"
+        )
     return entries
 
 
@@ -608,8 +647,14 @@ def parse_android_notifications(
             "tickerText": ticker,
         }
 
+        extras_parse_error: Optional[str] = None
         # 1. All entries inside every `extras={ ... }` block (main + publicVersion, any type/array)
-        for ekey, eval_str in _extract_extras_block_entries(chunk):
+        try:
+            block_entries = _extract_extras_block_entries(chunk)
+        except ExtrasParseError as exc:
+            extras_parse_error = str(exc)
+            block_entries = []
+        for ekey, eval_str in block_entries:
             if ekey in _NON_EXTRA_RECORD_KEYS:
                 continue
             if ekey in primary_values and eval_str == primary_values[ekey]:
@@ -652,6 +697,7 @@ def parse_android_notifications(
                 ticker=ticker,
                 extra_strings=tuple(extra_strings),
                 post_time=post_time,
+                extras_parse_error=extras_parse_error,
             )
         )
     return records
@@ -978,6 +1024,8 @@ def check_notification_privacy(
     extra_prohibited: Iterable[str] = (),
 ) -> Optional[str]:
     """Verify Sentinel's privacy invariant across ALL parsed notification text & extras fields."""
+    if record.extras_parse_error:
+        return f"privacy violation: malformed notification extras ({record.extras_parse_error})"
     fields: list[tuple[str, Optional[str]]] = [
         ("title", record.title),
         ("text", record.text),
