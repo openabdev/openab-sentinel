@@ -1,5 +1,8 @@
 # Muse gated passthrough, stage 2 runbook
 
+> [!WARNING]
+> **Deprecated (candidate for archival/removal in `v0.2.0`):** This runbook covers the legacy Stage 2 Telegram bot (`[notify] kind = "telegram"`) and Basic-auth approval flow. **In OAB Sentinel `v0.2.0`, Telegram is NOT used for approvals** — approvals are handled exclusively by the OAB Sentinel mobile app (iOS / Android) via Sentinel Gate (APNs/FCM + WebSocket + signed decisions). See [`docs/gated-passthrough-for-muse.md`](../gated-passthrough-for-muse.md) and [`docs/design/sentinel-gate-api-contract.md`](../design/sentinel-gate-api-contract.md).
+
 Design: `docs/design/muse-gated-passthrough.md` (sections 3.4 to 3.9, 5, 7 stage 2). Stage 2 adds the
 `hold` verdict, the approval listener and a notification hook to the stage 1 passthrough. Everything
 here is generic: use your own hosts, and never commit real host names, addresses, logins or keys.

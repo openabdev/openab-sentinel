@@ -2,7 +2,7 @@
 
 - **Tracking:** `Refs #377` (`ref 1797613790984902`)
 - **Related PRs:** PR `#373` (GHES alias rewrite: `/api/v3/*` → `/github/*`, `POST /api/graphql` → `/github/graphql`)
-- **Scope:** Phase 1 only — caller provisioning, `GH_HOST` setup, observation/audit queries, Phase 1 → Phase 2 readiness checklist, and rollback. Does **not** reduce `chaodu-agent` repository permissions or enable branch protection enforcement on admins (those are Phase 2).
+- **Scope:** Phase 1 only — caller provisioning, `GH_HOST` setup, observation/audit queries, Phase 1 → Phase 2 readiness checklist, and rollback. Does **not** reduce `<agent-github-account>` repository permissions or enable branch protection enforcement on admins (those are Phase 2).
 
 > **Placeholder policy:** Every hostname, token, hash, and repository name in this document is a placeholder. **Never** commit real tokens, real `authorization_sha256` digests, IP addresses, email addresses, device UDIDs, or local workstation paths.
 
@@ -208,7 +208,7 @@ jq -c 'select(.identity == "agy" and ((.path // "") | startswith("/api/v3") or .
 
 ## 5. Phase 1 → Phase 2 Readiness Checklist
 
-All items must be verified before opening the Phase 2 decision to reduce `chaodu-agent` permissions and enforce branch protection on admins:
+All items must be verified before opening the Phase 2 decision to reduce `<agent-github-account>` permissions and enforce branch protection on admins:
 
 - [ ] **Caller attribution:** `caller=agy` completed at least one **issue**, **PR**, **comment**, **label**, **review**, and **merge** through the gate, each visible in audit with `"identity": "agy"`.
 - [ ] **Canonical paths:** Section 4.5 returns zero `/api/v3` or `/api/graphql` paths in audit logs (PR `#373` rewrite active).
@@ -217,7 +217,7 @@ All items must be verified before opening the Phase 2 decision to reduce `chaodu
 - [ ] **Red card UX & attribution:** Merge requests (both REST `PUT /repos/*/*/pulls/*/merge` and GraphQL `mergePullRequest`) trigger a Red approval card displaying caller `agy`, and both **Approve** (owner presence) and **Deny** paths are verified end-to-end.
 - [ ] **Failure behavior documented:** Gate-unavailable behavior is verified and understood (GitHub API operations stop / fail closed; `git push` is unaffected).
 - [ ] **Break-glass documented:** Emergency break-glass procedure is documented and controlled **exclusively by the owner** (switch not accessible to AGY).
-- [ ] **Shared-account impact assessed:** `chaodu-agent` is shared by AGY and reviewer pods — confirm Phase 2 permission downgrade will not break reviewer pod workflows.
+- [ ] **Shared-account impact assessed:** `<agent-github-account>` is shared by AGY and reviewer pods — confirm Phase 2 permission downgrade will not break reviewer pod workflows.
 
 ---
 
@@ -236,4 +236,4 @@ Use the least disruptive rollback that restores service:
 4. **Full policy rollback for `caller=agy`:**
    Confirm zero pending `agy` holds (approve, deny, or let expire), remove the `[[identity]] name = "agy"` block and its `[[grant]]` entries, validate, and atomically replace the live policy file.
 
-> **Reminder:** In Phase 1, `chaodu-agent` permissions and branch protection are **unchanged**, so owner-controlled break-glass does not require any GitHub permission changes.
+> **Reminder:** In Phase 1, `<agent-github-account>` permissions and branch protection are **unchanged**, so owner-controlled break-glass does not require any GitHub permission changes.
