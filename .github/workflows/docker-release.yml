@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Resolve target tag and immutable commit SHA
+      - name: Resolve target tag, immutable commit SHA, and floating tag eligibility
         id: resolve
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -36,71 +36,114 @@ jobs:
           RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
 
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            if [[ -z "${INPUT_TAG//[[:space:]]/}" ]]; then
-              echo "::error::workflow_dispatch requires a non-empty semver tag input (e.g. v0.2.0)"
-              exit 1
-            fi
-            tag="$INPUT_TAG"
-          elif [[ "$EVENT_NAME" == "release" ]]; then
-            tag="$RELEASE_TAG"
-          else
-            echo "::error::Unsupported trigger event: $EVENT_NAME"
-            exit 1
-          fi
+          # Strict SemVer 2.0.0 grammar (without +build metadata, which Docker tags disallow).
+          SEMVER_RE = re.compile(
+              r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+              r"(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)"
+              r"(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?$"
+          )
+          STABLE_SEMVER_RE = re.compile(
+              r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+          )
+          SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
-          # Fail closed on any non-semver tag so we never publish an unversioned sha-* image.
-          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Tag '$tag' is not a valid semver tag (expected vMAJOR.MINOR.PATCH[-prerelease])"
-            exit 1
-          fi
+          event_name = os.environ.get("EVENT_NAME", "")
+          input_tag = os.environ.get("INPUT_TAG", "")
+          release_tag = os.environ.get("RELEASE_TAG", "")
+          release_prerelease = os.environ.get("RELEASE_PRERELEASE", "")
+          gh_token = os.environ.get("GH_TOKEN", "")
+          gh_repo = os.environ.get("GITHUB_REPOSITORY", "")
+          gh_output = os.environ["GITHUB_OUTPUT"]
 
-          is_stable_tag="false"
-          if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            is_stable_tag="true"
-          fi
+          if event_name == "workflow_dispatch":
+              if not input_tag.strip():
+                  print("::error::workflow_dispatch requires a non-empty semver tag input (e.g. v0.2.0)")
+                  sys.exit(1)
+              tag = input_tag
+          elif event_name == "release":
+              tag = release_tag
+          else:
+              print(f"::error::Unsupported trigger event: {event_name}")
+              sys.exit(1)
+
+          # Fail closed on any non-SemVer 2.0.0 tag so we never publish an unversioned sha-* image.
+          m = SEMVER_RE.fullmatch(tag)
+          if not m:
+              print(f"::error::Tag '{tag}' is not a valid SemVer 2.0.0 tag (expected vMAJOR.MINOR.PATCH[-prerelease])")
+              sys.exit(1)
+
+          target_ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+          is_stable_tag = m.group(4) is None
 
           # Fail closed if a GitHub prerelease carries a stable-shaped semver tag.
-          if [[ "$EVENT_NAME" == "release" && "$RELEASE_PRERELEASE" == "true" && "$is_stable_tag" == "true" ]]; then
-            echo "::error::Refusing to publish stable semver tag '$tag' from a GitHub prerelease"
-            exit 1
-          fi
+          if event_name == "release" and release_prerelease == "true" and is_stable_tag:
+              print(f"::error::Refusing to publish stable semver tag '{tag}' from a GitHub prerelease")
+              sys.exit(1)
 
-          # `latest` ONLY moves on a non-prerelease GitHub Release with a stable semver tag
-          # (never on workflow_dispatch backfill, never on prerelease).
-          is_latest="false"
-          if [[ "$EVENT_NAME" == "release" && "$RELEASE_PRERELEASE" == "false" && "$is_stable_tag" == "true" ]]; then
-            is_latest="true"
-          fi
+          # Query all remote tags once to resolve the target tag to its immutable commit SHA
+          # (dereferencing annotated tags `^{}`) and to guard floating tags against regressions.
+          remote_url = f"https://x-access-token:{gh_token}@github.com/{gh_repo}.git"
+          proc = subprocess.run(
+              ["git", "ls-remote", "--tags", remote_url],
+              check=True,
+              capture_output=True,
+              text=True,
+          )
 
-          publish_minor="false"
-          if [[ "$is_stable_tag" == "true" ]]; then
-            publish_minor="true"
-          fi
+          direct_sha = ""
+          peeled_sha = ""
+          stable_versions = []
+          target_ref = f"refs/tags/{tag}"
+          target_peeled = f"refs/tags/{tag}^{{}}"
 
-          # Resolve the tag to its immutable 40-char commit SHA before checkout,
-          # dereferencing annotated tags (`^{}`) when present.
-          remote_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          peeled="$(git ls-remote "$remote_url" "refs/tags/${tag}^{}" | awk '{print $1}')"
-          direct="$(git ls-remote "$remote_url" "refs/tags/${tag}" | awk '{print $1}')"
-          target_sha="${peeled:-$direct}"
+          for line in proc.stdout.splitlines():
+              parts = line.split("\t", 1)
+              if len(parts) != 2:
+                  continue
+              sha, ref = parts[0].strip(), parts[1].strip()
+              if ref == target_peeled:
+                  peeled_sha = sha
+              elif ref == target_ref:
+                  direct_sha = sha
 
-          if [[ ! "$target_sha" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Could not resolve git tag '$tag' to an immutable 40-char commit SHA"
-            exit 1
-          fi
+              if ref.startswith("refs/tags/") and not ref.endswith("^{}"):
+                  t_name = ref[len("refs/tags/"):]
+                  sm = STABLE_SEMVER_RE.fullmatch(t_name)
+                  if sm:
+                      stable_versions.append((int(sm.group(1)), int(sm.group(2)), int(sm.group(3))))
 
-          short_sha="${target_sha:0:7}"
+          target_sha = peeled_sha or direct_sha
+          if not SHA_RE.fullmatch(target_sha):
+              print(f"::error::Could not resolve git tag '{tag}' to an immutable 40-char commit SHA")
+              sys.exit(1)
 
-          {
-            echo "tag=$tag"
-            echo "target_sha=$target_sha"
-            echo "short_sha=$short_sha"
-            echo "publish_minor=$publish_minor"
-            echo "is_latest=$is_latest"
-          } >> "$GITHUB_OUTPUT"
+          short_sha = target_sha[:7]
+
+          # Floating tag rules:
+          # - workflow_dispatch backfill emits ONLY immutable tags (exact version + sha-<short>).
+          # - release: published (stable non-prerelease) emits <major>.<minor> only if >= highest
+          #   existing patch in that <major>.<minor> series, and emits latest only if >= highest
+          #   existing stable (major, minor, patch) across all tags.
+          publish_minor = False
+          is_latest = False
+          if event_name == "release" and release_prerelease == "false" and is_stable_tag:
+              same_minor = [v for v in stable_versions if v[:2] == target_ver[:2]]
+              publish_minor = (not same_minor) or (target_ver >= max(same_minor))
+              is_latest = (not stable_versions) or (target_ver >= max(stable_versions))
+
+          with open(gh_output, "a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+              fh.write(f"target_sha={target_sha}\n")
+              fh.write(f"short_sha={short_sha}\n")
+              fh.write(f"publish_minor={'true' if publish_minor else 'false'}\n")
+              fh.write(f"is_latest={'true' if is_latest else 'false'}\n")
+          PY
 
       - name: Checkout target commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -157,6 +200,8 @@ jobs:
           context: .
           file: ./Dockerfile
           push: true
+          provenance: false
+          sbom: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
