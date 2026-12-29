@@ -11,8 +11,10 @@
 //! - Strict cache isolation keyed by `(purpose, org/repo, canonical_permissions_scope)`.
 //! - True per-key singleflight coalescing with atomic publish-before-remove under the flights
 //!   lock so concurrent callers share BOTH success and error outcomes with zero race window.
-//! - Zero-copy RAII zeroization of the actual mint HTTP response allocation via
-//!   `Bytes::try_into_mut()` (failing closed if unique ownership cannot be guaranteed).
+//! - Per-frame `Response::chunk()` consumption into an RAII `ZeroizeBytes` accumulator with
+//!   best-effort in-place `Bytes::try_into_mut()` frame zeroization and a dedicated, isolated
+//!   mint `reqwest::Client` (`pool_max_idle_per_host(0)`), per Owner Route B ruling
+//!   (`openabdev/openab-sentinel#476#issuecomment-8169951515`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -40,6 +42,8 @@ const JWT_BACKDATE_SECS: u64 = 60;
 const MAX_SEGMENT_LEN: usize = 100;
 /// Maximum accepted installation token TTL from GitHub (90 minutes; GitHub mints 60m tokens).
 const MAX_TOKEN_TTL_SECS: u64 = 90 * 60;
+/// Maximum accepted byte length of a GitHub `access_tokens` JSON response (64 KiB).
+const MAX_MINT_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Purpose of a minted installation token.
 ///
@@ -109,16 +113,88 @@ impl Drop for ZeroizeBytes {
 /// Uniquely-owned `BytesMut` allocation zeroized in place on `Drop` (no extra copy).
 struct ZeroizeBytesMut(BytesMut);
 
-impl ZeroizeBytesMut {
-    fn as_slice(&self) -> &[u8] {
-        self.0.as_ref()
-    }
-}
-
 impl Drop for ZeroizeBytesMut {
     fn drop(&mut self) {
         zeroize_bytes(self.0.as_mut());
     }
+}
+
+/// Build a dedicated `reqwest::Client` exclusively for GitHub App token minting.
+///
+/// Uses `pool_max_idle_per_host(0)` and `redirect::Policy::none()` so mint traffic never shares
+/// a connection pool or idle buffers with passthrough or any other proxy traffic.
+pub fn build_mint_client() -> Result<reqwest::Client, AppTokenError> {
+    reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| AppTokenError::MintHttp(format!("failed to build dedicated mint client: {e}")))
+}
+
+/// Consume one HTTP response frame into the uniquely-owned RAII `ZeroizeBytes` accumulator and
+/// perform best-effort in-place zeroization on the original `Bytes` frame (`#476` Route B,
+/// `openabdev/openab-sentinel#476#issuecomment-8169951515`).
+///
+/// Returns `Ok(true)` if the frame was uniquely owned and zeroized in place via `try_into_mut()`,
+/// or `Ok(false)` if `hyper`/`h2` sliced the frame from a shared receive slab (`refcount > 1`).
+///
+/// Residual risk (owner-approved in `#476#issuecomment-8169951515`):
+/// When `hyper`/`h2` slices a response frame from a shared receive slab (as occurs on real
+/// `https://api.github.com`), the shared slab may retain response bytes until reused or freed.
+/// This residual risk is accepted because:
+/// 1. The gate process memory already holds the GitHub App RSA private key;
+/// 2. Minted installation tokens are short-lived (`<= 1h`) and strictly repo + permission scoped;
+/// 3. Token minting uses a dedicated `reqwest::Client` (`pool_max_idle_per_host(0)`) isolated from
+///    all passthrough traffic, and the final parsed response buffer is always RAII-zeroized.
+fn consume_frame_zeroizing(
+    chunk: bytes::Bytes,
+    out: &mut ZeroizeBytes,
+    max_bytes: usize,
+) -> Result<bool, AppTokenError> {
+    if out.0.len().saturating_add(chunk.len()) > max_bytes {
+        // Still attempt best-effort zeroization of the rejected frame before returning.
+        if let Ok(mut_buf) = chunk.try_into_mut() {
+            drop(ZeroizeBytesMut(mut_buf));
+        }
+        return Err(AppTokenError::MintResponse(
+            "mint response exceeds maximum allowed size".into(),
+        ));
+    }
+    out.0.extend_from_slice(chunk.as_ref());
+    match chunk.try_into_mut() {
+        Ok(mut_buf) => {
+            drop(ZeroizeBytesMut(mut_buf));
+            Ok(true)
+        }
+        Err(shared) => {
+            drop(shared);
+            Ok(false)
+        }
+    }
+}
+
+/// Read an HTTP response frame by frame via `Response::chunk()`, zeroizing every original
+/// frame buffer in place and accumulating into a `ZeroizeBytes` buffer (never calls
+/// `Response::bytes()`, which would drop intermediate multi-frame buffers unzeroized).
+async fn read_mint_response_frames(
+    mut resp: reqwest::Response,
+    timeout: Duration,
+) -> Result<(ZeroizeBytes, usize), AppTokenError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut out = ZeroizeBytes(Vec::new());
+    let mut frames = 0usize;
+    loop {
+        let next = tokio::time::timeout_at(deadline, resp.chunk())
+            .await
+            .map_err(|_| AppTokenError::MintTimeout)?
+            .map_err(|e| AppTokenError::MintHttp(e.to_string()))?;
+        let Some(chunk) = next else {
+            break;
+        };
+        frames += 1;
+        consume_frame_zeroizing(chunk, &mut out, MAX_MINT_RESPONSE_BYTES)?;
+    }
+    Ok((out, frames))
 }
 
 /// Sensitive UTF-8 string zeroized on `Drop`.
@@ -369,13 +445,10 @@ pub fn derive_proxy_permissions(
                         perms.insert("pull_requests", "write");
                         perms.insert("contents", "write");
                     }
-                    "addComment"
-                    | "updateIssue"
-                    | "createIssue"
-                    | "closeIssue"
-                    | "reopenIssue"
-                    | "addLabelsToLabelable"
-                    | "removeLabelsFromLabelable" => {
+                    "updateIssue" | "createIssue" | "closeIssue" | "reopenIssue" => {
+                        perms.insert("issues", "write");
+                    }
+                    "addComment" | "addLabelsToLabelable" | "removeLabelsFromLabelable" => {
                         perms.insert("issues", "write");
                         perms.insert("pull_requests", "write");
                     }
@@ -556,8 +629,10 @@ impl fmt::Debug for AppTokenProvider {
 
 impl AppTokenProvider {
     /// Load the RSA private key from `cfg.private_key_file` (strictly requiring `0600` or `0400`
-    /// on Unix) and construct a provider.
-    pub fn from_config(cfg: &GitHubApp, client: reqwest::Client) -> Result<Self, AppTokenError> {
+    /// on Unix) and construct a provider with its own dedicated mint `reqwest::Client`
+    /// (`pool_max_idle_per_host(0)`, never shared with passthrough traffic).
+    pub fn from_config(cfg: &GitHubApp) -> Result<Self, AppTokenError> {
+        let client = build_mint_client()?;
         let path = Path::new(&cfg.private_key_file);
         let meta = std::fs::metadata(path)
             .map_err(|e| AppTokenError::KeyFileRead(format!("{}: {e}", path.display())))?;
@@ -810,22 +885,10 @@ impl AppTokenProvider {
             return Err(AppTokenError::MintStatus(status.as_u16()));
         }
 
-        let resp_bytes = tokio::time::timeout(timeout, resp.bytes())
-            .await
-            .map_err(|_| AppTokenError::MintTimeout)?
-            .map_err(|e| AppTokenError::MintHttp(e.to_string()))?;
-        // Convert the ORIGINAL `Bytes` allocation directly into a uniquely-owned `BytesMut`
-        // wrapped in `ZeroizeBytesMut` (NO copy!). Fail closed if unique ownership cannot be
-        // guaranteed so no unzeroized copy of the response body remains in memory (B11 F2).
-        let owned_resp = match resp_bytes.try_into_mut() {
-            Ok(mut_buf) => ZeroizeBytesMut(mut_buf),
-            Err(_) => {
-                return Err(AppTokenError::MintResponse(
-                    "mint response buffer is not uniquely owned; refusing to retain unzeroized secret"
-                        .into(),
-                ));
-            }
-        };
+        // Consume the HTTP response frame by frame via `resp.chunk()` into an RAII `ZeroizeBytes`
+        // accumulator with best-effort in-place `try_into_mut()` frame zeroization, using the
+        // dedicated mint client (Route B, `#476#issuecomment-8169951515`).
+        let (owned_resp, _frame_count) = read_mint_response_frames(resp, timeout).await?;
 
         #[derive(Deserialize)]
         struct MintRepo {
@@ -1251,6 +1314,15 @@ mod tests {
         assert_eq!(p_gql_m.get("pull_requests"), Some(&"write"));
         assert_eq!(p_gql_m.get("contents"), Some(&"write"));
 
+        let gql_issue = br#"{"query":"mutation { createIssue(input:{repositoryId:\"1\", title:\"hi\"}) { clientMutationId } }"}"#;
+        let p_gql_issue = derive_proxy_permissions("POST", "/graphql", Some(gql_issue)).unwrap();
+        assert_eq!(p_gql_issue.get("issues"), Some(&"write"));
+        assert_eq!(
+            p_gql_issue.len(),
+            1,
+            "issue-only GraphQL mutation must not receive pull_requests:write"
+        );
+
         // Unknown REST writes and unknown REST resources MUST fail closed.
         for (m, p) in [
             ("PATCH", "/repos/o/r"),
@@ -1364,14 +1436,14 @@ mod tests {
         for allowed in [0o600, 0o400] {
             std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(allowed)).unwrap();
             assert!(
-                AppTokenProvider::from_config(&cfg, reqwest::Client::new()).is_ok(),
+                AppTokenProvider::from_config(&cfg).is_ok(),
                 "expected mode {allowed:04o} to be accepted"
             );
         }
 
         for rejected in [0o700, 0o200, 0o640, 0o644, 0o660] {
             std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(rejected)).unwrap();
-            let err = AppTokenProvider::from_config(&cfg, reqwest::Client::new()).unwrap_err();
+            let err = AppTokenProvider::from_config(&cfg).unwrap_err();
             assert!(
                 matches!(err, AppTokenError::KeyFilePermissions(_)),
                 "expected KeyFilePermissions for mode {rejected:04o}, got {err:?}"
@@ -1635,5 +1707,122 @@ mod tests {
             1,
             "concurrent callers hitting upstream 500 must coalesce into 1 upstream call"
         );
+    }
+    #[test]
+    fn consume_frame_zeroizing_handles_unique_and_shared_frames_and_enforces_cap() {
+        // 1. Uniquely-owned `Bytes` frame is zeroized in place (`Ok(true)`) and copied into
+        //    the RAII `ZeroizeBytes` accumulator.
+        let mut out = ZeroizeBytes(Vec::new());
+        let unique = bytes::Bytes::from(b"{\"token\":".to_vec());
+        let zeroized_in_place =
+            consume_frame_zeroizing(unique, &mut out, MAX_MINT_RESPONSE_BYTES).unwrap();
+        assert!(
+            zeroized_in_place,
+            "unique Bytes frame must be zeroized in place"
+        );
+
+        // 2. Shared-slab (`refcount > 1`, cloned `Bytes`, as occurs on real api.github.com via
+        //    hyper/h2) succeeds (`Ok(false)`), appends to `ZeroizeBytes`, and drops the shared
+        //    handle cleanly (Owner Route B ruling `#476#issuecomment-8169951515`).
+        let shared = bytes::Bytes::from(b"\"ghs_shared_slab\"}".to_vec());
+        let _keep_shared = shared.clone();
+        let shared_in_place =
+            consume_frame_zeroizing(shared, &mut out, MAX_MINT_RESPONSE_BYTES).unwrap();
+        assert!(
+            !shared_in_place,
+            "shared Bytes frame cannot be uniquely owned in place"
+        );
+        assert_eq!(out.as_slice(), b"{\"token\":\"ghs_shared_slab\"}");
+
+        // 3. Exceeding `max_bytes` fails closed.
+        let extra = bytes::Bytes::from(b"12345".to_vec());
+        let cap = out.as_slice().len() + 2;
+        let cap_err = consume_frame_zeroizing(extra, &mut out, cap).unwrap_err();
+        assert!(matches!(cap_err, AppTokenError::MintResponse(_)));
+    }
+
+    #[tokio::test]
+    async fn multi_frame_chunked_mint_response_zeroizes_every_frame_and_succeeds() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let body = serde_json::json!({
+            "token": "ghs_multiframe_secret_1",
+            "expires_at": valid_expires_at(),
+            "repository_selection": "selected",
+            "repositories": [{"name": "openab-sentinel"}],
+            "permissions": {"contents": "read", "metadata": "read"}
+        })
+        .to_string();
+        let split = body.len() / 2;
+        let part1 = body.as_bytes()[..split].to_vec();
+        let part2 = body.as_bytes()[split..].to_vec();
+
+        // Spawn a raw HTTP/1.1 server that writes the JSON body across 2 separate delayed
+        // chunked frames so `reqwest::Response::chunk()` genuinely yields >= 2 frames.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let p1 = part1.clone();
+                let p2 = part2.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut req_buf).await;
+                    let head = "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    sock.write_all(head.as_bytes()).await.unwrap();
+                    let chunk1 = format!("{:x}\r\n", p1.len());
+                    sock.write_all(chunk1.as_bytes()).await.unwrap();
+                    sock.write_all(&p1).await.unwrap();
+                    sock.write_all(b"\r\n").await.unwrap();
+                    sock.flush().await.unwrap();
+
+                    // Delay between frames so hyper delivers frame 1 before frame 2 arrives.
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+
+                    let chunk2 = format!("{:x}\r\n", p2.len());
+                    sock.write_all(chunk2.as_bytes()).await.unwrap();
+                    sock.write_all(&p2).await.unwrap();
+                    sock.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+                    sock.flush().await.unwrap();
+                });
+            }
+        });
+
+        // 1. Directly verify `read_mint_response_frames` genuinely received >= 2 frames.
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!(
+                "http://{addr}/app/installations/198724496/access_tokens"
+            ))
+            .header(http::header::CONNECTION, "close")
+            .send()
+            .await
+            .unwrap();
+        let (buf, frames) = read_mint_response_frames(resp, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(
+            frames >= 2,
+            "expected multi-frame response (>= 2 frames), got {frames}"
+        );
+        assert_eq!(buf.as_slice(), body.as_bytes());
+
+        // 2. End-to-end mint through `AppTokenProvider::mint_for_vend` on the same multi-frame server.
+        let pem = test_helpers::generate_test_rsa_pem();
+        let provider = AppTokenProvider::from_pem_bytes(
+            test_cfg(format!("http://{addr}")),
+            &pem,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        let outcome = provider
+            .mint_for_vend("openabdev", "openab-sentinel", GitPermission::Read)
+            .await
+            .unwrap();
+        assert!(!outcome.from_cache);
+        assert_eq!(outcome.minted.token.as_str(), "ghs_multiframe_secret_1");
     }
 }

@@ -1351,4 +1351,77 @@ decision = "hold"
             "async hold must NEVER forward to upstream when mint fails"
         );
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sync_github_app_concurrent_interleaved_init_never_clobbers_pinned_provider() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mock = start_mock_mint().await;
+        let key_scratch = test_support::Scratch::new("gh-app-race");
+        let key_path = key_scratch.path().join("app.pem");
+        std::fs::write(&key_path, generate_test_rsa_pem()).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (app, write_key, _, _s) = build_test_app_with_key_path(
+            &mock,
+            "api.github.com",
+            443,
+            reqwest::Client::new(),
+            &key_path.to_string_lossy(),
+            false,
+            "",
+            r#"
+[[grant]]
+identity = "agy"
+route = "github"
+methods = ["GET"]
+path_patterns = ["/vend/git/repos/openabdev/*"]
+"#,
+            AuditSink::new(Box::new(MemSink::default())),
+        );
+
+        let loaded = app.policy.current().expect("policy loaded");
+
+        // Run 8 concurrent initializations for the same generation.
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let app_c = Arc::clone(&app);
+            let loaded_c = loaded.clone();
+            handles.push(tokio::spawn(async move {
+                app_c.github_app_provider(&loaded_c).is_some()
+            }));
+        }
+        for h in handles {
+            assert!(h.await.unwrap(), "provider should be initialized");
+        }
+
+        // Now break the key file permissions on disk while keeping the SAME policy generation,
+        // and call `sync_github_app` concurrently: the already-pinned provider MUST NOT be cleared.
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut clobber_handles = Vec::new();
+        for _ in 0..4 {
+            let app_c = Arc::clone(&app);
+            let loaded_c = loaded.clone();
+            clobber_handles.push(tokio::spawn(async move {
+                app_c.sync_github_app(&loaded_c);
+                app_c.github_app_provider(&loaded_c).is_some()
+            }));
+        }
+        for h in clobber_handles {
+            assert!(
+                h.await.unwrap(),
+                "stale/failing sync_github_app for pinned generation must never clobber provider"
+            );
+        }
+
+        // Verify a real vend request still succeeds using the pinned provider.
+        let (st, _, _) = send_vend(
+            &app,
+            Some(&write_key),
+            r#"{"repo":"openabdev/openab-sentinel","permission":"read"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+    }
 }

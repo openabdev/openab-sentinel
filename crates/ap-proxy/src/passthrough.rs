@@ -347,7 +347,7 @@ impl PtApp {
         }
         let (next, pin_generation) = match loaded.cfg.github_app.as_ref() {
             Some(cfg) => {
-                match crate::github_app::AppTokenProvider::from_config(cfg, self.client.clone()) {
+                match crate::github_app::AppTokenProvider::from_config(cfg) {
                     Ok(p) => (Some(Arc::new(p)), true),
                     Err(e) => {
                         // Do NOT pin `github_app_generation` on init failure so the next request
