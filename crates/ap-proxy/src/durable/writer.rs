@@ -145,12 +145,26 @@ pub(crate) enum Class {
     NonWaiting,
 }
 
+pub(crate) enum AckTx {
+    Async(oneshot::Sender<Ack>),
+    Blocking(std::sync::mpsc::SyncSender<Ack>),
+}
+
+impl AckTx {
+    pub(crate) fn send(self, ack: Ack) -> Result<(), ()> {
+        match self {
+            AckTx::Async(tx) => tx.send(ack).map_err(|_| ()),
+            AckTx::Blocking(tx) => tx.send(ack).map_err(|_| ()),
+        }
+    }
+}
+
 pub(crate) struct Job {
     /// Monotonic id assigned under the queue lock when enqueued.
     pub id: u64,
     pub rec: Record,
     pub class: Class,
-    pub ack: Option<oneshot::Sender<Ack>>,
+    pub ack: Option<AckTx>,
     pub cancel: Arc<AtomicBool>,
     /// Monotonic ms (plus one) when the job was queued; set by the enqueue functions.
     pub enq_ms: u64,

@@ -8,7 +8,7 @@
 
 use std::fmt::Write as _;
 
-use ap_core::audit::{path_only, AuditRec, AutopilotDecisionRec, HoldRec};
+use ap_core::audit::{path_only, AuditRec, AutopilotDecisionRec, HoldRec, TierOverrideChangeRec};
 use ap_core::canon::redact_path;
 use serde::Serialize;
 
@@ -48,6 +48,7 @@ pub enum Kind {
     Gap,
     SegmentStart,
     AutopilotDecision,
+    TierOverrideChange,
 }
 
 impl Kind {
@@ -74,6 +75,7 @@ impl Kind {
             Kind::Gap => "gap",
             Kind::SegmentStart => "segment_start",
             Kind::AutopilotDecision => "autopilot_decision",
+            Kind::TierOverrideChange => "tier_override_change",
         }
     }
 
@@ -108,6 +110,7 @@ impl Kind {
                 | Kind::Start
                 | Kind::Gap
                 | Kind::AutopilotDecision
+                | Kind::TierOverrideChange
         )
     }
 }
@@ -281,6 +284,55 @@ impl Record {
                 policy_generation: rec.policy_generation,
                 grant_id: &rec.grant_id,
                 cancel_reason: rec.cancel_reason,
+            },
+        )
+    }
+
+    /// Durable gating record for tier-override changes, rejections, replays, and broadcasts (`#460` AC3).
+    pub fn from_tier_override(rec: &TierOverrideChangeRec) -> Result<Record, RecordError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            event: &'static str,
+            tailnet_identity: &'a str,
+            device_id: &'a str,
+            change_id: &'a str,
+            category: &'a str,
+            old_tier: &'static str,
+            new_tier: &'static str,
+            direction: &'static str,
+            biometric_verified: bool,
+            broadcast_attempted_devices: usize,
+            broadcast_sent_devices: usize,
+            broadcast_skipped: usize,
+            broadcast_failed: usize,
+            broadcast_unconfigured: bool,
+            policy_generation: u64,
+            outcome: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reason: Option<&'a str>,
+            timestamp: &'a str,
+        }
+        Self::from_body(
+            Kind::TierOverrideChange,
+            &Body {
+                event: rec.event,
+                tailnet_identity: &rec.tailnet_identity,
+                device_id: &rec.device_id,
+                change_id: &rec.change_id,
+                category: &rec.category,
+                old_tier: rec.old_tier,
+                new_tier: rec.new_tier,
+                direction: rec.direction,
+                biometric_verified: rec.biometric_verified,
+                broadcast_attempted_devices: rec.broadcast_attempted_devices,
+                broadcast_sent_devices: rec.broadcast_sent_devices,
+                broadcast_skipped: rec.broadcast_skipped,
+                broadcast_failed: rec.broadcast_failed,
+                broadcast_unconfigured: rec.broadcast_unconfigured,
+                policy_generation: rec.policy_generation,
+                outcome: rec.outcome,
+                reason: rec.reason.as_deref(),
+                timestamp: &rec.timestamp,
             },
         )
     }

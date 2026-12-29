@@ -81,6 +81,15 @@ protocol GateDiscoveryAndDecisionClientProtocol {
         _ request: SignedAutopilotToggleRequest,
         endpointRaw: String
     ) async throws -> AutopilotStatusResponse
+    func getTierOverrides(
+        endpointRaw: String,
+        bearerToken: String?
+    ) async throws -> TierOverridesResponse
+    func updateTierOverride(
+        _ request: UpdateTierOverrideRequest,
+        endpointRaw: String,
+        bearerToken: String?
+    ) async throws -> TierOverridesResponse
 }
 
 extension GateDiscoveryAndDecisionClientProtocol {
@@ -109,6 +118,233 @@ extension GateDiscoveryAndDecisionClientProtocol {
         endpointRaw: String
     ) async throws -> AutopilotStatusResponse {
         throw PairingError.invalidResponse("autopilot not implemented")
+    }
+
+    func getTierOverrides(
+        endpointRaw: String,
+        bearerToken: String? = nil
+    ) async throws -> TierOverridesResponse {
+        throw PairingError.invalidResponse("tier overrides not implemented")
+    }
+
+    func updateTierOverride(
+        _ request: UpdateTierOverrideRequest,
+        endpointRaw: String,
+        bearerToken: String? = nil
+    ) async throws -> TierOverridesResponse {
+        throw PairingError.invalidResponse("tier overrides not implemented")
+    }
+}
+
+/// Layer 2 action tier override level (`openabdev/openab-sentinel#460`).
+/// Ordered strictly by severity: `.green < .orange < .red`.
+enum TierOverrideLevel: String, Codable, Equatable, CaseIterable, Identifiable {
+    case green
+    case orange
+    case red
+
+    var id: String { rawValue }
+
+    var severity: Int {
+        switch self {
+        case .green: return 0
+        case .orange: return 1
+        case .red: return 2
+        }
+    }
+
+    var displayLabel: String {
+        switch self {
+        case .green: return "Green"
+        case .orange: return "Orange"
+        case .red: return "Red"
+        }
+    }
+
+    func isDowngrade(to target: TierOverrideLevel) -> Bool {
+        target.severity < self.severity
+    }
+
+    func isUpgrade(to target: TierOverrideLevel) -> Bool {
+        target.severity > self.severity
+    }
+}
+
+struct TierOverrideEntry: Codable, Equatable, Identifiable {
+    let category: String
+    let effectiveTier: TierOverrideLevel
+    let seededDefault: TierOverrideLevel
+    let overridden: Bool
+
+    var id: String { category }
+
+    enum CodingKeys: String, CodingKey {
+        case category
+        case effectiveTier = "effective_tier"
+        case seededDefault = "seeded_default"
+        case overridden
+    }
+}
+
+struct BroadcastResult: Codable, Equatable {
+    let attemptedDevices: Int
+    let sentDevices: Int
+    let skipped: Int
+    let failed: Int
+    let unconfigured: Bool
+
+    init(
+        attemptedDevices: Int = 0,
+        sentDevices: Int = 0,
+        skipped: Int = 0,
+        failed: Int = 0,
+        unconfigured: Bool = false
+    ) {
+        self.attemptedDevices = attemptedDevices
+        self.sentDevices = sentDevices
+        self.skipped = skipped
+        self.failed = failed
+        self.unconfigured = unconfigured
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case attemptedDevices = "attempted_devices"
+        case sentDevices = "sent_devices"
+        case skipped
+        case failed
+        case unconfigured
+    }
+}
+
+struct TierOverrideActionBinding: Codable, Equatable {
+    let changeId: String
+    let category: String
+    let target: String
+
+    enum CodingKeys: String, CodingKey {
+        case changeId = "change_id"
+        case category
+        case target
+    }
+}
+
+struct TierOverridesResponse: Codable, Equatable {
+    static let expectedSchemaVersion = "tier_overrides_v1"
+
+    let schemaVersion: String
+    let policyGeneration: UInt64
+    let categories: [TierOverrideEntry]
+    let effective: [String: TierOverrideLevel]
+    let seededDefaults: [String: TierOverrideLevel]
+    let broadcast: BroadcastResult
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case policyGeneration = "policy_generation"
+        case categories
+        case effective
+        case seededDefaults = "seeded_defaults"
+        case broadcast
+    }
+
+    init(
+        schemaVersion: String,
+        policyGeneration: UInt64,
+        categories: [TierOverrideEntry],
+        effective: [String: TierOverrideLevel],
+        seededDefaults: [String: TierOverrideLevel],
+        broadcast: BroadcastResult = BroadcastResult()
+    ) {
+        self.schemaVersion = schemaVersion
+        self.policyGeneration = policyGeneration
+        self.categories = categories
+        self.effective = effective
+        self.seededDefaults = seededDefaults
+        self.broadcast = broadcast
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decode(String.self, forKey: .schemaVersion)
+        self.policyGeneration = try c.decode(UInt64.self, forKey: .policyGeneration)
+        self.categories = try c.decode([TierOverrideEntry].self, forKey: .categories)
+        self.effective = try c.decode([String: TierOverrideLevel].self, forKey: .effective)
+        self.seededDefaults = try c.decode([String: TierOverrideLevel].self, forKey: .seededDefaults)
+        self.broadcast = try c.decodeIfPresent(BroadcastResult.self, forKey: .broadcast) ?? BroadcastResult()
+    }
+}
+
+struct TierOverridePasskeyAssertion: Codable, Equatable {
+    let challenge: String
+    let credentialId: String
+    let clientDataJsonB64: String
+    let authenticatorDataB64: String
+    let signatureB64: String
+
+    enum CodingKeys: String, CodingKey {
+        case challenge
+        case credentialId = "credential_id"
+        case clientDataJsonB64 = "client_data_json_b64"
+        case authenticatorDataB64 = "authenticator_data_b64"
+        case signatureB64 = "signature_b64"
+    }
+}
+
+struct UpdateTierOverrideRequest: Codable, Equatable {
+    let rpId: String
+    let deviceId: String
+    let keyId: String
+    let changeId: String
+    let category: String
+    let tier: TierOverrideLevel?
+    let resetToDefault: Bool
+    let signedAt: String
+    let signatureDerB64: String
+    let passkeyAssertion: TierOverridePasskeyAssertion?
+
+    enum CodingKeys: String, CodingKey {
+        case rpId = "rp_id"
+        case deviceId = "device_id"
+        case keyId = "key_id"
+        case changeId = "change_id"
+        case category
+        case tier
+        case resetToDefault = "reset_to_default"
+        case signedAt = "signed_at"
+        case signatureDerB64 = "signature_der_b64"
+        case passkeyAssertion = "passkey_assertion"
+    }
+}
+
+/// Canonical preimage builder matching `crates/sentinel-gate-core/src/crypto.rs` (`#460`).
+enum TierOverrideCanonicalPayload {
+    static let domainSeparator = "sentinel-gate-tier-override-v1"
+
+    static func buildPreimage(
+        rpId: String,
+        deviceId: String,
+        keyId: String,
+        changeId: String,
+        category: String,
+        target: String,
+        signedAt: String
+    ) throws -> Data {
+        let fields: [(String, String)] = [
+            ("rp_id", rpId),
+            ("device_id", deviceId),
+            ("key_id", keyId),
+            ("change_id", changeId),
+            ("category", category),
+            ("target", target),
+            ("signed_at", signedAt)
+        ]
+        for (name, value) in fields {
+            if value.isEmpty || value.utf8.contains(0x0A) || value.utf8.contains(0x0D) {
+                throw SigningError.invalidPreimageField(name)
+            }
+        }
+        let lines = [domainSeparator] + fields.map(\.1)
+        return Data((lines.joined(separator: "\n") + "\n").utf8)
     }
 }
 
@@ -436,6 +672,47 @@ final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtoc
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.httpBody = try encoder.encode(payload)
         return try await perform(req, expectedStatusCodes: 200...200)
+    }
+
+    func getTierOverrides(
+        endpointRaw: String,
+        bearerToken: String? = nil
+    ) async throws -> TierOverridesResponse {
+        let baseURL = try Self.validateBaseURL(endpointRaw)
+        let url = baseURL.appendingPathComponent("api/v1/tier-overrides")
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let bearerToken, !bearerToken.isEmpty {
+            req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
+        let resp: TierOverridesResponse = try await perform(req, expectedStatusCodes: 200...200)
+        guard resp.schemaVersion == TierOverridesResponse.expectedSchemaVersion else {
+            throw PairingError.invalidResponse("Unsupported tier_overrides schema_version: \(resp.schemaVersion)")
+        }
+        return resp
+    }
+
+    func updateTierOverride(
+        _ payload: UpdateTierOverrideRequest,
+        endpointRaw: String,
+        bearerToken: String? = nil
+    ) async throws -> TierOverridesResponse {
+        let baseURL = try Self.validateBaseURL(endpointRaw)
+        let url = baseURL.appendingPathComponent("api/v1/tier-overrides")
+        var req = URLRequest(url: url)
+        req.httpMethod = "PUT"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let bearerToken, !bearerToken.isEmpty {
+            req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
+        req.httpBody = try encoder.encode(payload)
+        let resp: TierOverridesResponse = try await perform(req, expectedStatusCodes: 200...200)
+        guard resp.schemaVersion == TierOverridesResponse.expectedSchemaVersion else {
+            throw PairingError.invalidResponse("Unsupported tier_overrides schema_version: \(resp.schemaVersion)")
+        }
+        return resp
     }
 
     private func performWithResponse<T: Decodable>(

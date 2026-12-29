@@ -5,7 +5,7 @@ use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpg
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Extension, Json, Router};
 use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
@@ -14,7 +14,7 @@ use serde_json::json;
 use time::OffsetDateTime;
 use tokio::time::Instant;
 
-use crate::auth::{require_trusted_peer, PeerIdentity};
+use crate::auth::{require_trusted_peer, require_verified_user_peer, PeerIdentity};
 use crate::error::GateError;
 use crate::store::GateStore;
 use crate::sync::{
@@ -25,7 +25,7 @@ use crate::types::{
     PairingOptionsResponse, PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest,
     PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsRequest, RevokeDeviceResponse,
     SignedAutopilotToggleRequest, SignedDecisionRequest, UpdateApnsRequest, UpdateFcmRequest,
-    UpdateLocaleRequest,
+    UpdateLocaleRequest, UpdateTierOverrideRequest,
 };
 
 /// Maximum body size allowed on `POST /api/v1/pairing/complete` (16 KiB).
@@ -97,6 +97,8 @@ pub enum GateRoute {
     SubmitDecision,
     GetAutopilotStatus,
     SetAutopilotMode,
+    GetTierOverrides,
+    UpdateTierOverride,
 }
 
 impl GateRoute {
@@ -132,6 +134,8 @@ impl GateRoute {
         Self::SubmitDecision,
         Self::GetAutopilotStatus,
         Self::SetAutopilotMode,
+        Self::GetTierOverrides,
+        Self::UpdateTierOverride,
     ];
 
     /// HTTP method handled by this route.
@@ -143,7 +147,8 @@ impl GateRoute {
             | Self::EventsStream
             | Self::ListEvents
             | Self::GetEvent
-            | Self::GetAutopilotStatus => Method::GET,
+            | Self::GetAutopilotStatus
+            | Self::GetTierOverrides => Method::GET,
             Self::PairingOptions
             | Self::PairingComplete
             | Self::PasskeyRegisterOptions
@@ -152,6 +157,7 @@ impl GateRoute {
             | Self::PasskeyAuthComplete
             | Self::SubmitDecision
             | Self::SetAutopilotMode => Method::POST,
+            Self::UpdateTierOverride => Method::PUT,
             Self::UpdateApns | Self::UpdateFcm | Self::UpdateLocale => Method::PATCH,
             Self::DeleteApns | Self::DeleteFcm | Self::RevokeDevice => Method::DELETE,
         }
@@ -178,6 +184,7 @@ impl GateRoute {
             Self::GetEvent => "/api/v1/events/{event_id}",
             Self::SubmitDecision => "/api/v1/decisions",
             Self::GetAutopilotStatus | Self::SetAutopilotMode => "/api/v1/autopilot",
+            Self::GetTierOverrides | Self::UpdateTierOverride => "/api/v1/tier-overrides",
         }
     }
 }
@@ -212,6 +219,8 @@ pub fn build_router(store: GateStore) -> Router {
             GateRoute::SubmitDecision => post(submit_decision),
             GateRoute::GetAutopilotStatus => get(get_autopilot_status),
             GateRoute::SetAutopilotMode => post(set_autopilot_mode),
+            GateRoute::GetTierOverrides => get(get_tier_overrides),
+            GateRoute::UpdateTierOverride => put(update_tier_override),
         };
         router = router.route(route.path(), handler);
     }
@@ -226,6 +235,106 @@ async fn read_json_body<T: DeserializeOwned>(body: Body, max_bytes: usize) -> Re
             GateError::invalid_request("failed to read request body")
         }
     })?;
+    serde_json::from_slice(&bytes)
+        .map_err(|err| GateError::invalid_request(format!("invalid JSON body: {err}")))
+}
+
+/// Strict JSON validator rejecting duplicate object keys at any nesting depth (`#460`).
+fn parse_json_no_dup_keys(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    struct StrictValue;
+
+    impl<'de> DeserializeSeed<'de> for StrictValue {
+        type Value = serde_json::Value;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            struct StrictVisitor;
+
+            impl<'de> Visitor<'de> for StrictVisitor {
+                type Value = serde_json::Value;
+
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("any valid JSON value without duplicate object keys")
+                }
+
+                fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                    Ok(serde_json::Value::Bool(v))
+                }
+                fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(serde_json::Value::Number(v.into()))
+                }
+                fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(serde_json::Value::Number(v.into()))
+                }
+                fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                    serde_json::Number::from_f64(v)
+                        .map(serde_json::Value::Number)
+                        .ok_or_else(|| E::custom("non-finite JSON number"))
+                }
+                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(serde_json::Value::String(v.to_owned()))
+                }
+                fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(serde_json::Value::String(v))
+                }
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(serde_json::Value::Null)
+                }
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(serde_json::Value::Null)
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(elem) = seq.next_element_seed(StrictValue)? {
+                        out.push(elem);
+                    }
+                    Ok(serde_json::Value::Array(out))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut out = serde_json::Map::new();
+                    while let Some(k) = map.next_key::<String>()? {
+                        if out.contains_key(&k) {
+                            return Err(serde::de::Error::custom(format!(
+                                "duplicate JSON key '{k}'"
+                            )));
+                        }
+                        let v = map.next_value_seed(StrictValue)?;
+                        out.insert(k, v);
+                    }
+                    Ok(serde_json::Value::Object(out))
+                }
+            }
+
+            deserializer.deserialize_any(StrictVisitor)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let value = StrictValue
+        .deserialize(&mut de)
+        .map_err(|err| err.to_string())?;
+    de.end().map_err(|err| err.to_string())?;
+    Ok(value)
+}
+
+async fn read_json_body_no_dup_keys<T: DeserializeOwned>(
+    body: Body,
+    max_bytes: usize,
+) -> Result<T, GateError> {
+    let bytes = to_bytes(body, max_bytes).await.map_err(|err| {
+        if err.into_inner().is::<http_body_util::LengthLimitError>() {
+            GateError::payload_too_large(format!("request body exceeds {max_bytes} bytes"))
+        } else {
+            GateError::invalid_request("failed to read request body")
+        }
+    })?;
+    parse_json_no_dup_keys(&bytes)
+        .map_err(|err| GateError::invalid_request(format!("invalid JSON body: {err}")))?;
     serde_json::from_slice(&bytes)
         .map_err(|err| GateError::invalid_request(format!("invalid JSON body: {err}")))
 }
@@ -252,7 +361,7 @@ async fn pairing_options(
     peer: Option<Extension<PeerIdentity>>,
     body: Body,
 ) -> Result<Json<PairingOptionsResponse>, GateError> {
-    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
     // Accept empty body or valid JSON PairingOptionsRequest.
     let bytes = to_bytes(body, DEFAULT_JSON_MAX_BYTES)
         .await
@@ -270,7 +379,7 @@ async fn pairing_complete(
     peer: Option<Extension<PeerIdentity>>,
     body: Body,
 ) -> Result<impl IntoResponse, GateError> {
-    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
     let req: PairingCompleteRequest = read_json_body(body, PAIRING_COMPLETE_MAX_BYTES).await?;
     let profile = store.enroll_device(&req, &peer.tailnet_identity, OffsetDateTime::now_utc())?;
     Ok((StatusCode::CREATED, Json(profile)))
@@ -281,7 +390,7 @@ async fn passkey_register_options(
     peer: Option<Extension<PeerIdentity>>,
     body: Body,
 ) -> Result<impl IntoResponse, GateError> {
-    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
     let req: PasskeyRegisterOptionsRequest = read_json_body(body, DEFAULT_JSON_MAX_BYTES).await?;
     let resp = store.issue_passkey_register_options(
         &req.device_id,
@@ -296,7 +405,7 @@ async fn passkey_register_complete(
     peer: Option<Extension<PeerIdentity>>,
     body: Body,
 ) -> Result<impl IntoResponse, GateError> {
-    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
     let req: PasskeyRegisterCompleteRequest =
         read_json_body(body, PASSKEY_COMPLETE_MAX_BYTES).await?;
     let cred = store.complete_passkey_registration(
@@ -314,9 +423,10 @@ async fn passkey_auth_options(
 ) -> Result<impl IntoResponse, GateError> {
     let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
     let req: PasskeyAuthOptionsRequest = read_json_body(body, DEFAULT_JSON_MAX_BYTES).await?;
-    let resp = store.issue_passkey_auth_options(
+    let resp = store.issue_passkey_auth_options_with_binding(
         &req.device_id,
         &peer.tailnet_identity,
+        req.action_binding,
         OffsetDateTime::now_utc(),
     )?;
     Ok((StatusCode::OK, Json(resp)))
@@ -1249,6 +1359,70 @@ async fn set_autopilot_mode(
     let status =
         store.set_autopilot_mode(&req, &peer.tailnet_identity, OffsetDateTime::now_utc())?;
     Ok((StatusCode::OK, Json(status)))
+}
+
+async fn get_tier_overrides(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
+    let bearer = extract_bearer_token(&headers);
+    let now = OffsetDateTime::now_utc();
+    let (_device_id, _session_hash) = store.check_peer_feed_access_with_session(
+        &peer.tailnet_identity,
+        bearer.as_deref(),
+        now,
+    )?;
+    let resp = store.get_tier_overrides()?;
+    Ok((StatusCode::OK, Json(resp)))
+}
+
+async fn update_tier_override(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    body: Body,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
+    let req: UpdateTierOverrideRequest =
+        read_json_body_no_dup_keys(body, DEFAULT_JSON_MAX_BYTES).await?;
+    let now = OffsetDateTime::now_utc();
+    let mut result = store.update_tier_override(&req, peer, now)?;
+    if !result.replayed {
+        if let Some(notification) = result.push_notification.take() {
+            let mut broadcast = if let Some(broadcaster) = store.tier_override_broadcaster() {
+                broadcaster.broadcast_tier_override(notification, now).await
+            } else {
+                crate::types::BroadcastResult {
+                    unconfigured: true,
+                    ..Default::default()
+                }
+            };
+            let mut pending_audit = None;
+            if let Some(ctrl) = store.tier_override_control() {
+                let mut broadcast_audit = result.audit.clone();
+                broadcast_audit.event = "tier_override_broadcast".to_string();
+                broadcast_audit.outcome = "broadcast".to_string();
+                broadcast_audit.broadcast = broadcast.clone();
+                if let Err(err) = ctrl.record_override_audit(&broadcast_audit) {
+                    // AC2: The policy mutation (gated by durable audit) and push broadcast have
+                    // already completed. Do NOT surface 500/503 as if the change rolled back;
+                    // instead mark `broadcast.audit_failed = true` explicitly and retain the
+                    // pending receipt in the replay cache so replay retries durable persistence
+                    // and never silently loses the receipt.
+                    eprintln!(
+                        "sentinel-gate: tier_override_broadcast audit write failed for change_id={}: {}",
+                        req.change_id, err.message
+                    );
+                    broadcast.audit_failed = true;
+                    pending_audit = Some(broadcast_audit);
+                }
+            }
+            result.response.broadcast = broadcast.clone();
+            store.record_tier_override_broadcast_outcome(&req.change_id, broadcast, pending_audit);
+        }
+    }
+    Ok((StatusCode::OK, Json(result.response)))
 }
 
 #[cfg(test)]

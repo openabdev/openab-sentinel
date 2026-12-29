@@ -24,7 +24,9 @@ use time::OffsetDateTime;
 
 use crate::error::GateError;
 use crate::store::{GateStore, PublishedEvent};
-use crate::types::{EventStatus, PublishEventInput, RiskLevel};
+use crate::types::{
+    EventStatus, PublishEventInput, RiskLevel, TierOverrideDirection, TierOverridePushNotification,
+};
 
 /// Apple APNs production endpoint.
 pub const APNS_PRODUCTION_ENDPOINT: &str = "https://api.push.apple.com";
@@ -366,6 +368,72 @@ impl ApnsWakeupPayload {
 impl Default for ApnsWakeupPayload {
     fn default() -> Self {
         Self::wakeup(String::new())
+    }
+}
+
+/// Zero-secret alert push payload broadcast to all registered iOS devices on tier downgrade (`#460`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApnsTierDowngradePayload {
+    pub aps: ApsTierAlertBody,
+    pub kind: String,
+    pub change_id: String,
+    pub category: String,
+    pub old_tier: String,
+    pub new_tier: String,
+    pub acting_device: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApsTierAlertBody {
+    pub alert: ApsAlertContent,
+    pub sound: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApsAlertContent {
+    pub title: String,
+    pub body: String,
+}
+
+impl ApnsTierDowngradePayload {
+    pub fn from_notification(alert: &TierOverridePushNotification) -> Self {
+        let is_downgrade = alert.direction == TierOverrideDirection::Downgrade;
+        let title = if is_downgrade {
+            "Sentinel Security Alert"
+        } else {
+            "Sentinel Policy Update"
+        };
+        let verb = if is_downgrade {
+            "downgraded"
+        } else {
+            "updated"
+        };
+        let kind = if is_downgrade {
+            "tier_downgrade"
+        } else {
+            "tier_override_changed"
+        };
+        Self {
+            aps: ApsTierAlertBody {
+                alert: ApsAlertContent {
+                    title: title.to_string(),
+                    body: format!(
+                        "Action tier {verb}: {} ({} -> {}) by {}",
+                        alert.category,
+                        alert.old_tier.as_str(),
+                        alert.new_tier.as_str(),
+                        alert.acting_device_label
+                    ),
+                },
+                sound: "default".to_string(),
+            },
+            kind: kind.to_string(),
+            change_id: alert.change_id.clone(),
+            category: alert.category.clone(),
+            old_tier: alert.old_tier.as_str().to_string(),
+            new_tier: alert.new_tier.as_str().to_string(),
+            acting_device: alert.acting_device_label.clone(),
+        }
     }
 }
 
@@ -721,6 +789,126 @@ impl ApnsClient {
             attempts: total_attempts,
         }
     }
+
+    /// Sends a zero-secret tier-downgrade security alert push to `device_token` (`#460`).
+    pub async fn send_tier_override(
+        &self,
+        device_token: &str,
+        alert: &TierOverridePushNotification,
+    ) -> ApnsSendOutcome {
+        let token = match validate_apns_token(device_token) {
+            Ok(t) => t,
+            Err(_) => {
+                return ApnsSendOutcome::FailedPermanent {
+                    status: 400,
+                    reason: Some("invalid_local_token".to_string()),
+                    attempts: 0,
+                };
+            }
+        };
+        let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+        let jwt = match self.signer.token_at(now_unix) {
+            Ok(j) => j,
+            Err(err) => {
+                return ApnsSendOutcome::FailedPermanent {
+                    status: 500,
+                    reason: Some(err.code.to_string()),
+                    attempts: 0,
+                };
+            }
+        };
+        let url = format!("{}/3/device/{token}", self.endpoint);
+        let collapse_id = truncate_collapse_id(&alert.change_id);
+        let body = match serde_json::to_vec(&ApnsTierDowngradePayload::from_notification(alert)) {
+            Ok(b) => b,
+            Err(_) => {
+                return ApnsSendOutcome::FailedPermanent {
+                    status: 500,
+                    reason: Some("payload_encode_error".to_string()),
+                    attempts: 0,
+                };
+            }
+        };
+        let total_attempts = self.max_retries.saturating_add(1);
+        let mut last_status = None;
+        let mut last_error = String::new();
+        for attempt in 1..=total_attempts {
+            let res = self
+                .http
+                .post(&url)
+                .header("authorization", format!("bearer {jwt}"))
+                .header("apns-topic", &self.bundle_id)
+                .header("apns-push-type", "alert")
+                .header("apns-priority", "10")
+                .header("apns-collapse-id", collapse_id)
+                .header("content-type", "application/json")
+                .body(body.clone())
+                .send()
+                .await;
+            match res {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let apns_id = resp
+                        .headers()
+                        .get("apns-id")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    if (200..300).contains(&status) {
+                        return ApnsSendOutcome::Sent {
+                            status,
+                            apns_id,
+                            attempts: attempt,
+                        };
+                    }
+                    let reason = resp
+                        .bytes()
+                        .await
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<ApnsErrorBody>(&b).ok())
+                        .and_then(|parsed| parsed.reason);
+                    if status == 410
+                        || (status == 400 && reason.as_deref() == Some("BadDeviceToken"))
+                    {
+                        return ApnsSendOutcome::Unregistered {
+                            status,
+                            reason,
+                            attempts: attempt,
+                        };
+                    }
+                    if status == 429 || (500..600).contains(&status) {
+                        last_status = Some(status);
+                        last_error = reason.unwrap_or_else(|| format!("http_{status}"));
+                    } else {
+                        return ApnsSendOutcome::FailedPermanent {
+                            status,
+                            reason,
+                            attempts: attempt,
+                        };
+                    }
+                }
+                Err(err) => {
+                    last_status = None;
+                    last_error = if err.is_timeout() {
+                        "timeout".to_string()
+                    } else {
+                        "transport_error".to_string()
+                    };
+                }
+            }
+            if attempt < total_attempts {
+                let shift = (attempt - 1).min(6) as u32;
+                let delay = self.base_backoff.saturating_mul(1u32 << shift);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+        ApnsSendOutcome::FailedTransient {
+            last_status,
+            last_error,
+            attempts: total_attempts,
+        }
+    }
 }
 
 /// Coordinates APNs wakeup pushes with `GateStore` presence suppression and token hygiene.
@@ -866,6 +1054,67 @@ impl ApnsDispatcher {
             results.push((device_id.clone(), outcome));
         }
 
+        results
+    }
+
+    /// Broadcasts a tier-downgrade security alert push to ALL active registered iOS devices (`#460`).
+    pub async fn broadcast_tier_override(
+        &self,
+        alert: &TierOverridePushNotification,
+        now: OffsetDateTime,
+    ) -> Vec<(String, ApnsSendOutcome)> {
+        let Some(ref client) = self.client else {
+            return Vec::new();
+        };
+        let mut results = Vec::new();
+        for device in self.store.active_devices_all() {
+            let Some(token) = device.apns_token else {
+                continue;
+            };
+            let env_matches = device
+                .apns_environment
+                .as_deref()
+                .and_then(|raw| ApnsEnvironment::parse(raw).ok())
+                .map(|dev_env| dev_env == client.environment())
+                .unwrap_or(false);
+            if !env_matches {
+                let outcome = ApnsSendOutcome::SkippedEnvMismatch {
+                    configured: client.environment().as_str(),
+                    device_env: device.apns_environment.clone(),
+                };
+                self.store.record_apns_audit(
+                    now,
+                    &device.tailnet_identity,
+                    &device.device_id,
+                    &alert.change_id,
+                    outcome.audit_outcome(),
+                    Some("env_mismatch"),
+                );
+                results.push((device.device_id.clone(), outcome));
+                continue;
+            }
+            let outcome = client.send_tier_override(&token, alert).await;
+            let reason = match &outcome {
+                ApnsSendOutcome::Unregistered { reason, .. } => {
+                    self.store
+                        .invalidate_apns_token(&device.device_id, &token, now);
+                    reason.clone()
+                }
+                ApnsSendOutcome::FailedPermanent { reason, .. } => reason.clone(),
+                ApnsSendOutcome::FailedTransient { last_error, .. } => Some(last_error.clone()),
+                ApnsSendOutcome::Sent { .. } => None,
+                ApnsSendOutcome::SkippedEnvMismatch { .. } => Some("env_mismatch".to_string()),
+            };
+            self.store.record_apns_audit(
+                now,
+                &device.tailnet_identity,
+                &device.device_id,
+                &alert.change_id,
+                outcome.audit_outcome(),
+                reason.as_deref(),
+            );
+            results.push((device.device_id.clone(), outcome));
+        }
         results
     }
 }

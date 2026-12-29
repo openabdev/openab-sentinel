@@ -6,6 +6,10 @@ import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.SignedAutopilotToggleRequest
 import com.ttmuse.sentinel.model.SignedDecisionRequest
+import com.ttmuse.sentinel.model.PasskeyAuthOptionsResponse
+import com.ttmuse.sentinel.model.TierOverrideActionBinding
+import com.ttmuse.sentinel.model.TierOverridesResponse
+import com.ttmuse.sentinel.model.UpdateTierOverrideRequest
 import com.ttmuse.sentinel.model.WellKnownConfig
 import org.json.JSONArray
 import org.json.JSONObject
@@ -148,5 +152,70 @@ class GateClient(
             throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
         }
         return AutopilotStatusResponse.fromJson(JSONObject(resp.body))
+    }
+
+    fun getTierOverrides(
+        endpointRaw: String,
+        bearerToken: String? = null
+    ): TierOverridesResponse {
+        val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
+        val url = UrlNormalizer.buildUrl(baseUrl, "/api/v1/tier-overrides")
+        val headers = if (!bearerToken.isNullOrBlank()) {
+            mapOf("Authorization" to "Bearer $bearerToken")
+        } else {
+            emptyMap()
+        }
+        val resp = transport.get(url, headers)
+        if (resp.code != 200) {
+            throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
+        }
+        return TierOverridesResponse.fromJson(JSONObject(resp.body))
+    }
+
+    fun updateTierOverride(
+        endpointRaw: String,
+        request: UpdateTierOverrideRequest,
+        bearerToken: String? = null
+    ): TierOverridesResponse {
+        val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
+        val url = UrlNormalizer.buildUrl(baseUrl, "/api/v1/tier-overrides")
+        val headers = if (!bearerToken.isNullOrBlank()) {
+            mapOf("Authorization" to "Bearer $bearerToken")
+        } else {
+            emptyMap()
+        }
+        val resp = transport.putJson(url, request.toJson().toString(), headers)
+        if (resp.code != 200) {
+            throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
+        }
+        return TierOverridesResponse.fromJson(JSONObject(resp.body))
+    }
+
+    /**
+     * Requests a single-use, action-bound WebAuthn assertion challenge for a tier downgrade (`#460` AC1).
+     */
+    fun requestPasskeyAuthOptions(
+        endpointRaw: String,
+        deviceId: String,
+        actionBinding: TierOverrideActionBinding? = null,
+        bearerToken: String? = null
+    ): PasskeyAuthOptionsResponse {
+        val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
+        val url = UrlNormalizer.buildUrl(baseUrl, "/api/v1/passkey/auth/options")
+        val headers = if (!bearerToken.isNullOrBlank()) {
+            mapOf("Authorization" to "Bearer $bearerToken")
+        } else {
+            emptyMap()
+        }
+        val body = JSONObject().put("device_id", deviceId).apply {
+            if (actionBinding != null) {
+                put("action_binding", actionBinding.toJson())
+            }
+        }
+        val resp = transport.postJson(url, body.toString(), headers)
+        if (resp.code != 200) {
+            throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
+        }
+        return PasskeyAuthOptionsResponse.fromJson(JSONObject(resp.body))
     }
 }

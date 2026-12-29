@@ -1711,6 +1711,7 @@ mod tests {
             protocol_version: "1".to_string(),
             production_mode: true,
             require_passkey_session: false,
+            owner_identities: Vec::new(),
         });
         let now = time::OffsetDateTime::now_utc();
         let published = store

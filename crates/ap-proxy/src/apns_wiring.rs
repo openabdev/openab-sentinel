@@ -134,6 +134,31 @@ pub const DEVICE_STORE_PATH_ENV: &str = "SENTINEL_DEVICE_STORE_PATH";
 /// normalized `tailnet_identity` (highest precedence over single-user `require_users` inference).
 pub const PUBLISH_IDENTITY_ENV: &str = "SENTINEL_APNS_PUBLISH_IDENTITY";
 
+/// Explicit comma-separated allowlist of verified tailnet user logins authorized on the owner
+/// plane (device pairing, passkey registration, and `PUT /api/v1/tier-overrides`, `#460` AC4).
+/// Never sourced from routing settings such as [`PUBLISH_IDENTITY_ENV`].
+pub const OWNER_IDENTITIES_ENV: &str = "SENTINEL_OWNER_IDENTITIES";
+
+/// Parses a comma-separated list of owner user identities, trimming whitespace, rejecting empty
+/// entries, control characters, and `tag:*` entries, and normalizing via Unicode lowercase.
+pub fn parse_owner_identities(raw: Option<&str>) -> Vec<String> {
+    let Some(s) = raw else {
+        return Vec::new();
+    };
+    s.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty() && !entry.chars().any(char::is_control))
+        .map(sentinel_gate_core::normalize_sync_identity)
+        .filter(|norm| !norm.is_empty() && !norm.starts_with("tag:"))
+        .collect()
+}
+
+/// Reads [`OWNER_IDENTITIES_ENV`] from the process environment.
+pub fn owner_identities_from_env() -> Vec<String> {
+    let raw = std::env::var(OWNER_IDENTITIES_ENV).ok();
+    parse_owner_identities(raw.as_deref())
+}
+
 /// Parses an optional publish identity value, trimming whitespace, rejecting control characters,
 /// and normalizing with Unicode lowercase (`sentinel_gate_core::normalize_sync_identity`).
 /// Returns `None` when unset, whitespace-only, or containing control characters.
@@ -463,6 +488,315 @@ impl sentinel_gate_core::AutopilotControl for PtAppAutopilotControl {
             return Err(GateError::service_unavailable("policy unavailable"));
         };
         Ok(build_autopilot_status(&loaded))
+    }
+}
+
+fn core_tier_to_gate(t: ap_core::config::TierLevel) -> sentinel_gate_core::TierOverrideLevel {
+    match t {
+        ap_core::config::TierLevel::Green => sentinel_gate_core::TierOverrideLevel::Green,
+        ap_core::config::TierLevel::Orange => sentinel_gate_core::TierOverrideLevel::Orange,
+        ap_core::config::TierLevel::Red => sentinel_gate_core::TierOverrideLevel::Red,
+    }
+}
+
+fn gate_tier_to_core(t: sentinel_gate_core::TierOverrideLevel) -> ap_core::config::TierLevel {
+    match t {
+        sentinel_gate_core::TierOverrideLevel::Green => ap_core::config::TierLevel::Green,
+        sentinel_gate_core::TierOverrideLevel::Orange => ap_core::config::TierLevel::Orange,
+        sentinel_gate_core::TierOverrideLevel::Red => ap_core::config::TierLevel::Red,
+    }
+}
+
+fn build_tier_overrides_response(
+    loaded: &crate::policy_store::Loaded,
+    broadcast: sentinel_gate_core::BroadcastResult,
+) -> sentinel_gate_core::TierOverridesResponse {
+    let overrides = loaded.snap.tier_overrides();
+    let mut categories = Vec::with_capacity(ap_core::config::CANONICAL_TIER_CATEGORIES.len());
+    let mut effective = std::collections::BTreeMap::new();
+    let mut seeded_defaults = std::collections::BTreeMap::new();
+    for &cat in ap_core::config::CANONICAL_TIER_CATEGORIES {
+        let eff = core_tier_to_gate(overrides.effective_tier(cat));
+        let seeded = core_tier_to_gate(
+            ap_core::config::TierOverrides::seeded_default_for(cat)
+                .unwrap_or(ap_core::config::TierLevel::Green),
+        );
+        effective.insert(cat.to_string(), eff);
+        seeded_defaults.insert(cat.to_string(), seeded);
+        categories.push(sentinel_gate_core::TierOverrideEntry {
+            category: cat.to_string(),
+            effective_tier: eff,
+            seeded_default: seeded,
+            overridden: eff != seeded,
+        });
+    }
+    sentinel_gate_core::TierOverridesResponse {
+        schema_version: sentinel_gate_core::TIER_OVERRIDES_SCHEMA_VERSION.to_string(),
+        policy_generation: loaded.generation,
+        categories,
+        effective,
+        seeded_defaults,
+        broadcast,
+    }
+}
+
+fn to_core_audit_rec(
+    rec: &sentinel_gate_core::TierOverrideAuditInput,
+) -> ap_core::audit::TierOverrideChangeRec {
+    let event = match rec.event.as_str() {
+        "tier_override_rejected" => "tier_override_rejected",
+        "tier_override_replayed" => "tier_override_replayed",
+        "tier_override_broadcast" => "tier_override_broadcast",
+        _ => "tier_override_changed",
+    };
+    let outcome = match rec.outcome.as_str() {
+        "rejected" => "rejected",
+        "replayed" => "replayed",
+        "broadcast" => "broadcast",
+        _ => "applied",
+    };
+    ap_core::audit::TierOverrideChangeRec {
+        event,
+        tailnet_identity: rec.tailnet_identity.clone(),
+        device_id: rec.device_id.clone(),
+        change_id: rec.change_id.clone(),
+        category: rec.category.clone(),
+        old_tier: rec.old_tier.as_str(),
+        new_tier: rec.new_tier.as_str(),
+        direction: rec.direction.as_str(),
+        biometric_verified: rec.biometric_verified,
+        broadcast_attempted_devices: rec.broadcast.attempted_devices,
+        broadcast_sent_devices: rec.broadcast.sent_devices,
+        broadcast_skipped: rec.broadcast.skipped,
+        broadcast_failed: rec.broadcast.failed,
+        broadcast_unconfigured: rec.broadcast.unconfigured,
+        policy_generation: rec.policy_generation,
+        outcome,
+        reason: rec.reason.clone(),
+        timestamp: rec.timestamp.clone(),
+    }
+}
+
+/// Bridge implementing `sentinel_gate_core::TierOverrideControl` against `PtApp`'s live
+/// `PolicyStore` and `AuditSink` (`#460`).
+struct PtAppTierOverrideControl {
+    app: std::sync::Weak<crate::passthrough::PtApp>,
+    broadcast_unconfigured: bool,
+}
+
+impl sentinel_gate_core::TierOverrideControl for PtAppTierOverrideControl {
+    fn status(&self) -> Result<sentinel_gate_core::TierOverridesResponse, GateError> {
+        let Some(app) = self.app.upgrade() else {
+            return Err(GateError::service_unavailable("proxy app unavailable"));
+        };
+        let Some(loaded) = app.policy.current() else {
+            return Err(GateError::service_unavailable("policy unavailable"));
+        };
+        Ok(build_tier_overrides_response(
+            &loaded,
+            sentinel_gate_core::BroadcastResult {
+                unconfigured: self.broadcast_unconfigured,
+                ..Default::default()
+            },
+        ))
+    }
+
+    fn apply_override_atomic(
+        &self,
+        category: &str,
+        target_tier: sentinel_gate_core::TierOverrideLevel,
+        reset_to_default: bool,
+        authorize_downgrade: sentinel_gate_core::DowngradeAuthorizer<'_>,
+        build_audit: sentinel_gate_core::TierOverrideAuditBuilder<'_>,
+    ) -> Result<sentinel_gate_core::AppliedTierOverride, GateError> {
+        let Some(app) = self.app.upgrade() else {
+            return Err(GateError::service_unavailable("proxy app unavailable"));
+        };
+        let mut built_audit: Option<sentinel_gate_core::TierOverrideAuditInput> = None;
+        let res: Result<_, GateError> = app.policy.apply_tier_override_atomic(
+            category,
+            gate_tier_to_core(target_tier),
+            reset_to_default,
+            |old_core, new_core| {
+                authorize_downgrade(core_tier_to_gate(old_core), core_tier_to_gate(new_core))
+            },
+            |old_core, new_core, bio_ok, next_gen| {
+                let old_g = core_tier_to_gate(old_core);
+                let new_g = core_tier_to_gate(new_core);
+                let dir = sentinel_gate_core::TierOverrideDirection::classify(old_g, new_g);
+                let audit_in = build_audit(old_g, new_g, dir, bio_ok, next_gen);
+                let core_rec = to_core_audit_rec(&audit_in);
+                emit_tier_override_audit(&app, &core_rec)?;
+                built_audit = Some(audit_in);
+                Ok(())
+            },
+            GateError::service_unavailable,
+        );
+        let (old_core, bio_ok, loaded) = res?;
+        let old_gate = core_tier_to_gate(old_core);
+        let eff_target = if reset_to_default {
+            sentinel_gate_core::TierOverrideLevel::seeded_default_for(category)
+                .unwrap_or(target_tier)
+        } else {
+            target_tier
+        };
+        let dir = sentinel_gate_core::TierOverrideDirection::classify(old_gate, eff_target);
+        let audit = built_audit
+            .unwrap_or_else(|| build_audit(old_gate, eff_target, dir, bio_ok, loaded.generation));
+        Ok(sentinel_gate_core::AppliedTierOverride {
+            old_tier: old_gate,
+            direction: dir,
+            biometric_verified: bio_ok,
+            response: build_tier_overrides_response(
+                &loaded,
+                sentinel_gate_core::BroadcastResult {
+                    unconfigured: self.broadcast_unconfigured,
+                    ..Default::default()
+                },
+            ),
+            audit,
+        })
+    }
+
+    fn record_override_audit(
+        &self,
+        rec: &sentinel_gate_core::TierOverrideAuditInput,
+    ) -> Result<(), GateError> {
+        let Some(app) = self.app.upgrade() else {
+            return Err(GateError::service_unavailable("proxy app unavailable"));
+        };
+        let audit_rec = to_core_audit_rec(rec);
+        emit_tier_override_audit(&app, &audit_rec)
+    }
+}
+
+/// Emits a tier-override audit record through `app.durable` (`DurableSink`, with `sync_data`
+/// fsync) when configured (`audit.mode = "fail_closed"`), falling back to `app.audit` only in
+/// `best_effort` mode (`app.durable.is_none()`). Always fails closed on write/sync failure (`#460` AC3).
+fn emit_tier_override_audit(
+    app: &crate::passthrough::PtApp,
+    rec: &ap_core::audit::TierOverrideChangeRec,
+) -> Result<(), GateError> {
+    if let Some(ref sink) = app.durable {
+        let record = crate::durable::record::Record::from_tier_override(rec).map_err(|err| {
+            GateError::service_unavailable(format!("durable audit record encode failed: {err:?}"))
+        })?;
+        sink.append_gating_blocking(record).map_err(|err| {
+            GateError::service_unavailable(format!(
+                "durable audit write failed before tier override persist: {err:?}"
+            ))
+        })?;
+        // Best-effort mirror to stdout audit stream after durable commit succeeded.
+        let _ = app.audit.try_write_tier_override_change(rec);
+        Ok(())
+    } else {
+        app.audit
+            .try_write_tier_override_change(rec)
+            .map_err(|err| {
+                GateError::service_unavailable(format!(
+                    "durable audit write failed before tier override persist: {err}"
+                ))
+            })
+    }
+}
+
+/// Aggregates APNs + FCM broadcast outcomes per `device_id` so every attempted device lands in
+/// exactly one bucket (`sent_devices`, `failed`, or `skipped`, with precedence
+/// `Sent > Failed > Skipped`), guaranteeing `attempted_devices == sent_devices + skipped + failed`.
+pub fn aggregate_broadcast_result(
+    apns_results: &[(String, ApnsSendOutcome)],
+    fcm_results: &[(String, sentinel_gate_core::FcmSendOutcome)],
+) -> sentinel_gate_core::BroadcastResult {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum DevStatus {
+        Skipped = 0,
+        Failed = 1,
+        Sent = 2,
+    }
+
+    let mut per_device: std::collections::HashMap<String, DevStatus> =
+        std::collections::HashMap::new();
+    let mut record = |dev_id: &str, status: DevStatus| {
+        per_device
+            .entry(dev_id.to_string())
+            .and_modify(|cur| {
+                if status > *cur {
+                    *cur = status;
+                }
+            })
+            .or_insert(status);
+    };
+
+    for (dev_id, outcome) in apns_results {
+        let status = match outcome {
+            ApnsSendOutcome::Sent { .. } => DevStatus::Sent,
+            ApnsSendOutcome::SkippedEnvMismatch { .. } => DevStatus::Skipped,
+            ApnsSendOutcome::Unregistered { .. }
+            | ApnsSendOutcome::FailedPermanent { .. }
+            | ApnsSendOutcome::FailedTransient { .. } => DevStatus::Failed,
+        };
+        record(dev_id, status);
+    }
+    for (dev_id, outcome) in fcm_results {
+        let status = match outcome {
+            sentinel_gate_core::FcmSendOutcome::Sent { .. } => DevStatus::Sent,
+            sentinel_gate_core::FcmSendOutcome::InvalidToken { .. }
+            | sentinel_gate_core::FcmSendOutcome::FailedPermanent { .. }
+            | sentinel_gate_core::FcmSendOutcome::FailedTransient { .. } => DevStatus::Failed,
+        };
+        record(dev_id, status);
+    }
+
+    let mut sent_devices = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    for status in per_device.values() {
+        match status {
+            DevStatus::Sent => sent_devices += 1,
+            DevStatus::Skipped => skipped += 1,
+            DevStatus::Failed => failed += 1,
+        }
+    }
+
+    sentinel_gate_core::BroadcastResult {
+        attempted_devices: per_device.len(),
+        sent_devices,
+        skipped,
+        failed,
+        unconfigured: false,
+        audit_failed: false,
+    }
+}
+
+/// Async broadcaster dispatching APNs + FCM tier-override notifications to ALL active registered
+/// owner devices on EVERY override change (`#460` AC2). Deduplicates device counts by `device_id`.
+struct ApnsFcmTierOverrideBroadcaster {
+    apns: Arc<ApnsDispatcher>,
+    fcm: Arc<sentinel_gate_core::FcmDispatcher>,
+}
+
+impl sentinel_gate_core::TierOverrideBroadcaster for ApnsFcmTierOverrideBroadcaster {
+    fn broadcast_tier_override(
+        &self,
+        notification: sentinel_gate_core::TierOverridePushNotification,
+        now: OffsetDateTime,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = sentinel_gate_core::BroadcastResult> + Send + '_>,
+    > {
+        let apns = Arc::clone(&self.apns);
+        let fcm = Arc::clone(&self.fcm);
+        Box::pin(async move {
+            let unconfigured = !apns.is_enabled() && !fcm.is_enabled();
+            if unconfigured {
+                return sentinel_gate_core::BroadcastResult {
+                    unconfigured: true,
+                    ..Default::default()
+                };
+            }
+            let apns_results = apns.broadcast_tier_override(&notification, now).await;
+            let fcm_results = fcm.broadcast_tier_override(&notification, now).await;
+            aggregate_broadcast_result(&apns_results, &fcm_results)
+        })
     }
 }
 
@@ -1517,6 +1851,28 @@ impl ApnsDaemonState {
         store.set_autopilot_control(Arc::new(PtAppAutopilotControl {
             app: Arc::downgrade(app),
         }));
+        let broadcast_unconfigured =
+            !state.dispatcher.is_enabled() && !state.fcm_dispatcher.is_enabled();
+        store.set_tier_override_control(Arc::new(PtAppTierOverrideControl {
+            app: Arc::downgrade(app),
+            broadcast_unconfigured,
+        }));
+        store.set_tier_override_broadcaster(Arc::new(ApnsFcmTierOverrideBroadcaster {
+            apns: Arc::clone(&state.dispatcher),
+            fcm: Arc::clone(&state.fcm_dispatcher),
+        }));
+        // AC4: Owner allowlist is populated ONLY from explicit owner config
+        // (`SENTINEL_OWNER_IDENTITIES`) or explicit `apns_listen.require_users` — NEVER from
+        // routing settings (`SENTINEL_APNS_PUBLISH_IDENTITY`). When unconfigured, stays empty
+        // and fails closed on enrollment and tier-override mutation.
+        let explicit_owners = owner_identities_from_env();
+        if !explicit_owners.is_empty() {
+            store.set_owner_identities(explicit_owners);
+        } else if let Some(listen) = apns_listen {
+            if !listen.require_users.is_empty() {
+                store.set_owner_identities(listen.require_users.clone());
+            }
+        }
         Ok(state)
     }
 
@@ -2358,14 +2714,23 @@ mod tests {
     }
 
     fn with_peer(router: Router, peer: &str) -> Router {
-        let identity = PeerIdentity::new(peer.to_string(), None);
+        let identity = PeerIdentity::new_verified_user(peer.to_string(), None);
         router.layer(Extension(identity))
     }
 
     #[tokio::test]
     async fn apns_routes_require_auth_and_support_patch_and_delete() {
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         enroll_alice_with_apns(&store, "sandbox", now);
         let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
@@ -2509,7 +2874,16 @@ mod tests {
     async fn publish_returns_immediately_and_times_out_slow_apns() {
         let now = OffsetDateTime::now_utc();
         let (endpoint, _mock) = spawn_mock_apns(Duration::from_secs(2)).await;
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         enroll_alice_with_apns(&store, "sandbox", now);
 
         let cfg = ApnsConfig::new(
@@ -2558,7 +2932,16 @@ mod tests {
     async fn publish_dispatches_minimal_wakeup_only_payload() {
         let now = OffsetDateTime::now_utc();
         let (endpoint, mock) = spawn_mock_apns(Duration::ZERO).await;
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         enroll_alice_with_apns(&store, "sandbox", now);
 
         let cfg = ApnsConfig::new(
@@ -2627,7 +3010,9 @@ mod tests {
     async fn apns_wiring_publish_propagates_final_tier_for_green_orange_red() {
         let now = OffsetDateTime::now_utc();
         let (endpoint, mock) = spawn_mock_apns(Duration::ZERO).await;
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, BOB]),
+        );
         enroll_alice_with_apns(&store, "sandbox", now);
 
         let cfg = ApnsConfig::new(
@@ -2709,7 +3094,16 @@ mod tests {
     #[tokio::test]
     async fn disabled_when_unconfigured_degrades_gracefully() {
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         enroll_alice_with_apns(&store, "production", now);
 
         let state = ApnsDaemonState::with_config(store.clone(), None, Duration::from_secs(5))
@@ -2726,7 +3120,16 @@ mod tests {
     #[tokio::test]
     async fn production_wiring_attaches_disabled_state_and_persists_events() {
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         enroll_alice_with_apns(&store, "production", now);
 
         // Build a minimal PtApp matching production run_passthrough() setup.
@@ -2799,7 +3202,16 @@ paths = ["/"]
     #[tokio::test]
     async fn hold_event_expiry_matches_600s_hold_ttl_at_t301() {
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
         let (published, handle) = state
@@ -2987,7 +3399,16 @@ decision = "hold"
     #[tokio::test]
     async fn signed_gate_approve_releases_hold_with_policy_check_and_audit() {
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         let (pair, rng) = enroll_alice_returning_key(&store, now);
         let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
@@ -3092,7 +3513,16 @@ decision = "hold"
     #[tokio::test]
     async fn signed_gate_deny_rejects_hold_with_audit() {
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         let (pair, rng) = enroll_alice_returning_key(&store, now);
         let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
@@ -3180,7 +3610,16 @@ decision = "hold"
     #[tokio::test]
     async fn policy_revalidation_failure_on_gate_approve_fails_closed() {
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         let (pair, rng) = enroll_alice_returning_key(&store, now);
         let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
@@ -3233,7 +3672,16 @@ decision = "hold"
     #[tokio::test]
     async fn one_shot_claiming_prevents_double_release_and_web_race() {
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         let (pair, rng) = enroll_alice_returning_key(&store, now);
         let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
@@ -3339,7 +3787,16 @@ decision = "hold"
     #[tokio::test]
     async fn unknown_and_expired_event_do_not_release_hold() {
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         let (pair, rng) = enroll_alice_returning_key(&store, now);
         let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
@@ -3468,7 +3925,16 @@ decision = "hold"
         };
 
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         enroll_alice_with_apns(&store, "sandbox", now);
 
         // Attach via the exact production helper (wire_from_env) using this single GateStore.
@@ -3672,7 +4138,16 @@ paths = ["/"]
         };
 
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         enroll_alice_with_apns(&store, "sandbox", now);
         let state = ApnsDaemonState::disabled(store).with_publish_identity(ALICE);
 
@@ -3781,7 +4256,16 @@ paths = ["/"]
         use tokio::net::TcpStream;
 
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         enroll_alice_with_apns(&store, "sandbox", now);
         let state = ApnsDaemonState::disabled(store).with_publish_identity(ALICE);
 
@@ -3890,7 +4374,16 @@ Host: x
     #[tokio::test]
     async fn decision_bridge_catches_up_after_lagged_burst() {
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         let (pair, rng) = enroll_alice_returning_key(&store, now);
         let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
@@ -4012,7 +4505,16 @@ Host: x
     #[tokio::test]
     async fn publish_hold_event_rolls_back_mapping_on_error() {
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         let state = ApnsDaemonState::disabled(store).with_publish_identity(ALICE);
 
         // Existing valid publish registers its mapping.
@@ -4065,7 +4567,16 @@ Host: x
     #[tokio::test]
     async fn decision_bridge_lagged_replay_uses_apply_time_expiry() {
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         let (pair, rng) = enroll_alice_returning_key(&store, now);
         let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
@@ -4206,7 +4717,16 @@ Host: x
         const ROUNDS: usize = 50;
 
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         let (pair, rng) = enroll_alice_returning_key(&store, now);
         let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
 
@@ -4535,7 +5055,16 @@ paths = ["/api/"]
         );
         let policy_source = app.direct_bind_policy_source();
 
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         let apns_state = ApnsDaemonState::disabled(store).with_publish_identity(ALICE);
 
         let alice_whois = json!({
@@ -4641,7 +5170,16 @@ paths = ["/api/"]
     #[tokio::test]
     async fn gate_decision_log_includes_owner_presence_verified() {
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         let (pair, rng) = enroll_alice_returning_key(&store, now);
         let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
         let table = test_hold_table();
@@ -5014,7 +5552,16 @@ paths = ["/api/"]
         };
         use tower::ServiceExt;
 
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         let apns_state = ApnsDaemonState::disabled(store).with_publish_identity(ALICE);
 
         let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -5170,7 +5717,16 @@ paths = ["/api/"]
         };
         use tower::ServiceExt;
 
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         let apns_state = ApnsDaemonState::disabled(store).with_publish_identity(ALICE);
 
         let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -5311,7 +5867,16 @@ paths = ["/api/"]
         use oab_tailnet_identity::{BindingPolicy, CliFn, SelfIdentity, WhoIs, WhoIsMode};
         use tower::ServiceExt;
 
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         let apns_state = ApnsDaemonState::disabled(store).with_publish_identity(ALICE);
 
         let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -5660,7 +6225,16 @@ paths = ["/api/"]
     #[tokio::test]
     async fn autopilot_approved_event_is_ignored_without_malformed_rejection_392() {
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
         let table = test_hold_table();
         let policy = allow_policy_source();
@@ -5781,7 +6355,16 @@ paths = ["/api/"]
     #[tokio::test]
     async fn normal_owner_decision_flows_through_bridge_392() {
         let now = OffsetDateTime::now_utc();
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         let (pair, rng) = enroll_alice_returning_key(&store, now);
         let state = ApnsDaemonState::disabled(store.clone()).with_publish_identity(ALICE);
         let table = test_hold_table();
@@ -5974,7 +6557,14 @@ paths = ["/api/"]
 
     #[test]
     fn production_publish_path_scopes_to_configured_identity_with_zero_cross_tenant_leakage() {
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel"));
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel").with_owner_identities([
+            ALICE,
+            BOB,
+            "owner@example.com",
+            "alice@example.com",
+            "bob@example.com",
+            "ALICE@EXAMPLE.TS.NET",
+        ]));
         let now = OffsetDateTime::now_utc();
         const BOB: &str = "bob@example.ts.net";
         const TOKEN_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -6087,7 +6677,14 @@ paths = ["/"]
             reqwest::Client::new(),
         );
 
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel"));
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel").with_owner_identities([
+            ALICE,
+            BOB,
+            "owner@example.com",
+            "alice@example.com",
+            "bob@example.com",
+            "ALICE@EXAMPLE.TS.NET",
+        ]));
         let now = OffsetDateTime::now_utc();
         const BOB: &str = "bob@example.ts.net";
         const TOKEN_B: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
@@ -6130,7 +6727,15 @@ paths = ["/"]
         // 2. Nothing lands in, is readable by, or wakes up `"default"` or Alice.
         // 3. Even a direct legacy unscoped `store.publish_event_atomic(...)` lands in the
         //    uncollidable internal `DEFAULT_SYNC_IDENTITY` ("\0default"), never tenant `"default"`.
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel"));
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel").with_owner_identities([
+            ALICE,
+            BOB,
+            "owner@example.com",
+            "alice@example.com",
+            "bob@example.com",
+            "ALICE@EXAMPLE.TS.NET",
+            "default",
+        ]));
         let now = OffsetDateTime::now_utc();
         const DEFAULT_TENANT: &str = "default";
         const TOKEN_DEF: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
@@ -6283,7 +6888,15 @@ paths = ["/"]
         let resolved = super::single_user_publish_identity_from_policy(&policy);
         assert_eq!(resolved.as_deref(), Some(UNICODE_NORM));
 
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel"));
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel").with_owner_identities([
+            ALICE,
+            BOB,
+            "owner@example.com",
+            "alice@example.com",
+            "bob@example.com",
+            "ALICE@EXAMPLE.TS.NET",
+            UNICODE_NORM,
+        ]));
         let now = OffsetDateTime::now_utc();
         enroll_identity_device(
             &store,
@@ -6378,7 +6991,14 @@ paths = ["/"]
             reqwest::Client::new(),
         );
 
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel"));
+        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel").with_owner_identities([
+            ALICE,
+            BOB,
+            "owner@example.com",
+            "alice@example.com",
+            "bob@example.com",
+            "ALICE@EXAMPLE.TS.NET",
+        ]));
         let tag_listen = super::ApnsListenEnv {
             listen: "100.64.0.1:8445".parse().unwrap(),
             require_users: Vec::new(),
@@ -6698,7 +7318,16 @@ node_id = "node-bound-1"
             })),
         );
 
-        let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate"));
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([
+                ALICE,
+                BOB,
+                "owner@example.com",
+                "alice@example.com",
+                "bob@example.com",
+                "ALICE@EXAMPLE.TS.NET",
+            ]),
+        );
         let apns_state = ApnsDaemonState::disabled(store);
 
         let wrong_node_bound_a = json!({

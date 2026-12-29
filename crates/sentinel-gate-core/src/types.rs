@@ -461,10 +461,24 @@ pub struct PasskeyCredentialRecord {
     pub registered_at: String,
 }
 
+/// Action binding attaching a single-use WebAuthn step-up challenge to a specific
+/// tier-override operation (`#460` AC1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TierOverrideActionBinding {
+    pub change_id: String,
+    pub category: String,
+    /// `"green"`, `"orange"`, `"red"`, or `"default"`.
+    pub target: String,
+}
+
 /// Request for `POST /api/v1/passkey/auth/options`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasskeyAuthOptionsRequest {
     pub device_id: String,
+    /// Optional action binding for single-use tier-downgrade step-up (`#460`).
+    #[serde(default)]
+    pub action_binding: Option<TierOverrideActionBinding>,
 }
 
 /// Response for `POST /api/v1/passkey/auth/options`.
@@ -563,4 +577,191 @@ pub struct SignedAutopilotToggleRequest {
     /// Must be `true` (client verified owner presence / biometric prompt before signing).
     #[serde(default)]
     pub owner_presence_verified: bool,
+}
+
+/// Canonical operation category names recognized by `[tier_overrides]` (`#460`).
+pub const CANONICAL_TIER_CATEGORIES: &[&str] = &[
+    "merge",
+    "delete",
+    "repo_settings",
+    "force_push",
+    "ref_mutation",
+    "verdict_markers",
+    "comment",
+    "issue_create",
+    "pr_create",
+    "label",
+    "other",
+];
+
+/// Schema version returned by `GET /api/v1/tier-overrides` and `PUT /api/v1/tier-overrides`.
+pub const TIER_OVERRIDES_SCHEMA_VERSION: &str = "tier_overrides_v1";
+
+/// Action tier level ordered strictly by severity: `Green < Orange < Red` (`#460`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TierOverrideLevel {
+    Green,
+    Orange,
+    Red,
+}
+
+impl TierOverrideLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Green => "green",
+            Self::Orange => "orange",
+            Self::Red => "red",
+        }
+    }
+
+    /// Seeded default tier for a canonical category, or `None` if unknown.
+    pub fn seeded_default_for(category: &str) -> Option<Self> {
+        match category {
+            "merge" => Some(Self::Orange),
+            "delete" | "repo_settings" | "force_push" | "ref_mutation" | "other" => Some(Self::Red),
+            "verdict_markers" | "comment" | "issue_create" | "pr_create" | "label" => {
+                Some(Self::Green)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Direction of a tier override change (`#460`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TierOverrideDirection {
+    Upgrade,
+    Downgrade,
+    Noop,
+}
+
+impl TierOverrideDirection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Upgrade => "upgrade",
+            Self::Downgrade => "downgrade",
+            Self::Noop => "noop",
+        }
+    }
+
+    /// Classifies `old_tier -> new_tier` (`Green < Orange < Red`).
+    pub fn classify(old_tier: TierOverrideLevel, new_tier: TierOverrideLevel) -> Self {
+        if new_tier > old_tier {
+            Self::Upgrade
+        } else if new_tier < old_tier {
+            Self::Downgrade
+        } else {
+            Self::Noop
+        }
+    }
+}
+
+/// Single category entry in [`TierOverridesResponse`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierOverrideEntry {
+    pub category: String,
+    pub effective_tier: TierOverrideLevel,
+    pub seeded_default: TierOverrideLevel,
+    pub overridden: bool,
+}
+
+/// Structured push broadcast telemetry returned consistently across tier-override responses (`#460`).
+///
+/// All device counters (`attempted_devices`, `sent_devices`, `skipped`, `failed`) are
+/// deduplicated per `device_id` so dual-registered (APNs + FCM) devices land in exactly one
+/// bucket (`attempted_devices == sent_devices + skipped + failed`, precedence: sent > failed >
+/// skipped). `unconfigured` distinguishes an unconfigured push dispatcher from delivery failures.
+/// `audit_failed` is set `true` if the post-push `tier_override_broadcast` audit receipt could
+/// not be persisted durably (the receipt is retained in the replay cache for retry on replay).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BroadcastResult {
+    pub attempted_devices: usize,
+    pub sent_devices: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub unconfigured: bool,
+    #[serde(default)]
+    pub audit_failed: bool,
+}
+
+/// Response for `GET /api/v1/tier-overrides` and `PUT /api/v1/tier-overrides` (`#460`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierOverridesResponse {
+    pub schema_version: String,
+    pub policy_generation: u64,
+    pub categories: Vec<TierOverrideEntry>,
+    pub effective: std::collections::BTreeMap<String, TierOverrideLevel>,
+    pub seeded_defaults: std::collections::BTreeMap<String, TierOverrideLevel>,
+    #[serde(default)]
+    pub broadcast: BroadcastResult,
+}
+
+/// Inline single-use, action-bound WebAuthn passkey assertion for tier downgrades (`#460`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TierOverridePasskeyAssertion {
+    pub challenge: String,
+    pub credential_id: String,
+    pub client_data_json_b64: String,
+    pub authenticator_data_b64: String,
+    pub signature_b64: String,
+}
+
+/// Signed request body for `PUT /api/v1/tier-overrides` (`#460`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateTierOverrideRequest {
+    pub rp_id: String,
+    pub device_id: String,
+    pub key_id: String,
+    pub change_id: String,
+    pub category: String,
+    /// Target tier (`"green"`, `"orange"`, `"red"`). Must be `Some` when `reset_to_default` is `false`,
+    /// and `None` when `reset_to_default` is `true`.
+    #[serde(default)]
+    pub tier: Option<TierOverrideLevel>,
+    #[serde(default)]
+    pub reset_to_default: bool,
+    /// RFC 3339 UTC timestamp with seconds precision (no fractional seconds, trailing `Z`).
+    pub signed_at: String,
+    /// Base64-encoded ECDSA-P256-SHA256 ASN.1 DER signature over `canonical_tier_override_preimage`.
+    pub signature_der_b64: String,
+    /// Single-use, action-bound WebAuthn assertion (REQUIRED on downgrades; verified server-side).
+    #[serde(default)]
+    pub passkey_assertion: Option<TierOverridePasskeyAssertion>,
+}
+
+/// Zero-secret push notification broadcast to all active registered owner devices on EVERY
+/// tier-override change (`#460` AC2). Downgrades carry stronger security alert copy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierOverridePushNotification {
+    pub change_id: String,
+    pub category: String,
+    pub old_tier: TierOverrideLevel,
+    pub new_tier: TierOverrideLevel,
+    pub direction: TierOverrideDirection,
+    pub acting_device_id: String,
+    pub acting_device_label: String,
+}
+
+/// Structured audit payload emitted to `ap-proxy` `audit.jsonl` on override mutations,
+/// rejections, replays, and broadcasts (`#460` AC3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierOverrideAuditInput {
+    pub event: String,
+    pub tailnet_identity: String,
+    pub device_id: String,
+    pub change_id: String,
+    pub category: String,
+    pub old_tier: TierOverrideLevel,
+    pub new_tier: TierOverrideLevel,
+    pub direction: TierOverrideDirection,
+    pub biometric_verified: bool,
+    pub broadcast: BroadcastResult,
+    pub policy_generation: u64,
+    pub outcome: String,
+    pub reason: Option<String>,
+    pub timestamp: String,
 }

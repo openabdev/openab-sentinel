@@ -77,6 +77,8 @@ import com.ttmuse.sentinel.model.GitHubTargetLink
 import com.ttmuse.sentinel.model.RiskLevel
 import com.ttmuse.sentinel.model.SemanticColors
 import com.ttmuse.sentinel.model.SignedAutopilotToggleRequest
+import com.ttmuse.sentinel.model.TierOverrideLevel
+import com.ttmuse.sentinel.model.UpdateTierOverrideRequest
 import com.ttmuse.sentinel.model.SignedDecisionRequest
 import com.ttmuse.sentinel.model.ThemeID
 import com.ttmuse.sentinel.net.EventFeedSocket
@@ -1904,6 +1906,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             initialUnpairingEndpoints = unpairCoordinator.inFlightEndpoints,
             initialUnpairErrors = unpairCoordinator.errorsByEndpoint,
             initialAutopilotState = AutopilotUiState(isLoading = !store.demoModeEnabled && store.getActiveProfile()?.isPaired == true),
+            initialTierOverridesState = TierOverridesUiState(isLoading = !store.demoModeEnabled && store.getActiveProfile()?.isPaired == true),
             onDismiss = { dismissed ->
                 if (settingsDialogHandle === dismissed) {
                     settingsDialogHandle = null
@@ -1912,6 +1915,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         )
         if (!store.demoModeEnabled && store.getActiveProfile()?.isPaired == true) {
             onRefreshAutopilot()
+            onRefreshTierOverrides()
         }
     }
 
@@ -2022,6 +2026,101 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 }
             } finally {
                 autopilotToggleInFlight = false
+            }
+        }
+    }
+
+    override fun onRefreshTierOverrides() {
+        if (store.demoModeEnabled) return
+        val profile = store.getActiveProfile()
+        if (profile == null || !profile.isPaired) {
+            settingsDialogHandle?.updateTierOverridesState(
+                TierOverridesUiState(errorMessage = "Pair an endpoint first to manage action tier overrides.")
+            )
+            return
+        }
+        val prev = settingsDialogHandle?.tierOverridesState ?: TierOverridesUiState()
+        settingsDialogHandle?.updateTierOverridesState(prev.copy(isLoading = true, errorMessage = null))
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { sessionRouter.activeGateClient().getTierOverrides(profile.endpoint) }
+            }
+            result.onSuccess { resp ->
+                settingsDialogHandle?.updateTierOverridesState(
+                    TierOverridesUiState(response = resp, isLoading = false, updatingCategory = null)
+                )
+            }.onFailure { err ->
+                settingsDialogHandle?.updateTierOverridesState(
+                    prev.copy(
+                        isLoading = false,
+                        updatingCategory = null,
+                        errorMessage = "Failed to load tier overrides: ${err.message}"
+                    )
+                )
+            }
+        }
+    }
+
+    override fun onUpdateTierOverride(
+        category: String,
+        targetTier: TierOverrideLevel,
+        resetToDefault: Boolean
+    ) {
+        if (store.demoModeEnabled) return
+        val profile = store.getActiveProfile()
+        if (profile == null || !profile.isPaired || profile.rpId == null || profile.deviceId == null || profile.keyId == null) {
+            settingsDialogHandle?.updateTierOverridesState(
+                TierOverridesUiState(errorMessage = "Pair an endpoint first to update action tier overrides.")
+            )
+            return
+        }
+        val prev = settingsDialogHandle?.tierOverridesState ?: TierOverridesUiState()
+        if (prev.updatingCategory != null) return
+        val currentTier = prev.currentTierFor(category) ?: targetTier
+        settingsDialogHandle?.updateTierOverridesState(
+            prev.copy(updatingCategory = category, errorMessage = null)
+        )
+        scope.launch {
+            val coordinator = com.ttmuse.sentinel.auth.TierOverrideMutationCoordinator(
+                biometricGate = biometricGate,
+                stepUpProvider = com.ttmuse.sentinel.auth.CredentialManagerTierOverrideStepUpProvider(
+                    gateClientProvider = { sessionRouter.activeGateClient() },
+                    executor = com.ttmuse.sentinel.auth.AndroidCredentialManagerPasskeyExecutor(this@MainActivity)
+                )
+            )
+            val result = runCatching {
+                val changeId = UUID.randomUUID().toString().lowercase()
+                val signedAt = CanonicalPayloads.formatRfc3339UtcSeconds()
+                withContext(Dispatchers.IO) {
+                    coordinator.submit(
+                        gateClient = sessionRouter.activeGateClient(),
+                        endpointRaw = profile.endpoint,
+                        rpId = profile.rpId,
+                        deviceId = profile.deviceId,
+                        keyId = profile.keyId,
+                        category = category,
+                        currentTier = currentTier,
+                        targetTier = targetTier,
+                        resetToDefault = resetToDefault,
+                        changeId = changeId,
+                        signedAt = signedAt,
+                        signPreimage = { preimage ->
+                            Base64.getEncoder().encodeToString(keyStoreForProfile(profile).sign(preimage))
+                        }
+                    )
+                }
+            }
+            result.onSuccess { updated ->
+                settingsDialogHandle?.updateTierOverridesState(
+                    TierOverridesUiState(response = updated, isLoading = false, updatingCategory = null)
+                )
+            }.onFailure { err ->
+                settingsDialogHandle?.updateTierOverridesState(
+                    prev.copy(
+                        updatingCategory = null,
+                        errorMessage = "Tier override update failed: ${err.message}"
+                    )
+                )
             }
         }
     }

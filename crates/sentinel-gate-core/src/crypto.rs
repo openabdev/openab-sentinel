@@ -23,6 +23,9 @@ pub const CANONICAL_PASSKEY_REGISTER_DOMAIN: &str = "sentinel-gate-passkey-regis
 /// Domain separation prefix for signed Autopilot mode toggle requests (`#296`).
 pub const CANONICAL_AUTOPILOT_DOMAIN: &str = "sentinel-gate-autopilot-v1";
 
+/// Domain separation prefix for signed tier override mutations (`#460`).
+pub const CANONICAL_TIER_OVERRIDE_DOMAIN: &str = "sentinel-gate-tier-override-v1";
+
 /// Maximum allowed clock skew into the future for `signed_at` (seconds).
 pub const MAX_CLOCK_SKEW_FUTURE_SECS: i64 = 60;
 
@@ -106,6 +109,41 @@ pub fn canonical_autopilot_preimage(
     let mode_str = mode.as_str();
     Ok(format!(
         "{CANONICAL_AUTOPILOT_DOMAIN}\n{rp_id}\n{device_id}\n{key_id}\n{change_id}\n{mode_str}\n{signed_at}\n"
+    ))
+}
+
+/// Builds the domain-separated UTF-8 canonical preimage for a tier override update (`#460`):
+///
+/// ```text
+/// sentinel-gate-tier-override-v1\n
+/// {rp_id}\n
+/// {device_id}\n
+/// {key_id}\n
+/// {change_id}\n
+/// {category}\n
+/// {target}\n
+/// {signed_at}\n
+/// ```
+/// where `{target}` is `"green"`, `"orange"`, `"red"`, or `"default"` when resetting to default.
+pub fn canonical_tier_override_preimage(
+    rp_id: &str,
+    device_id: &str,
+    key_id: &str,
+    change_id: &str,
+    category: &str,
+    target: &str,
+    signed_at: &str,
+) -> Result<String, GateError> {
+    validate_preimage_field("rp_id", rp_id)?;
+    validate_preimage_field("device_id", device_id)?;
+    validate_preimage_field("key_id", key_id)?;
+    validate_preimage_field("change_id", change_id)?;
+    validate_preimage_field("category", category)?;
+    validate_preimage_field("target", target)?;
+    validate_preimage_field("signed_at", signed_at)?;
+
+    Ok(format!(
+        "{CANONICAL_TIER_OVERRIDE_DOMAIN}\n{rp_id}\n{device_id}\n{key_id}\n{change_id}\n{category}\n{target}\n{signed_at}\n"
     ))
 }
 

@@ -101,7 +101,7 @@ struct EnrollParams<'a> {
 }
 
 fn gate_config() -> GateConfig {
-    GateConfig::new(RP_ID, "Sentinel Gate")
+    GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, "bob@example.com"])
 }
 
 fn enroll(store: &GateStore, key: &TestKey, params: EnrollParams<'_>, now: OffsetDateTime) {
@@ -623,7 +623,8 @@ async fn write_failure_rolls_back_state_and_http_500_does_not_leak_io_error() {
     assert!(!profile.revoked);
 
     // HTTP PATCH /api/v1/devices/{id}/apns must return 500 without leaking raw io::Error or path.
-    let app = build_router(store.clone()).layer(Extension(PeerIdentity::new(ALICE, None)));
+    let app =
+        build_router(store.clone()).layer(Extension(PeerIdentity::new_verified_user(ALICE, None)));
     let body = serde_json::to_vec(&json!({
         "apns_token": APNS_TOKEN_B,
         "apns_environment": "sandbox"
@@ -1616,7 +1617,7 @@ async fn ws_handshake_recognizes_persisted_device_after_restart_and_rejects_unkn
         store: GateStore,
         peer_id: &str,
     ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-        let peer = PeerIdentity::new(peer_id.to_string(), None);
+        let peer = PeerIdentity::new_verified_user(peer_id.to_string(), None);
         let app = build_router(store).layer(Extension(peer));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
@@ -1721,7 +1722,7 @@ async fn assert_passkey_ws_requires_fresh_session_after_restart(
         store: GateStore,
         peer_id: &str,
     ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-        let peer = PeerIdentity::new(peer_id.to_string(), None);
+        let peer = PeerIdentity::new_verified_user(peer_id.to_string(), None);
         let app = build_router(store).layer(Extension(peer));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");

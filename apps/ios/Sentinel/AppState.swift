@@ -419,6 +419,11 @@ final class AppState: ObservableObject {
     @Published var autopilotIsLoading: Bool = false
     @Published var autopilotIsUpdating: Bool = false
     @Published var autopilotErrorMessage: String?
+    @Published var tierOverridesResponse: TierOverridesResponse?
+    @Published var tierOverridesIsLoading: Bool = false
+    @Published var tierOverridesUpdatingCategory: String?
+    @Published var tierOverridesErrorMessage: String?
+    private let tierOverrideStepUpProvider: TierOverrideStepUpProviding?
     @Published var identityStatus: IdentityLayerStatus = IdentityLayerStatus(
         deviceLayerTailnetConnected: false,
         deviceLayerEnrolledKey: false,
@@ -557,6 +562,95 @@ final class AppState: ObservableObject {
             autopilotErrorMessage = "切換 Autopilot 失敗：\(error.localizedDescription)"
         }
     }
+
+    func refreshTierOverrides() async {
+        guard !isDemoMode else { return }
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, activeEnrollmentRecord != nil else {
+            tierOverridesErrorMessage = "請先配對 Sentinel endpoint 以管理動作層級覆寫。"
+            return
+        }
+        tierOverridesIsLoading = true
+        tierOverridesErrorMessage = nil
+        defer { tierOverridesIsLoading = false }
+        do {
+            let resp = try await gateClient.getTierOverrides(
+                endpointRaw: trimmed,
+                bearerToken: passkeySession?.sessionToken
+            )
+            tierOverridesResponse = resp
+        } catch {
+            tierOverridesErrorMessage = "無法取得動作層級覆寫：\(error.localizedDescription)"
+        }
+    }
+
+    func updateTierOverride(
+        category: String,
+        targetTier: TierOverrideLevel,
+        resetToDefault: Bool = false
+    ) async {
+        guard !isDemoMode else { return }
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let record = activeEnrollmentRecord, let keyId = record.keyId else {
+            tierOverridesErrorMessage = "請先配對裝置後再修改動作層級覆寫。"
+            return
+        }
+        guard tierOverridesUpdatingCategory == nil else { return }
+        let currentTier = tierOverridesResponse?.categories.first(where: { $0.category == category })?.effectiveTier
+            ?? tierOverridesResponse?.effective[category]
+            ?? targetTier
+        tierOverridesUpdatingCategory = category
+        tierOverridesErrorMessage = nil
+        defer { tierOverridesUpdatingCategory = nil }
+        do {
+            let changeId = UUID().uuidString.lowercased()
+            let signedAt = DecisionCanonicalPayload.formatRFC3339UTCSeconds(nowProvider())
+            let targetStr = resetToDefault ? "default" : targetTier.rawValue
+            var assertion: TierOverridePasskeyAssertion? = nil
+            if currentTier.isDowngrade(to: targetTier) {
+                guard let stepUp = tierOverrideStepUpProvider else {
+                    throw SigningError.ownerPresenceDenied("需要 Passkey 生物辨識驗證以調低層級。")
+                }
+                assertion = try await stepUp.obtainActionBoundAssertion(
+                    endpointRaw: trimmed,
+                    deviceId: record.deviceId,
+                    changeId: changeId,
+                    category: category,
+                    target: targetStr
+                )
+            }
+            let preimage = try TierOverrideCanonicalPayload.buildPreimage(
+                rpId: record.rpId,
+                deviceId: record.deviceId,
+                keyId: keyId,
+                changeId: changeId,
+                category: category,
+                target: targetStr,
+                signedAt: signedAt
+            )
+            let sigData = try keyStore.sign(preimage: preimage)
+            let req = UpdateTierOverrideRequest(
+                rpId: record.rpId,
+                deviceId: record.deviceId,
+                keyId: keyId,
+                changeId: changeId,
+                category: category,
+                tier: resetToDefault ? nil : targetTier,
+                resetToDefault: resetToDefault,
+                signedAt: signedAt,
+                signatureDerB64: sigData.base64EncodedString(),
+                passkeyAssertion: assertion
+            )
+            let updated = try await gateClient.updateTierOverride(
+                req,
+                endpointRaw: trimmed,
+                bearerToken: passkeySession?.sessionToken
+            )
+            tierOverridesResponse = updated
+        } catch {
+            tierOverridesErrorMessage = "更新層級覆寫失敗：\(error.localizedDescription)"
+        }
+    }
     private(set) var eventSocket: EventFeedSocket?
     private var eventSocketEndpoint: String?
     private let wsTransportFactory: () -> EventFeedTransport
@@ -611,6 +705,10 @@ final class AppState: ObservableObject {
         !isDemoMode && pendingCleanupKeyId != nil
     }
 
+    func setPairingStateForTesting(_ next: PairingState) {
+        self.pairingState = next
+    }
+
     var activeEnrollmentRecord: PairingRecord? {
         if isDemoMode { return nil }
         return pairedRecord ?? pendingRevokeRecord
@@ -642,6 +740,7 @@ final class AppState: ObservableObject {
         pairingClient: PairingClientProtocol? = nil,
         passkeyClient: PasskeyClientProtocol? = nil,
         passkeySessionStore: PasskeySessionStoring? = nil,
+        tierOverrideStepUpProvider: TierOverrideStepUpProviding? = nil,
         keyStore: DeviceKeyStoring? = nil,
         gateClient: GateDiscoveryAndDecisionClientProtocol = GateDiscoveryAndDecisionClient(),
         apnsService: APNsServiceProtocol? = nil,
@@ -662,6 +761,7 @@ final class AppState: ObservableObject {
         let resolvedSigning = signingService ?? LocalAuthSigningService(keyStore: resolvedKeyStore)
         self.signingService = resolvedSigning
         self.realPairingClient = pairingClient ?? PairingClient(keyStore: resolvedKeyStore)
+        self.tierOverrideStepUpProvider = tierOverrideStepUpProvider ?? (passkeyClient as? TierOverrideStepUpProviding)
         let resolvedPasskeyStore = passkeySessionStore ?? KeychainPasskeySessionStore()
         self.passkeySessionStore = resolvedPasskeyStore
         self.passkeyClient = passkeyClient ?? PasskeyClient(

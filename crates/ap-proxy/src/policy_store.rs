@@ -5,13 +5,82 @@
 //! policy. A change triggers a reload. A file that cannot be read or validated drops the snapshot,
 //! and every request that needs it gets 503 until a valid file appears.
 
+use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use ap_core::audit::AutopilotModeChangeRec;
-use ap_core::config::{self, AutopilotMaxTier, Config};
+use ap_core::config::{self, AutopilotMaxTier, Config, TierLevel, TierOverrides};
 use ap_core::policy::Snapshot;
+
+static TIER_OVERRIDE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn tier_overrides_sidecar_path(policy_path: &Path) -> PathBuf {
+    let mut os = policy_path.as_os_str().to_os_string();
+    os.push(".tier_overrides.json");
+    PathBuf::from(os)
+}
+
+/// Loads and strictly validates the persisted tier-override sidecar file (`#460` B5-F7 / B10-T2).
+///
+/// - Missing file (`ErrorKind::NotFound`): returns `Ok(BTreeMap::new())`.
+/// - Any read error, malformed JSON, duplicate key, unknown category, or invalid tier:
+///   returns `Err(...)` so callers FAIL CLOSED (consistent with `policy.toml` handling).
+fn load_persisted_tier_overrides(path: &Path) -> Result<BTreeMap<String, TierLevel>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) => return Err(format!("failed to read tier overrides sidecar: {err}")),
+    };
+    if ap_core::policy::parse_json_no_dup_keys(&bytes).is_err() {
+        return Err("tier overrides sidecar contains malformed JSON or duplicate keys".to_string());
+    }
+    let map = serde_json::from_slice::<BTreeMap<String, TierLevel>>(&bytes)
+        .map_err(|err| format!("corrupt tier overrides sidecar: {err}"))?;
+    for k in map.keys() {
+        if !ap_core::config::CANONICAL_TIER_CATEGORIES.contains(&k.as_str()) {
+            return Err(format!("unknown category '{k}' in tier overrides sidecar"));
+        }
+    }
+    Ok(map)
+}
+
+fn persist_tier_overrides_atomic(
+    path: &Path,
+    overrides: &BTreeMap<String, TierLevel>,
+) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let seq = TIER_OVERRIDE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".tier_overrides.{}.{}.tmp",
+        std::process::id(),
+        seq
+    ));
+    let json = serde_json::to_vec_pretty(overrides).map_err(std::io::Error::other)?;
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    file.write_all(&json)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)
+}
 
 type OverrideReplacedHook = Arc<dyn Fn(AutopilotModeChangeRec) + Send + Sync>;
 type PolicyReloadedHook = Arc<dyn Fn(&Loaded) + Send + Sync>;
@@ -42,6 +111,8 @@ pub(crate) struct Loaded {
 
 pub(crate) struct PolicyStore {
     path: PathBuf,
+    tier_overrides_path: PathBuf,
+    persisted_tier_overrides: RwLock<BTreeMap<String, TierLevel>>,
     slot: RwLock<Option<Loaded>>,
     generation: AtomicU64,
     on_override_replaced: RwLock<Option<OverrideReplacedHook>>,
@@ -53,16 +124,41 @@ impl PolicyStore {
     /// that file at startup. The snapshot's source is `text`, not a fresh read of the file, so
     /// the policy in force always matches the bytes it came from.
     pub(crate) fn new(path: PathBuf, cfg: Config, text: &str) -> PolicyStore {
-        let snap = Arc::new(Snapshot::from_config(&cfg));
-        let loaded = Loaded {
-            source: Arc::from(text.as_bytes()),
-            generation: 1,
-            snap,
-            cfg: Arc::new(cfg),
+        let tier_overrides_path = tier_overrides_sidecar_path(&path);
+        let (persisted, loaded) = match load_persisted_tier_overrides(&tier_overrides_path) {
+            Ok(persisted) => {
+                let mut snap = Snapshot::from_config(&cfg);
+                let ok_snap = if persisted.is_empty() {
+                    Ok(snap)
+                } else {
+                    cfg.tier_overrides
+                        .clone()
+                        .with_overrides_overlay(&persisted)
+                        .map(|merged| {
+                            snap = snap.with_tier_overrides(merged);
+                            snap
+                        })
+                };
+                match ok_snap {
+                    Ok(final_snap) => (
+                        persisted,
+                        Some(Loaded {
+                            source: Arc::from(text.as_bytes()),
+                            generation: 1,
+                            snap: Arc::new(final_snap),
+                            cfg: Arc::new(cfg),
+                        }),
+                    ),
+                    Err(_) => (BTreeMap::new(), None),
+                }
+            }
+            Err(_) => (BTreeMap::new(), None),
         };
         PolicyStore {
             path,
-            slot: RwLock::new(Some(loaded)),
+            tier_overrides_path,
+            persisted_tier_overrides: RwLock::new(persisted),
+            slot: RwLock::new(loaded),
             generation: AtomicU64::new(1),
             on_override_replaced: RwLock::new(None),
             on_policy_reloaded: RwLock::new(Vec::new()),
@@ -97,21 +193,52 @@ impl PolicyStore {
             self.drop_policy();
             return None;
         };
-        if let Ok(guard) = self.slot.read() {
-            if let Some(l) = guard.as_ref() {
-                if l.source == source {
-                    return Some(l.clone());
+        let Ok(disk_persisted) = load_persisted_tier_overrides(&self.tier_overrides_path) else {
+            self.drop_policy();
+            return None;
+        };
+        let persisted_changed = self
+            .persisted_tier_overrides
+            .read()
+            .map(|g| *g != disk_persisted)
+            .unwrap_or(true);
+        if !persisted_changed {
+            if let Ok(guard) = self.slot.read() {
+                if let Some(l) = guard.as_ref() {
+                    if l.source == source {
+                        return Some(l.clone());
+                    }
                 }
             }
         }
+        if let Ok(mut pg) = self.persisted_tier_overrides.write() {
+            *pg = disk_persisted.clone();
+        }
+        let persisted_overlay = self
+            .persisted_tier_overrides
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         let loaded = std::str::from_utf8(&source)
             .ok()
             .and_then(|text| config::load(text).ok())
-            .map(|cfg| Loaded {
-                source,
-                generation: self.generation.fetch_add(1, Ordering::SeqCst) + 1,
-                snap: Arc::new(Snapshot::from_config(&cfg)),
-                cfg: Arc::new(cfg),
+            .map(|cfg| {
+                let mut snap = Snapshot::from_config(&cfg);
+                if !persisted_overlay.is_empty() {
+                    if let Ok(merged) = cfg
+                        .tier_overrides
+                        .clone()
+                        .with_overrides_overlay(&persisted_overlay)
+                    {
+                        snap = snap.with_tier_overrides(merged);
+                    }
+                }
+                Loaded {
+                    source,
+                    generation: self.generation.fetch_add(1, Ordering::SeqCst) + 1,
+                    snap: Arc::new(snap),
+                    cfg: Arc::new(cfg),
+                }
             });
         let replaced_rec = match self.slot.write() {
             Ok(mut slot) => {
@@ -184,6 +311,141 @@ impl PolicyStore {
             snap: next_snap,
         });
         Some((from_tier, new_tier, next_gen))
+    }
+
+    /// Executes fresh disk+sidecar refresh, direction classification, downgrade authorization,
+    /// durable-before-effect audit write, atomic sidecar persistence, and live snapshot swap
+    /// inside a single critical section (`#460` AC1 + AC3 + Policy Integrity).
+    pub(crate) fn apply_tier_override_atomic<FAuth, FAudit, FErr, E>(
+        &self,
+        category: &str,
+        target_tier: TierLevel,
+        reset_to_default: bool,
+        mut authorize_downgrade: FAuth,
+        write_durable_audit: FAudit,
+        map_err: FErr,
+    ) -> Result<(TierLevel, bool, Loaded), E>
+    where
+        FAuth: FnMut(TierLevel, TierLevel) -> Result<bool, E>,
+        FAudit: FnOnce(TierLevel, TierLevel, bool, u64) -> Result<(), E>,
+        FErr: Fn(String) -> E,
+    {
+        let Some(seeded) = TierOverrides::seeded_default_for(category) else {
+            return Err(map_err(format!(
+                "unknown tier override category '{category}'"
+            )));
+        };
+
+        let mut persisted_guard = self
+            .persisted_tier_overrides
+            .write()
+            .map_err(|_| map_err("tier overrides lock poisoned".to_string()))?;
+        let mut slot = self
+            .slot
+            .write()
+            .map_err(|_| map_err("policy slot lock poisoned".to_string()))?;
+
+        let Some(source) = read_source(&self.path) else {
+            *slot = None;
+            return Err(map_err("policy unavailable".to_string()));
+        };
+        let disk_persisted = match load_persisted_tier_overrides(&self.tier_overrides_path) {
+            Ok(p) => p,
+            Err(err) => {
+                *slot = None;
+                return Err(map_err(err));
+            }
+        };
+        *persisted_guard = disk_persisted.clone();
+
+        let cur = match slot.as_ref() {
+            Some(existing) if existing.source == source => {
+                let merged = existing
+                    .cfg
+                    .tier_overrides
+                    .clone()
+                    .with_overrides_overlay(&disk_persisted)
+                    .map_err(&map_err)?;
+                if existing.snap.tier_overrides() == &merged {
+                    existing.clone()
+                } else {
+                    Loaded {
+                        source: Arc::clone(&existing.source),
+                        generation: existing.generation,
+                        cfg: Arc::clone(&existing.cfg),
+                        snap: Arc::new(existing.snap.with_tier_overrides(merged)),
+                    }
+                }
+            }
+            _ => {
+                let text = std::str::from_utf8(&source)
+                    .map_err(|_| map_err("policy file is not valid UTF-8".to_string()))?;
+                let cfg = config::load(text)
+                    .map_err(|err| map_err(format!("policy file invalid: {err:?}")))?;
+                let merged = cfg
+                    .tier_overrides
+                    .clone()
+                    .with_overrides_overlay(&disk_persisted)
+                    .map_err(&map_err)?;
+                let reloaded = Loaded {
+                    source,
+                    generation: self.generation.fetch_add(1, Ordering::SeqCst) + 1,
+                    snap: Arc::new(Snapshot::from_config(&cfg).with_tier_overrides(merged)),
+                    cfg: Arc::new(cfg),
+                };
+                *slot = Some(reloaded.clone());
+                reloaded
+            }
+        };
+
+        let old_tier = cur.snap.tier_overrides().effective_tier(category);
+        let effective_target = if reset_to_default {
+            seeded
+        } else {
+            target_tier
+        };
+
+        let biometric_verified = if effective_target < old_tier {
+            authorize_downgrade(old_tier, effective_target)?
+        } else {
+            false
+        };
+
+        let mut next_persisted = persisted_guard.clone();
+        if reset_to_default {
+            if cur.cfg.tier_overrides.effective_tier(category) == seeded {
+                next_persisted.remove(category);
+            } else {
+                next_persisted.insert(category.to_string(), seeded);
+            }
+        } else {
+            next_persisted.insert(category.to_string(), effective_target);
+        }
+
+        let effective = cur
+            .cfg
+            .tier_overrides
+            .clone()
+            .with_overrides_overlay(&next_persisted)
+            .map_err(&map_err)?;
+
+        let next_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+        write_durable_audit(old_tier, effective_target, biometric_verified, next_gen)?;
+
+        persist_tier_overrides_atomic(&self.tier_overrides_path, &next_persisted)
+            .map_err(|e| map_err(format!("failed to persist tier overrides: {e}")))?;
+
+        let next_snap = Arc::new(cur.snap.with_tier_overrides(effective));
+        let next_loaded = Loaded {
+            source: Arc::clone(&cur.source),
+            generation: next_gen,
+            cfg: Arc::clone(&cur.cfg),
+            snap: next_snap,
+        };
+        *persisted_guard = next_persisted;
+        *slot = Some(next_loaded.clone());
+        Ok((old_tier, biometric_verified, next_loaded))
     }
 
     fn drop_policy(&self) {

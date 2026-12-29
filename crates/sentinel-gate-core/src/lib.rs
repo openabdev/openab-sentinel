@@ -18,26 +18,29 @@ pub mod webauthn;
 pub use apns::{
     apns_alert_title_for_tier, apns_alert_title_loc_key_for_tier, truncate_collapse_id,
     validate_apns_environment, validate_apns_token, ApnsClient, ApnsConfig, ApnsDispatcher,
-    ApnsEnvironment, ApnsJwtSigner, ApnsSendOutcome, ApnsWakeupPayload, ApsAlertBody,
-    ApsWakeupBody, APNS_ALERT_BODY, APNS_ALERT_BODY_LOC_KEY, APNS_ALERT_SOUND, APNS_ALERT_TITLE,
-    APNS_ALERT_TITLE_GREEN, APNS_ALERT_TITLE_LOC_KEY, APNS_ALERT_TITLE_LOC_KEY_GREEN,
-    APNS_ALERT_TITLE_LOC_KEY_ORANGE, APNS_ALERT_TITLE_LOC_KEY_RED, APNS_ALERT_TITLE_ORANGE,
-    APNS_ALERT_TITLE_RED, APNS_COLLAPSE_ID_MAX_BYTES, APNS_JWT_REFRESH_SECS,
-    APNS_PRODUCTION_ENDPOINT, APNS_SANDBOX_ENDPOINT, APNS_TOKEN_MAX_LEN, APNS_TOKEN_MIN_LEN,
-    DEFAULT_BASE_BACKOFF, DEFAULT_MAX_RETRIES, DEFAULT_REQUEST_TIMEOUT, MAX_APNS_RETRIES,
+    ApnsEnvironment, ApnsJwtSigner, ApnsSendOutcome, ApnsTierDowngradePayload, ApnsWakeupPayload,
+    ApsAlertBody, ApsAlertContent, ApsTierAlertBody, ApsWakeupBody, APNS_ALERT_BODY,
+    APNS_ALERT_BODY_LOC_KEY, APNS_ALERT_SOUND, APNS_ALERT_TITLE, APNS_ALERT_TITLE_GREEN,
+    APNS_ALERT_TITLE_LOC_KEY, APNS_ALERT_TITLE_LOC_KEY_GREEN, APNS_ALERT_TITLE_LOC_KEY_ORANGE,
+    APNS_ALERT_TITLE_LOC_KEY_RED, APNS_ALERT_TITLE_ORANGE, APNS_ALERT_TITLE_RED,
+    APNS_COLLAPSE_ID_MAX_BYTES, APNS_JWT_REFRESH_SECS, APNS_PRODUCTION_ENDPOINT,
+    APNS_SANDBOX_ENDPOINT, APNS_TOKEN_MAX_LEN, APNS_TOKEN_MIN_LEN, DEFAULT_BASE_BACKOFF,
+    DEFAULT_MAX_RETRIES, DEFAULT_REQUEST_TIMEOUT, MAX_APNS_RETRIES,
 };
-pub use auth::{verify_whois_enforce, PeerIdentity};
+pub use auth::{require_verified_user_peer, verify_whois_enforce, PeerIdentity, PeerPrincipalKind};
 pub use crypto::{
     canonical_autopilot_preimage, canonical_decision_preimage, canonical_pairing_preimage,
-    canonical_passkey_register_preimage, decode_x963_p256_public_key, format_rfc3339,
-    parse_rfc3339, validate_signed_at, verify_decision_signature, CANONICAL_AUTOPILOT_DOMAIN,
-    CANONICAL_PAIRING_DOMAIN, CANONICAL_PASSKEY_REGISTER_DOMAIN, CANONICAL_PREIMAGE_DOMAIN,
+    canonical_passkey_register_preimage, canonical_tier_override_preimage,
+    decode_x963_p256_public_key, format_rfc3339, parse_rfc3339, validate_signed_at,
+    verify_decision_signature, CANONICAL_AUTOPILOT_DOMAIN, CANONICAL_PAIRING_DOMAIN,
+    CANONICAL_PASSKEY_REGISTER_DOMAIN, CANONICAL_PREIMAGE_DOMAIN, CANONICAL_TIER_OVERRIDE_DOMAIN,
     MAX_CLOCK_SKEW_FUTURE_SECS, MAX_CLOCK_SKEW_PAST_SECS,
 };
 pub use error::GateError;
 pub use fcm::{
     validate_fcm_token, FcmAndroidConfig, FcmClient, FcmConfig, FcmDispatcher, FcmJwtSigner,
-    FcmMessage, FcmSendOutcome, FcmWakeupData, FcmWakeupPayload, FCM_DEFAULT_BASE_BACKOFF,
+    FcmMessage, FcmNotificationBody, FcmSendOutcome, FcmTierDowngradeData, FcmTierDowngradeMessage,
+    FcmTierDowngradePayload, FcmWakeupData, FcmWakeupPayload, FCM_DEFAULT_BASE_BACKOFF,
     FCM_DEFAULT_ENDPOINT, FCM_DEFAULT_MAX_RETRIES, FCM_DEFAULT_REQUEST_TIMEOUT,
     FCM_DEFAULT_TOKEN_URI, FCM_JWT_LIFETIME_SECS, FCM_OAUTH_SCOPE, FCM_TOKEN_MAX_LEN,
     FCM_TOKEN_MIN_LEN, FCM_TOKEN_REFRESH_MARGIN_SECS, MAX_FCM_RETRIES,
@@ -48,12 +51,14 @@ pub use http::{
     WS_IDLE_TIMEOUT, WS_PING_INTERVAL,
 };
 pub use store::{
-    AutopilotControl, GateConfig, GateStore, PublishedEvent, WsPresenceGuard, BROADCAST_CAPACITY,
-    DEFAULT_EXPIRY_SWEEP_INTERVAL, DEVICE_STORE_SCHEMA_VERSION, MAX_AUDIT_RECORDS,
-    MAX_AUTOPILOT_CHANGES, MAX_DECISIONS, MAX_DEVICES_PER_IDENTITY, MAX_EVENTS,
-    MAX_PASSKEY_CHALLENGES_PER_DEVICE, MAX_PASSKEY_CREDENTIALS, MAX_PASSKEY_SESSIONS,
-    MAX_PENDING_CHALLENGES, PAIRING_CHALLENGE_TTL_SECS, PASSKEY_CHALLENGE_RATE_WINDOW_SECS,
-    PASSKEY_SESSION_TTL_SECS,
+    AppliedTierOverride, AutopilotControl, DowngradeAuthorizer, GateConfig, GateStore,
+    PublishedEvent, TierOverrideAuditBuilder, TierOverrideBroadcaster, TierOverrideControl,
+    TierOverrideUpdateResult, WsPresenceGuard, BROADCAST_CAPACITY, DEFAULT_EXPIRY_SWEEP_INTERVAL,
+    DEVICE_STORE_SCHEMA_VERSION, MAX_AUDIT_RECORDS, MAX_AUTOPILOT_CHANGES, MAX_DECISIONS,
+    MAX_DEVICES_PER_IDENTITY, MAX_EVENTS, MAX_PASSKEY_CHALLENGES_PER_DEVICE,
+    MAX_PASSKEY_CREDENTIALS, MAX_PASSKEY_SESSIONS, MAX_PENDING_CHALLENGES,
+    MAX_TIER_OVERRIDE_CHANGES, PAIRING_CHALLENGE_TTL_SECS, PASSKEY_CHALLENGE_RATE_WINDOW_SECS,
+    PASSKEY_SESSION_TTL_SECS, PASSKEY_STEP_UP_MAX_AGE_SECS,
 };
 pub use sync::{
     normalize_sync_identity, serialize_bounded_sync_message,
@@ -66,14 +71,17 @@ pub use sync::{
     SNAPSHOT_COMPACTION_TRUNCATION_SUFFIX,
 };
 pub use types::{
-    AuditRecord, AutopilotGrantScope, AutopilotMode, AutopilotStatusResponse, DecisionKind,
-    DecisionOutcome, DecodedPayload, DeviceProfile, DisplayLocale, EventStatus, GateEvent,
-    PairingCompleteRequest, PairingOptionsRequest, PairingOptionsResponse,
+    AuditRecord, AutopilotGrantScope, AutopilotMode, AutopilotStatusResponse, BroadcastResult,
+    DecisionKind, DecisionOutcome, DecodedPayload, DeviceProfile, DisplayLocale, EventStatus,
+    GateEvent, PairingCompleteRequest, PairingOptionsRequest, PairingOptionsResponse,
     PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest, PasskeyAuthOptionsResponse,
     PasskeyCredentialRecord, PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsRequest,
     PasskeyRegisterOptionsResponse, PasskeySessionResponse, PayloadField, PublishEventInput,
     RevokeDeviceResponse, RiskLevel, ScanSummary, SignedAutopilotToggleRequest,
-    SignedDecisionRequest, UpdateApnsRequest, UpdateFcmRequest, UpdateLocaleRequest,
-    WellKnownConfig, ALLOWED_DISPLAY_LOCALES, DEFAULT_DISPLAY_LOCALE, MISSING_REASON_EN,
-    MISSING_REASON_ZH_HANT,
+    SignedDecisionRequest, TierOverrideActionBinding, TierOverrideAuditInput,
+    TierOverrideDirection, TierOverrideEntry, TierOverrideLevel, TierOverridePasskeyAssertion,
+    TierOverridePushNotification, TierOverridesResponse, UpdateApnsRequest, UpdateFcmRequest,
+    UpdateLocaleRequest, UpdateTierOverrideRequest, WellKnownConfig, ALLOWED_DISPLAY_LOCALES,
+    CANONICAL_TIER_CATEGORIES, DEFAULT_DISPLAY_LOCALE, MISSING_REASON_EN, MISSING_REASON_ZH_HANT,
+    TIER_OVERRIDES_SCHEMA_VERSION,
 };

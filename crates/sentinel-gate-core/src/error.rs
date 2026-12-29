@@ -127,6 +127,18 @@ impl GateError {
         Self::new(StatusCode::FORBIDDEN, "owner_presence_required", message)
     }
 
+    pub fn biometric_step_up_required(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "biometric_step_up_required", message)
+    }
+
+    pub fn owner_authorization_required(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "owner_authorization_required",
+            message,
+        )
+    }
+
     pub fn service_unavailable(message: impl Into<String>) -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,

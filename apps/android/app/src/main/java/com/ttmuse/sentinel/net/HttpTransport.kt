@@ -22,6 +22,8 @@ interface HttpTransport {
     fun postJson(url: String, jsonBody: String, headers: Map<String, String> = emptyMap()): HttpResponse
     fun patchJson(url: String, jsonBody: String, headers: Map<String, String> = emptyMap()): HttpResponse =
         throw UnsupportedOperationException("PATCH not implemented")
+    fun putJson(url: String, jsonBody: String, headers: Map<String, String> = emptyMap()): HttpResponse =
+        throw UnsupportedOperationException("PUT not implemented")
     fun delete(url: String, headers: Map<String, String> = emptyMap()): HttpResponse
 }
 
@@ -111,6 +113,16 @@ class OkHttpTransport(
         val builder = Request.Builder()
             .url(url)
             .patch(jsonBody.toRequestBody(JSON_MEDIA))
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+        headers.forEach { (k, v) -> builder.header(k, v) }
+        return execute(builder.build())
+    }
+
+    override fun putJson(url: String, jsonBody: String, headers: Map<String, String>): HttpResponse {
+        val builder = Request.Builder()
+            .url(url)
+            .put(jsonBody.toRequestBody(JSON_MEDIA))
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
         headers.forEach { (k, v) -> builder.header(k, v) }

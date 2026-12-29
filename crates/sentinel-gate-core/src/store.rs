@@ -16,8 +16,9 @@ use tokio::sync::{broadcast, watch};
 use crate::apns::{validate_apns_environment, validate_apns_token};
 use crate::crypto::{
     canonical_autopilot_preimage, canonical_decision_preimage, canonical_pairing_preimage,
-    canonical_passkey_register_preimage, decode_x963_p256_public_key, format_rfc3339,
-    parse_rfc3339, validate_signed_at, verify_decision_signature,
+    canonical_passkey_register_preimage, canonical_tier_override_preimage,
+    decode_x963_p256_public_key, format_rfc3339, parse_rfc3339, validate_signed_at,
+    verify_decision_signature,
 };
 use crate::error::GateError;
 use crate::fcm::validate_fcm_token;
@@ -26,11 +27,14 @@ use crate::sync::{
     SyncHandshake, SyncLog, SyncSnapshot, SyncStreamMeta, DEFAULT_SYNC_IDENTITY,
 };
 use crate::types::{
-    AuditRecord, AutopilotMode, AutopilotStatusResponse, DecisionKind, DecisionOutcome,
-    DeviceProfile, EventStatus, GateEvent, PairingCompleteRequest, PairingOptionsResponse,
-    PasskeyAuthCompleteRequest, PasskeyAuthOptionsResponse, PasskeyCredentialRecord,
-    PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsResponse, PasskeySessionResponse,
-    PublishEventInput, SignedAutopilotToggleRequest, SignedDecisionRequest, WellKnownConfig,
+    AuditRecord, AutopilotMode, AutopilotStatusResponse, BroadcastResult, DecisionKind,
+    DecisionOutcome, DeviceProfile, EventStatus, GateEvent, PairingCompleteRequest,
+    PairingOptionsResponse, PasskeyAuthCompleteRequest, PasskeyAuthOptionsResponse,
+    PasskeyCredentialRecord, PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsResponse,
+    PasskeySessionResponse, PublishEventInput, SignedAutopilotToggleRequest, SignedDecisionRequest,
+    TierOverrideActionBinding, TierOverrideAuditInput, TierOverrideDirection, TierOverrideLevel,
+    TierOverridePasskeyAssertion, TierOverridePushNotification, TierOverridesResponse,
+    UpdateTierOverrideRequest, WellKnownConfig, CANONICAL_TIER_CATEGORIES,
 };
 use crate::webauthn::{
     decode_b64_flexible, parse_attestation_object, parse_authenticator_data, sha256_hex,
@@ -45,6 +49,13 @@ pub const MAX_DECISIONS: usize = 10_000;
 
 /// Maximum number of Autopilot mode-change replay records retained in memory.
 pub const MAX_AUTOPILOT_CHANGES: usize = 1024;
+
+/// Maximum number of tier-override change replay records retained in memory (`#460`).
+pub const MAX_TIER_OVERRIDE_CHANGES: usize = 1024;
+
+/// Maximum age (seconds) of a server-issued WebAuthn Passkey session token accepted as
+/// cryptographic step-up proof for a tier downgrade (`#460`).
+pub const PASSKEY_STEP_UP_MAX_AGE_SECS: i64 = 60;
 
 /// Bridge allowing `sentinel-gate-core` HTTP handlers to read and mutate the live in-memory
 /// Autopilot policy mode owned by `ap-proxy` (`#296`).
@@ -63,6 +74,73 @@ pub trait AutopilotControl: Send + Sync {
         signed_at: &str,
         owner_presence_verified: bool,
     ) -> Result<AutopilotStatusResponse, GateError>;
+}
+
+/// Callback invoked under the policy write lock when a tier override change is classified
+/// as a downgrade (`new_tier < old_tier`), returning `Ok(true)` if cryptographic step-up succeeded.
+pub type DowngradeAuthorizer<'a> =
+    &'a mut (dyn FnMut(TierOverrideLevel, TierOverrideLevel) -> Result<bool, GateError> + 'a);
+
+/// Callback building the structured audit record once `old_tier`, `direction`, `biometric_verified`,
+/// and `next_generation` are known inside the policy write lock.
+pub type TierOverrideAuditBuilder<'a> = &'a (dyn Fn(
+    TierOverrideLevel,
+    TierOverrideLevel,
+    TierOverrideDirection,
+    bool,
+    u64,
+) -> TierOverrideAuditInput
+         + 'a);
+
+/// Atomic outcome returned by [`TierOverrideControl::apply_override_atomic`].
+#[derive(Clone, Debug)]
+pub struct AppliedTierOverride {
+    pub old_tier: TierOverrideLevel,
+    pub direction: TierOverrideDirection,
+    pub biometric_verified: bool,
+    pub response: TierOverridesResponse,
+    pub audit: TierOverrideAuditInput,
+}
+
+/// Bridge allowing `sentinel-gate-core` HTTP handlers to read, atomically classify/authorize/audit/persist,
+/// and hot-apply Layer 2 tier overrides owned by `ap-proxy` (`#460`).
+pub trait TierOverrideControl: Send + Sync {
+    /// Returns current effective overrides, seeded defaults, known categories, and generation.
+    fn status(&self) -> Result<TierOverridesResponse, GateError>;
+
+    /// Executes direction classification, downgrade step-up authorization, durable-before-effect
+    /// audit write, atomic sidecar persistence, and live snapshot swap under the policy write lock.
+    fn apply_override_atomic(
+        &self,
+        category: &str,
+        target_tier: TierOverrideLevel,
+        reset_to_default: bool,
+        authorize_downgrade: DowngradeAuthorizer<'_>,
+        build_audit: TierOverrideAuditBuilder<'_>,
+    ) -> Result<AppliedTierOverride, GateError>;
+
+    /// Writes a structured tier-override audit record (rejection, replay, or broadcast) to `audit.jsonl`.
+    /// Must fail closed (return `Err`) if the audit sink write fails.
+    fn record_override_audit(&self, rec: &TierOverrideAuditInput) -> Result<(), GateError>;
+}
+
+/// Async broadcaster sending zero-secret APNs + FCM push notifications to ALL active registered
+/// owner devices on EVERY applied tier-override change (`#460` AC2).
+pub trait TierOverrideBroadcaster: Send + Sync {
+    fn broadcast_tier_override(
+        &self,
+        notification: TierOverridePushNotification,
+        now: OffsetDateTime,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BroadcastResult> + Send + '_>>;
+}
+
+/// Outcome returned by [`GateStore::update_tier_override`] before async push broadcast.
+#[derive(Clone, Debug)]
+pub struct TierOverrideUpdateResult {
+    pub response: TierOverridesResponse,
+    pub audit: TierOverrideAuditInput,
+    pub push_notification: Option<TierOverridePushNotification>,
+    pub replayed: bool,
 }
 
 /// Maximum number of audit log entries retained in memory (FIFO eviction when exceeded).
@@ -658,6 +736,12 @@ pub struct GateConfig {
     /// When `true`, disables the temporary v1 tailnet-only migration fallback for feed/WS
     /// even before a device registers a Passkey credential.
     pub require_passkey_session: bool,
+    /// Explicit allowlist of authorized owner tailnet identities (`#460` AC4).
+    ///
+    /// Non-owner callers (including any `tag:*` direct-bind agent caller) are rejected with
+    /// `403 owner_authorization_required` on pairing, passkey registration, and tier-override
+    /// mutation. `PUT /api/v1/tier-overrides` ALWAYS fails closed when this list is empty.
+    pub owner_identities: Vec<String>,
 }
 
 impl GateConfig {
@@ -673,7 +757,21 @@ impl GateConfig {
             protocol_version: "2".to_string(),
             production_mode: true,
             require_passkey_session: false,
+            owner_identities: Vec::new(),
         }
+    }
+
+    pub fn with_owner_identities<I, S>(mut self, owners: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.owner_identities = owners
+            .into_iter()
+            .map(|o| normalize_sync_identity(&o.into()))
+            .filter(|o| !o.is_empty() && !o.starts_with("tag:"))
+            .collect();
+        self
     }
 
     pub fn with_expected_origin(mut self, origin: impl Into<String>) -> Self {
@@ -739,6 +837,7 @@ struct PendingPasskeyChallenge {
     purpose: PasskeyChallengePurpose,
     device_id: String,
     tailnet_identity: String,
+    action_binding: Option<TierOverrideActionBinding>,
     expires_at: OffsetDateTime,
 }
 
@@ -763,6 +862,14 @@ struct RecordedAutopilotChange {
     status: AutopilotStatusResponse,
 }
 
+struct RecordedTierOverrideChange {
+    request: UpdateTierOverrideRequest,
+    response: TierOverridesResponse,
+    /// Pending `tier_override_broadcast` audit receipt retained when initial durable persistence
+    /// failed after the mutation and push already completed; retried on idempotent replay.
+    pending_broadcast_audit: Option<TierOverrideAuditInput>,
+}
+
 struct StoreInner {
     rng: SystemRandom,
     next_cursor: u64,
@@ -781,6 +888,11 @@ struct StoreInner {
     autopilot_control: Option<Arc<dyn AutopilotControl>>,
     autopilot_changes: HashMap<String, RecordedAutopilotChange>,
     autopilot_change_order: VecDeque<String>,
+    tier_override_control: Option<Arc<dyn TierOverrideControl>>,
+    tier_override_broadcaster: Option<Arc<dyn TierOverrideBroadcaster>>,
+    owner_identities: Vec<String>,
+    tier_override_changes: HashMap<String, RecordedTierOverrideChange>,
+    tier_override_change_order: VecDeque<String>,
     /// Active WebSocket connection count keyed by `device_id`.
     active_ws: HashMap<String, usize>,
     /// Revocation signal sender keyed by `device_id`.
@@ -807,6 +919,7 @@ pub struct GateStore {
     /// Serializes `set_autopilot_mode` across replay-cache check, controller mutation, and
     /// cache insertion so concurrent identical/conflicting `change_id`s are handled atomically.
     autopilot_mutation_lock: Arc<std::sync::Mutex<()>>,
+    tier_override_mutation_lock: Arc<std::sync::Mutex<()>>,
     tx: broadcast::Sender<GateEvent>,
     sync_log: SyncLog<GateEvent>,
     config: GateConfig,
@@ -995,6 +1108,11 @@ impl GateStore {
             autopilot_control: None,
             autopilot_changes: HashMap::new(),
             autopilot_change_order: VecDeque::new(),
+            tier_override_control: None,
+            tier_override_broadcaster: None,
+            owner_identities: config.owner_identities.clone(),
+            tier_override_changes: HashMap::new(),
+            tier_override_change_order: VecDeque::new(),
             active_ws: HashMap::new(),
             revoke_tx,
             passkey_credentials,
@@ -1010,6 +1128,7 @@ impl GateStore {
         Self {
             inner: Arc::new(RwLock::new(inner)),
             autopilot_mutation_lock: Arc::new(std::sync::Mutex::new(())),
+            tier_override_mutation_lock: Arc::new(std::sync::Mutex::new(())),
             tx,
             sync_log,
             config,
@@ -1219,6 +1338,7 @@ impl GateStore {
 
         let mut buf = [0u8; 32];
         let mut guard = self.inner.write().expect("store lock poisoned");
+        Self::require_owner_for_enrollment(&guard, &norm_id)?;
         guard
             .rng
             .fill(&mut buf)
@@ -1278,6 +1398,10 @@ impl GateStore {
             return Err(GateError::untrusted_peer(
                 "tailnet identity is empty or contains invalid characters",
             ));
+        }
+        {
+            let guard = self.inner.read().expect("store lock poisoned");
+            Self::require_owner_for_enrollment(&guard, &norm_id)?;
         }
         if req.simulated && self.config.production_mode {
             self.record_audit(
@@ -2066,6 +2190,23 @@ impl GateStore {
     pub fn get_device(&self, device_id: &str) -> Option<DeviceProfile> {
         let guard = self.inner.read().expect("store lock poisoned");
         guard.devices.get(device_id).cloned()
+    }
+
+    /// Returns all active (non-revoked) registered devices (`#460`).
+    ///
+    /// Single-owner assumption (documented per B11-F3): Sentinel Gate enforces an explicit
+    /// owner allowlist (`owner_identities`) on enrollment; all active devices belong to the
+    /// owner plane and receive tier-override broadcasts.
+    pub fn active_devices_all(&self) -> Vec<DeviceProfile> {
+        let guard = self.inner.read().expect("store lock poisoned");
+        let mut devices: Vec<DeviceProfile> = guard
+            .devices
+            .values()
+            .filter(|d| !d.revoked)
+            .cloned()
+            .collect();
+        devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        devices
     }
 
     /// Returns the recorded [`DecisionOutcome`] for a previously submitted `decision_id`.
@@ -2979,6 +3120,613 @@ impl GateStore {
         guard.autopilot_control = Some(control);
     }
 
+    /// Attaches the live Tier Override policy controller (`#460`).
+    pub fn set_tier_override_control(&self, control: Arc<dyn TierOverrideControl>) {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        guard.tier_override_control = Some(control);
+    }
+
+    /// Returns the attached Tier Override policy controller, if configured.
+    pub fn tier_override_control(&self) -> Option<Arc<dyn TierOverrideControl>> {
+        let guard = self.inner.read().expect("store lock poisoned");
+        guard.tier_override_control.clone()
+    }
+
+    /// Sets the explicit owner tailnet identity allowlist (`#460` AC4).
+    /// Any `tag:*` identity is stripped so tagged agent callers can never become owners.
+    pub fn set_owner_identities(&self, owners: Vec<String>) {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        guard.owner_identities = owners
+            .into_iter()
+            .map(|o| normalize_sync_identity(&o))
+            .filter(|o| !o.is_empty() && !o.starts_with("tag:"))
+            .collect();
+    }
+
+    fn require_owner_for_enrollment(guard: &StoreInner, norm_id: &str) -> Result<(), GateError> {
+        if norm_id.starts_with("tag:") {
+            return Err(GateError::owner_authorization_required(
+                "tagged caller nodes are not authorized on the owner enrollment plane",
+            ));
+        }
+        if guard.owner_identities.is_empty() || !guard.owner_identities.iter().any(|o| o == norm_id)
+        {
+            return Err(GateError::owner_authorization_required(
+                "explicit owner authorization is required on the owner enrollment plane",
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_strict_owner(guard: &StoreInner, norm_id: &str) -> Result<(), GateError> {
+        if norm_id.starts_with("tag:") {
+            return Err(GateError::owner_authorization_required(
+                "tagged caller nodes are not authorized to mutate tier overrides",
+            ));
+        }
+        if guard.owner_identities.is_empty() || !guard.owner_identities.iter().any(|o| o == norm_id)
+        {
+            return Err(GateError::owner_authorization_required(
+                "explicit owner authorization is required to mutate tier overrides",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Attaches the async APNs + FCM broadcaster invoked on EVERY applied tier-override change (`#460` AC2).
+    pub fn set_tier_override_broadcaster(&self, broadcaster: Arc<dyn TierOverrideBroadcaster>) {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        guard.tier_override_broadcaster = Some(broadcaster);
+    }
+
+    /// Returns the attached tier-override broadcaster, if configured.
+    pub fn tier_override_broadcaster(&self) -> Option<Arc<dyn TierOverrideBroadcaster>> {
+        let guard = self.inner.read().expect("store lock poisoned");
+        guard.tier_override_broadcaster.clone()
+    }
+
+    /// Updates the cached `BroadcastResult` and optional pending broadcast-audit receipt for an
+    /// already-applied `change_id` (`#460` AC2).
+    pub fn record_tier_override_broadcast_outcome(
+        &self,
+        change_id: &str,
+        broadcast: BroadcastResult,
+        pending_audit: Option<TierOverrideAuditInput>,
+    ) {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        if let Some(entry) = guard.tier_override_changes.get_mut(change_id) {
+            entry.response.broadcast = broadcast;
+            entry.pending_broadcast_audit = pending_audit;
+        }
+    }
+
+    /// Returns current effective overrides, seeded defaults, and canonical categories (`GET /api/v1/tier-overrides`).
+    pub fn get_tier_overrides(&self) -> Result<TierOverridesResponse, GateError> {
+        let ctrl = {
+            let guard = self.inner.read().expect("store lock poisoned");
+            guard.tier_override_control.clone()
+        };
+        let Some(ctrl) = ctrl else {
+            return Err(GateError::service_unavailable(
+                "tier override control is not configured on this server",
+            ));
+        };
+        ctrl.status()
+    }
+
+    /// Verifies and applies a signed tier-override update (`PUT /api/v1/tier-overrides`, `#460`).
+    pub fn update_tier_override(
+        &self,
+        req: &UpdateTierOverrideRequest,
+        peer: &crate::auth::PeerIdentity,
+        now: OffsetDateTime,
+    ) -> Result<TierOverrideUpdateResult, GateError> {
+        let norm_id = normalize_sync_identity(&peer.tailnet_identity);
+        if !peer.is_verified_user() {
+            self.record_audit(
+                now,
+                "tier_override_update",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                Some(&req.change_id),
+                "rejected",
+                Some("owner_authorization_required"),
+            );
+            return Err(GateError::owner_authorization_required(
+                "verified tailnet user principal is required to mutate tier overrides",
+            ));
+        }
+
+        if !CANONICAL_TIER_CATEGORIES.contains(&req.category.as_str()) {
+            self.record_audit(
+                now,
+                "tier_override_update",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                Some(&req.change_id),
+                "rejected",
+                Some("unknown_category"),
+            );
+            return Err(GateError::invalid_request(format!(
+                "unknown tier override category '{}'",
+                req.category
+            )));
+        }
+
+        let (target_str, target_tier) = match (req.reset_to_default, req.tier) {
+            (true, None) => {
+                let seeded = TierOverrideLevel::seeded_default_for(&req.category)
+                    .ok_or_else(|| GateError::invalid_request("unknown category"))?;
+                ("default", seeded)
+            }
+            (false, Some(t)) => (t.as_str(), t),
+            (true, Some(_)) => {
+                return Err(GateError::invalid_request(
+                    "tier must be omitted when reset_to_default is true",
+                ));
+            }
+            (false, None) => {
+                return Err(GateError::invalid_request(
+                    "tier is required when reset_to_default is false",
+                ));
+            }
+        };
+
+        if req.rp_id != self.config.rp_id {
+            self.record_audit(
+                now,
+                "tier_override_update",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                Some(&req.change_id),
+                "rejected",
+                Some("rp_id_mismatch"),
+            );
+            return Err(GateError::rp_id_mismatch(format!(
+                "expected rp_id '{}', got '{}'",
+                self.config.rp_id, req.rp_id
+            )));
+        }
+
+        let preimage = canonical_tier_override_preimage(
+            &req.rp_id,
+            &req.device_id,
+            &req.key_id,
+            &req.change_id,
+            &req.category,
+            target_str,
+            &req.signed_at,
+        )?;
+
+        let _mutation_guard = self
+            .tier_override_mutation_lock
+            .lock()
+            .expect("tier override mutation lock poisoned");
+
+        let (ctrl, device) = {
+            let mut guard = self.inner.write().expect("store lock poisoned");
+
+            // AC4: Owner-plane authorization MUST pass before device lookup/mutation.
+            if let Err(err) = Self::require_strict_owner(&guard, &norm_id) {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "tier_override_update",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    Some(&req.change_id),
+                    "rejected",
+                    Some(err.code),
+                );
+                return Err(err);
+            }
+
+            let Some(device) = guard.devices.get(&req.device_id).cloned() else {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "tier_override_update",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    Some(&req.change_id),
+                    "rejected",
+                    Some("unenrolled_device"),
+                );
+                return Err(GateError::unenrolled_device(format!(
+                    "device '{}' is not enrolled",
+                    req.device_id
+                )));
+            };
+
+            if device.tailnet_identity != norm_id {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "tier_override_update",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    Some(&req.change_id),
+                    "rejected",
+                    Some("device_identity_mismatch"),
+                );
+                return Err(GateError::device_identity_mismatch(
+                    "authenticated peer does not own the signing device",
+                ));
+            }
+
+            if device.revoked {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "tier_override_update",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    Some(&req.change_id),
+                    "rejected",
+                    Some("device_revoked"),
+                );
+                return Err(GateError::device_revoked("signing device has been revoked"));
+            }
+
+            if device.key_id != req.key_id {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "tier_override_update",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    Some(&req.change_id),
+                    "rejected",
+                    Some("key_id_mismatch"),
+                );
+                return Err(GateError::key_id_mismatch(
+                    "key_id does not match enrolled device key",
+                ));
+            }
+
+            if let Err(err) = verify_decision_signature(
+                &device.public_key_x963_b64,
+                preimage.as_bytes(),
+                &req.signature_der_b64,
+            ) {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "tier_override_update",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    Some(&req.change_id),
+                    "rejected",
+                    Some(err.code),
+                );
+                return Err(err);
+            }
+
+            let Some(ctrl) = guard.tier_override_control.clone() else {
+                return Err(GateError::service_unavailable(
+                    "tier override control is not configured on this server",
+                ));
+            };
+
+            // B2-F4: Check idempotent replay cache BEFORE signed_at freshness check so a delayed
+            // network retry of an already-applied change_id returns the idempotent result and
+            // emits a replay audit record (AC3).
+            if let Some(existing) = guard.tier_override_changes.get(&req.change_id) {
+                if existing.request == *req {
+                    let mut resp = existing.response.clone();
+                    let pending_broadcast = existing.pending_broadcast_audit.clone();
+                    let cur_tier = resp
+                        .effective
+                        .get(&req.category)
+                        .copied()
+                        .unwrap_or(target_tier);
+                    drop(guard);
+
+                    // AC2: If the initial broadcast audit receipt failed to persist, retry it on
+                    // replay so the receipt is never silently lost.
+                    if let Some(pending) = pending_broadcast {
+                        if ctrl.record_override_audit(&pending).is_ok() {
+                            resp.broadcast.audit_failed = false;
+                            let mut w = self.inner.write().expect("store lock poisoned");
+                            if let Some(entry) = w.tier_override_changes.get_mut(&req.change_id) {
+                                entry.pending_broadcast_audit = None;
+                                entry.response.broadcast.audit_failed = false;
+                            }
+                        }
+                    }
+
+                    let replay_audit = TierOverrideAuditInput {
+                        event: "tier_override_replayed".to_string(),
+                        tailnet_identity: norm_id,
+                        device_id: req.device_id.clone(),
+                        change_id: req.change_id.clone(),
+                        category: req.category.clone(),
+                        old_tier: cur_tier,
+                        new_tier: cur_tier,
+                        direction: TierOverrideDirection::Noop,
+                        biometric_verified: false,
+                        broadcast: resp.broadcast.clone(),
+                        policy_generation: resp.policy_generation,
+                        outcome: "replayed".to_string(),
+                        reason: None,
+                        timestamp: format_rfc3339(now),
+                    };
+                    ctrl.record_override_audit(&replay_audit)?;
+                    return Ok(TierOverrideUpdateResult {
+                        response: resp,
+                        audit: replay_audit,
+                        push_notification: None,
+                        replayed: true,
+                    });
+                }
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "tier_override_update",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    Some(&req.change_id),
+                    "rejected",
+                    Some("replay_conflict"),
+                );
+                return Err(GateError::replay_conflict(
+                    "change_id already used with different tier override payload",
+                ));
+            }
+
+            (ctrl, device)
+        };
+
+        validate_signed_at(&req.signed_at, now)?;
+
+        let expected_binding = TierOverrideActionBinding {
+            change_id: req.change_id.clone(),
+            category: req.category.clone(),
+            target: target_str.to_string(),
+        };
+        let ts = format_rfc3339(now);
+
+        let mut authorize_downgrade = |old_tier: TierOverrideLevel, new_tier: TierOverrideLevel| {
+            let verify_res = if let Some(ref assertion) = req.passkey_assertion {
+                self.verify_inline_passkey_assertion(
+                    assertion,
+                    &req.device_id,
+                    &norm_id,
+                    &expected_binding,
+                    now,
+                )
+            } else {
+                Err(GateError::biometric_step_up_required(
+                    "tier downgrade requires a single-use, action-bound WebAuthn passkey assertion",
+                ))
+            };
+            if let Err(err) = verify_res {
+                self.record_audit(
+                    now,
+                    "tier_override_update",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    Some(&req.change_id),
+                    "rejected",
+                    Some(err.code),
+                );
+                let rejected_audit = TierOverrideAuditInput {
+                    event: "tier_override_rejected".to_string(),
+                    tailnet_identity: norm_id.clone(),
+                    device_id: req.device_id.clone(),
+                    change_id: req.change_id.clone(),
+                    category: req.category.clone(),
+                    old_tier,
+                    new_tier,
+                    direction: TierOverrideDirection::Downgrade,
+                    biometric_verified: false,
+                    broadcast: BroadcastResult::default(),
+                    policy_generation: 0,
+                    outcome: "rejected".to_string(),
+                    reason: Some(err.code.to_string()),
+                    timestamp: ts.clone(),
+                };
+                // AC3: Never silently swallow rejection audit failures — fail closed!
+                ctrl.record_override_audit(&rejected_audit)?;
+                return Err(err);
+            }
+            Ok(true)
+        };
+
+        let build_audit =
+            |old_tier: TierOverrideLevel,
+             new_tier: TierOverrideLevel,
+             direction: TierOverrideDirection,
+             biometric_verified: bool,
+             policy_generation: u64| TierOverrideAuditInput {
+                event: "tier_override_changed".to_string(),
+                tailnet_identity: norm_id.clone(),
+                device_id: req.device_id.clone(),
+                change_id: req.change_id.clone(),
+                category: req.category.clone(),
+                old_tier,
+                new_tier,
+                direction,
+                biometric_verified,
+                broadcast: BroadcastResult::default(),
+                policy_generation,
+                outcome: "applied".to_string(),
+                reason: None,
+                timestamp: ts.clone(),
+            };
+
+        let applied = ctrl.apply_override_atomic(
+            &req.category,
+            target_tier,
+            req.reset_to_default,
+            &mut authorize_downgrade,
+            &build_audit,
+        )?;
+
+        {
+            let mut guard = self.inner.write().expect("store lock poisoned");
+            while guard.tier_override_changes.len() >= MAX_TIER_OVERRIDE_CHANGES {
+                if let Some(oldest) = guard.tier_override_change_order.pop_front() {
+                    guard.tier_override_changes.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            guard
+                .tier_override_change_order
+                .push_back(req.change_id.clone());
+            guard.tier_override_changes.insert(
+                req.change_id.clone(),
+                RecordedTierOverrideChange {
+                    request: req.clone(),
+                    response: applied.response.clone(),
+                    pending_broadcast_audit: None,
+                },
+            );
+            Self::push_audit(
+                &mut guard,
+                now,
+                "tier_override_update",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                Some(&req.change_id),
+                "applied",
+                Some(applied.direction.as_str()),
+            );
+        }
+
+        // AC2: Broadcast push notification on EVERY applied override change (upgrades AND downgrades).
+        let push_notification = if applied.direction != TierOverrideDirection::Noop {
+            Some(TierOverridePushNotification {
+                change_id: req.change_id.clone(),
+                category: req.category.clone(),
+                old_tier: applied.old_tier,
+                new_tier: target_tier,
+                direction: applied.direction,
+                acting_device_id: device.device_id.clone(),
+                acting_device_label: device.device_id.clone(),
+            })
+        } else {
+            None
+        };
+
+        Ok(TierOverrideUpdateResult {
+            response: applied.response,
+            audit: applied.audit,
+            push_notification,
+            replayed: false,
+        })
+    }
+
+    fn verify_inline_passkey_assertion(
+        &self,
+        assertion: &TierOverridePasskeyAssertion,
+        device_id: &str,
+        norm_id: &str,
+        expected_binding: &TierOverrideActionBinding,
+        now: OffsetDateTime,
+    ) -> Result<(), GateError> {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+
+        let Some(pending) = guard.passkey_challenges.remove(&assertion.challenge) else {
+            return Err(GateError::biometric_step_up_required(
+                "passkey step-up challenge missing or already used",
+            ));
+        };
+        guard
+            .passkey_challenge_order
+            .retain(|k| k != &assertion.challenge);
+        if pending.purpose != PasskeyChallengePurpose::Auth
+            || pending.device_id != device_id
+            || pending.tailnet_identity != norm_id
+            || now > pending.expires_at
+        {
+            return Err(GateError::biometric_step_up_required(
+                "passkey step-up challenge expired or mismatched",
+            ));
+        }
+
+        if pending.action_binding.as_ref() != Some(expected_binding) {
+            return Err(GateError::biometric_step_up_required(
+                "passkey step-up challenge is not bound to this tier override action",
+            ));
+        }
+
+        let Some(cred_snapshot) = guard
+            .passkey_credentials
+            .get(&assertion.credential_id)
+            .cloned()
+        else {
+            return Err(GateError::biometric_step_up_required(
+                "unknown passkey credential for step-up",
+            ));
+        };
+        if cred_snapshot.device_id != device_id || cred_snapshot.tailnet_identity != norm_id {
+            return Err(GateError::biometric_step_up_required(
+                "passkey credential not bound to this device/peer",
+            ));
+        }
+
+        let client_data_raw = verify_client_data(
+            &assertion.client_data_json_b64,
+            "webauthn.get",
+            &assertion.challenge,
+            &self.config.expected_origin,
+        )?;
+        let auth_data_raw = decode_b64_flexible(&assertion.authenticator_data_b64)?;
+        let auth_data = parse_authenticator_data(&auth_data_raw)?;
+        verify_rp_id_hash(&auth_data.rp_id_hash, &self.config.rp_id)?;
+        if !auth_data.user_present() || !auth_data.user_verified() {
+            return Err(GateError::biometric_step_up_required(
+                "WebAuthn step-up assertion requires both UP and UV flags",
+            ));
+        }
+        verify_assertion_signature(
+            &cred_snapshot.public_key_x963_b64,
+            &auth_data_raw,
+            &client_data_raw,
+            &assertion.signature_b64,
+        )?;
+        if auth_data.sign_count < cred_snapshot.sign_count
+            || (cred_snapshot.sign_count > 0 && auth_data.sign_count <= cred_snapshot.sign_count)
+        {
+            return Err(GateError::counter_regression(
+                "passkey sign counter regression detected",
+            ));
+        }
+        let sign_count_changed = guard
+            .passkey_credentials
+            .get(&assertion.credential_id)
+            .is_some_and(|c| c.sign_count != auth_data.sign_count);
+        if sign_count_changed && self.persistence_path.is_some() {
+            let mut snapshot =
+                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            if let Some(cred) = snapshot
+                .passkey_credentials
+                .get_mut(&assertion.credential_id)
+            {
+                cred.sign_count = auth_data.sign_count;
+            }
+            self.persist_snapshot(&snapshot)?;
+        }
+        if let Some(cred) = guard.passkey_credentials.get_mut(&assertion.credential_id) {
+            cred.sign_count = auth_data.sign_count;
+        }
+        Ok(())
+    }
+
     /// Returns the live Autopilot mode and active grant scope (`GET /api/v1/autopilot`).
     pub fn get_autopilot_status(&self) -> Result<AutopilotStatusResponse, GateError> {
         let ctrl = {
@@ -3255,6 +4003,7 @@ impl GateStore {
     ) -> Result<PasskeyRegisterOptionsResponse, GateError> {
         let norm_id = normalize_sync_identity(tailnet_identity);
         let mut guard = self.inner.write().expect("store lock poisoned");
+        Self::require_owner_for_enrollment(&guard, &norm_id)?;
         Self::require_owned_active_device(&guard, device_id, &norm_id)?;
 
         let mut buf = [0u8; 32];
@@ -3287,6 +4036,7 @@ impl GateStore {
                 purpose: PasskeyChallengePurpose::Register,
                 device_id: device_id.to_string(),
                 tailnet_identity: norm_id.clone(),
+                action_binding: None,
                 expires_at,
             },
             now,
@@ -3323,6 +4073,7 @@ impl GateStore {
     ) -> Result<PasskeyCredentialRecord, GateError> {
         let norm_id = normalize_sync_identity(tailnet_identity);
         let mut guard = self.inner.write().expect("store lock poisoned");
+        Self::require_owner_for_enrollment(&guard, &norm_id)?;
 
         if let Err(err) = Self::require_owned_active_device(&guard, &req.device_id, &norm_id) {
             Self::push_audit(
@@ -3580,6 +4331,18 @@ impl GateStore {
         tailnet_identity: &str,
         now: OffsetDateTime,
     ) -> Result<PasskeyAuthOptionsResponse, GateError> {
+        self.issue_passkey_auth_options_with_binding(device_id, tailnet_identity, None, now)
+    }
+
+    /// Issues a single-use 300s WebAuthn assertion challenge optionally bound to a specific
+    /// tier-override action (`change_id`, `category`, `target`) (`#460` AC1).
+    pub fn issue_passkey_auth_options_with_binding(
+        &self,
+        device_id: &str,
+        tailnet_identity: &str,
+        action_binding: Option<TierOverrideActionBinding>,
+        now: OffsetDateTime,
+    ) -> Result<PasskeyAuthOptionsResponse, GateError> {
         let norm_id = normalize_sync_identity(tailnet_identity);
         let mut guard = self.inner.write().expect("store lock poisoned");
         Self::require_owned_active_device(&guard, device_id, &norm_id)?;
@@ -3636,6 +4399,7 @@ impl GateStore {
                 purpose: PasskeyChallengePurpose::Auth,
                 device_id: device_id.to_string(),
                 tailnet_identity: norm_id.clone(),
+                action_binding,
                 expires_at,
             },
             now,
@@ -3708,6 +4472,7 @@ impl GateStore {
             .passkey_challenge_order
             .retain(|k| k != &req.challenge);
         if pending.purpose != PasskeyChallengePurpose::Auth
+            || pending.action_binding.is_some()
             || pending.device_id != req.device_id
             || pending.tailnet_identity != norm_id
             || now > pending.expires_at
@@ -4208,6 +4973,18 @@ impl GateStore {
     }
 
     /// Returns public Passkey credential metadata for a given `credential_id` (no secrets).
+    /// Inserts a passkey credential directly for integration tests in downstream crates (`#460`).
+    #[doc(hidden)]
+    pub fn insert_passkey_credential_for_test(&self, cred: PasskeyCredentialRecord) {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        if let Some(dev) = guard.devices.get_mut(&cred.device_id) {
+            dev.passkey_credential_id = Some(cred.credential_id.clone());
+        }
+        guard
+            .passkey_credentials
+            .insert(cred.credential_id.clone(), cred);
+    }
+
     pub fn get_passkey_credential(&self, credential_id: &str) -> Option<PasskeyCredentialRecord> {
         let guard = self.inner.read().expect("store lock poisoned");
         guard.passkey_credentials.get(credential_id).cloned()
