@@ -670,12 +670,17 @@ pub fn scan_payload_patterns(
     if let Some(bytes) = body {
         if !bytes.is_empty() {
             let raw_text = String::from_utf8_lossy(bytes);
-            scan_text_patterns(&raw_text, &mut push_cat);
+            scan_url_component(&raw_text, false, &mut push_cat);
             if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(bytes) {
                 let mut decoded = Vec::new();
                 collect_json_strings(&json_val, &mut decoded);
                 for s in &decoded {
-                    scan_text_patterns(s, &mut push_cat);
+                    scan_url_component(s, false, &mut push_cat);
+                }
+            } else if raw_text.contains(r#"\u"#) {
+                let unescaped = crate::secret_patterns::decode_ascii_unicode_escapes(&raw_text);
+                if unescaped != raw_text {
+                    scan_url_component(&unescaped, false, &mut push_cat);
                 }
             }
         }
@@ -772,6 +777,7 @@ fn scan_text_patterns(text: &str, push_cat: &mut impl FnMut(&'static str, RiskLe
     if contains_api_secret_token(text) {
         push_cat("credential_api_token", RiskLevel::Red);
     }
+    crate::secret_patterns::scan_secret_patterns(text, push_cat);
     if contains_tailnet_ip(text) {
         push_cat("infra_tailnet_ip", RiskLevel::Orange);
     }

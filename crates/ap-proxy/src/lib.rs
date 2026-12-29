@@ -33,6 +33,7 @@ mod policy_store;
 #[cfg(feature = "stage1-probe")]
 mod probe;
 pub mod raw_head;
+mod secret_patterns;
 pub mod session_http;
 pub mod vend;
 
