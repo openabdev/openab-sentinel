@@ -260,6 +260,44 @@ final class SentinelBridgeTests: XCTestCase {
         XCTAssertEqual(event.scan.hits["internal_path"], 1)
         XCTAssertFalse(event.scan.escalated)
         XCTAssertEqual(event.risk, .orange)
+        XCTAssertNil(event.tierSource)
+    }
+
+    func testGateEventDecodesTierSourceAndScanHitsAndForwardsToSpa516() throws {
+        let json = """
+        {
+          "id": "evt_516_pattern",
+          "caller": "agent",
+          "target": "openabdev/openab-sentinel",
+          "action": "留言",
+          "title": "Issue #516",
+          "reason": "status update",
+          "payload_ref": "sha256:abc",
+          "scan": {
+            "hits": {
+              "infra_tailnet_ip": 1,
+              "infra_tailnet_host": 1
+            },
+            "escalated": true
+          },
+          "risk": "orange",
+          "tier_source": "pattern: infra_tailnet_ip, infra_tailnet_host",
+          "expiry": "2026-12-29T05:00:00Z"
+        }
+        """.data(using: .utf8)!
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let event = try decoder.decode(GateEvent.self, from: json)
+        XCTAssertEqual(event.scan.hits["infra_tailnet_ip"], 1)
+        XCTAssertEqual(event.scan.hits["infra_tailnet_host"], 1)
+        XCTAssertTrue(event.scan.escalated)
+        XCTAssertEqual(event.tierSource, "pattern: infra_tailnet_ip, infra_tailnet_host")
+
+        let js = try XCTUnwrap(SentinelBridge.setEventsJavaScript(events: [event]))
+        XCTAssertTrue(js.contains("tier_source"))
+        XCTAssertTrue(js.contains("pattern: infra_tailnet_ip, infra_tailnet_host"))
+        XCTAssertTrue(js.contains("infra_tailnet_ip"))
     }
 
     // MARK: - Face ID Policy (#130)

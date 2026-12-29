@@ -156,6 +156,7 @@ fn make_event(id: &str, now: OffsetDateTime) -> PublishEventInput {
         payload: None,
         action_en: None,
         autopilot_deadline_at: None,
+        tier_source: None,
     }
 }
 

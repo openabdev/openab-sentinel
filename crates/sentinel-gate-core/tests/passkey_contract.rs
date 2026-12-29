@@ -357,6 +357,7 @@ async fn passkey_register_auth_and_feed_session_lifecycle() {
                 payload: None,
                 action_en: None,
                 autopilot_deadline_at: None,
+                tier_source: None,
             },
             OffsetDateTime::now_utc(),
         )
@@ -666,6 +667,7 @@ async fn passkey_session_cannot_cross_device_or_sign_decision() {
                 payload: None,
                 action_en: None,
                 autopilot_deadline_at: None,
+                tier_source: None,
             },
             now,
         )

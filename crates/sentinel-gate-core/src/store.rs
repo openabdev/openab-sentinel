@@ -2397,6 +2397,7 @@ impl GateStore {
             github_login: input.github_login,
             payload: input.payload,
             autopilot_deadline_at: input.autopilot_deadline_at,
+            tier_source: input.tier_source,
         };
 
         let owner_identity = Self::resolve_publish_identity(&guard, explicit_identity);
@@ -5534,6 +5535,7 @@ mod tests {
             github_login: None,
             payload: None,
             autopilot_deadline_at: None,
+            tier_source: None,
         }
     }
 

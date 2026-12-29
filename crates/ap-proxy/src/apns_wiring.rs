@@ -2109,6 +2109,54 @@ impl ApnsDaemonState {
         hold_ttl: Duration,
         now: OffsetDateTime,
     ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
+        self.publish_hold_event_with_tier_details(
+            event_id,
+            hold_id,
+            caller,
+            target,
+            action,
+            action_en,
+            title,
+            payload_ref,
+            reason,
+            risk,
+            ScanSummary::default(),
+            None,
+            visibility,
+            raw_action,
+            github_login,
+            payload,
+            autopilot_deadline_at,
+            hold_ttl,
+            now,
+        )
+    }
+
+    /// Same as [`Self::publish_hold_event_with_risk_payload_and_deadline`], additionally attaching
+    /// the deterministic [`ScanSummary`] and canonical `tier_source` label from [`crate::autopilot::TierDecision`] (`#516`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_hold_event_with_tier_details(
+        &self,
+        event_id: String,
+        hold_id: String,
+        caller: String,
+        target: String,
+        action: String,
+        action_en: Option<String>,
+        title: String,
+        payload_ref: String,
+        reason: String,
+        risk: RiskLevel,
+        scan: ScanSummary,
+        tier_source: Option<String>,
+        visibility: Option<String>,
+        raw_action: Option<String>,
+        github_login: Option<String>,
+        payload: Option<sentinel_gate_core::DecodedPayload>,
+        autopilot_deadline_at: Option<String>,
+        hold_ttl: Duration,
+        now: OffsetDateTime,
+    ) -> Result<(PublishedEvent, Option<ApnsDispatchHandle>), GateError> {
         let ttl = time::Duration::try_from(hold_ttl).unwrap_or(time::Duration::MAX);
         let input = PublishEventInput {
             id: event_id.clone(),
@@ -2119,10 +2167,7 @@ impl ApnsDaemonState {
             payload_ref,
             reason,
             risk,
-            scan: ScanSummary {
-                hits: Default::default(),
-                escalated: false,
-            },
+            scan,
             expiry: format_rfc3339(now + ttl),
             visibility,
             raw_action,
@@ -2130,6 +2175,7 @@ impl ApnsDaemonState {
             payload,
             action_en,
             autopilot_deadline_at,
+            tier_source,
         };
         // Register before publishing so a decision arriving immediately after
         // `publish_event_atomic` commits cannot hit `UnknownEvent` (issue #171).
@@ -2644,6 +2690,7 @@ mod tests {
             payload: None,
             action_en: None,
             autopilot_deadline_at: None,
+            tier_source: None,
         }
     }
 
@@ -3948,6 +3995,7 @@ decision = "hold"
             github_login: None,
             payload: None,
             autopilot_deadline_at: None,
+            tier_source: None,
         };
         let res = state
             .apply_gate_event(&unknown_event, &table, &policy, now)
@@ -4024,6 +4072,7 @@ decision = "hold"
             github_login: None,
             payload: None,
             autopilot_deadline_at: None,
+            tier_source: None,
         };
         let mal_res = state
             .apply_gate_event(&malformed_event, &table, &policy, now)
@@ -6458,6 +6507,7 @@ paths = ["/api/"]
             github_login: None,
             payload: None,
             autopilot_deadline_at: None,
+            tier_source: None,
         };
         let mal_outcome = state
             .apply_gate_event_with_sink(&malformed_evt, &table, &policy, now, |_| {})

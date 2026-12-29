@@ -131,6 +131,7 @@ fn sample_event(id: &str, expiry: OffsetDateTime) -> PublishEventInput {
         payload: None,
         action_en: None,
         autopilot_deadline_at: None,
+        tier_source: None,
     }
 }
 
@@ -1517,6 +1518,7 @@ fn max_legal_snapshot_compacts_under_server_wire_cap_preserving_decision_critica
                 truncated: false,
             }),
             autopilot_deadline_at: None,
+            tier_source: Some("pattern: infra_tailnet_ip".to_string()),
         })
         .collect();
 
@@ -1571,6 +1573,11 @@ fn max_legal_snapshot_compacts_under_server_wire_cap_preserving_decision_critica
         assert_eq!(got.raw_action, orig.raw_action);
         assert_eq!(got.github_login, orig.github_login);
         assert_eq!(got.autopilot_deadline_at, orig.autopilot_deadline_at);
+        assert_eq!(got.tier_source, orig.tier_source);
+        assert_eq!(
+            got.tier_source.as_deref(),
+            Some("pattern: infra_tailnet_ip")
+        );
 
         // 3. Compacted cards MUST carry explicit truncation indicator.
         let payload = got
@@ -1631,6 +1638,7 @@ fn normal_sized_snapshot_is_not_truncated_by_wire_cap() {
             truncated: false,
         }),
         autopilot_deadline_at: None,
+        tier_source: None,
     };
 
     let snapshot = SyncSnapshot {
@@ -1702,6 +1710,7 @@ fn post_stage3_oversized_critical_fields_snapshot_fails_closed() {
                 truncated: false,
             }),
             autopilot_deadline_at: None,
+            tier_source: Some("pattern: infra_tailnet_ip".to_string()),
         })
         .collect();
 
@@ -1770,6 +1779,7 @@ fn stage1_compaction_only_marks_actually_compacted_cards_as_truncated() {
             truncated: false,
         }),
         autopilot_deadline_at: None,
+        tier_source: None,
     };
 
     // Card 0: no fields at all (must NOT be marked truncated).
@@ -1878,6 +1888,7 @@ fn bounded_snapshot_exact_limit_boundary_and_oversized_event_fail_closed() {
             truncated: false,
         }),
         autopilot_deadline_at: None,
+        tier_source: None,
     };
 
     let snapshot = SyncSnapshot {

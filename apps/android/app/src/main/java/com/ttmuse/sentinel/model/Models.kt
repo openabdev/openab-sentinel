@@ -23,8 +23,8 @@ fun parseRfc3339EpochMs(raw: String): Long? {
 }
 
 enum class RiskLevel(val wireValue: String, val displayLabel: String) {
-    NONE("none", "No hits"),
-    ORANGE("orange", "Infra hit"),
+    NONE("none", "Low risk"),
+    ORANGE("orange", "Medium risk"),
     RED("red", "Locked (Red)");
 
     companion object {
@@ -219,7 +219,8 @@ data class GateEvent(
     val githubLogin: String? = null,
     val payload: DecodedPayload? = null,
     val source: EventSource = EventSource.LIVE,
-    val autopilotDeadlineAt: String? = null
+    val autopilotDeadlineAt: String? = null,
+    val tierSource: String? = null
 ) {
     val isLocalSimulated: Boolean
         get() = source == EventSource.LOCAL_SIMULATED
@@ -286,6 +287,7 @@ data class GateEvent(
             if (!githubLogin.isNullOrBlank()) put("github_login", githubLogin)
             if (payload != null) put("payload", payload.toSpaPreviewJson())
             if (!autopilotDeadlineAt.isNullOrBlank()) put("autopilot_deadline_at", autopilotDeadlineAt)
+            if (!tierSource.isNullOrBlank()) put("tier_source", tierSource)
         }
 
     companion object {
@@ -306,7 +308,8 @@ data class GateEvent(
             rawAction = if (obj.isNull("raw_action")) null else obj.optString("raw_action").takeIf { it.isNotBlank() },
             githubLogin = if (obj.isNull("github_login")) null else obj.optString("github_login").takeIf { it.isNotBlank() },
             payload = if (obj.isNull("payload")) null else DecodedPayload.fromJson(obj.optJSONObject("payload")),
-            autopilotDeadlineAt = if (obj.isNull("autopilot_deadline_at")) null else obj.optString("autopilot_deadline_at").takeIf { it.isNotBlank() }
+            autopilotDeadlineAt = if (obj.isNull("autopilot_deadline_at")) null else obj.optString("autopilot_deadline_at").takeIf { it.isNotBlank() },
+            tierSource = if (obj.isNull("tier_source")) null else obj.optString("tier_source").trim().takeIf { it.isNotBlank() }
         )
 
         fun listToSpaJson(events: List<GateEvent>): JSONArray {

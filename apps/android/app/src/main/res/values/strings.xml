@@ -71,8 +71,8 @@
     <string name="settings_keystore_info">Key ID: %1$s\nSource: %2$s\nHardware backed: %3$s\nSecurity level: %4$s</string>
 
     <!-- Risk levels -->
-    <string name="risk_none">No hits</string>
-    <string name="risk_orange">Infra hit</string>
+    <string name="risk_none">Low risk</string>
+    <string name="risk_orange">Medium risk</string>
     <string name="risk_red">Locked (Red)</string>
 
     <!-- Themes -->
@@ -110,6 +110,7 @@
     <string name="detail_reason_missing">No reason provided</string>
     <string name="detail_reason_label">Reason (agent self-reported)\n\"%1$s\"</string>
     <string name="detail_section_scan">Scan Results (category × count)</string>
+    <string name="detail_tier_source_label">Tier source</string>
     <string name="detail_scan_none">No hits</string>
     <string name="detail_scan_hits">Scan Hits</string>
     <string name="detail_scan_escalated"> (Escalated)</string>

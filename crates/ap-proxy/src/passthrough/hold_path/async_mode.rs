@@ -115,7 +115,16 @@ pub(super) async fn run(r: Request<'_>) -> Response<Body> {
         &req,
     );
     let token = app.polls.insert(&held.id, app.clock.now());
-    announce(&app, &ctx, route, &held, &req, hold, autopilot_deadline_at);
+    announce(
+        &app,
+        &ctx,
+        route,
+        &held,
+        &req,
+        hold,
+        autopilot_deadline_at,
+        &tier_decision,
+    );
     let started = Arc::new(Started::new());
     // If the task is cut (shutdown past the wait), a forward that already passed
     // `forward_started` is `send_unknown`, never `dropped`; before it, `dropped`.

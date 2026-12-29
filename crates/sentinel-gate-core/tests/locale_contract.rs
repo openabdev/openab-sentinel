@@ -97,6 +97,7 @@ fn sample_localized_event(id: &str, now: OffsetDateTime) -> PublishEventInput {
         github_login: Some("octocat".to_string()),
         payload: None,
         autopilot_deadline_at: None,
+        tier_source: None,
     }
 }
 
