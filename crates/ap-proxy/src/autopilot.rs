@@ -363,6 +363,11 @@ pub fn classify_operation_categories(
                                 push_unique("comment");
                                 matched = true;
                             }
+                            // Owner-approved GraphQL <-> REST Green alignment (#413, #533):
+                            // `createIssue` / `updateIssue` -> `issue_create` (Layer 1 Green),
+                            // `createPullRequest` / `updatePullRequest` -> `pr_create` (Layer 1 Green).
+                            // High-impact mutations (`closeIssue`, `closePullRequest`, `deleteIssue`,
+                            // `mergePullRequest`, etc.) remain Orange/Red and win in batched queries.
                             if matches!(f.as_str(), "createIssue" | "updateIssue") {
                                 push_unique("issue_create");
                                 matched = true;
@@ -2661,12 +2666,16 @@ pending_window_secs = 10
 
     #[test]
     fn classify_autopilot_risk_graphql_mutation_aware() {
-        // Layer 1 Green GraphQL mutations (no override).
+        // Layer 1 Green GraphQL mutations (no override), including the 4 REST-aligned
+        // issue/PR create & update mutations (#413, #533).
         for query in [
             r#"mutation { addComment(input:{subjectId:"x",body:"hi"}) { clientMutationId } }"#,
             r#"mutation { updateIssueComment(input:{id:"x",body:"hi"}) { clientMutationId } }"#,
             r#"mutation { addReaction(input:{subjectId:"x",content:THUMBS_UP}) { clientMutationId } }"#,
             r#"mutation { createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } }"#,
+            r#"mutation { updateIssue(input:{id:"i",title:"t2"}) { clientMutationId } }"#,
+            r#"mutation { createPullRequest(input:{repositoryId:"r",baseRefName:"main",headRefName:"feat",title:"t"}) { clientMutationId } }"#,
+            r#"mutation { updatePullRequest(input:{pullRequestId:"p",title:"t2"}) { clientMutationId } }"#,
             r#"mutation { addPullRequestReview(input:{pullRequestId:"p"}) { clientMutationId } }"#,
         ] {
             let body = serde_json::to_vec(&serde_json::json!({"query": query})).unwrap();
@@ -2674,6 +2683,64 @@ pending_window_secs = 10
                 classify_autopilot_risk("POST", "/graphql", Some(&body)),
                 RiskLevel::None,
                 "expected Green for {query}"
+            );
+        }
+
+        // Batched / aliased combinations of the 4 Green mutations remain Green.
+        for query in [
+            r#"mutation { a: createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } b: updateIssue(input:{id:"i",title:"t2"}) { clientMutationId } }"#,
+            r#"mutation { a: createPullRequest(input:{repositoryId:"r",baseRefName:"main",headRefName:"f",title:"t"}) { clientMutationId } b: updatePullRequest(input:{pullRequestId:"p",title:"t2"}) { clientMutationId } }"#,
+        ] {
+            let body = serde_json::to_vec(&serde_json::json!({"query": query})).unwrap();
+            assert_eq!(
+                classify_autopilot_risk("POST", "/graphql", Some(&body)),
+                RiskLevel::None,
+                "expected Green for batched/aliased Green mutations: {query}"
+            );
+        }
+
+        // Multi-mutation / aliased escalation: combining any of the 4 Green mutations with an
+        // Orange (`mergePullRequest`) or Red (`closePullRequest`, `closeIssue`, `deleteIssue`,
+        // `deleteRepository`) mutation must preserve highest-risk-tier precedence (#533).
+        for (query, expected) in [
+            (
+                r#"mutation { a: createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } b: mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#,
+                RiskLevel::Orange,
+            ),
+            (
+                r#"mutation { a: updatePullRequest(input:{pullRequestId:"p",title:"t"}) { clientMutationId } b: mergePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#,
+                RiskLevel::Orange,
+            ),
+            (
+                r#"mutation { a: createPullRequest(input:{repositoryId:"r",baseRefName:"main",headRefName:"f",title:"t"}) { clientMutationId } b: closePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#,
+                RiskLevel::Red,
+            ),
+            (
+                r#"mutation { a: updateIssue(input:{id:"i",title:"t"}) { clientMutationId } b: closeIssue(input:{issueId:"i"}) { clientMutationId } }"#,
+                RiskLevel::Red,
+            ),
+            (
+                r#"mutation { a: createIssue(input:{repositoryId:"r",title:"t"}) { clientMutationId } b: deleteIssue(input:{issueId:"i"}) { clientMutationId } }"#,
+                RiskLevel::Red,
+            ),
+            (
+                r#"mutation { closePullRequest(input:{pullRequestId:"p"}) { clientMutationId } }"#,
+                RiskLevel::Red,
+            ),
+            (
+                r#"mutation { closeIssue(input:{issueId:"i"}) { clientMutationId } }"#,
+                RiskLevel::Red,
+            ),
+            (
+                r#"mutation { deleteIssue(input:{issueId:"i"}) { clientMutationId } }"#,
+                RiskLevel::Red,
+            ),
+        ] {
+            let body = serde_json::to_vec(&serde_json::json!({"query": query})).unwrap();
+            assert_eq!(
+                classify_autopilot_risk("POST", "/graphql", Some(&body)),
+                expected,
+                "expected {expected:?} for {query}"
             );
         }
 
