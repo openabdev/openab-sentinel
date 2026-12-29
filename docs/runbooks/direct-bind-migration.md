@@ -20,7 +20,7 @@ Before enabling `[direct_bind]`:
    - Legacy loopback requests always match `[passthrough].public_authority` (e.g., `<public-host>` for `:443`).
    - Direct-bind requests match `[direct_bind].public_authority` when set (falling back to `[passthrough].public_authority` when omitted).
    - In the standard `mode = "dual"` layout (legacy `:443` + direct `:8444`), setting `direct_bind.public_authority = "<public-host>:8444"` is **effectively mandatory** — omitting it fails closed with `400 host_rejected` for normal `:8444` clients that send `Host: <public-host>:8444`.
-7. **Pending-hold drain rule:** Restarting `auth-proxy` clears the in-memory `HoldTable` (callers receive `503 shutdown` and pending holds are lost). Before any config restart, verify there are zero active pending holds (`GET /pending` or Telegram notifications).
+7. **Pending-hold drain rule:** Restarting `auth-proxy` clears the in-memory `HoldTable` (callers receive `503 shutdown` and pending holds are lost). Before any config restart, verify there are zero active pending holds (`GET /api/v1/events?status=pending` or in the OAB Sentinel mobile app).
 
 ## 2. Dual-Listener Transition
 
@@ -64,19 +64,15 @@ Once all caller hosts are cut over and verified:
 4. Change `mode = "direct_only"` in `[direct_bind]` (matching [`deploy/muse/pilot-policy.example.toml`](../../deploy/muse/pilot-policy.example.toml)).
 5. Restart `auth-proxy`. In `direct_only` mode, the loopback listener serves `/healthz` **only** and holds no reference to `PtApp`, policy, classifier, credentials, or the hold table.
 
-## 3. Telegram Notification URL Continuity
+## 3. Mobile App & Approval Continuity (`v0.2.0`)
 
-Approval links already sent to Telegram **must remain decidable** after cutover so no pending hold is stranded.
+In OAB Sentinel `v0.2.0`, approvals are handled exclusively via the **OAB Sentinel mobile app (iOS / Android)** over Sentinel Gate (APNs/FCM wake-up pushes + tailnet WebSocket/REST + signed `POST /api/v1/decisions`). **Telegram is not used for approvals.**
 
-How URLs are constructed (`crates/ap-proxy/src/passthrough/hold_path.rs`):
-- With `buttons = false`: `{approval_url_base}/pending/{id}`
-- With `buttons = true`: `{view_base_url}/view/{token}`
-
-Continuity rules during cutover:
-1. **Keep the same MagicDNS hostname, TLS scheme, and port** in `[approval].public_base_url`, `[notify].approval_url_base`, and (when `buttons = true`) `[notify].view_base_url`. Do not change these URLs during a passthrough cutover.
-2. **During `mode = "dual"`**, both the legacy and direct-bind passthrough listeners share the exact same `HoldTable` and approval listener, so a hold created via the legacy front remains decidable via its existing Telegram link after the caller host cuts over to direct-bind (with no `auth-proxy` restart).
-3. **Do not remove or re-point the approval/view `tailscale serve` mapping** while any hold created before the change is still `Pending` (maximum hold window: `hold_secs` / `async_hold_secs`, up to 600 s).
-4. **Rehearsal check (acceptance criterion):** On a test deployment running `mode = "dual"`, create a hold via the legacy front, cut over the caller connector to the direct-bind listener (without restarting `auth-proxy`), and verify the pre-cutover Telegram link (or button) still loads and decides that exact hold.
+Continuity rules during a passthrough cutover:
+1. **Keep the Sentinel Gate mobile endpoint (`rp_id`, TLS scheme, and port) unchanged** during a passthrough data-plane cutover so enrolled iOS/Android devices do not lose connectivity or require re-pairing.
+2. **During `mode = "dual"`**, both the legacy and direct-bind passthrough listeners share the exact same `HoldTable` and Sentinel Gate instance, so a hold created via the legacy front remains decidable in the mobile app after the caller host cuts over to direct-bind (with no `auth-proxy` restart).
+3. **Do not modify or interrupt the Sentinel Gate listener** while any hold created before the change is still `Pending` (maximum hold window: `hold_secs` / `async_hold_secs`, up to 600 s).
+4. **Rehearsal check (acceptance criterion):** On a test deployment running `mode = "dual"`, create a hold via the legacy front, cut over the caller connector to the direct-bind listener (without restarting `auth-proxy`), and verify the pre-cutover pending card in the Sentinel mobile app still loads and decides that exact hold.
 
 ## 4. Rollback
 

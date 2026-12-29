@@ -1,5 +1,8 @@
 # Muse passthrough, stage 1 runbook
 
+> [!WARNING]
+> **Deprecated (candidate for archival/removal in `v0.2.0`):** This runbook covers the initial Stage 1 measurement/allow-deny-only Muse pilot (`--features stage1-probe`, legacy `tailscale serve` front). In OAB Sentinel `v0.2.0`, use direct-bind tailnet TLS and Sentinel Gate mobile approvals — see [`docs/gated-passthrough-for-muse.md`](../gated-passthrough-for-muse.md) and [`docs/runbooks/direct-bind-migration.md`](direct-bind-migration.md).
+
 Design: `docs/design/muse-gated-passthrough.md` (sections 3, 6, 7). Stage 1 is measurement plus
 allow/deny passthrough for one consumer (Muse) and one upstream (Discord), on a single instance. No
 approval machinery exists yet: a write that would later be held is denied with 423 `no_grant`.

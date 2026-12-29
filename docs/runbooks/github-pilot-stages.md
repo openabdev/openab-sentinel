@@ -5,18 +5,19 @@
 > - Issuing and configuring the `apk_` caller key (`caller_key_sha256`) and Custom Connector credentials
 > - Never modify the built-in connector endpoint; always create a **separate Custom Connector** pointing to Sentinel (caller key only, per `#66`).
 
-> **Transport Note (APNs Not Yet Shipped):**
-> - Real-device E2E testing currently runs in **WebSocket mode** (`wss://<gate-host>/api/v1/events/stream?since=<cursor>`). Do not advertise or assume background APNs push wakeups until APNs lands.
+> **Transport Note (`v0.2.0` Live):**
+> - Both **iOS (APNs)** and **Android (FCM)** background push wakeups and foreground WebSocket sync (backed by the single-writer SQLite sync protocol in `sentinel-gate-core`) are **live in `v0.2.0`**. Before deploying changes affecting push or mobile sync, run the 4-scenario real-device checklist in [`docs/runbooks/pre-deploy-device-checklist.md`](pre-deploy-device-checklist.md).
+> - In `v0.2.0`, GitHub workflows also support **GitHub App short-lived single-repo token vending** (`POST /api/v1/vend/git`) and **Autopilot 3-tier classification** (`green` / `orange` / `red` with `[tier_overrides]` and owner-plane override API).
 
 > **Decision Auth Note:**
-> - `POST /api/v1/decisions` currently authenticates via trusted-peer identity plus the ASN.1 DER ECDSA-P256-SHA256 signature on `SignedDecisionRequest`. It does **not** read an `Authorization: Bearer` header (bearer session tokens are currently for feed/WebSocket endpoints only).
+> - `POST /api/v1/decisions` authenticates via trusted-peer identity plus the ASN.1 DER ECDSA-P256-SHA256 signature on `SignedDecisionRequest` (and Passkey/biometric step-up where required by policy, e.g. tier downgrades on `PUT /api/v1/tier-overrides`). Session bearer tokens (`session-bearer-v2`) authenticate feed and WebSocket endpoints.
 
 ## Stage 0 — Pre-Flight (Owner Confirmation Required)
 
 1. Copy `deploy/muse/github-pilot-policy.example.toml` to the gate host (outside git).
 2. **Owner-only:** Replace `<gate-host>`, `<caller-user@example.com>`, and `<64-lowercase-hex-sha256-of-apk-caller-key>`.
 3. Verify `GET /.well-known/sentinel-gate` returns `protocol_version`, `rp_id`, `rp_name`, `server_public_key_b64`, `supported_modes`, `default_theme`, and `auth_extensions`.
-4. Pair a physical iPhone (Secure Enclave P-256 key enrollment via `POST /api/v1/pairing/options` + `POST /api/v1/pairing/complete`).
+4. Pair a physical **iOS** or **Android** device running OAB Sentinel `v0.2.0` (hardware-backed P-256 key enrollment via `POST /api/v1/pairing/options` + `POST /api/v1/pairing/complete`, plus APNs/FCM token registration).
 5. Confirm key-loss fail-closed behavior (removing the Keychain key requires explicit re-pairing).
 
 ## Stage 1 — Read-Only Allow Path Smoke (`dry_run = true`)
@@ -71,12 +72,12 @@ graphql_mutations = ["mergePullRequest"]
 - **Checks (both mandatory):**
   1. **Approve with Face ID:**
      - Trigger a PR merge via the Custom Connector against the scratch repo.
-     - Confirm Sentinel holds the request and pushes the event over WebSocket to the paired iPhone.
-     - Tap **Approve** → physical Face ID prompt → iOS submits `SignedDecisionRequest` (`simulated: false`, `owner_presence_verified: true`) to `POST /api/v1/decisions`.
+     - Confirm Sentinel holds the request and delivers the event to the paired iOS/Android mobile app (WebSocket when foregrounded; APNs/FCM wake-up push when backgrounded/locked/killed).
+     - Tap **Approve** → biometric / Passkey prompt → mobile app submits `SignedDecisionRequest` (`simulated: false`, `owner_presence_verified: true`) to `POST /api/v1/decisions`.
      - Confirm daemon verifies the ASN.1 DER ECDSA-P256-SHA256 signature and releases the merge.
   2. **Reject without Face ID:**
      - Trigger a second PR merge on the scratch repo.
-     - Tap **Deny** → no Face ID prompt → iOS submits `SignedDecisionRequest` (`owner_presence_verified: false`) to `POST /api/v1/decisions`.
+     - Tap **Deny** → no biometric prompt → mobile app submits `SignedDecisionRequest` (`owner_presence_verified: false`) to `POST /api/v1/decisions`.
      - Confirm daemon verifies the signature, rejects the merge, and logs the rejection in the audit trail.
 
 ## Stage 3 — Pilot Expansion to `openab-sentinel` Daily Writes
@@ -88,6 +89,6 @@ graphql_mutations = ["mergePullRequest"]
   - From Stage 3 onward, **all non-merge `GET`, `POST`, `PATCH`, and `DELETE` requests pass unheld** — including destructive `DELETE` operations (e.g., deleting git refs/branches, comments, labels, webhooks, or repositories if the upstream GitHub token permits them).
   - Non-merge `PUT` endpoints are **not** allowed by default (they fail closed with `423 no_grant`) because a broad `PUT /` allow would overlap the non-predicate merge hold. Add explicit, non-overlapping `PUT` `path_patterns` only as needed.
 - **GitHub Token Scope Prerequisites:**
-  - Use a **fine-grained PAT** (or dedicated GitHub App installation token) scoped strictly to the pilot repository (`openabdev/openab-sentinel`).
+  - Prefer `v0.2.0` **GitHub App short-lived single-repo token vending** (`POST /api/v1/vend/git`) or a dedicated GitHub App installation token scoped strictly to the pilot repository (`openabdev/openab-sentinel`); if a PAT is still used during transition, use a fine-grained PAT scoped strictly to the pilot repository.
   - Follow least privilege: grant only the specific read/write permissions required for daily PR/issue workflows, and do **not** grant `admin:org`, `delete_repo`, or wildcard all-repository access.
 - **Rollback:** Owner sets `dry_run = true` (or pauses the Custom Connector) without touching the built-in connector.

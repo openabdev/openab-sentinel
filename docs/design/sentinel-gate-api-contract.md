@@ -2,7 +2,7 @@
 
 - **Issue:** `Fixes #135`, `Refs #126`
 - **Crate:** `crates/sentinel-gate-core` (embedded workspace crate inside `openabdev/openab-sentinel`, zero external git deps)
-- **Status:** Frozen for Phase 2-1 server & iOS client integration (daemon wiring into `ap-proxy` deferred to follow-up)
+- **Status:** Active (`v0.2.0` live in production — wired into `ap-proxy` with SQLite single-writer sync, APNs/FCM push wakeups, Passkey `session-bearer-v2`, Autopilot, and Action Tier Overrides)
 
 ## 1. Frozen PM Contract Decisions
 
@@ -10,7 +10,7 @@
 2. **`scan` schema:** `risk` (`"none"` | `"orange"` | `"red"`) sits at the **top level** of `GateEvent`; `scan` is `{ "hits": { "<category>": <count> }, "escalated": <bool> }`.
 3. **Canonical preimage & crypto format:** domain-separated UTF-8 with trailing `\n`, no `\n`/`\r` inside any field (see §3). Public key is uncompressed ANSI X9.63 P-256 (65 bytes, Base64, validated as an on-curve NIST P-256 point). Signature is **ECDSA-P256-SHA256 ASN.1 DER** (Base64).
 4. **Feed / WS auth v1:** `oab-tailnet-identity` `WhoIsMode::Enforce` **AND** the connecting peer's tailnet identity must match an active enrolled device profile. A short-lived session bearer token is **planned as a versioned extension** for the Passkey follow-up (non-blocking for v1). `POST /api/v1/pairing/complete` enforces a **16 KiB** body limit.
-5. **`sentinel-gate-core` placement:** new workspace crate `crates/sentinel-gate-core` inside `openabdev/openab-sentinel` (zero external git deps). Wiring `build_router` into the live `ap-proxy` binary is deferred to a follow-up PR once durable storage and Passkey assertion verification land.
+5. **`sentinel-gate-core` placement:** workspace crate `crates/sentinel-gate-core` inside `openabdev/openab-sentinel` (zero external git deps), wired into the `ap-proxy` daemon with SQLite-backed single-writer sync (`sync.rs`) and Passkey assertion verification (`webauthn.rs`).
 
 ## 2. Endpoints
 
@@ -25,10 +25,10 @@ Public discovery config for pairing (no enrollment required).
 ```json
 {
   "protocol_version": "2",
-  "rp_id": "sentinel.tailnet.ts.net",
+  "rp_id": "sentinel.example.test",
   "rp_name": "Sentinel Gate",
   "server_public_key_b64": "<optional base64>",
-  "supported_modes": ["apns", "websocket"],
+  "supported_modes": ["apns", "fcm", "websocket"],
   "default_theme": "style-b",
   "auth_extensions": ["session-bearer-v2"]
 }
@@ -42,7 +42,7 @@ Requires trusted tailnet peer. Issues a **single-use**, **300s TTL** CSPRNG pair
 
 ```json
 {
-  "rp_id": "sentinel.tailnet.ts.net",
+  "rp_id": "sentinel.example.test",
   "rp_name": "Sentinel Gate",
   "challenge": "<base64url>",
   "tailnet_identity": "alice@example.com",
@@ -89,11 +89,11 @@ Rules:
 - **No silent key overwrite:** re-enrolling an existing `device_id` or active `tailnet_identity` returns `409 device_already_enrolled`.
 - Response (`201 Created`): enrolled `DeviceProfile`.
 
-### 2.4 `PATCH /api/v1/devices/{device_id}/apns`
+### 2.4 `PATCH /api/v1/devices/{device_id}/apns`, `/fcm`, and `/locale`
 
-Updates the APNs token/environment for an enrolled, non-revoked device owned by the caller's tailnet identity.
+Updates the push token/environment (iOS APNs or Android FCM) or locale preference for an enrolled, non-revoked device owned by the caller's tailnet identity.
 
-Request:
+APNs request (`PATCH /api/v1/devices/{device_id}/apns`):
 
 ```json
 {
@@ -101,6 +101,10 @@ Request:
   "apns_environment": "production"
 }
 ```
+
+FCM request (`PATCH /api/v1/devices/{device_id}/fcm`): updates the Android Firebase Cloud Messaging registration token for push wakeups.
+
+Locale request (`PATCH /api/v1/devices/{device_id}/locale`): updates the device's display locale preference.
 
 Response (`200 OK`): updated `DeviceProfile`.
 
@@ -139,7 +143,7 @@ Request:
 
 ```json
 {
-  "rp_id": "sentinel.tailnet.ts.net",
+  "rp_id": "sentinel.example.test",
   "device_id": "dev_iphone_1",
   "key_id": "key_se_1",
   "decision_id": "dec_01J...",
@@ -175,9 +179,10 @@ Rules:
 - Submitting a new decision for an already-resolved event returns `409 already_resolved`.
 - Expired event (`now > expiry`) returns `410 event_expired` and transitions the event to `"expired"`.
 
-### 2.10 `GET /`
+### 2.10 `GET /` and `GET` / `PUT /api/v1/autopilot`
 
-Serves the minimal embedded placeholder SPA shell (Style B default).
+- `GET /`: Serves the minimal embedded placeholder SPA shell (Style B default).
+- `GET /api/v1/autopilot` and `PUT /api/v1/autopilot`: Reads and updates the runtime Autopilot configuration (subject to owner-plane authorization and policy bounds).
 
 ## 3. Canonical Decision Preimage & Signature Format
 
@@ -265,21 +270,23 @@ Error response body (used by all handlers and extractor rejections):
 | `413` | `payload_too_large` | `POST /api/v1/pairing/complete` body exceeds 16 KiB |
 | `500` | `internal_error` | CSPRNG failure when issuing a pairing challenge |
 
-## 6. State & Retention (Phase 2-1 In-Memory Reality)
+## 6. State, Single-Writer Sync & Retention (`v0.2.0`)
 
-Phase 2-1 implements `GateStore` strictly **in memory**. Callers and operators must assume:
+In `v0.2.0`, `sentinel-gate-core` pairs bounded in-memory caches with a **SQLite-backed single-writer multi-device sync protocol** (`crates/sentinel-gate-core/src/sync.rs`, `#422`) and durable fail-closed audit (`FsBackend`):
 
-- **Restart behavior (data lost on restart):** all enrolled devices, APNs tokens, pending pairing challenges, published events, monotonic cursors (reset to `1`), accepted decision/replay records, active WebSocket presence, and audit records are lost when the process restarts.
-- **Bounded memory caps (FIFO eviction):**
+- **Single-writer SQLite sync (`sync_events`):**
+  - Internal global monotonic `tx_seq` serialized by a single SQLite writer mutex (commit order equals broadcast order).
+  - External per-identity strictly contiguous `identity_seq` (`1, 2, 3, ...`) allocated atomically inside `BEGIN IMMEDIATE` transactions with zero cross-tenant leakage.
+  - Non-terminal (`pending`) events are never evicted from the sync log; terminal events are retained per identity for `max(retention_age_secs, retention_min_events)` and protected above the minimum `last_acked_seq` of active (non-stale) devices.
+- **Bounded in-memory caps (FIFO eviction):**
   - `MAX_EVENTS = 10_000`: when exceeded, the oldest non-`Pending` events are evicted FIFO (`Pending` events are not evicted while any non-`Pending` event exists). `MAX_EVENTS` governs in-memory event retention only.
     - **Post-eviction behavior:** once an event is evicted from memory (including if an alternate retention policy evicts a pending event), `GET /api/v1/events/{event_id}` and `POST /api/v1/decisions` for that `event_id` return `404 event_not_found`.
     - **Cursor truncation vs. `x-sentinel-oldest-retained-seq` scope:** clients polling `GET /api/v1/events?since=<cursor>` with a cursor older than the oldest retained in-memory event receive only remaining newer events; to preserve the frozen v1 JSON array response schema, the body does not carry a `truncated` boolean. The `x-sentinel-oldest-retained-seq` response header (returned alongside `x-sentinel-sync-epoch`, `x-sentinel-sync-seq`, and `x-sentinel-latest-cursor`) tracks the oldest sequence retained in the SQLite `sync_events` sync log and advances **only** on SQLite sync-log retention pruning — it does **not** advance on in-memory `MAX_EVENTS` eviction. Consequently, checking `since + 1 < oldest_retained_seq` detects SQLite sync-log pruning (triggering a full snapshot resync), but does not detect a pure in-memory `MAX_EVENTS` eviction.
   - `MAX_DECISIONS = 10_000`: when exceeded, oldest decision replay records are evicted FIFO.
-    - **Post-eviction replay behavior:** replaying a previously accepted `decision_id` after its replay record has been evicted returns `409 already_resolved` (if the target event is still retained in a resolved state) or `404 event_not_found` (if the target event was also evicted), rather than `200 OK` with `idempotent_replay: true`. (In production, durable storage must back replay protection before pilot enablement.)
-  - `MAX_AUDIT_RECORDS = 10_000`: oldest audit entries are evicted FIFO.
+    - **Post-eviction replay behavior:** replaying a previously accepted `decision_id` after its replay record has been evicted returns `409 already_resolved` (if the target event is still retained in a resolved state) or `404 event_not_found` (if the target event was also evicted), rather than `200 OK` with `idempotent_replay: true`.
+  - `MAX_AUDIT_RECORDS = 10_000`: oldest in-memory audit entries are evicted FIFO (durable audit records persist on disk via `DurableSink` when `[audit] mode = "fail_closed"`).
   - `MAX_PENDING_CHALLENGES = 1_024`: expired challenges are pruned on insert; if still full, oldest challenge is evicted FIFO.
   - `BROADCAST_CAPACITY = 256`: slow WS consumers receive a `resync` frame and close (`1013`) to reconnect with `?since=<last_cursor>`.
-- Durable storage backing is explicitly tracked as a follow-up before mounting `sentinel-gate-core` into the live `ap-proxy` daemon.
 
 ## 7. Audit Logging
 
@@ -289,7 +296,7 @@ Pairing enrollments, challenge rejections, APNs updates, revocations, decision a
 
 - Content plane is tailnet-only; push notifications never carry event content.
 - Unreachable clients, unverified signatures, or expired events always fail closed.
-- Passkey/Face ID short-lived session bearer tokens (`session-bearer-v2`) and WebAuthn owner-presence ceremonies are specified in [§9](#9-extension-session-bearer-v2--passkey-owner-presence-layer-147) (real-device end-to-end Passkey verification against a live `<rp_id>` + AASA host remains pending before pilot delivery).
+- Passkey/Face ID short-lived session bearer tokens (`session-bearer-v2`) and WebAuthn owner-presence ceremonies are specified in [§9](#9-extension-session-bearer-v2--passkey-owner-presence-layer-147). Real-device Android (FCM) and iOS (APNs) release verification is governed by [`docs/runbooks/pre-deploy-device-checklist.md`](../runbooks/pre-deploy-device-checklist.md).
 
 ### 8.1 APNs Listener Allowlist Precedence & Bound-Tag Override Contract (`#290`)
 
@@ -349,7 +356,7 @@ On the APNs tailnet listener (`SENTINEL_APNS_LISTEN`), peer allowlist resolution
 - **Single-owner broadcast assumption (B11-F3):** Because enrollment enforces the single-owner allowlist, `active_devices_all()` targets all active owner devices on every applied override change.
 
 ### 10.1 `GET /api/v1/tier-overrides`
-- Auth: verified human-user peer (, rejects machine/tagged nodes with ) + feed/session access check (`Authorization: Bearer <token>` when passkey registered).
+- Auth: verified human-user peer (`PeerPrincipalKind::User`, rejects machine/tagged nodes with `403 owner_authorization_required`) + feed/session access check (`Authorization: Bearer <token>` when passkey registered).
 - Returns `TierOverridesResponse`: `{ schema_version, policy_generation, categories, effective, seeded_defaults, broadcast }`.
 - `broadcast` is always present with `{ attempted_devices, sent_devices, skipped, failed, unconfigured, audit_failed }`, where all four device counters are deduplicated per `device_id` (`attempted_devices == sent_devices + skipped + failed`, precedence `sent > failed > skipped`).
 
