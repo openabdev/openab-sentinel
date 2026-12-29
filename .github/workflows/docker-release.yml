@@ -185,6 +185,8 @@ jobs:
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # Disable metadata-action's default `latest=auto` so `type=raw,value=latest` is the sole controller of `latest`.
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}},value=${{ steps.resolve.outputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ steps.resolve.outputs.tag }},enable=${{ steps.resolve.outputs.publish_minor }}
