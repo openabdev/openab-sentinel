@@ -1062,17 +1062,38 @@ fn is_multidot_file_extension(ext_lower: &str) -> bool {
     )
 }
 
-/// Returns `true` if `text[..start]` ends with an explicit network URL scheme (`scheme://`),
-/// optionally followed by `userinfo@` (e.g. `https://user@host:443`, `postgres://user:pass@host:5432`).
+fn is_rfc3986_userinfo_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'%'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+        )
+}
+
+/// Returns `true` if `text[..start]` ends with any RFC 3986-valid URI scheme (`scheme://`,
+/// excluding `file://`), optionally followed by RFC 3986 `userinfo@`
+/// (e.g. `https://user=svc@example.io:443`, `git://example.com:9418`, `xyz://203.0.114.9:8443`).
 fn has_network_url_scheme_before(text: &str, start: usize) -> bool {
     let bytes = text.as_bytes();
     let mut scheme_after = start;
     if scheme_after > 0 && bytes[scheme_after - 1] == b'@' {
         let mut u = scheme_after - 1;
-        while u > 0
-            && (bytes[u - 1].is_ascii_alphanumeric()
-                || matches!(bytes[u - 1], b'.' | b'_' | b'%' | b'+' | b'~' | b'-' | b':'))
-        {
+        while u > 0 && is_rfc3986_userinfo_byte(bytes[u - 1]) {
             u -= 1;
         }
         if u < scheme_after - 1 {
@@ -1084,33 +1105,21 @@ fn has_network_url_scheme_before(text: &str, start: usize) -> bool {
     }
     let scheme_end = scheme_after - 3;
     let mut s = scheme_end;
-    while s > 0 && (bytes[s - 1].is_ascii_alphanumeric() || matches!(bytes[s - 1], b'+' | b'-')) {
+    while s > 0
+        && (bytes[s - 1].is_ascii_alphanumeric() || matches!(bytes[s - 1], b'+' | b'-' | b'.'))
+    {
         s -= 1;
     }
-    if s == scheme_end {
+    if s == scheme_end || !bytes[s].is_ascii_alphabetic() {
         return false;
     }
-    let scheme = text[s..scheme_end].to_ascii_lowercase();
-    matches!(
-        scheme.as_str(),
-        "http"
-            | "https"
-            | "ws"
-            | "wss"
-            | "ssh"
-            | "tcp"
-            | "udp"
-            | "grpc"
-            | "postgres"
-            | "postgresql"
-            | "mysql"
-            | "redis"
-            | "mongodb"
-            | "amqp"
-            | "sftp"
-            | "ftp"
-            | "socks5"
-    )
+    let boundary_ok = s == 0
+        || !(bytes[s - 1].is_ascii_alphanumeric()
+            || matches!(bytes[s - 1], b'+' | b'-' | b'.' | b'_'));
+    if !boundary_ok {
+        return false;
+    }
+    !text[s..scheme_end].eq_ignore_ascii_case("file")
 }
 
 fn contains_host_port(text: &str) -> bool {
@@ -4549,6 +4558,26 @@ MIIE..."}"#;
             (
                 "hostname_with_port_fqdn_network",
                 r#"{"body":"peer vpn.acme.network:8443"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "r3_f1_unrecognized_scheme_ipv4_port",
+                r#"{"body":"tunnel xyz://203.0.114.9:8443"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "r3_f1_git_scheme_host_port",
+                r#"{"body":"clone git://example.com:9418/repo"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "r3_f1_ldap_scheme_host_port",
+                r#"{"body":"dir ldap://example.com:389/path"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "r3_f1_rfc3986_userinfo_subdelim_eq",
+                r#"{"body":"auth https://user=svc@example.io:443"}"#,
                 &["infra_host_port"],
             ),
             (
