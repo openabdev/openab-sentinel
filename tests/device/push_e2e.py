@@ -521,14 +521,17 @@ def _extract_extras_block_entries(chunk: str) -> list[tuple[str, str]]:
 
     Tracks cumulative brace depth across each `extras={ ... }` block so valid multi-line nested
     closings such as `}]`, `})`, and `a=1}]` are accepted while failing closed (`ExtrasParseError`)
-    on unbalanced `}` inside values, over-closed blocks, or unclosed `extras={` at chunk end.
+    on unbalanced braces inside typed values, unbalanced `}` inside values, orphan closing `}`
+    outside extras blocks, over-closed blocks, or unclosed `extras={` at chunk end.
     """
     entries: list[tuple[str, str]] = []
     depth = 0
+    seen_extras_block = False
     for line in chunk.splitlines():
         if depth == 0:
             start_match = _EXTRAS_BLOCK_START_RE.search(line)
             if start_match:
+                seen_extras_block = True
                 balance = 0
                 for ch in line[start_match.end() - 1 :]:
                     if ch == "{":
@@ -538,6 +541,8 @@ def _extract_extras_block_entries(chunk: str) -> list[tuple[str, str]]:
                         if balance < 0:
                             raise ExtrasParseError("unbalanced '}' on extras block start line")
                 depth = balance
+            elif seen_extras_block and _CLOSING_BRACE_LINE_RE.match(line.strip()):
+                raise ExtrasParseError("unbalanced '}' outside extras block")
             continue
 
         stripped = line.strip()
@@ -548,30 +553,44 @@ def _extract_extras_block_entries(chunk: str) -> list[tuple[str, str]]:
             depth -= closes
             continue
 
-        line_balance = 0
-        running = depth
-        for idx, ch in enumerate(line):
-            if ch == "{":
-                line_balance += 1
-                running += 1
-            elif ch == "}":
-                line_balance -= 1
-                running -= 1
-                if running < 1:
-                    raise ExtrasParseError("unbalanced '}' inside extras value")
-                if line_balance < 0:
-                    rest = line[idx + 1 :].strip()
-                    if rest and not _TRAILING_CLOSERS_RE.fullmatch(rest):
-                        raise ExtrasParseError("unbalanced '}' inside extras value")
-        depth = running
+        kv = _RAW_KV_LINE_RE.match(line) if stripped else None
+        raw_val = kv.group(2).strip() if kv else ""
+        typed_match = _TYPED_EXTRA_VALUE_RE.match(raw_val) if raw_val else None
 
-        if stripped:
-            kv = _RAW_KV_LINE_RE.match(line)
-            if kv:
-                ekey = kv.group(1)
-                eval_str = _unwrap_extra_value(kv.group(2))
-                if eval_str is not None:
-                    entries.append((ekey, eval_str))
+        if typed_match:
+            inner_balance = 0
+            for ch in typed_match.group("paren"):
+                if ch == "{":
+                    inner_balance += 1
+                elif ch == "}":
+                    inner_balance -= 1
+                    if inner_balance < 0:
+                        raise ExtrasParseError("unbalanced '}' inside typed extras value")
+            if inner_balance != 0:
+                raise ExtrasParseError("unbalanced '{' inside typed extras value")
+        else:
+            line_balance = 0
+            running = depth
+            for idx, ch in enumerate(line):
+                if ch == "{":
+                    line_balance += 1
+                    running += 1
+                elif ch == "}":
+                    line_balance -= 1
+                    running -= 1
+                    if running < 1:
+                        raise ExtrasParseError("unbalanced '}' inside extras value")
+                    if line_balance < 0:
+                        rest = line[idx + 1 :].strip()
+                        if rest and not _TRAILING_CLOSERS_RE.fullmatch(rest):
+                            raise ExtrasParseError("unbalanced '}' inside extras value")
+            depth = running
+
+        if kv:
+            ekey = kv.group(1)
+            eval_str = _unwrap_extra_value(kv.group(2))
+            if eval_str is not None:
+                entries.append((ekey, eval_str))
 
     if depth != 0:
         raise ExtrasParseError(
