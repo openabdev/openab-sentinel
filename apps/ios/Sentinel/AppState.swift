@@ -932,7 +932,7 @@ final class AppState: ObservableObject {
             }
         }
 
-        self.events = Self.sampleEvents()
+        self.events = []
         self.decisionHistory = (try? decisionQueue.load().reversed()) ?? []
 
         if let savedCredId = resolvedPasskeyStore.loadCredentialId(), !savedCredId.isEmpty {
@@ -966,6 +966,13 @@ final class AppState: ObservableObject {
         } else if launchArgs.contains("--uitest-passkey-ready") {
             self.passkeyState = .ready(credentialId: "uitest-cred-01")
             self.identityStatus.ownerPresencePasskeyEnrolled = true
+        }
+        if launchArgs.contains("--uitest-seed-cards") {
+            self.events = Self.uiTestSeedEvents()
+        }
+        if launchArgs.contains("--uitest-reset-swipe-direction") {
+            self.swapSwipeDirection = false
+            userDefaults.set(false, forKey: DefaultsKeys.swapSwipeDirection)
         }
         #endif
 
@@ -1069,6 +1076,12 @@ final class AppState: ObservableObject {
         demoGeneratorTask = nil
     }
 
+    #if DEBUG
+    func dropRealProfileSnapshotForTesting() {
+        realProfileSnapshot = nil
+    }
+    #endif
+
     func exitDemoMode() {
         guard isDemoMode else { return }
         profileGeneration &+= 1
@@ -1111,7 +1124,7 @@ final class AppState: ObservableObject {
             connectionMode = userDefaults.string(forKey: DefaultsKeys.connectionMode).flatMap(ConnectionMode.init(rawValue:)) ?? .default
             swapSwipeDirection = userDefaults.bool(forKey: DefaultsKeys.swapSwipeDirection)
             faceIDPolicy = userDefaults.string(forKey: DefaultsKeys.faceIDPolicy).flatMap(FaceIDPolicy.init(rawValue:)) ?? .default
-            events = Self.sampleEvents()
+            events = []
             decisionHistory = (try? decisionQueue.load().reversed()) ?? []
             pairingState = .unpaired
             identityStatus = IdentityLayerStatus(
@@ -1467,9 +1480,29 @@ final class AppState: ObservableObject {
         userDefaults.removeObject(forKey: DefaultsKeys.repairKeyID)
     }
 
-    static func sampleEvents() -> [GateEvent] {
+    #if DEBUG && targetEnvironment(simulator)
+    /// Explicit UI-test-only card fixture seeded strictly when `--uitest-seed-cards` is passed
+    /// on the iOS Simulator (never compiled into Release or device builds; `#539`).
+    private static func uiTestSeedEvents() -> [GateEvent] {
         [
-            samplePrimaryEvent(),
+            GateEvent(
+                id: "evt_proto_1730",
+                caller: "ttmuse",
+                target: "openab",
+                action: "開 issue",
+                title: "P1 storage 營運改善計劃",
+                reason: "記錄容量盤點與改善方向（此為去識別化範例，不含真實主機/磁碟/IP 細節）。",
+                bodyRef: "stub://events/evt_proto_1730/body",
+                scan: .init(hits: [
+                    "node_name": 2,
+                    "internal_path": 1,
+                    "infra_ip_placeholder": 1
+                ], escalated: false),
+                risk: .orange,
+                expiry: Date().addingTimeInterval(3600),
+                visibility: "public",
+                source: .localSimulated
+            ),
             GateEvent(
                 id: "evt_proto_1731",
                 caller: "agent-runner",
@@ -1482,7 +1515,8 @@ final class AppState: ObservableObject {
                     "credential_pattern": 1
                 ], escalated: true),
                 risk: .red,
-                expiry: Date().addingTimeInterval(1800)
+                expiry: Date().addingTimeInterval(1800),
+                source: .localSimulated
             ),
             GateEvent(
                 id: "evt_proto_1732",
@@ -1494,10 +1528,12 @@ final class AppState: ObservableObject {
                 bodyRef: "stub://events/evt_proto_1732/body",
                 scan: .init(),
                 risk: .none,
-                expiry: Date().addingTimeInterval(5400)
+                expiry: Date().addingTimeInterval(5400),
+                source: .localSimulated
             )
         ]
     }
+    #endif
 
     static func samplePrimaryEvent() -> GateEvent {
         GateEvent(

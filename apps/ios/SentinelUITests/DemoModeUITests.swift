@@ -124,4 +124,28 @@ final class DemoModeUITests: XCTestCase {
         app.buttons["exitDemoModeButton"].firstMatch.tap()
         XCTAssertTrue(tryDemoButton.waitForExistence(timeout: 8))
     }
+
+    func testColdStartNonDemoStartsWithEmptyDeck539() throws {
+        app.launch()
+
+        let unlockButton = app.buttons["使用 Face ID 解鎖（REAL）"]
+        XCTAssertTrue(unlockButton.waitForExistence(timeout: 10), "Login unlock button should be visible")
+        unlockButton.tap()
+
+        let cardsShell = app.buttons["drawerMenuButton"].firstMatch
+        XCTAssertTrue(cardsShell.waitForExistence(timeout: 8), "Main Gate cards screen should appear after unlock")
+        XCTAssertFalse(app.otherElements["demoModeBanner"].firstMatch.exists, "Demo banner must NOT appear in normal mode")
+
+        let webView = app.webViews.firstMatch
+        XCTAssertTrue(webView.waitForExistence(timeout: 10), "Gate cards WKWebView should be visible")
+
+        // Empty deck placeholder must appear; zero sample/demo cards may be pre-seeded (#539).
+        let emptyDeckPredicate = NSPredicate(format: "label CONTAINS '目前沒有待決 Gate 事件'")
+        XCTAssertTrue(
+            webView.staticTexts.matching(emptyDeckPredicate).firstMatch.waitForExistence(timeout: 6),
+            "Cold start in normal non-Demo mode must show empty card deck"
+        )
+        XCTAssertFalse(webView.staticTexts["P1 storage 營運改善計劃"].firstMatch.exists, "Prototype sample card must NOT appear on cold start")
+        XCTAssertFalse(webView.staticTexts["合併 PR #42"].firstMatch.exists, "Demo card must NOT appear on cold start")
+    }
 }

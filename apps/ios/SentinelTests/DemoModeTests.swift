@@ -532,7 +532,7 @@ final class DemoModeRound1IsolationTests: XCTestCase {
         )
 
         state.enterDemoMode()
-        let realEventCountAfterExit = AppState.sampleEvents().count
+        let realEventCountAfterExit = 0
 
         let task = Task {
             await state.signDecision(request: SignDecisionRequest(eventId: "evt_demo_001", decision: .approve))
@@ -594,6 +594,7 @@ final class DemoModeRound1IsolationTests: XCTestCase {
             demoUserDefaults: demoDefaults
         )
         state.endpoint = "https://sentinel.example.test"
+        state.events = [AppState.samplePrimaryEvent()]
 
         let task = Task {
             await state.signDecision(request: SignDecisionRequest(eventId: "evt_proto_1730", decision: .approve))
@@ -973,5 +974,84 @@ final class DemoModeRound1IsolationTests: XCTestCase {
 
         state.exitDemoMode()
         XCTAssertFalse(state.events.contains(where: { $0.id.hasPrefix("evt_demo_") }), "No demo cards may survive exitDemoMode")
+    }
+
+    @MainActor
+    func testFreshAppStateStartsWithEmptyEventsUnpairedAndPaired539() throws {
+        // 1. Fresh unpaired AppState must start with zero events (no evt_proto_* or evt_demo_*).
+        let unpairedSuite = "com.ttmuse.sentinel.tests.539-unpaired-\(UUID().uuidString)"
+        let unpairedDefaults = try XCTUnwrap(UserDefaults(suiteName: unpairedSuite))
+        defer { unpairedDefaults.removePersistentDomain(forName: unpairedSuite) }
+
+        let tempQueue1 = FileManager.default.temporaryDirectory.appendingPathComponent("539-unpaired-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempQueue1) }
+
+        let unpairedState = AppState(
+            keyStore: SoftwareDeviceKeyStore(autoEnrollOnFirstAccess: false),
+            decisionQueue: OfflineDecisionQueue(fileURL: tempQueue1),
+            userDefaults: unpairedDefaults
+        )
+        XCTAssertFalse(unpairedState.isDemoMode)
+        XCTAssertTrue(unpairedState.events.isEmpty, "Fresh unpaired AppState must start with empty events")
+        XCTAssertFalse(unpairedState.events.contains(where: { $0.id.hasPrefix("evt_proto_") || $0.id.hasPrefix("evt_demo_") }))
+
+        // 2. Fresh paired AppState (with persisted pairing record + enrolled key) must also start empty.
+        let pairedSuite = "com.ttmuse.sentinel.tests.539-paired-\(UUID().uuidString)"
+        let pairedDefaults = try XCTUnwrap(UserDefaults(suiteName: pairedSuite))
+        defer { pairedDefaults.removePersistentDomain(forName: pairedSuite) }
+
+        let keyStore = SoftwareDeviceKeyStore(autoEnrollOnFirstAccess: true)
+        let enrolledKey = try keyStore.enrollNewKey()
+        pairedDefaults.set("https://sentinel.example.test", forKey: "sentinel.endpoint")
+        pairedDefaults.set("dev_539_test", forKey: "sentinel.paired_device_id")
+        pairedDefaults.set("sentinel.example.test", forKey: "sentinel.paired_rp_id")
+        pairedDefaults.set(enrolledKey.keyID, forKey: "sentinel.paired_key_id")
+        pairedDefaults.set(Date().timeIntervalSince1970, forKey: "sentinel.paired_at")
+
+        let tempQueue2 = FileManager.default.temporaryDirectory.appendingPathComponent("539-paired-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempQueue2) }
+
+        let pairedState = AppState(
+            keyStore: keyStore,
+            decisionQueue: OfflineDecisionQueue(fileURL: tempQueue2),
+            userDefaults: pairedDefaults
+        )
+        XCTAssertFalse(pairedState.isDemoMode)
+        if case .paired = pairedState.pairingState {
+            // Expected paired state
+        } else {
+            XCTFail("Expected pairedState to be .paired, got \(pairedState.pairingState)")
+        }
+        XCTAssertTrue(pairedState.events.isEmpty, "Fresh paired AppState must start with empty events until live sync delivers real cards")
+        XCTAssertFalse(pairedState.events.contains(where: { $0.id.hasPrefix("evt_proto_") || $0.id.hasPrefix("evt_demo_") }))
+    }
+
+    @MainActor
+    func testExitDemoModeWithNilSnapshotLeavesEventsEmptyAndEnterDemoModePopulatesFixtures539() throws {
+        let suite = "com.ttmuse.sentinel.tests.539-exit-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let tempQueue = FileManager.default.temporaryDirectory.appendingPathComponent("539-exit-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempQueue) }
+
+        let state = AppState(
+            keyStore: SoftwareDeviceKeyStore(autoEnrollOnFirstAccess: false),
+            decisionQueue: OfflineDecisionQueue(fileURL: tempQueue),
+            userDefaults: defaults
+        )
+        XCTAssertTrue(state.events.isEmpty)
+
+        // Entering Demo Mode explicitly populates DemoFixtures.events().
+        state.enterDemoMode()
+        XCTAssertTrue(state.isDemoMode)
+        XCTAssertEqual(state.events.count, DemoFixtures.events().count)
+        XCTAssertTrue(state.events.allSatisfy { $0.id.hasPrefix("evt_demo_") })
+
+        // Exiting Demo Mode via fallback branch (realProfileSnapshot == nil) must leave events empty.
+        state.dropRealProfileSnapshotForTesting()
+        state.exitDemoMode()
+        XCTAssertFalse(state.isDemoMode)
+        XCTAssertTrue(state.events.isEmpty, "exitDemoMode fallback must leave events empty (zero sample/demo cards)")
     }
 }
