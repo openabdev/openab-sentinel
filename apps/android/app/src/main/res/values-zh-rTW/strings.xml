@@ -74,6 +74,11 @@
     <string name="risk_none">低風險</string>
     <string name="risk_orange">中風險</string>
     <string name="risk_red">紅色鎖定</string>
+    <string name="tier_badge_infra_warning">基礎設施警示</string>
+    <string name="tier_badge_merge_rule">合併規則</string>
+    <string name="tier_badge_delete_rule">刪除規則</string>
+    <string name="tier_badge_policy_rule">規則升級</string>
+    <string name="tier_badge_approval_required">需核准</string>
 
     <!-- Themes -->
     <string name="theme_style_a">Style A — 標題領銜</string>
@@ -99,7 +104,6 @@
     <string name="detail_demo_badge">DEMO 事件 — 僅供本機預覽</string>
     <string name="detail_label_caller">呼叫者</string>
     <string name="detail_label_github">GitHub</string>
-    <string name="detail_github_unknown">GitHub 身分未知</string>
     <string name="detail_label_target">目標</string>
     <string name="detail_label_visibility">可見度</string>
     <string name="detail_visibility_private">私人 repo</string>

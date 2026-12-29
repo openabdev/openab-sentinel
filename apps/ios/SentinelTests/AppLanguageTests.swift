@@ -251,4 +251,138 @@ final class AppLanguageTests: XCTestCase {
         XCTAssertTrue(rowsHtmlZh.contains("override: merge"), "renderScanRows must include tier_source value: \(rowsHtmlZh)")
         XCTAssertTrue(rowsHtmlZh.contains("×0"), "renderScanRows must still show zero scan hits: \(rowsHtmlZh)")
     }
+
+    func testCardReadabilityHierarchyTierBadgesAndIdentityFallback537() throws {
+        // 1. Native L10n.tierBadgeLabel: zero-hit merge card NEVER shows 基礎設施警示; actual infra hit DOES.
+        let zeroHitMerge = GateEvent(
+            id: "evt-537-merge",
+            caller: "muse-github-pilot",
+            target: "openabdev/openab-sentinel",
+            action: "合併 PR #535",
+            title: "test(autopilot): pin GraphQL createIssue/updateIssue/createPullRequest/updatePullRequest as Green (#533) (#535)",
+            reason: "CI green",
+            bodyRef: nil,
+            scan: GateEvent.ScanSummary(hits: [:], escalated: false),
+            risk: .orange,
+            expiry: Date(timeIntervalSinceNow: 600),
+            tierSource: "override: merge",
+            githubLogin: nil
+        )
+        XCTAssertEqual(L10n.tierBadgeLabel(for: zeroHitMerge, .zhHant), "合併規則")
+        XCTAssertEqual(L10n.tierBadgeLabel(for: zeroHitMerge, .en), "Merge rule")
+        XCTAssertNotEqual(L10n.tierBadgeLabel(for: zeroHitMerge, .zhHant), "基礎設施警示")
+
+        let zeroHitUnexplained = GateEvent(
+            id: "evt-537-orange-plain",
+            caller: "muse-github-pilot",
+            target: "openabdev/openab-sentinel",
+            action: "合併 PR #535",
+            title: "Some long PR title",
+            reason: "",
+            bodyRef: nil,
+            scan: GateEvent.ScanSummary(hits: [:], escalated: false),
+            risk: .orange,
+            expiry: Date(timeIntervalSinceNow: 600),
+            tierSource: nil,
+            githubLogin: nil
+        )
+        XCTAssertEqual(L10n.tierBadgeLabel(for: zeroHitUnexplained, .zhHant), "需核准")
+        XCTAssertEqual(L10n.tierBadgeLabel(for: zeroHitUnexplained, .en), "Approval required")
+        XCTAssertNotEqual(L10n.tierBadgeLabel(for: zeroHitUnexplained, .zhHant), "基礎設施警示")
+
+        let realInfraHit = GateEvent(
+            id: "evt-537-infra",
+            caller: "agent",
+            target: "openabdev/openab-sentinel",
+            action: "留言",
+            title: "Issue #537",
+            reason: "status update",
+            bodyRef: nil,
+            scan: GateEvent.ScanSummary(hits: ["infra_tailnet_ip": 1], escalated: false),
+            risk: .orange,
+            expiry: Date(timeIntervalSinceNow: 600),
+            tierSource: "pattern: infra_tailnet_ip",
+            githubLogin: "oab-sentinel-gate[bot]"
+        )
+        XCTAssertEqual(L10n.tierBadgeLabel(for: realInfraHit, .zhHant), "基礎設施警示")
+        XCTAssertEqual(L10n.tierBadgeLabel(for: realInfraHit, .en), "Infra warning")
+
+        // 2. GateEvent decodes github_login cleanly and SentinelBridge forwards it to SPA.
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let withLoginJson = """
+        {
+          "id": "evt-537-gh",
+          "caller": "muse-github-pilot",
+          "target": "openabdev/openab-sentinel",
+          "action": "合併 PR #535",
+          "title": "PR title",
+          "reason": "CI green",
+          "risk": "orange",
+          "scan": { "hits": {}, "escalated": false },
+          "tier_source": "override: merge",
+          "github_login": "oab-sentinel-gate[bot]",
+          "expiry": "2099-01-01T00:00:00Z"
+        }
+        """.data(using: .utf8)!
+        let decodedWithLogin = try decoder.decode(GateEvent.self, from: withLoginJson)
+        XCTAssertEqual(decodedWithLogin.githubLogin, "oab-sentinel-gate[bot]")
+        let bridgeJs = try XCTUnwrap(SentinelBridge.setEventsJavaScript(events: [decodedWithLogin]))
+        XCTAssertTrue(bridgeJs.contains("oab-sentinel-gate[bot]"))
+
+        // 3. HTML/CSS hierarchy + JS tierBadgeLabel & renderIdentityHtml via JavaScriptCore.
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "placeholder-card", withExtension: "html"))
+        let html = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertFalse(html.contains("GitHub 身分未知"), "Card HTML must never render GitHub 身分未知")
+        XCTAssertFalse(html.contains("GitHub identity unknown"), "Card HTML must never render GitHub identity unknown")
+        XCTAssertTrue(html.contains("body[data-theme=\"style-b\"] .hero-action"))
+        XCTAssertTrue(html.contains("font-size: 30px;"))
+        XCTAssertTrue(html.contains("body[data-theme=\"style-b\"] .card-title"))
+        XCTAssertTrue(html.contains("font-size: 14px;"))
+        XCTAssertTrue(html.contains("-webkit-line-clamp: 2;"))
+
+        let i18nStart = try XCTUnwrap(html.range(of: "  const I18N = {")).lowerBound
+        let trEnd = try XCTUnwrap(html.range(of: "  function parseRfc3339Ms(")).lowerBound
+        let scanStart = try XCTUnwrap(html.range(of: "  function formatScanCategory(")).lowerBound
+        let scanEnd = try XCTUnwrap(html.range(of: "  const GH_HTTP_METHOD_RE")).lowerBound
+        let script = """
+        let state = { locale: 'zh-Hant' };
+        function escapeHtml(s) {
+          return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        }
+        \(html[i18nStart..<trEnd])
+        \(html[scanStart..<scanEnd])
+        """
+        let ctx = try XCTUnwrap(JSContext())
+        var jsException: String?
+        ctx.exceptionHandler = { _, exc in jsException = exc?.toString() }
+        ctx.evaluateScript(script)
+        XCTAssertNil(jsException, "JS evaluation failed: \(jsException ?? "")")
+
+        let mergeBadgeZh = ctx.evaluateScript("""
+            state.locale = 'zh-Hant';
+            tierBadgeLabel({ risk: 'orange', scan: { hits: {}, escalated: false }, tier_source: 'override: merge' });
+        """)?.toString()
+        XCTAssertEqual(mergeBadgeZh, "合併規則")
+        XCTAssertNotEqual(mergeBadgeZh, "基礎設施警示")
+
+        let infraBadgeZh = ctx.evaluateScript("""
+            state.locale = 'zh-Hant';
+            tierBadgeLabel({ risk: 'orange', scan: { hits: { infra_tailnet_ip: 1 }, escalated: false }, tier_source: 'pattern: infra_tailnet_ip' });
+        """)?.toString()
+        XCTAssertEqual(infraBadgeZh, "基礎設施警示")
+
+        let fallbackIdentityZh = ctx.evaluateScript("""
+            state.locale = 'zh-Hant';
+            renderIdentityHtml({ caller: 'muse-github-pilot', github_login: null });
+        """)?.toString() ?? ""
+        XCTAssertTrue(fallbackIdentityZh.contains("呼叫者：muse-github-pilot"), "Expected caller fallback: \(fallbackIdentityZh)")
+        XCTAssertFalse(fallbackIdentityZh.contains("GitHub 身分未知"))
+
+        let botIdentityZh = ctx.evaluateScript("""
+            state.locale = 'zh-Hant';
+            renderIdentityHtml({ caller: 'muse-github-pilot', github_login: 'oab-sentinel-gate[bot]' });
+        """)?.toString() ?? ""
+        XCTAssertTrue(botIdentityZh.contains("以 GitHub 身分 oab-sentinel-gate[bot] 執行"), "Expected bot login: \(botIdentityZh)")
+    }
 }

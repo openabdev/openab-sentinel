@@ -231,6 +231,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
     let payload: DecodedPayload?
     let autopilotDeadlineAt: Date?
     let tierSource: String?
+    let githubLogin: String?
     let source: EventSource
 
     var isLocalSimulated: Bool {
@@ -259,6 +260,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         payload: DecodedPayload? = nil,
         autopilotDeadlineAt: Date? = nil,
         tierSource: String? = nil,
+        githubLogin: String? = nil,
         source: EventSource = .live
     ) {
         self.id = id
@@ -278,6 +280,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         self.payload = payload
         self.autopilotDeadlineAt = autopilotDeadlineAt
         self.tierSource = tierSource
+        self.githubLogin = githubLogin
         self.source = source
     }
 
@@ -324,6 +327,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
             payload: payload,
             autopilotDeadlineAt: autopilotDeadlineAt,
             tierSource: tierSource,
+            githubLogin: githubLogin,
             source: source
         )
     }
@@ -395,6 +399,13 @@ struct GateEvent: Codable, Equatable, Identifiable {
         } else {
             self.tierSource = nil
         }
+        // Lenient decoding for optional authenticated GitHub login (#537).
+        if let rawGithubLogin = try? container.decodeIfPresent(String.self, forKey: .githubLogin) {
+            let trimmed = rawGithubLogin.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.githubLogin = trimmed.isEmpty ? nil : trimmed
+        } else {
+            self.githubLogin = nil
+        }
         self.source = .live
     }
 
@@ -416,6 +427,20 @@ struct GateEvent: Codable, Equatable, Identifiable {
 
         var sortedHits: [(category: String, count: Int)] {
             hits.sorted { $0.key < $1.key }.map { (category: $0.key, count: $0.value) }
+        }
+
+        /// Returns `true` only when at least one actual infrastructure pattern category matched (`#537`).
+        var hasInfraHit: Bool {
+            hits.contains { category, count in
+                guard count > 0 else { return false }
+                let normalized = category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return normalized == "infra"
+                    || normalized.hasPrefix("infra_")
+                    || normalized == "node_name"
+                    || normalized == "internal_path"
+                    || normalized == "ip"
+                    || normalized == "storage_config"
+            }
         }
     }
 
@@ -454,6 +479,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         case payload
         case autopilotDeadlineAt = "autopilot_deadline_at"
         case tierSource = "tier_source"
+        case githubLogin = "github_login"
     }
 }
 

@@ -74,6 +74,11 @@
     <string name="risk_none">Low risk</string>
     <string name="risk_orange">Medium risk</string>
     <string name="risk_red">Locked (Red)</string>
+    <string name="tier_badge_infra_warning">Infra warning</string>
+    <string name="tier_badge_merge_rule">Merge rule</string>
+    <string name="tier_badge_delete_rule">Delete rule</string>
+    <string name="tier_badge_policy_rule">Policy rule</string>
+    <string name="tier_badge_approval_required">Approval required</string>
 
     <!-- Themes -->
     <string name="theme_style_a">Style A — Title-first</string>
@@ -99,7 +104,6 @@
     <string name="detail_demo_badge">DEMO EVENT — Local only</string>
     <string name="detail_label_caller">Caller</string>
     <string name="detail_label_github">GitHub</string>
-    <string name="detail_github_unknown">GitHub identity unknown</string>
     <string name="detail_label_target">Target</string>
     <string name="detail_label_visibility">Visibility</string>
     <string name="detail_visibility_private">Private repo</string>

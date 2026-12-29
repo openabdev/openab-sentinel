@@ -906,8 +906,12 @@ struct InlineExpandedCardView: View {
                 .font(.caption.weight(.bold))
                 .foregroundStyle(palette.textSecondary)
                 .padding(.bottom, 2)
+            LabeledContent(L10n.t("detail_label_caller", appState.appLanguage), value: event.caller)
+            if let ghLogin = event.githubLogin?.trimmingCharacters(in: .whitespacesAndNewlines), !ghLogin.isEmpty {
+                LabeledContent(L10n.t("detail_label_github", appState.appLanguage), value: ghLogin)
+            }
             LabeledContent(L10n.t("detail_label_id", appState.appLanguage), value: event.id)
-            LabeledContent(L10n.t("detail_label_risk", appState.appLanguage), value: L10n.riskLabel(event.risk, appState.appLanguage))
+            LabeledContent(L10n.t("detail_label_risk", appState.appLanguage), value: L10n.tierBadgeLabel(for: event, appState.appLanguage))
             Text(expiryDisplayText)
                 .font(.caption)
                 .foregroundStyle(isExpired ? palette.textMuted : palette.textSecondary)
@@ -931,6 +935,26 @@ struct InlineExpandedCardView: View {
                         .font(.title.weight(.heavy))
                         .foregroundStyle(isExpired ? palette.textMuted : palette.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("detailActionHeadline")
+
+                    Text(L10n.tierBadgeLabel(for: event, appState.appLanguage))
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(
+                            isExpired
+                                ? palette.textMuted
+                                : SentinelSemanticColors.riskColor(event.risk, isDark: isDark)
+                        )
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule().fill(
+                                (isExpired
+                                    ? palette.textMuted
+                                    : SentinelSemanticColors.riskColor(event.risk, isDark: isDark))
+                                    .opacity(isDark ? 0.18 : 0.12)
+                            )
+                        )
+                        .accessibilityIdentifier("detailRiskBadge")
 
                     HStack(spacing: 6) {
                         Text(event.target)
@@ -942,12 +966,18 @@ struct InlineExpandedCardView: View {
                                 .foregroundStyle(palette.textSecondary)
                         }
                     }
+                    .padding(.top, 2)
 
-                    Text(GitHubTargetLink.attributedString(for: event.title, target: githubTarget, linkColor: linkColor))
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(isExpired ? palette.textMuted : palette.textPrimary)
-                        .padding(.top, 4)
-                        .fixedSize(horizontal: false, vertical: true)
+                    let trimmedTitle = event.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmedTitle.isEmpty {
+                        Text(GitHubTargetLink.attributedString(for: trimmedTitle, target: githubTarget, linkColor: linkColor))
+                            .font(.subheadline)
+                            .foregroundStyle(isExpired ? palette.textMuted : palette.textSecondary)
+                            .lineLimit(2)
+                            .truncationMode(.tail)
+                            .padding(.top, 2)
+                            .accessibilityIdentifier("detailTitleSubordinate")
+                    }
 
                     Text(expiryDisplayText)
                         .font(.caption)
