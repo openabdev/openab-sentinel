@@ -45,6 +45,9 @@ private final class NoopRemoteRegistrar: RemoteNotificationRegistering {
 private final class StubGateClientForHaptics: GateDiscoveryAndDecisionClientProtocol {
     var pendingEvents: [GateEvent] = []
     var fetchError: Error?
+    var autopilotStatusResponse: AutopilotStatusResponse?
+    var autopilotStatusFetchCount: Int = 0
+    var onGetAutopilotStatus: (() async -> Void)?
 
     func discoverGate(endpointRaw: String) async throws -> WellKnownConfig {
         throw PairingError.invalidResponse("unused")
@@ -66,6 +69,20 @@ private final class StubGateClientForHaptics: GateDiscoveryAndDecisionClientProt
         endpointRaw: String
     ) async throws -> DecisionOutcomeResponse {
         throw PairingError.invalidResponse("unused")
+    }
+
+    func getAutopilotStatus(
+        endpointRaw: String,
+        bearerToken: String?
+    ) async throws -> AutopilotStatusResponse {
+        autopilotStatusFetchCount += 1
+        if let onGetAutopilotStatus {
+            await onGetAutopilotStatus()
+        }
+        guard let response = autopilotStatusResponse else {
+            throw PairingError.invalidResponse("no stubbed autopilot status")
+        }
+        return response
     }
 }
 
@@ -530,5 +547,253 @@ final class NewCardHapticsTests: XCTestCase {
         currentLanguage = .zhHant
         _ = await service.registerForRemoteNotifications()
         XCTAssertEqual(auth.registeredLanguages, [.en, .zhHant])
+    }
+
+    @MainActor
+    func testBackgroundWakeupSuppressesGreenNotificationsOnlyWhenAutopilotAndIgnoreGreenActive541() async {
+        let suite = "com.ttmuse.sentinel.tests.541.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let stubClient = StubGateClientForHaptics()
+        let state = AppState(
+            gateClient: stubClient,
+            userDefaults: defaults
+        )
+        let scheduler = SpyWakeupNotificationScheduler()
+        state.wakeupNotificationScheduler = scheduler
+        state.endpoint = "https://sentinel.example.test"
+        state.nowProvider = { self.baseNow }
+        state.handleScenePhaseChanged(.background)
+
+        // Seed initial snapshot so subsequent events are treated as newly arrived
+        let seedEvt = makeEvent(id: "evt_seed_541", cursor: 1, risk: .none)
+        stubClient.pendingEvents = [seedEvt]
+        _ = await state.refreshPendingEvents(scheduleWakeupNotifications: true)
+        XCTAssertTrue(scheduler.scheduled.isEmpty)
+
+        // (a) Background wakeup Green card + autopilotEnabled=true (mode=.green), ignoreGreenNotifications=true -> 0 local notifications
+        state.autopilotStatus = AutopilotStatusResponse(
+            mode: .green,
+            diskMode: .green,
+            overridden: false,
+            pendingWindowSecs: 10,
+            policyGeneration: 1,
+            orangeLocked: true,
+            activeScope: [],
+            ignoreGreenNotifications: true
+        )
+        let greenSuppressed = makeEvent(id: "evt_green_suppressed_541", cursor: 2, risk: .none)
+        stubClient.pendingEvents = [seedEvt, greenSuppressed]
+        _ = await state.refreshPendingEvents(scheduleWakeupNotifications: true)
+        XCTAssertTrue(
+            scheduler.scheduled.isEmpty,
+            "Green card must NOT schedule local wakeup notification when autopilot enabled && ignoreGreenNotifications == true"
+        )
+
+        // (c) Background wakeup Orange + Red cards + switch ON -> local notifications scheduled normally
+        let orangeEvt = makeEvent(id: "evt_orange_541", cursor: 3, risk: .orange)
+        let redEvt = makeEvent(id: "evt_red_541", cursor: 4, risk: .red)
+        stubClient.pendingEvents = [seedEvt, greenSuppressed, orangeEvt, redEvt]
+        _ = await state.refreshPendingEvents(scheduleWakeupNotifications: true)
+        XCTAssertEqual(
+            scheduler.scheduled.map(\.identifier),
+            ["sentinel_event_evt_orange_541", "sentinel_event_evt_red_541"]
+        )
+
+        // (b1) Control group: ignoreGreenNotifications=false -> Green card IS notified
+        state.autopilotStatus = AutopilotStatusResponse(
+            mode: .green,
+            diskMode: .green,
+            overridden: false,
+            pendingWindowSecs: 10,
+            policyGeneration: 1,
+            orangeLocked: true,
+            activeScope: [],
+            ignoreGreenNotifications: false
+        )
+        let greenControl1 = makeEvent(id: "evt_green_ctrl1_541", cursor: 5, risk: .none)
+        stubClient.pendingEvents = [seedEvt, greenSuppressed, orangeEvt, redEvt, greenControl1]
+        _ = await state.refreshPendingEvents(scheduleWakeupNotifications: true)
+        XCTAssertEqual(scheduler.scheduled.last?.identifier, "sentinel_event_evt_green_ctrl1_541")
+
+        // (b2) Control group: autopilotEnabled=false (mode=.off), ignoreGreenNotifications=true -> Green card IS notified (aligned with server)
+        state.autopilotStatus = AutopilotStatusResponse(
+            mode: .off,
+            diskMode: .off,
+            overridden: false,
+            pendingWindowSecs: 10,
+            policyGeneration: 1,
+            orangeLocked: true,
+            activeScope: [],
+            ignoreGreenNotifications: true
+        )
+        let greenControl2 = makeEvent(id: "evt_green_ctrl2_541", cursor: 6, risk: .none)
+        stubClient.pendingEvents = [seedEvt, greenSuppressed, orangeEvt, redEvt, greenControl1, greenControl2]
+        _ = await state.refreshPendingEvents(scheduleWakeupNotifications: true)
+        XCTAssertEqual(scheduler.scheduled.last?.identifier, "sentinel_event_evt_green_ctrl2_541")
+    }
+
+    @MainActor
+    func testBackgroundWakeupRefreshesNilAutopilotStatusAndSuppressesGreen541R2() async {
+        let suite = "com.ttmuse.sentinel.tests.541r2.nil.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let stubClient = StubGateClientForHaptics()
+        stubClient.autopilotStatusResponse = AutopilotStatusResponse(
+            mode: .green,
+            diskMode: .green,
+            overridden: false,
+            pendingWindowSecs: 10,
+            policyGeneration: 1,
+            orangeLocked: true,
+            activeScope: [],
+            ignoreGreenNotifications: true
+        )
+
+        let state = AppState(gateClient: stubClient, userDefaults: defaults)
+        let scheduler = SpyWakeupNotificationScheduler()
+        state.wakeupNotificationScheduler = scheduler
+        state.endpoint = "https://sentinel.example.test"
+        state.setPairingStateForTesting(
+            .paired(
+                PairingRecord(
+                    deviceId: "dev_541r2",
+                    rpId: "sentinel.example.test",
+                    keyId: "key_541r2",
+                    pairedAt: baseNow
+                )
+            )
+        )
+        state.nowProvider = { self.baseNow }
+        state.handleScenePhaseChanged(.background)
+
+        // Seed initial snapshot so subsequent Green card is treated as newly arrived
+        let seedEvt = makeEvent(id: "evt_seed_nil_541r2", cursor: 1, risk: .none)
+        stubClient.pendingEvents = [seedEvt]
+        _ = await state.refreshPendingEvents(scheduleWakeupNotifications: true)
+        XCTAssertNil(state.autopilotStatus)
+        XCTAssertEqual(stubClient.autopilotStatusFetchCount, 0)
+
+        // Silent wakeup with new Green card while cache is nil -> refreshes status -> 0 notifications scheduled
+        let greenEvt = makeEvent(id: "evt_green_nil_541r2", cursor: 2, risk: .none)
+        stubClient.pendingEvents = [seedEvt, greenEvt]
+        _ = await state.refreshPendingEvents(scheduleWakeupNotifications: true)
+
+        XCTAssertEqual(stubClient.autopilotStatusFetchCount, 1)
+        XCTAssertEqual(state.autopilotStatus?.ignoreGreenNotifications, true)
+        XCTAssertTrue(
+            scheduler.scheduled.isEmpty,
+            "Nil autopilotStatus cache must refresh on background Green wakeup and suppress local notification"
+        )
+    }
+
+    @MainActor
+    func testBackgroundWakeupRefreshesStaleAutopilotStatusAndSuppressesGreen541R2() async {
+        let suite = "com.ttmuse.sentinel.tests.541r2.stale.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let stubClient = StubGateClientForHaptics()
+        let state = AppState(gateClient: stubClient, userDefaults: defaults)
+        let scheduler = SpyWakeupNotificationScheduler()
+        state.wakeupNotificationScheduler = scheduler
+        state.endpoint = "https://sentinel.example.test"
+        state.setPairingStateForTesting(
+            .paired(
+                PairingRecord(
+                    deviceId: "dev_541r2",
+                    rpId: "sentinel.example.test",
+                    keyId: "key_541r2",
+                    pairedAt: baseNow
+                )
+            )
+        )
+        state.nowProvider = { self.baseNow }
+        state.handleScenePhaseChanged(.background)
+
+        // Cached stale status has ignoreGreenNotifications = false
+        state.autopilotStatus = AutopilotStatusResponse(
+            mode: .green,
+            diskMode: .green,
+            overridden: false,
+            pendingWindowSecs: 10,
+            policyGeneration: 1,
+            orangeLocked: true,
+            activeScope: [],
+            ignoreGreenNotifications: false
+        )
+        // Server now returns ignoreGreenNotifications = true (flipped on another device)
+        stubClient.autopilotStatusResponse = AutopilotStatusResponse(
+            mode: .green,
+            diskMode: .green,
+            overridden: false,
+            pendingWindowSecs: 10,
+            policyGeneration: 2,
+            orangeLocked: true,
+            activeScope: [],
+            ignoreGreenNotifications: true
+        )
+
+        let seedEvt = makeEvent(id: "evt_seed_stale_541r2", cursor: 1, risk: .none)
+        stubClient.pendingEvents = [seedEvt]
+        _ = await state.refreshPendingEvents(scheduleWakeupNotifications: true)
+
+        let greenEvt = makeEvent(id: "evt_green_stale_541r2", cursor: 2, risk: .none)
+        stubClient.pendingEvents = [seedEvt, greenEvt]
+        _ = await state.refreshPendingEvents(scheduleWakeupNotifications: true)
+
+        XCTAssertEqual(stubClient.autopilotStatusFetchCount, 1)
+        XCTAssertEqual(state.autopilotStatus?.ignoreGreenNotifications, true)
+        XCTAssertTrue(
+            scheduler.scheduled.isEmpty,
+            "Stale cached ignoreGreenNotifications=false must refresh on background Green wakeup and suppress local notification"
+        )
+    }
+
+    @MainActor
+    func testRefreshAutopilotStatusSilentlyDiscardsStaleResponseAfterEndpointChange541R2() async {
+        let suite = "com.ttmuse.sentinel.tests.541r2.guard.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let stubClient = StubGateClientForHaptics()
+        stubClient.autopilotStatusResponse = AutopilotStatusResponse(
+            mode: .green,
+            diskMode: .green,
+            overridden: false,
+            pendingWindowSecs: 10,
+            policyGeneration: 1,
+            orangeLocked: true,
+            activeScope: [],
+            ignoreGreenNotifications: true
+        )
+
+        let state = AppState(gateClient: stubClient, userDefaults: defaults)
+        state.endpoint = "https://endpoint-a.example.test"
+        state.setPairingStateForTesting(
+            .paired(
+                PairingRecord(
+                    deviceId: "dev_541r2",
+                    rpId: "endpoint-a.example.test",
+                    keyId: "key_541r2",
+                    pairedAt: baseNow
+                )
+            )
+        )
+        XCTAssertNil(state.autopilotStatus)
+
+        stubClient.onGetAutopilotStatus = { @MainActor in
+            state.endpoint = "https://endpoint-b.example.test"
+        }
+
+        await state.refreshAutopilotStatusSilently()
+
+        XCTAssertEqual(stubClient.autopilotStatusFetchCount, 1)
+        XCTAssertNil(
+            state.autopilotStatus,
+            "Stale in-flight autopilotStatus response must be discarded when endpoint changes during await"
+        )
     }
 }

@@ -15,9 +15,12 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import android.content.SharedPreferences
 import com.ttmuse.sentinel.R
+import com.ttmuse.sentinel.model.AutopilotMode
+import com.ttmuse.sentinel.model.AutopilotStatusResponse
 import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.RiskLevel
+import kotlinx.coroutines.withTimeoutOrNull
 import com.ttmuse.sentinel.model.parseRfc3339EpochMs
 import com.ttmuse.sentinel.ui.MainActivity
 import org.json.JSONObject
@@ -302,18 +305,145 @@ data class PendingLocalNotification(
  * Does NOT consume dedup claims — claims are committed only when notification posting succeeds
  * via [ApprovalNotifier.postWithDedup] / [ApprovalNotifier.showWakeupNotification] (#465 B1).
  */
+data class CachedAutopilotSnapshot(
+    val endpoint: String?,
+    val status: AutopilotStatusResponse?,
+    val fetchedAtEpochMs: Long
+)
+
 object BackgroundWsNotificationPolicy {
+    /** Maximum age before cached Autopilot status is re-fetched on background Green WS arrival (#541 R2). */
+    const val AUTOPILOT_STATUS_CACHE_TTL_MS: Long = 20_000L
+
+    /** Bounded timeout for on-demand Autopilot status fetch on background Green WS arrival (#541 R2). */
+    const val BACKGROUND_AUTOPILOT_FETCH_TIMEOUT_MS: Long = 3_000L
+
+    /**
+     * Mirrors server-side Green push suppression (#541): suppress Green background local
+     * notifications strictly when Autopilot is enabled AND `ignore_green_notifications` is ON.
+     */
+    fun shouldSuppressGreenNotifications(
+        autopilotEnabled: Boolean,
+        ignoreGreenNotifications: Boolean
+    ): Boolean = autopilotEnabled && ignoreGreenNotifications
+
+    fun shouldSuppressGreenNotifications(status: AutopilotStatusResponse?): Boolean {
+        if (status == null) return false
+        return shouldSuppressGreenNotifications(
+            autopilotEnabled = status.mode != AutopilotMode.OFF,
+            ignoreGreenNotifications = status.ignoreGreenNotifications
+        )
+    }
+
+    fun isCachedAutopilotFresh(
+        cache: CachedAutopilotSnapshot?,
+        activeEndpoint: String?,
+        nowEpochMs: Long,
+        ttlMs: Long = AUTOPILOT_STATUS_CACHE_TTL_MS
+    ): Boolean {
+        val trimmedEndpoint = activeEndpoint?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        if (cache == null || cache.status == null) return false
+        if (cache.endpoint?.trim() != trimmedEndpoint) return false
+        val ageMs = nowEpochMs - cache.fetchedAtEpochMs
+        return ageMs in 0L..ttlMs
+    }
+
+    /**
+     * Resolves whether Green (`RiskLevel.NONE`) notifications should be suppressed for a
+     * background WS event batch (#541 R2).
+     *
+     * When the cached status is null, belongs to a different endpoint, or is older than
+     * [cacheTtlMs], awaits a bounded [fetchAutopilotStatus] call before deciding.
+     */
+    suspend fun resolveSuppressGreenForBackgroundBatch(
+        activeEndpoint: String?,
+        cachedStatus: CachedAutopilotSnapshot?,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        cacheTtlMs: Long = AUTOPILOT_STATUS_CACHE_TTL_MS,
+        fetchTimeoutMs: Long = BACKGROUND_AUTOPILOT_FETCH_TIMEOUT_MS,
+        fetchAutopilotStatus: suspend () -> AutopilotStatusResponse?
+    ): Boolean {
+        val trimmedEndpoint = activeEndpoint?.trim()?.takeIf { it.isNotEmpty() }
+        val matchingCached = if (trimmedEndpoint != null && cachedStatus?.endpoint?.trim() == trimmedEndpoint) {
+            cachedStatus
+        } else {
+            null
+        }
+        if (isCachedAutopilotFresh(matchingCached, trimmedEndpoint, nowEpochMs, cacheTtlMs)) {
+            return shouldSuppressGreenNotifications(matchingCached?.status)
+        }
+        val fetched = withTimeoutOrNull(fetchTimeoutMs) {
+            runCatching { fetchAutopilotStatus() }.getOrNull()
+        }
+        val resolvedStatus = fetched ?: matchingCached?.status
+        return shouldSuppressGreenNotifications(resolvedStatus)
+    }
+
+    /**
+     * Dispatches background WS local notifications (#541 R2):
+     * - Non-Green (`ORANGE`, `RED`) events are emitted immediately via [onNotify] without
+     *   blocking on any Autopilot status network fetch.
+     * - Pending Green (`NONE`) events await [resolveSuppressGreenForBackgroundBatch] when
+     *   the cached Autopilot status is missing, endpoint-mismatched, or stale.
+     */
+    suspend fun dispatchBackgroundNotifications(
+        newPending: List<GateEvent>,
+        isForeground: Boolean,
+        activeEndpoint: String?,
+        cachedStatus: CachedAutopilotSnapshot?,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        cacheTtlMs: Long = AUTOPILOT_STATUS_CACHE_TTL_MS,
+        fetchTimeoutMs: Long = BACKGROUND_AUTOPILOT_FETCH_TIMEOUT_MS,
+        dedupTracker: NotificationDedupTracker = ApprovalNotifier.dedupTracker,
+        isStillBackground: () -> Boolean = { true },
+        fetchAutopilotStatus: suspend () -> AutopilotStatusResponse?,
+        onNotify: (PendingLocalNotification) -> Unit
+    ) {
+        if (isForeground || newPending.isEmpty()) return
+        val nonGreenEvents = newPending.filter { it.status == EventStatus.PENDING && it.risk != RiskLevel.NONE }
+        if (nonGreenEvents.isNotEmpty()) {
+            selectEventsToNotify(
+                newPending = nonGreenEvents,
+                isForeground = false,
+                nowEpochMs = nowEpochMs,
+                dedupTracker = dedupTracker,
+                suppressGreenNotifications = false
+            ).forEach(onNotify)
+        }
+        val greenEvents = newPending.filter { it.status == EventStatus.PENDING && it.risk == RiskLevel.NONE }
+        if (greenEvents.isEmpty()) return
+        val suppressGreen = resolveSuppressGreenForBackgroundBatch(
+            activeEndpoint = activeEndpoint,
+            cachedStatus = cachedStatus,
+            nowEpochMs = nowEpochMs,
+            cacheTtlMs = cacheTtlMs,
+            fetchTimeoutMs = fetchTimeoutMs,
+            fetchAutopilotStatus = fetchAutopilotStatus
+        )
+        if (!suppressGreen && isStillBackground()) {
+            selectEventsToNotify(
+                newPending = greenEvents,
+                isForeground = false,
+                nowEpochMs = nowEpochMs,
+                dedupTracker = dedupTracker,
+                suppressGreenNotifications = false
+            ).forEach(onNotify)
+        }
+    }
+
     fun selectEventsToNotify(
         newPending: List<GateEvent>,
         isForeground: Boolean,
         nowEpochMs: Long = System.currentTimeMillis(),
-        dedupTracker: NotificationDedupTracker = ApprovalNotifier.dedupTracker
+        dedupTracker: NotificationDedupTracker = ApprovalNotifier.dedupTracker,
+        suppressGreenNotifications: Boolean = false
     ): List<PendingLocalNotification> {
         if (isForeground || newPending.isEmpty()) return emptyList()
         val selected = mutableListOf<PendingLocalNotification>()
         val batchSeen = HashSet<String>()
         for (evt in newPending) {
             if (evt.status != EventStatus.PENDING) continue
+            if (suppressGreenNotifications && evt.risk == RiskLevel.NONE) continue
             val trimmedId = evt.id.trim()
             if (trimmedId.isEmpty() || !batchSeen.add(trimmedId)) continue
             when (val expiryDecision = ApprovalNotifier.resolveWakeupExpiry(evt.expiry, nowEpochMs)) {

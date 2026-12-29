@@ -1,7 +1,17 @@
 package com.ttmuse.sentinel
 
+import com.ttmuse.sentinel.model.AutopilotMode
+import com.ttmuse.sentinel.model.AutopilotStatusResponse
+import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
+import com.ttmuse.sentinel.model.RiskLevel
 import com.ttmuse.sentinel.push.ApprovalNotifier
+import com.ttmuse.sentinel.push.BackgroundWsNotificationPolicy
+import com.ttmuse.sentinel.push.CachedAutopilotSnapshot
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import com.ttmuse.sentinel.push.InMemoryNotificationDedupStore
+import com.ttmuse.sentinel.push.NotificationDedupTracker
 import com.ttmuse.sentinel.push.WakeupExpiryDecision
 import java.time.Instant
 import org.junit.Assert.assertEquals
@@ -246,5 +256,241 @@ class PerEventNotificationTest {
                 event.isExpired(nowMs)
             )
         }
+    }
+
+    @Test
+    fun backgroundWsNotificationPolicySuppressesGreenOnlyWhenAutopilotAndIgnoreGreenActive541() {
+        val nowMs = 1_750_000_000_000L
+        val futureExpiry = "2099-01-01T00:00:00Z"
+        val greenEvt = GateEvent(
+            id = "evt-green-541",
+            caller = "agent",
+            target = "openabdev/openab-sentinel",
+            action = "留言",
+            title = "Green comment",
+            reason = "status",
+            risk = RiskLevel.NONE,
+            expiry = futureExpiry,
+            status = EventStatus.PENDING
+        )
+        val orangeEvt = greenEvt.copy(id = "evt-orange-541", risk = RiskLevel.ORANGE)
+        val redEvt = greenEvt.copy(id = "evt-red-541", risk = RiskLevel.RED)
+
+        // (a) Background Green card + suppress ON -> empty result
+        val suppressOn = BackgroundWsNotificationPolicy.shouldSuppressGreenNotifications(
+            autopilotEnabled = true,
+            ignoreGreenNotifications = true
+        )
+        assertTrue(suppressOn)
+        val suppressedGreen = BackgroundWsNotificationPolicy.selectEventsToNotify(
+            newPending = listOf(greenEvt),
+            isForeground = false,
+            nowEpochMs = nowMs,
+            dedupTracker = NotificationDedupTracker(store = InMemoryNotificationDedupStore()),
+            suppressGreenNotifications = suppressOn
+        )
+        assertTrue("Green card must be suppressed when autopilotEnabled && ignoreGreenNotifications", suppressedGreen.isEmpty())
+
+        // (b) Background Green card + suppress OFF -> notified as normal (control group)
+        val suppressOff = BackgroundWsNotificationPolicy.shouldSuppressGreenNotifications(
+            autopilotEnabled = true,
+            ignoreGreenNotifications = false
+        )
+        assertFalse(suppressOff)
+        val notifiedGreen = BackgroundWsNotificationPolicy.selectEventsToNotify(
+            newPending = listOf(greenEvt),
+            isForeground = false,
+            nowEpochMs = nowMs,
+            dedupTracker = NotificationDedupTracker(store = InMemoryNotificationDedupStore()),
+            suppressGreenNotifications = suppressOff
+        )
+        assertEquals(listOf("evt-green-541"), notifiedGreen.map { it.eventId })
+
+        // (c) Background Orange/Red cards + suppress ON -> notified as normal
+        val notifiedNonGreen = BackgroundWsNotificationPolicy.selectEventsToNotify(
+            newPending = listOf(greenEvt, orangeEvt, redEvt),
+            isForeground = false,
+            nowEpochMs = nowMs,
+            dedupTracker = NotificationDedupTracker(store = InMemoryNotificationDedupStore()),
+            suppressGreenNotifications = suppressOn
+        )
+        assertEquals(listOf("evt-orange-541", "evt-red-541"), notifiedNonGreen.map { it.eventId })
+
+        // (d) autopilotEnabled = false, ignoreGreenNotifications = true -> Green card still notified (aligned with server)
+        val suppressDisabledAutopilot = BackgroundWsNotificationPolicy.shouldSuppressGreenNotifications(
+            autopilotEnabled = false,
+            ignoreGreenNotifications = true
+        )
+        assertFalse("Must NOT suppress Green when autopilotEnabled is false", suppressDisabledAutopilot)
+        val notifiedWhenAutopilotOff = BackgroundWsNotificationPolicy.selectEventsToNotify(
+            newPending = listOf(greenEvt),
+            isForeground = false,
+            nowEpochMs = nowMs,
+            dedupTracker = NotificationDedupTracker(store = InMemoryNotificationDedupStore()),
+            suppressGreenNotifications = suppressDisabledAutopilot
+        )
+        assertEquals(listOf("evt-green-541"), notifiedWhenAutopilotOff.map { it.eventId })
+    }
+
+    private fun makeAutopilotStatus(
+        mode: AutopilotMode,
+        ignoreGreenNotifications: Boolean
+    ): AutopilotStatusResponse = AutopilotStatusResponse(
+        mode = mode,
+        diskMode = mode,
+        overridden = false,
+        pendingWindowSecs = 10L,
+        policyGeneration = 1L,
+        orangeLocked = true,
+        activeScope = emptyList(),
+        ignoreGreenNotifications = ignoreGreenNotifications
+    )
+
+    @Test
+    fun backgroundDispatchAwaitsBoundedFetchWhenCacheNullOrEndpointMismatchedAndSuppressesGreen541R2() = runBlocking {
+        val nowMs = 1_750_000_000_000L
+        val greenEvt = GateEvent(
+            id = "evt-green-cold-541r2",
+            caller = "agent",
+            target = "openabdev/openab-sentinel",
+            action = "comment",
+            title = "Green comment",
+            reason = "status",
+            risk = RiskLevel.NONE,
+            expiry = "2099-01-01T00:00:00Z",
+            status = EventStatus.PENDING
+        )
+
+        // (a) Null cache (cold start race) -> awaits bounded fetch -> suppresses Green (0 notifications)
+        var fetchCount = 0
+        val postedNullCache = mutableListOf<String>()
+        BackgroundWsNotificationPolicy.dispatchBackgroundNotifications(
+            newPending = listOf(greenEvt),
+            isForeground = false,
+            activeEndpoint = "https://sentinel.example.test",
+            cachedStatus = null,
+            nowEpochMs = nowMs,
+            dedupTracker = NotificationDedupTracker(store = InMemoryNotificationDedupStore()),
+            fetchAutopilotStatus = {
+                fetchCount += 1
+                delay(20L)
+                makeAutopilotStatus(mode = AutopilotMode.GREEN, ignoreGreenNotifications = true)
+            },
+            onNotify = { postedNullCache.add(it.eventId) }
+        )
+        assertEquals(1, fetchCount)
+        assertTrue("Cold-start null cache must NOT fail-open before bounded fetch resolves", postedNullCache.isEmpty())
+
+        // (b) Endpoint-mismatched cache (old endpoint had ignoreGreen=false) -> treated as unknown -> fetches -> suppresses Green
+        var mismatchFetchCount = 0
+        val postedMismatch = mutableListOf<String>()
+        val mismatchedCache = CachedAutopilotSnapshot(
+            endpoint = "https://other.example.test",
+            status = makeAutopilotStatus(mode = AutopilotMode.GREEN, ignoreGreenNotifications = false),
+            fetchedAtEpochMs = nowMs
+        )
+        BackgroundWsNotificationPolicy.dispatchBackgroundNotifications(
+            newPending = listOf(greenEvt.copy(id = "evt-green-mismatch-541r2")),
+            isForeground = false,
+            activeEndpoint = "https://sentinel.example.test",
+            cachedStatus = mismatchedCache,
+            nowEpochMs = nowMs,
+            dedupTracker = NotificationDedupTracker(store = InMemoryNotificationDedupStore()),
+            fetchAutopilotStatus = {
+                mismatchFetchCount += 1
+                makeAutopilotStatus(mode = AutopilotMode.GREEN, ignoreGreenNotifications = true)
+            },
+            onNotify = { postedMismatch.add(it.eventId) }
+        )
+        assertEquals(1, mismatchFetchCount)
+        assertTrue("Endpoint-mismatched cache must be treated as unknown and re-fetched", postedMismatch.isEmpty())
+    }
+
+    @Test
+    fun backgroundDispatchNotifiesGreenWhenBoundedFetchReturnsIgnoreFalse541R2() = runBlocking {
+        val nowMs = 1_750_000_000_000L
+        val greenEvt = GateEvent(
+            id = "evt-green-notify-541r2",
+            caller = "agent",
+            target = "openabdev/openab-sentinel",
+            action = "comment",
+            title = "Green comment",
+            reason = "status",
+            risk = RiskLevel.NONE,
+            expiry = "2099-01-01T00:00:00Z",
+            status = EventStatus.PENDING
+        )
+        val posted = mutableListOf<String>()
+        var fetchCount = 0
+        BackgroundWsNotificationPolicy.dispatchBackgroundNotifications(
+            newPending = listOf(greenEvt),
+            isForeground = false,
+            activeEndpoint = "https://sentinel.example.test",
+            cachedStatus = null,
+            nowEpochMs = nowMs,
+            dedupTracker = NotificationDedupTracker(store = InMemoryNotificationDedupStore()),
+            fetchAutopilotStatus = {
+                fetchCount += 1
+                makeAutopilotStatus(mode = AutopilotMode.GREEN, ignoreGreenNotifications = false)
+            },
+            onNotify = { posted.add(it.eventId) }
+        )
+        assertEquals(1, fetchCount)
+        assertEquals(listOf("evt-green-notify-541r2"), posted)
+    }
+
+    @Test
+    fun backgroundDispatchRefreshesStaleCacheToSuppressGreenWhileNotifyingOrangeRedImmediately541R2() = runBlocking {
+        val nowMs = 1_750_000_000_000L
+        val greenEvt = GateEvent(
+            id = "evt-green-stale-541r2",
+            caller = "agent",
+            target = "openabdev/openab-sentinel",
+            action = "comment",
+            title = "Green comment",
+            reason = "status",
+            risk = RiskLevel.NONE,
+            expiry = "2099-01-01T00:00:00Z",
+            status = EventStatus.PENDING
+        )
+        val orangeEvt = greenEvt.copy(id = "evt-orange-stale-541r2", risk = RiskLevel.ORANGE)
+        val redEvt = greenEvt.copy(id = "evt-red-stale-541r2", risk = RiskLevel.RED)
+
+        val staleCache = CachedAutopilotSnapshot(
+            endpoint = "https://sentinel.example.test",
+            status = makeAutopilotStatus(mode = AutopilotMode.GREEN, ignoreGreenNotifications = false),
+            fetchedAtEpochMs = nowMs - (BackgroundWsNotificationPolicy.AUTOPILOT_STATUS_CACHE_TTL_MS + 10_000L)
+        )
+        val posted = mutableListOf<String>()
+        var postedBeforeFetchCompleted: List<String> = emptyList()
+        var fetchCount = 0
+
+        BackgroundWsNotificationPolicy.dispatchBackgroundNotifications(
+            newPending = listOf(greenEvt, orangeEvt, redEvt),
+            isForeground = false,
+            activeEndpoint = "https://sentinel.example.test",
+            cachedStatus = staleCache,
+            nowEpochMs = nowMs,
+            dedupTracker = NotificationDedupTracker(store = InMemoryNotificationDedupStore()),
+            fetchAutopilotStatus = {
+                fetchCount += 1
+                postedBeforeFetchCompleted = posted.toList()
+                delay(20L)
+                makeAutopilotStatus(mode = AutopilotMode.GREEN, ignoreGreenNotifications = true)
+            },
+            onNotify = { posted.add(it.eventId) }
+        )
+
+        assertEquals(1, fetchCount)
+        assertEquals(
+            "Orange and Red must be notified immediately before autopilot status fetch completes",
+            listOf("evt-orange-stale-541r2", "evt-red-stale-541r2"),
+            postedBeforeFetchCompleted
+        )
+        assertEquals(
+            "Stale cache refreshed to ignoreGreen=true must suppress Green while preserving Orange/Red",
+            listOf("evt-orange-stale-541r2", "evt-red-stale-541r2"),
+            posted
+        )
     }
 }

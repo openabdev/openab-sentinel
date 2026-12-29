@@ -63,6 +63,7 @@ import com.ttmuse.sentinel.model.AppLanguage
 import com.ttmuse.sentinel.model.AppTheme
 import com.ttmuse.sentinel.model.AppearanceMode
 import com.ttmuse.sentinel.model.AutopilotMode
+import com.ttmuse.sentinel.model.AutopilotStatusResponse
 import com.ttmuse.sentinel.model.BiometricPolicy
 import com.ttmuse.sentinel.model.CanonicalPalette
 import com.ttmuse.sentinel.model.ConnectionPhase
@@ -93,6 +94,7 @@ import com.ttmuse.sentinel.net.OkHttpTransport
 import com.ttmuse.sentinel.push.AppVisibility
 import com.ttmuse.sentinel.push.ApprovalNotifier
 import com.ttmuse.sentinel.push.BackgroundWsNotificationPolicy
+import com.ttmuse.sentinel.push.CachedAutopilotSnapshot
 import com.ttmuse.sentinel.push.FcmRegistration
 import com.ttmuse.sentinel.push.NewCardHaptics
 import com.ttmuse.sentinel.push.NewCardTracker
@@ -105,7 +107,9 @@ import com.ttmuse.sentinel.store.UnpairResult
 import com.ttmuse.sentinel.store.cleanupPendingKeyAliases
 import com.ttmuse.sentinel.store.removeLocalProfileOnly
 import com.ttmuse.sentinel.store.unpairSafely
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -145,6 +149,13 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private val unpairCoordinator = UnpairCoordinator(UnpairSessionRegistry.shared)
     private var settingsDialogHandle: SettingsDialog.Handle? = null
     private var autopilotToggleInFlight: Boolean = false
+    @Volatile
+    private var cachedAutopilotStatus: AutopilotStatusResponse? = null
+    @Volatile
+    private var cachedAutopilotStatusEndpoint: String? = null
+    @Volatile
+    private var cachedAutopilotFetchedAtMs: Long = 0L
+    private var autopilotFetchInFlight: Pair<String, Deferred<AutopilotStatusResponse?>>? = null
     private var webViewReady = false
     private var pendingOpenEventId: String? = null
 
@@ -367,6 +378,9 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             isEventVisible = { eventId -> currentEvents().any { it.id == eventId } }
         )
         FcmRegistration.syncTokenIfAvailable(this, store, sessionRouter.activePairingClient(), scope)
+        if (!store.demoModeEnabled) {
+            store.getActiveProfile()?.takeIf { it.isPaired }?.let { refreshAutopilotStatusSilently(it) }
+        }
         pruneExpiredEventsIfNeeded()
         ensureExpiryTicker()
         startNetworkMonitorIfNeeded()
@@ -408,6 +422,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         if (store.demoModeEnabled) return
         val profile = store.getActiveProfile() ?: return
         if (!profile.isPaired) return
+        refreshAutopilotStatusSilently(profile)
         // If WS is disconnected, kick reconnect promptly while also issuing a converged REST
         // snapshot routed through LiveFeedState.applyRestSnapshot (monotonic (epoch, seq)).
         val socket = eventSocket
@@ -536,6 +551,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             wsReconnectExhausted = false
             wsConnecting = true
             updateConnectionIndicator()
+            refreshAutopilotStatusSilently(activeProfile)
             existing.resetReconnectBudgetAndReconnect()
         } else {
             startLiveFeed(activeProfile, liveFeedState.currentEpoch)
@@ -1468,6 +1484,12 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         catchUpJob = null
 
         activeTransportEndpoint = profile.endpoint.trim()
+        if (cachedAutopilotStatusEndpoint != activeTransportEndpoint) {
+            cachedAutopilotStatus = null
+            cachedAutopilotStatusEndpoint = activeTransportEndpoint
+            cachedAutopilotFetchedAtMs = 0L
+        }
+        refreshAutopilotStatusSilently(profile)
         wsConnected = false
         wsConnecting = true
         wsHasConnectedInSession = false
@@ -1501,10 +1523,14 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                             }
                             wsConnected = true
                             wsConnecting = false
+                            val wasAlreadyConnectedOnce = wsHasConnectedInSession
                             wsHasConnectedInSession = true
                             wsReconnectExhausted = false
                             wsLastConnectedAtMillis = System.currentTimeMillis()
                             wsLastError = null
+                            if (wasAlreadyConnectedOnce) {
+                                refreshAutopilotStatusSilently(profile)
+                            }
                         } else {
                             wsConnected = false
                             wsConnecting = !wsReconnectExhausted
@@ -1698,20 +1724,44 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             )
             NewCardHaptics.pulseNewCard(this)
         } else {
-            val toNotify = BackgroundWsNotificationPolicy.selectEventsToNotify(
-                newPending = newPending,
-                isForeground = false
-            )
-            toNotify.forEach { item ->
-                val posted = ApprovalNotifier.showWakeupNotification(
-                    context = this,
-                    eventId = item.eventId,
-                    timeoutAfterMs = item.timeoutAfterMs,
-                    finalTier = item.finalTier
+            val profile = store.getActiveProfile()
+            val activeEndpointTrimmed = profile?.endpoint?.trim()
+            val cachedSnapshot = snapshotCachedAutopilotStatus()
+            scope.launch {
+                BackgroundWsNotificationPolicy.dispatchBackgroundNotifications(
+                    newPending = newPending,
+                    isForeground = false,
+                    activeEndpoint = activeEndpointTrimmed,
+                    cachedStatus = cachedSnapshot,
+                    isStillBackground = {
+                        !AppVisibility.isInForeground &&
+                            !store.demoModeEnabled &&
+                            store.getActiveProfile()?.endpoint?.trim() == activeEndpointTrimmed
+                    },
+                    fetchAutopilotStatus = {
+                        if (
+                            profile != null &&
+                            profile.isPaired &&
+                            !store.demoModeEnabled &&
+                            store.getActiveProfile()?.endpoint?.trim() == activeEndpointTrimmed
+                        ) {
+                            fetchAndCacheAutopilotStatus(profile)
+                        } else {
+                            null
+                        }
+                    },
+                    onNotify = { item ->
+                        val posted = ApprovalNotifier.showWakeupNotification(
+                            context = this@MainActivity,
+                            eventId = item.eventId,
+                            timeoutAfterMs = item.timeoutAfterMs,
+                            finalTier = item.finalTier
+                        )
+                        if (!posted) {
+                            Log.w("SentinelNotify", "Background WS local notification was not posted")
+                        }
+                    }
                 )
-                if (!posted) {
-                    Log.w("SentinelNotify", "Background WS local notification was not posted")
-                }
             }
         }
     }
@@ -1920,6 +1970,65 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         }
     }
 
+    private fun snapshotCachedAutopilotStatus(): CachedAutopilotSnapshot =
+        CachedAutopilotSnapshot(
+            endpoint = cachedAutopilotStatusEndpoint,
+            status = cachedAutopilotStatus,
+            fetchedAtEpochMs = cachedAutopilotFetchedAtMs
+        )
+
+    private fun updateCachedAutopilotStatusIfConsistent(
+        endpointTrimmed: String,
+        status: AutopilotStatusResponse
+    ): Boolean {
+        if (store.demoModeEnabled) return false
+        val activeEndpoint = store.getActiveProfile()?.endpoint?.trim()
+        if (activeEndpoint != endpointTrimmed) return false
+        cachedAutopilotStatus = status
+        cachedAutopilotStatusEndpoint = endpointTrimmed
+        cachedAutopilotFetchedAtMs = System.currentTimeMillis()
+        return true
+    }
+
+    private suspend fun fetchAndCacheAutopilotStatus(profile: EndpointProfile): AutopilotStatusResponse? {
+        if (store.demoModeEnabled || !profile.isPaired) return null
+        val endpointTrimmed = profile.endpoint.trim()
+        if (endpointTrimmed.isEmpty()) return null
+        val existing = autopilotFetchInFlight
+        val deferred = if (existing != null && existing.first == endpointTrimmed && existing.second.isActive) {
+            existing.second
+        } else {
+            scope.async(Dispatchers.IO) {
+                runCatching { sessionRouter.activeGateClient().getAutopilotStatus(endpointTrimmed) }.getOrNull()
+            }.also { created ->
+                autopilotFetchInFlight = endpointTrimmed to created
+            }
+        }
+        val status = try {
+            deferred.await()
+        } finally {
+            if (autopilotFetchInFlight?.second === deferred) {
+                autopilotFetchInFlight = null
+            }
+        }
+        if (status != null && updateCachedAutopilotStatusIfConsistent(endpointTrimmed, status)) {
+            settingsDialogHandle?.updateAutopilotState(
+                AutopilotUiState(status = status, isLoading = false, isUpdating = false)
+            )
+            return status
+        }
+        return null
+    }
+
+    private fun refreshAutopilotStatusSilently(profile: EndpointProfile) {
+        if (store.demoModeEnabled || !profile.isPaired) return
+        val endpointTrimmed = profile.endpoint.trim()
+        if (endpointTrimmed.isEmpty()) return
+        scope.launch {
+            fetchAndCacheAutopilotStatus(profile)
+        }
+    }
+
     override fun onRefreshAutopilot() {
         if (store.demoModeEnabled) return
         val profile = store.getActiveProfile()
@@ -1936,9 +2045,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 runCatching { sessionRouter.activeGateClient().getAutopilotStatus(profile.endpoint) }
             }
             result.onSuccess { status ->
-                settingsDialogHandle?.updateAutopilotState(
-                    AutopilotUiState(status = status, isLoading = false, isUpdating = false)
-                )
+                if (updateCachedAutopilotStatusIfConsistent(profile.endpoint.trim(), status)) {
+                    settingsDialogHandle?.updateAutopilotState(
+                        AutopilotUiState(status = status, isLoading = false, isUpdating = false)
+                    )
+                }
             }.onFailure { err ->
                 settingsDialogHandle?.updateAutopilotState(
                     prev.copy(
@@ -2013,9 +2124,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     }
                 }
                 result.onSuccess { refreshed ->
-                    settingsDialogHandle?.updateAutopilotState(
-                        AutopilotUiState(status = refreshed, isLoading = false, isUpdating = false)
-                    )
+                    if (updateCachedAutopilotStatusIfConsistent(profile.endpoint.trim(), refreshed)) {
+                        settingsDialogHandle?.updateAutopilotState(
+                            AutopilotUiState(status = refreshed, isLoading = false, isUpdating = false)
+                        )
+                    }
                 }.onFailure { err ->
                     settingsDialogHandle?.updateAutopilotState(
                         prev.copy(
@@ -2052,9 +2165,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 }
             }
             result.onSuccess { updated ->
-                settingsDialogHandle?.updateAutopilotState(
-                    AutopilotUiState(status = updated, isLoading = false, isUpdating = false)
-                )
+                if (updateCachedAutopilotStatusIfConsistent(profile.endpoint.trim(), updated)) {
+                    settingsDialogHandle?.updateAutopilotState(
+                        AutopilotUiState(status = updated, isLoading = false, isUpdating = false)
+                    )
+                }
             }.onFailure { err ->
                 settingsDialogHandle?.updateAutopilotState(
                     prev.copy(
