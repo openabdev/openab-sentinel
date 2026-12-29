@@ -386,16 +386,17 @@ _BIG_TEXT_RE = _compile_extra_field_re("android.bigText")
 _SUMMARY_TEXT_RE = _compile_extra_field_re("android.summaryText")
 _INFO_TEXT_RE = _compile_extra_field_re("android.infoText")
 _TICKER_RE = re.compile(r"\btickerText\s*=\s*([^\n]+)")
+_EXTRA_KEY_CHARS = r"[A-Za-z0-9_.$:-]+"
 _ANY_EXTRA_TYPED_RE = re.compile(
-    r"^\s*([A-Za-z0-9_.$]+)\s*=\s*(?:[A-Za-z0-9_.$;\[]+(?:\[[^\]]*\])?)\s*\(([^\n]*)\)\s*$",
+    rf"^\s*({_EXTRA_KEY_CHARS})\s*=\s*(?:[A-Za-z0-9_.$;\[]+(?:\[[^\]]*\])?)\s*\(([^\n]*)\)\s*$",
     re.MULTILINE,
 )
 _ANDROID_EXTRA_LINE_RE = re.compile(
-    r"^\s*(android\.[A-Za-z0-9_.$]+)\s*=\s*([^\n]+?)\s*$",
+    rf"^\s*(android\.{_EXTRA_KEY_CHARS})\s*=\s*([^\n]+?)\s*$",
     re.MULTILINE,
 )
 _EXTRAS_BLOCK_START_RE = re.compile(r"\bextras\s*=\s*\{")
-_RAW_KV_LINE_RE = re.compile(r"^\s*([A-Za-z0-9_.$]+)\s*=\s*([^\n]+?)\s*$")
+_RAW_KV_LINE_RE = re.compile(rf"^\s*({_EXTRA_KEY_CHARS})\s*=\s*([^\n]+?)\s*$")
 _NON_EXTRA_RECORD_KEYS = frozenset(
     {
         "icon",
