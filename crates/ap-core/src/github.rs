@@ -733,6 +733,9 @@ pub struct GitHubCard {
     pub org_repo: Option<String>,
     pub pr_number: Option<u64>,
     pub issue_number: Option<u64>,
+    /// GitHub Actions workflow run ID for `/repos/{owner}/{repo}/actions/runs/{id}/...` (`#499`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actions_run_id: Option<u64>,
     pub pull_request_id: Option<String>,
     pub pr_title: Option<String>,
     pub pr_author: Option<String>,
@@ -1107,6 +1110,21 @@ pub fn classify_card_base(method: &str, path: &str, body: Option<&[u8]>) -> GitH
     } else {
         None
     };
+    let actions_run_id = if method.eq_ignore_ascii_case("POST")
+        && segs.len() == 7
+        && segs[0] == "repos"
+        && !segs[1].is_empty()
+        && !segs[2].is_empty()
+        && segs[3] == "actions"
+        && segs[4] == "runs"
+        && matches!(
+            segs[6],
+            "rerun" | "rerun-failed-jobs" | "cancel" | "force-cancel"
+        ) {
+        parse_pr_number(segs[5])
+    } else {
+        None
+    };
     let ref_name = if action.action_class == "github.git_ref.delete" && segs.len() >= 6 {
         let joined = segs[5..].join("/");
         if joined.is_empty() {
@@ -1144,7 +1162,9 @@ pub fn classify_card_base(method: &str, path: &str, body: Option<&[u8]>) -> GitH
         "github.graphql.mutation" if action.pull_request_id.is_some() => "no_credential",
         "github.hold"
             if action.org_repo.is_some()
-                && (action.pr_number.is_some() || issue_number.is_some()) =>
+                && (action.pr_number.is_some()
+                    || issue_number.is_some()
+                    || actions_run_id.is_some()) =>
         {
             "no_credential"
         }
@@ -1158,6 +1178,7 @@ pub fn classify_card_base(method: &str, path: &str, body: Option<&[u8]>) -> GitH
         org_repo: action.org_repo,
         pr_number: action.pr_number,
         issue_number,
+        actions_run_id,
         pull_request_id: action.pull_request_id,
         pr_title: None,
         pr_author: None,
