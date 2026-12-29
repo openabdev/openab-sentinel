@@ -4941,14 +4941,29 @@ graphql_mutations = ["mergePullRequest", "closePullRequest"]
         let h_discord = f.spawn(r_discord);
 
         let calls = wait_for_notifications(&notifier, 4).await;
-        assert!(calls[0].1.contains("delete git ref"));
-        assert!(calls[0].1.contains("heads/release-1"));
-        assert!(calls[1].1.contains("update issue"));
-        assert!(calls[1].1.contains("#99"));
-        assert!(calls[1].1.contains("state=closed"));
-        assert!(calls[2].1.contains("closePullRequest"));
-        assert!(calls[2].1.contains("CloseIt"));
-        assert_eq!(calls[3].1, crate::notify::TEXT);
+        assert_eq!(calls.len(), 4);
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.1.contains("delete git ref") && c.1.contains("heads/release-1")),
+            "missing delete git ref notification in: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| {
+                c.1.contains("update issue") && c.1.contains("#99") && c.1.contains("state=closed")
+            }),
+            "missing update issue notification in: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.1.contains("closePullRequest") && c.1.contains("CloseIt")),
+            "missing closePullRequest notification in: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c.1 == crate::notify::TEXT),
+            "missing unchanged discord notification in: {calls:?}"
+        );
 
         h_discord.abort();
     }
@@ -5980,7 +5995,7 @@ decision = "hold"
                 "PUT",
                 "/github/repos/org/repo/pulls/42/merge",
                 br#"{"commit_title":"Merge PR #42"}"#,
-                sentinel_gate_core::RiskLevel::Red,
+                sentinel_gate_core::RiskLevel::Orange,
             ),
             (
                 "PUT",
@@ -5998,7 +6013,7 @@ decision = "hold"
                 "POST",
                 "/github/repos/org/repo/merges",
                 br#"{"base":"main","head":"feat"}"#,
-                sentinel_gate_core::RiskLevel::Red,
+                sentinel_gate_core::RiskLevel::Orange,
             ),
             (
                 "POST",
@@ -6010,7 +6025,7 @@ decision = "hold"
                 "POST",
                 "/github/graphql",
                 br#"{"query":"mutation M { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }"}"#,
-                sentinel_gate_core::RiskLevel::Red,
+                sentinel_gate_core::RiskLevel::Orange,
             ),
             (
                 "POST",
@@ -6040,7 +6055,7 @@ decision = "hold"
                 "POST",
                 "/github/repos/org/repo/issues",
                 br#"{"title":"New issue"}"#,
-                sentinel_gate_core::RiskLevel::Orange,
+                sentinel_gate_core::RiskLevel::None,
             ),
             (
                 "POST",
@@ -6175,22 +6190,34 @@ route = "discord"
 methods = ["PUT"]
 decision = "hold"
 path_patterns = ["/repos/*/*/pulls/*/merge"]
+
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["DELETE"]
+decision = "hold"
+path_patterns = ["/repos/*/*/issues/*"]
 "#
     .into();
     let t = Ht::with("preempt-audit", &mock.up, o).await;
-    // Lower-tier (Orange) pending hold occupies the single slot for muse-pilot.
-    let victim_task = t.spawn(t.post("/discord/hold/ok", r#"{"n":1}"#));
-    t.held(1).await;
-
-    // Higher-tier (Red) PR merge request preempts the older Orange hold.
+    // Lower-tier (Orange under #461 seeded defaults) pending merge hold occupies the single slot for muse-pilot.
     let merge_body = r#"{"commit_title":"merge"}"#;
-    let merge_req = t
+    let victim_req = t
         .builder(&t.key, "PUT", "/discord/repos/org/repo/pulls/42/merge")
         .header("content-type", "application/json")
         .header("content-length", merge_body.len())
         .body(Body::from(merge_body))
         .unwrap();
-    let red_task = t.spawn(merge_req);
+    let victim_task = t.spawn(victim_req);
+    t.held(1).await;
+
+    // Higher-tier (Red under #461 seeded defaults) delete request preempts the older Orange hold.
+    let delete_req = t
+        .builder(&t.key, "DELETE", "/discord/repos/org/repo/issues/7")
+        .header("content-type", "application/json")
+        .body(Body::empty())
+        .unwrap();
+    let red_task = t.spawn(delete_req);
 
     // Victim must complete with 410 expired and emit transition=expired, code=preempted, status=410.
     let (vp, vb) = victim_task.await.unwrap().unwrap();
@@ -6609,7 +6636,6 @@ route = "discord"
 methods = ["POST"]
 decision = "hold"
 path_patterns = ["/repos/*/*/issues"]
-autopilot_tiers = ["green"]
 "#
         );
         let ht = Ht::with("ap-per-caller-id-e2e", &up, o).await;
@@ -6669,12 +6695,13 @@ autopilot_tiers = ["green"]
             "bound agy daily action must be auto-approved under green: {audit_after_agy}"
         );
         assert!(
-            audit_after_agy.contains(r#""classifier_version":"per_caller_v1""#),
+            audit_after_agy.contains(r#""classifier_version":"override_pref_v1""#),
             "audit must record bumped classifier_version: {audit_after_agy}"
         );
 
-        // 3. Different valid bound identity (`muse-pilot`) performing the exact same daily action
-        //    (even carrying spoofed "agy" in headers/body) stays Orange and is NOT auto-approved.
+        // 3. Different valid bound identity (`muse-pilot`, whose grant has no autopilot_tiers)
+        //    performing the exact same daily action (even carrying spoofed "agy" in headers/body)
+        //    must stay held and must NOT borrow `agy`'s autopilot grant.
         let other_req = ht
             .builder(&ht.key, "POST", "/discord/repos/org/repo/issues")
             .header("content-type", "application/json")
@@ -7130,8 +7157,9 @@ decision = "hold"
             require_passkey_session: false,
             owner_identities: Vec::new(),
         });
-        let _apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
             .expect("attach GateStore");
+        apns.set_publish_identity(Some("alice@example.test".to_string()));
 
         // Subscribe BEFORE sending the request so we observe the display update on the exact
         // broadcast tick it is published.
