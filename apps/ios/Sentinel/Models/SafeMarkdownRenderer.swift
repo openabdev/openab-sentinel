@@ -75,6 +75,8 @@ enum SafeMarkdownRenderer {
     private static let maxInlineDepth = 16
     static let maxTableColumns = 16
     static let maxTableRows = 100
+    static let maxTablesPerDocument = 16
+    static let maxTotalTableCellsPerDocument = 400
 
     private final class CachedDocument: NSObject {
         let document: SafeMarkdownDocument
@@ -202,6 +204,8 @@ enum SafeMarkdownRenderer {
         var blocks: [SafeMarkdownBlock] = []
         var index = 0
         var totalWorkSteps = lines.count
+        var tableCount = 0
+        var totalTableCells = 0
 
         while index < lines.count {
             let line = lines[index]
@@ -288,9 +292,18 @@ enum SafeMarkdownRenderer {
                 continue
             }
 
-            // 7. GFM Pipe Table (header row + delimiter row + optional body rows)
-            if let tableResult = parseTable(lines: lines, startIndex: index, workSteps: &totalWorkSteps) {
+            // 7. GFM Pipe Table (header row + delimiter row + optional body rows),
+            // bounded by both per-table limits and document-level table/cell budgets (#489 B11 F1).
+            if tableCount < maxTablesPerDocument && totalTableCells < maxTotalTableCellsPerDocument,
+               let tableResult = parseTable(
+                lines: lines,
+                startIndex: index,
+                remainingCellBudget: maxTotalTableCellsPerDocument - totalTableCells,
+                workSteps: &totalWorkSteps
+               ) {
                 blocks.append(tableResult.block)
+                tableCount += 1
+                totalTableCells += tableResult.cellCount
                 index = tableResult.nextIndex
                 continue
             }
@@ -308,7 +321,9 @@ enum SafeMarkdownRenderer {
                     || nextTrimmed.hasPrefix(">")
                     || parseBulletItem(nextLine) != nil
                     || parseNumberedItem(nextLine) != nil
-                    || isTableStart(lines: lines, at: index, workSteps: &totalWorkSteps) {
+                    || (tableCount < maxTablesPerDocument
+                        && totalTableCells < maxTotalTableCellsPerDocument
+                        && isTableStart(lines: lines, at: index, workSteps: &totalWorkSteps)) {
                     break
                 }
                 paraLines.append(nextLine)
@@ -420,22 +435,20 @@ enum SafeMarkdownRenderer {
     }
 
     private static func parseTaskPrefix(_ text: String) -> (checked: Bool, text: String)? {
-        let chars = Array(text)
-        guard chars.count >= 3, chars[0] == "[", chars[2] == "]" else { return nil }
         let checked: Bool
-        switch chars[1] {
-        case " ":
+        if text.hasPrefix("[ ]") {
             checked = false
-        case "x", "X":
+        } else if text.hasPrefix("[x]") || text.hasPrefix("[X]") {
             checked = true
-        default:
+        } else {
             return nil
         }
-        if chars.count == 3 {
+        let rest = text.dropFirst(3)
+        if rest.isEmpty {
             return (checked, "")
         }
-        guard chars[3] == " " || chars[3] == "\t" else { return nil }
-        let remainder = String(chars[4...]).trimmingCharacters(in: .whitespaces)
+        guard rest.first == " " || rest.first == "\t" else { return nil }
+        let remainder = String(rest.dropFirst()).trimmingCharacters(in: .whitespaces)
         return (checked, remainder)
     }
 
@@ -460,14 +473,16 @@ enum SafeMarkdownRenderer {
     private static func parseTable(
         lines: [String],
         startIndex: Int,
+        remainingCellBudget: Int,
         workSteps: inout Int
-    ) -> (block: SafeMarkdownBlock, nextIndex: Int)? {
+    ) -> (block: SafeMarkdownBlock, nextIndex: Int, cellCount: Int)? {
         guard startIndex + 1 < lines.count else { return nil }
         let headerLine = lines[startIndex]
         guard headerLine.contains("|") else { return nil }
         guard let alignments = parseTableDelimiterRow(lines[startIndex + 1], workSteps: &workSteps) else {
             return nil
         }
+        guard alignments.count <= remainingCellBudget else { return nil }
         guard let headerRawCells = splitTableRow(
             headerLine,
             maxCells: maxTableColumns,
@@ -478,6 +493,7 @@ enum SafeMarkdownRenderer {
         }
 
         let columnCount = alignments.count
+        var usedCells = columnCount
         var parsedHeaders: [[SafeMarkdownInline]] = []
         parsedHeaders.reserveCapacity(columnCount)
         for cell in headerRawCells {
@@ -488,7 +504,9 @@ enum SafeMarkdownRenderer {
 
         var parsedRows: [[[SafeMarkdownInline]]] = []
         var rowIndex = startIndex + 2
-        while rowIndex < lines.count && parsedRows.count < maxTableRows {
+        while rowIndex < lines.count
+            && parsedRows.count < maxTableRows
+            && usedCells + columnCount <= remainingCellBudget {
             let rowLine = lines[rowIndex]
             let rowTrimmed = rowLine.trimmingCharacters(in: .whitespaces)
             if rowTrimmed.isEmpty
@@ -522,10 +540,11 @@ enum SafeMarkdownRenderer {
                 }
             }
             parsedRows.append(rowInlines)
+            usedCells += columnCount
             rowIndex += 1
         }
 
-        return (.table(headers: parsedHeaders, alignments: alignments, rows: parsedRows), rowIndex)
+        return (.table(headers: parsedHeaders, alignments: alignments, rows: parsedRows), rowIndex, usedCells)
     }
 
     private static func parseTableDelimiterRow(
@@ -623,6 +642,7 @@ enum SafeMarkdownRenderer {
         var hasBacktick = false
         var scan = start
         while scan < end {
+            workSteps += 1
             if chars[scan] == "`" {
                 hasBacktick = true
                 break
@@ -693,11 +713,6 @@ enum SafeMarkdownRenderer {
                         inCodeTicks = 0
                     }
                     i += run
-                    continue
-                }
-                if ch == "\\" && i + 1 < end && chars[i + 1] == "|" {
-                    current.append("|")
-                    i += 2
                     continue
                 }
             }

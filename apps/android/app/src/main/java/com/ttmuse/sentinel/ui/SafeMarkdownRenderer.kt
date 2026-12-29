@@ -222,6 +222,8 @@ object SafeMarkdownRenderer {
     private const val MAX_CACHE_ENTRIES = 32
     const val MAX_TABLE_COLUMNS = 16
     const val MAX_TABLE_ROWS = 100
+    const val MAX_TABLES_PER_DOCUMENT = 16
+    const val MAX_TOTAL_TABLE_CELLS_PER_DOCUMENT = 400
 
     private val documentCacheLock = Any()
     private val documentCache = object : LinkedHashMap<String, SafeMarkdownDocument>(
@@ -417,6 +419,8 @@ object SafeMarkdownRenderer {
         val blocks = mutableListOf<SafeMarkdownBlock>()
         var index = 0
         var totalWorkSteps = lines.size
+        var tableCount = 0
+        var totalTableCells = 0
 
         while (index < lines.size) {
             val line = lines[index]
@@ -506,14 +510,24 @@ object SafeMarkdownRenderer {
                 continue
             }
 
-            // 7. GFM Pipe Table (header row + delimiter row + optional body rows)
-            val workCounter = intArrayOf(totalWorkSteps)
-            val tableResult = parseTable(lines, index, workCounter)
-            totalWorkSteps = workCounter[0]
-            if (tableResult != null) {
-                blocks.add(tableResult.first)
-                index = tableResult.second
-                continue
+            // 7. GFM Pipe Table (header row + delimiter row + optional body rows),
+            // bounded by both per-table limits and document-level table/cell budgets (#489 B11 F1).
+            if (tableCount < MAX_TABLES_PER_DOCUMENT && totalTableCells < MAX_TOTAL_TABLE_CELLS_PER_DOCUMENT) {
+                val workCounter = intArrayOf(totalWorkSteps)
+                val tableResult = parseTable(
+                    lines = lines,
+                    startIndex = index,
+                    remainingCellBudget = MAX_TOTAL_TABLE_CELLS_PER_DOCUMENT - totalTableCells,
+                    workCounter = workCounter
+                )
+                totalWorkSteps = workCounter[0]
+                if (tableResult != null) {
+                    blocks.add(tableResult.first)
+                    tableCount += 1
+                    totalTableCells += tableResult.third
+                    index = tableResult.second
+                    continue
+                }
             }
 
             // 8. Paragraph: gather consecutive plain lines until blank or another block starter
@@ -532,11 +546,13 @@ object SafeMarkdownRenderer {
                 ) {
                     break
                 }
-                val tableCheckCounter = intArrayOf(totalWorkSteps)
-                val startsTable = isTableStart(lines, index, tableCheckCounter)
-                totalWorkSteps = tableCheckCounter[0]
-                if (startsTable) {
-                    break
+                if (tableCount < MAX_TABLES_PER_DOCUMENT && totalTableCells < MAX_TOTAL_TABLE_CELLS_PER_DOCUMENT) {
+                    val tableCheckCounter = intArrayOf(totalWorkSteps)
+                    val startsTable = isTableStart(lines, index, tableCheckCounter)
+                    totalWorkSteps = tableCheckCounter[0]
+                    if (startsTable) {
+                        break
+                    }
                 }
                 paraLines.add(nextLine)
                 index += 1
@@ -694,12 +710,14 @@ object SafeMarkdownRenderer {
     private fun parseTable(
         lines: List<String>,
         startIndex: Int,
+        remainingCellBudget: Int,
         workCounter: IntArray
-    ): Pair<SafeMarkdownBlock.Table, Int>? {
+    ): Triple<SafeMarkdownBlock.Table, Int, Int>? {
         if (startIndex + 1 >= lines.size) return null
         val headerLine = lines[startIndex]
         if (!headerLine.contains('|')) return null
         val alignments = parseTableDelimiterRow(lines[startIndex + 1], workCounter) ?: return null
+        if (alignments.size > remainingCellBudget) return null
         val headerRawCells = splitTableRow(
             line = headerLine,
             maxCells = MAX_TABLE_COLUMNS,
@@ -709,6 +727,7 @@ object SafeMarkdownRenderer {
         if (headerRawCells.size != alignments.size) return null
 
         val columnCount = alignments.size
+        var usedCells = columnCount
         val parsedHeaders = ArrayList<List<SafeMarkdownInline>>(columnCount)
         for (cell in headerRawCells) {
             val (inlines, steps) = parseInlinesWithStats(cell)
@@ -718,7 +737,10 @@ object SafeMarkdownRenderer {
 
         val parsedRows = mutableListOf<List<List<SafeMarkdownInline>>>()
         var rowIndex = startIndex + 2
-        while (rowIndex < lines.size && parsedRows.size < MAX_TABLE_ROWS) {
+        while (rowIndex < lines.size
+            && parsedRows.size < MAX_TABLE_ROWS
+            && usedCells + columnCount <= remainingCellBudget
+        ) {
             val rowLine = lines[rowIndex]
             val rowTrimmed = rowLine.trim()
             if (rowTrimmed.isEmpty()
@@ -750,10 +772,11 @@ object SafeMarkdownRenderer {
                 }
             }
             parsedRows.add(rowInlines)
+            usedCells += columnCount
             rowIndex += 1
         }
 
-        return SafeMarkdownBlock.Table(parsedHeaders, alignments, parsedRows) to rowIndex
+        return Triple(SafeMarkdownBlock.Table(parsedHeaders, alignments, parsedRows), rowIndex, usedCells)
     }
 
     private fun parseTableDelimiterRow(
@@ -841,6 +864,7 @@ object SafeMarkdownRenderer {
         var lastTickPos: HashMap<Int, Int>? = null
         var scan = start
         while (scan < end) {
+            workCounter[0] += 1
             if (trimmed[scan] == '`') {
                 lastTickPos = HashMap()
                 var j = start
@@ -910,11 +934,6 @@ object SafeMarkdownRenderer {
                         inCodeTicks = 0
                     }
                     i += run
-                    continue
-                }
-                if (ch == '\\' && i + 1 < end && trimmed[i + 1] == '|') {
-                    current.append('|')
-                    i += 2
                     continue
                 }
             }
@@ -1384,7 +1403,21 @@ object SafeMarkdownRenderer {
                 }
 
                 is SafeMarkdownBlock.Table -> {
-                    appendTableToModel(out, spans, block, style, onLinkClick)
+                    val headerStart = out.length
+                    block.headers.forEachIndexed { col, cell ->
+                        if (col > 0) out.append(" | ")
+                        appendInlinesToModel(out, spans, cell, style, onLinkClick)
+                    }
+                    if (out.length > headerStart) {
+                        spans.add(RenderedMarkdownSpan.Style(headerStart, out.length, Typeface.BOLD))
+                    }
+                    for (row in block.rows) {
+                        out.append("\n")
+                        row.forEachIndexed { col, cell ->
+                            if (col > 0) out.append(" | ")
+                            appendInlinesToModel(out, spans, cell, style, onLinkClick)
+                        }
+                    }
                 }
 
                 is SafeMarkdownBlock.NumberedItem -> {
@@ -1444,81 +1477,6 @@ object SafeMarkdownRenderer {
         return out
     }
 
-    private fun appendTableToModel(
-        out: StringBuilder,
-        spans: MutableList<RenderedMarkdownSpan>,
-        table: SafeMarkdownBlock.Table,
-        style: SafeMarkdownStyle,
-        onLinkClick: (String) -> Unit
-    ) {
-        val colCount = table.headers.size
-        if (colCount == 0) return
-
-        val colWidths = IntArray(colCount) { col ->
-            flattenInlines(table.headers[col]).length.coerceIn(3, 24)
-        }
-        for (row in table.rows) {
-            for (col in 0 until minOf(colCount, row.size)) {
-                val len = flattenInlines(row[col]).length.coerceIn(3, 24)
-                if (len > colWidths[col]) colWidths[col] = len
-            }
-        }
-
-        val headerStart = out.length
-        appendTableRowToModel(out, spans, table.headers, table.alignments, colWidths, style, onLinkClick)
-        val headerEnd = out.length
-        spans.add(RenderedMarkdownSpan.Style(headerStart, headerEnd, Typeface.BOLD))
-        spans.add(RenderedMarkdownSpan.BackgroundColor(headerStart, headerEnd, style.codeBackgroundColor))
-        spans.add(RenderedMarkdownSpan.Monospace(headerStart, headerEnd))
-
-        out.append("\n")
-        val sepStart = out.length
-        for (col in 0 until colCount) {
-            if (col > 0) out.append("─┼─")
-            out.append("─".repeat(colWidths[col]))
-        }
-        val sepEnd = out.length
-        spans.add(RenderedMarkdownSpan.Monospace(sepStart, sepEnd))
-        spans.add(RenderedMarkdownSpan.ForegroundColor(sepStart, sepEnd, style.secondaryTextColor))
-
-        for (row in table.rows) {
-            out.append("\n")
-            val rowStart = out.length
-            appendTableRowToModel(out, spans, row, table.alignments, colWidths, style, onLinkClick)
-            spans.add(RenderedMarkdownSpan.Monospace(rowStart, out.length))
-        }
-    }
-
-    private fun appendTableRowToModel(
-        out: StringBuilder,
-        spans: MutableList<RenderedMarkdownSpan>,
-        cells: List<List<SafeMarkdownInline>>,
-        alignments: List<SafeMarkdownTableAlignment>,
-        colWidths: IntArray,
-        style: SafeMarkdownStyle,
-        onLinkClick: (String) -> Unit
-    ) {
-        for (col in colWidths.indices) {
-            if (col > 0) {
-                val divStart = out.length
-                out.append(" │ ")
-                spans.add(RenderedMarkdownSpan.ForegroundColor(divStart, out.length, style.secondaryTextColor))
-            }
-            val cellInlines = if (col < cells.size) cells[col] else emptyList()
-            val plainLen = flattenInlines(cellInlines).length
-            val pad = (colWidths[col] - plainLen).coerceAtLeast(0)
-            val align = if (col < alignments.size) alignments[col] else SafeMarkdownTableAlignment.LEFT
-            val leftPad = when (align) {
-                SafeMarkdownTableAlignment.LEFT -> 0
-                SafeMarkdownTableAlignment.CENTER -> pad / 2
-                SafeMarkdownTableAlignment.RIGHT -> pad
-            }
-            val rightPad = pad - leftPad
-            if (leftPad > 0) out.append(" ".repeat(leftPad))
-            appendInlinesToModel(out, spans, cellInlines, style, onLinkClick)
-            if (rightPad > 0) out.append(" ".repeat(rightPad))
-        }
-    }
 
     internal fun toAndroidSpan(span: RenderedMarkdownSpan): Any = when (span) {
         is RenderedMarkdownSpan.Style -> StyleSpan(span.typefaceStyle)

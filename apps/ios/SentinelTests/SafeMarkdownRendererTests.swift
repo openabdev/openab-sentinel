@@ -539,12 +539,71 @@ final class SafeMarkdownRendererTests: XCTestCase {
         XCTAssertTrue(SafeMarkdownRenderer.renderPlainText(tallDoc).contains("k\(extraRows)"))
     }
 
+    func testTableInlineCodePreservesLiteralEscapedPipe() {
+        let md = """
+        | Expr | Status |
+        | --- | --- |
+        | `a \\| b` | ok |
+        """
+        let doc = SafeMarkdownRenderer.parse(md)
+        guard case .table(_, _, let rows) = doc.blocks.first else {
+            return XCTFail("Expected table block")
+        }
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows[0][0], [.code("a \\| b")], "Escaped pipe inside inline code span must stay literal")
+        XCTAssertEqual(rows[0][1], [.text("ok")])
+    }
+
+    func testDocumentLevelTableCountAndTotalCellBudgetsPreventAggregateDoS() {
+        // 1. Chaining more than maxTablesPerDocument small valid tables degrades excess tables to paragraphs
+        let chainedCount = SafeMarkdownRenderer.maxTablesPerDocument + 14
+        let chainedMd = (1...chainedCount).map { i in
+            "| H\(i) | V\(i) |\n| --- | --- |\n| a\(i) | b\(i) |"
+        }.joined(separator: "\n\n")
+
+        let chainedDoc = SafeMarkdownRenderer.parse(chainedMd)
+        let parsedTableCount = chainedDoc.blocks.filter { if case .table = $0 { return true }; return false }.count
+        XCTAssertEqual(parsedTableCount, SafeMarkdownRenderer.maxTablesPerDocument)
+        let chainedPlain = SafeMarkdownRenderer.renderPlainText(chainedDoc)
+        XCTAssertTrue(chainedPlain.contains("H\(chainedCount)"), "Excess tables must degrade to text without data loss")
+
+        // 2. Total cells across all tables in a document must never exceed maxTotalTableCellsPerDocument
+        let cols = 10
+        let rowsPerTable = 10 // 110 cells per table (header + 10 rows) -> 5 tables = 550 cells > 400 cap
+        let header = "| " + (1...cols).map { "C\($0)" }.joined(separator: " | ") + " |"
+        let delim = "| " + (1...cols).map { _ in "---" }.joined(separator: " | ") + " |"
+        let body = (1...rowsPerTable).map { r in
+            "| " + (1...cols).map { c in "v\(r)_\(c)" }.joined(separator: " | ") + " |"
+        }.joined(separator: "\n")
+        let singleTable = [header, delim, body].joined(separator: "\n")
+        let multiMd = Array(repeating: singleTable, count: 5).joined(separator: "\n\n")
+
+        let multiDoc = SafeMarkdownRenderer.parse(multiMd)
+        let totalCells = multiDoc.blocks.reduce(0) { acc, block in
+            if case .table(let headers, _, let rows) = block {
+                return acc + headers.count * (1 + rows.count)
+            }
+            return acc
+        }
+        XCTAssertGreaterThan(totalCells, 0)
+        XCTAssertLessThanOrEqual(totalCells, SafeMarkdownRenderer.maxTotalTableCellsPerDocument)
+        XCTAssertTrue(SafeMarkdownRenderer.renderPlainText(multiDoc).contains("v10_10"))
+    }
+
     func testAdversarialTablesAndTaskListsScaleNearLinearly() {
         let halfN = 10_000
         let fullN = 20_000
 
+        // All table corpora include valid delimiter rows so they genuinely enter splitTableRow (B5 AC3).
         let corpora: [(String, (Int) -> String)] = [
-            ("table_20k_pipes", { String(repeating: "|a", count: $0) }),
+            ("table_20k_pipes_with_delim", { String(repeating: "|a", count: $0) + "\n| --- |" }),
+            ("table_16_cols_long_cells", { n in
+                let cell = String(repeating: "x", count: max(10, n / 32))
+                let h = "| " + (1...16).map { "H\($0)" }.joined(separator: " | ") + " |"
+                let d = "| " + (1...16).map { _ in "---" }.joined(separator: " | ") + " |"
+                let r = "| " + (1...16).map { _ in cell }.joined(separator: " | ") + " |"
+                return [h, d, r].joined(separator: "\n")
+            }),
             ("table_500_cols", { n in
                 let cols = max(50, n / 40) // 250 cols vs 500 cols
                 let h = String(repeating: "| col ", count: cols) + "|"
@@ -552,11 +611,11 @@ final class SafeMarkdownRendererTests: XCTestCase {
                 let r = String(repeating: "| val ", count: cols) + "|"
                 return [h, d, r].joined(separator: "\n")
             }),
-            ("table_unclosed_pipe_rows", { n in
-                String(repeating: "| a | b | c |\n", count: n / 10)
-            }),
             ("table_many_body_rows", { n in
-                "| a | b |\n| --- | --- |\n" + String(repeating: "| 1 | 2 |\n", count: n / 10)
+                "| a | b | c |\n| --- | --- | --- |\n" + String(repeating: "| 1 | 2 | 3 |\n", count: n / 10)
+            }),
+            ("table_chained_many_tables", { n in
+                String(repeating: "| a | b |\n| --- | --- |\n| 1 | 2 |\n\n", count: n / 30)
             }),
             ("table_unmatched_backticks_pipes", { n in
                 String(repeating: "| `a | b ", count: n / 8) + "\n| --- | --- |"

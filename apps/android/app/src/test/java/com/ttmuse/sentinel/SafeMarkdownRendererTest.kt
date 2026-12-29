@@ -11,7 +11,9 @@ import android.text.style.RelativeSizeSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
+import android.view.MotionEvent
 import com.ttmuse.sentinel.ui.InlineExpandedCardState
+import com.ttmuse.sentinel.ui.MarkdownTableHorizontalScrollView
 import com.ttmuse.sentinel.ui.MarkdownTextViewHost
 import com.ttmuse.sentinel.ui.RenderedMarkdownSpan
 import com.ttmuse.sentinel.ui.SafeMarkdownBlock
@@ -731,7 +733,6 @@ class SafeMarkdownRendererTest {
         assertTrue(plain.contains("Pipe | Test | Spec (https://example.com/spec) | 95"))
 
         val rendered = SafeMarkdownRenderer.renderToSpanModel(md, testStyle) {}
-        assertTrue(rendered.text.contains("─┼─"))
         val linkSpans = rendered.spans.filterIsInstance<RenderedMarkdownSpan.ClickableLink>()
         assertEquals(1, linkSpans.size)
         assertEquals("https://example.com/spec", linkSpans.single().url)
@@ -807,12 +808,112 @@ class SafeMarkdownRendererTest {
     }
 
     @Test
+    fun tableInlineCodePreservesLiteralEscapedPipe() {
+        val md = """
+            | Expr | Status |
+            | --- | --- |
+            | `a \| b` | ok |
+        """.trimIndent()
+        val doc = SafeMarkdownRenderer.parse(md)
+        val table = doc.blocks.firstOrNull() as? SafeMarkdownBlock.Table
+        assertNotNull(table)
+        assertEquals(1, table!!.rows.size)
+        assertEquals(listOf(SafeMarkdownInline.Code("a \\| b")), table.rows[0][0])
+        assertEquals(listOf(SafeMarkdownInline.Text("ok")), table.rows[0][1])
+    }
+
+    @Test
+    fun documentLevelTableCountAndTotalCellBudgetsPreventAggregateDoS() {
+        // 1. Chaining more than MAX_TABLES_PER_DOCUMENT small valid tables degrades excess tables to paragraphs
+        val chainedCount = SafeMarkdownRenderer.MAX_TABLES_PER_DOCUMENT + 14
+        val chainedMd = (1..chainedCount).joinToString("\n\n") { i ->
+            "| H$i | V$i |\n| --- | --- |\n| a$i | b$i |"
+        }
+        val chainedDoc = SafeMarkdownRenderer.parse(chainedMd)
+        val parsedTableCount = chainedDoc.blocks.count { it is SafeMarkdownBlock.Table }
+        assertEquals(SafeMarkdownRenderer.MAX_TABLES_PER_DOCUMENT, parsedTableCount)
+        assertTrue(SafeMarkdownRenderer.renderPlainText(chainedDoc).contains("H$chainedCount"))
+
+        // 2. Total cells across all tables in a document must never exceed MAX_TOTAL_TABLE_CELLS_PER_DOCUMENT
+        val cols = 10
+        val rowsPerTable = 10 // 110 cells per table -> 5 tables = 550 cells > 400 cap
+        val header = "| " + (1..cols).joinToString(" | ") { "C$it" } + " |"
+        val delim = "| " + (1..cols).joinToString(" | ") { "---" } + " |"
+        val body = (1..rowsPerTable).joinToString("\n") { r ->
+            "| " + (1..cols).joinToString(" | ") { c -> "v${r}_$c" } + " |"
+        }
+        val singleTable = "$header\n$delim\n$body"
+        val multiMd = List(5) { singleTable }.joinToString("\n\n")
+
+        val multiDoc = SafeMarkdownRenderer.parse(multiMd)
+        val totalCells = multiDoc.blocks.filterIsInstance<SafeMarkdownBlock.Table>()
+            .sumOf { it.headers.size * (1 + it.rows.size) }
+        assertTrue("Expected at least one parsed table", totalCells > 0)
+        assertTrue(
+            "Total cells ($totalCells) must not exceed ${SafeMarkdownRenderer.MAX_TOTAL_TABLE_CELLS_PER_DOCUMENT}",
+            totalCells <= SafeMarkdownRenderer.MAX_TOTAL_TABLE_CELLS_PER_DOCUMENT
+        )
+        assertTrue(SafeMarkdownRenderer.renderPlainText(multiDoc).contains("v10_10"))
+    }
+
+    @Test
+    fun wideTableHorizontalScrollViewDisallowsParentSwipeIntercept() {
+        val calls = mutableListOf<Boolean>()
+        // Scrollable wide table: ACTION_DOWN and ACTION_MOVE must requestDisallowInterceptTouchEvent(true)
+        MarkdownTableHorizontalScrollView.applyTouchInterceptPolicy(
+            actionMasked = MotionEvent.ACTION_DOWN,
+            canScrollHorizontally = true,
+            requestDisallowIntercept = { calls.add(it) }
+        )
+        MarkdownTableHorizontalScrollView.applyTouchInterceptPolicy(
+            actionMasked = MotionEvent.ACTION_MOVE,
+            canScrollHorizontally = true,
+            requestDisallowIntercept = { calls.add(it) }
+        )
+        MarkdownTableHorizontalScrollView.applyTouchInterceptPolicy(
+            actionMasked = MotionEvent.ACTION_UP,
+            canScrollHorizontally = true,
+            requestDisallowIntercept = { calls.add(it) }
+        )
+        assertEquals(listOf(true, true, false), calls)
+
+        // Non-scrollable narrow table: must NOT block parent card swipe on DOWN/MOVE
+        calls.clear()
+        MarkdownTableHorizontalScrollView.applyTouchInterceptPolicy(
+            actionMasked = MotionEvent.ACTION_DOWN,
+            canScrollHorizontally = false,
+            requestDisallowIntercept = { calls.add(it) }
+        )
+        MarkdownTableHorizontalScrollView.applyTouchInterceptPolicy(
+            actionMasked = MotionEvent.ACTION_MOVE,
+            canScrollHorizontally = false,
+            requestDisallowIntercept = { calls.add(it) }
+        )
+        assertTrue("Non-scrollable table should not block parent swipe", calls.isEmpty())
+
+        // Verify InlineExpandedCardView wires MarkdownTableHorizontalScrollView & SafeMarkdownRenderer has no dead appendTableToModel
+        val viewSource = File("src/main/java/com/ttmuse/sentinel/ui/InlineExpandedCardView.kt").readText()
+        assertTrue(viewSource.contains("MarkdownTableHorizontalScrollView(context)"))
+        assertTrue(viewSource.contains("requestDisallowInterceptTouchEvent(disallow)"))
+        val rendererSource = File("src/main/java/com/ttmuse/sentinel/ui/SafeMarkdownRenderer.kt").readText()
+        assertFalse("Dead appendTableToModel must be removed", rendererSource.contains("appendTableToModel"))
+    }
+
+    @Test
     fun adversarialTablesAndTaskListsScaleNearLinearly() {
         val halfN = 10_000
         val fullN = 20_000
 
+        // All table corpora include valid delimiter rows so they genuinely enter splitTableRow (B5 AC3).
         val corpora = listOf(
-            "table_20k_pipes" to { n: Int -> "|a".repeat(n) },
+            "table_20k_pipes_with_delim" to { n: Int -> "|a".repeat(n) + "\n| --- |" },
+            "table_16_cols_long_cells" to { n: Int ->
+                val cell = "x".repeat((n / 32).coerceAtLeast(10))
+                val h = "| " + (1..16).joinToString(" | ") { "H$it" } + " |"
+                val d = "| " + (1..16).joinToString(" | ") { "---" } + " |"
+                val r = "| " + (1..16).joinToString(" | ") { cell } + " |"
+                "$h\n$d\n$r"
+            },
             "table_500_cols" to { n: Int ->
                 val cols = (n / 40).coerceAtLeast(50) // 250 cols vs 500 cols
                 val h = "| col ".repeat(cols) + "|"
@@ -820,8 +921,8 @@ class SafeMarkdownRendererTest {
                 val r = "| val ".repeat(cols) + "|"
                 "$h\n$d\n$r"
             },
-            "table_unclosed_pipe_rows" to { n: Int -> "| a | b | c |\n".repeat(n / 10) },
-            "table_many_body_rows" to { n: Int -> "| a | b |\n| --- | --- |\n" + "| 1 | 2 |\n".repeat(n / 10) },
+            "table_many_body_rows" to { n: Int -> "| a | b | c |\n| --- | --- | --- |\n" + "| 1 | 2 | 3 |\n".repeat(n / 10) },
+            "table_chained_many_tables" to { n: Int -> "| a | b |\n| --- | --- |\n| 1 | 2 |\n\n".repeat(n / 30) },
             "table_unmatched_backticks_pipes" to { n: Int -> "| `a | b ".repeat(n / 8) + "\n| --- | --- |" },
             "task_list_thousands" to { n: Int -> "- [ ] todo **item** `x`\n- [x] done\n".repeat(n / 20) }
         )

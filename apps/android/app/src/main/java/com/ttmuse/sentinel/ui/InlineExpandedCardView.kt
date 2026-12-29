@@ -1236,7 +1236,7 @@ class InlineExpandedCardView(
         zebraBgColor: Int,
         density: Float
     ): View {
-        val scrollView = HorizontalScrollView(context).apply {
+        val scrollView = MarkdownTableHorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = true
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1320,5 +1320,44 @@ class InlineExpandedCardView(
 
         scrollView.addView(tableLayout)
         return scrollView
+    }
+}
+
+/**
+ * HorizontalScrollView for wide GFM Markdown tables (`#489` B5 F1).
+ * Claims horizontal touch gestures from ancestor card swipe handlers whenever
+ * the table can actually scroll horizontally, preventing accidental approve/reject
+ * swipes while panning wide tables.
+ */
+internal class MarkdownTableHorizontalScrollView(context: Context) : HorizontalScrollView(context) {
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val canScroll = canScrollHorizontally(-1) || canScrollHorizontally(1)
+        val disallow = decideDisallowParentIntercept(ev.actionMasked, canScroll)
+        if (disallow != null) {
+            parent?.requestDisallowInterceptTouchEvent(disallow)
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    companion object {
+        internal fun decideDisallowParentIntercept(
+            actionMasked: Int,
+            canScrollHorizontally: Boolean
+        ): Boolean? = when (actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> if (canScrollHorizontally) true else null
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> false
+            else -> null
+        }
+
+        internal fun applyTouchInterceptPolicy(
+            actionMasked: Int,
+            canScrollHorizontally: Boolean,
+            requestDisallowIntercept: (Boolean) -> Unit
+        ) {
+            val decision = decideDisallowParentIntercept(actionMasked, canScrollHorizontally)
+            if (decision != null) {
+                requestDisallowIntercept(decision)
+            }
+        }
     }
 }
