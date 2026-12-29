@@ -1,0 +1,47 @@
+name: rust-pr-ci
+
+on:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - ".github/workflows/rust-pr-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-pr-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-check:
+    name: Rust fmt, clippy, and unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Clippy (ap-core, sentinel-gate-core, ap-proxy)
+        run: cargo clippy -p ap-core -p sentinel-gate-core -p ap-proxy --no-deps --lib --tests
+
+      - name: Test ap-core
+        run: cargo test -p ap-core
+
+      - name: Test sentinel-gate-core
+        run: cargo test -p sentinel-gate-core
+
+      - name: Test ap-proxy (lib)
+        # Skip netguard::tests on GitHub-hosted CI runners because those tests
+        # depend on host-specific netfilter/status-file ownership, rules-path,
+        # and strict umask (non-group-writable) environment assumptions rather
+        # than indicating broken proxy code.
+        run: cargo test -p ap-proxy --lib -- --test-threads=1 --skip netguard::tests
