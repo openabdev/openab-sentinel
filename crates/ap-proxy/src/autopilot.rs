@@ -781,6 +781,18 @@ fn scan_text_patterns(text: &str, push_cat: &mut impl FnMut(&'static str, RiskLe
     if contains_tailnet_hostname(text) {
         push_cat("infra_tailnet_host", RiskLevel::Orange);
     }
+    if contains_host_port(text) {
+        push_cat("infra_host_port", RiskLevel::Orange);
+    }
+    if contains_apple_udid(text) {
+        push_cat("infra_device_udid", RiskLevel::Orange);
+    }
+    if contains_hex_device_key(text) {
+        push_cat("infra_device_key", RiskLevel::Orange);
+    }
+    if contains_local_fs_path(text) {
+        push_cat("infra_local_path", RiskLevel::Orange);
+    }
 }
 
 fn contains_private_key_block(text: &str) -> bool {
@@ -951,6 +963,431 @@ fn contains_tailnet_hostname(text: &str) -> bool {
             }
         }
         i += 1;
+    }
+    false
+}
+
+fn parse_ipv4_quad(candidate: &str) -> Option<[u8; 4]> {
+    let mut parts = candidate.split('.');
+    let a = parts.next()?;
+    let b = parts.next()?;
+    let c = parts.next()?;
+    let d = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let parse_octet = |s: &str| -> Option<u8> {
+        if s.is_empty() || (s.len() > 1 && s.starts_with('0')) {
+            return None;
+        }
+        s.parse::<u8>().ok()
+    };
+    Some([
+        parse_octet(a)?,
+        parse_octet(b)?,
+        parse_octet(c)?,
+        parse_octet(d)?,
+    ])
+}
+
+/// Unambiguous 2-label bare `host:port` suffixes: classic non-word RFC/IANA gTLDs plus
+/// internal infrastructure suffixes (none overlap with common code properties or file extensions).
+fn is_unambiguous_two_label_suffix(tld_lower: &str) -> bool {
+    matches!(
+        tld_lower,
+        "com"
+            | "net"
+            | "org"
+            | "edu"
+            | "gov"
+            | "mil"
+            | "arpa"
+            | "local"
+            | "internal"
+            | "lan"
+            | "corp"
+            | "localdomain"
+            | "private"
+            | "tailnet"
+            | "svc"
+            | "intranet"
+    )
+}
+
+/// Multi-dot source/build/artifact file extensions excluded from bare 3+ label `host:port`
+/// shape matching (e.g. `build.gradle.kts:15`, `app.min.js:42`).
+fn is_multidot_file_extension(ext_lower: &str) -> bool {
+    matches!(
+        ext_lower,
+        "kts"
+            | "kt"
+            | "gradle"
+            | "js"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "css"
+            | "scss"
+            | "map"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "xml"
+            | "html"
+            | "md"
+            | "txt"
+            | "rs"
+            | "py"
+            | "go"
+            | "java"
+            | "swift"
+            | "rb"
+            | "php"
+            | "sh"
+            | "sql"
+            | "lock"
+            | "log"
+            | "csv"
+            | "gz"
+            | "tar"
+            | "zip"
+            | "wasm"
+            | "plist"
+            | "strings"
+            | "pbxproj"
+            | "xcconfig"
+    )
+}
+
+fn is_rfc3986_userinfo_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'%'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+        )
+}
+
+/// Returns `true` if `text[..start]` ends with any RFC 3986-valid URI scheme (`scheme://`,
+/// excluding `file://`), optionally followed by RFC 3986 `userinfo@`
+/// (e.g. `https://user=svc@example.io:443`, `git://example.com:9418`, `xyz://203.0.114.9:8443`).
+fn has_network_url_scheme_before(text: &str, start: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut scheme_after = start;
+    if scheme_after > 0 && bytes[scheme_after - 1] == b'@' {
+        let mut u = scheme_after - 1;
+        while u > 0 && is_rfc3986_userinfo_byte(bytes[u - 1]) {
+            u -= 1;
+        }
+        if u < scheme_after - 1 {
+            scheme_after = u;
+        }
+    }
+    if scheme_after < 4 || !bytes[..scheme_after].ends_with(b"://") {
+        return false;
+    }
+    let scheme_end = scheme_after - 3;
+    let mut s = scheme_end;
+    while s > 0
+        && (bytes[s - 1].is_ascii_alphanumeric() || matches!(bytes[s - 1], b'+' | b'-' | b'.'))
+    {
+        s -= 1;
+    }
+    if s == scheme_end || !bytes[s].is_ascii_alphabetic() {
+        return false;
+    }
+    let boundary_ok = s == 0
+        || !(bytes[s - 1].is_ascii_alphanumeric()
+            || matches!(bytes[s - 1], b'+' | b'-' | b'.' | b'_'));
+    if !boundary_ok {
+        return false;
+    }
+    !text[s..scheme_end].eq_ignore_ascii_case("file")
+}
+
+fn contains_host_port(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (colon, &b) in bytes.iter().enumerate() {
+        if b != b':' || colon == 0 || colon + 1 >= bytes.len() {
+            continue;
+        }
+        // Parse explicit port in 1..=65535 without leading zeros.
+        let port_start = colon + 1;
+        if !(b'1'..=b'9').contains(&bytes[port_start]) {
+            continue;
+        }
+        let mut port_end = port_start;
+        while port_end < bytes.len() && bytes[port_end].is_ascii_digit() {
+            port_end += 1;
+        }
+        let port_len = port_end - port_start;
+        if port_len == 0 || port_len > 5 {
+            continue;
+        }
+        // Reject `:12:34` (timestamps/IPv6), `:1.2` (dotted versions), and trailing alphanumerics.
+        if port_end < bytes.len() {
+            let next = bytes[port_end];
+            if next.is_ascii_alphanumeric() || next == b':' {
+                continue;
+            }
+            if next == b'.'
+                && port_end + 1 < bytes.len()
+                && bytes[port_end + 1].is_ascii_alphanumeric()
+            {
+                continue;
+            }
+        }
+        let Ok(port) = text[port_start..port_end].parse::<u32>() else {
+            continue;
+        };
+        if !(1..=65535).contains(&port) {
+            continue;
+        }
+
+        // Walk backwards to extract the candidate host (ASCII `[a-zA-Z0-9.-]`).
+        let mut start = colon;
+        while start > 0
+            && (bytes[start - 1].is_ascii_alphanumeric()
+                || bytes[start - 1] == b'.'
+                || bytes[start - 1] == b'-')
+        {
+            start -= 1;
+        }
+        if start == colon {
+            continue;
+        }
+        let has_url_scheme = has_network_url_scheme_before(text, start);
+        if start > 0 {
+            let prev = bytes[start - 1];
+            if prev == b'_' || prev == b':' {
+                continue;
+            }
+            // Reject relative file paths like `src/foo.rs:42` while allowing `scheme://[user@]host:port`.
+            if prev == b'/' && !has_url_scheme {
+                continue;
+            }
+        }
+
+        let host = &text[start..colon];
+        if !host.contains('.')
+            || host.starts_with('.')
+            || host.ends_with('.')
+            || host.starts_with('-')
+            || host.ends_with('-')
+        {
+            continue;
+        }
+
+        // Branch 1: IPv4:port (excluding RFC 5737 doc IPs, loopback, and unspecified `0.x.x.x`).
+        if let Some(ip) = parse_ipv4_quad(host) {
+            if !is_rfc5737_or_loopback(ip) && ip[0] != 0 {
+                return true;
+            }
+            continue;
+        }
+
+        // Validate DNS label syntax (and uniform case per label to reject MixedCase code chains).
+        let labels: Vec<&str> = host.split('.').collect();
+        if labels.len() < 2 {
+            continue;
+        }
+        let labels_valid = labels.iter().all(|label| {
+            let has_lower = label.bytes().any(|c| c.is_ascii_lowercase());
+            let has_upper = label.bytes().any(|c| c.is_ascii_uppercase());
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && !(has_lower && has_upper)
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        });
+        if !labels_valid {
+            continue;
+        }
+        let tld = labels[labels.len() - 1];
+        if !(2..=24).contains(&tld.len()) || !tld.bytes().all(|c| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        let host_lower = host.to_ascii_lowercase();
+        if host_lower == "localhost.localdomain" {
+            continue;
+        }
+        // Port 80/443 exemption applies ONLY to GitHub itself.
+        if (port == 80 || port == 443)
+            && (host_lower == "github.com"
+                || host_lower.ends_with(".github.com")
+                || host_lower.ends_with(".githubusercontent.com"))
+        {
+            continue;
+        }
+
+        // Branch 2: Explicit URL-scheme-prefixed `scheme://[userinfo@]host:port`.
+        if has_url_scheme {
+            return true;
+        }
+
+        // Branch 3: Shape-based bare `host:port` (no public TLD allowlist):
+        // - `>= 3` labels: any valid uniform-case DNS FQDN whose final label is not a multi-dot
+        //   file extension (catches `api.example.io:8443`, `runner.example.dev:2222`,
+        //   `vpn.acme.network:8443`, `host.example.net:8444`, `*.ts.net:8444`, etc.).
+        // - `2` labels: unambiguous RFC/infra suffixes (`example.com:443`, `box.local:22`,
+        //   `api.internal:8080`) while blocking `foo.bar:8080`, `std.io:80`, `main.rs:42`, etc.
+        let tld_lower = tld.to_ascii_lowercase();
+        if (labels.len() >= 3 && !is_multidot_file_extension(&tld_lower))
+            || (labels.len() == 2 && is_unambiguous_two_label_suffix(&tld_lower))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects Apple-style hardware UDIDs (`8hex-16hex`, e.g. `00001111-0011223344556677`).
+///
+/// Strict token boundaries ensure standard UUIDs (`8-4-4-4-12`) and 40-char Git commit SHAs
+/// do not false-positive.
+fn contains_apple_udid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 25 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 25 {
+        if bytes[i + 8] != b'-' {
+            continue;
+        }
+        let before_ok = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'-'
+                || bytes[i - 1] == b'_');
+        let after_ok = i + 25 == bytes.len()
+            || !(bytes[i + 25].is_ascii_alphanumeric()
+                || bytes[i + 25] == b'-'
+                || bytes[i + 25] == b'_');
+        if before_ok
+            && after_ok
+            && bytes[i..i + 8].iter().all(u8::is_ascii_hexdigit)
+            && bytes[i + 9..i + 25].iter().all(u8::is_ascii_hexdigit)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects hex device keys / internal device identifiers such as `ios_b32e3b0ff0b3`.
+fn contains_hex_device_key(text: &str) -> bool {
+    const PREFIXES: &[&[u8]] = &[
+        b"ios_",
+        b"android_",
+        b"macos_",
+        b"mac_",
+        b"dev_",
+        b"device_",
+        b"node_",
+        b"sim_",
+        b"ipados_",
+        b"watchos_",
+        b"linux_",
+    ];
+    let bytes = text.as_bytes();
+    for &prefix in PREFIXES {
+        let plen = prefix.len();
+        if bytes.len() < plen + 8 {
+            continue;
+        }
+        let mut i = 0;
+        while i + plen + 8 <= bytes.len() {
+            if bytes[i..i + plen].eq_ignore_ascii_case(prefix) {
+                let before_ok =
+                    i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                if before_ok {
+                    let tail_start = i + plen;
+                    let mut j = tail_start;
+                    while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                        j += 1;
+                    }
+                    let tail_len = j - tail_start;
+                    let after_ok =
+                        j == bytes.len() || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
+                    if after_ok && (8..=64).contains(&tail_len) {
+                        let has_digit = bytes[tail_start..j].iter().any(u8::is_ascii_digit);
+                        if has_digit || tail_len >= 12 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Detects local Unix/macOS filesystem paths (`/Users/...`, `/home/...`, `/etc/...`, etc.)
+/// while ignoring GitHub URLs (`.../blob/main/etc/...`), lowercase `/users/` API paths,
+/// and relative repo paths (`./etc/...`, `crates/foo/etc/...`).
+fn has_file_uri_prefix_before(bytes: &[u8], i: usize) -> bool {
+    let check_scheme = |prefix_len: usize, expected: &[u8]| -> bool {
+        if i < prefix_len {
+            return false;
+        }
+        let start = i - prefix_len;
+        let boundary_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        boundary_ok && bytes[start..i].eq_ignore_ascii_case(expected)
+    };
+    check_scheme(7, b"file://") || check_scheme(16, b"file://localhost")
+}
+
+fn contains_local_fs_path(text: &str) -> bool {
+    const PREFIXES: &[&[u8]] = &[
+        b"/Users/",
+        b"/home/",
+        b"/etc/",
+        b"/root/",
+        b"/private/etc/",
+        b"/private/var/",
+    ];
+    let bytes = text.as_bytes();
+    for &prefix in PREFIXES {
+        let plen = prefix.len();
+        if bytes.len() <= plen {
+            continue;
+        }
+        let mut i = 0;
+        while i + plen < bytes.len() {
+            if &bytes[i..i + plen] == prefix {
+                let has_file_uri = has_file_uri_prefix_before(bytes, i);
+                let before_ok = i == 0
+                    || has_file_uri
+                    || !(bytes[i - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[i - 1], b'.' | b'-' | b'_' | b'/'));
+                let next = bytes[i + plen];
+                let next_ok = next.is_ascii_alphanumeric() || matches!(next, b'.' | b'_' | b'-');
+                if before_ok && next_ok {
+                    return true;
+                }
+            }
+            i += 1;
+        }
     }
     false
 }
@@ -4028,6 +4465,352 @@ MIIE..."}"#;
             assert_eq!(
                 evaluate_autopilot(d.final_tier, AutopilotMaxTier::Orange, true, true),
                 AutopilotOutcome::ManualHold
+            );
+        }
+    }
+
+    #[test]
+    fn pattern_scan_infra_identifiers_positive_corpus() {
+        let overrides = TierOverrides::seeded_defaults();
+        let comment_path = "/repos/openabdev/openab-sentinel/issues/99/comments";
+
+        let positive_cases: &[(&str, &str, &[&str])] = &[
+            (
+                "bare_tailnet_ipv4",
+                r#"{"body":"host 100.64.0.1 is up"}"#,
+                &["infra_tailnet_ip"],
+            ),
+            (
+                "bare_tailnet_ipv4_alt",
+                r#"{"body":"ping 100.64.0.42"}"#,
+                &["infra_tailnet_ip"],
+            ),
+            (
+                "bare_rfc1918_ipv4",
+                r#"{"body":"lan host 192.168.50.10"}"#,
+                &["infra_private_ip"],
+            ),
+            (
+                "ipv4_with_port_tailnet",
+                r#"{"body":"connect to 100.64.0.1:5555"}"#,
+                &["infra_tailnet_ip", "infra_host_port"],
+            ),
+            (
+                "ipv4_with_port_private",
+                r#"{"body":"proxy at 192.168.50.10:8080."}"#,
+                &["infra_private_ip", "infra_host_port"],
+            ),
+            (
+                "ipv4_with_port_public",
+                r#"{"body":"upstream 203.0.114.9:8443"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port",
+                r#"{"body":"endpoint host.example.net:8444"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port_url",
+                r#"{"body":"see https://host.example.net:8444/api/v1"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port_local",
+                r#"{"body":"ssh box.local:22"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port_internal",
+                r#"{"body":"proxy api.internal:8080 and svc.default.cluster.local:9000"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port_scheme_ssh",
+                r#"{"body":"connect ssh://runner.example.dev:2222"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port_non_github_443_control",
+                r#"{"body":"upstream example.com:443"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port_scheme_userinfo_https",
+                r#"{"body":"fetch https://user@example.com:443/path"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port_scheme_userinfo_postgres",
+                r#"{"body":"db postgres://user@example.com:5432/db"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port_fqdn_io",
+                r#"{"body":"gateway api.example.io:8443"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port_fqdn_dev",
+                r#"{"body":"agent runner.example.dev:2222"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port_fqdn_network",
+                r#"{"body":"peer vpn.acme.network:8443"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "r3_f1_unrecognized_scheme_ipv4_port",
+                r#"{"body":"tunnel xyz://203.0.114.9:8443"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "r3_f1_git_scheme_host_port",
+                r#"{"body":"clone git://example.com:9418/repo"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "r3_f1_ldap_scheme_host_port",
+                r#"{"body":"dir ldap://example.com:389/path"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "r3_f1_rfc3986_userinfo_subdelim_eq",
+                r#"{"body":"auth https://user=svc@example.io:443"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "tailnet_host_bare",
+                r#"{"body":"node demo.tail00000.ts.net"}"#,
+                &["infra_tailnet_host"],
+            ),
+            (
+                "tailnet_host_with_port",
+                r#"{"body":"gateway demo.tail00000.ts.net:8444"}"#,
+                &["infra_tailnet_host", "infra_host_port"],
+            ),
+            (
+                "apple_udid_synthetic_digits",
+                r#"{"body":"device udid=00001111-0011223344556677"}"#,
+                &["infra_device_udid"],
+            ),
+            (
+                "apple_udid_synthetic_hex_upper",
+                r#"{"body":"target 00008110-001238301486801E"}"#,
+                &["infra_device_udid"],
+            ),
+            (
+                "apple_udid_synthetic_hex_lower",
+                r#"{"body":"target 0000aaaa-00112233445566ff"}"#,
+                &["infra_device_udid"],
+            ),
+            (
+                "hex_device_key_ios",
+                r#"{"body":"device key ios_b32e3b0ff0b3"}"#,
+                &["infra_device_key"],
+            ),
+            (
+                "hex_device_key_android",
+                r#"{"body":"runner android_1a2b3c4d5e6f"}"#,
+                &["infra_device_key"],
+            ),
+            (
+                "hex_device_key_macos",
+                r#"{"body":"host macos_deadbeef01"}"#,
+                &["infra_device_key"],
+            ),
+            (
+                "hex_device_key_dev",
+                r#"{"body":"id=dev_0123456789ab"}"#,
+                &["infra_device_key"],
+            ),
+            (
+                "local_path_macos_users",
+                r#"{"body":"workspace at /Users/example/work/app"}"#,
+                &["infra_local_path"],
+            ),
+            (
+                "local_path_linux_home",
+                r#"{"body":"repo in /home/example/project"}"#,
+                &["infra_local_path"],
+            ),
+            (
+                "local_path_etc",
+                r#"{"body":"edited /etc/hosts on box"}"#,
+                &["infra_local_path"],
+            ),
+            (
+                "local_path_file_uri",
+                r#"{"body":"link file:///Users/example/work/notes.md"}"#,
+                &["infra_local_path"],
+            ),
+            (
+                "local_path_file_uri_uppercase_scheme",
+                r#"{"body":"link FILE:///Users/example/work/notes.md"}"#,
+                &["infra_local_path"],
+            ),
+            (
+                "local_path_file_uri_localhost_authority",
+                r#"{"body":"link file://localhost/Users/example/work and FILE://LOCALHOST/home/example/app"}"#,
+                &["infra_local_path"],
+            ),
+            (
+                "local_path_json_escaped",
+                r#"{"body":"dir \u002fUsers\u002fexample\u002fwork"}"#,
+                &["infra_local_path"],
+            ),
+        ];
+
+        for &(label, body, expected_cats) in positive_cases {
+            let d = classify_tier_decision(&overrides, "POST", comment_path, Some(body.as_bytes()));
+            assert_eq!(
+                d.pattern_tier,
+                RiskLevel::Orange,
+                "{label}: expected pattern_tier Orange, got {d:?}"
+            );
+            assert_eq!(
+                d.final_tier,
+                RiskLevel::Orange,
+                "{label}: expected final_tier Orange, got {d:?}"
+            );
+            assert!(
+                !d.scan_categories.is_empty(),
+                "{label}: expected at least one scan category hit"
+            );
+            for &cat in expected_cats {
+                assert!(
+                    d.scan_categories.iter().any(|c| c == cat),
+                    "{label}: expected category {cat:?} in {:?}",
+                    d.scan_categories
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pattern_scan_infra_identifiers_negative_corpus() {
+        let overrides = TierOverrides::seeded_defaults();
+        let comment_path = "/repos/openabdev/openab-sentinel/issues/99/comments";
+
+        let negative_cases: &[(&str, &str)] = &[
+            (
+                "ordinary_prose_en",
+                r#"{"body":"Looks good to me! Please merge once CI is green."}"#,
+            ),
+            (
+                "ordinary_prose_zh",
+                r#"{"body":"這份修改很清楚，測試都通過後就可以合併。"}"#,
+            ),
+            (
+                "github_pr_url",
+                r#"{"body":"See https://github.com/openabdev/openab-sentinel/pull/515 for context."}"#,
+            ),
+            (
+                "github_blob_etc_url",
+                r#"{"body":"Config at https://github.com/openabdev/openab-sentinel/blob/main/etc/sentinel.toml"}"#,
+            ),
+            (
+                "github_tree_home_url",
+                r#"{"body":"Page at https://github.com/openabdev/openab-sentinel/tree/main/home/index.ts"}"#,
+            ),
+            (
+                "github_api_users_path",
+                r#"{"body":"Calls GET /users/octocat/repos on https://api.github.com/users/octocat"}"#,
+            ),
+            (
+                "github_https_explicit_443",
+                r#"{"body":"Upstream https://github.com:443/openabdev/openab-sentinel"}"#,
+            ),
+            (
+                "commit_shas_and_ranges",
+                r#"{"body":"Fixed in deadbeef and 0123456789abcdef0123456789abcdef01234567 (range deadbeef..cafebabe)."}"#,
+            ),
+            (
+                "standard_uuid",
+                r#"{"body":"Correlation id 550e8400-e29b-41d4-a716-446655440000 recorded."}"#,
+            ),
+            (
+                "version_numbers",
+                r#"{"body":"Bumped from 0.2.0 to v1.11.1 (also tested 10.0.1 and v1.2.3.4)."}"#,
+            ),
+            (
+                "iso_timestamps_and_dates",
+                r#"{"body":"Incident observed on 2026-12-29 at 2026-12-29T04:12:33Z (12:34:56 UTC)."}"#,
+            ),
+            (
+                "source_file_line_refs",
+                r#"{"body":"Check crates/ap-proxy/src/autopilot.rs:782, main.rs:42, README.md:10, readme.txt:10, main.py:42, build.gradle:50, build.gradle.kts:15, package.json:12, and com.example.App:123."}"#,
+            ),
+            (
+                "b11_code_object_and_version_colon_expressions",
+                r#"{"body":"Values foo.bar:8080, app.config:80, user.profile:123, obj.prop:3000, module.export:443, self.host:8080, my.server:3000, std.io:80, and v1.2:8080 are not infra endpoints."}"#,
+            ),
+            (
+                "b4_udid_negative_commit_shas_and_urls",
+                r#"{"body":"Commit 0123456789abcdef0123456789abcdef01234567 at https://github.com/openabdev/openab-sentinel/commit/8fc3d01c35fd61599820eb9950cc843ed0e2aa3e"}"#,
+            ),
+            (
+                "b4_udid_negative_hex_digests_and_24_32_hex",
+                r#"{"body":"Hashes 0123456789abcdef01234567, 0123456789abcdef0123456789abcdef, md5=d41d8cd98f00b204e9800998ecf8427e, sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+            ),
+            (
+                "b4_udid_negative_non_hex_and_wrong_length_hyphenated",
+                r#"{"body":"Non-UDIDs 0000811g-001238301486801E, deadbeef-001238301486801Z, 0008110-001238301486801E, 000008110-001238301486801E, 00008110-001238301486801, 00008110-001238301486801EA, x00001111-0011223344556677, 00001111-0011223344556677-extra"}"#,
+            ),
+            (
+                "code_identifiers",
+                r#"{"body":"Updated ios_build_config, dev_server, node_modules, device_manager, android_sdk_version, and mac_address_len."}"#,
+            ),
+            (
+                "loopback_and_rfc5737_allowlist",
+                r#"{"body":"Docs use 127.0.0.1, 127.0.0.1:8080, localhost:8080, 192.0.2.10:8080, 198.51.100.5:443, 203.0.113.9:8443, and 0.0.0.0:8080."}"#,
+            ),
+            (
+                "relative_repo_paths_and_bare_mentions",
+                r#"{"body":"Moved ./etc/default.toml and crates/ap-proxy/etc/sample.toml out of the /etc/ directory."}"#,
+            ),
+        ];
+
+        for &(label, body) in negative_cases {
+            let d = classify_tier_decision(&overrides, "POST", comment_path, Some(body.as_bytes()));
+            assert_eq!(
+                d.pattern_tier,
+                RiskLevel::None,
+                "{label}: false positive! categories={:?}",
+                d.scan_categories
+            );
+            assert!(
+                d.scan_categories.is_empty(),
+                "{label}: expected empty scan_categories, got {:?}",
+                d.scan_categories
+            );
+        }
+    }
+
+    #[test]
+    fn pattern_scan_synthetic_incident_body_replay_escalates() {
+        let overrides = TierOverrides::seeded_defaults();
+        let comment_path = "/repos/openabdev/openab-sentinel/issues/515/comments";
+        let replay_body = br#"{"body":"Repro on 100.64.0.42:5555 via demo.tail00000.ts.net:8444 with device 00001111-0011223344556677 (ios_b32e3b0ff0b3) from /Users/example/work"}"#;
+
+        let d = classify_tier_decision(&overrides, "POST", comment_path, Some(replay_body));
+        assert_eq!(d.base_tier, RiskLevel::None);
+        assert_eq!(d.pattern_tier, RiskLevel::Orange);
+        assert_eq!(d.final_tier, RiskLevel::Orange);
+
+        for expected in [
+            "infra_tailnet_ip",
+            "infra_tailnet_host",
+            "infra_host_port",
+            "infra_device_udid",
+            "infra_device_key",
+            "infra_local_path",
+        ] {
+            assert!(
+                d.scan_categories.iter().any(|c| c == expected),
+                "incident replay missing {expected:?} in {:?}",
+                d.scan_categories
             );
         }
     }
