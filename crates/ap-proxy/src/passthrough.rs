@@ -89,6 +89,9 @@ pub struct PtApp {
     pub(crate) enrichment_tokens:
         std::sync::RwLock<std::collections::HashMap<String, http::HeaderValue>>,
     enrichment_tokens_generation: std::sync::atomic::AtomicU64,
+    /// Optional GitHub App installation token minter (`#476`), synced with policy generation.
+    pub(crate) github_app: std::sync::RwLock<Option<Arc<crate::github_app::AppTokenProvider>>>,
+    github_app_generation: std::sync::atomic::AtomicU64,
     /// Bounds concurrent background dry-run enrichment lookups so callers cannot exhaust
     /// the proxy's upstream budget.
     pub(crate) enrichment_slots: Arc<tokio::sync::Semaphore>,
@@ -322,6 +325,96 @@ impl PtApp {
         }
     }
 
+    /// Install a pre-built GitHub App token provider (used by unit/integration tests).
+    #[cfg(test)]
+    pub(crate) fn set_github_app_provider(
+        &self,
+        provider: Arc<crate::github_app::AppTokenProvider>,
+        generation: u64,
+    ) {
+        let mut guard = self
+            .github_app
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(provider);
+        self.github_app_generation
+            .store(generation, Ordering::Release);
+    }
+
+    pub(crate) fn sync_github_app(&self, loaded: &crate::policy_store::Loaded) {
+        self.sync_github_app_with_loader(loaded, crate::github_app::AppTokenProvider::from_config);
+    }
+
+    pub(crate) fn sync_github_app_with_loader<F>(
+        &self,
+        loaded: &crate::policy_store::Loaded,
+        loader: F,
+    ) where
+        F: FnOnce(
+            &ap_core::config::GitHubApp,
+        )
+            -> Result<crate::github_app::AppTokenProvider, crate::github_app::AppTokenError>,
+    {
+        if self.github_app_generation.load(Ordering::Acquire) == loaded.generation {
+            return;
+        }
+        let (next, pin_generation) = match loaded.cfg.github_app.as_ref() {
+            Some(cfg) => {
+                match loader(cfg) {
+                    Ok(p) => (Some(Arc::new(p)), true),
+                    Err(e) => {
+                        // Do NOT pin `github_app_generation` on init failure so the next request
+                        // retries initialization cleanly once the key file is fixed.
+                        let line = serde_json::json!({
+                            "event": "github_app_init_failed",
+                            "code": e.code_str(),
+                            "policy_generation": loaded.generation,
+                        })
+                        .to_string();
+                        self.audit.write_line(&format!("{line}\n"));
+                        eprintln!("auth-proxy: failed to initialize [github_app] provider: {e}");
+                        (None, false)
+                    }
+                }
+            }
+            None => (None, true),
+        };
+        let mut guard = self
+            .github_app
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Re-check generation AFTER acquiring the write lock so a slower failing init can NEVER
+        // clobber a provider that was already pinned by a concurrent successful init (B4 F1).
+        if self.github_app_generation.load(Ordering::Acquire) >= loaded.generation {
+            return;
+        }
+        *guard = next;
+        if pin_generation {
+            self.github_app_generation
+                .store(loaded.generation, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn github_app_provider(
+        &self,
+        loaded: &crate::policy_store::Loaded,
+    ) -> Option<Arc<crate::github_app::AppTokenProvider>> {
+        self.sync_github_app(loaded);
+        self.github_app
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn clear_github_app(&self) {
+        let mut guard = self
+            .github_app
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+        self.github_app_generation.store(0, Ordering::Release);
+    }
+
     fn clear_enrichment_tokens(&self) {
         if let Ok(mut guard) = self.enrichment_tokens.write() {
             guard.clear();
@@ -392,10 +485,12 @@ impl PtApp {
         match self.policy.current() {
             None => {
                 self.clear_enrichment_tokens();
+                self.clear_github_app();
                 self.hold.drop_all()
             }
             Some(l) => {
                 self.sync_enrichment_tokens(&l);
+                self.sync_github_app(&l);
                 self.hold
                     .drop_unless(|identity, req| still_held(&l.snap, identity, req))
             }
@@ -604,6 +699,8 @@ impl PtApp {
             clock: Arc::new(SystemClock),
             enrichment_tokens: std::sync::RwLock::new(std::collections::HashMap::new()),
             enrichment_tokens_generation: std::sync::atomic::AtomicU64::new(0),
+            github_app: std::sync::RwLock::new(None),
+            github_app_generation: std::sync::atomic::AtomicU64::new(0),
             enrichment_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENRICHMENTS)),
             enrichment_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             enrichment_hold_inflight: Arc::new(std::sync::Mutex::new(
@@ -688,10 +785,10 @@ pub(crate) struct Trail {
     started: Instant,
     method: String,
     identity: String,
-    route: Option<String>,
-    path: String,
+    pub(crate) route: Option<String>,
+    pub(crate) path: String,
     evidence: Option<Evidence>,
-    peer: Option<PeerAudit>,
+    pub(crate) peer: Option<PeerAudit>,
 }
 
 impl Trail {
@@ -1383,6 +1480,21 @@ pub(crate) async fn handle_inner(
         return Ok(crate::probe::handle(&app, &trail, &parts.method, &eff_path, body, pt).await);
     }
 
+    if eff_path == crate::vend::VEND_GIT_PATH {
+        return Ok(crate::vend::handle_vend_git(
+            &app,
+            &policy,
+            pt,
+            trail,
+            parts,
+            body,
+            &identity_name,
+            keyless,
+            &drain,
+        )
+        .await);
+    }
+
     // 6. Route name in the path, mapped by policy to a fixed host.
     // Normalize GHES API aliases (`/api/v3/...`, `POST /api/graphql`) before route parsing,
     // grant evaluation, classification, and audit logging.
@@ -1496,7 +1608,60 @@ pub(crate) async fn handle_inner(
     }
 
     // 10. Forward. The path goes upstream raw, with the query raw.
-    let headers = forward::passthrough_headers(&parts.headers, route, pt);
+    let mut headers = forward::passthrough_headers(&parts.headers, route, pt);
+    if route.upstream_auth == ap_core::config::UpstreamAuth::GithubApp {
+        // For GraphQL requests that were not already buffered for body-predicate inspection,
+        // buffer now so we can extract the target `<org>/<repo>` for repo-scoped minting.
+        if prebuffered_body.is_none()
+            && rel
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .eq_ignore_ascii_case("/graphql")
+        {
+            match forward::buffer_body(body, max_body, Duration::from_secs(pt.body_read_secs)).await
+            {
+                Ok(b) => {
+                    body = Body::empty();
+                    prebuffered_body = Some(b);
+                }
+                Err(forward::BufferError::Overflow) => {
+                    return Ok(refuse(&app, &trail, Code::BodyTooLarge));
+                }
+                Err(forward::BufferError::Stalled | forward::BufferError::Read) => {
+                    return Ok(refuse(&app, &trail, Code::BodyReadTimeout));
+                }
+            }
+        }
+        let Some((org, repo_name)) =
+            crate::github_app::extract_github_repo(&rel, prebuffered_body.as_deref())
+        else {
+            return Ok(refuse_unread(&app, &trail, Code::NoGrant, body, &drain).await);
+        };
+        let Some(provider) = app.github_app_provider(&policy) else {
+            return Ok(refuse_unread(&app, &trail, Code::BrokerUnavailable, body, &drain).await);
+        };
+        let Ok(perms) = crate::github_app::derive_proxy_permissions(
+            parts.method.as_str(),
+            &rel,
+            prebuffered_body.as_deref(),
+        ) else {
+            return Ok(refuse_unread(&app, &trail, Code::NoGrant, body, &drain).await);
+        };
+        let outcome = match provider.mint_for_proxy(&org, &repo_name, &perms).await {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("auth-proxy: github_app proxy mint failed for {org}/{repo_name}: {e}");
+                return Ok(
+                    refuse_unread(&app, &trail, Code::BrokerUnavailable, body, &drain).await,
+                );
+            }
+        };
+        let Ok(auth_hv) = outcome.minted.token.to_bearer_header() else {
+            return Ok(refuse_unread(&app, &trail, Code::BrokerUnavailable, body, &drain).await);
+        };
+        headers.insert(header::AUTHORIZATION, auth_hv);
+    }
     let rest = match parts.uri.query() {
         Some(q) => format!("{rel}?{q}"),
         None => rel.clone(),

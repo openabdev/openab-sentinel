@@ -93,6 +93,9 @@ pub struct Config {
     /// Any key explicitly set in `[tier_overrides]` overrides its seeded default without code changes.
     #[serde(default)]
     pub tier_overrides: TierOverrides,
+    /// Optional GitHub App credential backend (`openabdev/openab-sentinel#476`).
+    #[serde(default)]
+    pub github_app: Option<GitHubApp>,
 }
 
 /// Global Autopilot maximum tier (`openabdev/openab-sentinel#273`).
@@ -191,6 +194,7 @@ pub const CANONICAL_TIER_CATEGORIES: &[&str] = &[
     "issue_create",
     "pr_create",
     "label",
+    "git_vend",
     "other",
 ];
 
@@ -217,6 +221,7 @@ impl TierOverrides {
     pub fn seeded_defaults() -> Self {
         let mut entries = BTreeMap::new();
         entries.insert("merge".to_string(), TierLevel::Orange);
+        entries.insert("git_vend".to_string(), TierLevel::Orange);
         entries.insert("delete".to_string(), TierLevel::Red);
         entries.insert("repo_settings".to_string(), TierLevel::Red);
         entries.insert("force_push".to_string(), TierLevel::Red);
@@ -311,6 +316,64 @@ pub enum RouteMode {
     Swap,
     /// Muse gate: the caller's own `Authorization` is forwarded unchanged.
     Passthrough,
+}
+
+/// Upstream credential injection mode for a passthrough route (`openabdev/openab-sentinel#476`).
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamAuth {
+    /// Forward the caller's own `Authorization` header unchanged (default).
+    #[default]
+    Passthrough,
+    /// Strip any inbound `Authorization` header (e.g. surrogate token) and inject a freshly
+    /// minted, repo-scoped GitHub App installation token from `[github_app]`.
+    GithubApp,
+}
+
+fn default_github_api_base_url() -> String {
+    "https://api.github.com".to_string()
+}
+
+fn default_github_vend_route() -> String {
+    "github".to_string()
+}
+
+fn default_github_token_refresh_margin_secs() -> u64 {
+    300
+}
+
+fn default_github_mint_timeout_secs() -> u64 {
+    30
+}
+
+/// GitHub App token minter settings (`[github_app]` in `policy.toml`, `#476`).
+///
+/// The RSA private key PEM lives on disk at `private_key_file` (mode 0600, owned by the
+/// gate service user) and NEVER enters `policy.toml`.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GitHubApp {
+    /// GitHub App ID (numeric).
+    pub app_id: u64,
+    /// Default GitHub App installation ID (numeric).
+    pub installation_id: u64,
+    /// Absolute path to the RSA private key PEM file (mode 0600 or 0400).
+    pub private_key_file: String,
+    /// GitHub API base URL (default `https://api.github.com`).
+    #[serde(default = "default_github_api_base_url")]
+    pub api_base_url: String,
+    /// Policy route name used to evaluate `/api/v1/vend/git` grants (default `"github"`).
+    #[serde(default = "default_github_vend_route")]
+    pub vend_route: String,
+    /// Refresh cached installation tokens this many seconds before expiry (30..=1800, default 300).
+    #[serde(default = "default_github_token_refresh_margin_secs")]
+    pub token_refresh_margin_secs: u64,
+    /// Hard timeout in seconds for each GitHub access_tokens mint request (1..=60, default 30).
+    #[serde(default = "default_github_mint_timeout_secs")]
+    pub mint_timeout_secs: u64,
+    /// Optional per-org installation ID overrides (`org -> installation_id`).
+    #[serde(default)]
+    pub installations: BTreeMap<String, u64>,
 }
 
 /// What a matching grant does. `hold` is valid only on passthrough grants with `path_patterns`.
@@ -568,6 +631,74 @@ impl Default for Audit {
             shutdown_grace_ms: 5000,
         }
     }
+}
+
+fn valid_github_api_base_url(u: &str) -> bool {
+    if !valid_base_url(u) {
+        return false;
+    }
+    if u.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = u.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return false;
+        }
+        ipv6
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+}
+
+fn validate_github_app(g: &GitHubApp) -> Result<(), ConfigError> {
+    if g.app_id == 0 {
+        return Err(invalid("github_app.app_id must be non-zero"));
+    }
+    if g.installation_id == 0 {
+        return Err(invalid("github_app.installation_id must be non-zero"));
+    }
+    if g.private_key_file.is_empty() || !g.private_key_file.starts_with('/') {
+        return Err(invalid(
+            "github_app.private_key_file must be an absolute path",
+        ));
+    }
+    if !valid_github_api_base_url(&g.api_base_url) {
+        return Err(invalid(
+            "github_app.api_base_url must use https:// (http:// is allowed only for loopback 127.0.0.1, [::1], or localhost)",
+        ));
+    }
+    if !valid_slug(&g.vend_route, 64) {
+        return Err(invalid("github_app.vend_route must be a valid route name"));
+    }
+    if !(30..=1800).contains(&g.token_refresh_margin_secs) {
+        return Err(invalid(
+            "github_app.token_refresh_margin_secs must be in 30..=1800",
+        ));
+    }
+    if !(1..=60).contains(&g.mint_timeout_secs) {
+        return Err(invalid("github_app.mint_timeout_secs must be in 1..=60"));
+    }
+    for (org, &inst_id) in &g.installations {
+        if org.is_empty() || org.len() > 100 || org.contains('/') {
+            return Err(invalid(format!(
+                "github_app.installations: invalid org name {org:?}"
+            )));
+        }
+        if inst_id == 0 {
+            return Err(invalid(format!(
+                "github_app.installations.{org}: installation_id must be non-zero"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_audit(a: &Audit) -> Result<(), ConfigError> {
@@ -1024,6 +1155,10 @@ pub struct Route {
     /// `Authorization` headers.
     #[serde(default)]
     pub enrichment_token_file: Option<String>,
+    /// Passthrough routes only: upstream authentication mode (`passthrough` default, or
+    /// `github_app` to strip inbound Authorization and inject a repo-scoped installation token).
+    #[serde(default)]
+    pub upstream_auth: UpstreamAuth,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1594,6 +1729,9 @@ impl Config {
             return Err(invalid("limits.max_body_bytes must be at least 1"));
         }
         validate_audit(&self.audit)?;
+        if let Some(ref g) = self.github_app {
+            validate_github_app(g)?;
+        }
         if self.autopilot.max_tier == AutopilotMaxTier::Orange {
             return Err(invalid(
                 "autopilot.max_tier = \"orange\" is disabled in policy layer (MVP lock); keep max_tier \"off\" or \"green\"",
@@ -1791,6 +1929,26 @@ impl Config {
                     "route {:?}: dry_run is only valid on passthrough routes",
                     r.name
                 )));
+            }
+            if r.upstream_auth == UpstreamAuth::GithubApp {
+                if r.mode != RouteMode::Passthrough {
+                    return Err(invalid(format!(
+                        "route {:?}: upstream_auth = \"github_app\" is only valid on passthrough routes",
+                        r.name
+                    )));
+                }
+                if self.github_app.is_none() {
+                    return Err(invalid(format!(
+                        "route {:?}: upstream_auth = \"github_app\" requires a [github_app] table",
+                        r.name
+                    )));
+                }
+                if r.enrichment_token_file.is_some() {
+                    return Err(invalid(format!(
+                        "route {:?}: upstream_auth = \"github_app\" cannot be combined with enrichment_token_file (long-lived token fallback is forbidden)",
+                        r.name
+                    )));
+                }
             }
             if let Some(ref p) = r.enrichment_token_file {
                 if r.mode != RouteMode::Passthrough {
@@ -4897,6 +5055,81 @@ max_tier = "green"
         assert!(
             load(&bad_tier).is_err(),
             "invalid tier value must fail closed"
+        );
+    }
+    #[test]
+    fn github_app_and_upstream_auth_validate() {
+        let base = r#"
+version = 1
+[listen]
+proxy = "127.0.0.1:8080"
+[passthrough]
+public_authority = "gate.test"
+[[identity]]
+name = "agy"
+caller_key_sha256 = "0000000000000000000000000000000000000000000000000000000000000001"
+[github_app]
+app_id = 6439765
+installation_id = 198724496
+private_key_file = "/etc/oab-sentinel/github-app-key.pem"
+[tier_overrides]
+git_vend = "orange"
+[[route]]
+name = "github"
+host = "api.github.com"
+mode = "passthrough"
+upstream_auth = "github_app"
+[[grant]]
+identity = "agy"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/vend/git/repos/openabdev/*"]
+"#;
+        let cfg = load(base).expect("valid github_app config should load");
+        assert!(cfg.github_app.is_some());
+        assert_eq!(cfg.routes[0].upstream_auth, UpstreamAuth::GithubApp);
+        assert_eq!(cfg.tier_overrides.get("git_vend"), Some(TierLevel::Orange));
+
+        // Missing [github_app] table when upstream_auth = "github_app" must fail.
+        let missing_table = base.replace(
+            "[github_app]\napp_id = 6439765\ninstallation_id = 198724496\nprivate_key_file = \"/etc/oab-sentinel/github-app-key.pem\"\n",
+            "",
+        );
+        assert!(load(&missing_table).is_err());
+
+        // Relative private_key_file must fail.
+        let rel_key = base.replace("/etc/oab-sentinel/github-app-key.pem", "relative.pem");
+        assert!(load(&rel_key).is_err());
+
+        // Non-loopback http:// api_base_url must fail; loopback http:// is allowed for local tests.
+        let non_loopback_http = base.replace(
+            "private_key_file = \"/etc/oab-sentinel/github-app-key.pem\"",
+            "private_key_file = \"/etc/oab-sentinel/github-app-key.pem\"\napi_base_url = \"http://api.github.com\"",
+        );
+        assert!(load(&non_loopback_http).is_err());
+        for ok_url in [
+            "https://api.github.com",
+            "http://127.0.0.1:18080",
+            "http://[::1]:18080",
+            "http://localhost:18080",
+        ] {
+            let with_url = base.replace(
+                "private_key_file = \"/etc/oab-sentinel/github-app-key.pem\"",
+                &format!(
+                    "private_key_file = \"/etc/oab-sentinel/github-app-key.pem\"\napi_base_url = \"{ok_url}\""
+                ),
+            );
+            assert!(load(&with_url).is_ok(), "expected {ok_url} to be accepted");
+        }
+
+        // Combining upstream_auth = "github_app" with enrichment_token_file must fail closed.
+        let with_enrichment = base.replace(
+            "upstream_auth = \"github_app\"",
+            "upstream_auth = \"github_app\"\nenrichment_token_file = \"/etc/oab-sentinel/enrichment.tok\"",
+        );
+        assert!(
+            load(&with_enrichment).is_err(),
+            "upstream_auth = github_app with enrichment_token_file must be rejected"
         );
     }
 }

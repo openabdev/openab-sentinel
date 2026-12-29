@@ -523,6 +523,87 @@ pub fn extract_graphql_mutation_fields(body: &[u8]) -> Option<Vec<String>> {
     }
 }
 
+/// Extract expanded query field paths for a GraphQL query operation (`#476`).
+///
+/// For root `repository { ... }` selections, emits `"repository.<child>"` for each expanded
+/// direct child field so callers can derive minimal read permissions strictly by allowlist.
+/// Returns `None` for mutations, subscriptions, or invalid/unexpandable GraphQL documents.
+pub fn extract_graphql_query_fields(body: &[u8]) -> Option<Vec<String>> {
+    let (val, op_name) = parse_graphql_envelope(body)?;
+    let query_str = val.get("query").and_then(|q| q.as_str())?;
+    let doc = parse_query::<&str>(query_str).ok()?;
+    let (op, fragments) = select_graphql_operation(&doc, op_name.as_deref())?;
+
+    let root_set = match op {
+        OperationDefinition::Query(q) => &q.selection_set,
+        OperationDefinition::SelectionSet(s) => s,
+        OperationDefinition::Mutation(_) | OperationDefinition::Subscription(_) => return None,
+    };
+
+    fn collect_fields<'a>(
+        set: &'a graphql_parser::query::SelectionSet<'a, &'a str>,
+        fragments: &HashMap<&'a str, &'a graphql_parser::query::FragmentDefinition<'a, &'a str>>,
+        visited: &mut HashSet<&'a str>,
+        out: &mut Vec<&'a graphql_parser::query::Field<'a, &'a str>>,
+    ) -> Result<(), ()> {
+        for item in &set.items {
+            match item {
+                graphql_parser::query::Selection::Field(f) => out.push(f),
+                graphql_parser::query::Selection::InlineFragment(inl) => {
+                    collect_fields(&inl.selection_set, fragments, visited, out)?;
+                }
+                graphql_parser::query::Selection::FragmentSpread(sp) => {
+                    if !visited.insert(sp.fragment_name) {
+                        return Err(());
+                    }
+                    let Some(frag) = fragments.get(sp.fragment_name) else {
+                        return Err(());
+                    };
+                    collect_fields(&frag.selection_set, fragments, visited, out)?;
+                    visited.remove(sp.fragment_name);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let mut root_fields = Vec::new();
+    let mut visited = HashSet::new();
+    if collect_fields(root_set, &fragments, &mut visited, &mut root_fields).is_err() {
+        return None;
+    }
+    if root_fields.is_empty() {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    for field in root_fields {
+        if field.name == "repository" {
+            let mut sub_fields = Vec::new();
+            let mut sub_visited = HashSet::new();
+            if collect_fields(
+                &field.selection_set,
+                &fragments,
+                &mut sub_visited,
+                &mut sub_fields,
+            )
+            .is_err()
+            {
+                return None;
+            }
+            if sub_fields.is_empty() {
+                return None;
+            }
+            for sub in sub_fields {
+                out.push(format!("repository.{}", sub.name));
+            }
+        } else {
+            out.push(field.name.to_string());
+        }
+    }
+    Some(out)
+}
+
 /// Validate that a GraphQL HTTP JSON body contains a non-empty, syntactically valid GraphQL
 /// document whose selected operation can be unambiguously resolved and expanded (`#460`).
 ///
@@ -2343,6 +2424,7 @@ Reuses Discord gate.",
             async_hold_secs: 30,
             dry_run: false,
             enrichment_token_file: None,
+            upstream_auth: crate::config::UpstreamAuth::Passthrough,
         };
         let mut card = classify_card_base("PUT", "/repos/org/demo/pulls/42/merge", None);
         card.head_sha = Some("deadbeef12345678".to_string());

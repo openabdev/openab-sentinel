@@ -707,7 +707,9 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
     if !identity_encoding(&parts.headers) {
         return Ok(refuse_unread(&app, &trail, Code::ContentEncoding, body, &drain).await);
     }
-    if !parts.headers.contains_key(header::AUTHORIZATION) {
+    if route.upstream_auth != ap_core::config::UpstreamAuth::GithubApp
+        && !parts.headers.contains_key(header::AUTHORIZATION)
+    {
         return Ok(refuse_unread(&app, &trail, Code::CredentialMissing, body, &drain).await);
     }
     let cap = pt.held_body_max_bytes;
@@ -935,6 +937,44 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
                     return Ok(refuse_head_sha_mismatch(&app, &trail));
                 }
             };
+            if route.upstream_auth == ap_core::config::UpstreamAuth::GithubApp {
+                let auth_res: Result<HeaderValue, &'static str> = async {
+                    let loaded = app.policy.current().ok_or("policy_unavailable")?;
+                    let provider = app
+                        .github_app_provider(&loaded)
+                        .ok_or("broker_unavailable")?;
+                    let (org, repo_name) =
+                        crate::github_app::extract_github_repo(rel, Some(&bytes))
+                            .ok_or("repo_scope_required")?;
+                    let perms = crate::github_app::derive_proxy_permissions(
+                        parts.method.as_str(),
+                        rel,
+                        Some(&bytes),
+                    )
+                    .map_err(|_| "permission_scope_denied")?;
+                    let outcome = provider
+                        .mint_for_proxy(&org, &repo_name, &perms)
+                        .await
+                        .map_err(|_| "broker_unavailable")?;
+                    outcome
+                        .minted
+                        .token
+                        .to_bearer_header()
+                        .map_err(|_| "broker_unavailable")
+                }
+                .await;
+                match auth_res {
+                    Ok(hv) => {
+                        headers.insert(header::AUTHORIZATION, hv);
+                    }
+                    Err(reason) => {
+                        confirm.send(Confirm::ConnectFailed);
+                        guard.phase = Phase::Done;
+                        guard.write("connect_failed", Some(&approver), Some(reason), Some(503));
+                        return Ok(refuse(&app, &trail, Code::BrokerUnavailable));
+                    }
+                }
+            }
             guard.phase = Phase::Approved;
             forward_approved(Forward {
                 app,

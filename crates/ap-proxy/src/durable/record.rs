@@ -8,7 +8,10 @@
 
 use std::fmt::Write as _;
 
-use ap_core::audit::{path_only, AuditRec, AutopilotDecisionRec, HoldRec, TierOverrideChangeRec};
+use ap_core::audit::{
+    path_only, AuditRec, AutopilotDecisionRec, HoldRec, TierOverrideChangeRec, VendGitOutcomeRec,
+    VendGitRec,
+};
 use ap_core::canon::redact_path;
 use serde::Serialize;
 
@@ -49,6 +52,8 @@ pub enum Kind {
     SegmentStart,
     AutopilotDecision,
     TierOverrideChange,
+    VendGit,
+    VendGitOutcome,
 }
 
 impl Kind {
@@ -76,6 +81,8 @@ impl Kind {
             Kind::SegmentStart => "segment_start",
             Kind::AutopilotDecision => "autopilot_decision",
             Kind::TierOverrideChange => "tier_override_change",
+            Kind::VendGit => "vend_git",
+            Kind::VendGitOutcome => "vend_git_outcome",
         }
     }
 
@@ -111,6 +118,7 @@ impl Kind {
                 | Kind::Gap
                 | Kind::AutopilotDecision
                 | Kind::TierOverrideChange
+                | Kind::VendGit
         )
     }
 }
@@ -333,6 +341,80 @@ impl Record {
                 outcome: rec.outcome,
                 reason: rec.reason.as_deref(),
                 timestamp: &rec.timestamp,
+            },
+        )
+    }
+
+    /// A durable fail-closed `vend_git` pre-flight record (`#476`). NEVER contains any token.
+    pub fn from_vend_git(rec: &VendGitRec) -> Result<Record, RecordError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            request_id: &'a str,
+            pipeline: &'static str,
+            identity: &'a str,
+            repo: &'a str,
+            permissions: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            expires_at: Option<&'a str>,
+            tier: &'static str,
+            decision: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            code: Option<&'static str>,
+            policy_generation: u64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            peer: Option<&'a ap_core::audit::PeerAudit>,
+        }
+        Self::from_body(
+            Kind::VendGit,
+            &Body {
+                request_id: &rec.request_id,
+                pipeline: Pipeline::Passthrough.as_str(),
+                identity: &rec.identity,
+                repo: &rec.repo,
+                permissions: rec.permissions,
+                expires_at: rec.expires_at.as_deref(),
+                tier: rec.tier,
+                decision: rec.decision,
+                code: rec.code,
+                policy_generation: rec.policy_generation,
+                peer: rec.peer.as_ref(),
+            },
+        )
+    }
+
+    /// A durable post-mint `vend_git_outcome` record (`#476`). NEVER contains any token.
+    pub fn from_vend_git_outcome(rec: &VendGitOutcomeRec) -> Result<Record, RecordError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            request_id: &'a str,
+            pipeline: &'static str,
+            identity: &'a str,
+            repo: &'a str,
+            permissions: &'static str,
+            outcome: &'static str,
+            source: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            expires_at: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            error_code: Option<&'static str>,
+            policy_generation: u64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            peer: Option<&'a ap_core::audit::PeerAudit>,
+        }
+        Self::from_body(
+            Kind::VendGitOutcome,
+            &Body {
+                request_id: &rec.request_id,
+                pipeline: Pipeline::Passthrough.as_str(),
+                identity: &rec.identity,
+                repo: &rec.repo,
+                permissions: rec.permissions,
+                outcome: rec.outcome,
+                source: rec.source,
+                expires_at: rec.expires_at.as_deref(),
+                error_code: rec.error_code,
+                policy_generation: rec.policy_generation,
+                peer: rec.peer.as_ref(),
             },
         )
     }

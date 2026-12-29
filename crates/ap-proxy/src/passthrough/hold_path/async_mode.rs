@@ -266,6 +266,45 @@ async fn drive(d: Drive) {
                     return;
                 }
             };
+            if route.upstream_auth == ap_core::config::UpstreamAuth::GithubApp {
+                let auth_res: Result<http::HeaderValue, &'static str> = async {
+                    let loaded = app.policy.current().ok_or("policy_unavailable")?;
+                    let provider = app
+                        .github_app_provider(&loaded)
+                        .ok_or("broker_unavailable")?;
+                    let (org, repo_name) =
+                        crate::github_app::extract_github_repo(&req.path, Some(&bytes))
+                            .ok_or("repo_scope_required")?;
+                    let perms = crate::github_app::derive_proxy_permissions(
+                        &req.method,
+                        &req.path,
+                        Some(&bytes),
+                    )
+                    .map_err(|_| "permission_scope_denied")?;
+                    let outcome = provider
+                        .mint_for_proxy(&org, &repo_name, &perms)
+                        .await
+                        .map_err(|_| "broker_unavailable")?;
+                    outcome
+                        .minted
+                        .token
+                        .to_bearer_header()
+                        .map_err(|_| "broker_unavailable")
+                }
+                .await;
+                match auth_res {
+                    Ok(hv) => {
+                        headers.insert(http::header::AUTHORIZATION, hv);
+                    }
+                    Err(reason) => {
+                        confirm.send(Confirm::ConnectFailed);
+                        guard.phase = Phase::Done;
+                        guard.write("connect_failed", Some(&approver), Some(reason), Some(503));
+                        fin.finish(Final::SendFailed);
+                        return;
+                    }
+                }
+            }
             guard.phase = Phase::Approved;
             let out = forward(
                 &app,

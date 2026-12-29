@@ -310,6 +310,68 @@ impl TierOverrideChangeRec {
     }
 }
 
+/// Fail-closed pre-flight audit record for `POST /api/v1/vend/git` (`openabdev/openab-sentinel#476`).
+///
+/// Records caller, repo, permission ceiling, tier, and decision. NEVER contains any token value.
+#[derive(Debug, Clone, Serialize)]
+pub struct VendGitRec {
+    pub event: &'static str,
+    pub request_id: String,
+    pub identity: String,
+    pub repo: String,
+    pub permissions: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    pub tier: &'static str,
+    pub decision: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+    pub policy_generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerAudit>,
+}
+
+impl VendGitRec {
+    /// Serialize as one JSON line with a trailing newline.
+    pub fn to_json_line(&self) -> String {
+        let mut line = serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string());
+        line.push('\n');
+        line
+    }
+}
+
+/// Post-mint outcome audit record for `POST /api/v1/vend/git` (`openabdev/openab-sentinel#476`).
+///
+/// Correlates with the pre-flight [`VendGitRec`] via `request_id` and records `outcome`
+/// (`"minted"` | `"cache_hit"` | `"failed"`), `source` (`"mint"` | `"cache"`), actual
+/// `expires_at` on success, and `error_code` on failure. NEVER contains any token value.
+#[derive(Debug, Clone, Serialize)]
+pub struct VendGitOutcomeRec {
+    pub event: &'static str,
+    pub request_id: String,
+    pub identity: String,
+    pub repo: String,
+    pub permissions: &'static str,
+    pub outcome: &'static str,
+    pub source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<&'static str>,
+    pub policy_generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerAudit>,
+}
+
+impl VendGitOutcomeRec {
+    /// Serialize as one JSON line with a trailing newline.
+    pub fn to_json_line(&self) -> String {
+        let mut line = serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string());
+        line.push('\n');
+        line
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

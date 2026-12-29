@@ -20,6 +20,7 @@ pub mod durable;
 pub mod evidence;
 pub mod fcm_wiring;
 pub mod forward;
+pub mod github_app;
 pub mod hold;
 pub mod listener;
 #[cfg(feature = "matrix-upstream")]
@@ -33,6 +34,7 @@ mod policy_store;
 mod probe;
 pub mod raw_head;
 pub mod session_http;
+pub mod vend;
 
 use std::future::IntoFuture;
 use std::path::PathBuf;

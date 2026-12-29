@@ -7048,6 +7048,7 @@ decision = "hold"
             async_hold_secs: 30,
             dry_run: false,
             enrichment_token_file: Some("/etc/ap/github-token".to_string()),
+            upstream_auth: ap_core::config::UpstreamAuth::Passthrough,
         };
         let mut card =
             ap_core::github::classify_card_base("PUT", "/repos/org/demo/pulls/42/merge", None);

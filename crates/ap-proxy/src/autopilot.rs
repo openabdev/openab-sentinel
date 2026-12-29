@@ -270,6 +270,18 @@ pub fn classify_operation_categories(
         }
     };
 
+    // 0. Virtual git credential vend route (`/vend/git/repos/<org>/<repo>`, `#476`).
+    if matches!(method_upper.as_str(), "POST" | "GET")
+        && segs.len() == 5
+        && segs[0] == "vend"
+        && segs[1] == "git"
+        && segs[2] == "repos"
+        && !segs[3].is_empty()
+        && !segs[4].is_empty()
+    {
+        return vec!["git_vend"];
+    }
+
     // 1. GraphQL mutations: inspect EVERY mutation field in the selected operation so
     // batched mutations (e.g. `mergePullRequest` + `deleteRepository` or `addComment` +
     // unknown mutation) contribute all of their categories.
