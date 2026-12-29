@@ -1494,9 +1494,10 @@ fn looks_like_secret_segment(seg: &str) -> bool {
 /// identifier that should be masked as `<id>` on the card face: UUID, >= 16-char hex hash
 /// (SHA-1/SHA-256), or pure numeric ID (B4 F2).
 fn looks_like_opaque_identifier(seg: &str) -> bool {
-    let base = seg.split(';').next().unwrap_or(seg);
-    let decoded = percent_decode_utf8(base);
-    for candidate in [base, decoded.as_str()] {
+    let raw_base = seg.split(';').next().unwrap_or(seg);
+    let decoded = percent_decode_utf8(seg);
+    let decoded_base = decoded.split(';').next().unwrap_or(decoded.as_str());
+    for candidate in [raw_base, decoded_base] {
         if candidate.is_empty() {
             continue;
         }
@@ -1555,13 +1556,19 @@ fn format_unmapped_concrete_path(segs: &[&str]) -> String {
             out_segs.push("<redacted>".to_string());
             continue;
         }
-        // Strip `;matrix` path parameters before collection classification (B11 F1).
-        let base = cleaned.split(';').next().unwrap_or(&cleaned);
+        // Percent-decode FIRST, then strip `;matrix` path parameters, then classify (B11 F1,
+        // aligned with `ap-core/src/canon.rs` canonical semantics so `secrets%3Bmatrix` cannot
+        // bypass secret-collection classification).
+        let decoded = percent_decode_utf8(&cleaned);
+        let decoded_clean: String = decoded
+            .chars()
+            .filter(|&c| !is_unicode_format_char(c) && !c.is_control() && !c.is_whitespace())
+            .collect();
+        let base = decoded_clean.split(';').next().unwrap_or("");
         if base.is_empty() {
             continue;
         }
-        let base_decoded = percent_decode_utf8(base);
-        let base_lower = base_decoded.to_ascii_lowercase();
+        let base_lower = base.to_ascii_lowercase();
         if is_secret_collection_name(&base_lower) {
             in_secret_subtree = true;
             out_segs.push(base.to_string());
@@ -6206,6 +6213,32 @@ mod tests {
         assert_eq!(matrix.action, "POST /custom/secrets/<redacted>");
         assert!(!matrix.action.contains("LEAKED_SECRET"));
         assert!(!matrix.action.contains("matrix"));
+
+        // B11 F1 (R3): percent-encoded `;matrix` (`secrets%3Bmatrix`) must decode BEFORE stripping
+        // `;...` so it still classifies as `secrets` and redacts `LEAKED_SECRET`.
+        let encoded_matrix = build_card_display(
+            "POST",
+            "/repos/o/r/custom/secrets%3Bmatrix/LEAKED_SECRET",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert_eq!(encoded_matrix.action, "POST /custom/secrets/<redacted>");
+        assert!(!encoded_matrix.action.contains("LEAKED_SECRET"));
+        assert!(!encoded_matrix.action.contains("matrix"));
+
+        // Percent-encoded `;token=` inside a segment is still redacted before stripping.
+        let encoded_kv = build_card_display(
+            "POST",
+            "/v1/custom/foo%3Btoken%3Dsuper_secret_val/bar",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert_eq!(encoded_kv.action, "POST /v1/custom/<redacted>/bar");
+        assert!(!encoded_kv.action.contains("super_secret_val"));
 
         // B11 F1 (2): embedded `token=<value>` / `key=value` shapes anywhere in a segment are redacted.
         let kv = build_card_display(
