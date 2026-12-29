@@ -990,54 +990,43 @@ fn parse_ipv4_quad(candidate: &str) -> Option<[u8; 4]> {
     ])
 }
 
-fn is_network_tld(tld_lower: &str) -> bool {
+/// Explicit internal/infrastructure TLDs safe to match on 2+ label bare `host:port` tokens.
+fn is_internal_infra_tld(tld_lower: &str) -> bool {
+    matches!(
+        tld_lower,
+        "local"
+            | "internal"
+            | "lan"
+            | "corp"
+            | "arpa"
+            | "localdomain"
+            | "private"
+            | "priv"
+            | "tailnet"
+            | "svc"
+            | "mesh"
+            | "vpn"
+            | "intranet"
+    )
+}
+
+/// Core public DNS TLDs matched on unschemed `>= 3`-label FQDNs (`host.example.net:8444`)
+/// so 2-label `word.word:num` code/file/object expressions never false-positive.
+fn is_core_fqdn_tld(tld_lower: &str) -> bool {
     matches!(
         tld_lower,
         "com"
             | "net"
             | "org"
-            | "io"
-            | "dev"
-            | "app"
-            | "cloud"
-            | "ai"
-            | "co"
-            | "me"
-            | "xyz"
-            | "info"
-            | "biz"
             | "edu"
             | "gov"
             | "mil"
             | "int"
-            | "local"
-            | "lan"
-            | "home"
-            | "internal"
-            | "corp"
-            | "arpa"
-            | "localdomain"
-            | "priv"
-            | "private"
-            | "tailnet"
-            | "svc"
-            | "cluster"
-            | "mesh"
-            | "vpn"
-            | "box"
-            | "host"
-            | "server"
-            | "infra"
-            | "ops"
-            | "prod"
-            | "staging"
-            | "test"
-            | "example"
+            | "cloud"
             | "uk"
             | "de"
             | "jp"
             | "tw"
-            | "cn"
             | "sg"
             | "au"
             | "ca"
@@ -1048,8 +1037,44 @@ fn is_network_tld(tld_lower: &str) -> bool {
             | "ch"
             | "se"
             | "kr"
-            | "in"
             | "br"
+    )
+}
+
+/// Returns `true` if `text[..start]` ends with an explicit network URL scheme (`scheme://`).
+fn has_network_url_scheme_before(text: &str, start: usize) -> bool {
+    if start < 4 || !text.as_bytes()[..start].ends_with(b"://") {
+        return false;
+    }
+    let scheme_end = start - 3;
+    let bytes = text.as_bytes();
+    let mut s = scheme_end;
+    while s > 0 && (bytes[s - 1].is_ascii_alphanumeric() || matches!(bytes[s - 1], b'+' | b'-')) {
+        s -= 1;
+    }
+    if s == scheme_end {
+        return false;
+    }
+    let scheme = text[s..scheme_end].to_ascii_lowercase();
+    matches!(
+        scheme.as_str(),
+        "http"
+            | "https"
+            | "ws"
+            | "wss"
+            | "ssh"
+            | "tcp"
+            | "udp"
+            | "grpc"
+            | "postgres"
+            | "postgresql"
+            | "mysql"
+            | "redis"
+            | "mongodb"
+            | "amqp"
+            | "sftp"
+            | "ftp"
+            | "socks5"
     )
 }
 
@@ -1104,13 +1129,14 @@ fn contains_host_port(text: &str) -> bool {
         if start == colon {
             continue;
         }
+        let has_url_scheme = has_network_url_scheme_before(text, start);
         if start > 0 {
             let prev = bytes[start - 1];
             if prev == b'_' || prev == b':' {
                 continue;
             }
-            // Reject relative file paths like `src/foo.rs:42` while allowing `https://host:port`.
-            if prev == b'/' && !(start >= 3 && &bytes[start - 3..start] == b"://") {
+            // Reject relative file paths like `src/foo.rs:42` while allowing `scheme://host:port`.
+            if prev == b'/' && !has_url_scheme {
                 continue;
             }
         }
@@ -1133,16 +1159,19 @@ fn contains_host_port(text: &str) -> bool {
             continue;
         }
 
-        // Branch 2: Hostname:port with valid DNS labels and a recognized network TLD.
+        // Validate DNS label syntax (and uniform case per label to reject MixedCase code chains).
         let labels: Vec<&str> = host.split('.').collect();
         if labels.len() < 2 {
             continue;
         }
         let labels_valid = labels.iter().all(|label| {
+            let has_lower = label.bytes().any(|c| c.is_ascii_lowercase());
+            let has_upper = label.bytes().any(|c| c.is_ascii_uppercase());
             !label.is_empty()
                 && label.len() <= 63
                 && !label.starts_with('-')
                 && !label.ends_with('-')
+                && !(has_lower && has_upper)
                 && label
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || c == b'-')
@@ -1151,13 +1180,7 @@ fn contains_host_port(text: &str) -> bool {
             continue;
         }
         let tld = labels[labels.len() - 1];
-        let tld_uniform_case = tld.bytes().all(|c| c.is_ascii_lowercase())
-            || tld.bytes().all(|c| c.is_ascii_uppercase());
-        if !(2..=24).contains(&tld.len()) || !tld_uniform_case {
-            continue;
-        }
-        let tld_lower = tld.to_ascii_lowercase();
-        if !is_network_tld(&tld_lower) {
+        if !(2..=24).contains(&tld.len()) || !tld.bytes().all(|c| c.is_ascii_alphabetic()) {
             continue;
         }
         let host_lower = host.to_ascii_lowercase();
@@ -1171,7 +1194,22 @@ fn contains_host_port(text: &str) -> bool {
         {
             continue;
         }
-        return true;
+
+        // Branch 2: Explicit URL-scheme-prefixed `scheme://host:port` (e.g. `https://host:8444`).
+        if has_url_scheme {
+            return true;
+        }
+
+        // Branch 3: Bare `host:port` — match ONLY explicit internal/infra TLDs (2+ labels),
+        // `*.ts.net`, OR `>= 3`-label FQDNs with a core DNS TLD (rejecting `foo.bar:8080`,
+        // `app.config:80`, `main.rs:42`, `obj.prop:3000`, `build.gradle:50`, etc.).
+        let tld_lower = tld.to_ascii_lowercase();
+        if is_internal_infra_tld(&tld_lower)
+            || host_lower.ends_with(".ts.net")
+            || (labels.len() >= 3 && is_core_fqdn_tld(&tld_lower))
+        {
+            return true;
+        }
     }
     false
 }
@@ -4423,6 +4461,16 @@ MIIE..."}"#;
                 &["infra_host_port"],
             ),
             (
+                "hostname_with_port_internal",
+                r#"{"body":"proxy api.internal:8080 and svc.default.cluster.local:9000"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port_scheme_ssh",
+                r#"{"body":"connect ssh://runner.example.dev:2222"}"#,
+                &["infra_host_port"],
+            ),
+            (
                 "tailnet_host_bare",
                 r#"{"body":"node demo.tail00000.ts.net"}"#,
                 &["infra_tailnet_host"],
@@ -4572,7 +4620,23 @@ MIIE..."}"#;
             ),
             (
                 "source_file_line_refs",
-                r#"{"body":"Check crates/ap-proxy/src/autopilot.rs:782, README.md:10, main.py:42, build.gradle.kts:15, and com.example.App:123."}"#,
+                r#"{"body":"Check crates/ap-proxy/src/autopilot.rs:782, main.rs:42, README.md:10, readme.txt:10, main.py:42, build.gradle:50, build.gradle.kts:15, package.json:12, and com.example.App:123."}"#,
+            ),
+            (
+                "b11_code_object_and_version_colon_expressions",
+                r#"{"body":"Values foo.bar:8080, app.config:80, user.profile:123, obj.prop:3000, module.export:443, self.host:8080, my.server:3000, std.io:80, and v1.2:8080 are not infra endpoints."}"#,
+            ),
+            (
+                "b4_udid_negative_commit_shas_and_urls",
+                r#"{"body":"Commit 0123456789abcdef0123456789abcdef01234567 at https://github.com/openabdev/openab-sentinel/commit/8fc3d01c35fd61599820eb9950cc843ed0e2aa3e"}"#,
+            ),
+            (
+                "b4_udid_negative_hex_digests_and_24_32_hex",
+                r#"{"body":"Hashes 0123456789abcdef01234567, 0123456789abcdef0123456789abcdef, md5=d41d8cd98f00b204e9800998ecf8427e, sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+            ),
+            (
+                "b4_udid_negative_non_hex_and_wrong_length_hyphenated",
+                r#"{"body":"Non-UDIDs 0000811g-001238301486801E, deadbeef-001238301486801Z, 0008110-001238301486801E, 000008110-001238301486801E, 00008110-001238301486801, 00008110-001238301486801EA, x00001111-0011223344556677, 00001111-0011223344556677-extra"}"#,
             ),
             (
                 "code_identifiers",
