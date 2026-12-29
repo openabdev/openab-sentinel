@@ -372,6 +372,48 @@ impl VendGitOutcomeRec {
     }
 }
 
+/// Structured audit record emitted for GitHub card title enrichment attempts and outcomes (`#498`).
+///
+/// Carries correlation fields (`request_id`, `route`, `org_repo`, `target`) plus live cumulative
+/// enrichment counters so operators can reconstruct any single card's enrichment trajectory under
+/// concurrency without raw secrets or tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EnrichmentAuditRec {
+    /// Always `"github_enrichment"`.
+    pub event: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    pub route: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_repo: Option<String>,
+    pub target: String,
+    /// `"app"`, `"pat"`, `"keyless"`, `"local"`, or `"none"`.
+    pub source: &'static str,
+    /// `"resolved"`, `"failed"`, `"cooldown_skipped"`, `"coalesce_timeout"`, or `"budget_exhausted"`.
+    pub outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub status: u16,
+    pub app_success_total: u64,
+    pub app_failures_total: u64,
+    pub pat_success_total: u64,
+    pub pat_failures_total: u64,
+    pub unauth_success_total: u64,
+    pub unauth_failures_total: u64,
+    pub failures_total: u64,
+    pub rate_limited_total: u64,
+    pub cooldown_skipped_total: u64,
+}
+
+impl EnrichmentAuditRec {
+    /// Serialize as one JSON line with a trailing newline.
+    pub fn to_json_line(&self) -> String {
+        let mut line = serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string());
+        line.push('\n');
+        line
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,5 +711,43 @@ mod tests {
         assert_eq!(v["override_tier"], serde_json::Value::Null);
         assert_eq!(v["pattern_tier"], "green");
         assert_eq!(v["final_tier"], "green");
+    }
+
+    #[test]
+    fn enrichment_audit_rec_json_keys_and_correlation_are_exact() {
+        let rec = EnrichmentAuditRec {
+            event: "github_enrichment",
+            request_id: Some("hold-498".into()),
+            route: "github".into(),
+            org_repo: Some("ttmuse/yilai".into()),
+            target: "pr#12".into(),
+            source: "app",
+            outcome: "resolved",
+            reason: None,
+            status: 200,
+            app_success_total: 1,
+            app_failures_total: 0,
+            pat_success_total: 0,
+            pat_failures_total: 0,
+            unauth_success_total: 0,
+            unauth_failures_total: 0,
+            failures_total: 0,
+            rate_limited_total: 0,
+            cooldown_skipped_total: 0,
+        };
+        let line = rec.to_json_line();
+        assert!(line.ends_with('\n'));
+        assert_eq!(line.matches('\n').count(), 1);
+        let v: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+        assert_eq!(v["event"], "github_enrichment");
+        assert_eq!(v["request_id"], "hold-498");
+        assert_eq!(v["route"], "github");
+        assert_eq!(v["org_repo"], "ttmuse/yilai");
+        assert_eq!(v["target"], "pr#12");
+        assert_eq!(v["source"], "app");
+        assert_eq!(v["outcome"], "resolved");
+        assert_eq!(v["status"], 200);
+        assert_eq!(v["app_success_total"], 1);
+        assert!(v.get("reason").is_none());
     }
 }

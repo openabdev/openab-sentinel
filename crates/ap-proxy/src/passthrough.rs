@@ -92,9 +92,12 @@ pub struct PtApp {
     /// Optional GitHub App installation token minter (`#476`), synced with policy generation.
     pub(crate) github_app: std::sync::RwLock<Option<Arc<crate::github_app::AppTokenProvider>>>,
     github_app_generation: std::sync::atomic::AtomicU64,
-    /// Bounds concurrent background dry-run enrichment lookups so callers cannot exhaust
+    /// Bounds concurrent hold-path enrichment lookups so callers cannot exhaust
     /// the proxy's upstream budget.
     pub(crate) enrichment_slots: Arc<tokio::sync::Semaphore>,
+    /// Dedicated semaphore for background dry-run enrichment lookups so dry-run bursts
+    /// cannot starve real held approval cards (`#498` R2).
+    pub(crate) dry_run_enrichment_slots: Arc<tokio::sync::Semaphore>,
     /// Tracks `(route_name, pr_key)` pairs with an in-flight dry-run enrichment lookup to coalesce
     /// duplicate requests for the same PR.
     pub(crate) enrichment_inflight:
@@ -406,6 +409,18 @@ impl PtApp {
             .clone()
     }
 
+    pub(crate) fn current_github_app_provider(
+        &self,
+    ) -> Option<Arc<crate::github_app::AppTokenProvider>> {
+        if let Some(loaded) = self.policy.current() {
+            self.sync_github_app(&loaded);
+        }
+        self.github_app
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     fn clear_github_app(&self) {
         let mut guard = self
             .github_app
@@ -702,6 +717,9 @@ impl PtApp {
             github_app: std::sync::RwLock::new(None),
             github_app_generation: std::sync::atomic::AtomicU64::new(0),
             enrichment_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENRICHMENTS)),
+            dry_run_enrichment_slots: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_ENRICHMENTS,
+            )),
             enrichment_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             enrichment_hold_inflight: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
@@ -1790,21 +1808,23 @@ fn emit_dry_run_would_hold(
         app.audit.write_would_hold(&rec);
         return;
     };
-    let Ok(permit) = app.enrichment_slots.clone().try_acquire_owned() else {
-        app.audit.write_would_hold(&rec);
-        return;
-    };
+    // Deduplicate in-flight dry-run targets BEFORE acquiring the dedicated dry-run semaphore
+    // so duplicate dry-run traffic neither contends on nor starves real hold enrichment (`#498` R2).
     let inserted = app
         .enrichment_inflight
         .lock()
         .map(|mut set| set.insert(dedup_key.clone()))
         .unwrap_or(false);
     if !inserted {
-        drop(permit);
         app.audit.write_would_hold(&rec);
         return;
     }
     let guard = github_enrich::InflightGuard::new(Arc::clone(&app.enrichment_inflight), dedup_key);
+    let Ok(permit) = app.dry_run_enrichment_slots.clone().try_acquire_owned() else {
+        drop(guard);
+        app.audit.write_would_hold(&rec);
+        return;
+    };
     let app_bg = Arc::clone(app);
     let route_clone = route.clone();
     let method_owned = method.to_string();

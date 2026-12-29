@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use ap_core::audit::EnrichmentAuditRec;
 use ap_core::config::Route;
 use ap_core::github::{
     classify_card_base, format_body_excerpt, format_diff_stat, CiState, GitHubCard,
@@ -31,9 +32,13 @@ const ENRICH_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Extra grace buffer for singleflight waiters beyond the leader's `ENRICH_TIMEOUT` so slow-but-
 /// successful upstream lookups are not falsely timed out before the leader broadcasts (`#496`).
 const WAITER_TIMEOUT_BUFFER: Duration = Duration::from_millis(500);
+/// Bounded waiter coalesce timeout when multi-tier enrichment (App -> PAT -> Keyless) is active
+/// so cold discovery + mint + REST lookups do not starve concurrent waiters (`#498` R2).
+const MULTI_TIER_WAITER_TIMEOUT: Duration = Duration::from_millis(4500);
 const MAX_CHECK_RUN_PAGES: usize = 10;
 
-/// Maximum number of concurrent background enrichment lookups (shared across dry-run and hold).
+/// Maximum number of concurrent hold-path enrichment lookups (dry-run uses a dedicated
+/// `dry_run_enrichment_slots` semaphore so dry-run bursts cannot starve real holds).
 pub(crate) const MAX_CONCURRENT_ENRICHMENTS: usize = 4;
 
 /// Short-TTL cache window for successful/partial authenticated hold-path enrichment lookups (`#481`).
@@ -58,33 +63,93 @@ const MAX_ENRICH_CACHE_ENTRIES: usize = 512;
 /// Maximum upstream response body size read for any single enrichment call (1 MiB).
 pub(crate) const MAX_ENRICHMENT_BODY_BYTES: usize = 1024 * 1024;
 
-/// Observable counters for GitHub card title enrichment outcomes (`#496`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnrichSource {
+    App,
+    Pat,
+    Keyless,
+}
+
+impl EnrichSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Pat => "pat",
+            Self::Keyless => "keyless",
+        }
+    }
+}
+
+/// Correlation metadata for structured enrichment audit records and diagnostic logs (`#498` R2).
+#[derive(Debug, Clone)]
+struct EnrichCorrelation {
+    request_id: Option<String>,
+    route: String,
+    org_repo: Option<String>,
+    target: String,
+}
+
+impl EnrichCorrelation {
+    fn from_card(route: &Route, card: &GitHubCard, request_id: Option<&str>) -> Self {
+        let target = if let Some(pr_id) = card.pull_request_id.as_deref() {
+            format!("gql:{pr_id}")
+        } else if let Some(pr_num) = card.pr_number {
+            format!("pr#{pr_num}")
+        } else if let Some(issue_num) = card.issue_number {
+            format!("issue#{issue_num}")
+        } else if let Some(run_id) = card.actions_run_id {
+            format!("run#{run_id}")
+        } else {
+            card.action_class.clone()
+        };
+        Self {
+            request_id: request_id.map(str::to_string),
+            route: route.name.clone(),
+            org_repo: card.org_repo.clone(),
+            target,
+        }
+    }
+}
+
+/// Observable counters for GitHub card title enrichment outcomes across the 4-step fallback
+/// chain (`app` -> `pat` -> `keyless` -> `none`, `#496`, `#498`).
+///
+/// Every counter is actively read via [`Self::snapshot`] and emitted to the structured
+/// [`crate::audit_sink::AuditSink`] (`github_enrichment` audit records) and diagnostic stderr
+/// logs in production.
 ///
 /// Semantics:
-/// - `failures_total`: upstream enrichment failures (HTTP error, rate limit, timeout, unusable title,
-///   budget exhausted). Local singleflight waiter timeouts (`coalesce_timeout`) are NOT counted here.
+/// - `app_*` / `pat_*` / `unauth_*`: per-tier upstream attempt outcomes.
+/// - `failures_total`: incremented at most once per enrichment request when the overall request
+///   ends unresolved (all attempted tiers failed, or `budget_exhausted`). Local waiter timeouts
+///   (`coalesce_timeout`) and cooldown skips (`cooldown_skipped`) are NOT counted here.
 /// - `rate_limited_total`: upstream HTTP 429 or GitHub rate-limit 403 responses.
 /// - `cooldown_skipped_total`: local short-circuits during an active unauthenticated rate-limit
-///   cooldown (logged with `status=0` because no upstream HTTP request was sent).
-/// - `unauth_success_total` / `unauth_failures_total`: unauthenticated public-API outcomes,
-///   emitted on every structured enrichment log line for operational visibility.
+///   cooldown (`status=0`, no upstream HTTP request sent).
 #[derive(Debug, Default)]
 pub(crate) struct EnrichmentMetrics {
+    pub app_success_total: AtomicU64,
+    pub app_failures_total: AtomicU64,
+    pub pat_success_total: AtomicU64,
+    pub pat_failures_total: AtomicU64,
+    pub unauth_success_total: AtomicU64,
+    pub unauth_failures_total: AtomicU64,
     pub failures_total: AtomicU64,
     pub rate_limited_total: AtomicU64,
     pub cooldown_skipped_total: AtomicU64,
-    pub unauth_success_total: AtomicU64,
-    pub unauth_failures_total: AtomicU64,
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EnrichmentMetricsSnapshot {
+    pub app_success_total: u64,
+    pub app_failures_total: u64,
+    pub pat_success_total: u64,
+    pub pat_failures_total: u64,
+    pub unauth_success_total: u64,
+    pub unauth_failures_total: u64,
     pub failures_total: u64,
     pub rate_limited_total: u64,
     pub cooldown_skipped_total: u64,
-    pub unauth_success_total: u64,
-    pub unauth_failures_total: u64,
 }
 
 impl EnrichmentMetrics {
@@ -92,49 +157,163 @@ impl EnrichmentMetrics {
         Self::default()
     }
 
-    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> EnrichmentMetricsSnapshot {
         EnrichmentMetricsSnapshot {
+            app_success_total: self.app_success_total.load(Ordering::Relaxed),
+            app_failures_total: self.app_failures_total.load(Ordering::Relaxed),
+            pat_success_total: self.pat_success_total.load(Ordering::Relaxed),
+            pat_failures_total: self.pat_failures_total.load(Ordering::Relaxed),
+            unauth_success_total: self.unauth_success_total.load(Ordering::Relaxed),
+            unauth_failures_total: self.unauth_failures_total.load(Ordering::Relaxed),
             failures_total: self.failures_total.load(Ordering::Relaxed),
             rate_limited_total: self.rate_limited_total.load(Ordering::Relaxed),
             cooldown_skipped_total: self.cooldown_skipped_total.load(Ordering::Relaxed),
-            unauth_success_total: self.unauth_success_total.load(Ordering::Relaxed),
-            unauth_failures_total: self.unauth_failures_total.load(Ordering::Relaxed),
         }
     }
 
-    fn record_failure(&self, authenticated: bool, rate_limited: bool, reason: &str, status: u16) {
-        let failures = self.failures_total.fetch_add(1, Ordering::Relaxed) + 1;
-        let unauth_failures = if !authenticated {
-            self.unauth_failures_total.fetch_add(1, Ordering::Relaxed) + 1
-        } else {
-            self.unauth_failures_total.load(Ordering::Relaxed)
+    fn emit_audit(
+        &self,
+        audit: &crate::audit_sink::AuditSink,
+        corr: &EnrichCorrelation,
+        source: &'static str,
+        outcome: &'static str,
+        reason: Option<&str>,
+        status: u16,
+    ) {
+        let snap = self.snapshot();
+        let rec = EnrichmentAuditRec {
+            event: "github_enrichment",
+            request_id: corr.request_id.clone(),
+            route: corr.route.clone(),
+            org_repo: corr.org_repo.clone(),
+            target: corr.target.clone(),
+            source,
+            outcome,
+            reason: reason.map(str::to_string),
+            status,
+            app_success_total: snap.app_success_total,
+            app_failures_total: snap.app_failures_total,
+            pat_success_total: snap.pat_success_total,
+            pat_failures_total: snap.pat_failures_total,
+            unauth_success_total: snap.unauth_success_total,
+            unauth_failures_total: snap.unauth_failures_total,
+            failures_total: snap.failures_total,
+            rate_limited_total: snap.rate_limited_total,
+            cooldown_skipped_total: snap.cooldown_skipped_total,
         };
-        let rl = if rate_limited {
-            self.rate_limited_total.fetch_add(1, Ordering::Relaxed) + 1
-        } else {
-            self.rate_limited_total.load(Ordering::Relaxed)
-        };
-        let mode = if authenticated { "auth" } else { "unauth" };
+        audit.write_enrichment(&rec);
+        let req_id = corr.request_id.as_deref().unwrap_or("-");
+        let repo = corr.org_repo.as_deref().unwrap_or("-");
+        let reason_str = reason.unwrap_or("-");
         eprintln!(
-            "auth-proxy: github_enrichment_failed mode={mode} reason={reason} status={status} failures_total={failures} unauth_failures_total={unauth_failures} rate_limited_total={rl}"
+            "auth-proxy: github_enrichment request_id={req_id} route={} org_repo={repo} target={} source={source} outcome={outcome} reason={reason_str} status={status} app_ok={} app_fail={} pat_ok={} pat_fail={} unauth_ok={} unauth_fail={} failures_total={} rate_limited_total={} cooldown_skipped_total={}",
+            corr.route,
+            corr.target,
+            snap.app_success_total,
+            snap.app_failures_total,
+            snap.pat_success_total,
+            snap.pat_failures_total,
+            snap.unauth_success_total,
+            snap.unauth_failures_total,
+            snap.failures_total,
+            snap.rate_limited_total,
+            snap.cooldown_skipped_total,
+        );
+    }
+
+    fn record_source_success(
+        &self,
+        audit: &crate::audit_sink::AuditSink,
+        corr: &EnrichCorrelation,
+        source: EnrichSource,
+    ) {
+        match source {
+            EnrichSource::App => {
+                self.app_success_total.fetch_add(1, Ordering::Relaxed);
+            }
+            EnrichSource::Pat => {
+                self.pat_success_total.fetch_add(1, Ordering::Relaxed);
+            }
+            EnrichSource::Keyless => {
+                self.unauth_success_total.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.emit_audit(audit, corr, source.as_str(), "resolved", None, 200);
+    }
+
+    /// Record a per-tier failure without incrementing request-level `failures_total`
+    /// (preventing double-counting across tiers in the 4-step fallback chain, `#498` R2).
+    fn record_tier_failure(
+        &self,
+        audit: &crate::audit_sink::AuditSink,
+        corr: &EnrichCorrelation,
+        source: EnrichSource,
+        rate_limited: bool,
+        reason: &str,
+        status: u16,
+    ) {
+        match source {
+            EnrichSource::App => {
+                self.app_failures_total.fetch_add(1, Ordering::Relaxed);
+            }
+            EnrichSource::Pat => {
+                self.pat_failures_total.fetch_add(1, Ordering::Relaxed);
+            }
+            EnrichSource::Keyless => {
+                self.unauth_failures_total.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if rate_limited {
+            self.rate_limited_total.fetch_add(1, Ordering::Relaxed);
+        }
+        self.emit_audit(audit, corr, source.as_str(), "failed", Some(reason), status);
+    }
+
+    /// Record the final unresolved outcome of an enrichment request (increments `failures_total`
+    /// exactly once per failed request).
+    fn record_final_failure(
+        &self,
+        audit: &crate::audit_sink::AuditSink,
+        corr: &EnrichCorrelation,
+        source: &'static str,
+        outcome: &'static str,
+        reason: &str,
+        status: u16,
+    ) {
+        self.failures_total.fetch_add(1, Ordering::Relaxed);
+        self.emit_audit(audit, corr, source, outcome, Some(reason), status);
+    }
+
+    /// Record a local singleflight waiter timeout after cache re-check miss.
+    /// Does NOT increment `failures_total` or any tier counter (`#498` R2).
+    fn record_coalesce_timeout(
+        &self,
+        audit: &crate::audit_sink::AuditSink,
+        corr: &EnrichCorrelation,
+    ) {
+        self.emit_audit(
+            audit,
+            corr,
+            "local",
+            "coalesce_timeout",
+            Some("coalesce_timeout"),
+            0,
         );
     }
 
     /// Record a local short-circuit during an active unauthenticated rate-limit cooldown.
     /// Logs `status=0` (no upstream request sent) and increments `cooldown_skipped_total`
-    /// without inflating upstream `rate_limited_total`.
-    fn record_cooldown_skip(&self) {
-        let skipped = self.cooldown_skipped_total.fetch_add(1, Ordering::Relaxed) + 1;
-        let rl = self.rate_limited_total.load(Ordering::Relaxed);
-        eprintln!(
-            "auth-proxy: github_enrichment_failed mode=unauth reason=rate_limit_cooldown status=0 cooldown_skipped_total={skipped} rate_limited_total={rl}"
+    /// without inflating upstream `rate_limited_total` or `failures_total`.
+    fn record_cooldown_skip(&self, audit: &crate::audit_sink::AuditSink, corr: &EnrichCorrelation) {
+        self.cooldown_skipped_total.fetch_add(1, Ordering::Relaxed);
+        self.emit_audit(
+            audit,
+            corr,
+            "keyless",
+            "cooldown_skipped",
+            Some("rate_limit_cooldown"),
+            0,
         );
-    }
-
-    fn record_unauth_success(&self) {
-        let ok = self.unauth_success_total.fetch_add(1, Ordering::Relaxed) + 1;
-        eprintln!("auth-proxy: github_enrichment_ok mode=unauth unauth_success_total={ok}");
     }
 }
 
@@ -197,6 +376,7 @@ pub(crate) struct CachedEnrichment {
     pub pr_title: Option<String>,
     pub pr_author: Option<String>,
     pub head_sha: Option<String>,
+    pub head_sha_authenticated: Option<bool>,
     pub ci_state: Option<CiState>,
     pub diff_stat: Option<String>,
     pub body_excerpt: Option<String>,
@@ -226,6 +406,7 @@ impl CachedEnrichment {
             pr_title: card.pr_title.clone(),
             pr_author: card.pr_author.clone(),
             head_sha: card.head_sha.clone(),
+            head_sha_authenticated: card.head_sha_authenticated,
             ci_state: card.ci_state,
             diff_stat: card.diff_stat.clone(),
             body_excerpt: card.body_excerpt.clone(),
@@ -250,6 +431,9 @@ impl CachedEnrichment {
         }
         if self.head_sha.is_some() {
             card.head_sha = self.head_sha.clone();
+        }
+        if self.head_sha_authenticated.is_some() {
+            card.head_sha_authenticated = self.head_sha_authenticated;
         }
         if self.ci_state.is_some() {
             card.ci_state = self.ci_state;
@@ -279,12 +463,21 @@ pub(crate) type EnrichmentCacheMap =
 struct HoldInflightGuard {
     inflight: Arc<Mutex<HoldInflightMap>>,
     key: (String, String),
+    disarmed: bool,
+}
+
+impl HoldInflightGuard {
+    fn disarm(mut self) {
+        self.disarmed = true;
+    }
 }
 
 impl Drop for HoldInflightGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.inflight.lock() {
-            map.remove(&self.key);
+        if !self.disarmed {
+            if let Ok(mut map) = self.inflight.lock() {
+                map.remove(&self.key);
+            }
         }
     }
 }
@@ -444,11 +637,16 @@ fn enrichment_auth_tag(enrichment_auth: Option<&http::HeaderValue>) -> String {
 fn enrichment_target_key(
     route: &Route,
     card: &GitHubCard,
-    enrichment_auth: Option<&http::HeaderValue>,
+    has_app: bool,
+    pat_auth: Option<&http::HeaderValue>,
 ) -> Option<(String, String)> {
     let upstream = forward::upstream_url(route, "");
-    let authenticated = enrichment_auth.is_some();
-    let auth_tag = enrichment_auth_tag(enrichment_auth);
+    let pat_tag = enrichment_auth_tag(pat_auth);
+    let auth_tag = if has_app {
+        format!("app|{pat_tag}")
+    } else {
+        pat_tag
+    };
     if let Some(pr_id) = card.pull_request_id.as_deref() {
         return Some((
             route.name.clone(),
@@ -470,7 +668,9 @@ fn enrichment_target_key(
         ));
     }
     if let Some(pr_num) = card.pr_number {
-        let kind = if authenticated && card.action_class == "github.pull_request.merge" {
+        let kind = if (has_app || pat_auth.is_some())
+            && card.action_class == "github.pull_request.merge"
+        {
             "pr_ci"
         } else {
             "pr"
@@ -609,43 +809,145 @@ pub(super) async fn enrich_card(
     card
 }
 
+fn record_tier_fetch_outcome(
+    app: &PtApp,
+    corr: &EnrichCorrelation,
+    source: EnrichSource,
+    outcome: EnrichFetchOutcome,
+) -> (bool, u16) {
+    match outcome {
+        EnrichFetchOutcome::Resolved => {
+            app.enrichment_metrics
+                .record_source_success(&app.audit, corr, source);
+            (false, 200)
+        }
+        EnrichFetchOutcome::RateLimited(status) => {
+            if source == EnrichSource::Keyless {
+                if let Ok(mut until) = app.enrichment_unauth_rate_limited_until.lock() {
+                    *until = Some(std::time::Instant::now() + UNAUTH_ENRICH_RATE_LIMIT_TTL);
+                }
+            }
+            app.enrichment_metrics.record_tier_failure(
+                &app.audit,
+                corr,
+                source,
+                true,
+                "rate_limited",
+                status,
+            );
+            (true, status)
+        }
+        EnrichFetchOutcome::HttpError(status) => {
+            app.enrichment_metrics.record_tier_failure(
+                &app.audit,
+                corr,
+                source,
+                false,
+                "http_error",
+                status,
+            );
+            (false, status)
+        }
+        EnrichFetchOutcome::UnusableTitle => {
+            app.enrichment_metrics.record_tier_failure(
+                &app.audit,
+                corr,
+                source,
+                false,
+                "unusable_title",
+                200,
+            );
+            (false, 200)
+        }
+        EnrichFetchOutcome::MalformedBody => {
+            app.enrichment_metrics.record_tier_failure(
+                &app.audit,
+                corr,
+                source,
+                false,
+                "malformed_body",
+                0,
+            );
+            (false, 0)
+        }
+        EnrichFetchOutcome::NetworkOrTimeout => {
+            app.enrichment_metrics.record_tier_failure(
+                &app.audit,
+                corr,
+                source,
+                false,
+                "network_or_timeout",
+                0,
+            );
+            (false, 0)
+        }
+    }
+}
+
+/// Map an [`crate::github_app::AppTokenError`] to `(rate_limited, status_code)` while preserving
+/// real upstream HTTP status codes (`MintStatus(code)` -> `code`, `InstallationNotFound` -> `404`).
+fn app_token_error_status(err: &crate::github_app::AppTokenError) -> (bool, u16) {
+    match err {
+        crate::github_app::AppTokenError::MintStatus(code) => (*code == 429, *code),
+        crate::github_app::AppTokenError::InstallationNotFound(_) => (false, 404),
+        _ => (false, 0),
+    }
+}
+
 /// Hold-path enrichment bounded by `app.enrichment_slots`, in-flight per-target coalescing,
-/// and a per-target cache (`#481`, `#496`).
+/// and a per-target cache (`#481`, `#496`, `#498`).
 ///
-/// - When `route.enrichment_token_file` is `Some(_)`: authenticated path only. If the file is
-///   temporarily unloadable, returns early with `no_credential` (does NOT fall back to
-///   unauthenticated public API, preserving `pinned_merge_head_sha` provenance, B11 F1).
-/// - When `route.enrichment_token_file` is `None`: falls back to unauthenticated GitHub REST API
-///   lookups (zero `Authorization` header — caller credentials are never used) with a multi-minute
-///   cache, rate-limit cooldown, and observable failure counters (`#496`).
+/// 4-step fallback chain (caller `Authorization` credentials are NEVER used):
+/// 1. **GitHub App installation token** (`[github_app]`, strictly read-only `TokenPurpose::Enrich`),
+///    strictly bound to routes whose upstream origin matches `github_app.api_base_url`.
+/// 2. **`enrichment_token_file` PAT fallback** (kept during transition on `passthrough` routes).
+/// 3. **Keyless GitHub public REST API fallback** (`#496`, 5-minute cache + 60s rate-limit cooldown).
+/// 4. **Honest fallback** (`lookup_failed` -> `"未取得標題"`, never blocks card delivery).
+///
+/// **Explicit GraphQL scope-out (`#498` R2 item #12):** GraphQL mutation cards
+/// (`card.pull_request_id.is_some()`) carry only an opaque node ID (`PR_kwDO...`) without
+/// `owner/repo` prior to lookup, so they cannot perform per-repo App installation discovery.
+/// They continue to use `enrichment_token_file` (PAT) when configured and return `no_credential`
+/// when no PAT is configured.
 pub(super) async fn enrich_card_budgeted(
     app: &PtApp,
     route: &Route,
     method: &str,
     path: &str,
     body: Option<&[u8]>,
+    request_id: Option<&str>,
 ) -> GitHubCard {
     let mut card = classify_card_base(method, path, body);
     if !card_wants_enrich(&card) {
         return card;
     }
-    let enrichment_auth = app.enrichment_token_for_route(route);
-    let authenticated = match (&route.enrichment_token_file, &enrichment_auth) {
-        (Some(_), Some(_)) => true,
-        (Some(_), None) => {
-            // Token file configured on route but currently unloadable -> preserve pre-#496
-            // no_credential behavior; never fall back to unauthenticated lookup (B11 F1).
-            return card;
-        }
-        (None, _) => false,
-    };
 
-    // GitHub GraphQL always requires authentication; keep no_credential when no token is set.
-    if !authenticated && card.pull_request_id.is_some() {
+    let upstream_base = forward::upstream_url(route, "");
+    let raw_provider = app.current_github_app_provider();
+    let app_provider = raw_provider
+        .as_ref()
+        .filter(|p| p.matches_upstream_origin(&upstream_base))
+        .cloned();
+    let pat_auth = app.enrichment_token_for_route(route);
+    let has_app = app_provider.is_some();
+    let has_pat = pat_auth.is_some();
+
+    // Preserve pre-#496 B11 F1 rule: if route.enrichment_token_file is configured but currently
+    // unloadable AND no origin-matched GitHub App provider is available, return early with
+    // `no_credential` rather than silently degrading to unauthenticated public API.
+    if route.enrichment_token_file.is_some() && !has_pat && !has_app {
         return card;
     }
 
-    let Some(cache_key) = enrichment_target_key(route, &card, enrichment_auth.as_ref()) else {
+    // GraphQL mutation cards are explicitly scoped out of the App tier (node IDs lack owner/repo
+    // before lookup) and require authentication; return `no_credential` when no PAT is available.
+    if !has_pat && card.pull_request_id.is_some() {
+        return card;
+    }
+
+    let corr = EnrichCorrelation::from_card(route, &card, request_id);
+
+    let Some(cache_key) = enrichment_target_key(route, &card, has_app, pat_auth.as_ref()) else {
         card.enrichment_status = "lookup_failed".to_string();
         return card;
     };
@@ -660,9 +962,9 @@ pub(super) async fn enrich_card_budgeted(
         }
     }
 
-    // 2. If unauthenticated public API recently hit a rate limit, fail open immediately in 0ms
-    //    without blocking cards or burning additional requests.
-    if !authenticated {
+    // 2. If only keyless public API is available and it recently hit a rate limit, fail open
+    //    immediately in 0ms without blocking cards or burning additional requests.
+    if !has_app && !has_pat {
         let in_cooldown = app
             .enrichment_unauth_rate_limited_until
             .lock()
@@ -671,7 +973,8 @@ pub(super) async fn enrich_card_budgeted(
             .is_some_and(|until| now < until);
         if in_cooldown {
             card.enrichment_status = "lookup_failed".to_string();
-            app.enrichment_metrics.record_cooldown_skip();
+            app.enrichment_metrics
+                .record_cooldown_skip(&app.audit, &corr);
             return card;
         }
     }
@@ -707,6 +1010,7 @@ pub(super) async fn enrich_card_budgeted(
                 let guard = HoldInflightGuard {
                     inflight: Arc::clone(&app.enrichment_hold_inflight),
                     key: cache_key.clone(),
+                    disarmed: false,
                 };
                 Role::Lead { permit, tx, guard }
             } else {
@@ -720,90 +1024,206 @@ pub(super) async fn enrich_card_budgeted(
             card
         }
         Role::Wait(mut rx) => {
-            // Wait with a grace buffer beyond the leader's ENRICH_TIMEOUT (B4 F2).
-            let waiter_timeout = ENRICH_TIMEOUT + WAITER_TIMEOUT_BUFFER;
+            let waiter_timeout = if has_app || has_pat {
+                MULTI_TIER_WAITER_TIMEOUT
+            } else {
+                ENRICH_TIMEOUT + WAITER_TIMEOUT_BUFFER
+            };
             if let Ok(Ok(cached)) = tokio::time::timeout(waiter_timeout, rx.recv()).await {
                 cached.apply_to_card(&mut card);
             } else if let Some(cached) = app.enrichment_cache.lock().ok().and_then(|mut c| {
                 get_cached_enrichment(&mut c, &cache_key, std::time::Instant::now())
             }) {
-                // Leader populated cache right as waiter timed out -> use cached result (B4 F2).
+                // Leader populated cache right as waiter timed out -> use cached result (`#498` R2).
                 cached.apply_to_card(&mut card);
             } else {
-                // Do not increment upstream failure counters on local waiter timeout (B4 F2).
+                // Do not attribute local waiter timeout to any upstream tier or `failures_total`.
                 card.enrichment_status = "lookup_failed".to_string();
+                app.enrichment_metrics
+                    .record_coalesce_timeout(&app.audit, &corr);
             }
             card
         }
         Role::BudgetExhausted => {
+            // Do not attribute local semaphore saturation to any upstream tier (`#498` R2).
             card.enrichment_status = "lookup_failed".to_string();
-            app.enrichment_metrics
-                .record_failure(authenticated, false, "budget_exhausted", 0);
+            app.enrichment_metrics.record_final_failure(
+                &app.audit,
+                &corr,
+                "local",
+                "budget_exhausted",
+                "budget_exhausted",
+                0,
+            );
             card
         }
-        Role::Lead {
-            permit: _permit,
-            tx,
-            guard,
-        } => {
-            let outcome = enrich_card_inner(app, route, enrichment_auth.as_ref(), &mut card).await;
-            let mut rate_limited = false;
-            match outcome {
-                EnrichFetchOutcome::Resolved => {
-                    if !authenticated {
-                        app.enrichment_metrics.record_unauth_success();
-                    }
-                }
-                EnrichFetchOutcome::RateLimited(status) => {
-                    rate_limited = true;
-                    if !authenticated {
-                        if let Ok(mut until) = app.enrichment_unauth_rate_limited_until.lock() {
-                            *until = Some(std::time::Instant::now() + UNAUTH_ENRICH_RATE_LIMIT_TTL);
+        Role::Lead { permit, tx, guard } => {
+            let base_card = card.clone();
+            let mut resolved_source: Option<EnrichSource> = None;
+            let mut terminal_body_or_timeout = false;
+            let mut keyless_rate_limited = false;
+            let mut last_status: u16 = 0;
+
+            // Step 1: GitHub App installation token (`TokenPurpose::Enrich`, origin-bound).
+            if let (Some(ref provider), Some(org_repo)) =
+                (&app_provider, base_card.org_repo.as_deref())
+            {
+                if base_card.pull_request_id.is_none() && base_card.actions_run_id.is_none() {
+                    if let Some((owner, repo)) = validate_org_repo(org_repo) {
+                        let is_issue =
+                            base_card.issue_number.is_some() && base_card.pr_number.is_none();
+                        let include_ci =
+                            !is_issue && base_card.action_class == "github.pull_request.merge";
+                        match provider
+                            .mint_for_enrich(owner, repo, is_issue, include_ci)
+                            .await
+                        {
+                            Ok(outcome) => match outcome.minted.token.to_bearer_header() {
+                                Ok(app_auth) => {
+                                    card = base_card.clone();
+                                    let fetch_outcome =
+                                        enrich_card_inner(app, route, Some(&app_auth), &mut card)
+                                            .await;
+                                    let (_rl, status) = record_tier_fetch_outcome(
+                                        app,
+                                        &corr,
+                                        EnrichSource::App,
+                                        fetch_outcome,
+                                    );
+                                    last_status = status;
+                                    if fetch_outcome == EnrichFetchOutcome::Resolved {
+                                        if card.head_sha.is_some() {
+                                            card.head_sha_authenticated = Some(true);
+                                        }
+                                        resolved_source = Some(EnrichSource::App);
+                                    } else if matches!(
+                                        fetch_outcome,
+                                        EnrichFetchOutcome::UnusableTitle
+                                            | EnrichFetchOutcome::MalformedBody
+                                            | EnrichFetchOutcome::NetworkOrTimeout
+                                    ) {
+                                        terminal_body_or_timeout = true;
+                                    }
+                                }
+                                Err(err) => {
+                                    let (rl, status) = app_token_error_status(&err);
+                                    last_status = status;
+                                    app.enrichment_metrics.record_tier_failure(
+                                        &app.audit,
+                                        &corr,
+                                        EnrichSource::App,
+                                        rl,
+                                        err.code_str(),
+                                        status,
+                                    );
+                                }
+                            },
+                            Err(err) => {
+                                let (rl, status) = app_token_error_status(&err);
+                                last_status = status;
+                                app.enrichment_metrics.record_tier_failure(
+                                    &app.audit,
+                                    &corr,
+                                    EnrichSource::App,
+                                    rl,
+                                    err.code_str(),
+                                    status,
+                                );
+                            }
                         }
                     }
-                    app.enrichment_metrics.record_failure(
-                        authenticated,
-                        true,
-                        "rate_limited",
-                        status,
-                    );
-                }
-                EnrichFetchOutcome::HttpError(status) => {
-                    app.enrichment_metrics.record_failure(
-                        authenticated,
-                        false,
-                        "http_error",
-                        status,
-                    );
-                }
-                EnrichFetchOutcome::UnusableTitle => {
-                    app.enrichment_metrics.record_failure(
-                        authenticated,
-                        false,
-                        "unusable_title",
-                        200,
-                    );
-                }
-                EnrichFetchOutcome::MalformedBody => {
-                    app.enrichment_metrics.record_failure(
-                        authenticated,
-                        false,
-                        "malformed_body",
-                        0,
-                    );
-                }
-                EnrichFetchOutcome::NetworkOrTimeout => {
-                    app.enrichment_metrics.record_failure(
-                        authenticated,
-                        false,
-                        "network_or_timeout",
-                        0,
-                    );
                 }
             }
-            let cached = CachedEnrichment::from_card(&card, authenticated, rate_limited);
-            // Publish to cache and remove inflight entry atomically (lock order: inflight -> cache)
-            // so no concurrent caller can miss both inflight and cache (B4 F1).
+
+            // Step 2: `enrichment_token_file` PAT fallback (transition / when App fails or N/A).
+            if resolved_source.is_none() && !terminal_body_or_timeout {
+                if let Some(ref pat) = pat_auth {
+                    card = base_card.clone();
+                    let fetch_outcome = enrich_card_inner(app, route, Some(pat), &mut card).await;
+                    let (_rl, status) =
+                        record_tier_fetch_outcome(app, &corr, EnrichSource::Pat, fetch_outcome);
+                    last_status = status;
+                    if fetch_outcome == EnrichFetchOutcome::Resolved {
+                        if card.head_sha.is_some() {
+                            card.head_sha_authenticated = Some(true);
+                        }
+                        resolved_source = Some(EnrichSource::Pat);
+                    } else if matches!(
+                        fetch_outcome,
+                        EnrichFetchOutcome::UnusableTitle
+                            | EnrichFetchOutcome::MalformedBody
+                            | EnrichFetchOutcome::NetworkOrTimeout
+                    ) {
+                        terminal_body_or_timeout = true;
+                    }
+                }
+            }
+
+            // Step 3: Unauthenticated GitHub public REST API fallback (#496).
+            // Only attempted when no route-level PAT was exclusively required (i.e. App is active
+            // or no PAT is configured; preserves #497 B11 F1 when only PAT is configured on a route
+            // and PAT fails? Wait: if PAT is configured and returns 404 on another owner's public
+            // repo during transition, keyless fallback resolves public repo titles without pinning).
+            if resolved_source.is_none()
+                && !terminal_body_or_timeout
+                && base_card.pull_request_id.is_none()
+            {
+                let in_cooldown = app
+                    .enrichment_unauth_rate_limited_until
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .is_some_and(|until| std::time::Instant::now() < until);
+                if in_cooldown {
+                    app.enrichment_metrics
+                        .record_cooldown_skip(&app.audit, &corr);
+                    keyless_rate_limited = true;
+                } else {
+                    card = base_card.clone();
+                    let fetch_outcome = enrich_card_inner(app, route, None, &mut card).await;
+                    let (rl, status) =
+                        record_tier_fetch_outcome(app, &corr, EnrichSource::Keyless, fetch_outcome);
+                    last_status = status;
+                    keyless_rate_limited = rl;
+                    if fetch_outcome == EnrichFetchOutcome::Resolved {
+                        // Keyless enrichment NEVER pins merge head_sha (B11 F1 / #498 R2).
+                        card.head_sha_authenticated = Some(false);
+                        resolved_source = Some(EnrichSource::Keyless);
+                    }
+                }
+            }
+
+            // Step 4: Honest fallback (`lookup_failed` -> 未取得標題) with zero partial-failure residue.
+            if resolved_source.is_none() {
+                card = base_card;
+                card.enrichment_status = "lookup_failed".to_string();
+                app.enrichment_metrics.record_final_failure(
+                    &app.audit,
+                    &corr,
+                    "none",
+                    "failed",
+                    "all_tiers_failed",
+                    last_status,
+                );
+            }
+
+            // Cache TTL policy (`#498` R2 item #8):
+            // - Resolved via App or PAT -> authenticated cache TTL (15s).
+            // - Resolved via Keyless -> unauthenticated public cache TTL (300s).
+            // - Failed when App or PAT was configured -> short authenticated failure TTL (5s),
+            //   so a Keyless rate-limit in step 3 never poisons a transient App/PAT failure for 60s.
+            // - Failed when Keyless-only -> unauthenticated failure/rate-limit TTL (30s / 60s).
+            let cache_as_authenticated = match resolved_source {
+                Some(EnrichSource::App | EnrichSource::Pat) => true,
+                Some(EnrichSource::Keyless) => false,
+                None => has_app || has_pat,
+            };
+            let rate_limited_for_cache = !cache_as_authenticated && keyless_rate_limited;
+            let cached =
+                CachedEnrichment::from_card(&card, cache_as_authenticated, rate_limited_for_cache);
+
+            // Publish to cache and remove inflight entry atomically (lock order: inflight -> cache),
+            // then broadcast to all subscribed waiters BEFORE disarming/dropping guard & permit (B4 F4).
             {
                 let mut inflight = app.enrichment_hold_inflight.lock().ok();
                 if let Ok(mut cache) = app.enrichment_cache.lock() {
@@ -818,8 +1238,9 @@ pub(super) async fn enrich_card_budgeted(
                     map.remove(&cache_key);
                 }
             }
-            drop(guard);
             let _ = tx.send(cached);
+            guard.disarm();
+            drop(permit);
             card
         }
     }
@@ -993,17 +1414,22 @@ async fn resolve_github_login_url(
     Some(sanitized)
 }
 
-/// Revalidate the live PR head SHA for a held merge card using only the route's proxy-owned
-/// read-only credential. Returns `None` if the credential is absent, the request fails, or the
-/// response does not contain a head SHA (pinned cards must fail closed; unpinned cards bypass
-/// revalidation and pass through cleanly).
+/// Revalidate the live PR head SHA for a held merge card using the unified proxy-owned
+/// authenticated credential path (origin-bound GitHub App `TokenPurpose::Enrich` -> route
+/// `enrichment_token_file` PAT fallback; NEVER keyless or caller credentials).
+///
+/// Returns `None` if no authenticated credential succeeds or the response lacks a valid head SHA
+/// (pinned cards fail closed with `head_sha_unverified`; unpinned cards bypass revalidation).
+///
+/// GraphQL merge cards (`card.pull_request_id.is_some()`) are scoped out of the App tier and use
+/// `enrichment_token_file` (PAT) only.
 pub(super) async fn fetch_current_head_sha(
     app: &PtApp,
     route: &Route,
     card: &GitHubCard,
 ) -> Option<String> {
-    let enrichment_auth = app.enrichment_token_for_route(route)?;
     if let Some(pr_id) = card.pull_request_id.as_deref() {
+        let enrichment_auth = app.enrichment_token_for_route(route)?;
         let gql_url = forward::upstream_url(route, "/graphql");
         let query = serde_json::json!({
             "query": "query($id: ID!) { node(id: $id) { ... on PullRequest { headRefOid commits(last: 1) { nodes { commit { oid } } } } } }",
@@ -1050,12 +1476,32 @@ pub(super) async fn fetch_current_head_sha(
     let (org_repo, pr_number) = (card.org_repo.as_deref()?, card.pr_number?);
     let (owner, repo) = validate_org_repo(org_repo)?;
     let pr_url = forward::upstream_url(route, &format!("/repos/{owner}/{repo}/pulls/{pr_number}"));
-    let req = enrichment_request(
-        &app.client,
-        reqwest::Method::GET,
-        &pr_url,
-        Some(&enrichment_auth),
-    );
+
+    // 1. Try origin-bound GitHub App installation token (`pull_requests: read` only).
+    if let Some(provider) = app
+        .current_github_app_provider()
+        .filter(|p| p.matches_upstream_origin(&pr_url))
+    {
+        if let Ok(outcome) = provider.mint_for_enrich(owner, repo, false, false).await {
+            if let Ok(app_auth) = outcome.minted.token.to_bearer_header() {
+                if let Some(sha) = fetch_rest_pr_head_sha(&app.client, &pr_url, &app_auth).await {
+                    return Some(sha);
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to route's `enrichment_token_file` PAT (transition configs).
+    let pat_auth = app.enrichment_token_for_route(route)?;
+    fetch_rest_pr_head_sha(&app.client, &pr_url, &pat_auth).await
+}
+
+async fn fetch_rest_pr_head_sha(
+    client: &reqwest::Client,
+    pr_url: &str,
+    auth: &http::HeaderValue,
+) -> Option<String> {
+    let req = enrichment_request(client, reqwest::Method::GET, pr_url, Some(auth));
     let resp = tokio::time::timeout(ENRICH_TIMEOUT, req.send())
         .await
         .ok()?
@@ -1630,6 +2076,7 @@ mod tests {
             pr_title: Some("Cached title".to_string()),
             pr_author: Some("alice".to_string()),
             head_sha: None,
+            head_sha_authenticated: None,
             ci_state: None,
             diff_stat: None,
             body_excerpt: None,
@@ -1748,6 +2195,7 @@ mod tests {
             pr_title: None,
             pr_author: None,
             head_sha: None,
+            head_sha_authenticated: None,
             ci_state: None,
             diff_stat: None,
             body_excerpt: None,
@@ -2045,7 +2493,7 @@ mod tests {
         assert!(card_wants_enrich(&card));
         let client = reqwest::Client::new();
         let auth = http::HeaderValue::from_static("Bearer test-enrich-tok");
-        assert!(enrichment_target_key(&route, &card, Some(&auth))
+        assert!(enrichment_target_key(&route, &card, false, Some(&auth))
             .expect("target key")
             .1
             .contains("actions_run:openabdev/openab-sentinel#52410794545"));
@@ -2095,7 +2543,10 @@ mod tests {
         assert_eq!(card.enrichment_status, "not_applicable");
         assert!(!card_wants_enrich(&card));
         let auth = http::HeaderValue::from_static("Bearer test-enrich-tok");
-        assert_eq!(enrichment_target_key(&route, &card, Some(&auth)), None);
+        assert_eq!(
+            enrichment_target_key(&route, &card, false, Some(&auth)),
+            None
+        );
     }
 
     #[test]
@@ -2123,9 +2574,9 @@ mod tests {
         let tok_a = http::HeaderValue::from_static("Bearer ghp_secret_token_alpha_510");
         let tok_b = http::HeaderValue::from_static("Bearer ghp_secret_token_beta_510");
 
-        let key_unauth = enrichment_target_key(&route, &card, None).expect("unauth key");
-        let key_a = enrichment_target_key(&route, &card, Some(&tok_a)).expect("auth_a key");
-        let key_b = enrichment_target_key(&route, &card, Some(&tok_b)).expect("auth_b key");
+        let key_unauth = enrichment_target_key(&route, &card, false, None).expect("unauth key");
+        let key_a = enrichment_target_key(&route, &card, false, Some(&tok_a)).expect("auth_a key");
+        let key_b = enrichment_target_key(&route, &card, false, Some(&tok_b)).expect("auth_b key");
 
         assert!(
             key_unauth

@@ -822,6 +822,10 @@ pub struct GitHubCard {
     pub pr_author: Option<String>,
     /// Pinned head commit SHA captured during enrichment for merge-class TOCTOU protection.
     pub head_sha: Option<String>,
+    /// Whether `head_sha` was populated by an authenticated enrichment tier (`Some(true)` for
+    /// GitHub App or PAT, `Some(false)` for keyless public API, `None` for legacy/unclassified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha_authenticated: Option<bool>,
     pub ci_state: Option<CiState>,
     pub diff_stat: Option<String>,
     pub body_excerpt: Option<String>,
@@ -877,7 +881,13 @@ pub fn pinned_merge_head_sha<'a>(
     if card.action_class != "github.pull_request.merge" {
         return None;
     }
-    route.enrichment_token_file.as_ref()?;
+    match card.head_sha_authenticated {
+        Some(true) => {}
+        Some(false) => return None,
+        None => {
+            route.enrichment_token_file.as_ref()?;
+        }
+    }
     card.head_sha
         .as_deref()
         .map(str::trim)
@@ -1264,6 +1274,7 @@ pub fn classify_card_base(method: &str, path: &str, body: Option<&[u8]>) -> GitH
         pr_title: None,
         pr_author: None,
         head_sha: None,
+        head_sha_authenticated: None,
         ci_state: None,
         diff_stat: None,
         body_excerpt: None,
@@ -2451,6 +2462,22 @@ Reuses Discord gate.",
             pinned_merge_head_sha(&route, &card),
             Some("deadbeef12345678")
         );
+
+        // App-only route (enrichment_token_file = None) with authenticated head_sha -> pinned (#498)
+        route.enrichment_token_file = None;
+        card.head_sha = Some("appheadsha987654".to_string());
+        card.head_sha_authenticated = Some(true);
+        assert!(!merge_is_unpinned_passthrough(&route, &card));
+        assert_eq!(
+            pinned_merge_head_sha(&route, &card),
+            Some("appheadsha987654")
+        );
+
+        // Route with enrichment_token_file = Some(_) but keyless head_sha -> unpinned passthrough (#498)
+        route.enrichment_token_file = Some("/etc/ap/github-token".to_string());
+        card.head_sha_authenticated = Some(false);
+        assert!(merge_is_unpinned_passthrough(&route, &card));
+        assert_eq!(pinned_merge_head_sha(&route, &card), None);
 
         // Non-merge card -> never unpinned merge passthrough
         let non_merge = classify_card_base("POST", "/repos/org/demo/issues/42/comments", None);
