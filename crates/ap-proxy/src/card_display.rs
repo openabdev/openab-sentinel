@@ -1359,20 +1359,23 @@ fn parse_top_level_resource_type(segs: &[&str]) -> Option<&'static str> {
 }
 
 fn is_secret_collection_name(base_lower: &str) -> bool {
-    // Match exact and near-match secret collection names such as `secrets`, `my-secrets`,
-    // `secrets.json`, `app_secret`, `api-tokens`, `credentials.yml` (`#499` F2).
-    base_lower.split(['-', '_', '.']).any(|tok| {
-        matches!(
-            tok,
-            "secrets"
-                | "secret"
-                | "tokens"
-                | "token"
-                | "credentials"
-                | "credential"
-                | "passwords"
-                | "password"
-        )
+    // Match genuine secret collection names: exact (`secrets`, `tokens`, `credentials`,
+    // `passwords`), trailing head-noun compounds (`my-secrets`, `app_secret`, `api-tokens`),
+    // or filename stems (`secrets.json`, `credentials.yml`). Modifier-first feature names such
+    // as `secret-scanning` are NOT secret collections (`#499` R4).
+    const SECRET_NOUNS: &[&str] = &[
+        "secrets",
+        "secret",
+        "tokens",
+        "token",
+        "credentials",
+        "credential",
+        "passwords",
+        "password",
+    ];
+    let stem = base_lower.split('.').next().unwrap_or(base_lower);
+    SECRET_NOUNS.iter().any(|noun| {
+        stem == *noun || stem.ends_with(&format!("-{noun}")) || stem.ends_with(&format!("_{noun}"))
     })
 }
 
@@ -1422,9 +1425,28 @@ fn looks_like_secret_segment(seg: &str) -> bool {
         "npm_",
         "pypi-",
     ];
+    fn contains_prefix_at_boundary(candidate: &str, prefix: &str) -> bool {
+        let mut start = 0;
+        while let Some(rel) = candidate[start..].find(prefix) {
+            let idx = start + rel;
+            let at_boundary = idx == 0
+                || candidate[..idx]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric());
+            if at_boundary {
+                return true;
+            }
+            start = idx + 1;
+        }
+        false
+    }
     let decoded = percent_decode_utf8(seg);
     for candidate in [seg, decoded.as_str()] {
-        if SECRET_SUBSTRINGS.iter().any(|p| candidate.contains(p)) {
+        if SECRET_SUBSTRINGS
+            .iter()
+            .any(|p| contains_prefix_at_boundary(candidate, p))
+        {
             return true;
         }
         // Detect embedded `key=value` credential shapes anywhere in the segment (including `;k=v`).
@@ -6357,5 +6379,49 @@ mod tests {
         );
         assert_eq!(secrets_json.action, "POST /custom/secrets.json/<redacted>");
         assert!(!secrets_json.action.contains("TOP_TOKEN"));
+    }
+
+    #[test]
+    fn unmapped_redaction_avoids_false_positives_on_feature_and_word_segments_r4() {
+        // R4: `secret-scanning` is a GitHub feature path, NOT a secret collection.
+        let secret_scanning = build_card_display(
+            "PATCH",
+            "/repos/o/r/secret-scanning/alerts/123",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(!secret_scanning.mapped);
+        assert_eq!(secret_scanning.action, "PATCH /secret-scanning/alerts/<id>");
+        assert!(!secret_scanning.action.contains("<redacted>"));
+
+        // R4: `sk-` inside words (`risk-assessment`, `disk-cache`) must NOT trigger provider prefix redaction.
+        let risk_assessment = build_card_display(
+            "POST",
+            "/v1/custom/risk-assessment/run",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(!risk_assessment.mapped);
+        assert_eq!(
+            risk_assessment.action,
+            "POST /v1/custom/risk-assessment/run"
+        );
+        assert!(!risk_assessment.action.contains("<redacted>"));
+
+        let disk_cache = build_card_display(
+            "POST",
+            "/v1/custom/disk-cache/run",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(!disk_cache.mapped);
+        assert_eq!(disk_cache.action, "POST /v1/custom/disk-cache/run");
+        assert!(!disk_cache.action.contains("<redacted>"));
     }
 }
