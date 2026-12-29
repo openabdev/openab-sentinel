@@ -772,6 +772,7 @@ fn scan_text_patterns(text: &str, push_cat: &mut impl FnMut(&'static str, RiskLe
     if contains_api_secret_token(text) {
         push_cat("credential_api_token", RiskLevel::Red);
     }
+    crate::secret_patterns::scan_secret_patterns(text, push_cat);
     if contains_tailnet_ip(text) {
         push_cat("infra_tailnet_ip", RiskLevel::Orange);
     }
