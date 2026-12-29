@@ -11,13 +11,16 @@ import android.text.style.RelativeSizeSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
+import android.view.MotionEvent
 import com.ttmuse.sentinel.ui.InlineExpandedCardState
+import com.ttmuse.sentinel.ui.MarkdownTableHorizontalScrollView
 import com.ttmuse.sentinel.ui.MarkdownTextViewHost
 import com.ttmuse.sentinel.ui.RenderedMarkdownSpan
 import com.ttmuse.sentinel.ui.SafeMarkdownBlock
 import com.ttmuse.sentinel.ui.SafeMarkdownInline
 import com.ttmuse.sentinel.ui.SafeMarkdownRenderer
 import com.ttmuse.sentinel.ui.SafeMarkdownStyle
+import com.ttmuse.sentinel.ui.SafeMarkdownTableAlignment
 import com.ttmuse.sentinel.ui.SelectableLinkMovementMethod
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -599,5 +602,357 @@ class SafeMarkdownRendererTest {
         assertTrue(state.showRawPayload)
         state.resetForEvent(id = "evt_2", isExpired = false)
         assertFalse(state.showRawPayload)
+    }
+
+    // MARK: - GFM Task Lists (#489)
+
+    @Test
+    fun parsesAndRendersGfmTaskListsAcrossMarkersNestingAndInlineFormatting() {
+        val md = """
+            - [ ] Unchecked item
+            - [x] Checked **bold** `code` [Docs](https://example.com/docs)
+            - [X] Uppercase checked
+              * [ ] Nested star task
+              + [x] Nested plus task
+            - [ ]
+            - [ ]No space stays bullet
+            - [y] Invalid marker stays bullet
+        """.trimIndent()
+
+        val doc = SafeMarkdownRenderer.parse(md)
+        assertEquals(8, doc.blocks.size)
+        assertEquals(SafeMarkdownBlock.TaskItem(false, 0, listOf(SafeMarkdownInline.Text("Unchecked item"))), doc.blocks[0])
+        assertEquals(
+            SafeMarkdownBlock.TaskItem(
+                true,
+                0,
+                listOf(
+                    SafeMarkdownInline.Text("Checked "),
+                    SafeMarkdownInline.Bold(listOf(SafeMarkdownInline.Text("bold"))),
+                    SafeMarkdownInline.Text(" "),
+                    SafeMarkdownInline.Code("code"),
+                    SafeMarkdownInline.Text(" "),
+                    SafeMarkdownInline.Link("Docs", "https://example.com/docs")
+                )
+            ),
+            doc.blocks[1]
+        )
+        assertEquals(SafeMarkdownBlock.TaskItem(true, 0, listOf(SafeMarkdownInline.Text("Uppercase checked"))), doc.blocks[2])
+        assertEquals(SafeMarkdownBlock.TaskItem(false, 1, listOf(SafeMarkdownInline.Text("Nested star task"))), doc.blocks[3])
+        assertEquals(SafeMarkdownBlock.TaskItem(true, 1, listOf(SafeMarkdownInline.Text("Nested plus task"))), doc.blocks[4])
+        assertEquals(SafeMarkdownBlock.TaskItem(false, 0, emptyList()), doc.blocks[5])
+        assertEquals(SafeMarkdownBlock.BulletItem(0, listOf(SafeMarkdownInline.Text("[ ]No space stays bullet"))), doc.blocks[6])
+        assertEquals(SafeMarkdownBlock.BulletItem(0, listOf(SafeMarkdownInline.Text("[y] Invalid marker stays bullet"))), doc.blocks[7])
+
+        val plain = SafeMarkdownRenderer.renderPlainText(doc)
+        assertTrue(plain.contains("☐ Unchecked item"))
+        assertTrue(plain.contains("☑ Checked bold code Docs (https://example.com/docs)"))
+
+        val rendered = SafeMarkdownRenderer.renderToSpanModel(md, testStyle) {}
+        assertTrue(rendered.text.contains("☐ Unchecked item"))
+        assertTrue(rendered.text.contains("☑ Checked bold"))
+        val checkedStart = rendered.text.indexOf("☑ ")
+        assertTrue(
+            rendered.spans.any {
+                it is RenderedMarkdownSpan.ForegroundColor &&
+                    it.start == checkedStart &&
+                    it.color == testStyle.linkColor
+            }
+        )
+        val linkSpans = rendered.spans.filterIsInstance<RenderedMarkdownSpan.ClickableLink>()
+        assertEquals(1, linkSpans.size)
+        assertEquals("https://example.com/docs", linkSpans.single().url)
+    }
+
+    @Test
+    fun taskListPreservesSecurityBoundaries() {
+        val md = "- [x] <script>alert(1)</script> [bad](javascript:alert(1)) ![px](https://evil.test/p.gif)"
+        val rendered = SafeMarkdownRenderer.renderToSpanModel(md, testStyle) {}
+        assertTrue(rendered.text.contains("<script>alert(1)</script>"))
+        assertTrue(rendered.text.contains("[bad](javascript:alert(1))"))
+        assertTrue(rendered.text.contains("[Image: px (https://evil.test/p.gif)]"))
+        assertTrue(rendered.spans.filterIsInstance<RenderedMarkdownSpan.ClickableLink>().isEmpty())
+    }
+
+    // MARK: - GFM Pipe Tables (#489)
+
+    @Test
+    fun parsesAndRendersGfmTableWithAlignmentsEscapedPipesAndInlineCodePipes() {
+        val md = """
+            Summary before table:
+            | Feature | Status | Score |
+            | :--- | :---: | ---: |
+            | **Auth** | `a | b` | 100 |
+            | Pipe \| Test | [Spec](https://example.com/spec) | 95 |
+            | Short row |
+            | Extra | Col | Ignored | Overflow |
+        """.trimIndent()
+
+        val doc = SafeMarkdownRenderer.parse(md)
+        assertEquals(2, doc.blocks.size)
+        assertEquals(SafeMarkdownBlock.Paragraph(listOf(SafeMarkdownInline.Text("Summary before table:"))), doc.blocks[0])
+
+        val table = doc.blocks[1] as? SafeMarkdownBlock.Table
+        assertNotNull("Expected Table block", table)
+        assertEquals(
+            listOf(
+                listOf(SafeMarkdownInline.Text("Feature")),
+                listOf(SafeMarkdownInline.Text("Status")),
+                listOf(SafeMarkdownInline.Text("Score"))
+            ),
+            table!!.headers
+        )
+        assertEquals(
+            listOf(
+                SafeMarkdownTableAlignment.LEFT,
+                SafeMarkdownTableAlignment.CENTER,
+                SafeMarkdownTableAlignment.RIGHT
+            ),
+            table.alignments
+        )
+        assertEquals(4, table.rows.size)
+        assertEquals(listOf(SafeMarkdownInline.Bold(listOf(SafeMarkdownInline.Text("Auth")))), table.rows[0][0])
+        assertEquals(listOf(SafeMarkdownInline.Code("a | b")), table.rows[0][1])
+        assertEquals(listOf(SafeMarkdownInline.Text("100")), table.rows[0][2])
+        assertEquals(listOf(SafeMarkdownInline.Text("Pipe | Test")), table.rows[1][0])
+        assertEquals(listOf(SafeMarkdownInline.Link("Spec", "https://example.com/spec")), table.rows[1][1])
+        assertEquals(listOf(SafeMarkdownInline.Text("95")), table.rows[1][2])
+        // Short row padded, wide row truncated
+        assertEquals(listOf(listOf(SafeMarkdownInline.Text("Short row")), emptyList(), emptyList()), table.rows[2])
+        assertEquals(
+            listOf(
+                listOf(SafeMarkdownInline.Text("Extra")),
+                listOf(SafeMarkdownInline.Text("Col")),
+                listOf(SafeMarkdownInline.Text("Ignored"))
+            ),
+            table.rows[3]
+        )
+
+        val plain = SafeMarkdownRenderer.renderPlainText(doc)
+        assertTrue(plain.contains("Feature | Status | Score"))
+        assertTrue(plain.contains("Pipe | Test | Spec (https://example.com/spec) | 95"))
+
+        val rendered = SafeMarkdownRenderer.renderToSpanModel(md, testStyle) {}
+        val linkSpans = rendered.spans.filterIsInstance<RenderedMarkdownSpan.ClickableLink>()
+        assertEquals(1, linkSpans.size)
+        assertEquals("https://example.com/spec", linkSpans.single().url)
+    }
+
+    @Test
+    fun parsesTableWithoutOuterPipesAndHeaderOnlyTable() {
+        val noOuter = """
+            Col A | Col B
+            --- | ---:
+            val 1 | val 2
+        """.trimIndent()
+        val t1 = SafeMarkdownRenderer.parse(noOuter).blocks.firstOrNull() as? SafeMarkdownBlock.Table
+        assertNotNull(t1)
+        assertEquals(listOf(SafeMarkdownTableAlignment.LEFT, SafeMarkdownTableAlignment.RIGHT), t1!!.alignments)
+        assertEquals(1, t1.rows.size)
+
+        val headerOnly = """
+            | Only Header |
+            | :---: |
+        """.trimIndent()
+        val t2 = SafeMarkdownRenderer.parse(headerOnly).blocks.firstOrNull() as? SafeMarkdownBlock.Table
+        assertNotNull(t2)
+        assertEquals(listOf(SafeMarkdownTableAlignment.CENTER), t2!!.alignments)
+        assertTrue(t2.rows.isEmpty())
+    }
+
+    @Test
+    fun invalidTablesFallBackToParagraphAndTableCellsPreserveSecurityBoundaries() {
+        val mismatched = """
+            | A | B |
+            | --- |
+            | 1 | 2 |
+        """.trimIndent()
+        val mismatchedDoc = SafeMarkdownRenderer.parse(mismatched)
+        assertFalse(mismatchedDoc.blocks.any { it is SafeMarkdownBlock.Table })
+
+        val hostileTable = """
+            | Payload | Link |
+            | --- | --- |
+            | <script>alert(1)</script> | [x](javascript:alert(1)) |
+            | ![img](https://evil.test/t.png) | [github.com](https://evil.test/phish) |
+        """.trimIndent()
+        val rendered = SafeMarkdownRenderer.renderToSpanModel(hostileTable, testStyle) {}
+        assertTrue(rendered.text.contains("<script>alert(1)</script>"))
+        assertTrue(rendered.text.contains("[x](javascript:alert(1))"))
+        assertTrue(rendered.text.contains("[Image: img (https://evil.test/t.png)]"))
+        assertTrue(rendered.text.contains("github.com (https://evil.test/phish)"))
+        val linkSpans = rendered.spans.filterIsInstance<RenderedMarkdownSpan.ClickableLink>()
+        assertEquals(1, linkSpans.size)
+        assertEquals("https://evil.test/phish", linkSpans.single().url)
+    }
+
+    @Test
+    fun tableColumnAndRowBoundsPreventDoSWithoutDroppingContent() {
+        val tooManyCols = SafeMarkdownRenderer.MAX_TABLE_COLUMNS + 5
+        val header = "| " + (1..tooManyCols).joinToString(" | ") { "C$it" } + " |"
+        val delim = "| " + (1..tooManyCols).joinToString(" | ") { "---" } + " |"
+        val wideDoc = SafeMarkdownRenderer.parse("$header\n$delim")
+        assertFalse(wideDoc.blocks.any { it is SafeMarkdownBlock.Table })
+        assertTrue(SafeMarkdownRenderer.renderPlainText(wideDoc).contains("C1"))
+
+        val extraRows = SafeMarkdownRenderer.MAX_TABLE_ROWS + 20
+        val lines = mutableListOf("| K | V |", "| --- | --- |")
+        for (i in 1..extraRows) {
+            lines.add("| k$i | v$i |")
+        }
+        val tallDoc = SafeMarkdownRenderer.parse(lines.joinToString("\n"))
+        val table = tallDoc.blocks.firstOrNull() as? SafeMarkdownBlock.Table
+        assertNotNull(table)
+        assertEquals(SafeMarkdownRenderer.MAX_TABLE_ROWS, table!!.rows.size)
+        assertTrue(SafeMarkdownRenderer.renderPlainText(tallDoc).contains("k$extraRows"))
+    }
+
+    @Test
+    fun tableInlineCodePreservesLiteralEscapedPipe() {
+        val md = """
+            | Expr | Status |
+            | --- | --- |
+            | `a \| b` | ok |
+        """.trimIndent()
+        val doc = SafeMarkdownRenderer.parse(md)
+        val table = doc.blocks.firstOrNull() as? SafeMarkdownBlock.Table
+        assertNotNull(table)
+        assertEquals(1, table!!.rows.size)
+        assertEquals(listOf(SafeMarkdownInline.Code("a \\| b")), table.rows[0][0])
+        assertEquals(listOf(SafeMarkdownInline.Text("ok")), table.rows[0][1])
+    }
+
+    @Test
+    fun documentLevelTableCountAndTotalCellBudgetsPreventAggregateDoS() {
+        // 1. Chaining more than MAX_TABLES_PER_DOCUMENT small valid tables degrades excess tables to paragraphs
+        val chainedCount = SafeMarkdownRenderer.MAX_TABLES_PER_DOCUMENT + 14
+        val chainedMd = (1..chainedCount).joinToString("\n\n") { i ->
+            "| H$i | V$i |\n| --- | --- |\n| a$i | b$i |"
+        }
+        val chainedDoc = SafeMarkdownRenderer.parse(chainedMd)
+        val parsedTableCount = chainedDoc.blocks.count { it is SafeMarkdownBlock.Table }
+        assertEquals(SafeMarkdownRenderer.MAX_TABLES_PER_DOCUMENT, parsedTableCount)
+        assertTrue(SafeMarkdownRenderer.renderPlainText(chainedDoc).contains("H$chainedCount"))
+
+        // 2. Total cells across all tables in a document must never exceed MAX_TOTAL_TABLE_CELLS_PER_DOCUMENT
+        val cols = 10
+        val rowsPerTable = 10 // 110 cells per table -> 5 tables = 550 cells > 400 cap
+        val header = "| " + (1..cols).joinToString(" | ") { "C$it" } + " |"
+        val delim = "| " + (1..cols).joinToString(" | ") { "---" } + " |"
+        val body = (1..rowsPerTable).joinToString("\n") { r ->
+            "| " + (1..cols).joinToString(" | ") { c -> "v${r}_$c" } + " |"
+        }
+        val singleTable = "$header\n$delim\n$body"
+        val multiMd = List(5) { singleTable }.joinToString("\n\n")
+
+        val multiDoc = SafeMarkdownRenderer.parse(multiMd)
+        val totalCells = multiDoc.blocks.filterIsInstance<SafeMarkdownBlock.Table>()
+            .sumOf { it.headers.size * (1 + it.rows.size) }
+        assertTrue("Expected at least one parsed table", totalCells > 0)
+        assertTrue(
+            "Total cells ($totalCells) must not exceed ${SafeMarkdownRenderer.MAX_TOTAL_TABLE_CELLS_PER_DOCUMENT}",
+            totalCells <= SafeMarkdownRenderer.MAX_TOTAL_TABLE_CELLS_PER_DOCUMENT
+        )
+        assertTrue(SafeMarkdownRenderer.renderPlainText(multiDoc).contains("v10_10"))
+    }
+
+    @Test
+    fun wideTableHorizontalScrollViewDisallowsParentSwipeIntercept() {
+        val calls = mutableListOf<Boolean>()
+        // Scrollable wide table: ACTION_DOWN and ACTION_MOVE must requestDisallowInterceptTouchEvent(true)
+        MarkdownTableHorizontalScrollView.applyTouchInterceptPolicy(
+            actionMasked = MotionEvent.ACTION_DOWN,
+            canScrollHorizontally = true,
+            requestDisallowIntercept = { calls.add(it) }
+        )
+        MarkdownTableHorizontalScrollView.applyTouchInterceptPolicy(
+            actionMasked = MotionEvent.ACTION_MOVE,
+            canScrollHorizontally = true,
+            requestDisallowIntercept = { calls.add(it) }
+        )
+        MarkdownTableHorizontalScrollView.applyTouchInterceptPolicy(
+            actionMasked = MotionEvent.ACTION_UP,
+            canScrollHorizontally = true,
+            requestDisallowIntercept = { calls.add(it) }
+        )
+        assertEquals(listOf(true, true, false), calls)
+
+        // Non-scrollable narrow table: must NOT block parent card swipe on DOWN/MOVE
+        calls.clear()
+        MarkdownTableHorizontalScrollView.applyTouchInterceptPolicy(
+            actionMasked = MotionEvent.ACTION_DOWN,
+            canScrollHorizontally = false,
+            requestDisallowIntercept = { calls.add(it) }
+        )
+        MarkdownTableHorizontalScrollView.applyTouchInterceptPolicy(
+            actionMasked = MotionEvent.ACTION_MOVE,
+            canScrollHorizontally = false,
+            requestDisallowIntercept = { calls.add(it) }
+        )
+        assertTrue("Non-scrollable table should not block parent swipe", calls.isEmpty())
+
+        // Verify InlineExpandedCardView wires MarkdownTableHorizontalScrollView & SafeMarkdownRenderer has no dead appendTableToModel
+        val viewSource = File("src/main/java/com/ttmuse/sentinel/ui/InlineExpandedCardView.kt").readText()
+        assertTrue(viewSource.contains("MarkdownTableHorizontalScrollView(context)"))
+        assertTrue(viewSource.contains("requestDisallowInterceptTouchEvent(disallow)"))
+        val rendererSource = File("src/main/java/com/ttmuse/sentinel/ui/SafeMarkdownRenderer.kt").readText()
+        assertFalse("Dead appendTableToModel must be removed", rendererSource.contains("appendTableToModel"))
+    }
+
+    @Test
+    fun adversarialTablesAndTaskListsScaleNearLinearly() {
+        val halfN = 10_000
+        val fullN = 20_000
+
+        // All table corpora include valid delimiter rows so they genuinely enter splitTableRow (B5 AC3).
+        val corpora = listOf(
+            "table_20k_pipes_with_delim" to { n: Int -> "|a".repeat(n) + "\n| --- |" },
+            "table_16_cols_long_cells" to { n: Int ->
+                val cell = "x".repeat((n / 32).coerceAtLeast(10))
+                val h = "| " + (1..16).joinToString(" | ") { "H$it" } + " |"
+                val d = "| " + (1..16).joinToString(" | ") { "---" } + " |"
+                val r = "| " + (1..16).joinToString(" | ") { cell } + " |"
+                "$h\n$d\n$r"
+            },
+            "table_500_cols" to { n: Int ->
+                val cols = (n / 40).coerceAtLeast(50) // 250 cols vs 500 cols
+                val h = "| col ".repeat(cols) + "|"
+                val d = "| --- ".repeat(cols) + "|"
+                val r = "| val ".repeat(cols) + "|"
+                "$h\n$d\n$r"
+            },
+            "table_many_body_rows" to { n: Int -> "| a | b | c |\n| --- | --- | --- |\n" + "| 1 | 2 | 3 |\n".repeat(n / 10) },
+            "table_chained_many_tables" to { n: Int -> "| a | b |\n| --- | --- |\n| 1 | 2 |\n\n".repeat(n / 30) },
+            "table_unmatched_backticks_pipes" to { n: Int -> "| `a | b ".repeat(n / 8) + "\n| --- | --- |" },
+            "task_list_thousands" to { n: Int -> "- [ ] todo **item** `x`\n- [x] done\n".repeat(n / 20) }
+        )
+
+        for ((name, builder) in corpora) {
+            val halfInput = builder(halfN)
+            val fullInput = builder(fullN)
+
+            val t0 = System.nanoTime()
+            val (halfDoc, halfSteps) = SafeMarkdownRenderer.parseWithStats(halfInput)
+            val halfMs = (System.nanoTime() - t0) / 1_000_000.0
+
+            val t1 = System.nanoTime()
+            val (fullDoc, fullSteps) = SafeMarkdownRenderer.parseWithStats(fullInput)
+            val fullMs = (System.nanoTime() - t1) / 1_000_000.0
+
+            assertTrue(halfDoc.blocks.isNotEmpty())
+            assertTrue(fullDoc.blocks.isNotEmpty())
+
+            val stepRatio = fullSteps.toDouble() / halfSteps.coerceAtLeast(1).toDouble()
+            println("ANDROID_ADVERSARIAL_489[$name]: halfLen=${halfInput.length} (${String.format("%.2f", halfMs)}ms, steps=$halfSteps) fullLen=${fullInput.length} (${String.format("%.2f", fullMs)}ms, steps=$fullSteps) stepRatio=${String.format("%.2f", stepRatio)}x")
+
+            assertTrue(
+                "$name work steps must scale near-linearly (expected <= 2.5x, got ${stepRatio}x)",
+                stepRatio <= 2.5
+            )
+            assertTrue(
+                "$name parse must complete quickly (got ${fullMs}ms)",
+                fullMs < 1000.0
+            )
+        }
     }
 }

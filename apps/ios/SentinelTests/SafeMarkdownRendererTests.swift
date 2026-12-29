@@ -342,4 +342,320 @@ final class SafeMarkdownRendererTests: XCTestCase {
         XCTAssertEqual(L10n.t("detail_payload_mode_rendered", .zhHant), "渲染")
         XCTAssertEqual(L10n.t("detail_payload_mode_raw", .zhHant), "原始")
     }
+
+    // MARK: - GFM Task Lists (#489)
+
+    func testParsesGfmTaskListsAcrossMarkersNestingAndInlineFormatting() {
+        let md = """
+        - [ ] Unchecked item
+        - [x] Checked **bold** `code` [Docs](https://example.com/docs)
+        - [X] Uppercase checked
+          * [ ] Nested star task
+          + [x] Nested plus task
+        - [ ]
+        - [ ]No space stays bullet
+        - [y] Invalid marker stays bullet
+        """
+
+        let doc = SafeMarkdownRenderer.parse(md)
+        XCTAssertEqual(doc.blocks.count, 8)
+        XCTAssertEqual(doc.blocks[0], .taskItem(checked: false, indent: 0, inlines: [.text("Unchecked item")]))
+        XCTAssertEqual(
+            doc.blocks[1],
+            .taskItem(
+                checked: true,
+                indent: 0,
+                inlines: [
+                    .text("Checked "),
+                    .bold([.text("bold")]),
+                    .text(" "),
+                    .code("code"),
+                    .text(" "),
+                    .link(label: "Docs", url: URL(string: "https://example.com/docs")!)
+                ]
+            )
+        )
+        XCTAssertEqual(doc.blocks[2], .taskItem(checked: true, indent: 0, inlines: [.text("Uppercase checked")]))
+        XCTAssertEqual(doc.blocks[3], .taskItem(checked: false, indent: 1, inlines: [.text("Nested star task")]))
+        XCTAssertEqual(doc.blocks[4], .taskItem(checked: true, indent: 1, inlines: [.text("Nested plus task")]))
+        XCTAssertEqual(doc.blocks[5], .taskItem(checked: false, indent: 0, inlines: []))
+        XCTAssertEqual(doc.blocks[6], .bulletItem(indent: 0, inlines: [.text("[ ]No space stays bullet")]))
+        XCTAssertEqual(doc.blocks[7], .bulletItem(indent: 0, inlines: [.text("[y] Invalid marker stays bullet")]))
+
+        let plain = SafeMarkdownRenderer.renderPlainText(doc)
+        XCTAssertTrue(plain.contains("☐ Unchecked item"))
+        XCTAssertTrue(plain.contains("☑ Checked bold code Docs (https://example.com/docs)"))
+        XCTAssertTrue(plain.contains("☑ Uppercase checked"))
+    }
+
+    func testTaskListPreservesSecurityBoundaries() {
+        let md = """
+        - [x] <script>alert(1)</script> [bad](javascript:alert(1)) ![px](https://evil.test/p.gif)
+        """
+        let doc = SafeMarkdownRenderer.parse(md)
+        guard case .taskItem(let checked, _, let inlines) = doc.blocks.first else {
+            return XCTFail("Expected taskItem block")
+        }
+        XCTAssertTrue(checked)
+        let attr = SafeMarkdownRenderer.renderAttributedString(inlines: inlines)
+        let rendered = String(attr.characters)
+        XCTAssertTrue(rendered.contains("<script>alert(1)</script>"))
+        XCTAssertTrue(rendered.contains("[bad](javascript:alert(1))"))
+        XCTAssertTrue(rendered.contains("[Image: px (https://evil.test/p.gif)]"))
+        for run in attr.runs {
+            XCTAssertNil(run.link, "Unsafe link/HTML/image in task item must never be clickable")
+        }
+    }
+
+    // MARK: - GFM Pipe Tables (#489)
+
+    func testParsesGfmTableWithAlignmentsEscapedPipesAndInlineCodePipes() {
+        let md = """
+        Summary before table:
+        | Feature | Status | Score |
+        | :--- | :---: | ---: |
+        | **Auth** | `a | b` | 100 |
+        | Pipe \\| Test | [Spec](https://example.com/spec) | 95 |
+        | Short row |
+        | Extra | Col | Ignored | Overflow |
+        """
+
+        let doc = SafeMarkdownRenderer.parse(md)
+        XCTAssertEqual(doc.blocks.count, 2)
+        XCTAssertEqual(doc.blocks[0], .paragraph(inlines: [.text("Summary before table:")]))
+
+        guard case .table(let headers, let alignments, let rows) = doc.blocks[1] else {
+            return XCTFail("Expected table block")
+        }
+        XCTAssertEqual(headers, [[.text("Feature")], [.text("Status")], [.text("Score")]])
+        XCTAssertEqual(alignments, [.left, .center, .right])
+        XCTAssertEqual(rows.count, 4)
+
+        XCTAssertEqual(rows[0][0], [.bold([.text("Auth")])])
+        XCTAssertEqual(rows[0][1], [.code("a | b")])
+        XCTAssertEqual(rows[0][2], [.text("100")])
+
+        XCTAssertEqual(rows[1][0], [.text("Pipe | Test")])
+        XCTAssertEqual(rows[1][1], [.link(label: "Spec", url: URL(string: "https://example.com/spec")!)])
+        XCTAssertEqual(rows[1][2], [.text("95")])
+
+        // Short row padded to column count
+        XCTAssertEqual(rows[2], [[.text("Short row")], [], []])
+        // Wide row truncated to column count
+        XCTAssertEqual(rows[3], [[.text("Extra")], [.text("Col")], [.text("Ignored")]])
+
+        let plain = SafeMarkdownRenderer.renderPlainText(doc)
+        XCTAssertTrue(plain.contains("Feature | Status | Score"))
+        XCTAssertTrue(plain.contains("Pipe | Test | Spec (https://example.com/spec) | 95"))
+    }
+
+    func testParsesTableWithoutOuterPipesAndHeaderOnlyTable() {
+        let noOuter = """
+        Col A | Col B
+        --- | ---:
+        val 1 | val 2
+        """
+        let doc1 = SafeMarkdownRenderer.parse(noOuter)
+        guard case .table(let h1, let a1, let r1) = doc1.blocks.first else {
+            return XCTFail("Expected table without outer pipes")
+        }
+        XCTAssertEqual(h1, [[.text("Col A")], [.text("Col B")]])
+        XCTAssertEqual(a1, [.left, .right])
+        XCTAssertEqual(r1.count, 1)
+
+        let headerOnly = """
+        | Only Header |
+        | :---: |
+        """
+        let doc2 = SafeMarkdownRenderer.parse(headerOnly)
+        guard case .table(let h2, let a2, let r2) = doc2.blocks.first else {
+            return XCTFail("Expected header-only table")
+        }
+        XCTAssertEqual(h2, [[.text("Only Header")]])
+        XCTAssertEqual(a2, [.center])
+        XCTAssertTrue(r2.isEmpty)
+    }
+
+    func testInvalidTablesFallBackToParagraphAndTableCellsPreserveSecurityBoundaries() {
+        let mismatched = """
+        | A | B |
+        | --- |
+        | 1 | 2 |
+        """
+        let mismatchedDoc = SafeMarkdownRenderer.parse(mismatched)
+        if case .table = mismatchedDoc.blocks.first {
+            XCTFail("Mismatched header/delimiter column count must not parse as table")
+        }
+
+        let hostileTable = """
+        | Payload | Link |
+        | --- | --- |
+        | <script>alert(1)</script> | [x](javascript:alert(1)) |
+        | ![img](https://evil.test/t.png) | [github.com](https://evil.test/phish) |
+        """
+        let doc = SafeMarkdownRenderer.parse(hostileTable)
+        guard case .table(_, _, let rows) = doc.blocks.first else {
+            return XCTFail("Expected table block")
+        }
+        XCTAssertEqual(rows.count, 2)
+
+        let htmlAttr = SafeMarkdownRenderer.renderAttributedString(inlines: rows[0][0])
+        XCTAssertEqual(String(htmlAttr.characters), "<script>alert(1)</script>")
+        XCTAssertTrue(htmlAttr.runs.allSatisfy { $0.link == nil })
+
+        let unsafeLinkAttr = SafeMarkdownRenderer.renderAttributedString(inlines: rows[0][1])
+        XCTAssertEqual(String(unsafeLinkAttr.characters), "[x](javascript:alert(1))")
+        XCTAssertTrue(unsafeLinkAttr.runs.allSatisfy { $0.link == nil })
+
+        let imgAttr = SafeMarkdownRenderer.renderAttributedString(inlines: rows[1][0])
+        XCTAssertEqual(String(imgAttr.characters), "[Image: img (https://evil.test/t.png)]")
+        XCTAssertTrue(imgAttr.runs.allSatisfy { $0.link == nil })
+
+        let phishAttr = SafeMarkdownRenderer.renderAttributedString(inlines: rows[1][1])
+        XCTAssertEqual(String(phishAttr.characters), "github.com (https://evil.test/phish)")
+        XCTAssertEqual(phishAttr.runs.compactMap { $0.link }, [URL(string: "https://evil.test/phish")!])
+    }
+
+    func testTableColumnAndRowBoundsPreventDoSWithoutDroppingContent() {
+        // Exceeding maxTableColumns falls back to paragraph
+        let tooManyCols = SafeMarkdownRenderer.maxTableColumns + 5
+        let header = "| " + (1...tooManyCols).map { "C\($0)" }.joined(separator: " | ") + " |"
+        let delim = "| " + (1...tooManyCols).map { _ in "---" }.joined(separator: " | ") + " |"
+        let wideDoc = SafeMarkdownRenderer.parse(header + "\n" + delim)
+        XCTAssertFalse(wideDoc.blocks.contains { if case .table = $0 { return true }; return false })
+        XCTAssertTrue(SafeMarkdownRenderer.renderPlainText(wideDoc).contains("C1"))
+
+        // Exceeding maxTableRows caps table body rows and preserves trailing lines
+        let extraRows = SafeMarkdownRenderer.maxTableRows + 20
+        var lines = ["| K | V |", "| --- | --- |"]
+        for i in 1...extraRows {
+            lines.append("| k\(i) | v\(i) |")
+        }
+        let tallDoc = SafeMarkdownRenderer.parse(lines.joined(separator: "\n"))
+        guard case .table(_, _, let rows) = tallDoc.blocks.first else {
+            return XCTFail("Expected table block")
+        }
+        XCTAssertEqual(rows.count, SafeMarkdownRenderer.maxTableRows)
+        XCTAssertTrue(SafeMarkdownRenderer.renderPlainText(tallDoc).contains("k\(extraRows)"))
+    }
+
+    func testTableInlineCodePreservesLiteralEscapedPipe() {
+        let md = """
+        | Expr | Status |
+        | --- | --- |
+        | `a \\| b` | ok |
+        """
+        let doc = SafeMarkdownRenderer.parse(md)
+        guard case .table(_, _, let rows) = doc.blocks.first else {
+            return XCTFail("Expected table block")
+        }
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows[0][0], [.code("a \\| b")], "Escaped pipe inside inline code span must stay literal")
+        XCTAssertEqual(rows[0][1], [.text("ok")])
+    }
+
+    func testDocumentLevelTableCountAndTotalCellBudgetsPreventAggregateDoS() {
+        // 1. Chaining more than maxTablesPerDocument small valid tables degrades excess tables to paragraphs
+        let chainedCount = SafeMarkdownRenderer.maxTablesPerDocument + 14
+        let chainedMd = (1...chainedCount).map { i in
+            "| H\(i) | V\(i) |\n| --- | --- |\n| a\(i) | b\(i) |"
+        }.joined(separator: "\n\n")
+
+        let chainedDoc = SafeMarkdownRenderer.parse(chainedMd)
+        let parsedTableCount = chainedDoc.blocks.filter { if case .table = $0 { return true }; return false }.count
+        XCTAssertEqual(parsedTableCount, SafeMarkdownRenderer.maxTablesPerDocument)
+        let chainedPlain = SafeMarkdownRenderer.renderPlainText(chainedDoc)
+        XCTAssertTrue(chainedPlain.contains("H\(chainedCount)"), "Excess tables must degrade to text without data loss")
+
+        // 2. Total cells across all tables in a document must never exceed maxTotalTableCellsPerDocument
+        let cols = 10
+        let rowsPerTable = 10 // 110 cells per table (header + 10 rows) -> 5 tables = 550 cells > 400 cap
+        let header = "| " + (1...cols).map { "C\($0)" }.joined(separator: " | ") + " |"
+        let delim = "| " + (1...cols).map { _ in "---" }.joined(separator: " | ") + " |"
+        let body = (1...rowsPerTable).map { r in
+            "| " + (1...cols).map { c in "v\(r)_\(c)" }.joined(separator: " | ") + " |"
+        }.joined(separator: "\n")
+        let singleTable = [header, delim, body].joined(separator: "\n")
+        let multiMd = Array(repeating: singleTable, count: 5).joined(separator: "\n\n")
+
+        let multiDoc = SafeMarkdownRenderer.parse(multiMd)
+        let totalCells = multiDoc.blocks.reduce(0) { acc, block in
+            if case .table(let headers, _, let rows) = block {
+                return acc + headers.count * (1 + rows.count)
+            }
+            return acc
+        }
+        XCTAssertGreaterThan(totalCells, 0)
+        XCTAssertLessThanOrEqual(totalCells, SafeMarkdownRenderer.maxTotalTableCellsPerDocument)
+        XCTAssertTrue(SafeMarkdownRenderer.renderPlainText(multiDoc).contains("v10_10"))
+    }
+
+    func testAdversarialTablesAndTaskListsScaleNearLinearly() {
+        let halfN = 10_000
+        let fullN = 20_000
+
+        // All table corpora include valid delimiter rows so they genuinely enter splitTableRow (B5 AC3).
+        let corpora: [(String, (Int) -> String)] = [
+            ("table_20k_pipes_with_delim", { String(repeating: "|a", count: $0) + "\n| --- |" }),
+            ("table_16_cols_long_cells", { n in
+                let cell = String(repeating: "x", count: max(10, n / 32))
+                let h = "| " + (1...16).map { "H\($0)" }.joined(separator: " | ") + " |"
+                let d = "| " + (1...16).map { _ in "---" }.joined(separator: " | ") + " |"
+                let r = "| " + (1...16).map { _ in cell }.joined(separator: " | ") + " |"
+                return [h, d, r].joined(separator: "\n")
+            }),
+            ("table_500_cols", { n in
+                let cols = max(50, n / 40) // 250 cols vs 500 cols
+                let h = String(repeating: "| col ", count: cols) + "|"
+                let d = String(repeating: "| --- ", count: cols) + "|"
+                let r = String(repeating: "| val ", count: cols) + "|"
+                return [h, d, r].joined(separator: "\n")
+            }),
+            ("table_many_body_rows", { n in
+                "| a | b | c |\n| --- | --- | --- |\n" + String(repeating: "| 1 | 2 | 3 |\n", count: n / 10)
+            }),
+            ("table_chained_many_tables", { n in
+                String(repeating: "| a | b |\n| --- | --- |\n| 1 | 2 |\n\n", count: n / 30)
+            }),
+            ("table_unmatched_backticks_pipes", { n in
+                String(repeating: "| `a | b ", count: n / 8) + "\n| --- | --- |"
+            }),
+            ("task_list_thousands", { n in
+                String(repeating: "- [ ] todo **item** `x`\n- [x] done\n", count: n / 20)
+            })
+        ]
+
+        for (name, builder) in corpora {
+            let halfInput = builder(halfN)
+            let fullInput = builder(fullN)
+
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let halfResult = SafeMarkdownRenderer.parseWithStats(halfInput)
+            let halfMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+
+            let t1 = CFAbsoluteTimeGetCurrent()
+            let fullResult = SafeMarkdownRenderer.parseWithStats(fullInput)
+            let fullMs = (CFAbsoluteTimeGetCurrent() - t1) * 1000.0
+
+            XCTAssertFalse(halfResult.document.blocks.isEmpty)
+            XCTAssertFalse(fullResult.document.blocks.isEmpty)
+
+            let stepRatio = Double(fullResult.workSteps) / Double(max(1, halfResult.workSteps))
+            print(String(
+                format: "IOS_ADVERSARIAL_489[%@]: halfLen=%d (%.2fms, steps=%d) fullLen=%d (%.2fms, steps=%d) stepRatio=%.2fx",
+                name, halfInput.count, halfMs, halfResult.workSteps, fullInput.count, fullMs, fullResult.workSteps, stepRatio
+            ))
+
+            XCTAssertLessThanOrEqual(
+                stepRatio,
+                2.5,
+                "\(name) work steps must scale near-linearly (got \(stepRatio)x)"
+            )
+            XCTAssertLessThan(
+                fullMs,
+                1500.0,
+                "\(name) parse must complete quickly (got \(fullMs)ms)"
+            )
+        }
+    }
 }

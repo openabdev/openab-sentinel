@@ -1493,6 +1493,25 @@ private struct SafeMarkdownContentView: View {
             }
             .padding(.leading, CGFloat(indent) * 12)
 
+        case .taskItem(let checked, let indent, let inlines):
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: checked ? "checkmark.square.fill" : "square")
+                    .font(.footnote)
+                    .foregroundStyle(checked ? palette.primary : palette.textSecondary)
+                    .accessibilityLabel(checked ? "Checked" : "Unchecked")
+                    .padding(.top, 1)
+                Text(SafeMarkdownRenderer.renderAttributedString(
+                    inlines: inlines,
+                    baseFont: .footnote,
+                    textColor: palette.textPrimary,
+                    secondaryColor: palette.textSecondary,
+                    linkColor: palette.primary,
+                    codeBackground: codeBg
+                ))
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.leading, CGFloat(indent) * 12)
+
         case .numberedItem(let number, let indent, let inlines):
             HStack(alignment: .top, spacing: 6) {
                 Text(verbatim: number)
@@ -1510,12 +1529,79 @@ private struct SafeMarkdownContentView: View {
             }
             .padding(.leading, CGFloat(indent) * 12)
 
+        case .table(let headers, let alignments, let rows):
+            ScrollView(.horizontal, showsIndicators: true) {
+                Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
+                    GridRow {
+                        ForEach(Array(headers.enumerated()), id: \.offset) { colIndex, cell in
+                            let align = colIndex < alignments.count ? alignments[colIndex] : .left
+                            tableCell(inlines: cell, alignment: align, isHeader: true)
+                        }
+                    }
+                    .background(codeBg)
+
+                    ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
+                        Divider()
+                            .overlay(palette.surfaceBorder)
+                        GridRow {
+                            ForEach(Array(row.enumerated()), id: \.offset) { colIndex, cell in
+                                let align = colIndex < alignments.count ? alignments[colIndex] : .left
+                                tableCell(inlines: cell, alignment: align, isHeader: false)
+                            }
+                        }
+                        .background(rowIndex % 2 == 1 ? codeBg.opacity(0.4) : Color.clear)
+                    }
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(palette.surfaceBorder, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+
         case .thematicBreak:
             Rectangle()
                 .fill(palette.surfaceBorder)
                 .frame(height: 1)
                 .padding(.vertical, 4)
         }
+    }
+
+    @ViewBuilder
+    private func tableCell(
+        inlines: [SafeMarkdownInline],
+        alignment: SafeMarkdownTableAlignment,
+        isHeader: Bool
+    ) -> some View {
+        let frameAlignment: Alignment = {
+            switch alignment {
+            case .left: return .leading
+            case .center: return .center
+            case .right: return .trailing
+            }
+        }()
+        let textAlignment: TextAlignment = {
+            switch alignment {
+            case .left: return .leading
+            case .center: return .center
+            case .right: return .trailing
+            }
+        }()
+        Text(SafeMarkdownRenderer.renderAttributedString(
+            inlines: inlines,
+            baseFont: .caption,
+            textColor: palette.textPrimary,
+            secondaryColor: palette.textSecondary,
+            linkColor: palette.primary,
+            codeBackground: codeBg,
+            isBold: isHeader
+        ))
+        .multilineTextAlignment(textAlignment)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(minWidth: 56, maxWidth: 220, alignment: frameAlignment)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .gridColumnAlignment(frameAlignment.horizontal)
     }
 }
 
