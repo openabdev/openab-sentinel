@@ -10569,7 +10569,7 @@ decision = "hold"
         assert_eq!(card1.diff_stat.as_deref(), Some("3 files (+40/-10)"));
         assert_eq!(card1.body_excerpt.as_deref(), Some("PR body excerpt"));
         assert_eq!(card1.repo_private, Some(true));
-        assert_eq!(card1.enrichment_status, "resolved");
+        assert_eq!(card1.enrichment_status, "partial");
 
         let snap = f.app.enrichment_metrics.snapshot();
         assert_eq!(snap.app_success_total, 1);

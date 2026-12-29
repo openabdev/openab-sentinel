@@ -1821,12 +1821,13 @@ async fn enrich_rest_pr(
             .as_deref()
             .map(crate::card_display::sanitize_card_title)
             .is_some_and(|s| !s.is_empty());
+        let is_merge = card.action_class == "github.pull_request.merge";
         if include_ci {
             if has_usable_title || card.pr_author.is_some() {
                 card.enrichment_status = "partial".to_string();
             }
         } else if has_usable_title {
-            card.enrichment_status = "resolved".to_string();
+            card.enrichment_status = if is_merge { "partial" } else { "resolved" }.to_string();
         }
 
         if include_ci {
@@ -1937,7 +1938,7 @@ async fn enrich_rest_pr(
             }
             EnrichFetchOutcome::UnusableTitle
         } else if has_usable_title {
-            card.enrichment_status = "resolved".to_string();
+            card.enrichment_status = if is_merge { "partial" } else { "resolved" }.to_string();
             EnrichFetchOutcome::Resolved
         } else {
             EnrichFetchOutcome::UnusableTitle
