@@ -3839,10 +3839,10 @@ impl GateStore {
             .is_some_and(|p| p.ignore_green_notifications)
     }
 
-    /// Persists the per-identity `ignore_green_notifications` preference (`#513`).
-    pub fn set_ignore_green_notifications(
+    fn write_ignore_green_notifications(
         &self,
         tailnet_identity: &str,
+        device_id: Option<&str>,
         ignore_green_notifications: bool,
         now: OffsetDateTime,
     ) -> Result<bool, GateError> {
@@ -3878,7 +3878,7 @@ impl GateStore {
             now,
             "autopilot_preferences_update",
             Some(&norm_id),
-            None,
+            device_id,
             None,
             None,
             if ignore_green_notifications {
@@ -3889,6 +3889,21 @@ impl GateStore {
             None,
         );
         Ok(ignore_green_notifications)
+    }
+
+    /// Persists the per-identity `ignore_green_notifications` preference (`#513`).
+    pub fn set_ignore_green_notifications(
+        &self,
+        tailnet_identity: &str,
+        ignore_green_notifications: bool,
+        now: OffsetDateTime,
+    ) -> Result<bool, GateError> {
+        self.write_ignore_green_notifications(
+            tailnet_identity,
+            None,
+            ignore_green_notifications,
+            now,
+        )
     }
 
     /// Returns the live Autopilot mode and active grant scope (`GET /api/v1/autopilot`).
@@ -3925,12 +3940,6 @@ impl GateStore {
         req: &UpdateAutopilotPreferencesRequest,
         now: OffsetDateTime,
     ) -> Result<AutopilotStatusResponse, GateError> {
-        let norm_id = normalize_sync_identity(tailnet_identity);
-        if norm_id.is_empty() || norm_id.chars().any(char::is_control) {
-            return Err(GateError::invalid_request(
-                "tailnet_identity must be non-empty and must not contain control characters",
-            ));
-        }
         let ctrl = {
             let guard = self.inner.read().expect("store lock poisoned");
             guard.autopilot_control.clone()
@@ -3941,47 +3950,14 @@ impl GateStore {
             ));
         };
 
-        {
-            let mut guard = self.inner.write().expect("store lock poisoned");
-            let mut next_prefs = guard.identity_preferences.clone();
-            if req.ignore_green_notifications {
-                next_prefs.insert(
-                    norm_id.clone(),
-                    PersistedIdentityPreferences {
-                        ignore_green_notifications: true,
-                    },
-                );
-            } else {
-                next_prefs.remove(&norm_id);
-            }
-            if self.persistence_path.is_some() {
-                let snapshot = PersistedDeviceStore::from_maps(
-                    &guard.devices,
-                    &guard.passkey_credentials,
-                    &next_prefs,
-                );
-                self.persist_snapshot(&snapshot)?;
-            }
-            guard.identity_preferences = next_prefs;
-            Self::push_audit(
-                &mut guard,
-                now,
-                "autopilot_preferences_update",
-                Some(&norm_id),
-                device_id,
-                None,
-                None,
-                if req.ignore_green_notifications {
-                    "ignore_green_on"
-                } else {
-                    "ignore_green_off"
-                },
-                None,
-            );
-        }
-
+        let updated = self.write_ignore_green_notifications(
+            tailnet_identity,
+            device_id,
+            req.ignore_green_notifications,
+            now,
+        )?;
         let mut status = ctrl.status()?;
-        status.ignore_green_notifications = req.ignore_green_notifications;
+        status.ignore_green_notifications = updated;
         Ok(status)
     }
 

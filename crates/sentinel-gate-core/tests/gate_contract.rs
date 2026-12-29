@@ -2401,6 +2401,17 @@ async fn autopilot_ignore_green_preferences_put_get_and_per_identity_isolation()
     assert_eq!(body["ignore_green_notifications"], true);
     assert_eq!(body["mode"], "green");
 
+    // Audit record for enabling ignore_green_notifications includes actor, device_id, and outcome.
+    assert!(
+        store.audit_log().iter().any(|r| {
+            r.kind == "autopilot_preferences_update"
+                && r.tailnet_identity.as_deref() == Some(ALICE)
+                && r.device_id.as_deref() == Some("dev_alice_513")
+                && r.outcome == "ignore_green_on"
+        }),
+        "expected autopilot_preferences_update audit record for ignore_green_on"
+    );
+
     // GET reflects true for Alice, still false for Bob (strict per-identity isolation).
     let (st, body) = send_json(&alice_app, "GET", "/api/v1/autopilot", None).await;
     assert_eq!(st, axum::http::StatusCode::OK);
@@ -2409,6 +2420,41 @@ async fn autopilot_ignore_green_preferences_put_get_and_per_identity_isolation()
     let (st, body) = send_json(&bob_app, "GET", "/api/v1/autopilot", None).await;
     assert_eq!(st, axum::http::StatusCode::OK);
     assert_eq!(body["ignore_green_notifications"], false);
+
+    // Signed POST /api/v1/autopilot mode switch preserves Alice's `ignore_green_notifications: true`.
+    let signed_at = format_rfc3339(OffsetDateTime::now_utc());
+    let preimage = sentinel_gate_core::canonical_autopilot_preimage(
+        RP_ID,
+        "dev_alice_513",
+        "key_alice_513",
+        "chg_513_preserve_pref",
+        AutopilotMode::Off,
+        &signed_at,
+    )
+    .expect("canonical autopilot preimage");
+    let sig_b64 = key_alice.sign_der_b64(preimage.as_bytes());
+    let (st, body) = send_json(
+        &alice_app,
+        "POST",
+        "/api/v1/autopilot",
+        Some(json!({
+            "rp_id": RP_ID,
+            "device_id": "dev_alice_513",
+            "key_id": "key_alice_513",
+            "change_id": "chg_513_preserve_pref",
+            "mode": "off",
+            "signed_at": signed_at,
+            "signature_der_b64": sig_b64,
+            "owner_presence_verified": true
+        })),
+    )
+    .await;
+    assert_eq!(st, axum::http::StatusCode::OK);
+    assert_eq!(body["mode"], "off");
+    assert_eq!(
+        body["ignore_green_notifications"], true,
+        "POST /api/v1/autopilot mode switch must preserve ignore_green_notifications: true"
+    );
 
     // Alice disables ignore_green_notifications back to false.
     let (st, body) = send_json(
@@ -2420,4 +2466,15 @@ async fn autopilot_ignore_green_preferences_put_get_and_per_identity_isolation()
     .await;
     assert_eq!(st, axum::http::StatusCode::OK);
     assert_eq!(body["ignore_green_notifications"], false);
+
+    // Audit record for disabling ignore_green_notifications includes actor, device_id, and outcome.
+    assert!(
+        store.audit_log().iter().any(|r| {
+            r.kind == "autopilot_preferences_update"
+                && r.tailnet_identity.as_deref() == Some(ALICE)
+                && r.device_id.as_deref() == Some("dev_alice_513")
+                && r.outcome == "ignore_green_off"
+        }),
+        "expected autopilot_preferences_update audit record for ignore_green_off"
+    );
 }
