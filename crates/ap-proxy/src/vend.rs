@@ -1382,37 +1382,47 @@ path_patterns = ["/vend/git/repos/openabdev/*"]
 
         let loaded = app.policy.current().expect("policy loaded");
 
-        // Run 8 concurrent initializations for the same generation.
-        let mut handles = Vec::new();
-        for _ in 0..8 {
-            let app_c = Arc::clone(&app);
-            let loaded_c = loaded.clone();
-            handles.push(tokio::spawn(async move {
-                app_c.github_app_provider(&loaded_c).is_some()
-            }));
-        }
-        for h in handles {
-            assert!(h.await.unwrap(), "provider should be initialized");
-        }
+        // Deterministic interleaving via two barriers:
+        // 1. Thread A passes the fast-path generation check (0 != 1) and pauses INSIDE the loader.
+        // 2. Thread B runs a succeeding init, acquires the write lock, and pins gen 1.
+        // 3. Thread A resumes, returns Err, acquires the write lock, and MUST hit the write-lock
+        //    `generation >= loaded.generation` re-check without clobbering Thread B's provider.
+        //    (Removing the write-lock re-check would cause Thread A to set `*guard = None` here.)
+        let entered_loader = Arc::new(std::sync::Barrier::new(2));
+        let release_stale = Arc::new(std::sync::Barrier::new(2));
 
-        // Now break the key file permissions on disk while keeping the SAME policy generation,
-        // and call `sync_github_app` concurrently: the already-pinned provider MUST NOT be cleared.
-        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let mut clobber_handles = Vec::new();
-        for _ in 0..4 {
-            let app_c = Arc::clone(&app);
-            let loaded_c = loaded.clone();
-            clobber_handles.push(tokio::spawn(async move {
-                app_c.sync_github_app(&loaded_c);
-                app_c.github_app_provider(&loaded_c).is_some()
-            }));
-        }
-        for h in clobber_handles {
-            assert!(
-                h.await.unwrap(),
-                "stale/failing sync_github_app for pinned generation must never clobber provider"
-            );
-        }
+        let app_a = Arc::clone(&app);
+        let loaded_a = loaded.clone();
+        let entered_a = Arc::clone(&entered_loader);
+        let release_a = Arc::clone(&release_stale);
+        let thread_a = std::thread::spawn(move || {
+            app_a.sync_github_app_with_loader(&loaded_a, |_cfg| {
+                entered_a.wait();
+                release_a.wait();
+                Err(crate::github_app::AppTokenError::KeyFileRead(
+                    "simulated slow failing init".into(),
+                ))
+            });
+        });
+
+        // Wait until Thread A has passed the fast-path check and is paused inside the loader.
+        entered_loader.wait();
+
+        // Thread B succeeds and pins the provider for `loaded.generation`.
+        assert!(
+            app.github_app_provider(&loaded).is_some(),
+            "Thread B should initialize and pin provider"
+        );
+
+        // Release Thread A to return Err and attempt to acquire the write lock.
+        release_stale.wait();
+        thread_a.join().expect("thread A panicked");
+
+        // The pinned provider MUST still be present (not clobbered to None by Thread A).
+        assert!(
+            app.github_app_provider(&loaded).is_some(),
+            "slow failing Thread A must never clobber Thread B's pinned provider"
+        );
 
         // Verify a real vend request still succeeds using the pinned provider.
         let (st, _, _) = send_vend(
@@ -1422,6 +1432,5 @@ path_patterns = ["/vend/git/repos/openabdev/*"]
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
     }
 }

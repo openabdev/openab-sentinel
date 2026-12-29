@@ -95,12 +95,26 @@ impl GitPermission {
 struct ZeroizeBytes(Vec<u8>);
 
 impl ZeroizeBytes {
+    fn with_capacity(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+
     fn as_slice(&self) -> &[u8] {
         &self.0
     }
 
     fn as_mut_slice(&mut self) -> &mut [u8] {
         &mut self.0
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    #[cfg(test)]
+    fn as_ptr(&self) -> *const u8 {
+        self.0.as_ptr()
     }
 }
 
@@ -181,7 +195,9 @@ async fn read_mint_response_frames(
     timeout: Duration,
 ) -> Result<(ZeroizeBytes, usize), AppTokenError> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut out = ZeroizeBytes(Vec::new());
+    // Pre-allocate to the full response cap so `extend_from_slice` across multi-frame responses
+    // NEVER reallocates and frees an unzeroized earlier heap buffer.
+    let mut out = ZeroizeBytes::with_capacity(MAX_MINT_RESPONSE_BYTES);
     let mut frames = 0usize;
     loop {
         let next = tokio::time::timeout_at(deadline, resp.chunk())
@@ -1712,7 +1728,11 @@ mod tests {
     fn consume_frame_zeroizing_handles_unique_and_shared_frames_and_enforces_cap() {
         // 1. Uniquely-owned `Bytes` frame is zeroized in place (`Ok(true)`) and copied into
         //    the RAII `ZeroizeBytes` accumulator.
-        let mut out = ZeroizeBytes(Vec::new());
+        let mut out = ZeroizeBytes::with_capacity(MAX_MINT_RESPONSE_BYTES);
+        let initial_ptr = out.as_ptr();
+        let initial_cap = out.capacity();
+        assert!(initial_cap >= MAX_MINT_RESPONSE_BYTES);
+
         let unique = bytes::Bytes::from(b"{\"token\":".to_vec());
         let zeroized_in_place =
             consume_frame_zeroizing(unique, &mut out, MAX_MINT_RESPONSE_BYTES).unwrap();
@@ -1720,6 +1740,12 @@ mod tests {
             zeroized_in_place,
             "unique Bytes frame must be zeroized in place"
         );
+        assert_eq!(
+            out.as_ptr(),
+            initial_ptr,
+            "ZeroizeBytes must never reallocate"
+        );
+        assert_eq!(out.capacity(), initial_cap);
 
         // 2. Shared-slab (`refcount > 1`, cloned `Bytes`, as occurs on real api.github.com via
         //    hyper/h2) succeeds (`Ok(false)`), appends to `ZeroizeBytes`, and drops the shared
@@ -1732,6 +1758,12 @@ mod tests {
             !shared_in_place,
             "shared Bytes frame cannot be uniquely owned in place"
         );
+        assert_eq!(
+            out.as_ptr(),
+            initial_ptr,
+            "ZeroizeBytes must never reallocate"
+        );
+        assert_eq!(out.capacity(), initial_cap);
         assert_eq!(out.as_slice(), b"{\"token\":\"ghs_shared_slab\"}");
 
         // 3. Exceeding `max_bytes` fails closed.

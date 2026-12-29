@@ -342,12 +342,25 @@ impl PtApp {
     }
 
     pub(crate) fn sync_github_app(&self, loaded: &crate::policy_store::Loaded) {
+        self.sync_github_app_with_loader(loaded, crate::github_app::AppTokenProvider::from_config);
+    }
+
+    pub(crate) fn sync_github_app_with_loader<F>(
+        &self,
+        loaded: &crate::policy_store::Loaded,
+        loader: F,
+    ) where
+        F: FnOnce(
+            &ap_core::config::GitHubApp,
+        )
+            -> Result<crate::github_app::AppTokenProvider, crate::github_app::AppTokenError>,
+    {
         if self.github_app_generation.load(Ordering::Acquire) == loaded.generation {
             return;
         }
         let (next, pin_generation) = match loaded.cfg.github_app.as_ref() {
             Some(cfg) => {
-                match crate::github_app::AppTokenProvider::from_config(cfg) {
+                match loader(cfg) {
                     Ok(p) => (Some(Arc::new(p)), true),
                     Err(e) => {
                         // Do NOT pin `github_app_generation` on init failure so the next request
