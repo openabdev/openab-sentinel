@@ -6,7 +6,7 @@
 
 ## What problem it solves
 
-- **Real credentials stay out of the agent.** Agents never hold a real GitHub PAT, upstream API key, or bot token. For GitHub writes, Sentinel mints short-lived, single-repository installation tokens per request from the `OAB Sentinel Gate` GitHub App; in sidecar mode, agents hold only a session-scoped surrogate that Sentinel swaps over TLS.
+- **Real credentials stay out of the agent.** Agents never hold a real GitHub PAT, upstream API key, or bot token. For GitHub writes, Sentinel mints short-lived, single-repository installation tokens cached by scope from the `OAB Sentinel Gate` GitHub App; in sidecar mode, agents hold only a session-scoped surrogate that Sentinel swaps over TLS.
 - **Approval that means something.** All-or-nothing gates either spam reviewers with context-free prompts or leave writes unguarded. Sentinel replaces approval fatigue with **Autopilot 3-tier risk classification** and **context-rich approval cards** — showing real PR/issue titles, request reasons, and Markdown-rendered payloads — so routine work flows while sensitive or irreversible actions always wait for an informed human decision.
 - **Mandatory enforcement for every agent and connector.** Routing agent and custom-connector egress through Sentinel makes policy evaluation, human approval, and fail-closed durable audit mandatory infrastructure rather than a best-effort prompt rule.
 
@@ -34,11 +34,11 @@ flowchart LR
 ```
 
 - **Autopilot 3-tier classification:** Every route is classified into one of three risk tiers:
-  - **Green** — low-risk operations that auto-approve after a visible 30-second countdown (cancelable/deniable before execution).
-  - **Orange** — medium-risk actions held for explicit human approval.
+  - **Green** — low-risk operations that auto-approve after a visible, configurable countdown (default 15 s, max 30 s; production configured at 30 s, cancelable/deniable before execution).
+  - **Orange** — medium-risk actions held for explicit human approval under default `max_tier=green`.
   - **Red** — high-impact or irreversible actions that are **never auto-approved** and always require human sign-off.
   - Per-route overrides let operators adjust tiers: raising a route's risk tier takes effect immediately; lowering a tier requires Face ID / biometric verification, pushes a notification to all registered devices, and records an audit entry.
-- **GitHub App short-lived token vending:** Agents hold **no real PAT**. On each approved GitHub write, Sentinel mints a short-lived installation token from the `OAB Sentinel Gate` GitHub App scoped to a single repository (`contents` read/write only). Read operations remain separated through an explicitly tagged passthrough path.
+- **GitHub App short-lived token vending:** Agents hold **no real PAT**. Sentinel mints short-lived, single-repository installation tokens from the `OAB Sentinel Gate` GitHub App, cached by scope: `/api/v1/vend/git` vends `contents`-only tokens for git operations, while proxied GitHub API writes are scoped to the configured route allowlist. Read operations remain separated through an explicitly tagged passthrough path.
 - **Single-writer sync protocol across devices:** The Sentinel server is the single writer of approval-card lifecycle, backed by a replayable per-identity event log. A decision made on one device immediately clears the card across all other devices, and reconnecting devices replay missed events to stay consistent without resurrecting resolved cards.
 - **iOS & Android mobile app approvals:** Human approvals happen exclusively through the **OAB Sentinel mobile app** (iOS and Android), delivered via APNs and FCM alert pushes that surface the risk tier even on the lock screen. Reviewers triage requests with **swipe cards**, inspect context in a **rich request detail view** (real GitHub PR/issue titles and collapsed-by-default payloads rendered as Markdown with tables and task lists), and confirm sensitive approvals with **Face ID / biometrics** (strictly for approvals and policy-lowering actions).
 - **Sidecar credential-swap (in-cluster):** For runtime-managed agent pods, Sentinel also supports a same-pod loopback sidecar where a runtime registers session-scoped surrogates with an Ed25519 proof and Sentinel swaps in real credentials over TLS. See [docs/session-plane.md](docs/session-plane.md) and [docs/images/architecture.svg](docs/images/architecture.svg).
@@ -52,9 +52,9 @@ OAB Sentinel supports two production-oriented deployment models:
 
 ## Features
 
-- **Autopilot 3-tier policy** (Green auto-approve countdown, Orange hold, Red never auto-approved) with auditable per-route overrides
-- **GitHub App short-lived token vending** — single-repository installation tokens minted per request; no real PAT on agents
-- **iOS & Android mobile app approvals** — APNs/FCM alert pushes, swipe cards, rich Markdown request detail view, and Face ID / biometric confirmation strictly for approvals
+- **Autopilot 3-tier policy** (Green auto-approve countdown, Orange held under default `max_tier=green`, Red never auto-approved) with auditable per-route overrides
+- **GitHub App short-lived token vending** — short-lived, single-repository installation tokens cached by scope (`/api/v1/vend/git` `contents`-only vs. proxied route allowlist); no real PAT on agents
+- **iOS & Android mobile app approvals** — APNs/FCM alert pushes, swipe cards, rich Markdown request detail view, and Face ID / biometric confirmation strictly for approvals and policy-lowering actions
 - **Real GitHub PR/issue title enrichment** on approval cards (including private repositories via GitHub App path)
 - **Single-writer multi-device card sync** with replayable per-identity event log
 - **Fail-closed durable audit** (`fsync` audit trail written before execution) ([design](docs/design/durable-audit.md))
