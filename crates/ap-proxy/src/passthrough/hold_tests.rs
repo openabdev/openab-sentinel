@@ -7420,7 +7420,7 @@ decision = "hold"
             .unwrap()
             .to_string();
         let label_ev = wait_title(&mut rx, &label_id, "Issue 475: title enrichment").await;
-        assert_eq!(label_ev.action, "開 issue #475 label p2");
+        assert_eq!(label_ev.action, "貼 label p2 到 issue #475");
         let _ = f.app.hold.deny(&label_id, "test");
 
         // 5. Untrusted control/bidi/emoji title is sanitized cleanly
