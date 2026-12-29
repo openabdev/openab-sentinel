@@ -540,8 +540,15 @@ async fn enrich_card_inner(
     }
 
     if let Some(run_id) = card.actions_run_id {
-        enrich_rest_actions_run(&app.client, route, enrichment_auth, &org_repo, run_id, card).await;
-        return;
+        return enrich_rest_actions_run(
+            &app.client,
+            route,
+            enrichment_auth,
+            &org_repo,
+            run_id,
+            card,
+        )
+        .await;
     }
 
     if let Some(pr_number) = card.pr_number {
@@ -1208,40 +1215,44 @@ async fn enrich_rest_issue(
 async fn enrich_rest_actions_run(
     client: &reqwest::Client,
     route: &Route,
-    enrichment_auth: &http::HeaderValue,
+    enrichment_auth: Option<&http::HeaderValue>,
     org_repo: &str,
     run_id: u64,
     card: &mut GitHubCard,
-) {
+) -> EnrichFetchOutcome {
     let Some((owner, repo)) = validate_org_repo(org_repo) else {
-        return;
+        return EnrichFetchOutcome::MalformedBody;
     };
     let run_url = forward::upstream_url(
         route,
         &format!("/repos/{owner}/{repo}/actions/runs/{run_id}"),
     );
-    enrich_rest_actions_run_url(client, &run_url, enrichment_auth, card).await;
+    enrich_rest_actions_run_url(client, &run_url, enrichment_auth, card).await
 }
 
 async fn enrich_rest_actions_run_url(
     client: &reqwest::Client,
     run_url: &str,
-    enrichment_auth: &http::HeaderValue,
+    enrichment_auth: Option<&http::HeaderValue>,
     card: &mut GitHubCard,
-) {
-    let _ = tokio::time::timeout(ENRICH_TIMEOUT, async {
+) -> EnrichFetchOutcome {
+    tokio::time::timeout(ENRICH_TIMEOUT, async {
         let req = enrichment_request(client, reqwest::Method::GET, run_url, enrichment_auth);
         let Ok(resp) = req.send().await else {
-            return;
+            return EnrichFetchOutcome::NetworkOrTimeout;
         };
         if !resp.status().is_success() {
-            return;
+            let status = resp.status();
+            if is_github_rate_limit_response(status, resp.headers(), enrichment_auth.is_some()) {
+                return EnrichFetchOutcome::RateLimited(status.as_u16());
+            }
+            return EnrichFetchOutcome::HttpError(status.as_u16());
         }
         let Some(bytes) = read_bounded_body(resp, MAX_ENRICHMENT_BODY_BYTES).await else {
-            return;
+            return EnrichFetchOutcome::MalformedBody;
         };
         let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            return;
+            return EnrichFetchOutcome::MalformedBody;
         };
         card.pr_title = json
             .get("name")
@@ -1264,9 +1275,13 @@ async fn enrich_rest_actions_run_url(
             .is_some_and(|s| !s.is_empty());
         if has_usable_title {
             card.enrichment_status = "resolved".to_string();
+            EnrichFetchOutcome::Resolved
+        } else {
+            EnrichFetchOutcome::UnusableTitle
         }
     })
-    .await;
+    .await
+    .unwrap_or(EnrichFetchOutcome::NetworkOrTimeout)
 }
 
 async fn enrich_rest_pr(
@@ -2008,7 +2023,7 @@ mod tests {
         let mut card = classify_card_base("POST", path, None);
         assert_eq!(card.actions_run_id, Some(52410794545));
         assert!(card_wants_enrich(&card));
-        assert!(enrichment_target_key(&route, &card)
+        assert!(enrichment_target_key(&route, &card, true)
             .expect("target key")
             .1
             .contains("actions_run:openabdev/openab-sentinel#52410794545"));
@@ -2020,7 +2035,7 @@ mod tests {
             &format!(
                 "http://127.0.0.1:{port}/repos/openabdev/openab-sentinel/actions/runs/52410794545"
             ),
-            &auth,
+            Some(&auth),
             &mut card,
         )
         .await;
@@ -2059,6 +2074,6 @@ mod tests {
         assert_eq!(card.actions_run_id, None);
         assert_eq!(card.enrichment_status, "not_applicable");
         assert!(!card_wants_enrich(&card));
-        assert_eq!(enrichment_target_key(&route, &card), None);
+        assert_eq!(enrichment_target_key(&route, &card, true), None);
     }
 }
