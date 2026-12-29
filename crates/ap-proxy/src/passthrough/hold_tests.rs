@@ -6780,8 +6780,9 @@ decision = "hold"
             production_mode: true,
             require_passkey_session: false,
         });
-        let _apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
             .expect("attach GateStore");
+        apns.set_publish_identity(Some("alice@example.test".to_string()));
 
         // 1. Unpinned merge card (no_credential) -> GateEvent.title carries explicit badge
         let merge_req = f
@@ -6800,12 +6801,25 @@ decision = "hold"
             .unwrap()
             .to_string();
 
+        // Wait for background unauthenticated enrichment to finish so assertion is race-free (B11 F2).
+        until("unpinned merge card enriched", || {
+            f.app
+                .hold
+                .view(&merge_id)
+                .and_then(|v| v.content)
+                .and_then(|c| c.github_card)
+                .is_some_and(|c| c.enrichment_status != "no_credential")
+        })
+        .await;
         let now = time::OffsetDateTime::now_utc();
         let merge_ev = store.get_event(&merge_id, now).unwrap();
         assert_eq!(merge_ev.action, "合併 PR #7");
-        assert_eq!(
-            merge_ev.title,
-            crate::card_display::MERGE_UNPINNED_SHA_BADGE
+        assert!(
+            merge_ev
+                .title
+                .ends_with(crate::card_display::MERGE_UNPINNED_SHA_BADGE),
+            "unpinned merge card must carry unpinned SHA badge: {}",
+            merge_ev.title
         );
 
         // 2. Non-merge card on the same route (no enrichment credential) -> NO unpinned badge
@@ -6825,6 +6839,15 @@ decision = "hold"
             .unwrap()
             .to_string();
 
+        until("non-merge card enriched", || {
+            f.app
+                .hold
+                .view(&comment_id)
+                .and_then(|v| v.content)
+                .and_then(|c| c.github_card)
+                .is_some_and(|c| c.enrichment_status != "no_credential")
+        })
+        .await;
         let comment_ev = store.get_event(&comment_id, now).unwrap();
         assert!(
             !comment_ev
@@ -6886,8 +6909,9 @@ decision = "hold"
             production_mode: true,
             require_passkey_session: false,
         });
-        let _apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f.app, store.clone())
             .expect("attach GateStore");
+        apns.set_publish_identity(Some("alice@example.test".to_string()));
 
         // Reload policy removing `enrichment_token_file` from the route.
         let orig_policy = std::fs::read_to_string(&f.policy).unwrap();
@@ -6932,11 +6956,43 @@ decision = "hold"
             .unwrap()
             .to_string();
 
-        // Give background enrichment task a chance to run (it must NOT use any stale token).
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Wait for background unauthenticated enrichment (B11 F2): it must NOT use any stale token,
+        // resolves the public PR title via unauthenticated GET, and preserves the unpinned SHA badge.
+        until("post-reload unauth enrichment finished", || {
+            f.app
+                .hold
+                .view(&merge_id)
+                .and_then(|v| v.content)
+                .and_then(|c| c.github_card)
+                .is_some_and(|c| c.enrichment_status != "no_credential")
+        })
+        .await;
+        for rec in mock
+            .recorded()
+            .into_iter()
+            .filter(|r| r.uri.starts_with("/repos/"))
+        {
+            assert!(
+                !rec.headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+                "post-reload enrichment GET {} must NOT carry stale token",
+                rec.uri
+            );
+        }
         let now = time::OffsetDateTime::now_utc();
         let ev = store.get_event(&merge_id, now).unwrap();
-        assert_eq!(ev.title, crate::card_display::MERGE_UNPINNED_SHA_BADGE);
+        assert!(
+            ev.title
+                .ends_with(crate::card_display::MERGE_UNPINNED_SHA_BADGE),
+            "post-reload unpinned merge card must carry unpinned SHA badge: {}",
+            ev.title
+        );
+        assert!(
+            ev.title.contains(" · "),
+            "post-reload unauth enrichment should include public PR title + badge: {}",
+            ev.title
+        );
 
         let view = f.app.hold.view(&merge_id).expect("pending hold view");
         let card = view
@@ -8338,7 +8394,9 @@ decision = "hold"
             "during rate-limit cooldown, unauthenticated lookups must short-circuit without upstream GET"
         );
         let snap = f.app.enrichment_metrics.snapshot();
-        assert_eq!(snap.rate_limited_total, 2);
+        // Local cooldown short-circuit increments cooldown_skipped_total without inflating upstream rate_limited_total (B5 F3).
+        assert_eq!(snap.rate_limited_total, 1);
+        assert_eq!(snap.cooldown_skipped_total, 1);
 
         // 4. Authenticated path (enrichment_token_file set) remains unchanged: sends proxy token & pins SHA.
         let tok_dir = Scratch::new("pub496_auth");
@@ -8422,5 +8480,220 @@ decision = "hold"
             .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
             .and_then(|(_, v)| std::str::from_utf8(v).ok());
         assert_eq!(auth_hdr, Some("Bearer ghp_pub496_proxy_token"));
+    }
+
+    #[tokio::test]
+    async fn title_enrichment_496_r2_unloadable_token_no_unauth_singleflight_and_auth_403() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mock = Mock::start().await;
+        let port = mock.up.addr.port();
+
+        // 1. (B11 F1) Configured-but-unloadable enrichment_token_file MUST NOT fall back to unauth.
+        let u_dir = Scratch::new("pub496_r2_unloadable_tok");
+        let u_tok_path = u_dir.path().join("enrichment.tok");
+        std::fs::write(
+            &u_tok_path,
+            "ghp_temp_tok
+",
+        )
+        .unwrap();
+        std::fs::set_permissions(&u_tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let tail_unloadable = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+enrichment_token_file = "{}"
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["PUT", "POST"]
+path_patterns = ["/repos/*/*/pulls/*/merge", "/repos/*/*/issues/*/comments"]
+decision = "hold"
+"#,
+            u_tok_path.display()
+        );
+        let opts_u = Opts {
+            tail: tail_unloadable,
+            port: Some(if port == u16::MAX { port - 1 } else { port + 1 }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let mut f_u = Ht::with("pub496_r2_unloadable", &mock.up, opts_u).await;
+        // Simulate configured-but-unloadable token file (e.g. file removed/unreadable after startup).
+        std::fs::remove_file(&u_tok_path).unwrap();
+        f_u.app.enrichment_tokens.write().unwrap().clear();
+        let store_u = sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+            rp_id: "gate.example.test".to_string(),
+            rp_name: "Sentinel".to_string(),
+            expected_origin: "https://gate.example.test".to_string(),
+            apple_app_id: "TEAM.com.example.sentinel".to_string(),
+            server_public_key_b64: None,
+            protocol_version: "1".to_string(),
+            production_mode: false,
+            require_passkey_session: false,
+        });
+        let apns_u =
+            crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut f_u.app, store_u.clone())
+                .expect("attach GateStore");
+        apns_u.set_publish_identity(Some("alice@example.test".to_string()));
+        let mut rx_u = store_u.subscribe();
+
+        let req = f_u
+            .builder(
+                &f_u.key,
+                "PUT",
+                "/github/repos/title481/demo/pulls/496/merge",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        let (p, b) = f_u.send(req).await.unwrap();
+        assert_eq!(p.status.as_u16(), 202);
+        let id_u = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected_fallback = format!(
+            "{} · {}",
+            crate::card_display::UNAVAILABLE_TITLE_LABEL,
+            crate::card_display::MERGE_UNPINNED_SHA_BADGE
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, rx_u.recv())
+                .await
+                .expect("timeout waiting for unloadable fallback")
+                .unwrap();
+            if ev.id == id_u && ev.title == expected_fallback {
+                break;
+            }
+        }
+        assert!(
+            !mock
+                .recorded()
+                .iter()
+                .any(|r| r.method == "GET" && r.uri == "/repos/title481/demo/pulls/496"),
+            "unloadable enrichment_token_file must NOT fall back to unauthenticated GET"
+        );
+
+        // 2. (B4 F1) Concurrent singleflight on unauthenticated path hits upstream exactly ONCE.
+        let tail_sf = format!(
+            r#"
+[[route]]
+name = "github"
+host = "{HOST}"
+port = {port}
+mode = "passthrough"
+hold_mode = "async"
+async_hold_secs = 30
+
+[[grant]]
+identity = "muse-pilot"
+route = "github"
+methods = ["POST"]
+path_patterns = ["/repos/*/*/issues/*/comments"]
+decision = "hold"
+"#
+        );
+        let opts_sf = Opts {
+            limits: Limits {
+                hold: Duration::from_secs(30),
+                max_total: 32,
+                max_per_identity: 32,
+                cooldown: Duration::ZERO,
+            },
+            tail: tail_sf,
+            port: Some(if port >= u16::MAX - 1 {
+                port - 2
+            } else {
+                port + 2
+            }),
+            notifier: None,
+            buttons: false,
+            ..Opts::default()
+        };
+        let f_sf = Ht::with("pub496_r2_singleflight", &mock.up, opts_sf).await;
+        let route_sf = f_sf
+            .app
+            .policy
+            .current()
+            .unwrap()
+            .cfg
+            .routes
+            .iter()
+            .find(|r| r.name == "github")
+            .unwrap()
+            .clone();
+
+        let mut futs = Vec::new();
+        for _ in 0..8 {
+            let app = Arc::clone(&f_sf.app);
+            let r = route_sf.clone();
+            futs.push(tokio::spawn(async move {
+                super::github_enrich::enrich_card_budgeted(
+                    &app,
+                    &r,
+                    "POST",
+                    "/repos/title481/demo/issues/482/comments",
+                    Some(br#"{"body":"burst"}"#),
+                )
+                .await
+            }));
+        }
+        for fut in futs {
+            let card = fut.await.unwrap();
+            assert_eq!(card.pr_title.as_deref(), Some("Coalesced issue #482"));
+        }
+        let sf_hits = mock
+            .recorded()
+            .into_iter()
+            .filter(|r| r.method == "GET" && r.uri == "/repos/title481/demo/issues/482")
+            .count();
+        assert_eq!(
+            sf_hits, 1,
+            "8 concurrent unauthenticated enrich_card_budgeted calls must hit upstream exactly once"
+        );
+
+        // 3. (B5 F2) Authenticated 403 without rate-limit headers must NOT increment rate_limited_total.
+        let tok_dir = Scratch::new("pub496_r2_auth403");
+        let tok_path = tok_dir.path().join("enrichment.tok");
+        std::fs::write(&tok_path, "ghp_auth_403_token\n").unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let ax_app = axum::Router::new().route(
+            "/repos/auth403/demo/issues/1",
+            axum::routing::get(|| async { axum::http::StatusCode::FORBIDDEN }),
+        );
+        let ax_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ax_port = ax_l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(ax_l, ax_app).await.unwrap();
+        });
+
+        let client_plain = reqwest::Client::new();
+        let resp = client_plain
+            .get(format!(
+                "http://127.0.0.1:{ax_port}/repos/auth403/demo/issues/1"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+        assert!(
+            !super::github_enrich::is_github_rate_limit_response_for_test(
+                resp.status(),
+                resp.headers(),
+                true
+            ),
+            "authenticated 403 without x-ratelimit-remaining:0 must not be classified as rate limit"
+        );
     }
 }

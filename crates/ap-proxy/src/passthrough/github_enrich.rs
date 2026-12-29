@@ -28,6 +28,9 @@ use super::PtApp;
 use crate::forward;
 
 const ENRICH_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Extra grace buffer for singleflight waiters beyond the leader's `ENRICH_TIMEOUT` so slow-but-
+/// successful upstream lookups are not falsely timed out before the leader broadcasts (`#496`).
+const WAITER_TIMEOUT_BUFFER: Duration = Duration::from_millis(500);
 const MAX_CHECK_RUN_PAGES: usize = 10;
 
 /// Maximum number of concurrent background enrichment lookups (shared across dry-run and hold).
@@ -56,10 +59,20 @@ const MAX_ENRICH_CACHE_ENTRIES: usize = 512;
 pub(crate) const MAX_ENRICHMENT_BODY_BYTES: usize = 1024 * 1024;
 
 /// Observable counters for GitHub card title enrichment outcomes (`#496`).
+///
+/// Semantics:
+/// - `failures_total`: upstream enrichment failures (HTTP error, rate limit, timeout, unusable title,
+///   budget exhausted). Local singleflight waiter timeouts (`coalesce_timeout`) are NOT counted here.
+/// - `rate_limited_total`: upstream HTTP 429 or GitHub rate-limit 403 responses.
+/// - `cooldown_skipped_total`: local short-circuits during an active unauthenticated rate-limit
+///   cooldown (logged with `status=0` because no upstream HTTP request was sent).
+/// - `unauth_success_total` / `unauth_failures_total`: unauthenticated public-API outcomes,
+///   emitted on every structured enrichment log line for operational visibility.
 #[derive(Debug, Default)]
 pub(crate) struct EnrichmentMetrics {
     pub failures_total: AtomicU64,
     pub rate_limited_total: AtomicU64,
+    pub cooldown_skipped_total: AtomicU64,
     pub unauth_success_total: AtomicU64,
     pub unauth_failures_total: AtomicU64,
 }
@@ -69,6 +82,7 @@ pub(crate) struct EnrichmentMetrics {
 pub(crate) struct EnrichmentMetricsSnapshot {
     pub failures_total: u64,
     pub rate_limited_total: u64,
+    pub cooldown_skipped_total: u64,
     pub unauth_success_total: u64,
     pub unauth_failures_total: u64,
 }
@@ -83,6 +97,7 @@ impl EnrichmentMetrics {
         EnrichmentMetricsSnapshot {
             failures_total: self.failures_total.load(Ordering::Relaxed),
             rate_limited_total: self.rate_limited_total.load(Ordering::Relaxed),
+            cooldown_skipped_total: self.cooldown_skipped_total.load(Ordering::Relaxed),
             unauth_success_total: self.unauth_success_total.load(Ordering::Relaxed),
             unauth_failures_total: self.unauth_failures_total.load(Ordering::Relaxed),
         }
@@ -90,9 +105,11 @@ impl EnrichmentMetrics {
 
     fn record_failure(&self, authenticated: bool, rate_limited: bool, reason: &str, status: u16) {
         let failures = self.failures_total.fetch_add(1, Ordering::Relaxed) + 1;
-        if !authenticated {
-            self.unauth_failures_total.fetch_add(1, Ordering::Relaxed);
-        }
+        let unauth_failures = if !authenticated {
+            self.unauth_failures_total.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.unauth_failures_total.load(Ordering::Relaxed)
+        };
         let rl = if rate_limited {
             self.rate_limited_total.fetch_add(1, Ordering::Relaxed) + 1
         } else {
@@ -100,12 +117,24 @@ impl EnrichmentMetrics {
         };
         let mode = if authenticated { "auth" } else { "unauth" };
         eprintln!(
-            "auth-proxy: github_enrichment_failed mode={mode} reason={reason} status={status} failures_total={failures} rate_limited_total={rl}"
+            "auth-proxy: github_enrichment_failed mode={mode} reason={reason} status={status} failures_total={failures} unauth_failures_total={unauth_failures} rate_limited_total={rl}"
+        );
+    }
+
+    /// Record a local short-circuit during an active unauthenticated rate-limit cooldown.
+    /// Logs `status=0` (no upstream request sent) and increments `cooldown_skipped_total`
+    /// without inflating upstream `rate_limited_total`.
+    fn record_cooldown_skip(&self) {
+        let skipped = self.cooldown_skipped_total.fetch_add(1, Ordering::Relaxed) + 1;
+        let rl = self.rate_limited_total.load(Ordering::Relaxed);
+        eprintln!(
+            "auth-proxy: github_enrichment_failed mode=unauth reason=rate_limit_cooldown status=0 cooldown_skipped_total={skipped} rate_limited_total={rl}"
         );
     }
 
     fn record_unauth_success(&self) {
-        self.unauth_success_total.fetch_add(1, Ordering::Relaxed);
+        let ok = self.unauth_success_total.fetch_add(1, Ordering::Relaxed) + 1;
+        eprintln!("auth-proxy: github_enrichment_ok mode=unauth unauth_success_total={ok}");
     }
 }
 
@@ -119,7 +148,20 @@ enum EnrichFetchOutcome {
     NetworkOrTimeout,
 }
 
-fn is_github_rate_limit_response(status: reqwest::StatusCode, headers: &http::HeaderMap) -> bool {
+#[cfg(test)]
+pub(super) fn is_github_rate_limit_response_for_test(
+    status: reqwest::StatusCode,
+    headers: &http::HeaderMap,
+    authenticated: bool,
+) -> bool {
+    is_github_rate_limit_response(status, headers, authenticated)
+}
+
+fn is_github_rate_limit_response(
+    status: reqwest::StatusCode,
+    headers: &http::HeaderMap,
+    authenticated: bool,
+) -> bool {
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return true;
     }
@@ -129,17 +171,20 @@ fn is_github_rate_limit_response(status: reqwest::StatusCode, headers: &http::He
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.trim() == "0");
         let has_retry_after = headers.contains_key(header::RETRY_AFTER);
-        // GitHub returns 403 for both primary (X-RateLimit-Remaining: 0) and secondary
-        // (Retry-After) rate limits; treat unauthenticated 403 without remaining>0 conservatively.
         if remaining_zero || has_retry_after {
             return true;
         }
-        let has_positive_remaining = headers
-            .get("x-ratelimit-remaining")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .is_some_and(|n| n > 0);
-        return !has_positive_remaining;
+        // Only apply the conservative "no positive x-ratelimit-remaining => rate limit" heuristic
+        // on the unauthenticated path; authenticated 403s without rate-limit headers are ordinary
+        // permission/SSO errors and must not inflate `rate_limited_total` (B5 F2).
+        if !authenticated {
+            let has_positive_remaining = headers
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .is_some_and(|n| n > 0);
+            return !has_positive_remaining;
+        }
     }
     false
 }
@@ -197,13 +242,27 @@ impl CachedEnrichment {
         if self.pr_number.is_some() {
             card.pr_number = self.pr_number;
         }
-        card.pr_title = self.pr_title.clone();
-        card.pr_author = self.pr_author.clone();
-        card.head_sha = self.head_sha.clone();
-        card.ci_state = self.ci_state;
-        card.diff_stat = self.diff_stat.clone();
-        card.body_excerpt = self.body_excerpt.clone();
-        card.repo_private = self.repo_private;
+        if self.pr_title.is_some() {
+            card.pr_title = self.pr_title.clone();
+        }
+        if self.pr_author.is_some() {
+            card.pr_author = self.pr_author.clone();
+        }
+        if self.head_sha.is_some() {
+            card.head_sha = self.head_sha.clone();
+        }
+        if self.ci_state.is_some() {
+            card.ci_state = self.ci_state;
+        }
+        if self.diff_stat.is_some() {
+            card.diff_stat = self.diff_stat.clone();
+        }
+        if self.body_excerpt.is_some() {
+            card.body_excerpt = self.body_excerpt.clone();
+        }
+        if self.repo_private.is_some() {
+            card.repo_private = self.repo_private;
+        }
         card.enrichment_status = self.enrichment_status.clone();
     }
 
@@ -513,10 +572,12 @@ pub(super) async fn enrich_card(
 /// Hold-path enrichment bounded by `app.enrichment_slots`, in-flight per-target coalescing,
 /// and a per-target cache (`#481`, `#496`).
 ///
-/// When `enrichment_token_file` is configured on `route`, uses that proxy-owned token.
-/// When not configured, falls back to unauthenticated GitHub REST API lookups (zero
-/// `Authorization` header — caller credentials are never used) with a multi-minute cache,
-/// rate-limit cooldown, and observable failure counters (`#496`).
+/// - When `route.enrichment_token_file` is `Some(_)`: authenticated path only. If the file is
+///   temporarily unloadable, returns early with `no_credential` (does NOT fall back to
+///   unauthenticated public API, preserving `pinned_merge_head_sha` provenance, B11 F1).
+/// - When `route.enrichment_token_file` is `None`: falls back to unauthenticated GitHub REST API
+///   lookups (zero `Authorization` header — caller credentials are never used) with a multi-minute
+///   cache, rate-limit cooldown, and observable failure counters (`#496`).
 pub(super) async fn enrich_card_budgeted(
     app: &PtApp,
     route: &Route,
@@ -529,7 +590,15 @@ pub(super) async fn enrich_card_budgeted(
         return card;
     }
     let enrichment_auth = app.enrichment_token_for_route(route);
-    let authenticated = enrichment_auth.is_some();
+    let authenticated = match (&route.enrichment_token_file, &enrichment_auth) {
+        (Some(_), Some(_)) => true,
+        (Some(_), None) => {
+            // Token file configured on route but currently unloadable -> preserve pre-#496
+            // no_credential behavior; never fall back to unauthenticated lookup (B11 F1).
+            return card;
+        }
+        (None, _) => false,
+    };
 
     // GitHub GraphQL always requires authentication; keep no_credential when no token is set.
     if !authenticated && card.pull_request_id.is_some() {
@@ -543,7 +612,7 @@ pub(super) async fn enrich_card_budgeted(
 
     let now = std::time::Instant::now();
 
-    // 1. Per-target cache hit -> zero semaphore permits, zero upstream requests.
+    // 1. Fast-path per-target cache hit -> zero semaphore permits, zero upstream requests.
     if let Ok(mut cache) = app.enrichment_cache.lock() {
         if let Some(cached) = get_cached_enrichment(&mut cache, &cache_key, now) {
             cached.apply_to_card(&mut card);
@@ -562,15 +631,15 @@ pub(super) async fn enrich_card_budgeted(
             .is_some_and(|until| now < until);
         if in_cooldown {
             card.enrichment_status = "lookup_failed".to_string();
-            app.enrichment_metrics
-                .record_failure(false, true, "rate_limit_cooldown", 403);
+            app.enrichment_metrics.record_cooldown_skip();
             return card;
         }
     }
 
-    // 3. Coalesce with an in-flight lookup for the same target, or become the single leader
-    //    holding one permit from the shared `enrichment_slots` semaphore.
+    // 3. Atomic singleflight check + cache re-check under `enrichment_hold_inflight` lock
+    //    (lock order is always `inflight` -> `cache`, eliminating the cache/inflight race, B4 F1).
     enum Role {
+        Cached(CachedEnrichment),
         Wait(tokio::sync::broadcast::Receiver<CachedEnrichment>),
         Lead {
             permit: tokio::sync::OwnedSemaphorePermit,
@@ -580,34 +649,49 @@ pub(super) async fn enrich_card_budgeted(
         BudgetExhausted,
     }
 
-    let role = {
-        let Ok(mut inflight) = app.enrichment_hold_inflight.lock() else {
-            card.enrichment_status = "lookup_failed".to_string();
-            return card;
-        };
-        if let Some(existing_tx) = inflight.get(&cache_key) {
-            Role::Wait(existing_tx.subscribe())
-        } else if let Ok(permit) = app.enrichment_slots.clone().try_acquire_owned() {
-            let (tx, _rx) = tokio::sync::broadcast::channel(1);
-            inflight.insert(cache_key.clone(), tx.clone());
-            let guard = HoldInflightGuard {
-                inflight: Arc::clone(&app.enrichment_hold_inflight),
-                key: cache_key.clone(),
+    let role =
+        {
+            let Ok(mut inflight) = app.enrichment_hold_inflight.lock() else {
+                card.enrichment_status = "lookup_failed".to_string();
+                return card;
             };
-            Role::Lead { permit, tx, guard }
-        } else {
-            Role::BudgetExhausted
-        }
-    };
+            if let Some(existing_tx) = inflight.get(&cache_key) {
+                Role::Wait(existing_tx.subscribe())
+            } else if let Some(cached) = app.enrichment_cache.lock().ok().and_then(|mut c| {
+                get_cached_enrichment(&mut c, &cache_key, std::time::Instant::now())
+            }) {
+                Role::Cached(cached)
+            } else if let Ok(permit) = app.enrichment_slots.clone().try_acquire_owned() {
+                let (tx, _rx) = tokio::sync::broadcast::channel(1);
+                inflight.insert(cache_key.clone(), tx.clone());
+                let guard = HoldInflightGuard {
+                    inflight: Arc::clone(&app.enrichment_hold_inflight),
+                    key: cache_key.clone(),
+                };
+                Role::Lead { permit, tx, guard }
+            } else {
+                Role::BudgetExhausted
+            }
+        };
 
     match role {
+        Role::Cached(cached) => {
+            cached.apply_to_card(&mut card);
+            card
+        }
         Role::Wait(mut rx) => {
-            if let Ok(Ok(cached)) = tokio::time::timeout(ENRICH_TIMEOUT, rx.recv()).await {
+            // Wait with a grace buffer beyond the leader's ENRICH_TIMEOUT (B4 F2).
+            let waiter_timeout = ENRICH_TIMEOUT + WAITER_TIMEOUT_BUFFER;
+            if let Ok(Ok(cached)) = tokio::time::timeout(waiter_timeout, rx.recv()).await {
+                cached.apply_to_card(&mut card);
+            } else if let Some(cached) = app.enrichment_cache.lock().ok().and_then(|mut c| {
+                get_cached_enrichment(&mut c, &cache_key, std::time::Instant::now())
+            }) {
+                // Leader populated cache right as waiter timed out -> use cached result (B4 F2).
                 cached.apply_to_card(&mut card);
             } else {
+                // Do not increment upstream failure counters on local waiter timeout (B4 F2).
                 card.enrichment_status = "lookup_failed".to_string();
-                app.enrichment_metrics
-                    .record_failure(authenticated, false, "coalesce_timeout", 0);
             }
             card
         }
@@ -678,13 +762,21 @@ pub(super) async fn enrich_card_budgeted(
                 }
             }
             let cached = CachedEnrichment::from_card(&card, authenticated, rate_limited);
-            if let Ok(mut cache) = app.enrichment_cache.lock() {
-                insert_cached_enrichment(
-                    &mut cache,
-                    cache_key,
-                    cached.clone(),
-                    std::time::Instant::now(),
-                );
+            // Publish to cache and remove inflight entry atomically (lock order: inflight -> cache)
+            // so no concurrent caller can miss both inflight and cache (B4 F1).
+            {
+                let mut inflight = app.enrichment_hold_inflight.lock().ok();
+                if let Ok(mut cache) = app.enrichment_cache.lock() {
+                    insert_cached_enrichment(
+                        &mut cache,
+                        cache_key.clone(),
+                        cached.clone(),
+                        std::time::Instant::now(),
+                    );
+                }
+                if let Some(ref mut map) = inflight {
+                    map.remove(&cache_key);
+                }
             }
             drop(guard);
             let _ = tx.send(cached);
@@ -693,8 +785,6 @@ pub(super) async fn enrich_card_budgeted(
     }
 }
 
-/// Fetch repository visibility (`private` boolean) via `GET /repos/{org_repo}` using only
-/// the route's proxy-owned `enrichment_token_file`. Returns `None` on missing credential or error.
 pub(super) async fn fetch_repo_private(app: &PtApp, route: &Route, org_repo: &str) -> Option<bool> {
     let (owner, repo) = validate_org_repo(org_repo)?;
     let enrichment_auth = app.enrichment_token_for_route(route)?;
@@ -1059,7 +1149,7 @@ async fn enrich_rest_issue(
         };
         if !resp.status().is_success() {
             let status = resp.status();
-            if is_github_rate_limit_response(status, resp.headers()) {
+            if is_github_rate_limit_response(status, resp.headers(), enrichment_auth.is_some()) {
                 return EnrichFetchOutcome::RateLimited(status.as_u16());
             }
             return EnrichFetchOutcome::HttpError(status.as_u16());
@@ -1121,7 +1211,7 @@ async fn enrich_rest_pr(
         };
         if !resp.status().is_success() {
             let status = resp.status();
-            if is_github_rate_limit_response(status, resp.headers()) {
+            if is_github_rate_limit_response(status, resp.headers(), enrichment_auth.is_some()) {
                 return EnrichFetchOutcome::RateLimited(status.as_u16());
             }
             return EnrichFetchOutcome::HttpError(status.as_u16());
@@ -1142,12 +1232,16 @@ async fn enrich_rest_pr(
             .and_then(|u| u.get("login"))
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        card.head_sha = pr_json
-            .get("head")
-            .and_then(|h| h.get("sha"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        // Never populate `head_sha` from an unauthenticated lookup so unauthenticated responses
+        // can never acquire SHA-pinning provenance (B11 F1).
+        if enrichment_auth.is_some() {
+            card.head_sha = pr_json
+                .get("head")
+                .and_then(|h| h.get("sha"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
         card.diff_stat = format_diff_stat(
             pr_json.get("changed_files").and_then(|v| v.as_u64()),
             pr_json.get("additions").and_then(|v| v.as_u64()),
@@ -1474,32 +1568,86 @@ mod tests {
     #[test]
     fn is_github_rate_limit_response_detects_429_and_403_remaining_zero_496() {
         let empty = http::HeaderMap::new();
+        // 429 is always rate-limited (both unauth and auth).
         assert!(is_github_rate_limit_response(
             reqwest::StatusCode::TOO_MANY_REQUESTS,
-            &empty
+            &empty,
+            false
         ));
         assert!(is_github_rate_limit_response(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            &empty,
+            true
+        ));
+        // 403 without rate-limit headers: conservative rate-limit ONLY on unauth path (B5 F2).
+        assert!(is_github_rate_limit_response(
             reqwest::StatusCode::FORBIDDEN,
-            &empty
+            &empty,
+            false
+        ));
+        assert!(!is_github_rate_limit_response(
+            reqwest::StatusCode::FORBIDDEN,
+            &empty,
+            true
         ));
 
         let mut zero_rem = http::HeaderMap::new();
         zero_rem.insert("x-ratelimit-remaining", "0".parse().unwrap());
         assert!(is_github_rate_limit_response(
             reqwest::StatusCode::FORBIDDEN,
-            &zero_rem
+            &zero_rem,
+            false
+        ));
+        assert!(is_github_rate_limit_response(
+            reqwest::StatusCode::FORBIDDEN,
+            &zero_rem,
+            true
         ));
 
         let mut pos_rem = http::HeaderMap::new();
         pos_rem.insert("x-ratelimit-remaining", "55".parse().unwrap());
         assert!(!is_github_rate_limit_response(
             reqwest::StatusCode::FORBIDDEN,
-            &pos_rem
+            &pos_rem,
+            false
+        ));
+        assert!(!is_github_rate_limit_response(
+            reqwest::StatusCode::FORBIDDEN,
+            &pos_rem,
+            true
         ));
         assert!(!is_github_rate_limit_response(
             reqwest::StatusCode::NOT_FOUND,
-            &empty
+            &empty,
+            false
         ));
+    }
+
+    #[test]
+    fn cached_enrichment_apply_to_card_preserves_local_fields_when_cached_is_none_496_r2() {
+        let mut card = classify_card_base("PUT", "/repos/o/r/pulls/7/merge", None);
+        card.pr_title = Some("Local title".to_string());
+        card.pr_author = Some("local-author".to_string());
+        card.head_sha = Some("deadbeef01234567".to_string());
+
+        let failed_cached = CachedEnrichment {
+            org_repo: None,
+            pr_number: None,
+            pr_title: None,
+            pr_author: None,
+            head_sha: None,
+            ci_state: None,
+            diff_stat: None,
+            body_excerpt: None,
+            repo_private: None,
+            enrichment_status: "lookup_failed".to_string(),
+            ttl: UNAUTH_ENRICH_FAILURE_CACHE_TTL,
+        };
+        failed_cached.apply_to_card(&mut card);
+        assert_eq!(card.pr_title.as_deref(), Some("Local title"));
+        assert_eq!(card.pr_author.as_deref(), Some("local-author"));
+        assert_eq!(card.head_sha.as_deref(), Some("deadbeef01234567"));
+        assert_eq!(card.enrichment_status, "lookup_failed");
     }
 
     #[test]
