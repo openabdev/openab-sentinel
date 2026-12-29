@@ -473,12 +473,38 @@ final class AppState: ObservableObject {
         hapticPlayer.play(for: risk)
     }
 
-    private func scheduleGenericWakeupNotifications(for newlyArrived: [GateEvent]) {
+    /// Mirrors server-side Green push suppression (`#541`): suppress background local wakeup
+    /// notifications for Green (`risk == .none`) cards strictly when Autopilot is enabled AND
+    /// `ignore_green_notifications` is ON.
+    var shouldSuppressGreenWakeupNotifications: Bool {
+        guard let status = autopilotStatus else { return false }
+        return status.mode != .off && status.ignoreGreenNotifications
+    }
+
+    func scheduleGenericWakeupNotifications(for newlyArrived: [GateEvent]) {
         guard !newlyArrived.isEmpty else { return }
+        let suppressGreen = shouldSuppressGreenWakeupNotifications
         for evt in newlyArrived {
+            if suppressGreen && evt.risk == .none {
+                continue
+            }
             let identifier = WakeupNotificationBuilder.notificationIdentifier(for: evt.id)
             let content = WakeupNotificationBuilder.makeContent(language: appLanguage, eventId: evt.id, risk: evt.risk)
             wakeupNotificationScheduler.schedule(identifier: identifier, content: content)
+        }
+    }
+
+    /// Best-effort silent refresh of `autopilotStatus` (does not touch loading/error UI banners)
+    /// so background notification filtering reflects cross-device setting changes (`#541`).
+    func refreshAutopilotStatusSilently() async {
+        guard !isDemoMode else { return }
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, activeEnrollmentRecord != nil else { return }
+        if let status = try? await gateClient.getAutopilotStatus(
+            endpointRaw: trimmed,
+            bearerToken: passkeySession?.sessionToken
+        ) {
+            autopilotStatus = status
         }
     }
 
@@ -1988,6 +2014,7 @@ final class AppState: ObservableObject {
         connectEventFeedIfNeeded()
         Task { @MainActor [weak self] in
             await self?.refreshPendingEvents()
+            await self?.refreshAutopilotStatusSilently()
         }
     }
 
@@ -2517,6 +2544,9 @@ final class AppState: ObservableObject {
             ensureExpiryTicker()
             let newlyArrived = newCardTracker.reconcileWakeupSnapshot(events, now: now)
             if scheduleWakeupNotifications && !isAppInForeground {
+                if autopilotStatus == nil && newlyArrived.contains(where: { $0.risk == .none }) {
+                    await refreshAutopilotStatusSilently()
+                }
                 scheduleGenericWakeupNotifications(for: newlyArrived)
             }
             triggerNewCardHapticsIfNeeded(for: newlyArrived)

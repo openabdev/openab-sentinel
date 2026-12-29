@@ -531,4 +531,89 @@ final class NewCardHapticsTests: XCTestCase {
         _ = await service.registerForRemoteNotifications()
         XCTAssertEqual(auth.registeredLanguages, [.en, .zhHant])
     }
+
+    @MainActor
+    func testBackgroundWakeupSuppressesGreenNotificationsOnlyWhenAutopilotAndIgnoreGreenActive541() async {
+        let suite = "com.ttmuse.sentinel.tests.541.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let stubClient = StubGateClientForHaptics()
+        let state = AppState(
+            gateClient: stubClient,
+            userDefaults: defaults
+        )
+        let scheduler = SpyWakeupNotificationScheduler()
+        state.wakeupNotificationScheduler = scheduler
+        state.endpoint = "https://sentinel.example.test"
+        state.nowProvider = { self.baseNow }
+        state.handleScenePhaseChanged(.background)
+
+        // Seed initial snapshot so subsequent events are treated as newly arrived
+        let seedEvt = makeEvent(id: "evt_seed_541", cursor: 1, risk: .none)
+        stubClient.pendingEvents = [seedEvt]
+        _ = await state.refreshPendingEvents(scheduleWakeupNotifications: true)
+        XCTAssertTrue(scheduler.scheduled.isEmpty)
+
+        // (a) Background wakeup Green card + autopilotEnabled=true (mode=.green), ignoreGreenNotifications=true -> 0 local notifications
+        state.autopilotStatus = AutopilotStatusResponse(
+            mode: .green,
+            diskMode: .green,
+            overridden: false,
+            pendingWindowSecs: 10,
+            policyGeneration: 1,
+            orangeLocked: true,
+            activeScope: [],
+            ignoreGreenNotifications: true
+        )
+        let greenSuppressed = makeEvent(id: "evt_green_suppressed_541", cursor: 2, risk: .none)
+        stubClient.pendingEvents = [seedEvt, greenSuppressed]
+        _ = await state.refreshPendingEvents(scheduleWakeupNotifications: true)
+        XCTAssertTrue(
+            scheduler.scheduled.isEmpty,
+            "Green card must NOT schedule local wakeup notification when autopilot enabled && ignoreGreenNotifications == true"
+        )
+
+        // (c) Background wakeup Orange + Red cards + switch ON -> local notifications scheduled normally
+        let orangeEvt = makeEvent(id: "evt_orange_541", cursor: 3, risk: .orange)
+        let redEvt = makeEvent(id: "evt_red_541", cursor: 4, risk: .red)
+        stubClient.pendingEvents = [seedEvt, greenSuppressed, orangeEvt, redEvt]
+        _ = await state.refreshPendingEvents(scheduleWakeupNotifications: true)
+        XCTAssertEqual(
+            scheduler.scheduled.map(\.identifier),
+            ["sentinel_event_evt_orange_541", "sentinel_event_evt_red_541"]
+        )
+
+        // (b1) Control group: ignoreGreenNotifications=false -> Green card IS notified
+        state.autopilotStatus = AutopilotStatusResponse(
+            mode: .green,
+            diskMode: .green,
+            overridden: false,
+            pendingWindowSecs: 10,
+            policyGeneration: 1,
+            orangeLocked: true,
+            activeScope: [],
+            ignoreGreenNotifications: false
+        )
+        let greenControl1 = makeEvent(id: "evt_green_ctrl1_541", cursor: 5, risk: .none)
+        stubClient.pendingEvents = [seedEvt, greenSuppressed, orangeEvt, redEvt, greenControl1]
+        _ = await state.refreshPendingEvents(scheduleWakeupNotifications: true)
+        XCTAssertEqual(scheduler.scheduled.last?.identifier, "sentinel_event_evt_green_ctrl1_541")
+
+        // (b2) Control group: autopilotEnabled=false (mode=.off), ignoreGreenNotifications=true -> Green card IS notified (aligned with server)
+        state.autopilotStatus = AutopilotStatusResponse(
+            mode: .off,
+            diskMode: .off,
+            overridden: false,
+            pendingWindowSecs: 10,
+            policyGeneration: 1,
+            orangeLocked: true,
+            activeScope: [],
+            ignoreGreenNotifications: true
+        )
+        let greenControl2 = makeEvent(id: "evt_green_ctrl2_541", cursor: 6, risk: .none)
+        stubClient.pendingEvents = [seedEvt, greenSuppressed, orangeEvt, redEvt, greenControl1, greenControl2]
+        _ = await state.refreshPendingEvents(scheduleWakeupNotifications: true)
+        XCTAssertEqual(scheduler.scheduled.last?.identifier, "sentinel_event_evt_green_ctrl2_541")
+    }
 }

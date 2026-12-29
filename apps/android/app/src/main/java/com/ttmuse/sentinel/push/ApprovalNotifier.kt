@@ -303,17 +303,28 @@ data class PendingLocalNotification(
  * via [ApprovalNotifier.postWithDedup] / [ApprovalNotifier.showWakeupNotification] (#465 B1).
  */
 object BackgroundWsNotificationPolicy {
+    /**
+     * Mirrors server-side Green push suppression (#541): suppress Green background local
+     * notifications strictly when Autopilot is enabled AND `ignore_green_notifications` is ON.
+     */
+    fun shouldSuppressGreenNotifications(
+        autopilotEnabled: Boolean,
+        ignoreGreenNotifications: Boolean
+    ): Boolean = autopilotEnabled && ignoreGreenNotifications
+
     fun selectEventsToNotify(
         newPending: List<GateEvent>,
         isForeground: Boolean,
         nowEpochMs: Long = System.currentTimeMillis(),
-        dedupTracker: NotificationDedupTracker = ApprovalNotifier.dedupTracker
+        dedupTracker: NotificationDedupTracker = ApprovalNotifier.dedupTracker,
+        suppressGreenNotifications: Boolean = false
     ): List<PendingLocalNotification> {
         if (isForeground || newPending.isEmpty()) return emptyList()
         val selected = mutableListOf<PendingLocalNotification>()
         val batchSeen = HashSet<String>()
         for (evt in newPending) {
             if (evt.status != EventStatus.PENDING) continue
+            if (suppressGreenNotifications && evt.risk == RiskLevel.NONE) continue
             val trimmedId = evt.id.trim()
             if (trimmedId.isEmpty() || !batchSeen.add(trimmedId)) continue
             when (val expiryDecision = ApprovalNotifier.resolveWakeupExpiry(evt.expiry, nowEpochMs)) {
