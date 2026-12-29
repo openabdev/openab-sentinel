@@ -419,7 +419,22 @@ pub fn derive_proxy_permissions(
                     "unsupported REST write on repository root: {method_upper} {raw_path}"
                 )));
             }
-            Some("issues" | "labels" | "milestones") => {
+            Some("issues") => {
+                perms.insert("issues", level);
+                // GitHub REST API shares object-scoped `/repos/{o}/{r}/issues/{n}` and
+                // `/repos/{o}/{r}/issues/{n}/*` (comments, labels, reactions, events, assignees)
+                // for both Issues and Pull Requests; when `{n}` is a PR, GitHub requires
+                // `pull_requests` permission or returns 403. Keep collection `/repos/{o}/{r}/issues`
+                // strictly `issues`-only for least privilege.
+                let has_numeric_object_id = segs
+                    .get(4)
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+                if has_numeric_object_id {
+                    perms.insert("pull_requests", level);
+                }
+            }
+            Some("labels" | "milestones") => {
+                // Repo-level `/repos/{o}/{r}/labels` and `/milestones` only require `issues`.
                 perms.insert("issues", level);
             }
             Some("pulls") => {
@@ -1732,6 +1747,7 @@ mod tests {
 
     #[test]
     fn derive_proxy_permissions_enforces_explicit_allowlist_and_fails_closed_on_unknowns() {
+        // Collection `/repos/{o}/{r}/issues` (GET & POST) stays strictly `issues`-only.
         let p_issues_read = derive_proxy_permissions("GET", "/repos/o/r/issues", None).unwrap();
         assert_eq!(p_issues_read.get("issues"), Some(&"read"));
         assert_eq!(p_issues_read.len(), 1);
@@ -1739,6 +1755,64 @@ mod tests {
         let p_issues_write = derive_proxy_permissions("POST", "/repos/o/r/issues", None).unwrap();
         assert_eq!(p_issues_write.get("issues"), Some(&"write"));
         assert_eq!(p_issues_write.len(), 1);
+
+        // Object-scoped `/repos/{o}/{r}/issues/{n}` and `/issues/{n}/*` dual-mint `issues` + `pull_requests`.
+        for (method, path, expected) in [
+            ("GET", "/repos/openabdev/openab-sentinel/issues/521", "read"),
+            (
+                "PATCH",
+                "/repos/openabdev/openab-sentinel/issues/521",
+                "write",
+            ),
+            (
+                "GET",
+                "/repos/openabdev/openab-sentinel/issues/521/comments",
+                "read",
+            ),
+            (
+                "POST",
+                "/repos/openabdev/openab-sentinel/issues/521/comments",
+                "write",
+            ),
+            (
+                "POST",
+                "/repos/openabdev/openab-sentinel/issues/521/labels",
+                "write",
+            ),
+            (
+                "POST",
+                "/repos/openabdev/openab-sentinel/issues/521/reactions",
+                "write",
+            ),
+            (
+                "GET",
+                "/repos/openabdev/openab-sentinel/issues/521/events",
+                "read",
+            ),
+            (
+                "POST",
+                "/repos/openabdev/openab-sentinel/issues/521/assignees",
+                "write",
+            ),
+        ] {
+            let p = derive_proxy_permissions(method, path, None).unwrap();
+            assert_eq!(p.get("issues"), Some(&expected), "{method} {path}");
+            assert_eq!(p.get("pull_requests"), Some(&expected), "{method} {path}");
+            assert_eq!(p.len(), 2, "{method} {path}");
+        }
+
+        // Repo-level `/labels` and `/milestones` remain least-privilege (`issues` only).
+        let p_repo_labels =
+            derive_proxy_permissions("POST", "/repos/openabdev/openab-sentinel/labels", None)
+                .unwrap();
+        assert_eq!(p_repo_labels.get("issues"), Some(&"write"));
+        assert_eq!(p_repo_labels.len(), 1);
+
+        let p_repo_milestones =
+            derive_proxy_permissions("POST", "/repos/openabdev/openab-sentinel/milestones", None)
+                .unwrap();
+        assert_eq!(p_repo_milestones.get("issues"), Some(&"write"));
+        assert_eq!(p_repo_milestones.len(), 1);
 
         let p_merge = derive_proxy_permissions("PUT", "/repos/o/r/pulls/42/merge", None).unwrap();
         assert_eq!(p_merge.get("pull_requests"), Some(&"write"));
