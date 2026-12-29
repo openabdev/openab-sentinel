@@ -9,7 +9,7 @@
 1. **`decision` wire enum:** strictly `"approve"` | `"deny"` (never `"reject"`).
 2. **`scan` schema:** `risk` (`"none"` | `"orange"` | `"red"`) sits at the **top level** of `GateEvent`; `scan` is `{ "hits": { "<category>": <count> }, "escalated": <bool> }`.
 3. **Canonical preimage & crypto format:** domain-separated UTF-8 with trailing `\n`, no `\n`/`\r` inside any field (see §3). Public key is uncompressed ANSI X9.63 P-256 (65 bytes, Base64, validated as an on-curve NIST P-256 point). Signature is **ECDSA-P256-SHA256 ASN.1 DER** (Base64).
-4. **Feed / WS auth v1:** `oab-tailnet-identity` `WhoIsMode::Enforce` **AND** the connecting peer's tailnet identity must match an active enrolled device profile. A short-lived session bearer token is **planned as a versioned extension** for the Passkey follow-up (non-blocking for v1). `POST /api/v1/pairing/complete` enforces a **16 KiB** body limit.
+4. **Feed / WS auth:** `oab-tailnet-identity` `WhoIsMode::Enforce` **AND** the connecting peer's tailnet identity must match an active enrolled device profile. The short-lived session bearer token extension (`session-bearer-v2`, see [§9](#9-extension-session-bearer-v2--passkey-owner-presence-layer-147)) is implemented and active for Passkey-enrolled devices. `POST /api/v1/pairing/complete` enforces a **16 KiB** body limit.
 5. **`sentinel-gate-core` placement:** workspace crate `crates/sentinel-gate-core` inside `openabdev/openab-sentinel` (zero external git deps), wired into the `ap-proxy` daemon with SQLite-backed single-writer sync (`sync.rs`) and Passkey assertion verification (`webauthn.rs`).
 
 ## 2. Endpoints
@@ -179,10 +179,14 @@ Rules:
 - Submitting a new decision for an already-resolved event returns `409 already_resolved`.
 - Expired event (`now > expiry`) returns `410 event_expired` and transitions the event to `"expired"`.
 
-### 2.10 `GET /` and `GET` / `PUT /api/v1/autopilot`
+### 2.10 `GET /` and `GET` / `POST /api/v1/autopilot`
 
 - `GET /`: Serves the minimal embedded placeholder SPA shell (Style B default).
-- `GET /api/v1/autopilot` and `PUT /api/v1/autopilot`: Reads and updates the runtime Autopilot configuration (subject to owner-plane authorization and policy bounds).
+- `GET /api/v1/autopilot`: Requires trusted tailnet peer and active enrolled-device/session feed access. Returns `AutopilotStatusResponse` (`mode`, `disk_mode`, `overridden`, `pending_window_secs`, `policy_generation`, `orange_locked`, `active_scope`).
+- `POST /api/v1/autopilot`: Requires trusted tailnet peer owning the active, non-revoked signing device and a `SignedAutopilotToggleRequest` (`rp_id`, `device_id`, `key_id`, `change_id`, `mode`, `signed_at`, `signature_der_b64`, `owner_presence_verified`).
+  - **Biometric / owner-presence requirement:** `owner_presence_verified` MUST be `true` (client verified biometric owner presence before signing); otherwise rejected with `owner_presence_required`.
+  - **Mode bounds:** Accepts `"off"` or `"green"`; `"orange"` is rejected under the MVP lock (`autopilot_tier_locked`).
+  - **Signature & replay protection:** Verifies the enrolled device's ECDSA-P256-SHA256 ASN.1 DER signature over the `sentinel-gate-autopilot-v1` canonical preimage (`rp_id`, `device_id`, `key_id`, `change_id`, `mode`, `signed_at`, trailing `\n`), checks `signed_at` skew, and enforces idempotent replay / conflict detection by `change_id`. Returns `200 OK` with the updated `AutopilotStatusResponse`.
 
 ## 3. Canonical Decision Preimage & Signature Format
 

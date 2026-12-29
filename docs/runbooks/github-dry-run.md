@@ -54,11 +54,11 @@ decision = "hold"
 graphql_mutations = ["mergePullRequest"]
 ```
 
-## Enrichment & Credential Scope (F4 Option A + `v0.2.0` 4-Step Fallback Chain)
+## Enrichment & Credential Scope (F4 Option A + 4-Step Fallback Chain on `main` / post-`v0.2.0`)
 
 - Caller `Authorization` headers are **never** used or forwarded for PR/issue/CI metadata enrichment.
-- In `v0.2.0` (`#476`, `#496`, `#498`), card title and PR/CI enrichment follows a **4-step fallback chain**:
-  1. **GitHub App short-lived installation token** (preferred in `v0.2.0`, minted per-repo with read-only metadata scope via `[github_app]`).
+- On `main` (post-`v0.2.0`, `#476`, `#496`, `#498`), card title and PR/CI enrichment follows a **4-step fallback chain**:
+  1. **GitHub App short-lived installation token** (preferred on `main`, minted per-repo with read-only metadata scope via `[github_app]`).
   2. **Proxy-owned `enrichment_token_file` PAT** configured on the `[[route]]` block (mode `0600` regular file owned by the proxy service user).
   3. **Keyless public GitHub API lookup** (for public repositories when authenticated enrichment is unavailable).
   4. **Graceful fallback** (emits card without remote title/CI enrichment; never blocks dry-run forwarding and never falls back to the caller's `Authorization` header).

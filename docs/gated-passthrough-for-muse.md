@@ -114,6 +114,7 @@ max_held_per_identity = 4               # 1..=max_held_total
 cooldown_secs = 60                      # 0..=3600, 0 disables
 
 [audit]
+sink = "file"
 mode = "fail_closed"                    # durable fsync audit before forwarding
 dir = "/var/lib/ap-proxy/audit"
 
