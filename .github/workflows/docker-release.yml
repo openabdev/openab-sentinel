@@ -3,14 +3,11 @@ name: docker-release
 on:
   release:
     types: [published]
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional semver git tag to build and publish (e.g. v0.2.0)"
-        required: false
+        description: "Required semver git tag to build and publish (e.g. v0.2.0)"
+        required: true
         type: string
 
 permissions:
@@ -18,7 +15,7 @@ permissions:
   packages: write
 
 concurrency:
-  group: docker-release-${{ inputs.tag || github.ref }}
+  group: docker-release-${{ inputs.tag || github.event.release.tag_name || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -30,71 +27,102 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Resolve target ref and release tags
+      - name: Resolve target tag and immutable commit SHA
         id: resolve
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
-          REF_NAME: ${{ github.ref_name }}
-          FULL_REF: ${{ github.ref }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          tag=""
-          checkout_ref="$FULL_REF"
 
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            if [[ -n "$INPUT_TAG" ]]; then
-              if [[ ! "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-                echo "::error::Invalid tag input '$INPUT_TAG'; expected semver tag like v0.2.0"
-                exit 1
-              fi
-              tag="$INPUT_TAG"
-              checkout_ref="$INPUT_TAG"
+            if [[ -z "${INPUT_TAG//[[:space:]]/}" ]]; then
+              echo "::error::workflow_dispatch requires a non-empty semver tag input (e.g. v0.2.0)"
+              exit 1
             fi
+            tag="$INPUT_TAG"
           elif [[ "$EVENT_NAME" == "release" ]]; then
             tag="$RELEASE_TAG"
-            checkout_ref="$RELEASE_TAG"
-          elif [[ "$EVENT_NAME" == "push" && "$FULL_REF" == refs/tags/* ]]; then
-            tag="$REF_NAME"
-            checkout_ref="$FULL_REF"
+          else
+            echo "::error::Unsupported trigger event: $EVENT_NAME"
+            exit 1
           fi
 
-          has_semver="false"
-          is_stable="false"
+          # Fail closed on any non-semver tag so we never publish an unversioned sha-* image.
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '$tag' is not a valid semver tag (expected vMAJOR.MINOR.PATCH[-prerelease])"
+            exit 1
+          fi
+
+          is_stable_tag="false"
+          if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            is_stable_tag="true"
+          fi
+
+          # Fail closed if a GitHub prerelease carries a stable-shaped semver tag.
+          if [[ "$EVENT_NAME" == "release" && "$RELEASE_PRERELEASE" == "true" && "$is_stable_tag" == "true" ]]; then
+            echo "::error::Refusing to publish stable semver tag '$tag' from a GitHub prerelease"
+            exit 1
+          fi
+
+          # `latest` ONLY moves on a non-prerelease GitHub Release with a stable semver tag
+          # (never on workflow_dispatch backfill, never on prerelease).
           is_latest="false"
-
-          if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            has_semver="true"
-            if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$RELEASE_PRERELEASE" != "true" ]]; then
-              is_stable="true"
-              is_latest="true"
-            fi
+          if [[ "$EVENT_NAME" == "release" && "$RELEASE_PRERELEASE" == "false" && "$is_stable_tag" == "true" ]]; then
+            is_latest="true"
           fi
+
+          publish_minor="false"
+          if [[ "$is_stable_tag" == "true" ]]; then
+            publish_minor="true"
+          fi
+
+          # Resolve the tag to its immutable 40-char commit SHA before checkout,
+          # dereferencing annotated tags (`^{}`) when present.
+          remote_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          peeled="$(git ls-remote "$remote_url" "refs/tags/${tag}^{}" | awk '{print $1}')"
+          direct="$(git ls-remote "$remote_url" "refs/tags/${tag}" | awk '{print $1}')"
+          target_sha="${peeled:-$direct}"
+
+          if [[ ! "$target_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve git tag '$tag' to an immutable 40-char commit SHA"
+            exit 1
+          fi
+
+          short_sha="${target_sha:0:7}"
 
           {
             echo "tag=$tag"
-            echo "checkout_ref=$checkout_ref"
-            echo "has_semver=$has_semver"
-            echo "is_stable=$is_stable"
+            echo "target_sha=$target_sha"
+            echo "short_sha=$short_sha"
+            echo "publish_minor=$publish_minor"
             echo "is_latest=$is_latest"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Checkout target ref
+      - name: Checkout target commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ steps.resolve.outputs.checkout_ref }}
+          ref: ${{ steps.resolve.outputs.target_sha }}
           persist-credentials: false
 
-      - name: Ensure Dockerfile is present for historical tag backfills
-        if: ${{ github.event_name == 'workflow_dispatch' && steps.resolve.outputs.tag != '' }}
+      - name: Verify target SHA and ensure Dockerfile for historical tag backfills
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_SHA: ${{ steps.resolve.outputs.target_sha }}
           WORKFLOW_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [[ ! -f Dockerfile ]]; then
-            echo "Dockerfile not present at target tag; fetching Dockerfile and .dockerignore from workflow ref ($WORKFLOW_SHA)"
+          actual_sha="$(git rev-parse HEAD)"
+          if [[ "$actual_sha" != "$TARGET_SHA" ]]; then
+            echo "::error::Checked-out HEAD ($actual_sha) does not match resolved target SHA ($TARGET_SHA)"
+            exit 1
+          fi
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && ! -f Dockerfile ]]; then
+            echo "Dockerfile not present at target commit $TARGET_SHA; fetching Dockerfile and .dockerignore from workflow ref ($WORKFLOW_SHA)"
             git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
             git checkout "$WORKFLOW_SHA" -- Dockerfile .dockerignore
           fi
@@ -115,10 +143,13 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=semver,pattern={{version}},value=${{ steps.resolve.outputs.tag }},enable=${{ steps.resolve.outputs.has_semver }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ steps.resolve.outputs.tag }},enable=${{ steps.resolve.outputs.is_stable }}
+            type=semver,pattern={{version}},value=${{ steps.resolve.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.resolve.outputs.tag }},enable=${{ steps.resolve.outputs.publish_minor }}
             type=raw,value=latest,enable=${{ steps.resolve.outputs.is_latest }}
-            type=sha,prefix=sha-
+            type=raw,value=sha-${{ steps.resolve.outputs.short_sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ steps.resolve.outputs.target_sha }}
+            org.opencontainers.image.version=${{ steps.resolve.outputs.tag }}
 
       - name: Build and push container image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
