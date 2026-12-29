@@ -80,8 +80,9 @@ pub use types::{
     RevokeDeviceResponse, RiskLevel, ScanSummary, SignedAutopilotToggleRequest,
     SignedDecisionRequest, TierOverrideActionBinding, TierOverrideAuditInput,
     TierOverrideDirection, TierOverrideEntry, TierOverrideLevel, TierOverridePasskeyAssertion,
-    TierOverridePushNotification, TierOverridesResponse, UpdateApnsRequest, UpdateFcmRequest,
-    UpdateLocaleRequest, UpdateTierOverrideRequest, WellKnownConfig, ALLOWED_DISPLAY_LOCALES,
-    CANONICAL_TIER_CATEGORIES, DEFAULT_DISPLAY_LOCALE, MISSING_REASON_EN, MISSING_REASON_ZH_HANT,
+    TierOverridePushNotification, TierOverridesResponse, UpdateApnsRequest,
+    UpdateAutopilotPreferencesRequest, UpdateFcmRequest, UpdateLocaleRequest,
+    UpdateTierOverrideRequest, WellKnownConfig, ALLOWED_DISPLAY_LOCALES, CANONICAL_TIER_CATEGORIES,
+    DEFAULT_DISPLAY_LOCALE, MISSING_REASON_EN, MISSING_REASON_ZH_HANT,
     TIER_OVERRIDES_SCHEMA_VERSION,
 };

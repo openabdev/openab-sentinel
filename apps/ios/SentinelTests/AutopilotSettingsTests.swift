@@ -150,4 +150,87 @@ final class AutopilotSettingsTests: XCTestCase {
         XCTAssertEqual(obj["signature_der_b64"] as? String, "AAAA")
         XCTAssertEqual(obj["owner_presence_verified"] as? Bool, true)
     }
+
+    func testDecodeAutopilotStatusDefaultsIgnoreGreenToFalseForLegacyServer() throws {
+        let data = Data(sampleJSON.utf8)
+        let status = try JSONDecoder().decode(AutopilotStatusResponse.self, from: data)
+        XCTAssertFalse(status.ignoreGreenNotifications)
+    }
+
+    func testDecodeAutopilotStatusWithIgnoreGreenTrue() throws {
+        let jsonWithIgnore = """
+        {
+          "mode": "green",
+          "disk_mode": "off",
+          "overridden": true,
+          "pending_window_secs": 15,
+          "policy_generation": 4,
+          "orange_locked": true,
+          "active_scope": [],
+          "ignore_green_notifications": true
+        }
+        """
+        let status = try JSONDecoder().decode(AutopilotStatusResponse.self, from: Data(jsonWithIgnore.utf8))
+        XCTAssertTrue(status.ignoreGreenNotifications)
+    }
+
+    func testUpdateAutopilotPreferencesSendsPutRequestAndDecodesResponse() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AutopilotMockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let client = GateDiscoveryAndDecisionClient(session: session)
+
+        var capturedBody: Data?
+        let responseJSON = """
+        {
+          "mode": "green",
+          "disk_mode": "off",
+          "overridden": true,
+          "pending_window_secs": 15,
+          "policy_generation": 4,
+          "orange_locked": true,
+          "active_scope": [],
+          "ignore_green_notifications": true
+        }
+        """
+
+        AutopilotMockURLProtocol.handler = { req in
+            if let body = req.httpBody {
+                capturedBody = body
+            } else if let stream = req.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var buf = [UInt8](repeating: 0, count: 1024)
+                var data = Data()
+                while stream.hasBytesAvailable {
+                    let count = stream.read(&buf, maxLength: buf.count)
+                    if count > 0 { data.append(buf, count: count) } else { break }
+                }
+                capturedBody = data
+            }
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (resp, Data(responseJSON.utf8))
+        }
+
+        let updated = try await client.updateAutopilotPreferences(
+            UpdateAutopilotPreferencesRequest(ignoreGreenNotifications: true),
+            endpointRaw: "https://sentinel.example.ts.net",
+            bearerToken: "sess_tok_put_513"
+        )
+        XCTAssertTrue(updated.ignoreGreenNotifications)
+        XCTAssertEqual(AutopilotMockURLProtocol.lastRequest?.httpMethod, "PUT")
+        XCTAssertEqual(AutopilotMockURLProtocol.lastRequest?.url?.path, "/api/v1/autopilot")
+        XCTAssertEqual(
+            AutopilotMockURLProtocol.lastRequest?.value(forHTTPHeaderField: "Authorization"),
+            "Bearer sess_tok_put_513"
+        )
+        let bodyData = try XCTUnwrap(capturedBody)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        XCTAssertEqual(obj["ignore_green_notifications"] as? Bool, true)
+    }
 }

@@ -9,6 +9,7 @@ import com.ttmuse.sentinel.model.SignedDecisionRequest
 import com.ttmuse.sentinel.model.PasskeyAuthOptionsResponse
 import com.ttmuse.sentinel.model.TierOverrideActionBinding
 import com.ttmuse.sentinel.model.TierOverridesResponse
+import com.ttmuse.sentinel.model.UpdateAutopilotPreferencesRequest
 import com.ttmuse.sentinel.model.UpdateTierOverrideRequest
 import com.ttmuse.sentinel.model.WellKnownConfig
 import org.json.JSONArray
@@ -148,6 +149,25 @@ class GateClient(
         val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
         val url = UrlNormalizer.buildUrl(baseUrl, "/api/v1/autopilot")
         val resp = transport.postJson(url, request.toJson().toString())
+        if (resp.code != 200) {
+            throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
+        }
+        return AutopilotStatusResponse.fromJson(JSONObject(resp.body))
+    }
+
+    fun updateAutopilotPreferences(
+        endpointRaw: String,
+        request: UpdateAutopilotPreferencesRequest,
+        bearerToken: String? = null
+    ): AutopilotStatusResponse {
+        val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
+        val url = UrlNormalizer.buildUrl(baseUrl, "/api/v1/autopilot")
+        val headers = if (!bearerToken.isNullOrBlank()) {
+            mapOf("Authorization" to "Bearer $bearerToken")
+        } else {
+            emptyMap()
+        }
+        val resp = transport.putJson(url, request.toJson().toString(), headers)
         if (resp.code != 200) {
             throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
         }

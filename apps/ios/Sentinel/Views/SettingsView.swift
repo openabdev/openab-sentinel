@@ -545,6 +545,29 @@ struct SettingsView: View {
                     }
                     .disabled(appState.isDemoMode || appState.autopilotIsUpdating || appState.autopilotIsLoading)
                     .accessibilityIdentifier("autopilotToggleButton")
+
+                    Toggle(
+                        L10n.t("settings_autopilot_ignore_green_title", appState.appLanguage),
+                        isOn: Binding(
+                            get: { status.ignoreGreenNotifications },
+                            set: { newValue in
+                                Task {
+                                    await appState.updateIgnoreGreenNotifications(newValue)
+                                }
+                            }
+                        )
+                    )
+                    .disabled(
+                        appState.isDemoMode
+                            || appState.autopilotIsUpdating
+                            || appState.autopilotIsLoading
+                            || status.mode == .off
+                    )
+                    .accessibilityIdentifier("autopilotIgnoreGreenToggle")
+
+                    Text(L10n.t("settings_autopilot_ignore_green_hint", appState.appLanguage))
+                        .font(.caption)
+                        .foregroundStyle(palette.textSecondary)
                 }
 
                 Button {

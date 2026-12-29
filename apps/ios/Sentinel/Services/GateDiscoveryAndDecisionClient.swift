@@ -81,6 +81,11 @@ protocol GateDiscoveryAndDecisionClientProtocol {
         _ request: SignedAutopilotToggleRequest,
         endpointRaw: String
     ) async throws -> AutopilotStatusResponse
+    func updateAutopilotPreferences(
+        _ request: UpdateAutopilotPreferencesRequest,
+        endpointRaw: String,
+        bearerToken: String?
+    ) async throws -> AutopilotStatusResponse
     func getTierOverrides(
         endpointRaw: String,
         bearerToken: String?
@@ -118,6 +123,14 @@ extension GateDiscoveryAndDecisionClientProtocol {
         endpointRaw: String
     ) async throws -> AutopilotStatusResponse {
         throw PairingError.invalidResponse("autopilot not implemented")
+    }
+
+    func updateAutopilotPreferences(
+        _ request: UpdateAutopilotPreferencesRequest,
+        endpointRaw: String,
+        bearerToken: String? = nil
+    ) async throws -> AutopilotStatusResponse {
+        throw PairingError.invalidResponse("autopilot preferences not implemented")
     }
 
     func getTierOverrides(
@@ -384,7 +397,7 @@ struct AutopilotGrantScope: Codable, Equatable, Identifiable {
     }
 }
 
-/// Response for `GET /api/v1/autopilot` and `POST /api/v1/autopilot` (`#296`).
+/// Response for `GET /api/v1/autopilot`, `POST /api/v1/autopilot`, and `PUT /api/v1/autopilot` (`#296`, `#513`).
 struct AutopilotStatusResponse: Codable, Equatable {
     let mode: AutopilotMode
     let diskMode: AutopilotMode
@@ -393,6 +406,39 @@ struct AutopilotStatusResponse: Codable, Equatable {
     let policyGeneration: UInt64
     let orangeLocked: Bool
     let activeScope: [AutopilotGrantScope]
+    let ignoreGreenNotifications: Bool
+
+    init(
+        mode: AutopilotMode,
+        diskMode: AutopilotMode,
+        overridden: Bool,
+        pendingWindowSecs: UInt64,
+        policyGeneration: UInt64,
+        orangeLocked: Bool,
+        activeScope: [AutopilotGrantScope],
+        ignoreGreenNotifications: Bool = false
+    ) {
+        self.mode = mode
+        self.diskMode = diskMode
+        self.overridden = overridden
+        self.pendingWindowSecs = pendingWindowSecs
+        self.policyGeneration = policyGeneration
+        self.orangeLocked = orangeLocked
+        self.activeScope = activeScope
+        self.ignoreGreenNotifications = ignoreGreenNotifications
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.mode = try container.decode(AutopilotMode.self, forKey: .mode)
+        self.diskMode = try container.decode(AutopilotMode.self, forKey: .diskMode)
+        self.overridden = try container.decode(Bool.self, forKey: .overridden)
+        self.pendingWindowSecs = try container.decode(UInt64.self, forKey: .pendingWindowSecs)
+        self.policyGeneration = try container.decode(UInt64.self, forKey: .policyGeneration)
+        self.orangeLocked = try container.decode(Bool.self, forKey: .orangeLocked)
+        self.activeScope = try container.decode([AutopilotGrantScope].self, forKey: .activeScope)
+        self.ignoreGreenNotifications = try container.decodeIfPresent(Bool.self, forKey: .ignoreGreenNotifications) ?? false
+    }
 
     enum CodingKeys: String, CodingKey {
         case mode
@@ -402,6 +448,16 @@ struct AutopilotStatusResponse: Codable, Equatable {
         case policyGeneration = "policy_generation"
         case orangeLocked = "orange_locked"
         case activeScope = "active_scope"
+        case ignoreGreenNotifications = "ignore_green_notifications"
+    }
+}
+
+/// Request body for `PUT /api/v1/autopilot` (per-identity Autopilot preferences, `#513`).
+struct UpdateAutopilotPreferencesRequest: Codable, Equatable {
+    let ignoreGreenNotifications: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case ignoreGreenNotifications = "ignore_green_notifications"
     }
 }
 
@@ -670,6 +726,24 @@ final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtoc
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.httpBody = try encoder.encode(payload)
+        return try await perform(req, expectedStatusCodes: 200...200)
+    }
+
+    func updateAutopilotPreferences(
+        _ payload: UpdateAutopilotPreferencesRequest,
+        endpointRaw: String,
+        bearerToken: String? = nil
+    ) async throws -> AutopilotStatusResponse {
+        let baseURL = try Self.validateBaseURL(endpointRaw)
+        let url = baseURL.appendingPathComponent("api/v1/autopilot")
+        var req = URLRequest(url: url)
+        req.httpMethod = "PUT"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let bearerToken, !bearerToken.isEmpty {
+            req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
         req.httpBody = try encoder.encode(payload)
         return try await perform(req, expectedStatusCodes: 200...200)
     }

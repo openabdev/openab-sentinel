@@ -394,6 +394,7 @@ fn build_autopilot_status(
         policy_generation: loaded.generation,
         orange_locked: true,
         active_scope,
+        ignore_green_notifications: false,
     }
 }
 
@@ -3089,6 +3090,124 @@ mod tests {
             assert!(!req.body.contains("SENSITIVE_APPROVAL_TITLE_DO_NOT_PUSH"));
             assert!(!req.body.contains("api.github.com"));
         }
+    }
+
+    #[tokio::test]
+    async fn apns_wiring_publish_silences_green_only_when_autopilot_and_ignore_green_enabled() {
+        use sentinel_gate_core::{
+            AutopilotControl, AutopilotMode, AutopilotStatusResponse, GateError,
+        };
+
+        struct StubAutopilot {
+            mode: Mutex<AutopilotMode>,
+        }
+
+        impl AutopilotControl for StubAutopilot {
+            fn status(&self) -> Result<AutopilotStatusResponse, GateError> {
+                let mode = *self.mode.lock().unwrap();
+                Ok(AutopilotStatusResponse {
+                    mode,
+                    disk_mode: AutopilotMode::Off,
+                    overridden: mode != AutopilotMode::Off,
+                    pending_window_secs: 15,
+                    policy_generation: 1,
+                    orange_locked: true,
+                    active_scope: vec![],
+                    ignore_green_notifications: false,
+                })
+            }
+
+            fn set_mode(
+                &self,
+                mode: AutopilotMode,
+                _actor: &str,
+                _device_id: &str,
+                _change_id: &str,
+                _signed_at: &str,
+                _owner_presence_verified: bool,
+            ) -> Result<AutopilotStatusResponse, GateError> {
+                *self.mode.lock().unwrap() = mode;
+                self.status()
+            }
+        }
+
+        let now = OffsetDateTime::now_utc();
+        let (endpoint, mock) = spawn_mock_apns(Duration::ZERO).await;
+        let store = GateStore::new(
+            GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, BOB]),
+        );
+        let ap_ctrl = Arc::new(StubAutopilot {
+            mode: Mutex::new(AutopilotMode::Green),
+        });
+        store.set_autopilot_control(ap_ctrl.clone());
+        enroll_alice_with_apns(&store, "sandbox", now);
+
+        let cfg = ApnsConfig::new(
+            "HSL56UCU43",
+            "6LPQNY95AQ",
+            "dev.openab.sentinel",
+            generate_test_p8(),
+            ApnsEnvironment::Sandbox,
+        )
+        .with_endpoint_override(endpoint)
+        .with_retry_policy(0, Duration::ZERO);
+
+        let state = ApnsDaemonState::with_config(store.clone(), Some(cfg), Duration::from_secs(5))
+            .unwrap()
+            .with_publish_identity(ALICE);
+
+        // Enable ignore_green_notifications for ALICE while Autopilot is Green.
+        store
+            .set_ignore_green_notifications(ALICE, true, now)
+            .unwrap();
+
+        // 1. Green + Autopilot Green + ignore_green=true => silenced (no APNs task spawned).
+        let mut ev_green = make_event("evt_513_green_silent", now);
+        ev_green.risk = RiskLevel::None;
+        let (pub_green, handle_green) = state.publish(ev_green, now).unwrap();
+        assert!(
+            handle_green.is_none(),
+            "Green event must not spawn APNs dispatch when autopilot=Green and ignore_green=true"
+        );
+        assert_eq!(pub_green.should_send_apns.get(DEVICE_ID), Some(&false));
+        assert_eq!(pub_green.should_send_fcm.get(DEVICE_ID), Some(&false));
+        assert_eq!(mock.captured.lock().unwrap().len(), 0);
+
+        // 2. Orange + Red MUST still push normally.
+        for (evt_id, risk) in [
+            ("evt_513_orange_push", RiskLevel::Orange),
+            ("evt_513_red_push", RiskLevel::Red),
+        ] {
+            let mut ev = make_event(evt_id, now);
+            ev.risk = risk;
+            let (_pub, handle) = state.publish(ev, now).unwrap();
+            let outcomes = handle
+                .expect("Orange/Red must still spawn APNs dispatch")
+                .await
+                .unwrap()
+                .expect("dispatch succeeds");
+            assert!(matches!(
+                outcomes[0].1,
+                ApnsSendOutcome::Sent { status: 200, .. }
+            ));
+        }
+        assert_eq!(mock.captured.lock().unwrap().len(), 2);
+
+        // 3. When Autopilot is Off, Green MUST push even with ignore_green=true.
+        *ap_ctrl.mode.lock().unwrap() = AutopilotMode::Off;
+        let mut ev_green_off = make_event("evt_513_green_ap_off", now);
+        ev_green_off.risk = RiskLevel::None;
+        let (_pub, handle_off) = state.publish(ev_green_off, now).unwrap();
+        let outcomes = handle_off
+            .expect("Green must push when Autopilot is Off")
+            .await
+            .unwrap()
+            .expect("dispatch succeeds");
+        assert!(matches!(
+            outcomes[0].1,
+            ApnsSendOutcome::Sent { status: 200, .. }
+        ));
+        assert_eq!(mock.captured.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]

@@ -522,6 +522,7 @@ data class AutopilotUiState(
     val errorClass: AutopilotErrorClass? = null
 ) {
     val isGreen: Boolean get() = status?.mode == AutopilotMode.GREEN
+    val ignoreGreenNotifications: Boolean get() = status?.ignoreGreenNotifications == true
 
     fun errorSummaryRes(): Int = when (errorClass) {
         AutopilotErrorClass.UNAUTHORIZED -> R.string.autopilot_status_unauthorized
@@ -710,6 +711,7 @@ object SettingsDialog {
         fun onResetDemo()
         fun onRefreshAutopilot() {}
         fun onToggleAutopilot(targetMode: AutopilotMode) {}
+        fun onSetIgnoreGreenNotifications(enabled: Boolean) {}
         fun onRefreshTierOverrides() {}
         fun onUpdateTierOverride(
             category: String,
@@ -1276,6 +1278,27 @@ object SettingsDialog {
             )
         )
         root.addView(autopilotActions)
+        var bindingIgnoreGreenSwitch = false
+        val ignoreGreenSwitch = Switch(context).apply {
+            text = lctx.getString(R.string.settings_autopilot_ignore_green_title)
+            textSize = 13f
+            setTextColor(currentPalette.textPrimary)
+            primaryTextViews.add(this)
+            setPadding(0, (6 * density).toInt(), 0, (2 * density).toInt())
+            setOnCheckedChangeListener { _, isChecked ->
+                if (!bindingIgnoreGreenSwitch) {
+                    listener.onSetIgnoreGreenNotifications(isChecked)
+                }
+            }
+        }
+        root.addView(ignoreGreenSwitch)
+        root.addView(TextView(context).apply {
+            text = lctx.getString(R.string.settings_autopilot_ignore_green_hint)
+            textSize = 11f
+            setTextColor(currentPalette.textSecondary)
+            secondaryTextViews.add(this)
+            setPadding(0, 0, 0, (4 * density).toInt())
+        })
         root.addView(TextView(context).apply {
             text = lctx.getString(R.string.settings_autopilot_note)
             textSize = 11f
@@ -1298,10 +1321,16 @@ object SettingsDialog {
                 !ap.isLoading &&
                 !ap.isUpdating
             val refreshEnabled = !store.demoModeEnabled && !ap.isLoading && !ap.isUpdating
+            val ignoreGreenEnabled = toggleEnabled && ap.isGreen
             autopilotToggleBtn.isEnabled = toggleEnabled
             autopilotToggleBtn.alpha = if (toggleEnabled) 1.0f else 0.45f
             autopilotRefreshBtn.isEnabled = refreshEnabled
             autopilotRefreshBtn.alpha = if (refreshEnabled) 1.0f else 0.45f
+            bindingIgnoreGreenSwitch = true
+            ignoreGreenSwitch.isChecked = ap.ignoreGreenNotifications
+            bindingIgnoreGreenSwitch = false
+            ignoreGreenSwitch.isEnabled = ignoreGreenEnabled
+            ignoreGreenSwitch.alpha = if (ignoreGreenEnabled) 1.0f else 0.45f
             if (!ap.errorMessage.isNullOrBlank()) {
                 autopilotErrorText.text = ap.errorMessage
                 autopilotErrorText.visibility = View.VISIBLE

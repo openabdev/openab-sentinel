@@ -786,6 +786,7 @@ const fn gate_route_policy(route: GateRoute) -> GateRoutePolicy {
         | GateRoute::SubmitDecision
         | GateRoute::GetAutopilotStatus
         | GateRoute::SetAutopilotMode
+        | GateRoute::UpdateAutopilotPreferences
         | GateRoute::GetTierOverrides
         | GateRoute::UpdateTierOverride => GateRoutePolicy::Allow,
     }

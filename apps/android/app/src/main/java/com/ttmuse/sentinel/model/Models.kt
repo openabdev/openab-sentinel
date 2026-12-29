@@ -635,7 +635,8 @@ data class AutopilotStatusResponse(
     val pendingWindowSecs: Long,
     val policyGeneration: Long,
     val orangeLocked: Boolean,
-    val activeScope: List<AutopilotGrantScope>
+    val activeScope: List<AutopilotGrantScope>,
+    val ignoreGreenNotifications: Boolean = false
 ) {
     companion object {
         fun fromJson(obj: JSONObject): AutopilotStatusResponse {
@@ -662,9 +663,18 @@ data class AutopilotStatusResponse(
                 pendingWindowSecs = obj.optLong("pending_window_secs", 15L),
                 policyGeneration = obj.optLong("policy_generation", 0L),
                 orangeLocked = obj.optBoolean("orange_locked", true),
-                activeScope = scope
+                activeScope = scope,
+                ignoreGreenNotifications = obj.optBoolean("ignore_green_notifications", false)
             )
         }
+    }
+}
+
+data class UpdateAutopilotPreferencesRequest(
+    val ignoreGreenNotifications: Boolean
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("ignore_green_notifications", ignoreGreenNotifications)
     }
 }
 

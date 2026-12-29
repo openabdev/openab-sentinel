@@ -78,6 +78,7 @@ import com.ttmuse.sentinel.model.RiskLevel
 import com.ttmuse.sentinel.model.SemanticColors
 import com.ttmuse.sentinel.model.SignedAutopilotToggleRequest
 import com.ttmuse.sentinel.model.TierOverrideLevel
+import com.ttmuse.sentinel.model.UpdateAutopilotPreferencesRequest
 import com.ttmuse.sentinel.model.UpdateTierOverrideRequest
 import com.ttmuse.sentinel.model.SignedDecisionRequest
 import com.ttmuse.sentinel.model.ThemeID
@@ -2026,6 +2027,42 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 }
             } finally {
                 autopilotToggleInFlight = false
+            }
+        }
+    }
+
+    override fun onSetIgnoreGreenNotifications(enabled: Boolean) {
+        if (store.demoModeEnabled) return
+        val profile = store.getActiveProfile()
+        if (profile == null || !profile.isPaired) {
+            settingsDialogHandle?.updateAutopilotState(
+                AutopilotUiState(errorMessage = "Pair an endpoint first to update Green notification preferences.")
+            )
+            return
+        }
+        val prev = settingsDialogHandle?.autopilotState ?: AutopilotUiState()
+        settingsDialogHandle?.updateAutopilotState(prev.copy(isUpdating = true, errorMessage = null))
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    sessionRouter.activeGateClient().updateAutopilotPreferences(
+                        endpointRaw = profile.endpoint,
+                        request = UpdateAutopilotPreferencesRequest(ignoreGreenNotifications = enabled)
+                    )
+                }
+            }
+            result.onSuccess { updated ->
+                settingsDialogHandle?.updateAutopilotState(
+                    AutopilotUiState(status = updated, isLoading = false, isUpdating = false)
+                )
+            }.onFailure { err ->
+                settingsDialogHandle?.updateAutopilotState(
+                    prev.copy(
+                        isLoading = false,
+                        isUpdating = false,
+                        errorMessage = "Failed to update Green notification setting: ${err.message}"
+                    )
+                )
             }
         }
     }

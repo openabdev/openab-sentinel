@@ -243,6 +243,8 @@
 /* Autopilot */
 "settings_section_autopilot" = "7. 自動允許模式（#296）";
 "settings_autopilot_note" = "此切換僅在記憶體中生效，伺服器重啟後會恢復為 policy.toml 的設定值。橘燈於 MVP 階段鎖定關閉；紅燈永遠型別鎖定。每次切換都會經過生物辨識並寫入伺服器稽核紀錄。";
+"settings_autopilot_ignore_green_title" = "忽略所有綠卡通知";
+"settings_autopilot_ignore_green_hint" = "僅於 Autopilot 開啟時生效；綠卡請求不再發送推播橫幅，但仍會自動放行並記錄於歷史。橘卡與紅卡一律正常推播。";
 
 /* Wake-up Notifications (generic lock-screen text only, #224) */
 "notif_wakeup_title" = "Sentinel";

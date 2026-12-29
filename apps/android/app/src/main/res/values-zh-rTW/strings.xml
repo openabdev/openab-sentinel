@@ -65,6 +65,8 @@
     <string name="settings_autopilot_updating">更新中…</string>
     <string name="settings_autopilot_refresh">重新整理</string>
     <string name="settings_autopilot_note">僅於記憶體生效 — 伺服器重啟後會恢復為 policy.toml 的設定值。橘燈於 MVP 階段鎖定關閉；紅燈永遠為型別鎖定。切換時需要生物辨識確認。</string>
+    <string name="settings_autopilot_ignore_green_title">忽略所有綠卡通知</string>
+    <string name="settings_autopilot_ignore_green_hint">僅於 Autopilot 開啟時生效；綠卡請求不再發送推播橫幅，但仍會自動放行並記錄於歷史。橘卡與紅卡一律正常推播。</string>
     <string name="settings_keystore_empty">尚未註冊硬體裝置金鑰。</string>
     <string name="settings_keystore_info">金鑰 ID：%1$s\n來源：%2$s\n硬體保護：%3$s\n安全等級：%4$s</string>
 

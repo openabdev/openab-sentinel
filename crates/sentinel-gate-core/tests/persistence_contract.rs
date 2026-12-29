@@ -1855,3 +1855,60 @@ async fn passkey_ws_requires_fresh_session_after_restart_when_global_flag_false(
     assert_passkey_ws_requires_fresh_session_after_restart("passkey-ws-restart-req-false", false)
         .await;
 }
+
+#[test]
+fn ignore_green_notifications_persists_across_restart_and_loads_legacy_store() {
+    const BOB: &str = "bob@example.com";
+    let dir = TempDir::new("ignore-green-persist");
+    let path = dir.path.join("devices.json");
+    let now = OffsetDateTime::now_utc();
+
+    // 1. Legacy v1 persisted file without `identity_preferences` loads cleanly (default false).
+    let legacy = serde_json::json!({
+        "schema_version": 1,
+        "devices": {},
+        "passkey_credentials": {}
+    });
+    fs::write(&path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let store = GateStore::open(
+        GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, BOB]),
+        &path,
+    )
+    .expect("legacy v1 store without identity_preferences loads");
+    assert!(!store.ignore_green_notifications(ALICE));
+    assert!(!store.ignore_green_notifications(BOB));
+
+    // 2. Enable for ALICE, persist, and reload in a fresh GateStore instance.
+    assert!(store
+        .set_ignore_green_notifications(ALICE, true, now)
+        .expect("set ignore_green true"));
+    drop(store);
+
+    let reopened = GateStore::open(
+        GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, BOB]),
+        &path,
+    )
+    .expect("reopen store after enabling ignore_green");
+    assert!(reopened.ignore_green_notifications(ALICE));
+    assert!(!reopened.ignore_green_notifications(BOB));
+
+    // 3. Disable for ALICE, persist, and reload -> returns to false.
+    assert!(!reopened
+        .set_ignore_green_notifications(ALICE, false, now)
+        .expect("set ignore_green false"));
+    drop(reopened);
+
+    let reopened2 = GateStore::open(
+        GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, BOB]),
+        &path,
+    )
+    .expect("reopen store after disabling ignore_green");
+    assert!(!reopened2.ignore_green_notifications(ALICE));
+    assert!(!reopened2.ignore_green_notifications(BOB));
+}

@@ -1123,3 +1123,130 @@ async fn fcm_wakeup_with_none_tier_omits_final_tier_on_wire() {
         Some(exp.as_str())
     );
 }
+
+#[tokio::test]
+async fn fcm_ignore_green_notifications_full_matrix_silences_only_on_on_green() {
+    use sentinel_gate_core::{AutopilotControl, AutopilotMode, AutopilotStatusResponse, GateError};
+
+    struct MatrixAutopilot {
+        mode: Mutex<AutopilotMode>,
+    }
+
+    impl AutopilotControl for MatrixAutopilot {
+        fn status(&self) -> Result<AutopilotStatusResponse, GateError> {
+            let mode = *self.mode.lock().unwrap();
+            Ok(AutopilotStatusResponse {
+                mode,
+                disk_mode: AutopilotMode::Off,
+                overridden: mode != AutopilotMode::Off,
+                pending_window_secs: 15,
+                policy_generation: 1,
+                orange_locked: true,
+                active_scope: vec![],
+                ignore_green_notifications: false,
+            })
+        }
+
+        fn set_mode(
+            &self,
+            mode: AutopilotMode,
+            _actor: &str,
+            _device_id: &str,
+            _change_id: &str,
+            _signed_at: &str,
+            _owner_presence_verified: bool,
+        ) -> Result<AutopilotStatusResponse, GateError> {
+            *self.mode.lock().unwrap() = mode;
+            self.status()
+        }
+    }
+
+    let (priv_pem, _) = generate_test_rsa_keypair();
+    let (base_url, state) = start_mock_fcm(vec![]).await;
+
+    let store =
+        GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, BOB]));
+    let ap_ctrl = Arc::new(MatrixAutopilot {
+        mode: Mutex::new(AutopilotMode::Off),
+    });
+    store.set_autopilot_control(ap_ctrl.clone());
+    let key = TestDeviceKey::generate();
+    let now = OffsetDateTime::now_utc();
+    enroll_device(&store, ALICE, DEVICE_ID, &key, Some(FCM_TOKEN_A), now);
+
+    let cfg = FcmConfig::new(TEST_PROJECT_ID, TEST_SA_EMAIL, priv_pem)
+        .with_token_uri(format!("{base_url}/token"))
+        .with_endpoint_override(&base_url)
+        .with_retry_policy(1, Duration::from_millis(1));
+    let dispatcher = FcmDispatcher::new(store.clone(), Some(cfg)).unwrap();
+
+    let mut expected_total_sent = 0usize;
+
+    for autopilot_mode in [AutopilotMode::Off, AutopilotMode::Green] {
+        *ap_ctrl.mode.lock().unwrap() = autopilot_mode;
+        for ignore_green in [false, true] {
+            store
+                .set_ignore_green_notifications(ALICE, ignore_green, now)
+                .unwrap();
+            for (tier_name, risk) in [
+                ("green", RiskLevel::None),
+                ("orange", RiskLevel::Orange),
+                ("red", RiskLevel::Red),
+            ] {
+                let evt_id = format!(
+                    "evt_fcm_mat_{}_{}_{}",
+                    autopilot_mode.as_str(),
+                    ignore_green,
+                    tier_name
+                );
+                let mut input = make_event(&evt_id, now);
+                input.risk = risk;
+
+                let should_silence = autopilot_mode == AutopilotMode::Green
+                    && ignore_green
+                    && risk == RiskLevel::None;
+
+                let (published, outcomes) = dispatcher
+                    .publish_and_notify(input, now)
+                    .await
+                    .expect("publish_and_notify");
+
+                assert_eq!(
+                    published.should_send_fcm.get(DEVICE_ID),
+                    Some(&!should_silence),
+                    "fcm eligibility mismatch for mode={autopilot_mode:?} ignore_green={ignore_green} tier={tier_name}"
+                );
+                if should_silence {
+                    assert!(
+                        outcomes.is_empty(),
+                        "silenced Green event must send zero FCM notifications"
+                    );
+                } else {
+                    expected_total_sent += 1;
+                    assert_eq!(outcomes.len(), 1);
+                }
+                assert_eq!(
+                    state.fcm_requests.lock().unwrap().len(),
+                    expected_total_sent
+                );
+
+                // Even when silenced, the event is created, visible in history, and auto-approvable.
+                let listed = store.list_events(None, None, now);
+                assert!(
+                    listed.iter().any(|e| e.id == evt_id),
+                    "event {evt_id} must remain in store even when push is silenced"
+                );
+                if should_silence {
+                    assert!(
+                        store.resolve_autopilot_event(&evt_id, "已由 autopilot 放行"),
+                        "silenced Green event must still auto-approve normally"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(
+        expected_total_sent, 11,
+        "11 of 12 matrix cells must push; only (Green, true, Green) is silenced"
+    );
+}
