@@ -2018,6 +2018,7 @@ mod tests {
             async_hold_secs: 30,
             dry_run: false,
             enrichment_token_file: None,
+            upstream_auth: ap_core::config::UpstreamAuth::Passthrough,
         };
         let path = "/repos/openabdev/openab-sentinel/actions/runs/52410794545/rerun-failed-jobs";
         let mut card = classify_card_base("POST", path, None);
@@ -2068,6 +2069,7 @@ mod tests {
             async_hold_secs: 30,
             dry_run: false,
             enrichment_token_file: None,
+            upstream_auth: ap_core::config::UpstreamAuth::Passthrough,
         };
         let path = "/repos/openabdev/openab-sentinel/actions/runs/52410794545/future-op";
         let card = classify_card_base("POST", path, None);

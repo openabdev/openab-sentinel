@@ -9,10 +9,8 @@
 use std::fmt::Write as _;
 
 use ap_core::audit::{
-use ap_core::audit::{
     path_only, AuditRec, AutopilotDecisionRec, HoldRec, TierOverrideChangeRec, VendGitOutcomeRec,
     VendGitRec,
-};
 };
 use ap_core::canon::redact_path;
 use serde::Serialize;

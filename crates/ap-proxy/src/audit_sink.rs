@@ -10,7 +10,6 @@ use std::sync::Mutex;
 
 use ap_core::audit::{
     AuditRec, AutopilotDecisionRec, AutopilotModeChangeRec, HoldRec, TierDecisionRec,
-    AuditRec, AutopilotDecisionRec, AutopilotModeChangeRec, HoldRec, TierDecisionRec,
     TierOverrideChangeRec, VendGitOutcomeRec, VendGitRec, WouldHoldRec,
 };
 
