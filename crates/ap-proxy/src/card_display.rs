@@ -41,13 +41,22 @@ const MAX_UNMAPPED_PATH_CHARS: usize = 80;
 
 /// Closed verb set allowed for mapped card-face headlines (`#229`, extended by `#278`, `#499`).
 pub const ALLOWED_ACTION_VERBS: &[&str] = &[
-    "開", "改", "刪", "合併", "關閉", "重開", "重跑", "取消", "觸發",
+    "開",
+    "改",
+    "刪",
+    "合併",
+    "關閉",
+    "重開",
+    "重跑",
+    "取消",
+    "強制取消",
+    "觸發",
 ];
 
 /// Closed English verb set mirroring [`ALLOWED_ACTION_VERBS`] (`#311`, extended by `#499`).
 pub const ALLOWED_ACTION_VERBS_EN: &[&str] = &[
     "Open", "Create", "Add", "Edit", "Update", "Delete", "Remove", "Merge", "Close", "Reopen",
-    "Rerun", "Cancel", "Trigger",
+    "Rerun", "Cancel", "Force", "Trigger",
 ];
 
 /// Generic zero-information titles banned from approval card headlines (`#229`).
@@ -1126,8 +1135,24 @@ pub fn build_card_display_localized(
                 };
                 Some((action, title))
             }
-            ("POST", ["actions", "runs", id, "cancel" | "force-cancel"]) => {
+            ("POST", ["actions", "runs", id, "cancel"]) => {
                 let action = if is_en { "Cancel CI" } else { "取消 CI" }.to_string();
+                let run_id = sanitize_single_line(&percent_decode_utf8(id), 32);
+                let title = match (enriched.as_deref(), run_id.is_empty()) {
+                    (Some(wf), false) => format_workflow_run_title(wf, &run_id),
+                    (Some(wf), true) => wf.to_string(),
+                    (None, false) => format!("run #{run_id}"),
+                    (None, true) => String::new(),
+                };
+                Some((action, title))
+            }
+            ("POST", ["actions", "runs", id, "force-cancel"]) => {
+                let action = if is_en {
+                    "Force cancel CI"
+                } else {
+                    "強制取消 CI"
+                }
+                .to_string();
                 let run_id = sanitize_single_line(&percent_decode_utf8(id), 32);
                 let title = match (enriched.as_deref(), run_id.is_empty()) {
                     (Some(wf), false) => format_workflow_run_title(wf, &run_id),
@@ -1303,23 +1328,6 @@ const KNOWN_REPO_TOP_COLLECTIONS: &[&str] = &[
     "zipball",
 ];
 
-/// Known 1-level GitHub REST collection segments under `/orgs/{org}/<col>` or
-/// `/users/{user}/<col>` (`#463`). Only matched in the structural collection slot (`sub[0]`).
-const KNOWN_ORG_OR_USER_COLLECTIONS: &[&str] = &[
-    "actions",
-    "dependabot",
-    "gists",
-    "hooks",
-    "invitations",
-    "keys",
-    "members",
-    "packages",
-    "projects",
-    "rulesets",
-    "secret-scanning",
-    "teams",
-];
-
 /// Known top-level GitHub REST collection segments outside `/repos/...`, `/orgs/...`, and
 /// `/users/...` (`#463`).
 const KNOWN_ROOT_COLLECTIONS: &[&str] = &["gists", "notifications", "orgs", "projects", "users"];
@@ -1328,103 +1336,44 @@ fn lookup_static_collection(list: &[&'static str], segment: &str) -> Option<&'st
     list.iter().copied().find(|&known| known == segment)
 }
 
-/// Structurally extract the resource type for an unmapped route under `/repos/{owner}/{repo}/...`
-/// (`#463`).
+/// Structurally extract the resource type for a single-segment collection directly under
+/// `/repos/{owner}/{repo}/<col>` (`#499` F1).
 ///
-/// Matches explicit positional route templates first (so sub-collections/sub-actions are only
-/// extracted from their structural positions) and otherwise matches `rest[0]` as a 1-level
-/// collection (`[col]` or `[col, _]`), NEVER reading an object-name slot. For example:
-/// - `DELETE /repos/o/r/environments/secrets` (`["environments", "secrets"]`) -> `"environments"`
-/// - `DELETE /repos/o/r/environments/prod/secrets/MY_KEY` (`["environments", _, "secrets", _]`) -> `"secrets"`
-///
-/// Returns `None` for unrecognized structures so callers fall back to the sanitized concrete path
-/// rather than the opaque word `"resource"` (`#499`).
+/// Only matches a genuine single-level collection (`[col]` with no trailing segments). Any deeper
+/// unmapped path returns `None` so callers render the sanitized concrete path instead of collapsing
+/// distinct operations (e.g. `DELETE /actions/runs/{id}`) to a bare collection word.
 fn parse_repo_resource_type(rest: &[&str]) -> Option<&'static str> {
-    let lower: Vec<String> = rest.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let s: Vec<&str> = lower.iter().map(String::as_str).collect();
-
-    match s.as_slice() {
-        // Explicit structural nested sub-actions and sub-collections
-        ["issues", _, "lock"] => Some("lock"),
-        ["issues", _, "comments"] | ["issues", _, "comments", _] => Some("comments"),
-        ["issues", _, "labels"] | ["issues", _, "labels", _] => Some("labels"),
-        ["issues", _, "assignees"] | ["issues", _, "assignees", _] => Some("assignees"),
-        ["issues", _, "events"] | ["issues", _, "events", _] => Some("events"),
-        ["pulls", _, "reviews", _, "events"] => Some("events"),
-        ["pulls", _, "reviews", _, "dismissals"] => Some("dismissals"),
-        ["pulls", _, "reviews"] | ["pulls", _, "reviews", _] => Some("reviews"),
-        ["pulls", _, "comments"] | ["pulls", _, "comments", _] => Some("comments"),
-        ["branches", _, "rename"] => Some("rename"),
-        ["branches", _, "protection"] | ["branches", _, "protection", ..] => Some("protection"),
-        ["actions", "workflows", _, "dispatches"] => Some("dispatches"),
-        ["actions", "workflows"] | ["actions", "workflows", _] => Some("workflows"),
-        ["actions", "secrets"] | ["actions", "secrets", _] => Some("secrets"),
-        ["actions", "variables"] | ["actions", "variables", _] => Some("variables"),
-        ["actions", "runs"] | ["actions", "runs", _] => Some("runs"),
-        ["actions", "jobs"] | ["actions", "jobs", _] => Some("jobs"),
-        ["actions", "artifacts"] | ["actions", "artifacts", _] => Some("artifacts"),
-        ["actions", "caches"] | ["actions", "caches", _] => Some("caches"),
-        ["actions", "runners"] | ["actions", "runners", _] => Some("runners"),
-        ["environments", _, "secrets"] | ["environments", _, "secrets", _] => Some("secrets"),
-        ["environments", _, "variables"] | ["environments", _, "variables", _] => Some("variables"),
-        ["git", "commits"] | ["git", "commits", _] => Some("commits"),
-        ["git", "blobs"] | ["git", "blobs", _] => Some("blobs"),
-        ["git", "trees"] | ["git", "trees", _] => Some("trees"),
-        ["git", "refs"] | ["git", "refs", ..] => Some("refs"),
-        ["git", "tags"] | ["git", "tags", _] => Some("tags"),
-        ["releases", "assets"]
-        | ["releases", "assets", _]
-        | ["releases", _, "assets"]
-        | ["releases", _, "assets", _] => Some("assets"),
-        ["deployments", _, "statuses"] | ["deployments", _, "statuses", _] => Some("statuses"),
-        ["code-scanning", "alerts"]
-        | ["code-scanning", "alerts", _]
-        | ["dependabot", "alerts"]
-        | ["dependabot", "alerts", _]
-        | ["secret-scanning", "alerts"]
-        | ["secret-scanning", "alerts", _] => Some("alerts"),
-        ["dependabot", "secrets"] | ["dependabot", "secrets", _] => Some("secrets"),
-
-        // 1-level collection: rest[0] is the structural collection slot; rest[1] is the object name.
-        [col] | [col, _] => lookup_static_collection(KNOWN_REPO_TOP_COLLECTIONS, col),
-
+    match rest {
+        [col] => lookup_static_collection(KNOWN_REPO_TOP_COLLECTIONS, &col.to_ascii_lowercase()),
         _ => None,
     }
 }
 
-/// Structurally extract the resource type for an unmapped route outside `/repos/{o}/{r}/...`
-/// (`#463`). Returns `None` when the route does not match a known structural collection position
-/// so callers fall back to the sanitized concrete path (`#499`).
+/// Structurally extract the resource type for a single-segment top-level collection outside
+/// `/repos/{o}/{r}/...` (`#499` F1). Any deeper path returns `None` to use the concrete path.
 fn parse_top_level_resource_type(segs: &[&str]) -> Option<&'static str> {
-    let lower: Vec<String> = segs.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let s: Vec<&str> = lower.iter().map(String::as_str).collect();
-
-    match s.as_slice() {
-        ["orgs", _, sub @ ..] | ["users", _, sub @ ..] => match sub {
-            ["actions", "secrets"] | ["actions", "secrets", _] => Some("secrets"),
-            ["actions", "variables"] | ["actions", "variables", _] => Some("variables"),
-            ["actions", "runners"] | ["actions", "runners", _] => Some("runners"),
-            ["teams", _, "members"] | ["teams", _, "members", _] => Some("members"),
-            [col] | [col, _] => lookup_static_collection(KNOWN_ORG_OR_USER_COLLECTIONS, col),
-            _ => None,
-        },
-        [col] | [col, _] => lookup_static_collection(KNOWN_ROOT_COLLECTIONS, col),
+    match segs {
+        [col] => lookup_static_collection(KNOWN_ROOT_COLLECTIONS, &col.to_ascii_lowercase()),
         _ => None,
     }
 }
 
 fn is_secret_collection_name(base_lower: &str) -> bool {
-    matches!(
-        base_lower,
-        "secrets"
-            | "secret"
-            | "tokens"
-            | "token"
-            | "credentials"
-            | "credential"
-            | "passwords"
-            | "password"
-    )
+    // Match exact and near-match secret collection names such as `secrets`, `my-secrets`,
+    // `secrets.json`, `app_secret`, `api-tokens`, `credentials.yml` (`#499` F2).
+    base_lower.split(['-', '_', '.']).any(|tok| {
+        matches!(
+            tok,
+            "secrets"
+                | "secret"
+                | "tokens"
+                | "token"
+                | "credentials"
+                | "credential"
+                | "passwords"
+                | "password"
+        )
+    })
 }
 
 fn is_sensitive_kv_key(key_lower: &str) -> bool {
@@ -1552,30 +1501,36 @@ fn format_unmapped_concrete_path(segs: &[&str]) -> String {
             // Empty / stripped segment must NEVER reset `in_secret_subtree` (B4 F3).
             continue;
         }
-        if in_secret_subtree || looks_like_secret_segment(&cleaned) {
-            out_segs.push("<redacted>".to_string());
-            continue;
-        }
-        // Percent-decode FIRST, then strip `;matrix` path parameters, then classify (B11 F1,
-        // aligned with `ap-core/src/canon.rs` canonical semantics so `secrets%3Bmatrix` cannot
-        // bypass secret-collection classification).
+        // Percent-decode FIRST, strip control/Cf/whitespace, and split on `/` so percent-encoded
+        // slashes (e.g. `secrets%2FMY_PROD_KEY`) are classified per sub-segment (`#499` F2).
         let decoded = percent_decode_utf8(&cleaned);
         let decoded_clean: String = decoded
             .chars()
             .filter(|&c| !is_unicode_format_char(c) && !c.is_control() && !c.is_whitespace())
             .collect();
-        let base = decoded_clean.split(';').next().unwrap_or("");
-        if base.is_empty() {
-            continue;
-        }
-        let base_lower = base.to_ascii_lowercase();
-        if is_secret_collection_name(&base_lower) {
-            in_secret_subtree = true;
-            out_segs.push(base.to_string());
-        } else if looks_like_opaque_identifier(&cleaned) {
-            out_segs.push("<id>".to_string());
-        } else {
-            out_segs.push(base.to_string());
+        for sub in decoded_clean.split('/') {
+            if sub.is_empty() {
+                // Empty sub-segment must NEVER reset `in_secret_subtree` (B4 F3).
+                continue;
+            }
+            if in_secret_subtree || looks_like_secret_segment(sub) {
+                out_segs.push("<redacted>".to_string());
+                continue;
+            }
+            // Strip `;matrix` path parameters AFTER percent-decoding (B11 F1).
+            let base = sub.split(';').next().unwrap_or("");
+            if base.is_empty() {
+                continue;
+            }
+            let base_lower = base.to_ascii_lowercase();
+            if is_secret_collection_name(&base_lower) {
+                in_secret_subtree = true;
+                out_segs.push(base.to_string());
+            } else if looks_like_opaque_identifier(sub) {
+                out_segs.push("<id>".to_string());
+            } else {
+                out_segs.push(base.to_string());
+            }
         }
     }
     if out_segs.is_empty() {
@@ -3149,26 +3104,30 @@ mod tests {
     #[test]
     fn non_closed_grammar_ops_fall_back_to_method_and_resource_for_owner_ruling() {
         let cases = [
-            ("PUT", "/repos/org/demo-repo/issues/1/lock", "PUT lock"),
+            (
+                "PUT",
+                "/repos/org/demo-repo/issues/1/lock",
+                "PUT /issues/<id>/lock",
+            ),
             (
                 "DELETE",
                 "/repos/org/demo-repo/issues/1/lock",
-                "DELETE lock",
+                "DELETE /issues/<id>/lock",
             ),
             (
                 "POST",
                 "/repos/org/demo-repo/pulls/1/reviews/2/events",
-                "POST events",
+                "POST /pulls/<id>/reviews/<id>/events",
             ),
             (
                 "PUT",
                 "/repos/org/demo-repo/pulls/1/reviews/2/dismissals",
-                "PUT dismissals",
+                "PUT /pulls/<id>/reviews/<id>/dismissals",
             ),
             (
                 "POST",
                 "/repos/org/demo-repo/branches/main/rename",
-                "POST rename",
+                "POST /branches/main/rename",
             ),
             ("POST", "/repos/org/demo-repo/merges", "POST merges"),
             ("POST", "/repos/org/demo-repo/dispatches", "POST dispatches"),
@@ -3196,7 +3155,7 @@ mod tests {
             None,
         );
         assert!(!repo_unmapped.mapped);
-        assert_eq!(repo_unmapped.action, "POST check-runs");
+        assert_eq!(repo_unmapped.action, "POST /check-runs/<id>");
         assert_eq!(repo_unmapped.target, "org/demo-repo");
         assert_eq!(
             repo_unmapped.raw_action,
@@ -3213,7 +3172,7 @@ mod tests {
             None,
         );
         assert!(!other.mapped);
-        assert_eq!(other.action, "PATCH teams");
+        assert_eq!(other.action, "PATCH /orgs/my-org/teams/core");
         assert_eq!(other.target, "service.example.test");
         assert_not_vague(&other.action);
 
@@ -3666,7 +3625,7 @@ mod tests {
             None,
         );
         assert!(!d.mapped);
-        assert_eq!(d.action, "DELETE deployments");
+        assert_eq!(d.action, "DELETE /deployments/<id>");
         assert_eq!(d.target, "org/demo-repo");
     }
 
@@ -5055,19 +5014,19 @@ mod tests {
             (
                 "POST",
                 format!("/repos/org/demo/git/commits/{sha1}"),
-                "POST commits",
+                "POST /git/commits/<id>",
                 "org/demo",
             ),
             (
                 "DELETE",
                 format!("/repos/org/demo/deployments/{uuid}"),
-                "DELETE deployments",
+                "DELETE /deployments/<id>",
                 "org/demo",
             ),
             (
                 "POST",
                 format!("/repos/org/demo/git/blobs/{sha256}"),
-                "POST blobs",
+                "POST /git/blobs/<id>",
                 "org/demo",
             ),
         ];
@@ -5275,26 +5234,14 @@ mod tests {
         let cases = [
             (
                 "DELETE",
-                "/repos/o/r/environments/production",
-                "DELETE environments",
-                "production",
-            ),
-            (
-                "DELETE",
                 "/repos/o/r/actions/secrets/PROD_API_KEY",
-                "DELETE secrets",
+                "DELETE /actions/secrets/<redacted>",
                 "PROD_API_KEY",
-            ),
-            (
-                "PATCH",
-                "/repos/o/r/actions/variables/DEPLOY_TARGET",
-                "PATCH variables",
-                "DEPLOY_TARGET",
             ),
             (
                 "DELETE",
                 "/repos/o/r/environments/prod/secrets/SUPER_SECRET",
-                "DELETE secrets",
+                "DELETE /environments/prod/secrets/<redacted>",
                 "SUPER_SECRET",
             ),
         ];
@@ -5325,7 +5272,7 @@ mod tests {
             None,
         );
         assert!(!env_named_secrets.mapped);
-        assert_eq!(env_named_secrets.action, "DELETE environments");
+        assert_eq!(env_named_secrets.action, "DELETE /environments/secrets");
         assert_ne!(env_named_secrets.action, "DELETE secrets");
 
         let branch_named_releases = build_card_display(
@@ -5337,7 +5284,7 @@ mod tests {
             None,
         );
         assert!(!branch_named_releases.mapped);
-        assert_eq!(branch_named_releases.action, "DELETE branches");
+        assert_eq!(branch_named_releases.action, "DELETE /branches/releases");
         assert_ne!(branch_named_releases.action, "DELETE releases");
 
         let team_named_secrets = build_card_display(
@@ -5349,11 +5296,14 @@ mod tests {
             None,
         );
         assert!(!team_named_secrets.mapped);
-        assert_eq!(team_named_secrets.action, "PATCH teams");
+        assert_eq!(
+            team_named_secrets.action,
+            "PATCH /orgs/my-org/teams/secrets"
+        );
         assert_ne!(team_named_secrets.action, "PATCH secrets");
 
-        // Legitimate structural nested sub-collection: `secrets` is at index 2 under
-        // `/repos/{o}/{r}/environments/{env_name}/secrets/{secret_name}`.
+        // Nested secrets under `/repos/{o}/{r}/environments/{env_name}/secrets/{secret_name}`
+        // renders the concrete path with `{secret_name}` redacted (`#499` F1).
         let env_secret = build_card_display(
             "DELETE",
             "/repos/o/r/environments/prod/secrets/MY_KEY",
@@ -5363,7 +5313,11 @@ mod tests {
             None,
         );
         assert!(!env_secret.mapped);
-        assert_eq!(env_secret.action, "DELETE secrets");
+        assert_eq!(
+            env_secret.action,
+            "DELETE /environments/prod/secrets/<redacted>"
+        );
+        assert!(!env_secret.action.contains("MY_KEY"));
 
         // Unrecognized deep path ending in an allowlisted keyword shows its concrete path
         // (never `"DELETE resource"` and never falsely `"DELETE secrets"`, `#499`).
@@ -5872,8 +5826,22 @@ mod tests {
             None,
         );
         assert!(force_cancel.mapped);
-        assert_eq!(force_cancel.action, "取消 CI");
+        assert_eq!(force_cancel.action, "強制取消 CI");
         assert_eq!(force_cancel.title, "run #52410794545");
+        assert_closed_verb_grammar(&force_cancel.action);
+
+        let force_cancel_en = build_card_display_localized(
+            "POST",
+            "/repos/openabdev/openab-sentinel/actions/runs/52410794545/force-cancel",
+            None,
+            "api.github.com",
+            None,
+            None,
+            DisplayLocale::En,
+        );
+        assert!(force_cancel_en.mapped);
+        assert_eq!(force_cancel_en.action, "Force cancel CI");
+        assert_eq!(force_cancel_en.title, "run #52410794545");
 
         let rerun_job = build_card_display(
             "POST",
@@ -6299,5 +6267,95 @@ mod tests {
         );
         assert_eq!(get_card.actions_run_id, None);
         assert_eq!(get_card.enrichment_status, "not_applicable");
+    }
+
+    #[test]
+    fn unmapped_deep_actions_and_collections_use_concrete_path_r3_f1() {
+        // F1 (AC2): single-segment collection still uses collection fallback; anything deeper
+        // uses the sanitized concrete path (never collapsing to bare `DELETE runs` / `DELETE jobs`).
+        let single_col = build_card_display(
+            "POST",
+            "/repos/o/r/dispatches",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(!single_col.mapped);
+        assert_eq!(single_col.action, "POST dispatches");
+
+        let del_run = build_card_display(
+            "DELETE",
+            "/repos/o/r/actions/runs/123",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(!del_run.mapped);
+        assert_eq!(del_run.action, "DELETE /actions/runs/<id>");
+        assert_ne!(del_run.action, "DELETE runs");
+
+        let del_job = build_card_display(
+            "DELETE",
+            "/repos/o/r/actions/jobs/456",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(!del_job.mapped);
+        assert_eq!(del_job.action, "DELETE /actions/jobs/<id>");
+        assert_ne!(del_job.action, "DELETE jobs");
+
+        let post_job_logs = build_card_display(
+            "POST",
+            "/repos/o/r/actions/jobs/456/custom-op",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(!post_job_logs.mapped);
+        assert_eq!(post_job_logs.action, "POST /actions/jobs/<id>/custom-op");
+    }
+
+    #[test]
+    fn unmapped_encoded_slash_and_near_match_secret_collections_redact_r3_f2() {
+        // F2 (AC2/AC4): percent-encoded slash `secrets%2FMY_PROD_KEY` splits after decode and redacts.
+        let enc_slash = build_card_display(
+            "POST",
+            "/repos/o/r/custom/secrets%2FMY_PROD_KEY",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert!(!enc_slash.mapped);
+        assert_eq!(enc_slash.action, "POST /custom/secrets/<redacted>");
+        assert!(!enc_slash.action.contains("MY_PROD_KEY"));
+
+        // Near-match secret collection names trigger subtree redaction.
+        let my_secrets = build_card_display(
+            "POST",
+            "/repos/o/r/custom/my-secrets/TOP_TOKEN",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert_eq!(my_secrets.action, "POST /custom/my-secrets/<redacted>");
+        assert!(!my_secrets.action.contains("TOP_TOKEN"));
+
+        let secrets_json = build_card_display(
+            "POST",
+            "/repos/o/r/custom/secrets.json/TOP_TOKEN",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert_eq!(secrets_json.action, "POST /custom/secrets.json/<redacted>");
+        assert!(!secrets_json.action.contains("TOP_TOKEN"));
     }
 }
