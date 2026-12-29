@@ -1,3 +1,4 @@
+import JavaScriptCore
 import XCTest
 @testable import Sentinel
 
@@ -65,8 +66,14 @@ final class AppLanguageTests: XCTestCase {
         XCTAssertEqual(L10n.t("detail_reason_missing", .zhHant), "未提供理由")
         XCTAssertEqual(L10n.t("detail_reason_missing", .en), "No reason provided")
 
+        XCTAssertEqual(L10n.t("risk_none", .zhHant), "低風險")
+        XCTAssertEqual(L10n.t("risk_none", .en), "Low risk")
+        XCTAssertEqual(L10n.t("risk_orange", .zhHant), "中風險")
+        XCTAssertEqual(L10n.t("risk_orange", .en), "Medium risk")
         XCTAssertEqual(L10n.t("risk_red", .zhHant), "紅色鎖定")
         XCTAssertEqual(L10n.t("risk_red", .en), "Locked (Red)")
+        XCTAssertEqual(L10n.t("detail_tier_source_label", .zhHant), "分級來源")
+        XCTAssertEqual(L10n.t("detail_tier_source_label", .en), "Tier source")
 
         XCTAssertEqual(L10n.t("history_empty_title", .zhHant), "尚無決定紀錄")
         XCTAssertEqual(L10n.t("history_empty_title", .en), "No decisions yet")
@@ -147,5 +154,101 @@ final class AppLanguageTests: XCTestCase {
         XCTAssertFalse(html.contains("EXPIRED_LABEL"), "EXPIRED_LABEL must not remain hardcoded outside i18n table")
         XCTAssertTrue(html.contains("expiredLabel: '已過期'"))
         XCTAssertTrue(html.contains("expiredLabel: 'Expired'"))
+    }
+
+    func testHtmlRiskStatusSentenceAndScanRowsReadEscalatedAndTierSource516() throws {
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "placeholder-card", withExtension: "html"))
+        let html = try String(contentsOf: url, encoding: .utf8)
+
+        // Structural guards: must NOT infer escalation from hits > 0 or action string prefixes.
+        XCTAssertTrue(html.contains("function riskStatusSentence(event)"))
+        XCTAssertFalse(html.contains("function totalScanHits("))
+        XCTAssertFalse(html.contains("actionStr.startsWith('刪除')"))
+        XCTAssertFalse(html.contains("rawStr.includes('/MERGE')"))
+        XCTAssertTrue(html.contains("event?.scan?.escalated"))
+        XCTAssertTrue(html.contains("event?.tier_source"))
+
+        // Execute the actual I18N + renderScanRows + riskStatusSentence JS in JavaScriptCore.
+        let i18nStart = try XCTUnwrap(html.range(of: "  const I18N = {")).lowerBound
+        let trEnd = try XCTUnwrap(html.range(of: "  function parseRfc3339Ms(")).lowerBound
+        let scanStart = try XCTUnwrap(html.range(of: "  function formatScanCategory(")).lowerBound
+        let scanEnd = try XCTUnwrap(html.range(of: "  const GH_HTTP_METHOD_RE")).lowerBound
+
+        let script = """
+        let state = { locale: 'zh-Hant' };
+        function escapeHtml(s) {
+          return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        }
+        \(html[i18nStart..<trEnd])
+        \(html[scanStart..<scanEnd])
+        """
+
+        let ctx = try XCTUnwrap(JSContext())
+        var jsException: String?
+        ctx.exceptionHandler = { _, exc in jsException = exc?.toString() }
+        ctx.evaluateScript(script)
+        XCTAssertNil(jsException, "JS evaluation failed: \(jsException ?? "")")
+
+        // B5 exact scenario: red + hits > 0 + escalated: false + tier_source: "override: delete"
+        // MUST NOT show "命中密集，已升級" / "Dense hits, escalated".
+        let redTieZh = ctx.evaluateScript("""
+            state.locale = 'zh-Hant';
+            riskStatusSentence({
+              risk: 'red',
+              action: '任意動作',
+              scan: { hits: { infra_private_ip: 1 }, escalated: false },
+              tier_source: 'override: delete'
+            });
+        """)?.toString()
+        XCTAssertEqual(redTieZh, "刪除操作屬高風險類別——核准前須開啟")
+        XCTAssertFalse(redTieZh?.contains("命中密集") ?? true)
+
+        let redTieEn = ctx.evaluateScript("""
+            state.locale = 'en';
+            riskStatusSentence({
+              risk: 'red',
+              action: 'Any action',
+              scan: { hits: { infra_private_ip: 1 }, escalated: false },
+              tier_source: 'override: delete'
+            });
+        """)?.toString()
+        XCTAssertEqual(redTieEn, "Delete is high risk — open before approving")
+        XCTAssertFalse(redTieEn?.contains("Dense hits") ?? true)
+
+        // Tie on orange (hits > 0 + escalated: false + override: merge) -> merge override wording.
+        let orangeTieEn = ctx.evaluateScript("""
+            state.locale = 'en';
+            riskStatusSentence({
+              risk: 'orange',
+              scan: { hits: { infra_tailnet_ip: 1 }, escalated: false },
+              tier_source: 'override: merge'
+            });
+        """)?.toString()
+        XCTAssertEqual(orangeTieEn, "Merge is sensitive — review details recommended")
+        XCTAssertFalse(orangeTieEn?.contains("Sensitive items detected") ?? true)
+
+        // Pattern-escalated orange (escalated: true) -> pattern wording.
+        let orangePatEn = ctx.evaluateScript("""
+            state.locale = 'en';
+            riskStatusSentence({
+              risk: 'orange',
+              scan: { hits: { infra_tailnet_ip: 1 }, escalated: true },
+              tier_source: 'pattern: infra_tailnet_ip'
+            });
+        """)?.toString()
+        XCTAssertEqual(orangePatEn, "Sensitive items detected — review details recommended")
+
+        // B4-F2: Style B renderScanRows(event) renders tier_source even when hits are empty.
+        let rowsHtmlZh = ctx.evaluateScript("""
+            state.locale = 'zh-Hant';
+            renderScanRows({
+              risk: 'orange',
+              scan: { hits: {}, escalated: false },
+              tier_source: 'override: merge'
+            });
+        """)?.toString() ?? ""
+        XCTAssertTrue(rowsHtmlZh.contains("分級來源"), "renderScanRows must include tier source label: \(rowsHtmlZh)")
+        XCTAssertTrue(rowsHtmlZh.contains("override: merge"), "renderScanRows must include tier_source value: \(rowsHtmlZh)")
+        XCTAssertTrue(rowsHtmlZh.contains("×0"), "renderScanRows must still show zero scan hits: \(rowsHtmlZh)")
     }
 }

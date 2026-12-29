@@ -594,6 +594,33 @@ class InlineExpandedCardView(
             setTextColor(secondaryText)
             setPadding(0, smallPad, 0, smallPad / 2)
         })
+        val tierSourceVal = evt.tierSource?.trim().orEmpty()
+        if (tierSourceVal.isNotEmpty()) {
+            val sourceRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                tag = "detailTierSourceRow"
+                contentDescription = "tier-source"
+                setPadding(0, (2 * density).toInt(), 0, (4 * density).toInt())
+            }
+            sourceRow.addView(TextView(context).apply {
+                text = lctx.getString(R.string.detail_tier_source_label)
+                textSize = 13f
+                setTextColor(secondaryText)
+                setPadding(0, 0, smallPad, 0)
+            })
+            sourceRow.addView(TextView(context).apply {
+                tag = "detailTierSourceText"
+                text = tierSourceVal
+                textSize = 13f
+                typeface = Typeface.MONOSPACE
+                setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                setTextColor(primaryText)
+                gravity = Gravity.END
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            bodyContent.addView(sourceRow)
+        }
         if (evt.scan.hits.isEmpty()) {
             val noneRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL

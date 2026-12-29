@@ -230,6 +230,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
     let rawAction: String?
     let payload: DecodedPayload?
     let autopilotDeadlineAt: Date?
+    let tierSource: String?
     let source: EventSource
 
     var isLocalSimulated: Bool {
@@ -257,6 +258,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         rawAction: String? = nil,
         payload: DecodedPayload? = nil,
         autopilotDeadlineAt: Date? = nil,
+        tierSource: String? = nil,
         source: EventSource = .live
     ) {
         self.id = id
@@ -275,6 +277,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         self.rawAction = rawAction
         self.payload = payload
         self.autopilotDeadlineAt = autopilotDeadlineAt
+        self.tierSource = tierSource
         self.source = source
     }
 
@@ -320,6 +323,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
             rawAction: rawAction,
             payload: payload,
             autopilotDeadlineAt: autopilotDeadlineAt,
+            tierSource: tierSource,
             source: source
         )
     }
@@ -384,6 +388,13 @@ struct GateEvent: Codable, Equatable, Identifiable {
         self.payload = try? container.decodeIfPresent(DecodedPayload.self, forKey: .payload)
         // Lenient decoding for optional server-provided Autopilot pending-window deadline (#308).
         self.autopilotDeadlineAt = try? container.decodeIfPresent(Date.self, forKey: .autopilotDeadlineAt)
+        // Lenient decoding for optional canonical tier source layer (#516).
+        if let rawTierSource = try? container.decodeIfPresent(String.self, forKey: .tierSource) {
+            let trimmed = rawTierSource.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.tierSource = trimmed.isEmpty ? nil : trimmed
+        } else {
+            self.tierSource = nil
+        }
         self.source = .live
     }
 
@@ -418,8 +429,8 @@ struct GateEvent: Codable, Equatable, Identifiable {
 
         var displayLabel: String {
             switch self {
-            case .none: return "No hits"
-            case .orange: return "Infra hit"
+            case .none: return "Low risk"
+            case .orange: return "Medium risk"
             case .red: return "Locked (Red)"
             }
         }
@@ -442,6 +453,7 @@ struct GateEvent: Codable, Equatable, Identifiable {
         case rawAction = "raw_action"
         case payload
         case autopilotDeadlineAt = "autopilot_deadline_at"
+        case tierSource = "tier_source"
     }
 }
 

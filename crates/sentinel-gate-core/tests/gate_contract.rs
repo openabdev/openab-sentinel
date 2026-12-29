@@ -136,6 +136,7 @@ fn sample_event_input(id: &str, expiry: OffsetDateTime, risk: RiskLevel) -> Publ
         payload: None,
         action_en: None,
         autopilot_deadline_at: None,
+        tier_source: None,
     }
 }
 

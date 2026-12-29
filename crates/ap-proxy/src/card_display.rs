@@ -4093,6 +4093,7 @@ mod tests {
                     payload: None,
                     action_en: None,
                     autopilot_deadline_at: None,
+                    tier_source: None,
                 },
                 now,
             )
@@ -4128,6 +4129,7 @@ mod tests {
                     payload: Some(expected_payload.clone()),
                     action_en: None,
                     autopilot_deadline_at: None,
+                    tier_source: None,
                 },
                 now,
             )

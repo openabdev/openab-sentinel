@@ -220,6 +220,29 @@ class AppLanguageTest {
     }
 
     @Test
+    fun htmlRiskStatusSentenceAndScanRowsReadEscalatedAndTierSource516() {
+        val html = File("src/main/assets/placeholder-card.html").readText()
+
+        // B5-F1: riskStatusSentence must read event.scan.escalated and event.tier_source directly,
+        // never inferring from hits > 0 or action string prefixes.
+        assertTrue("must define riskStatusSentence(event)", html.contains("function riskStatusSentence(event)"))
+        assertFalse("must not infer escalation from totalScanHits", html.contains("function totalScanHits("))
+        assertFalse("must not infer delete from action prefix", html.contains("actionStr.startsWith('刪除')"))
+        assertFalse("must not infer merge from raw_action string", html.contains("rawStr.includes('/MERGE')"))
+        assertTrue("must read event.scan.escalated", html.contains("const escalated = Boolean(event?.scan?.escalated);"))
+        assertTrue("must read event.tier_source", html.contains("const isPatternDriver = escalated || tierSource.startsWith('pattern:');"))
+        assertTrue("must derive override category from tier_source", html.contains("tierSource.startsWith('override:')"))
+        assertTrue("red override delete uses neutral redDelete", html.contains("if (overrideCat === 'delete') return t.redDelete;"))
+        assertTrue("orange override merge uses neutral orangeMerge", html.contains("if (overrideCat === 'merge') return t.orangeMerge;"))
+
+        // B4-F2: Style B renderScanRows(event) must render tier_source row when present.
+        assertTrue("must define tierSourceLabel zh-Hant", html.contains("tierSourceLabel: '分級來源'"))
+        assertTrue("must define tierSourceLabel en", html.contains("tierSourceLabel: 'Tier source'"))
+        assertTrue("renderScanRows must emit sg-tier-source row", html.contains("sg-scan-item sg-tier-source"))
+        assertTrue("renderScanRows must render tierSource", html.contains("escapeHtml(tierSource)"))
+    }
+
+    @Test
     fun eventsStreamUrlIncludesLocaleWhenProvided() {
         val withLocale = com.ttmuse.sentinel.net.UrlNormalizer.buildEventsStreamUrl(
             baseUrl = "https://gate.example.com",

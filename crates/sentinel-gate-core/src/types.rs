@@ -120,6 +120,11 @@ pub struct GateEvent {
     /// Orange/Red holds, or once the event leaves `Pending`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autopilot_deadline_at: Option<String>,
+    /// Optional canonical label naming the policy layer that determined `risk` (`#516`).
+    /// Examples: `"pattern: infra_tailnet_ip, infra_tailnet_host"`, `"override: merge"`,
+    /// `"base: comment"`. Strictly canonical layer/category names — never raw payload bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_source: Option<String>,
 }
 
 /// Strictly display-only locale selector for server-rendered card headlines (`#311`).
@@ -204,6 +209,9 @@ pub struct PublishEventInput {
     pub action_en: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autopilot_deadline_at: Option<String>,
+    /// Optional canonical label naming the policy layer that determined `risk` (`#516`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_source: Option<String>,
 }
 
 /// Enrolled device profile keyed by `device_id` and bound to a `tailnet_identity`.

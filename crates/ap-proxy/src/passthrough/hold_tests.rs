@@ -10058,4 +10058,212 @@ decision = "hold"
             "6 concurrent Barrier-synchronized enrich_card_budgeted calls must coalesce into 1 upstream GET"
         );
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn production_path_gate_event_carries_scan_summary_and_tier_source_516() {
+        fn make_store() -> sentinel_gate_core::GateStore {
+            sentinel_gate_core::GateStore::new(sentinel_gate_core::GateConfig {
+                rp_id: "gate.example.test".to_string(),
+                rp_name: "Sentinel".to_string(),
+                expected_origin: "https://gate.example.test".to_string(),
+                apple_app_id: "TEAM.com.example.sentinel".to_string(),
+                server_public_key_b64: None,
+                protocol_version: "1".to_string(),
+                production_mode: true,
+                require_passkey_session: false,
+                owner_identities: Vec::new(),
+            })
+        }
+
+        // Case 1: Pattern-escalated comment (infra_tailnet_ip + infra_tailnet_host)
+        // must publish real scan.hits, scan.escalated=true, and tier_source="pattern: ...".
+        let up = start_upstream().await;
+        let mut ht = Ht::with("scan-source-pattern", &up, autopilot_opts("green", false)).await;
+        let store = make_store();
+        let apns = crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut ht.app, store.clone())
+            .expect("attach GateStore");
+        apns.set_publish_identity(Some("alice@example.ts.net".to_string()));
+
+        let req = ht
+            .builder(
+                &ht.key,
+                "POST",
+                "/discord/repos/org/repo/issues/516/comments",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"body":"endpoint 100.64.0.42 at demo.tail00000.ts.net:8444"}"#,
+            ))
+            .unwrap();
+        let handler = tokio::spawn({
+            let app = Arc::clone(&ht.app);
+            async move { crate::passthrough::handle_inner(app, req, None).await }
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let held_id = loop {
+            if let Some(p) = ht.app.hold.list().into_iter().next() {
+                break p.id;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pattern-escalated request was not admitted into hold"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+
+        let ev = store
+            .get_event(&held_id, time::OffsetDateTime::now_utc())
+            .expect("GateEvent must be published");
+        assert_eq!(ev.risk, sentinel_gate_core::RiskLevel::Orange);
+        assert_eq!(ev.scan.hits.get("infra_tailnet_ip"), Some(&1));
+        assert_eq!(ev.scan.hits.get("infra_tailnet_host"), Some(&1));
+        assert_eq!(ev.scan.hits.get("infra_host_port"), Some(&1));
+        assert!(ev.scan.escalated);
+        assert_eq!(
+            ev.tier_source.as_deref(),
+            Some("pattern: infra_tailnet_ip, infra_tailnet_host, infra_host_port")
+        );
+
+        let _ = ht.app.hold.deny(&held_id, "owner");
+        let _ = handler.await;
+
+        // Case 2: Policy-override escalated merge (zero pattern hits) must publish
+        // empty scan.hits, scan.escalated=false, and tier_source="override: merge".
+        let up2 = start_upstream().await;
+        let mut opts2 = autopilot_opts("green", false);
+        opts2.tail.push_str(
+            r#"
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["PUT"]
+decision = "hold"
+path_patterns = ["/repos/*/*/pulls/*/merge"]
+"#,
+        );
+        let mut ht2 = Ht::with("scan-source-override", &up2, opts2).await;
+        let store2 = make_store();
+        let apns2 =
+            crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut ht2.app, store2.clone())
+                .expect("attach GateStore");
+        apns2.set_publish_identity(Some("alice@example.ts.net".to_string()));
+
+        let req2 = ht2
+            .builder(&ht2.key, "PUT", "/discord/repos/org/repo/pulls/514/merge")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        let handler2 = tokio::spawn({
+            let app = Arc::clone(&ht2.app);
+            async move { crate::passthrough::handle_inner(app, req2, None).await }
+        });
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+        let held_id2 = loop {
+            if let Some(p) = ht2.app.hold.list().into_iter().next() {
+                break p.id;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline2,
+                "merge request was not admitted into hold"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+
+        let ev2 = store2
+            .get_event(&held_id2, time::OffsetDateTime::now_utc())
+            .expect("GateEvent must be published");
+        assert_eq!(ev2.risk, sentinel_gate_core::RiskLevel::Orange);
+        assert!(ev2.scan.hits.is_empty());
+        assert!(!ev2.scan.escalated);
+        assert_eq!(ev2.tier_source.as_deref(), Some("override: merge"));
+
+        let _ = ht2.app.hold.deny(&held_id2, "owner");
+        let _ = handler2.await;
+
+        // Case 3 (B4-F3): HoldMode::Async end-to-end path carries scan_summary and tier_source
+        // for BOTH pattern-escalated comments and override-escalated merges.
+        let up3 = start_upstream().await;
+        let mut opts3 = autopilot_opts("green", true);
+        opts3.tail.push_str(
+            r#"
+[[grant]]
+identity = "muse-pilot"
+route = "discord"
+methods = ["PUT"]
+decision = "hold"
+path_patterns = ["/repos/*/*/pulls/*/merge"]
+"#,
+        );
+        let mut ht3 = Ht::with("scan-source-async", &up3, opts3).await;
+        let store3 = make_store();
+        let apns3 =
+            crate::apns_wiring::ApnsDaemonState::wire_from_env(&mut ht3.app, store3.clone())
+                .expect("attach GateStore");
+        apns3.set_publish_identity(Some("alice@example.ts.net".to_string()));
+
+        // 3a. Async pattern-escalated comment -> 202 Accepted + real scan.hits + pattern tier_source.
+        let req3a = ht3
+            .builder(
+                &ht3.key,
+                "POST",
+                "/discord/repos/org/repo/issues/516/comments",
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"body":"endpoint 100.64.0.42 at demo.tail00000.ts.net:8444"}"#,
+            ))
+            .unwrap();
+        let resp3a = crate::passthrough::handle_inner(Arc::clone(&ht3.app), req3a, None)
+            .await
+            .unwrap();
+        assert_eq!(resp3a.status(), StatusCode::ACCEPTED);
+        let body3a = axum::body::to_bytes(resp3a.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let id3a = serde_json::from_slice::<serde_json::Value>(&body3a).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let ev3a = store3
+            .get_event(&id3a, time::OffsetDateTime::now_utc())
+            .expect("Async pattern GateEvent must be published");
+        assert_eq!(ev3a.risk, sentinel_gate_core::RiskLevel::Orange);
+        assert_eq!(ev3a.scan.hits.get("infra_tailnet_ip"), Some(&1));
+        assert_eq!(ev3a.scan.hits.get("infra_tailnet_host"), Some(&1));
+        assert_eq!(ev3a.scan.hits.get("infra_host_port"), Some(&1));
+        assert!(ev3a.scan.escalated);
+        assert_eq!(
+            ev3a.tier_source.as_deref(),
+            Some("pattern: infra_tailnet_ip, infra_tailnet_host, infra_host_port")
+        );
+        let _ = ht3.app.hold.deny(&id3a, "owner");
+
+        // 3b. Async override-escalated merge -> 202 Accepted + empty scan.hits + override: merge.
+        let req3b = ht3
+            .builder(&ht3.key, "PUT", "/discord/repos/org/repo/pulls/514/merge")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"merge_method":"squash"}"#))
+            .unwrap();
+        let resp3b = crate::passthrough::handle_inner(Arc::clone(&ht3.app), req3b, None)
+            .await
+            .unwrap();
+        assert_eq!(resp3b.status(), StatusCode::ACCEPTED);
+        let body3b = axum::body::to_bytes(resp3b.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let id3b = serde_json::from_slice::<serde_json::Value>(&body3b).unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let ev3b = store3
+            .get_event(&id3b, time::OffsetDateTime::now_utc())
+            .expect("Async override GateEvent must be published");
+        assert_eq!(ev3b.risk, sentinel_gate_core::RiskLevel::Orange);
+        assert!(ev3b.scan.hits.is_empty());
+        assert!(!ev3b.scan.escalated);
+        assert_eq!(ev3b.tier_source.as_deref(), Some("override: merge"));
+        let _ = ht3.app.hold.deny(&id3b, "owner");
+    }
 }

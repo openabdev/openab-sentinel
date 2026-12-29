@@ -71,8 +71,8 @@
     <string name="settings_keystore_info">金鑰 ID：%1$s\n來源：%2$s\n硬體保護：%3$s\n安全等級：%4$s</string>
 
     <!-- Risk levels -->
-    <string name="risk_none">無命中</string>
-    <string name="risk_orange">基礎設施警示</string>
+    <string name="risk_none">低風險</string>
+    <string name="risk_orange">中風險</string>
     <string name="risk_red">紅色鎖定</string>
 
     <!-- Themes -->
@@ -110,6 +110,7 @@
     <string name="detail_reason_missing">未提供理由</string>
     <string name="detail_reason_label">理由（agent 自述）\n「%1$s」</string>
     <string name="detail_section_scan">掃描結果（類別 × 次數）</string>
+    <string name="detail_tier_source_label">分級來源</string>
     <string name="detail_scan_none">無命中</string>
     <string name="detail_scan_hits">掃描命中</string>
     <string name="detail_scan_escalated">（已升級）</string>

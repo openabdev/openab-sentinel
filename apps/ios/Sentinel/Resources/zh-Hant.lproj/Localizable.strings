@@ -123,8 +123,8 @@
 "conn_ws_desc" = "前景即時更新卡片並抑制重複推播；進入背景時 iOS 會暫停 WebSocket，改由 APNs 喚醒。";
 
 /* Risk Levels */
-"risk_none" = "無命中";
-"risk_orange" = "基礎設施警示";
+"risk_none" = "低風險";
+"risk_orange" = "中風險";
 "risk_red" = "紅色鎖定";
 
 /* Visibility */
@@ -145,6 +145,7 @@
 "detail_reason_missing" = "未提供理由";
 "detail_reason_label" = "理由（agent 自述）";
 "detail_section_scan" = "掃描結果（類別 × 次數）";
+"detail_tier_source_label" = "分級來源";
 "detail_scan_none" = "無命中";
 "detail_scan_escalated_label" = "升級風險";
 "detail_scan_escalated_value" = "已升級";

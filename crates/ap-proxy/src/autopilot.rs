@@ -140,9 +140,55 @@ pub struct TierDecision {
     pub pattern_tier: RiskLevel,
     pub final_tier: RiskLevel,
     pub scan_categories: Vec<String>,
+    /// Per-category distinct match counts across raw and decoded scan passes (`#516`).
+    /// Strictly category -> count; raw matched values are never retained.
+    pub scan_hit_counts: std::collections::BTreeMap<String, u64>,
 }
 
 impl TierDecision {
+    /// Returns `true` when Layer 3 (`pattern_tier`) strictly raised `final_tier` above
+    /// `max(base_tier, override_tier)`.
+    ///
+    /// Tie rule (`#516` F3): when `override_tier == pattern_tier`, Layer 2 (`override`)
+    /// already required that tier so Layer 3 did NOT strictly escalate it (`false`).
+    /// Both [`Self::to_scan_summary`] (`escalated`) and [`Self::tier_source`] share this
+    /// exact incremental-driver predicate so they never contradict each other.
+    fn pattern_strictly_escalated(&self) -> bool {
+        let pre_pattern = escalate_risk(
+            self.base_tier,
+            self.override_tier.unwrap_or(RiskLevel::None),
+        );
+        !self.scan_hit_counts.is_empty()
+            && escalate_risk(pre_pattern, self.pattern_tier) != pre_pattern
+    }
+
+    /// Convert this tier decision into a secret-free [`sentinel_gate_core::ScanSummary`]
+    /// for wire/detail-view display (`#516`). Only canonical category names and distinct
+    /// occurrence counts are included — never raw matched values.
+    pub fn to_scan_summary(&self) -> sentinel_gate_core::ScanSummary {
+        sentinel_gate_core::ScanSummary {
+            hits: self.scan_hit_counts.clone(),
+            escalated: self.pattern_strictly_escalated(),
+        }
+    }
+
+    /// Return the canonical policy-layer label that determined `final_tier` (`#516`):
+    /// - `"pattern: <cat1>, <cat2>"` iff Layer 3 strictly escalated `final_tier` above
+    ///   `max(base_tier, override_tier)` (matching `to_scan_summary().escalated == true`)
+    /// - `"override: <category>"` when Layer 2 `[tier_overrides]` determined `final_tier`
+    ///   (including ties where `override_tier == pattern_tier`; `scan.hits` still lists
+    ///   all matched pattern categories and counts)
+    /// - `"base: <category>"` when Layer 1 base tier applied
+    pub fn tier_source(&self) -> String {
+        if self.pattern_strictly_escalated() {
+            format!("pattern: {}", self.scan_categories.join(", "))
+        } else if self.override_tier == Some(self.final_tier) {
+            format!("override: {}", self.category)
+        } else {
+            format!("base: {}", self.category)
+        }
+    }
+
     /// Convert this tier decision into a secret-free [`TierDecisionRec`] for structured auditing.
     pub fn to_audit_rec(
         &self,
@@ -209,7 +255,8 @@ pub fn classify_tier_decision(
     let override_tier = override_level.map(tier_level_to_risk_level);
 
     // Layer 3: Deterministic payload & structural pattern scan (hard escalate-only invariant).
-    let (pattern_tier, scan_categories) = scan_payload_patterns(method, path, body);
+    let (pattern_tier, scan_categories, scan_hit_counts) =
+        scan_payload_patterns_with_counts(method, path, body);
 
     let after_override = escalate_risk(base_tier, override_tier.unwrap_or(RiskLevel::None));
     let final_tier = escalate_risk(after_override, pattern_tier);
@@ -221,6 +268,7 @@ pub fn classify_tier_decision(
         pattern_tier,
         final_tier,
         scan_categories,
+        scan_hit_counts,
     }
 }
 
@@ -608,12 +656,45 @@ pub fn scan_payload_patterns(
     path: &str,
     body: Option<&[u8]>,
 ) -> (RiskLevel, Vec<String>) {
+    let (tier, categories, _) = scan_payload_patterns_with_counts(method, path, body);
+    (tier, categories)
+}
+
+/// Count-aware Layer 3 deterministic payload & structural pattern scanner (`#516`).
+///
+/// Escalate-only: returns `(pattern_tier, scan_categories, scan_hit_counts)` where:
+/// - `scan_categories` is the deduplicated list of matched canonical category names.
+/// - `scan_hit_counts` maps each matched category to the number of **distinct** normalized
+///   matches observed across all passes (URL path/query raw + percent-decoded, raw UTF-8 body,
+///   and recursively decoded JSON strings).
+///
+/// **Raw/decoded double-pass dedup semantics:** Matches are deduplicated in an ephemeral local
+/// set keyed by `(category, normalized_match_value)` that is discarded before return. Therefore:
+/// - A single value seen in both the raw JSON body and a decoded JSON string counts as `1`.
+/// - Two distinct values of the same category (e.g. two different private IPs or two different
+///   `*.ts.net` hostnames) count as `2`.
+/// - Raw matched values are NEVER stored in `TierDecision`, `ScanSummary`, or audit records.
+pub fn scan_payload_patterns_with_counts(
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> (
+    RiskLevel,
+    Vec<String>,
+    std::collections::BTreeMap<String, u64>,
+) {
     let mut tier = RiskLevel::None;
     let mut categories = Vec::new();
-    let mut push_cat = |cat: &'static str, level: RiskLevel| {
+    let mut counts: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    let mut seen_matches: std::collections::BTreeSet<(&'static str, String)> =
+        std::collections::BTreeSet::new();
+    let mut record_hit = |cat: &'static str, level: RiskLevel, match_key: String| {
         tier = escalate_risk(tier, level);
         if !categories.iter().any(|c| c == cat) {
             categories.push(cat.to_string());
+        }
+        if seen_matches.insert((cat, match_key)) {
+            *counts.entry(cat.to_string()).or_insert(0) += 1;
         }
     };
 
@@ -621,19 +702,19 @@ pub fn scan_payload_patterns(
     let method_upper = method.trim().to_ascii_uppercase();
     let raw_path = path.split(['?', '#']).next().unwrap_or("");
     match ap_core::canon::canonicalize_for_classified_match(raw_path) {
-        None => push_cat("ambiguous_encoding", RiskLevel::Red),
+        None => record_hit("ambiguous_encoding", RiskLevel::Red, "structural".into()),
         Some(canon) if canon.had_param_or_encoding => {
-            push_cat("ambiguous_encoding", RiskLevel::Red);
+            record_hit("ambiguous_encoding", RiskLevel::Red, "structural".into());
         }
         Some(canon) => {
             if method_upper == "POST" && canon.canonical.eq_ignore_ascii_case("/graphql") {
                 match body {
-                    None => push_cat("malformed_graphql", RiskLevel::Red),
+                    None => record_hit("malformed_graphql", RiskLevel::Red, "structural".into()),
                     Some(bytes)
                         if ap_core::policy::parse_json_no_dup_keys(bytes).is_err()
                             || !ap_core::github::is_valid_inspectable_graphql(bytes) =>
                     {
-                        push_cat("malformed_graphql", RiskLevel::Red);
+                        record_hit("malformed_graphql", RiskLevel::Red, "structural".into());
                     }
                     Some(_) => {}
                 }
@@ -646,7 +727,7 @@ pub fn scan_payload_patterns(
     // path inputs (e.g. `DELETE .../issues/{n}/labels/{name}`) or query strings cannot bypass
     // Layer 3 escalation. Never logs raw path or query values — only deterministic category names.
     for seg in raw_path.split('/') {
-        scan_url_component(seg, false, &mut push_cat);
+        scan_url_component(seg, false, &mut record_hit);
     }
     if let Some((_, query)) = path.split('#').next().unwrap_or("").split_once('?') {
         for pair in query.split('&') {
@@ -657,9 +738,9 @@ pub fn scan_payload_patterns(
                 Some((k, v)) => (k, Some(v)),
                 None => (pair, None),
             };
-            scan_url_component(key, true, &mut push_cat);
+            scan_url_component(key, true, &mut record_hit);
             if let Some(v) = val {
-                scan_url_component(v, true, &mut push_cat);
+                scan_url_component(v, true, &mut record_hit);
             }
         }
     }
@@ -670,42 +751,42 @@ pub fn scan_payload_patterns(
     if let Some(bytes) = body {
         if !bytes.is_empty() {
             let raw_text = String::from_utf8_lossy(bytes);
-            scan_url_component(&raw_text, false, &mut push_cat);
+            scan_url_component(&raw_text, false, &mut record_hit);
             if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(bytes) {
                 let mut decoded = Vec::new();
                 collect_json_strings(&json_val, &mut decoded);
                 for s in &decoded {
-                    scan_url_component(s, false, &mut push_cat);
+                    scan_url_component(s, false, &mut record_hit);
                 }
             } else if raw_text.contains(r#"\u"#) {
                 let unescaped = crate::secret_patterns::decode_ascii_unicode_escapes(&raw_text);
                 if unescaped != raw_text {
-                    scan_url_component(&unescaped, false, &mut push_cat);
+                    scan_url_component(&unescaped, false, &mut record_hit);
                 }
             }
         }
     }
 
-    (tier, categories)
+    (tier, categories, counts)
 }
 
 fn scan_url_component(
     raw: &str,
     plus_as_space: bool,
-    push_cat: &mut impl FnMut(&'static str, RiskLevel),
+    record_hit: &mut impl FnMut(&'static str, RiskLevel, String),
 ) {
     if raw.is_empty() {
         return;
     }
-    scan_text_patterns(raw, push_cat);
+    scan_text_patterns(raw, record_hit);
     if raw.contains('%') || (plus_as_space && raw.contains('+')) {
         let decoded = percent_decode_lossy(raw, plus_as_space);
         if decoded != raw {
-            scan_text_patterns(&decoded, push_cat);
+            scan_text_patterns(&decoded, record_hit);
             if decoded.contains('%') {
                 let decoded2 = percent_decode_lossy(&decoded, false);
                 if decoded2 != decoded {
-                    scan_text_patterns(&decoded2, push_cat);
+                    scan_text_patterns(&decoded2, record_hit);
                 }
             }
         }
@@ -761,52 +842,196 @@ fn collect_json_strings(val: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
-fn scan_text_patterns(text: &str, push_cat: &mut impl FnMut(&'static str, RiskLevel)) {
-    if contains_private_key_block(text) {
-        push_cat("credential_private_key", RiskLevel::Red);
+fn canonical_sha256_hex(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            hasher.update([0u8]);
+        }
+        hasher.update(part.as_bytes());
     }
-    if contains_github_token(text) {
-        push_cat("credential_github_token", RiskLevel::Red);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
     }
-    if contains_aws_access_key(text) {
-        push_cat("credential_aws_key", RiskLevel::Red);
+    out
+}
+
+fn unescape_json_escapes_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'n' => {
+                    out.push('\n');
+                    i += 2;
+                    continue;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 2;
+                    continue;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 2;
+                    continue;
+                }
+                b'/' => {
+                    out.push('/');
+                    i += 2;
+                    continue;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                    continue;
+                }
+                b'"' => {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                b'u' if i + 5 < bytes.len() => {
+                    if let (Some(h0), Some(h1), Some(h2), Some(h3)) = (
+                        hex_nibble(bytes[i + 2]),
+                        hex_nibble(bytes[i + 3]),
+                        hex_nibble(bytes[i + 4]),
+                        hex_nibble(bytes[i + 5]),
+                    ) {
+                        let code = ((h0 as u32) << 12)
+                            | ((h1 as u32) << 8)
+                            | ((h2 as u32) << 4)
+                            | (h3 as u32);
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                            i += 6;
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Preserve full UTF-8 scalar from `input[i..]`.
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
     }
-    if contains_sentinel_caller_key(text) {
-        push_cat("credential_sentinel_key", RiskLevel::Red);
+    out
+}
+
+fn decode_escape_byte_at(bytes: &[u8], i: usize) -> Option<(u8, usize)> {
+    if i + 2 < bytes.len() && bytes[i] == b'%' {
+        if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+            return Some(((hi << 4) | lo, 3));
+        }
     }
-    if contains_api_secret_token(text) {
-        push_cat("credential_api_token", RiskLevel::Red);
+    if i + 5 < bytes.len() && bytes[i] == b'\\' && bytes[i + 1] == b'u' {
+        if let (Some(h0), Some(h1), Some(h2), Some(h3)) = (
+            hex_nibble(bytes[i + 2]),
+            hex_nibble(bytes[i + 3]),
+            hex_nibble(bytes[i + 4]),
+            hex_nibble(bytes[i + 5]),
+        ) {
+            let code = ((h0 as u32) << 12) | ((h1 as u32) << 8) | ((h2 as u32) << 4) | (h3 as u32);
+            if code <= 0x7f {
+                return Some((code as u8, 6));
+            }
+        }
     }
-    crate::secret_patterns::scan_secret_patterns(text, push_cat);
-    if contains_tailnet_ip(text) {
-        push_cat("infra_tailnet_ip", RiskLevel::Orange);
+    None
+}
+
+fn scan_text_patterns(text: &str, record_hit: &mut impl FnMut(&'static str, RiskLevel, String)) {
+    for key in collect_private_key_blocks(text) {
+        record_hit("credential_private_key", RiskLevel::Red, key);
     }
-    if contains_private_rfc1918_ip(text) {
-        push_cat("infra_private_ip", RiskLevel::Orange);
+    for tok in collect_github_tokens(text) {
+        record_hit(
+            "credential_github_token",
+            RiskLevel::Red,
+            canonical_sha256_hex(&[&tok]),
+        );
     }
-    if contains_tailnet_hostname(text) {
-        push_cat("infra_tailnet_host", RiskLevel::Orange);
+    for key in collect_aws_access_keys(text) {
+        record_hit(
+            "credential_aws_key",
+            RiskLevel::Red,
+            canonical_sha256_hex(&[&key]),
+        );
+    }
+    for key in collect_sentinel_caller_keys(text) {
+        let lower = key.to_ascii_lowercase();
+        record_hit(
+            "credential_sentinel_key",
+            RiskLevel::Red,
+            canonical_sha256_hex(&[&lower]),
+        );
+    }
+    for tok in collect_api_secret_tokens(text) {
+        record_hit(
+            "credential_api_token",
+            RiskLevel::Red,
+            canonical_sha256_hex(&[&tok]),
+        );
+    }
+    for ip in iter_ipv4_quads(text) {
+        if ip[0] == 100 && (64..=127).contains(&ip[1]) {
+            record_hit(
+                "infra_tailnet_ip",
+                RiskLevel::Orange,
+                format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
+            );
+        } else if !is_rfc5737_or_loopback(ip)
+            && (ip[0] == 10
+                || (ip[0] == 192 && ip[1] == 168)
+                || (ip[0] == 172 && (16..=31).contains(&ip[1])))
+        {
+            record_hit(
+                "infra_private_ip",
+                RiskLevel::Orange,
+                format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
+            );
+        }
+    }
+    crate::secret_patterns::scan_secret_patterns(text, &mut |cat, level| {
+        record_hit(cat, level, "secret_pattern".into());
+    });
+    for host in collect_tailnet_hostnames(text) {
+        record_hit("infra_tailnet_host", RiskLevel::Orange, host);
     }
     if contains_host_port(text) {
-        push_cat("infra_host_port", RiskLevel::Orange);
+        record_hit("infra_host_port", RiskLevel::Orange, "detected".into());
     }
     if contains_apple_udid(text) {
-        push_cat("infra_device_udid", RiskLevel::Orange);
+        record_hit("infra_device_udid", RiskLevel::Orange, "detected".into());
     }
     if contains_hex_device_key(text) {
-        push_cat("infra_device_key", RiskLevel::Orange);
+        record_hit("infra_device_key", RiskLevel::Orange, "detected".into());
     }
     if contains_local_fs_path(text) {
-        push_cat("infra_local_path", RiskLevel::Orange);
+        record_hit("infra_local_path", RiskLevel::Orange, "detected".into());
     }
 }
 
-fn contains_private_key_block(text: &str) -> bool {
+fn collect_private_key_blocks(text: &str) -> Vec<String> {
     const BEGIN: &str = "-----BEGIN ";
     const END: &str = "PRIVATE KEY-----";
+    const END_MARKER: &str = "-----END ";
+    let mut out = Vec::new();
     let mut offset = 0;
     while let Some(rel_start) = text[offset..].find(BEGIN) {
-        let label_start = offset + rel_start + BEGIN.len();
+        let block_start = offset + rel_start;
+        let label_start = block_start + BEGIN.len();
         let rest = &text[label_start..];
         if let Some(end) = rest.find(END) {
             let label = &rest[..end];
@@ -815,56 +1040,104 @@ fn contains_private_key_block(text: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
             {
-                return true;
+                let after_header = &rest[end + END.len()..];
+                // Bound the PEM body at `-----END ... PRIVATE KEY-----`, the next `-----BEGIN `,
+                // or an unescaped JSON string quote `"` so raw JSON and decoded JSON extract the
+                // exact same full body slice.
+                let mut body_end = after_header.len();
+                if let Some(next_begin) = after_header.find(BEGIN) {
+                    body_end = body_end.min(next_begin);
+                }
+                if let Some(end_pos) = after_header[..body_end].find(END_MARKER) {
+                    body_end = body_end.min(end_pos);
+                }
+                // Stop at the first unescaped `"` inside `after_header[..body_end]`.
+                let ab = &after_header.as_bytes()[..body_end];
+                let mut q = 0;
+                while q < ab.len() {
+                    if ab[q] == b'\\' {
+                        q = (q + 2).min(ab.len());
+                        continue;
+                    }
+                    if ab[q] == b'"' {
+                        body_end = q;
+                        break;
+                    }
+                    q += 1;
+                }
+                let raw_body = &after_header[..body_end];
+                let unescaped = unescape_json_escapes_lossy(raw_body);
+                let canonical_body: String =
+                    unescaped.chars().filter(|c| !c.is_whitespace()).collect();
+                out.push(canonical_sha256_hex(&[label, &canonical_body]));
             }
         }
         offset = label_start;
     }
-    false
+    out
 }
 
-fn has_prefixed_token(
+fn collect_prefixed_tokens(
     text: &str,
     prefix: &str,
     min_tail_len: usize,
     is_tail: impl Fn(u8) -> bool,
-) -> bool {
+) -> Vec<String> {
     let bytes = text.as_bytes();
     let pbytes = prefix.as_bytes();
+    let mut out = Vec::new();
     let mut i = 0;
-    while i + pbytes.len() + min_tail_len <= bytes.len() {
+    while i + pbytes.len() <= bytes.len() {
         if &bytes[i..i + pbytes.len()] == pbytes {
             // Ensure token boundary before prefix.
             let boundary_ok =
                 i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             if boundary_ok {
                 let mut j = i + pbytes.len();
-                while j < bytes.len() && is_tail(bytes[j]) {
-                    j += 1;
+                let mut canonical = String::from(prefix);
+                let mut tail_len = 0usize;
+                while j < bytes.len() {
+                    if is_tail(bytes[j]) {
+                        canonical.push(bytes[j] as char);
+                        tail_len += 1;
+                        j += 1;
+                    } else if let Some((decoded_b, step)) = decode_escape_byte_at(bytes, j) {
+                        if is_tail(decoded_b) {
+                            canonical.push(decoded_b as char);
+                            tail_len += 1;
+                            j += step;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
                 }
-                if j - (i + pbytes.len()) >= min_tail_len {
-                    return true;
+                if tail_len >= min_tail_len {
+                    out.push(canonical);
+                    i = j;
+                    continue;
                 }
             }
         }
         i += 1;
     }
-    false
+    out
 }
 
-fn contains_github_token(text: &str) -> bool {
+fn collect_github_tokens(text: &str) -> Vec<String> {
     let is_gh_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = Vec::new();
     for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"] {
-        if has_prefixed_token(text, prefix, 20, is_gh_char) {
-            return true;
-        }
+        out.extend(collect_prefixed_tokens(text, prefix, 20, is_gh_char));
     }
-    false
+    out
 }
 
-fn contains_aws_access_key(text: &str) -> bool {
+fn collect_aws_access_keys(text: &str) -> Vec<String> {
     const AWS_DOC_PLACEHOLDER: &str = "AKIAIOSFODNN7EXAMPLE";
     let bytes = text.as_bytes();
+    let mut out = Vec::new();
     let mut i = 0;
     while i + 20 <= bytes.len() {
         if &bytes[i..i + 4] == b"AKIA" || &bytes[i..i + 4] == b"ASIA" {
@@ -874,26 +1147,27 @@ fn contains_aws_access_key(text: &str) -> bool {
                 .iter()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
             if before_ok && after_ok && tail_ok && &text[i..i + 20] != AWS_DOC_PLACEHOLDER {
-                return true;
+                out.push(text[i..i + 20].to_string());
+                i += 20;
+                continue;
             }
         }
         i += 1;
     }
-    false
+    out
 }
 
-fn contains_sentinel_caller_key(text: &str) -> bool {
-    has_prefixed_token(text, "apk_", 32, |b| b.is_ascii_hexdigit())
+fn collect_sentinel_caller_keys(text: &str) -> Vec<String> {
+    collect_prefixed_tokens(text, "apk_", 32, |b| b.is_ascii_hexdigit())
 }
 
-fn contains_api_secret_token(text: &str) -> bool {
+fn collect_api_secret_tokens(text: &str) -> Vec<String> {
     let is_tok = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut out = Vec::new();
     for prefix in ["sk-ant-", "sk-proj-", "xoxb-", "xoxp-"] {
-        if has_prefixed_token(text, prefix, 16, is_tok) {
-            return true;
-        }
+        out.extend(collect_prefixed_tokens(text, prefix, 16, is_tok));
     }
-    false
+    out
 }
 
 fn iter_ipv4_quads(text: &str) -> Vec<[u8; 4]> {
@@ -908,7 +1182,8 @@ fn iter_ipv4_quads(text: &str) -> Vec<[u8; 4]> {
             while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 i += 1;
             }
-            let after_ok = i == bytes.len() || !bytes[i].is_ascii_alphanumeric();
+            let after_ok = (i == bytes.len() || !bytes[i].is_ascii_alphanumeric())
+                && decode_escape_byte_at(bytes, i).is_none_or(|(b, _)| !b.is_ascii_alphanumeric());
             if after_ok {
                 let candidate = &text[start..i];
                 let parts: Vec<&str> = candidate.split('.').collect();
@@ -937,25 +1212,11 @@ fn is_rfc5737_or_loopback(ip: [u8; 4]) -> bool {
         || (ip[0] == 203 && ip[1] == 0 && ip[2] == 113)
 }
 
-fn contains_tailnet_ip(text: &str) -> bool {
-    iter_ipv4_quads(text)
-        .into_iter()
-        .any(|ip| ip[0] == 100 && (64..=127).contains(&ip[1]))
-}
-
-fn contains_private_rfc1918_ip(text: &str) -> bool {
-    iter_ipv4_quads(text).into_iter().any(|ip| {
-        !is_rfc5737_or_loopback(ip)
-            && (ip[0] == 10
-                || (ip[0] == 192 && ip[1] == 168)
-                || (ip[0] == 172 && (16..=31).contains(&ip[1])))
-    })
-}
-
-fn contains_tailnet_hostname(text: &str) -> bool {
+fn collect_tailnet_hostnames(text: &str) -> Vec<String> {
     let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let suffix = b".ts.net";
+    let mut out = Vec::new();
     let mut i = 1;
     while i + suffix.len() <= bytes.len() {
         if &bytes[i..i + suffix.len()] == suffix {
@@ -965,12 +1226,54 @@ fn contains_tailnet_hostname(text: &str) -> bool {
                     || bytes[i + suffix.len()] == b'.');
             let before_ok = bytes[i - 1].is_ascii_alphanumeric();
             if before_ok && after_ok {
-                return true;
+                // Walk backwards across hostname chars AND percent (`%XX`) / JSON unicode
+                // (`\uXXXX`) escape sequences so raw-pass matches like `%61lpha.ts.net` or
+                // `\u0061lpha.ts.net` canonicalize identically to the decoded-pass match.
+                let mut start = i;
+                while start > 0
+                    && (bytes[start - 1].is_ascii_alphanumeric()
+                        || bytes[start - 1] == b'-'
+                        || bytes[start - 1] == b'.'
+                        || bytes[start - 1] == b'%'
+                        || bytes[start - 1] == b'\\')
+                {
+                    start -= 1;
+                }
+                let raw_candidate = &text[start..i + suffix.len()];
+                let unescaped = unescape_json_escapes_lossy(raw_candidate);
+                let decoded1 = if unescaped.contains('%') {
+                    percent_decode_lossy(&unescaped, false)
+                } else {
+                    unescaped
+                };
+                let decoded2 = if decoded1.contains('%') {
+                    percent_decode_lossy(&decoded1, false)
+                } else {
+                    decoded1
+                };
+                let canon_lower = decoded2.to_ascii_lowercase();
+                // Extract the trailing valid hostname `[a-z0-9.-]+.ts.net` (strips any
+                // preceding decoded delimiter such as `/` or `"` from `%2f%61lpha.ts.net`).
+                let cb = canon_lower.as_bytes();
+                let mut hstart = cb.len();
+                while hstart > 0
+                    && (cb[hstart - 1].is_ascii_alphanumeric()
+                        || cb[hstart - 1] == b'-'
+                        || cb[hstart - 1] == b'.')
+                {
+                    hstart -= 1;
+                }
+                let host = canon_lower[hstart..].trim_start_matches('.');
+                if !host.is_empty() && host.ends_with(".ts.net") && host.len() > suffix.len() {
+                    out.push(host.to_string());
+                }
+                i += suffix.len();
+                continue;
             }
         }
         i += 1;
     }
-    false
+    out
 }
 
 fn parse_ipv4_quad(candidate: &str) -> Option<[u8; 4]> {
@@ -4816,6 +5119,422 @@ MIIE..."}"#;
             assert!(
                 d.scan_categories.iter().any(|c| c == expected),
                 "incident replay missing {expected:?} in {:?}",
+                d.scan_categories
+            );
+        }
+    }
+
+    #[test]
+    fn tier_decision_scan_summary_and_tier_source_wire_contract_516() {
+        let overrides = TierOverrides::seeded_defaults();
+
+        // 1. Pattern-escalated comment (incident seed fixture: infra_tailnet_ip + infra_tailnet_host).
+        let incident_body = br#"{"body":"endpoint 100.64.0.42 at demo.tail00000.ts.net:8444"}"#;
+        let d_pat = classify_tier_decision(
+            &overrides,
+            "POST",
+            "/repos/openabdev/openab-sentinel/issues/516/comments",
+            Some(incident_body),
+        );
+        assert_eq!(d_pat.final_tier, RiskLevel::Orange);
+        let summary = d_pat.to_scan_summary();
+        assert_eq!(summary.hits.get("infra_tailnet_ip"), Some(&1));
+        assert_eq!(summary.hits.get("infra_tailnet_host"), Some(&1));
+        assert!(summary.escalated);
+        assert_eq!(
+            d_pat.tier_source(),
+            "pattern: infra_tailnet_ip, infra_tailnet_host, infra_host_port"
+        );
+
+        // 2. Policy-override escalated merge (zero pattern hits -> override: merge).
+        let d_merge = classify_tier_decision(
+            &overrides,
+            "PUT",
+            "/repos/openabdev/openab-sentinel/pulls/514/merge",
+            Some(br#"{"merge_method":"squash"}"#),
+        );
+        assert_eq!(d_merge.final_tier, RiskLevel::Orange);
+        let merge_summary = d_merge.to_scan_summary();
+        assert!(merge_summary.hits.is_empty());
+        assert!(!merge_summary.escalated);
+        assert_eq!(d_merge.tier_source(), "override: merge");
+
+        // 3. Plain green comment with no override and no pattern hits -> base: comment.
+        let d_base = classify_tier_decision(
+            &overrides,
+            "POST",
+            "/repos/openabdev/openab-sentinel/issues/516/comments",
+            Some(br#"{"body":"Looks good to me."}"#),
+        );
+        assert_eq!(d_base.final_tier, RiskLevel::None);
+        let base_summary = d_base.to_scan_summary();
+        assert!(base_summary.hits.is_empty());
+        assert!(!base_summary.escalated);
+        assert_eq!(d_base.tier_source(), "base: comment");
+
+        // 4. F1: Count-aware distinct hits + raw/decoded double-pass dedup.
+        // Two distinct private IPs and two distinct *.ts.net hostnames in JSON -> ×2 each
+        // (NOT double-counted to ×4 by raw + JSON-decoded passes).
+        let multi_body = br#"{"body":"nodes 192.168.50.10 and 192.168.50.20 via alpha.tail00000.ts.net and beta.tail00000.ts.net:8444"}"#;
+        let d_multi = classify_tier_decision(
+            &overrides,
+            "POST",
+            "/repos/openabdev/openab-sentinel/issues/516/comments",
+            Some(multi_body),
+        );
+        let multi_summary = d_multi.to_scan_summary();
+        assert_eq!(multi_summary.hits.get("infra_private_ip"), Some(&2));
+        assert_eq!(multi_summary.hits.get("infra_tailnet_host"), Some(&2));
+        assert!(multi_summary.escalated);
+
+        // 5. F3: Tie consistency between tier_source() and to_scan_summary().escalated.
+        // When override_tier == pattern_tier (both Orange on merge + tailnet IP),
+        // override already set Orange -> tier_source() is "override: merge" AND escalated is false,
+        // while scan.hits still surfaces the real infra_tailnet_ip count.
+        let tie_body = br#"{"commit_message":"merge tested on 100.64.0.42"}"#;
+        let d_tie = classify_tier_decision(
+            &overrides,
+            "PUT",
+            "/repos/openabdev/openab-sentinel/pulls/514/merge",
+            Some(tie_body),
+        );
+        assert_eq!(d_tie.override_tier, Some(RiskLevel::Orange));
+        assert_eq!(d_tie.pattern_tier, RiskLevel::Orange);
+        assert_eq!(d_tie.final_tier, RiskLevel::Orange);
+        let tie_summary = d_tie.to_scan_summary();
+        assert_eq!(tie_summary.hits.get("infra_tailnet_ip"), Some(&1));
+        assert!(!tie_summary.escalated);
+        assert_eq!(d_tie.tier_source(), "override: merge");
+
+        // Strict escalation above override (merge=Orange -> credential=Red):
+        // tier_source() is "pattern: credential_github_token" AND escalated is true.
+        let fake_tok = format!("ghp_{}", "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6");
+        let esc_body = format!(r#"{{"commit_message":"token {fake_tok}"}}"#);
+        let d_esc = classify_tier_decision(
+            &overrides,
+            "PUT",
+            "/repos/openabdev/openab-sentinel/pulls/514/merge",
+            Some(esc_body.as_bytes()),
+        );
+        assert_eq!(d_esc.override_tier, Some(RiskLevel::Orange));
+        assert_eq!(d_esc.pattern_tier, RiskLevel::Red);
+        assert_eq!(d_esc.final_tier, RiskLevel::Red);
+        let esc_summary = d_esc.to_scan_summary();
+        assert_eq!(esc_summary.hits.get("credential_github_token"), Some(&1));
+        assert!(esc_summary.escalated);
+        assert_eq!(d_esc.tier_source(), "pattern: credential_github_token");
+
+        // 6. B4-F1: Exact PEM JSON `\n` and header-only inputs must each yield ×1 (no raw/decoded double-count).
+        let pem_with_body =
+            br#"{"body":"-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890"}"#;
+        let d_pem_body = classify_tier_decision(
+            &overrides,
+            "POST",
+            "/repos/openabdev/openab-sentinel/issues/516/comments",
+            Some(pem_with_body),
+        );
+        assert_eq!(
+            d_pem_body
+                .to_scan_summary()
+                .hits
+                .get("credential_private_key"),
+            Some(&1),
+            "JSON \\n PEM with body must yield ×1"
+        );
+
+        let pem_header_only = br#"{"body":"-----BEGIN PRIVATE KEY-----"}"#;
+        let d_pem_hdr = classify_tier_decision(
+            &overrides,
+            "POST",
+            "/repos/openabdev/openab-sentinel/issues/516/comments",
+            Some(pem_header_only),
+        );
+        assert_eq!(
+            d_pem_hdr
+                .to_scan_summary()
+                .hits
+                .get("credential_private_key"),
+            Some(&1),
+            "JSON header-only PEM must yield ×1"
+        );
+    }
+
+    /// R3 F1 regression tests pinning canonical hit identity deduplication across raw/decoded
+    /// passes, JSON escapes, percent-encoding, repeated hits, and full-body PEM hashing (`#516`).
+    #[test]
+    fn pattern_corpus_516_r3_canonical_dedup_escapes_repeats_and_pem_body() {
+        let overrides = TierOverrides::seeded_defaults();
+        let path = "/repos/openabdev/openab-sentinel/issues/516/comments";
+
+        // 1a. JSON-escaped `\n` PEM private key: raw pass and JSON-decoded pass MUST collapse to ×1.
+        let pem_json = br#"{"body":"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0000111122223333\n444455556666777788889999AAAABBBB\n-----END RSA PRIVATE KEY-----"}"#;
+        let d_pem = classify_tier_decision(&overrides, "POST", path, Some(pem_json));
+        assert_eq!(d_pem.pattern_tier, RiskLevel::Red);
+        assert_eq!(
+            d_pem.to_scan_summary().hits.get("credential_private_key"),
+            Some(&1),
+            "JSON-escaped \\n PEM must collapse across raw and decoded passes to ×1, got {:?}",
+            d_pem.to_scan_summary().hits
+        );
+
+        // 1b. JSON `\uXXXX`-escaped hostname and secret token MUST collapse to ×1.
+        let unicode_host_json = br#"{"body":"host \u0061lpha.tail00000.ts.net"}"#;
+        let d_uhost = classify_tier_decision(&overrides, "POST", path, Some(unicode_host_json));
+        assert_eq!(d_uhost.pattern_tier, RiskLevel::Orange);
+        assert_eq!(
+            d_uhost.to_scan_summary().hits.get("infra_tailnet_host"),
+            Some(&1),
+            "JSON \\uXXXX-escaped hostname must collapse to ×1, got {:?}",
+            d_uhost.to_scan_summary().hits
+        );
+
+        let unicode_tok_json = br#"{"body":"token ghp_aaaaaaaaaaaaaaaaaaaa\u0062ccc1111"}"#;
+        let d_utok = classify_tier_decision(&overrides, "POST", path, Some(unicode_tok_json));
+        assert_eq!(d_utok.pattern_tier, RiskLevel::Red);
+        assert_eq!(
+            d_utok.to_scan_summary().hits.get("credential_github_token"),
+            Some(&1),
+            "JSON \\uXXXX-escaped token must collapse to ×1, got {:?}",
+            d_utok.to_scan_summary().hits
+        );
+
+        // 2. Percent-encoded hostname (`%61lpha.ts.net`) in query/body alongside `alpha.ts.net` -> ×1.
+        let pct_path = "/repos/openabdev/openab-sentinel/issues/516/comments?host=%61lpha.ts.net";
+        let pct_body = br#"{"body":"also alpha.ts.net:8444"}"#;
+        let d_pct = classify_tier_decision(&overrides, "POST", pct_path, Some(pct_body));
+        assert_eq!(d_pct.pattern_tier, RiskLevel::Orange);
+        assert_eq!(
+            d_pct.to_scan_summary().hits.get("infra_tailnet_host"),
+            Some(&1),
+            "percent-encoded %61lpha.ts.net and alpha.ts.net must collapse to ×1, got {:?}",
+            d_pct.to_scan_summary().hits
+        );
+
+        // 3. Same logical hit repeated multiple times in payload -> ×1.
+        let repeat_body = br#"{"body":"192.168.50.10 then 192.168.50.10:8444 and 192.168.50.10 again; DEMO.tail00000.ts.net and demo.tail00000.ts.net:8444"}"#;
+        let d_rep = classify_tier_decision(&overrides, "POST", path, Some(repeat_body));
+        assert_eq!(
+            d_rep.to_scan_summary().hits.get("infra_private_ip"),
+            Some(&1),
+            "repeated identical IPv4 must deduplicate to ×1, got {:?}",
+            d_rep.to_scan_summary().hits
+        );
+        assert_eq!(
+            d_rep.to_scan_summary().hits.get("infra_tailnet_host"),
+            Some(&1),
+            "repeated identical hostname (case/port variants) must deduplicate to ×1, got {:?}",
+            d_rep.to_scan_summary().hits
+        );
+
+        // 4. Two distinct private keys sharing the exact same header + first 32+ non-whitespace
+        //    body characters (differing only later in the body) MUST count as ×2.
+        let shared_prefix = "MIIEowIBAAKCAQEA000011112222333344445555";
+        let two_pems = format!(
+            r#"{{"body":"-----BEGIN RSA PRIVATE KEY-----\n{shared_prefix}\nKEY_ONE_SUFFIX_AAAA\n-----END RSA PRIVATE KEY-----\n-----BEGIN RSA PRIVATE KEY-----\n{shared_prefix}\nKEY_TWO_SUFFIX_BBBB\n-----END RSA PRIVATE KEY-----"}}"#
+        );
+        let d_two_pems =
+            classify_tier_decision(&overrides, "POST", path, Some(two_pems.as_bytes()));
+        assert_eq!(d_two_pems.pattern_tier, RiskLevel::Red);
+        assert_eq!(
+            d_two_pems
+                .to_scan_summary()
+                .hits
+                .get("credential_private_key"),
+            Some(&2),
+            "two distinct PEM keys sharing header + 32+ prefix chars must count as ×2, got {:?}",
+            d_two_pems.to_scan_summary().hits
+        );
+    }
+
+    /// Table-driven positive regression corpus for the EXISTING Layer 3 pattern scanner (`#516`).
+    /// Uses strictly synthetic fake values. Pins every currently-covered infra shape.
+    #[test]
+    fn pattern_corpus_516_positive_covered_shapes() {
+        let overrides = TierOverrides::seeded_defaults();
+        let path = "/repos/openabdev/openab-sentinel/issues/516/comments";
+
+        let covered_cases: &[(&str, &str, RiskLevel, &[&str])] = &[
+            (
+                "bare_rfc1918_ipv4",
+                r#"{"body":"host is 192.168.50.10"}"#,
+                RiskLevel::Orange,
+                &["infra_private_ip"],
+            ),
+            (
+                "bare_tailnet_ipv4",
+                r#"{"body":"host is 100.64.0.42"}"#,
+                RiskLevel::Orange,
+                &["infra_tailnet_ip"],
+            ),
+            (
+                "rfc1918_ipv4_with_port",
+                r#"{"body":"listen on 192.168.50.10:8444"}"#,
+                RiskLevel::Orange,
+                &["infra_private_ip"],
+            ),
+            (
+                "tailnet_ipv4_with_port",
+                r#"{"body":"listen on 100.64.0.42:5555"}"#,
+                RiskLevel::Orange,
+                &["infra_tailnet_ip"],
+            ),
+            (
+                "ts_net_hostname_bare",
+                r#"{"body":"target demo.tail00000.ts.net"}"#,
+                RiskLevel::Orange,
+                &["infra_tailnet_host"],
+            ),
+            (
+                "ts_net_hostname_with_port",
+                r#"{"body":"target demo.tail00000.ts.net:8444"}"#,
+                RiskLevel::Orange,
+                &["infra_tailnet_host"],
+            ),
+            (
+                "incident_combined_tailnet_ip_and_host",
+                r#"{"body":"reached 100.64.0.42 via demo.tail00000.ts.net:8444"}"#,
+                RiskLevel::Orange,
+                &["infra_tailnet_ip", "infra_tailnet_host", "infra_host_port"],
+            ),
+            (
+                "hostname_with_port",
+                r#"{"body":"connect to demo-host.internal:8444"}"#,
+                RiskLevel::Orange,
+                &["infra_host_port"],
+            ),
+            (
+                "apple_udid_shape",
+                r#"{"body":"device 00001111-0011223344556677"}"#,
+                RiskLevel::Orange,
+                &["infra_device_udid"],
+            ),
+            (
+                "prefixed_hex_device_key",
+                r#"{"body":"key ios_deadbeef0123"}"#,
+                RiskLevel::Orange,
+                &["infra_device_key"],
+            ),
+            (
+                "macos_local_path",
+                r#"{"body":"workspace /Users/example/project"}"#,
+                RiskLevel::Orange,
+                &["infra_local_path"],
+            ),
+            (
+                "linux_local_path",
+                r#"{"body":"workspace /home/example/project"}"#,
+                RiskLevel::Orange,
+                &["infra_local_path"],
+            ),
+        ];
+
+        for &(label, payload, expected_tier, expected_cats) in covered_cases {
+            let d = classify_tier_decision(&overrides, "POST", path, Some(payload.as_bytes()));
+            assert_eq!(
+                d.pattern_tier, expected_tier,
+                "{label}: expected pattern_tier {expected_tier:?}, got {d:?}"
+            );
+            assert_eq!(
+                d.final_tier, expected_tier,
+                "{label}: expected final_tier {expected_tier:?}, got {d:?}"
+            );
+            for &cat in expected_cats {
+                assert!(
+                    d.scan_categories.iter().any(|c| c == cat),
+                    "{label}: expected scan category '{cat}', got {:?}",
+                    d.scan_categories
+                );
+            }
+            let summary = d.to_scan_summary();
+            for &cat in expected_cats {
+                assert!(
+                    summary.hits.get(cat).copied().unwrap_or(0) >= 1,
+                    "{label}: expected ScanSummary hit for '{cat}', got {:?}",
+                    summary.hits
+                );
+            }
+            assert!(summary.escalated, "{label}: expected escalated=true");
+        }
+    }
+
+    /// Honest baseline pinning of requested `#516` shapes that the current Layer 3 scanner does
+    /// NOT yet match. Kept separate so future scanner-expansion PRs can deliberately flip each
+    /// row to positive coverage without silent regex widening.
+    #[test]
+    fn pattern_corpus_516_currently_uncovered_shapes_baseline() {
+        let overrides = TierOverrides::seeded_defaults();
+        let path = "/repos/openabdev/openab-sentinel/issues/516/comments";
+
+        let uncovered_cases: &[(&str, &str)] = &[
+            (
+                "bare_32_hex_device_key",
+                r#"{"body":"key 0123456789abcdef0123456789abcdef"}"#,
+            ),
+            (
+                "uuid_like_device_key",
+                r#"{"body":"key 11111111-2222-3333-4444-555555555555"}"#,
+            ),
+        ];
+
+        for &(label, payload) in uncovered_cases {
+            let d = classify_tier_decision(&overrides, "POST", path, Some(payload.as_bytes()));
+            assert_eq!(
+                d.pattern_tier,
+                RiskLevel::None,
+                "{label}: baseline expects current scanner NOT to match yet; update if scanner expanded"
+            );
+            assert!(
+                d.scan_categories.is_empty(),
+                "{label}: baseline expects empty scan_categories, got {:?}",
+                d.scan_categories
+            );
+        }
+    }
+
+    /// Table-driven negative regression corpus (`#516`): benign payloads MUST NOT escalate.
+    #[test]
+    fn pattern_corpus_516_negative_must_not_escalate() {
+        let overrides = TierOverrides::seeded_defaults();
+        let path = "/repos/openabdev/openab-sentinel/issues/516/comments";
+
+        let negative_cases: &[(&str, &str)] = &[
+            (
+                "normal_prose",
+                r#"{"body":"Please review this pull request and merge when CI is green."}"#,
+            ),
+            (
+                "github_url",
+                r#"{"body":"See https://github.com/openabdev/openab-sentinel/pull/516 for details."}"#,
+            ),
+            (
+                "commit_sha",
+                r#"{"body":"Fixed in commit ccba0b052137496f47671cee11bec2d601b77f2a."}"#,
+            ),
+            (
+                "version_strings",
+                r#"{"body":"Upgraded from 0.2.0 to v1.11.1 without breaking changes."}"#,
+            ),
+            (
+                "iso_datetime",
+                r#"{"body":"Verified at 2026-12-29T04:00:00Z on clean build."}"#,
+            ),
+        ];
+
+        for &(label, payload) in negative_cases {
+            let d = classify_tier_decision(&overrides, "POST", path, Some(payload.as_bytes()));
+            assert_eq!(
+                d.pattern_tier,
+                RiskLevel::None,
+                "{label}: benign payload must not escalate pattern_tier, got {d:?}"
+            );
+            assert_eq!(
+                d.final_tier,
+                RiskLevel::None,
+                "{label}: benign payload must stay Green, got {d:?}"
+            );
+            assert!(
+                d.scan_categories.is_empty(),
+                "{label}: benign payload must have zero scan_categories, got {:?}",
                 d.scan_categories
             );
         }

@@ -123,8 +123,8 @@
 "conn_ws_desc" = "Real-time cards while foregrounded and duplicate-push suppression. Background falls back to APNs because iOS suspends WebSockets.";
 
 /* Risk Levels */
-"risk_none" = "No hits";
-"risk_orange" = "Infra hit";
+"risk_none" = "Low risk";
+"risk_orange" = "Medium risk";
 "risk_red" = "Locked (Red)";
 
 /* Visibility */
@@ -145,6 +145,7 @@
 "detail_reason_missing" = "No reason provided";
 "detail_reason_label" = "Reason (agent self-reported)";
 "detail_section_scan" = "Scan Results (category × count)";
+"detail_tier_source_label" = "Tier source";
 "detail_scan_none" = "No hits";
 "detail_scan_escalated_label" = "Escalation";
 "detail_scan_escalated_value" = "Escalated";

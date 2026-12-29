@@ -4,6 +4,8 @@ import android.app.Activity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.widget.TextView
+import org.json.JSONObject
 import com.ttmuse.sentinel.ui.MarkdownTableHorizontalScrollView
 import androidx.core.view.ViewCompat
 import com.ttmuse.sentinel.model.AppLanguage
@@ -209,6 +211,101 @@ class InlineExpandedCardViewTest {
         }
 
         assertEquals("Horizontal drag inside wide table must never trigger card approve/reject decision", 0, decisionFired)
+    }
+
+    @Test
+    fun detailViewDisplaysTierSourceScanHitsAndNeutralRiskLabels516() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val view = InlineExpandedCardView(
+            context = activity,
+            onCollapse = {},
+            onDecision = { _, _ -> },
+            onExpired = {}
+        )
+        val palette = AppTheme.entries.first().palette(isDark = false)
+
+        // 1. Pattern-escalated card carries real hits + tier_source + neutral zh-Hant risk label.
+        val patternJson = JSONObject(
+            """
+            {
+              "id": "evt-516-pattern",
+              "caller": "agent",
+              "target": "openabdev/openab-sentinel",
+              "action": "留言",
+              "title": "Issue #516",
+              "reason": "status update",
+              "risk": "orange",
+              "scan": {
+                "hits": {
+                  "infra_tailnet_ip": 1,
+                  "infra_tailnet_host": 1
+                },
+                "escalated": true
+              },
+              "tier_source": "pattern: infra_tailnet_ip, infra_tailnet_host",
+              "expiry": "2099-01-01T00:00:00Z",
+              "status": "pending"
+            }
+            """.trimIndent()
+        )
+        val patternEvent = GateEvent.fromJson(patternJson)
+        assertEquals("pattern: infra_tailnet_ip, infra_tailnet_host", patternEvent.tierSource)
+        assertEquals("pattern: infra_tailnet_ip, infra_tailnet_host", patternEvent.toSpaJson().optString("tier_source"))
+
+        view.showEvent(
+            event = patternEvent,
+            isDemo = false,
+            language = AppLanguage.ZH_HANT,
+            palette = palette,
+            isDark = false,
+            swapSwipeDirection = false
+        )
+
+        val sourceView = view.findViewWithTag<TextView>("detailTierSourceText")
+        assertNotNull("Expected detailTierSourceText in detail view", sourceView)
+        assertEquals("pattern: infra_tailnet_ip, infra_tailnet_host", sourceView.text.toString())
+
+        val allTextsZh = collectAllText(view)
+        assertTrue("Expected neutral zh-Hant orange label 中風險 in $allTextsZh", allTextsZh.any { it.contains("中風險") })
+        assertFalse("Must not display misleading 基礎設施警示 in $allTextsZh", allTextsZh.any { it.contains("基礎設施警示") })
+        assertTrue("Expected infra tailnet ip hit in $allTextsZh", allTextsZh.any { it.contains("infra tailnet ip") })
+        assertTrue("Expected infra tailnet host hit in $allTextsZh", allTextsZh.any { it.contains("infra tailnet host") })
+
+        // 2. Policy-override escalated merge card (0 scan hits) displays override: merge + neutral EN label.
+        val overrideEvent = sampleEvent("evt-516-override").copy(
+            risk = RiskLevel.ORANGE,
+            scan = ScanSummary(hits = emptyMap(), escalated = false),
+            tierSource = "override: merge"
+        )
+        view.showEvent(
+            event = overrideEvent,
+            isDemo = false,
+            language = AppLanguage.EN,
+            palette = palette,
+            isDark = false,
+            swapSwipeDirection = false
+        )
+
+        val overrideSourceView = view.findViewWithTag<TextView>("detailTierSourceText")
+        assertNotNull("Expected detailTierSourceText for override card", overrideSourceView)
+        assertEquals("override: merge", overrideSourceView.text.toString())
+
+        val allTextsEn = collectAllText(view)
+        assertTrue("Expected neutral EN orange label Medium risk in $allTextsEn", allTextsEn.any { it.contains("Medium risk") })
+        assertFalse("Must not display misleading Infra hit in $allTextsEn", allTextsEn.any { it.contains("Infra hit") })
+    }
+
+    private fun collectAllText(root: View): List<String> {
+        val out = mutableListOf<String>()
+        if (root is TextView) {
+            out.add(root.text?.toString().orEmpty())
+        }
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                out.addAll(collectAllText(root.getChildAt(i)))
+            }
+        }
+        return out
     }
 
     private fun findMarkdownTableScrollView(root: View): MarkdownTableHorizontalScrollView? {

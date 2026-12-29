@@ -162,6 +162,7 @@ fn is_github_route(route: &Route) -> bool {
         || route.enrichment_token_file.is_some()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn announce(
     app: &Arc<PtApp>,
     ctx: &Ctx,
@@ -170,6 +171,7 @@ fn announce(
     req: &HeldRequest,
     hold_ttl: Duration,
     autopilot_deadline_at: Option<String>,
+    tier_decision: &crate::autopilot::TierDecision,
 ) {
     let github_route = is_github_route(route);
     let outbound_auth: Option<Vec<u8>> = req
@@ -230,7 +232,7 @@ fn announce(
         } else {
             None
         };
-        if let Err(err) = apns.publish_hold_event_with_risk_payload_and_deadline(
+        if let Err(err) = apns.publish_hold_event_with_tier_details(
             held.id.clone(),
             held.id.clone(),
             caller,
@@ -241,6 +243,8 @@ fn announce(
             held.digest.clone(),
             reason_text,
             risk,
+            tier_decision.to_scan_summary(),
+            Some(tier_decision.tier_source()),
             display.visibility,
             Some(display.raw_action),
             initial_github_login,
@@ -858,6 +862,7 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
             &req,
             app.hold.limits().hold,
             autopilot_deadline_at,
+            &tier_decision,
         );
     }
     let mut guard = Guard {

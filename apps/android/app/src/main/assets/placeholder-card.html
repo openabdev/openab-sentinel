@@ -666,8 +666,8 @@
       expiredLabel: '已過期',
       expiredSwipeHint: '左右滑動移除',
       riskRed: '🔴 紅色鎖定',
-      riskOrange: '🟠 橘色警示',
-      riskNone: '🟢 無命中',
+      riskOrange: '🟠 中風險',
+      riskNone: '🟢 低風險',
       noHits: '無命中',
       highRiskLocked: '高風險鎖定',
       lockNote: '開啟詳情檢視後可於詳情內核准',
@@ -685,6 +685,7 @@
       ghIdentity: (login) => `以 GitHub 身分 ${login} 執行`,
       ghUnknown: 'GitHub 身分未知',
       scanHeading: 'Pattern 掃描',
+      tierSourceLabel: '分級來源',
       lockedSwipeFeedback: '高風險卡片已鎖定，禁止滑動核准，請先點「看詳情」。',
       emptyDeck: '目前沒有待決 Gate 事件。可從左上角選單點「模擬事件」測試。',
       hintSwapped: '← 左滑駁回 · 右滑核准 →',
@@ -713,8 +714,8 @@
       expiredLabel: 'Expired',
       expiredSwipeHint: 'Swipe left or right to dismiss',
       riskRed: '🔴 Locked (Red)',
-      riskOrange: '🟠 Infra Warning',
-      riskNone: '🟢 No Hits',
+      riskOrange: '🟠 Medium risk',
+      riskNone: '🟢 Low risk',
       noHits: 'No hits',
       highRiskLocked: 'LOCKED',
       lockNote: 'Open detail view to review before approving',
@@ -732,6 +733,7 @@
       ghIdentity: (login) => `Acting as GitHub @${login}`,
       ghUnknown: 'GitHub identity unknown',
       scanHeading: 'Pattern Scan',
+      tierSourceLabel: 'Tier source',
       lockedSwipeFeedback: 'High-risk card is locked. Swipe to approve is disabled; tap "Details".',
       emptyDeck: 'No pending Gate events. Open the menu to simulate an event.',
       hintSwapped: '← Swipe left to deny · Right to approve →',
@@ -945,6 +947,10 @@
   function renderScanBadges(event) {
     const hits = normalizeScanHits(event.scan);
     if (hits.length === 0) {
+      if (event.tier_source && event.risk && event.risk !== 'none') {
+        const cls = event.risk === 'red' ? 'scan-chip red' : 'scan-chip';
+        return `<span class="${cls}">${escapeHtml(event.tier_source)}</span>`;
+      }
       return `<span class="scan-chip none">${escapeHtml(tr().noHits)}</span>`;
     }
     return hits.map(h => {
@@ -954,41 +960,52 @@
   }
 
   function renderScanRows(event) {
+    const t = tr();
+    const rows = [];
+    const tierSource = typeof event?.tier_source === 'string' ? event.tier_source.trim() : '';
+    if (tierSource) {
+      rows.push(`
+      <li class="sg-scan-item sg-tier-source">
+        <span>${escapeHtml(t.tierSourceLabel)}</span>
+        <span class="sg-scan-count">${escapeHtml(tierSource)}</span>
+      </li>
+    `);
+    }
     const hits = normalizeScanHits(event.scan);
     if (hits.length === 0) {
-      return `<li class="sg-scan-item"><span>${escapeHtml(tr().noHits)}</span><span class="sg-scan-count">×0</span></li>`;
-    }
-    return hits.map(h => `
+      rows.push(`<li class="sg-scan-item"><span>${escapeHtml(t.noHits)}</span><span class="sg-scan-count">×0</span></li>`);
+    } else {
+      hits.forEach(h => {
+        rows.push(`
       <li class="sg-scan-item">
         <span>${escapeHtml(formatScanCategory(h.category))}</span>
         <span class="sg-scan-count">×${escapeHtml(h.count)}</span>
       </li>
-    `).join('');
-  }
-
-  function totalScanHits(event) {
-    const raw = event?.scan?.hits || {};
-    return Object.values(raw).reduce((sum, count) => sum + (Number(count) || 0), 0);
+    `);
+      });
+    }
+    return rows.join('');
   }
 
   function riskStatusSentence(event) {
     const t = tr();
     const risk = event?.risk;
-    const hits = totalScanHits(event);
-    const actionStr = String(event?.action ?? '');
-    const rawStr = String(event?.raw_action ?? '').toUpperCase();
-    const isDelete = actionStr.startsWith('刪除') || actionStr.startsWith('刪 ') || rawStr.startsWith('DELETE ');
-    const isMerge = actionStr.startsWith('合併') || rawStr.includes('/MERGE');
+    const escalated = Boolean(event?.scan?.escalated);
+    const tierSource = typeof event?.tier_source === 'string' ? event.tier_source.trim() : '';
+    const isPatternDriver = escalated || tierSource.startsWith('pattern:');
+    const overrideCat = tierSource.startsWith('override:')
+      ? tierSource.slice('override:'.length).trim().toLowerCase()
+      : '';
     if (risk === 'red') {
-      if (hits > 0) return t.redHits;
-      if (isDelete) return t.redDelete;
-      if (isMerge) return t.redMerge;
+      if (isPatternDriver) return t.redHits;
+      if (overrideCat === 'delete') return t.redDelete;
+      if (overrideCat === 'merge') return t.redMerge;
       return t.redGeneric;
     }
     if (risk === 'orange') {
-      if (hits > 0) return t.orangeHits;
-      if (isDelete) return t.orangeDelete;
-      if (isMerge) return t.orangeMerge;
+      if (isPatternDriver) return t.orangeHits;
+      if (overrideCat === 'delete') return t.orangeDelete;
+      if (overrideCat === 'merge') return t.orangeMerge;
       return t.orangeGeneric;
     }
     return t.noSensitive;

@@ -675,8 +675,8 @@
       expiredLabel: '已過期',
       discardStamp: '移除',
       riskRed: '🔴 紅色鎖定',
-      riskOrange: '🟠 橘色警示',
-      riskNone: '🟢 無命中',
+      riskOrange: '🟠 中風險',
+      riskNone: '🟢 低風險',
       noHits: '無命中',
       highRiskLocked: '高風險鎖定',
       lockNote: '開啟詳情檢視後可於詳情內核准',
@@ -692,13 +692,20 @@
       repoPrivate: '私人 repo',
       repoPublic: '公開 repo',
       scanHeading: 'Pattern 掃描',
+      tierSourceLabel: '分級來源',
       lockedSwipeFeedback: '高風險卡片已鎖定，禁止滑動核准，請先點「看詳情」。',
       emptyDeck: '目前沒有待決 Gate 事件。可從左上角選單點「模擬事件」測試。',
       hintSwapped: '← 左滑駁回 · 右滑核准 →',
       hintDefault: '← 左滑核准 · 右滑駁回 →',
       remaining: (n) => `剩餘 ${n} 張待決`,
-      redGeneric: '命中密集，已升級——核准前須開啟',
-      orangeGeneric: '偵測到敏感項目——建議檢視詳情後決定',
+      redHits: '命中密集，已升級——核准前須開啟',
+      redDelete: '刪除操作屬高風險類別——核准前須開啟',
+      redMerge: '合併操作屬高風險類別——核准前須開啟',
+      redGeneric: '此操作屬高風險類別——核准前須開啟',
+      orangeHits: '偵測到敏感項目——建議檢視詳情後決定',
+      orangeDelete: '刪除操作屬敏感類別——建議檢視詳情後決定',
+      orangeMerge: '合併操作屬敏感類別——建議檢視詳情後決定',
+      orangeGeneric: '此操作屬敏感類別——建議檢視詳情後決定',
       noSensitive: '未偵測到敏感項目',
       scanCategories: {
         node_name: '節點名稱',
@@ -714,8 +721,8 @@
       expiredLabel: 'Expired',
       discardStamp: 'Dismiss',
       riskRed: '🔴 Locked (Red)',
-      riskOrange: '🟠 Infra Warning',
-      riskNone: '🟢 No Hits',
+      riskOrange: '🟠 Medium risk',
+      riskNone: '🟢 Low risk',
       noHits: 'No hits',
       highRiskLocked: 'LOCKED',
       lockNote: 'Open detail view to review before approving',
@@ -731,13 +738,20 @@
       repoPrivate: 'Private repo',
       repoPublic: 'Public repo',
       scanHeading: 'Pattern Scan',
+      tierSourceLabel: 'Tier source',
       lockedSwipeFeedback: 'High-risk card is locked. Swipe to approve is disabled; tap "Details".',
       emptyDeck: 'No pending Gate events. Open the menu to simulate an event.',
       hintSwapped: '← Swipe left to deny · Right to approve →',
       hintDefault: '← Swipe left to approve · Right to deny →',
       remaining: (n) => `${n} pending`,
-      redGeneric: 'Dense hits, escalated — open before approving',
-      orangeGeneric: 'Sensitive items detected — review details recommended',
+      redHits: 'Dense hits, escalated — open before approving',
+      redDelete: 'Delete is high risk — open before approving',
+      redMerge: 'Merge is high risk — open before approving',
+      redGeneric: 'High-risk action — open before approving',
+      orangeHits: 'Sensitive items detected — review details recommended',
+      orangeDelete: 'Delete is sensitive — review details recommended',
+      orangeMerge: 'Merge is sensitive — review details recommended',
+      orangeGeneric: 'Sensitive action — review details recommended',
       noSensitive: 'No sensitive items detected',
       scanCategories: {
         node_name: 'Node name',
@@ -939,6 +953,10 @@
   function renderScanBadges(event) {
     const hits = normalizeScanHits(event.scan);
     if (hits.length === 0) {
+      if (event.tier_source && event.risk && event.risk !== 'none') {
+        const cls = event.risk === 'red' ? 'scan-chip red' : 'scan-chip';
+        return `<span class="${cls}">${escapeHtml(event.tier_source)}</span>`;
+      }
       return `<span class="scan-chip none">${escapeHtml(tr().noHits)}</span>`;
     }
     return hits.map(h => {
@@ -948,22 +966,54 @@
   }
 
   function renderScanRows(event) {
+    const t = tr();
+    const rows = [];
+    const tierSource = typeof event?.tier_source === 'string' ? event.tier_source.trim() : '';
+    if (tierSource) {
+      rows.push(`
+      <li class="sg-scan-item sg-tier-source">
+        <span>${escapeHtml(t.tierSourceLabel)}</span>
+        <span class="sg-scan-count">${escapeHtml(tierSource)}</span>
+      </li>
+    `);
+    }
     const hits = normalizeScanHits(event.scan);
     if (hits.length === 0) {
-      return `<li class="sg-scan-item"><span>${escapeHtml(tr().noHits)}</span><span class="sg-scan-count">×0</span></li>`;
-    }
-    return hits.map(h => `
+      rows.push(`<li class="sg-scan-item"><span>${escapeHtml(t.noHits)}</span><span class="sg-scan-count">×0</span></li>`);
+    } else {
+      hits.forEach(h => {
+        rows.push(`
       <li class="sg-scan-item">
         <span>${escapeHtml(formatScanCategory(h.category))}</span>
         <span class="sg-scan-count">×${escapeHtml(h.count)}</span>
       </li>
-    `).join('');
+    `);
+      });
+    }
+    return rows.join('');
   }
 
-  function riskStatusSentence(risk) {
+  function riskStatusSentence(event) {
     const t = tr();
-    if (risk === 'red') return t.redGeneric;
-    if (risk === 'orange') return t.orangeGeneric;
+    const risk = event?.risk;
+    const escalated = Boolean(event?.scan?.escalated);
+    const tierSource = typeof event?.tier_source === 'string' ? event.tier_source.trim() : '';
+    const isPatternDriver = escalated || tierSource.startsWith('pattern:');
+    const overrideCat = tierSource.startsWith('override:')
+      ? tierSource.slice('override:'.length).trim().toLowerCase()
+      : '';
+    if (risk === 'red') {
+      if (isPatternDriver) return t.redHits;
+      if (overrideCat === 'delete') return t.redDelete;
+      if (overrideCat === 'merge') return t.redMerge;
+      return t.redGeneric;
+    }
+    if (risk === 'orange') {
+      if (isPatternDriver) return t.orangeHits;
+      if (overrideCat === 'delete') return t.orangeDelete;
+      if (overrideCat === 'merge') return t.orangeMerge;
+      return t.orangeGeneric;
+    }
     return t.noSensitive;
   }
 
@@ -1179,7 +1229,7 @@
         </div>
         <div class="sg-status ${escapeHtml(event.risk)}">
           <span class="sg-status-dot" aria-hidden="true"></span>
-          <span>${escapeHtml(expired ? t.expiredLabel : riskStatusSentence(event.risk))}</span>
+          <span>${escapeHtml(expired ? t.expiredLabel : riskStatusSentence(event))}</span>
         </div>
         ${actionsHtml}
       </article>

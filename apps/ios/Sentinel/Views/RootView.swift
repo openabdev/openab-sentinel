@@ -795,6 +795,20 @@ struct InlineExpandedCardView: View {
                 .font(.caption.weight(.bold))
                 .foregroundStyle(palette.textSecondary)
 
+            if let tierSource = event.tierSource, !tierSource.isEmpty {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(L10n.t("detail_tier_source_label", appState.appLanguage))
+                        .foregroundStyle(palette.textSecondary)
+                    Spacer(minLength: 8)
+                    Text(tierSource)
+                        .font(.subheadline.monospaced().weight(.semibold))
+                        .foregroundStyle(palette.textPrimary)
+                        .multilineTextAlignment(.trailing)
+                        .accessibilityIdentifier("detailTierSourceText")
+                }
+                .font(.subheadline)
+            }
+
             if event.scan.hits.isEmpty {
                 HStack {
                     Text(L10n.t("detail_scan_none", appState.appLanguage))

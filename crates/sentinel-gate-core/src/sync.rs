@@ -73,7 +73,8 @@ pub const DEFAULT_SYNC_BROADCAST_CAPACITY: usize = 256;
 /// - Worst-case legal pending count is `max_held_total = 1_024` (`ap-core/src/config.rs`).
 /// - Each [`crate::types::GateEvent`] decision-critical envelope (`id`, `cursor`, `caller`,
 ///   `target`, `action`, `title`, `payload_ref`, `reason`, `risk`, `scan`, `expiry`, `status`,
-///   resolution fields, `visibility`, `raw_action`, `github_login`, `autopilot_deadline_at`)
+///   resolution fields, `visibility`, `raw_action`, `github_login`, `autopilot_deadline_at`,
+///   `tier_source`)
 ///   is ~1-2 KiB, so `1_024 x ~2 KiB ~= 2 MiB`.
 /// - That leaves `~2 MiB` inside this `4 MiB` server wire cap for non-critical display-only
 ///   `payload` details before server-side compaction kicks in, guaranteeing every legal
@@ -1385,7 +1386,7 @@ impl From<serde_json::Error> for SyncSerializeError {
 /// `payload.truncated = true` is set **only** on cards whose payload was actually compacted.
 /// Decision-critical [`crate::types::GateEvent`] fields (`id`, `cursor`, `caller`, `target`,
 /// `action`, `title`, `payload_ref`, `reason`, `risk`, `scan`, `expiry`, `status`, resolution
-/// fields, `visibility`, `raw_action`, `github_login`, `autopilot_deadline_at`) are NEVER
+/// fields, `visibility`, `raw_action`, `github_login`, `autopilot_deadline_at`, `tier_source`) are NEVER
 /// modified or truncated. If the serialized frame still exceeds the cap after Stage 3
 /// compaction, returns [`SyncSerializeError::FrameTooLarge`] fail-closed.
 pub fn serialize_bounded_sync_message(

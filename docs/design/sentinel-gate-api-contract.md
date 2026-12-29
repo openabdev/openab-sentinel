@@ -237,6 +237,22 @@ sentinel-gate-decision-v1\n
 
 `risk` is strictly `"none"` | `"orange"` | `"red"` at the top level. `scan` never carries raw matched secrets—only category counts and `escalated`.
 
+### `scan.hits`, `scan.escalated`, and `tier_source` semantics (`#516`)
+
+- **`scan.hits`**: Maps each matched canonical pattern category to the count of **distinct** canonical hit identities observed across all scanner passes (URL path/query raw + percent-decoded, raw UTF-8 body, and recursively decoded JSON string values). Identical `(category, canonical_hit_id)` pairs seen across raw and decoded passes — or repeated verbatim multiple times in a payload — are deduplicated to `1`; multiple distinct matches of the same category (e.g., two distinct private IPv4 addresses or two distinct PEM private keys sharing a common prefix) increment the category count accordingly (`×2`, etc.). All canonical hit identities live only in an ephemeral in-memory dedup set inside the scanner and are discarded before returning; raw matched values and digests are never emitted on the wire or in audit logs.
+- **Canonical hit identity per category**:
+  - `ambiguous_encoding`, `malformed_graphql`: fixed structural sentinel (at most `×1` per request).
+  - `credential_private_key`: full-body `SHA-256` digest of `"{label}\n{canonical_body}"`, where `canonical_body` is the entire PEM body (up to `-----END ... PRIVATE KEY-----`, next `-----BEGIN `, JSON string boundary, or EOF) after unescaping JSON `\n`/`\r`/`\t`/`\uXXXX` escapes and stripping all whitespace.
+  - `credential_github_token`, `credential_aws_key`, `credential_api_token`: `SHA-256` digest of the canonical matched token after JSON `\uXXXX` unescaping and percent-decoding.
+  - `credential_sentinel_key`: `SHA-256` digest of the lowercase canonical `apk_<hex>` token after JSON `\uXXXX` unescaping and percent-decoding.
+  - `infra_tailnet_ip`, `infra_private_ip`: canonical dotted-quad IPv4 string (`a.b.c.d`).
+  - `infra_tailnet_host`: lowercase canonical `*.ts.net` hostname after JSON `\uXXXX` unescaping and percent-decoding (up to 2 passes), with leading dots and any trailing `:port` stripped.
+- **Optional `tier_source`**: Canonical secret-free string naming the policy layer that determined `risk`:
+  - `"pattern: <cat1>, <cat2>"` — iff Layer 3 strictly escalated `final_tier` above `max(base_tier, override_tier)`.
+  - `"override: <category>"` — when Layer 2 (`[tier_overrides]`) determined `final_tier`, **including ties** where `override_tier == pattern_tier`.
+  - `"base: <category>"` — when Layer 1 base tier applied.
+- **Tie consistency invariant**: `scan.escalated == true` **if and only if** `tier_source` starts with `"pattern:"` (incremental-driver semantics). On an `override_tier == pattern_tier` tie, `tier_source` is `"override: <category>"`, `scan.escalated` is `false`, and `scan.hits` still carries all matched pattern categories and real counts.
+
 ## 5. Error Table & Fail-Closed Rules
 
 Error response body (used by all handlers and extractor rejections):
