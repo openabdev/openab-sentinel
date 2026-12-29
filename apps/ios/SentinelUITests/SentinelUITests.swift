@@ -8,6 +8,7 @@ final class SentinelUITests: XCTestCase {
         app = XCUIApplication()
         app.launchArguments.append("--allow-biometrics-fallback")
         app.launchArguments.append("--use-software-device-key")
+        app.launchArguments.append("--uitest-reset-swipe-direction")
     }
 
 
@@ -55,6 +56,7 @@ final class SentinelUITests: XCTestCase {
     /// Test 2: Sign decision biometric path from the Gate cards view does not crash.
     /// If biometrics are unenrolled (fallback), approves the event and checks Decision History tab.
     func testSignDecisionBiometricPathDoesNotCrash() throws {
+        app.launchArguments.append("--uitest-seed-cards")
         app.launch()
 
         let unlockButton = app.buttons["使用 Face ID 解鎖（REAL）"]
@@ -160,6 +162,7 @@ final class SentinelUITests: XCTestCase {
     /// Swipe left on Orange card triggers approve through bridge -> Decision History,
     /// and the promoted Red locked card CANNOT be swiped left to approve.
     func testSwipeApproveAndRedCardLocked() throws {
+        app.launchArguments.append("--uitest-seed-cards")
         app.launch()
 
         let unlockButton = app.buttons["使用 Face ID 解鎖（REAL）"]
@@ -192,7 +195,12 @@ final class SentinelUITests: XCTestCase {
         let endLeft = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.35))
         start.press(forDuration: 0.05, thenDragTo: endLeft)
 
-        // Wait for fly-out animation + bridge signDecision -> next card (Red locked) promoted.
+        // Wait for fly-out animation + bridge signDecision -> Orange card removed and Red locked card promoted.
+        let orangeRemoved = expectation(
+            for: NSPredicate(format: "exists == false"),
+            evaluatedWith: webView.staticTexts["開 issue"].firstMatch
+        )
+        wait(for: [orangeRemoved], timeout: 6)
         let redTitle = webView.staticTexts["新增測試憑證範例設定（紅色鎖定）"].firstMatch
         XCTAssertTrue(redTitle.waitForExistence(timeout: 6), "Red locked card should promote to top after Orange card left-swipe approve")
 
@@ -217,6 +225,7 @@ final class SentinelUITests: XCTestCase {
 
     /// Test 4: Toggling '交換左右滑動方向' in Settings swaps mapping to Right = approve (Go).
     func testSwappedSwipeDirectionSetting() throws {
+        app.launchArguments.append("--uitest-seed-cards")
         app.launch()
 
         let unlockButton = app.buttons["使用 Face ID 解鎖（REAL）"]
@@ -233,14 +242,17 @@ final class SentinelUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["設定"].firstMatch.waitForExistence(timeout: 5), "Settings navigation bar should appear")
 
         let swapSwitch = app.switches["交換左右滑動方向"]
+        scrollToElement(swapSwitch)
         XCTAssertTrue(swapSwitch.waitForExistence(timeout: 5), "Swap swipe direction toggle should exist")
         if (swapSwitch.value as? String) != "1" {
             swapSwitch.coordinate(withNormalizedOffset: CGVector(dx: 0.90, dy: 0.5)).tap()
             sleep(1)
         }
         XCTAssertEqual(swapSwitch.value as? String, "1", "Swap swipe direction toggle should be ON")
+        let swappedSubtitle = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '右滑 = 准'")).firstMatch
+        scrollToElement(swappedSubtitle)
         XCTAssertTrue(
-            app.staticTexts.matching(NSPredicate(format: "label CONTAINS '右滑 = 准'")).firstMatch.waitForExistence(timeout: 3),
+            swappedSubtitle.waitForExistence(timeout: 3),
             "Settings subtitle should confirm Right = approve"
         )
 
@@ -269,6 +281,7 @@ final class SentinelUITests: XCTestCase {
         // Restore default swipe direction (OFF) so subsequent tests see the default UserDefaults state.
         openDrawerAndSelect("drawerItem_settings")
         let restoreSwitch = app.switches["交換左右滑動方向"]
+        scrollToElement(restoreSwitch)
         if restoreSwitch.waitForExistence(timeout: 5), (restoreSwitch.value as? String) == "1" {
             restoreSwitch.coordinate(withNormalizedOffset: CGVector(dx: 0.90, dy: 0.5)).tap()
         }
@@ -278,6 +291,7 @@ final class SentinelUITests: XCTestCase {
     /// but tapping '看詳情' exposes Approve ('✓') inside Detail view,
     /// which routes through signDecision, dismisses the sheet, and records evt_proto_1731 as approve.
     func testRedCardApproveInsideDetailView() throws {
+        app.launchArguments.append("--uitest-seed-cards")
         app.launch()
 
         let unlockButton = app.buttons["使用 Face ID 解鎖（REAL）"]
@@ -297,6 +311,12 @@ final class SentinelUITests: XCTestCase {
         let start = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.80, dy: 0.35))
         let endLeft = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.35))
         start.press(forDuration: 0.05, thenDragTo: endLeft)
+
+        let orangeRemoved = expectation(
+            for: NSPredicate(format: "exists == false"),
+            evaluatedWith: webView.staticTexts["開 issue"].firstMatch
+        )
+        wait(for: [orangeRemoved], timeout: 6)
 
         let redTitle = webView.staticTexts["新增測試憑證範例設定（紅色鎖定）"].firstMatch
         XCTAssertTrue(redTitle.waitForExistence(timeout: 6), "Red locked card should be on top")
@@ -444,6 +464,7 @@ final class SentinelUITests: XCTestCase {
 
         // Trigger @State pairingMessage in SettingsView
         let pairBtn = app.buttons.matching(NSPredicate(format: "label CONTAINS '配對'")).firstMatch
+        scrollToElement(pairBtn)
         XCTAssertTrue(pairBtn.waitForExistence(timeout: 5))
         pairBtn.tap()
         let msgPredicate = NSPredicate(format: "label CONTAINS '請先輸入' OR label CONTAINS '[STUB] 配對流程'")
@@ -469,6 +490,7 @@ final class SentinelUITests: XCTestCase {
     /// Triggers ephemeral DOM feedback inside WKWebView (#swipeFeedback), switches
     /// cards -> history -> settings -> cards, and asserts the DOM state survives.
     func testCardsWebViewStateSurvivesDestinationSwitches() throws {
+        app.launchArguments.append("--uitest-seed-cards")
         app.launch()
 
         let unlockButton = app.buttons["使用 Face ID 解鎖（REAL）"]
@@ -495,6 +517,12 @@ final class SentinelUITests: XCTestCase {
         let start = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.80, dy: 0.35))
         let endLeft = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.35))
         start.press(forDuration: 0.05, thenDragTo: endLeft)
+
+        let orangeRemoved = expectation(
+            for: NSPredicate(format: "exists == false"),
+            evaluatedWith: webView.staticTexts["開 issue"].firstMatch
+        )
+        wait(for: [orangeRemoved], timeout: 6)
 
         let redTitle = webView.staticTexts["新增測試憑證範例設定（紅色鎖定）"].firstMatch
         XCTAssertTrue(redTitle.waitForExistence(timeout: 6), "Red locked card should promote to top")
