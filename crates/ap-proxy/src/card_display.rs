@@ -1097,62 +1097,53 @@ pub fn build_card_display_localized(
             }
 
             // --- GitHub Actions Runs / Jobs / Workflow Dispatches (#499) ---
+            // Main title stays action-focused; enriched workflow name belongs in the subtitle
+            // (`{workflow} · run #{id}`) to match `update_hold_display_metadata`.
             ("POST", ["actions", "runs", id, "rerun"]) => {
-                let base = if is_en { "Rerun CI" } else { "重跑 CI" };
-                let action = match enriched.as_deref() {
-                    Some(wf) => format_prefixed_card_title(base, wf),
-                    None => base.to_string(),
-                };
+                let action = if is_en { "Rerun CI" } else { "重跑 CI" }.to_string();
                 let run_id = sanitize_single_line(&percent_decode_utf8(id), 32);
-                let title = if run_id.is_empty() {
-                    String::new()
-                } else {
-                    format!("run #{run_id}")
+                let title = match (enriched.as_deref(), run_id.is_empty()) {
+                    (Some(wf), false) => format_workflow_run_title(wf, &run_id),
+                    (Some(wf), true) => wf.to_string(),
+                    (None, false) => format!("run #{run_id}"),
+                    (None, true) => String::new(),
                 };
                 Some((action, title))
             }
             ("POST", ["actions", "runs", id, "rerun-failed-jobs"]) => {
-                let base = if is_en {
+                let action = if is_en {
                     "Rerun failed CI"
                 } else {
                     "重跑失敗的 CI"
-                };
-                let action = match enriched.as_deref() {
-                    Some(wf) => format_prefixed_card_title(base, wf),
-                    None => base.to_string(),
-                };
+                }
+                .to_string();
                 let run_id = sanitize_single_line(&percent_decode_utf8(id), 32);
-                let title = if run_id.is_empty() {
-                    String::new()
-                } else {
-                    format!("run #{run_id}")
+                let title = match (enriched.as_deref(), run_id.is_empty()) {
+                    (Some(wf), false) => format_workflow_run_title(wf, &run_id),
+                    (Some(wf), true) => wf.to_string(),
+                    (None, false) => format!("run #{run_id}"),
+                    (None, true) => String::new(),
                 };
                 Some((action, title))
             }
             ("POST", ["actions", "runs", id, "cancel" | "force-cancel"]) => {
-                let base = if is_en { "Cancel CI" } else { "取消 CI" };
-                let action = match enriched.as_deref() {
-                    Some(wf) => format_prefixed_card_title(base, wf),
-                    None => base.to_string(),
-                };
+                let action = if is_en { "Cancel CI" } else { "取消 CI" }.to_string();
                 let run_id = sanitize_single_line(&percent_decode_utf8(id), 32);
-                let title = if run_id.is_empty() {
-                    String::new()
-                } else {
-                    format!("run #{run_id}")
+                let title = match (enriched.as_deref(), run_id.is_empty()) {
+                    (Some(wf), false) => format_workflow_run_title(wf, &run_id),
+                    (Some(wf), true) => wf.to_string(),
+                    (None, false) => format!("run #{run_id}"),
+                    (None, true) => String::new(),
                 };
                 Some((action, title))
             }
             ("POST", ["actions", "jobs", id, "rerun"]) => {
-                let base = if is_en {
+                let action = if is_en {
                     "Rerun CI job"
                 } else {
                     "重跑 CI job"
-                };
-                let action = match enriched.as_deref() {
-                    Some(wf) => format_prefixed_card_title(base, wf),
-                    None => base.to_string(),
-                };
+                }
+                .to_string();
                 let job_id = sanitize_single_line(&percent_decode_utf8(id), 32);
                 let title = if job_id.is_empty() {
                     String::new()
@@ -1167,17 +1158,11 @@ pub fn build_card_display_localized(
                 } else {
                     "觸發 workflow"
                 };
-                let wf_name = enriched.clone().or_else(|| {
-                    let s = sanitize_card_title(&percent_decode_utf8(workflow));
-                    if s.is_empty() {
-                        None
-                    } else {
-                        Some(s)
-                    }
-                });
-                let action = match wf_name.as_deref() {
-                    Some(wf) => format_prefixed_card_title(base, wf),
-                    None => base.to_string(),
+                let wf_name = sanitize_card_title(&percent_decode_utf8(workflow));
+                let action = if wf_name.is_empty() {
+                    base.to_string()
+                } else {
+                    format_prefixed_card_title(base, &wf_name)
                 };
                 let git_ref = json_str_field(json_body.as_ref(), "ref", MAX_REF_CHARS);
                 let title = git_ref.map(|r| format!("ref: {r}")).unwrap_or_default();
@@ -1428,58 +1413,195 @@ fn parse_top_level_resource_type(segs: &[&str]) -> Option<&'static str> {
     }
 }
 
+fn is_secret_collection_name(base_lower: &str) -> bool {
+    matches!(
+        base_lower,
+        "secrets"
+            | "secret"
+            | "tokens"
+            | "token"
+            | "credentials"
+            | "credential"
+            | "passwords"
+            | "password"
+    )
+}
+
+fn is_sensitive_kv_key(key_lower: &str) -> bool {
+    const EXACT_OR_SUFFIX: &[&str] = &[
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "api_key",
+        "apikey",
+        "key",
+        "auth",
+        "credential",
+        "bearer",
+        "jwt",
+        "signature",
+        "sig",
+    ];
+    EXACT_OR_SUFFIX.iter().any(|k| {
+        key_lower == *k
+            || key_lower.ends_with(&format!("_{k}"))
+            || key_lower.ends_with(&format!("-{k}"))
+    })
+}
+
 fn looks_like_secret_segment(seg: &str) -> bool {
-    const SECRET_PREFIXES: &[&str] = &[
+    // Official GitHub token prefixes (incl. `ghr_` refresh tokens) and common provider prefixes,
+    // scanned at arbitrary positions within the raw or percent-decoded segment (B11 F1).
+    const SECRET_SUBSTRINGS: &[&str] = &[
         "ghp_",
         "gho_",
-        "ghs_",
         "ghu_",
+        "ghs_",
+        "ghr_",
         "github_pat_",
         "sk-",
         "xoxb-",
         "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
         "AKIA",
+        "ASIA",
+        "glpat-",
+        "npm_",
+        "pypi-",
     ];
-    SECRET_PREFIXES.iter().any(|p| seg.starts_with(p))
+    let decoded = percent_decode_utf8(seg);
+    for candidate in [seg, decoded.as_str()] {
+        if SECRET_SUBSTRINGS.iter().any(|p| candidate.contains(p)) {
+            return true;
+        }
+        // Detect embedded `key=value` credential shapes anywhere in the segment (including `;k=v`).
+        for part in candidate.split([';', '&', ',']) {
+            if let Some((raw_k, raw_v)) = part.split_once('=') {
+                if !raw_v.is_empty() && is_sensitive_kv_key(&raw_k.to_ascii_lowercase()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `seg` (raw or percent-decoded, after stripping `;matrix` params) is a raw
+/// identifier that should be masked as `<id>` on the card face: UUID, >= 16-char hex hash
+/// (SHA-1/SHA-256), or pure numeric ID (B4 F2).
+fn looks_like_opaque_identifier(seg: &str) -> bool {
+    let base = seg.split(';').next().unwrap_or(seg);
+    let decoded = percent_decode_utf8(base);
+    for candidate in [base, decoded.as_str()] {
+        if candidate.is_empty() {
+            continue;
+        }
+        // Pure numeric ID
+        if candidate.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        // Hex hash (SHA-1, SHA-256, long hex IDs >= 16 chars)
+        if candidate.len() >= 16 && candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return true;
+        }
+        // Canonical 8-4-4-4-12 UUID
+        if candidate.len() == 36 {
+            let bytes = candidate.as_bytes();
+            let hyphens_ok =
+                bytes[8] == b'-' && bytes[13] == b'-' && bytes[18] == b'-' && bytes[23] == b'-';
+            let hex_ok = bytes
+                .iter()
+                .enumerate()
+                .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit());
+            if hyphens_ok && hex_ok {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Format a sanitized concrete path for truly unmapped routes (`#499`).
 ///
-/// Query/fragment strings are already stripped before calling this helper. This further removes
-/// Unicode format (`Cf`) and control/whitespace characters, redacts obvious secret/token segments,
-/// and caps length to [`MAX_UNMAPPED_PATH_CHARS`]. Never returns generic `"resource"`.
+/// - Query/fragment strings are already stripped before calling this helper.
+/// - Removes Unicode format (`Cf`) and control/whitespace characters.
+/// - Strips `;matrix` path parameters before classification; redacts credential shapes anywhere
+///   in a segment and all segments following a secret collection (empty segments never reset
+///   the secret-subtree state, B4 F3 / B11 F1).
+/// - Masks raw opaque identifiers (SHA-1, SHA-256, UUID, numeric IDs) as `<id>` (B4 F2).
+/// - Truncates strictly on path-segment boundaries (never slicing `<redacted>` or a secret
+///   segment in half) with total length strictly `<= MAX_UNMAPPED_PATH_CHARS` including `…`
+///   (B4 F1 / B4 F2). Never returns generic `"resource"`.
 fn format_unmapped_concrete_path(segs: &[&str]) -> String {
     if segs.is_empty() {
         return "/".to_string();
     }
     let mut out_segs: Vec<String> = Vec::with_capacity(segs.len());
-    let mut prev_was_secret_collection = false;
+    let mut in_secret_subtree = false;
     for raw in segs {
         let cleaned: String = raw
             .chars()
             .filter(|&c| !is_unicode_format_char(c) && !c.is_control() && !c.is_whitespace())
             .collect();
         if cleaned.is_empty() {
-            prev_was_secret_collection = false;
+            // Empty / stripped segment must NEVER reset `in_secret_subtree` (B4 F3).
             continue;
         }
-        let lower = cleaned.to_ascii_lowercase();
-        if prev_was_secret_collection || looks_like_secret_segment(&cleaned) {
+        if in_secret_subtree || looks_like_secret_segment(&cleaned) {
             out_segs.push("<redacted>".to_string());
-            prev_was_secret_collection = false;
+            continue;
+        }
+        // Strip `;matrix` path parameters before collection classification (B11 F1).
+        let base = cleaned.split(';').next().unwrap_or(&cleaned);
+        if base.is_empty() {
+            continue;
+        }
+        let base_decoded = percent_decode_utf8(base);
+        let base_lower = base_decoded.to_ascii_lowercase();
+        if is_secret_collection_name(&base_lower) {
+            in_secret_subtree = true;
+            out_segs.push(base.to_string());
+        } else if looks_like_opaque_identifier(&cleaned) {
+            out_segs.push("<id>".to_string());
         } else {
-            prev_was_secret_collection = matches!(
-                lower.as_str(),
-                "secrets" | "tokens" | "credentials" | "passwords"
-            );
-            out_segs.push(cleaned);
+            out_segs.push(base.to_string());
         }
     }
     if out_segs.is_empty() {
         return "/".to_string();
     }
-    let joined = format!("/{}", out_segs.join("/"));
-    sanitize_single_line(&joined, MAX_UNMAPPED_PATH_CHARS)
+    let full = format!("/{}", out_segs.join("/"));
+    if full.chars().count() <= MAX_UNMAPPED_PATH_CHARS {
+        return full;
+    }
+    // Truncate on segment boundaries, reserving 2 chars for `"/…"` so total <= 80 chars (B4 F1/F2).
+    const ELLIPSIS_SUFFIX: &str = "/…";
+    let budget = MAX_UNMAPPED_PATH_CHARS.saturating_sub(ELLIPSIS_SUFFIX.chars().count());
+    let mut acc = String::new();
+    let mut acc_chars = 0usize;
+    for seg in &out_segs {
+        let seg_chars = seg.chars().count();
+        if acc_chars + 1 + seg_chars <= budget {
+            acc.push('/');
+            acc.push_str(seg);
+            acc_chars += 1 + seg_chars;
+        } else {
+            break;
+        }
+    }
+    if !acc.is_empty() {
+        acc.push_str(ELLIPSIS_SUFFIX);
+        return acc;
+    }
+    // Single leading segment alone exceeded budget (already guaranteed non-secret and not
+    // `<redacted>` / `<id>`, which are <= 10 chars). Cap strictly at MAX_UNMAPPED_PATH_CHARS.
+    let take_chars = MAX_UNMAPPED_PATH_CHARS.saturating_sub(2); // '/' + '…'
+    let prefix: String = out_segs[0].chars().take(take_chars).collect();
+    format!("/{prefix}…")
 }
 
 /// Shorten a hex commit SHA (>= 7 hex chars) to 7 chars, or sanitize a non-SHA ref up to 32 chars.
@@ -2474,9 +2596,7 @@ mod tests {
     fn assert_closed_verb_grammar(action: &str) {
         let first_word = action.split_whitespace().next().unwrap_or("");
         assert!(
-            ALLOWED_ACTION_VERBS
-                .iter()
-                .any(|v| first_word == *v || first_word.starts_with(v)),
+            ALLOWED_ACTION_VERBS.contains(&first_word),
             "mapped action {action:?} must start with one of {ALLOWED_ACTION_VERBS:?}, got {first_word:?}"
         );
     }
@@ -4956,24 +5076,37 @@ mod tests {
             assert_not_vague(&d.action);
         }
 
-        // Truly unmapped routes fall back to the sanitized concrete path, never `"resource"` (#499).
+        // Truly unmapped routes fall back to the sanitized concrete path with opaque identifiers
+        // (SHA-1/SHA-256/UUID/numeric IDs) masked as `<id>` and never `"resource"` (#499, B4 F2).
         let unmapped_concrete = [
             (
                 "POST",
                 format!("/repos/org/demo/{sha1}"),
-                format!("POST /{sha1}"),
+                "POST /<id>".to_string(),
+                "org/demo",
+            ),
+            (
+                "POST",
+                format!("/repos/org/demo/{sha256}"),
+                "POST /<id>".to_string(),
+                "org/demo",
+            ),
+            (
+                "POST",
+                format!("/repos/org/demo/{uuid}"),
+                "POST /<id>".to_string(),
                 "org/demo",
             ),
             (
                 "DELETE",
                 "/123456789".to_string(),
-                "DELETE /123456789".to_string(),
+                "DELETE /<id>".to_string(),
                 "api.github.com",
             ),
             (
                 "POST",
                 format!("/%34{}", &sha1[1..]),
-                format!("POST /%34{}", &sha1[1..]),
+                "POST /<id>".to_string(),
                 "api.github.com",
             ),
         ];
@@ -4983,6 +5116,10 @@ mod tests {
             assert_eq!(d.action, want_action, "mismatch for {method} {path}");
             assert_eq!(d.target, want_target, "target mismatch for {method} {path}");
             assert!(!d.action.contains("resource"));
+            assert!(!d.action.contains(sha1));
+            assert!(!d.action.contains(sha256));
+            assert!(!d.action.contains(uuid));
+            assert!(!d.action.contains("123456789"));
             assert_not_vague(&d.action);
         }
     }
@@ -5755,7 +5892,8 @@ mod tests {
         assert_eq!(dispatch.action, "觸發 workflow · ios-ci.yml");
         assert_eq!(dispatch.title, "ref: main");
 
-        // With workflow name enrichment (zh-TW and en)
+        // With workflow name enrichment (zh-TW and en): main title stays action-focused,
+        // workflow name is placed in the subtitle (`ios-ci · run #...`, B5 F1).
         let enriched_zh = build_card_display_localized(
             "POST",
             "/repos/openabdev/openab-sentinel/actions/runs/52410794545/rerun-failed-jobs",
@@ -5766,8 +5904,8 @@ mod tests {
             DisplayLocale::ZhHant,
         );
         assert!(enriched_zh.mapped);
-        assert_eq!(enriched_zh.action, "重跑失敗的 CI · ios-ci");
-        assert_eq!(enriched_zh.title, "run #52410794545");
+        assert_eq!(enriched_zh.action, "重跑失敗的 CI");
+        assert_eq!(enriched_zh.title, "ios-ci · run #52410794545");
 
         let enriched_en = build_card_display_localized(
             "POST",
@@ -5779,8 +5917,8 @@ mod tests {
             DisplayLocale::En,
         );
         assert!(enriched_en.mapped);
-        assert_eq!(enriched_en.action, "Rerun failed CI · ios-ci");
-        assert_eq!(enriched_en.title, "run #52410794545");
+        assert_eq!(enriched_en.action, "Rerun failed CI");
+        assert_eq!(enriched_en.title, "ios-ci · run #52410794545");
     }
 
     #[test]
@@ -5830,7 +5968,7 @@ mod tests {
             (
                 "POST",
                 "/repos/openabdev/openab-sentinel/actions/runs/52410794545/future-op",
-                "POST /actions/runs/52410794545/future-op",
+                "POST /actions/runs/<id>/future-op",
                 "openabdev/openab-sentinel",
             ),
             (
@@ -5952,5 +6090,181 @@ mod tests {
         );
         assert_eq!(status.action, "改 commit status");
         assert_eq!(status.title, "success (4d4d7fa) · ci/build");
+    }
+
+    #[test]
+    fn unmapped_concrete_path_truncation_respects_80_char_cap_and_segment_boundaries_r2() {
+        // B4 F1: exact boundary — 80 chars fits without ellipsis; 81+ chars truncates strictly <= 80 incl. `…`.
+        let exact_80 = format!("/repos/o/r/{}", "x".repeat(79));
+        let d80 = build_card_display("POST", &exact_80, None, "api.github.com", None, None);
+        let path80 = d80.action.strip_prefix("POST ").unwrap();
+        assert_eq!(path80.chars().count(), 80);
+        assert!(!path80.contains('…'));
+
+        let over_80_single = format!("/repos/o/r/{}", "x".repeat(95));
+        let d_single =
+            build_card_display("POST", &over_80_single, None, "api.github.com", None, None);
+        let path_single = d_single.action.strip_prefix("POST ").unwrap();
+        assert!(
+            path_single.chars().count() <= MAX_UNMAPPED_PATH_CHARS,
+            "single-segment truncation exceeded 80 chars: {} ({path_single})",
+            path_single.chars().count()
+        );
+        assert!(path_single.ends_with('…'));
+
+        // B4 F2: multi-segment truncation cuts cleanly at segment boundary and never slices `<redacted>`.
+        let long_prefix = format!(
+            "/repos/o/r/{}/{}/{}/secrets/MY_SUPER_SECRET_VALUE",
+            "alpha".repeat(5),
+            "beta".repeat(5),
+            "gamma".repeat(5)
+        );
+        let d_multi = build_card_display("POST", &long_prefix, None, "api.github.com", None, None);
+        let path_multi = d_multi.action.strip_prefix("POST ").unwrap();
+        assert!(
+            path_multi.chars().count() <= MAX_UNMAPPED_PATH_CHARS,
+            "multi-segment truncation exceeded 80 chars: {} ({path_multi})",
+            path_multi.chars().count()
+        );
+        assert!(
+            path_multi.ends_with("/…"),
+            "must truncate on segment boundary with `/…`, got {path_multi}"
+        );
+        assert!(!path_multi.contains("MY_SUPER_SECRET_VALUE"));
+        assert!(!path_multi.contains("<redac"));
+
+        // Even when `<redacted>` lands right at the 80-char boundary, it is dropped cleanly rather than sliced.
+        let boundary_redacted =
+            format!("/repos/o/r/{}/ghp_very_secret_token_value", "p".repeat(72));
+        let d_red = build_card_display(
+            "POST",
+            &boundary_redacted,
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        let path_red = d_red.action.strip_prefix("POST ").unwrap();
+        assert!(path_red.chars().count() <= MAX_UNMAPPED_PATH_CHARS);
+        assert!(path_red.ends_with("/…"));
+        assert!(!path_red.contains("ghp_"));
+        assert!(!path_red.contains("<redac"));
+    }
+
+    #[test]
+    fn unmapped_secret_collection_redacts_across_empty_segments_and_deep_subtrees_r2() {
+        // B4 F3: `/secrets//TOKEN` (both via double slash and stripped-empty segment) must redact TOKEN.
+        let double_slash = build_card_display(
+            "POST",
+            "/repos/o/r/custom/secrets//TOP_SECRET_TOKEN",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert_eq!(double_slash.action, "POST /custom/secrets/<redacted>");
+        assert!(!double_slash.action.contains("TOP_SECRET_TOKEN"));
+
+        // Direct helper check with explicit empty segment in slice (empty segment must not reset state).
+        assert_eq!(
+            format_unmapped_concrete_path(&["custom", "secrets", "", "TOP_SECRET_TOKEN"]),
+            "/custom/secrets/<redacted>"
+        );
+        assert_eq!(
+            format_unmapped_concrete_path(&["custom", "secrets", "\u{202E}", "TOP_SECRET_TOKEN"]),
+            "/custom/secrets/<redacted>"
+        );
+
+        // B4 F3: 3-segment subtree after `secrets` (`.../secrets/ORG/TOKEN`) redacts ALL subsequent segments.
+        let three_seg = build_card_display(
+            "POST",
+            "/repos/o/r/custom/secrets/MY_ORG/MY_TOKEN",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert_eq!(
+            three_seg.action,
+            "POST /custom/secrets/<redacted>/<redacted>"
+        );
+        assert!(!three_seg.action.contains("MY_ORG"));
+        assert!(!three_seg.action.contains("MY_TOKEN"));
+    }
+
+    #[test]
+    fn unmapped_redaction_covers_matrix_params_embedded_kv_and_ghr_tokens_r2() {
+        // B11 F1 (1): `;matrix` path parameters on secret collection do not bypass redaction.
+        let matrix = build_card_display(
+            "POST",
+            "/repos/o/r/custom/secrets;matrix=1/LEAKED_SECRET",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert_eq!(matrix.action, "POST /custom/secrets/<redacted>");
+        assert!(!matrix.action.contains("LEAKED_SECRET"));
+        assert!(!matrix.action.contains("matrix"));
+
+        // B11 F1 (2): embedded `token=<value>` / `key=value` shapes anywhere in a segment are redacted.
+        let kv = build_card_display(
+            "POST",
+            "/v1/custom/foo;token=super_secret_val/bar",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert_eq!(kv.action, "POST /v1/custom/<redacted>/bar");
+        assert!(!kv.action.contains("super_secret_val"));
+
+        let kv_bare = build_card_display(
+            "POST",
+            "/v1/custom/api_key=live_secret_999/run",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert_eq!(kv_bare.action, "POST /v1/custom/<redacted>/run");
+        assert!(!kv_bare.action.contains("live_secret_999"));
+
+        // B11 F1 (3): GitHub App refresh token `ghr_` (including non-prefix position) is redacted.
+        let ghr = build_card_display(
+            "POST",
+            "/v1/custom/prefix-ghr_1234567890abcdef/refresh",
+            None,
+            "api.github.com",
+            None,
+            None,
+        );
+        assert_eq!(ghr.action, "POST /v1/custom/<redacted>/refresh");
+        assert!(!ghr.action.contains("ghr_"));
+        assert!(!ghr.action.contains("1234567890abcdef"));
+    }
+
+    #[test]
+    fn unmapped_actions_run_future_op_does_not_trigger_enrichment_r2() {
+        // B5 F2: unmapped `/actions/runs/{id}/future-op` must NOT set `actions_run_id` or request
+        // enrichment, and must NOT produce `UNAVAILABLE_TITLE_LABEL`.
+        let route = test_github_route(None);
+        let path = "/repos/openabdev/openab-sentinel/actions/runs/52410794545/future-op";
+        let card = ap_core::github::classify_card_base("POST", path, None);
+        assert_eq!(card.actions_run_id, None);
+        assert_eq!(card.enrichment_status, "not_applicable");
+        assert_eq!(
+            enriched_card_title_for_request(&route, &card, "POST", path, None),
+            None
+        );
+
+        // Non-POST method on a known action name also must not trigger enrichment.
+        let get_card = ap_core::github::classify_card_base(
+            "DELETE",
+            "/repos/openabdev/openab-sentinel/actions/runs/52410794545/rerun",
+            None,
+        );
+        assert_eq!(get_card.actions_run_id, None);
+        assert_eq!(get_card.enrichment_status, "not_applicable");
     }
 }

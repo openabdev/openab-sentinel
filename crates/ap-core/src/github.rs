@@ -1110,13 +1110,17 @@ pub fn classify_card_base(method: &str, path: &str, body: Option<&[u8]>) -> GitH
     } else {
         None
     };
-    let actions_run_id = if segs.len() >= 6
+    let actions_run_id = if method.eq_ignore_ascii_case("POST")
+        && segs.len() == 7
         && segs[0] == "repos"
         && !segs[1].is_empty()
         && !segs[2].is_empty()
         && segs[3] == "actions"
         && segs[4] == "runs"
-    {
+        && matches!(
+            segs[6],
+            "rerun" | "rerun-failed-jobs" | "cancel" | "force-cancel"
+        ) {
         parse_pr_number(segs[5])
     } else {
         None

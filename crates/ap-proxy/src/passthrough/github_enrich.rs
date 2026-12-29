@@ -1577,4 +1577,30 @@ mod tests {
 
         server.abort();
     }
+
+    #[test]
+    fn unmapped_actions_run_future_op_skips_enrichment_r2() {
+        let route = Route {
+            name: "github".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            error_shape: ap_core::config::ErrorShape::default(),
+            surrogate_header: "authorization".to_string(),
+            credential_header: "authorization".to_string(),
+            credential_scheme: "Bearer".to_string(),
+            pass_headers: vec![],
+            mode: ap_core::config::RouteMode::Passthrough,
+            keep_auth_headers: vec![],
+            hold_mode: ap_core::config::HoldMode::Async,
+            async_hold_secs: 30,
+            dry_run: false,
+            enrichment_token_file: None,
+        };
+        let path = "/repos/openabdev/openab-sentinel/actions/runs/52410794545/future-op";
+        let card = classify_card_base("POST", path, None);
+        assert_eq!(card.actions_run_id, None);
+        assert_eq!(card.enrichment_status, "not_applicable");
+        assert!(!card_wants_enrich(&card));
+        assert_eq!(enrichment_target_key(&route, &card), None);
+    }
 }
