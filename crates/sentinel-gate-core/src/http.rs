@@ -24,8 +24,9 @@ use crate::types::{
     DisplayLocale, EventStatus, PairingCompleteRequest, PairingOptionsRequest,
     PairingOptionsResponse, PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest,
     PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsRequest, RevokeDeviceResponse,
-    SignedAutopilotToggleRequest, SignedDecisionRequest, UpdateApnsRequest, UpdateFcmRequest,
-    UpdateLocaleRequest, UpdateTierOverrideRequest,
+    SignedAutopilotToggleRequest, SignedDecisionRequest, UpdateApnsRequest,
+    UpdateAutopilotPreferencesRequest, UpdateFcmRequest, UpdateLocaleRequest,
+    UpdateTierOverrideRequest,
 };
 
 /// Maximum body size allowed on `POST /api/v1/pairing/complete` (16 KiB).
@@ -97,6 +98,7 @@ pub enum GateRoute {
     SubmitDecision,
     GetAutopilotStatus,
     SetAutopilotMode,
+    UpdateAutopilotPreferences,
     GetTierOverrides,
     UpdateTierOverride,
 }
@@ -134,6 +136,7 @@ impl GateRoute {
         Self::SubmitDecision,
         Self::GetAutopilotStatus,
         Self::SetAutopilotMode,
+        Self::UpdateAutopilotPreferences,
         Self::GetTierOverrides,
         Self::UpdateTierOverride,
     ];
@@ -157,7 +160,7 @@ impl GateRoute {
             | Self::PasskeyAuthComplete
             | Self::SubmitDecision
             | Self::SetAutopilotMode => Method::POST,
-            Self::UpdateTierOverride => Method::PUT,
+            Self::UpdateAutopilotPreferences | Self::UpdateTierOverride => Method::PUT,
             Self::UpdateApns | Self::UpdateFcm | Self::UpdateLocale => Method::PATCH,
             Self::DeleteApns | Self::DeleteFcm | Self::RevokeDevice => Method::DELETE,
         }
@@ -183,7 +186,9 @@ impl GateRoute {
             Self::ListEvents => "/api/v1/events",
             Self::GetEvent => "/api/v1/events/{event_id}",
             Self::SubmitDecision => "/api/v1/decisions",
-            Self::GetAutopilotStatus | Self::SetAutopilotMode => "/api/v1/autopilot",
+            Self::GetAutopilotStatus
+            | Self::SetAutopilotMode
+            | Self::UpdateAutopilotPreferences => "/api/v1/autopilot",
             Self::GetTierOverrides | Self::UpdateTierOverride => "/api/v1/tier-overrides",
         }
     }
@@ -219,6 +224,7 @@ pub fn build_router(store: GateStore) -> Router {
             GateRoute::SubmitDecision => post(submit_decision),
             GateRoute::GetAutopilotStatus => get(get_autopilot_status),
             GateRoute::SetAutopilotMode => post(set_autopilot_mode),
+            GateRoute::UpdateAutopilotPreferences => put(update_autopilot_preferences),
             GateRoute::GetTierOverrides => get(get_tier_overrides),
             GateRoute::UpdateTierOverride => put(update_tier_override),
         };
@@ -1345,7 +1351,7 @@ async fn get_autopilot_status(
         bearer.as_deref(),
         now,
     )?;
-    let status = store.get_autopilot_status()?;
+    let status = store.get_autopilot_status_for_identity(&peer.tailnet_identity)?;
     Ok((StatusCode::OK, Json(status)))
 }
 
@@ -1358,6 +1364,27 @@ async fn set_autopilot_mode(
     let req: SignedAutopilotToggleRequest = read_json_body(body, DEFAULT_JSON_MAX_BYTES).await?;
     let status =
         store.set_autopilot_mode(&req, &peer.tailnet_identity, OffsetDateTime::now_utc())?;
+    Ok((StatusCode::OK, Json(status)))
+}
+
+async fn update_autopilot_preferences(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let bearer = extract_bearer_token(&headers);
+    let now = OffsetDateTime::now_utc();
+    let (device_id, _session_hash) = store.check_peer_feed_access_with_session(
+        &peer.tailnet_identity,
+        bearer.as_deref(),
+        now,
+    )?;
+    let req: UpdateAutopilotPreferencesRequest =
+        read_json_body(body, DEFAULT_JSON_MAX_BYTES).await?;
+    let status =
+        store.update_autopilot_preferences(&peer.tailnet_identity, Some(&device_id), &req, now)?;
     Ok((StatusCode::OK, Json(status)))
 }
 

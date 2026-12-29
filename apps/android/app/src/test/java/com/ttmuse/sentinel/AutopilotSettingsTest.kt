@@ -4,6 +4,7 @@ import com.ttmuse.sentinel.crypto.CanonicalPayloads
 import com.ttmuse.sentinel.model.AutopilotMode
 import com.ttmuse.sentinel.model.AutopilotStatusResponse
 import com.ttmuse.sentinel.model.SignedAutopilotToggleRequest
+import com.ttmuse.sentinel.model.UpdateAutopilotPreferencesRequest
 import com.ttmuse.sentinel.net.GateClient
 import com.ttmuse.sentinel.net.GateHttpException
 import com.ttmuse.sentinel.net.HttpResponse
@@ -258,5 +259,77 @@ class AutopilotSettingsTest {
         val recovered = failed401.copy(errorClass = null, errorMessage = null)
         assertEquals("Mode: Green (gen 3)", recovered.formatModeLine { id -> enTable.getValue(id) })
         assertEquals("模式：Green (gen 3)", recovered.formatModeLine { id -> zhTable.getValue(id) })
+    }
+
+    @Test
+    fun ignoreGreenNotificationsDecodesDefaultsAndPutUpdates() {
+        // Legacy server omitting `ignore_green_notifications` defaults to false.
+        val legacyJson = JSONObject(
+            """
+            {
+              "mode": "green",
+              "disk_mode": "off",
+              "overridden": true,
+              "pending_window_secs": 15,
+              "policy_generation": 4,
+              "orange_locked": true,
+              "active_scope": []
+            }
+            """.trimIndent()
+        )
+        val legacyStatus = AutopilotStatusResponse.fromJson(legacyJson)
+        assertFalse(legacyStatus.ignoreGreenNotifications)
+        assertFalse(AutopilotUiState(status = legacyStatus).ignoreGreenNotifications)
+
+        // Request JSON encodes snake_case key.
+        val reqJson = UpdateAutopilotPreferencesRequest(ignoreGreenNotifications = true).toJson()
+        assertEquals(true, reqJson.getBoolean("ignore_green_notifications"))
+
+        // GateClient.updateAutopilotPreferences sends PUT /api/v1/autopilot and decodes response.
+        val responseBody = """
+            {
+              "mode": "green",
+              "disk_mode": "off",
+              "overridden": true,
+              "pending_window_secs": 15,
+              "policy_generation": 4,
+              "orange_locked": true,
+              "active_scope": [],
+              "ignore_green_notifications": true
+            }
+        """.trimIndent()
+        var capturedMethod = ""
+        var capturedUrl = ""
+        var capturedBody = ""
+        var capturedAuth: String? = null
+        val fakeTransport = object : HttpTransport {
+            override fun get(url: String, headers: Map<String, String>): HttpResponse =
+                HttpResponse(404, "{}")
+            override fun postJson(url: String, body: String, headers: Map<String, String>): HttpResponse =
+                HttpResponse(404, "{}")
+            override fun putJson(url: String, body: String, headers: Map<String, String>): HttpResponse {
+                capturedMethod = "PUT"
+                capturedUrl = url
+                capturedBody = body
+                capturedAuth = headers["Authorization"]
+                return HttpResponse(200, responseBody)
+            }
+            override fun patchJson(url: String, body: String, headers: Map<String, String>): HttpResponse =
+                HttpResponse(404, "{}")
+            override fun delete(url: String, headers: Map<String, String>): HttpResponse =
+                HttpResponse(404, "{}")
+        }
+        val client = GateClient(fakeTransport)
+        val updated = client.updateAutopilotPreferences(
+            endpointRaw = "https://sentinel.example.ts.net",
+            request = UpdateAutopilotPreferencesRequest(ignoreGreenNotifications = true),
+            bearerToken = "tok_513"
+        )
+        assertEquals("PUT", capturedMethod)
+        assertEquals("https://sentinel.example.ts.net/api/v1/autopilot", capturedUrl)
+        assertEquals("Bearer tok_513", capturedAuth)
+        assertEquals(true, JSONObject(capturedBody).getBoolean("ignore_green_notifications"))
+        assertEquals(true, updated.ignoreGreenNotifications)
+        assertEquals(true, AutopilotUiState(status = updated).ignoreGreenNotifications)
     }
 }

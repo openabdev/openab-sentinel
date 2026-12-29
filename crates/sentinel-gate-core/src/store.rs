@@ -31,9 +31,10 @@ use crate::types::{
     DecisionOutcome, DeviceProfile, EventStatus, GateEvent, PairingCompleteRequest,
     PairingOptionsResponse, PasskeyAuthCompleteRequest, PasskeyAuthOptionsResponse,
     PasskeyCredentialRecord, PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsResponse,
-    PasskeySessionResponse, PublishEventInput, SignedAutopilotToggleRequest, SignedDecisionRequest,
-    TierOverrideActionBinding, TierOverrideAuditInput, TierOverrideDirection, TierOverrideLevel,
-    TierOverridePasskeyAssertion, TierOverridePushNotification, TierOverridesResponse,
+    PasskeySessionResponse, PublishEventInput, RiskLevel, SignedAutopilotToggleRequest,
+    SignedDecisionRequest, TierOverrideActionBinding, TierOverrideAuditInput,
+    TierOverrideDirection, TierOverrideLevel, TierOverridePasskeyAssertion,
+    TierOverridePushNotification, TierOverridesResponse, UpdateAutopilotPreferencesRequest,
     UpdateTierOverrideRequest, WellKnownConfig, CANONICAL_TIER_CATEGORIES,
 };
 use crate::webauthn::{
@@ -310,6 +311,19 @@ impl PersistedPasskeyCredentialRecord {
     }
 }
 
+/// Dedicated on-disk per-identity preferences (`#513`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedIdentityPreferences {
+    #[serde(default)]
+    ignore_green_notifications: bool,
+}
+
+impl PersistedIdentityPreferences {
+    fn is_default(&self) -> bool {
+        !self.ignore_green_notifications
+    }
+}
+
 /// Versioned on-disk envelope (v1) for persisted device and Passkey registrations.
 ///
 /// `passkey_credentials` is intentionally required (no `#[serde(default)]`) so a corrupt or
@@ -319,6 +333,8 @@ struct PersistedDeviceStore {
     schema_version: u32,
     devices: BTreeMap<String, PersistedDeviceRecord>,
     passkey_credentials: BTreeMap<String, PersistedPasskeyCredentialRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    identity_preferences: BTreeMap<String, PersistedIdentityPreferences>,
 }
 
 /// Scrubbed dangling `passkey_credential_id` reference found while loading a persisted store.
@@ -331,6 +347,7 @@ impl PersistedDeviceStore {
     fn from_maps(
         devices: &HashMap<String, DeviceProfile>,
         passkey_credentials: &HashMap<String, PasskeyCredentialRecord>,
+        identity_preferences: &BTreeMap<String, PersistedIdentityPreferences>,
     ) -> Self {
         Self {
             schema_version: DEVICE_STORE_SCHEMA_VERSION,
@@ -341,6 +358,11 @@ impl PersistedDeviceStore {
             passkey_credentials: passkey_credentials
                 .iter()
                 .map(|(k, v)| (k.clone(), PersistedPasskeyCredentialRecord::from(v)))
+                .collect(),
+            identity_preferences: identity_preferences
+                .iter()
+                .filter(|(_, v)| !v.is_default())
+                .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
         }
     }
@@ -888,6 +910,8 @@ struct StoreInner {
     autopilot_control: Option<Arc<dyn AutopilotControl>>,
     autopilot_changes: HashMap<String, RecordedAutopilotChange>,
     autopilot_change_order: VecDeque<String>,
+    /// Per-identity persisted preferences (e.g. `ignore_green_notifications`, `#513`).
+    identity_preferences: BTreeMap<String, PersistedIdentityPreferences>,
     tier_override_control: Option<Arc<dyn TierOverrideControl>>,
     tier_override_broadcaster: Option<Arc<dyn TierOverrideBroadcaster>>,
     owner_identities: Vec<String>,
@@ -963,7 +987,14 @@ impl GateStore {
     pub fn new(config: GateConfig) -> Self {
         let sync_log = SyncLog::in_memory(SyncConfig::default())
             .expect("in-memory SQLite sync log initialization failed");
-        Self::build(config, None, HashMap::new(), HashMap::new(), sync_log)
+        Self::build(
+            config,
+            None,
+            HashMap::new(),
+            HashMap::new(),
+            BTreeMap::new(),
+            sync_log,
+        )
     }
 
     /// Opens a `GateStore` backed by a versioned JSON device store and an explicit WAL-mode
@@ -975,29 +1006,38 @@ impl GateStore {
         sync_config: SyncConfig,
     ) -> io::Result<Self> {
         let path = path.into();
-        let (devices, passkey_credentials, scrubbed) = match load_persisted_store(&path)? {
-            Some((persisted, scrubbed)) => (
-                persisted
-                    .devices
-                    .into_iter()
-                    .map(|(k, v)| (k, v.into_device_profile()))
-                    .collect(),
-                persisted
-                    .passkey_credentials
-                    .into_iter()
-                    .map(|(k, v)| (k, v.into_credential_record()))
-                    .collect(),
-                scrubbed,
-            ),
-            None => {
-                probe_store_path_writable(&path)?;
-                (HashMap::new(), HashMap::new(), Vec::new())
-            }
-        };
+        let (devices, passkey_credentials, identity_preferences, scrubbed) =
+            match load_persisted_store(&path)? {
+                Some((persisted, scrubbed)) => (
+                    persisted
+                        .devices
+                        .into_iter()
+                        .map(|(k, v)| (k, v.into_device_profile()))
+                        .collect(),
+                    persisted
+                        .passkey_credentials
+                        .into_iter()
+                        .map(|(k, v)| (k, v.into_credential_record()))
+                        .collect(),
+                    persisted.identity_preferences,
+                    scrubbed,
+                ),
+                None => {
+                    probe_store_path_writable(&path)?;
+                    (HashMap::new(), HashMap::new(), BTreeMap::new(), Vec::new())
+                }
+            };
         cleanup_stale_tmp_files(&path);
         let sync_log = SyncLog::open(sync_db_path, sync_config)
             .map_err(|e| io::Error::other(format!("failed to open sync sqlite db: {e}")))?;
-        let store = Self::build(config, Some(path), devices, passkey_credentials, sync_log);
+        let store = Self::build(
+            config,
+            Some(path),
+            devices,
+            passkey_credentials,
+            identity_preferences,
+            sync_log,
+        );
         if !scrubbed.is_empty() {
             let now = OffsetDateTime::now_utc();
             let mut guard = store.inner.write().expect("store lock poisoned");
@@ -1026,29 +1066,38 @@ impl GateStore {
     ///   violates internal invariants, returns an explicit error without modifying or wiping it.
     pub fn open(config: GateConfig, path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
-        let (devices, passkey_credentials, scrubbed) = match load_persisted_store(&path)? {
-            Some((persisted, scrubbed)) => (
-                persisted
-                    .devices
-                    .into_iter()
-                    .map(|(k, v)| (k, v.into_device_profile()))
-                    .collect(),
-                persisted
-                    .passkey_credentials
-                    .into_iter()
-                    .map(|(k, v)| (k, v.into_credential_record()))
-                    .collect(),
-                scrubbed,
-            ),
-            None => {
-                probe_store_path_writable(&path)?;
-                (HashMap::new(), HashMap::new(), Vec::new())
-            }
-        };
+        let (devices, passkey_credentials, identity_preferences, scrubbed) =
+            match load_persisted_store(&path)? {
+                Some((persisted, scrubbed)) => (
+                    persisted
+                        .devices
+                        .into_iter()
+                        .map(|(k, v)| (k, v.into_device_profile()))
+                        .collect(),
+                    persisted
+                        .passkey_credentials
+                        .into_iter()
+                        .map(|(k, v)| (k, v.into_credential_record()))
+                        .collect(),
+                    persisted.identity_preferences,
+                    scrubbed,
+                ),
+                None => {
+                    probe_store_path_writable(&path)?;
+                    (HashMap::new(), HashMap::new(), BTreeMap::new(), Vec::new())
+                }
+            };
         cleanup_stale_tmp_files(&path);
         let sync_log = SyncLog::in_memory(SyncConfig::default())
             .map_err(|e| io::Error::other(format!("failed to initialize sync log: {e}")))?;
-        let store = Self::build(config, Some(path), devices, passkey_credentials, sync_log);
+        let store = Self::build(
+            config,
+            Some(path),
+            devices,
+            passkey_credentials,
+            identity_preferences,
+            sync_log,
+        );
         if !scrubbed.is_empty() {
             let now = OffsetDateTime::now_utc();
             let mut guard = store.inner.write().expect("store lock poisoned");
@@ -1074,6 +1123,7 @@ impl GateStore {
         persistence_path: Option<PathBuf>,
         devices: HashMap<String, DeviceProfile>,
         passkey_credentials: HashMap<String, PasskeyCredentialRecord>,
+        identity_preferences: BTreeMap<String, PersistedIdentityPreferences>,
         sync_log: SyncLog<GateEvent>,
     ) -> Self {
         let rng = SystemRandom::new();
@@ -1108,6 +1158,7 @@ impl GateStore {
             autopilot_control: None,
             autopilot_changes: HashMap::new(),
             autopilot_change_order: VecDeque::new(),
+            identity_preferences,
             tier_override_control: None,
             tier_override_broadcaster: None,
             owner_identities: config.owner_identities.clone(),
@@ -1569,8 +1620,11 @@ impl GateStore {
             revoked: false,
         };
         if self.persistence_path.is_some() {
-            let mut snapshot =
-                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            let mut snapshot = PersistedDeviceStore::from_maps(
+                &guard.devices,
+                &guard.passkey_credentials,
+                &guard.identity_preferences,
+            );
             snapshot.devices.insert(
                 profile.device_id.clone(),
                 PersistedDeviceRecord::from(&profile),
@@ -1629,8 +1683,11 @@ impl GateStore {
         updated.locale = Some(normalized);
         let _ = device;
         if self.persistence_path.is_some() {
-            let mut snapshot =
-                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            let mut snapshot = PersistedDeviceStore::from_maps(
+                &guard.devices,
+                &guard.passkey_credentials,
+                &guard.identity_preferences,
+            );
             snapshot.devices.insert(
                 updated.device_id.clone(),
                 PersistedDeviceRecord::from(&updated),
@@ -1727,8 +1784,11 @@ impl GateStore {
         }
         let _ = device;
         if self.persistence_path.is_some() {
-            let mut snapshot =
-                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            let mut snapshot = PersistedDeviceStore::from_maps(
+                &guard.devices,
+                &guard.passkey_credentials,
+                &guard.identity_preferences,
+            );
             snapshot.devices.insert(
                 updated.device_id.clone(),
                 PersistedDeviceRecord::from(&updated),
@@ -1779,8 +1839,11 @@ impl GateStore {
         updated.apns_environment = None;
         let _ = device;
         if self.persistence_path.is_some() {
-            let mut snapshot =
-                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            let mut snapshot = PersistedDeviceStore::from_maps(
+                &guard.devices,
+                &guard.passkey_credentials,
+                &guard.identity_preferences,
+            );
             snapshot.devices.insert(
                 updated.device_id.clone(),
                 PersistedDeviceRecord::from(&updated),
@@ -1831,8 +1894,11 @@ impl GateStore {
         let tailnet_identity = updated.tailnet_identity.clone();
         let _ = device;
         if let Some(path) = self.persistence_path.as_deref() {
-            let mut snapshot =
-                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            let mut snapshot = PersistedDeviceStore::from_maps(
+                &guard.devices,
+                &guard.passkey_credentials,
+                &guard.identity_preferences,
+            );
             snapshot.devices.insert(
                 updated.device_id.clone(),
                 PersistedDeviceRecord::from(&updated),
@@ -1912,8 +1978,11 @@ impl GateStore {
         updated.fcm_token = Some(validated_token);
         let _ = device;
         if self.persistence_path.is_some() {
-            let mut snapshot =
-                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            let mut snapshot = PersistedDeviceStore::from_maps(
+                &guard.devices,
+                &guard.passkey_credentials,
+                &guard.identity_preferences,
+            );
             snapshot.devices.insert(
                 updated.device_id.clone(),
                 PersistedDeviceRecord::from(&updated),
@@ -1963,8 +2032,11 @@ impl GateStore {
         updated.fcm_token = None;
         let _ = device;
         if self.persistence_path.is_some() {
-            let mut snapshot =
-                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            let mut snapshot = PersistedDeviceStore::from_maps(
+                &guard.devices,
+                &guard.passkey_credentials,
+                &guard.identity_preferences,
+            );
             snapshot.devices.insert(
                 updated.device_id.clone(),
                 PersistedDeviceRecord::from(&updated),
@@ -2015,8 +2087,11 @@ impl GateStore {
         let tailnet_identity = updated.tailnet_identity.clone();
         let _ = device;
         if let Some(path) = self.persistence_path.as_deref() {
-            let mut snapshot =
-                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            let mut snapshot = PersistedDeviceStore::from_maps(
+                &guard.devices,
+                &guard.passkey_credentials,
+                &guard.identity_preferences,
+            );
             snapshot.devices.insert(
                 updated.device_id.clone(),
                 PersistedDeviceRecord::from(&updated),
@@ -2094,8 +2169,11 @@ impl GateStore {
         updated.passkey_credential_id = None;
         let _ = device;
         if self.persistence_path.is_some() {
-            let mut snapshot =
-                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            let mut snapshot = PersistedDeviceStore::from_maps(
+                &guard.devices,
+                &guard.passkey_credentials,
+                &guard.identity_preferences,
+            );
             snapshot.devices.insert(
                 updated.device_id.clone(),
                 PersistedDeviceRecord::from(&updated),
@@ -2258,6 +2336,17 @@ impl GateStore {
         }
         parse_rfc3339(&input.expiry)?;
 
+        // Query live Autopilot mode BEFORE taking `self.inner.write()` so we never hold
+        // the store write lock across `AutopilotControl::status()`.
+        let autopilot_enabled = {
+            let ctrl = {
+                let guard = self.inner.read().expect("store lock poisoned");
+                guard.autopilot_control.clone()
+            };
+            ctrl.and_then(|c| c.status().ok())
+                .is_some_and(|s| s.mode != AutopilotMode::Off)
+        };
+
         let mut guard = self.inner.write().expect("store lock poisoned");
         if guard.event_cursors.contains_key(&input.id) {
             return Err(GateError::invalid_request(format!(
@@ -2342,13 +2431,22 @@ impl GateStore {
         // Atomic APNs/FCM push eligibility strictly scoped to active enrolled devices of
         // `owner_identity` (zero cross-tenant wakeup leakage, even if unscoped publish fell back
         // to `DEFAULT_SYNC_IDENTITY` when multiple identities are registered).
-        // Always push regardless of active WebSocket count; clients deduplicate in foreground.
+        // Silence banner pushes (both APNs and FCM) ONLY when Autopilot is enabled AND the
+        // owner enabled `ignore_green_notifications` AND `event.risk == RiskLevel::None` (Green).
+        // Orange and Red always push; Green always pushes when Autopilot is off or the option is off.
+        let ignore_green = guard
+            .identity_preferences
+            .get(&owner_identity)
+            .is_some_and(|prefs| prefs.ignore_green_notifications);
+        let silence_green_push = autopilot_enabled && ignore_green && event.risk == RiskLevel::None;
+
         let mut should_send_apns = BTreeMap::new();
         let mut should_send_fcm = BTreeMap::new();
         for device in guard.devices.values() {
             if !device.revoked && device.tailnet_identity == owner_identity {
-                should_send_apns.insert(device.device_id.clone(), true);
-                should_send_fcm.insert(device.device_id.clone(), true);
+                let send = !silence_green_push;
+                should_send_apns.insert(device.device_id.clone(), send);
+                should_send_fcm.insert(device.device_id.clone(), send);
             }
         }
 
@@ -3711,8 +3809,11 @@ impl GateStore {
             .get(&assertion.credential_id)
             .is_some_and(|c| c.sign_count != auth_data.sign_count);
         if sign_count_changed && self.persistence_path.is_some() {
-            let mut snapshot =
-                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            let mut snapshot = PersistedDeviceStore::from_maps(
+                &guard.devices,
+                &guard.passkey_credentials,
+                &guard.identity_preferences,
+            );
             if let Some(cred) = snapshot
                 .passkey_credentials
                 .get_mut(&assertion.credential_id)
@@ -3727,6 +3828,69 @@ impl GateStore {
         Ok(())
     }
 
+    /// Returns the persisted `ignore_green_notifications` preference for `tailnet_identity`
+    /// (defaults to `false`).
+    pub fn ignore_green_notifications(&self, tailnet_identity: &str) -> bool {
+        let norm_id = normalize_sync_identity(tailnet_identity);
+        let guard = self.inner.read().expect("store lock poisoned");
+        guard
+            .identity_preferences
+            .get(&norm_id)
+            .is_some_and(|p| p.ignore_green_notifications)
+    }
+
+    /// Persists the per-identity `ignore_green_notifications` preference (`#513`).
+    pub fn set_ignore_green_notifications(
+        &self,
+        tailnet_identity: &str,
+        ignore_green_notifications: bool,
+        now: OffsetDateTime,
+    ) -> Result<bool, GateError> {
+        let norm_id = normalize_sync_identity(tailnet_identity);
+        if norm_id.is_empty() || norm_id.chars().any(char::is_control) {
+            return Err(GateError::invalid_request(
+                "tailnet_identity must be non-empty and must not contain control characters",
+            ));
+        }
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        let mut next_prefs = guard.identity_preferences.clone();
+        if ignore_green_notifications {
+            next_prefs.insert(
+                norm_id.clone(),
+                PersistedIdentityPreferences {
+                    ignore_green_notifications: true,
+                },
+            );
+        } else {
+            next_prefs.remove(&norm_id);
+        }
+        if self.persistence_path.is_some() {
+            let snapshot = PersistedDeviceStore::from_maps(
+                &guard.devices,
+                &guard.passkey_credentials,
+                &next_prefs,
+            );
+            self.persist_snapshot(&snapshot)?;
+        }
+        guard.identity_preferences = next_prefs;
+        Self::push_audit(
+            &mut guard,
+            now,
+            "autopilot_preferences_update",
+            Some(&norm_id),
+            None,
+            None,
+            None,
+            if ignore_green_notifications {
+                "ignore_green_on"
+            } else {
+                "ignore_green_off"
+            },
+            None,
+        );
+        Ok(ignore_green_notifications)
+    }
+
     /// Returns the live Autopilot mode and active grant scope (`GET /api/v1/autopilot`).
     pub fn get_autopilot_status(&self) -> Result<AutopilotStatusResponse, GateError> {
         let ctrl = {
@@ -3739,6 +3903,86 @@ impl GateStore {
             ));
         };
         ctrl.status()
+    }
+
+    /// Returns the live Autopilot mode, active grant scope, and per-identity preferences
+    /// (`GET /api/v1/autopilot`, `#513`).
+    pub fn get_autopilot_status_for_identity(
+        &self,
+        tailnet_identity: &str,
+    ) -> Result<AutopilotStatusResponse, GateError> {
+        let mut status = self.get_autopilot_status()?;
+        status.ignore_green_notifications = self.ignore_green_notifications(tailnet_identity);
+        Ok(status)
+    }
+
+    /// Updates persisted per-identity Autopilot preferences (`PUT /api/v1/autopilot`, `#513`)
+    /// and returns the updated [`AutopilotStatusResponse`].
+    pub fn update_autopilot_preferences(
+        &self,
+        tailnet_identity: &str,
+        device_id: Option<&str>,
+        req: &UpdateAutopilotPreferencesRequest,
+        now: OffsetDateTime,
+    ) -> Result<AutopilotStatusResponse, GateError> {
+        let norm_id = normalize_sync_identity(tailnet_identity);
+        if norm_id.is_empty() || norm_id.chars().any(char::is_control) {
+            return Err(GateError::invalid_request(
+                "tailnet_identity must be non-empty and must not contain control characters",
+            ));
+        }
+        let ctrl = {
+            let guard = self.inner.read().expect("store lock poisoned");
+            guard.autopilot_control.clone()
+        };
+        let Some(ctrl) = ctrl else {
+            return Err(GateError::service_unavailable(
+                "autopilot control is not configured on this server",
+            ));
+        };
+
+        {
+            let mut guard = self.inner.write().expect("store lock poisoned");
+            let mut next_prefs = guard.identity_preferences.clone();
+            if req.ignore_green_notifications {
+                next_prefs.insert(
+                    norm_id.clone(),
+                    PersistedIdentityPreferences {
+                        ignore_green_notifications: true,
+                    },
+                );
+            } else {
+                next_prefs.remove(&norm_id);
+            }
+            if self.persistence_path.is_some() {
+                let snapshot = PersistedDeviceStore::from_maps(
+                    &guard.devices,
+                    &guard.passkey_credentials,
+                    &next_prefs,
+                );
+                self.persist_snapshot(&snapshot)?;
+            }
+            guard.identity_preferences = next_prefs;
+            Self::push_audit(
+                &mut guard,
+                now,
+                "autopilot_preferences_update",
+                Some(&norm_id),
+                device_id,
+                None,
+                None,
+                if req.ignore_green_notifications {
+                    "ignore_green_on"
+                } else {
+                    "ignore_green_off"
+                },
+                None,
+            );
+        }
+
+        let mut status = ctrl.status()?;
+        status.ignore_green_notifications = req.ignore_green_notifications;
+        Ok(status)
     }
 
     /// Verifies and applies a signed, biometric-gated Autopilot mode change (`POST /api/v1/autopilot`).
@@ -3953,7 +4197,7 @@ impl GateStore {
             ctrl
         };
 
-        let status = ctrl.set_mode(
+        let mut status = ctrl.set_mode(
             req.mode,
             &norm_id,
             &req.device_id,
@@ -3963,6 +4207,10 @@ impl GateStore {
         )?;
 
         let mut guard = self.inner.write().expect("store lock poisoned");
+        status.ignore_green_notifications = guard
+            .identity_preferences
+            .get(&norm_id)
+            .is_some_and(|p| p.ignore_green_notifications);
         while guard.autopilot_changes.len() >= MAX_AUTOPILOT_CHANGES {
             if let Some(oldest) = guard.autopilot_change_order.pop_front() {
                 guard.autopilot_changes.remove(&oldest);
@@ -4293,8 +4541,11 @@ impl GateStore {
             registered_at: format_rfc3339(now),
         };
         if self.persistence_path.is_some() {
-            let mut snapshot =
-                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            let mut snapshot = PersistedDeviceStore::from_maps(
+                &guard.devices,
+                &guard.passkey_credentials,
+                &guard.identity_preferences,
+            );
             snapshot.passkey_credentials.insert(
                 record.credential_id.clone(),
                 PersistedPasskeyCredentialRecord::from(&record),
@@ -4663,8 +4914,11 @@ impl GateStore {
             .get(&req.credential_id)
             .is_some_and(|c| c.sign_count != auth_data.sign_count);
         if sign_count_changed && self.persistence_path.is_some() {
-            let mut snapshot =
-                PersistedDeviceStore::from_maps(&guard.devices, &guard.passkey_credentials);
+            let mut snapshot = PersistedDeviceStore::from_maps(
+                &guard.devices,
+                &guard.passkey_credentials,
+                &guard.identity_preferences,
+            );
             if let Some(cred) = snapshot.passkey_credentials.get_mut(&req.credential_id) {
                 cred.sign_count = auth_data.sign_count;
             }

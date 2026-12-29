@@ -563,6 +563,28 @@ final class AppState: ObservableObject {
         }
     }
 
+    func updateIgnoreGreenNotifications(_ enabled: Bool) async {
+        guard !isDemoMode else { return }
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, activeEnrollmentRecord != nil else {
+            autopilotErrorMessage = "請先配對裝置後再調整綠卡通知設定。"
+            return
+        }
+        autopilotIsUpdating = true
+        autopilotErrorMessage = nil
+        defer { autopilotIsUpdating = false }
+        do {
+            let updated = try await gateClient.updateAutopilotPreferences(
+                UpdateAutopilotPreferencesRequest(ignoreGreenNotifications: enabled),
+                endpointRaw: trimmed,
+                bearerToken: passkeySession?.sessionToken
+            )
+            autopilotStatus = updated
+        } catch {
+            autopilotErrorMessage = "更新綠卡通知設定失敗：\(error.localizedDescription)"
+        }
+    }
+
     func refreshTierOverrides() async {
         guard !isDemoMode else { return }
         let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)

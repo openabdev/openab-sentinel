@@ -544,7 +544,7 @@ pub struct AutopilotGrantScope {
     pub tiers: Vec<String>,
 }
 
-/// Response for `GET /api/v1/autopilot` and `POST /api/v1/autopilot`.
+/// Response for `GET /api/v1/autopilot`, `POST /api/v1/autopilot`, and `PUT /api/v1/autopilot`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutopilotStatusResponse {
     pub mode: AutopilotMode,
@@ -557,6 +557,17 @@ pub struct AutopilotStatusResponse {
     /// `true` while Orange remains locked off per MVP lock.
     pub orange_locked: bool,
     pub active_scope: Vec<AutopilotGrantScope>,
+    /// Per-identity preference: when `true` and Autopilot is enabled (`mode != Off`),
+    /// Green-tier requests skip banner push notifications (APNs + FCM) while still creating
+    /// cards, counting down, auto-approving, and recording full audit trails (`#513`).
+    #[serde(default)]
+    pub ignore_green_notifications: bool,
+}
+
+/// Request body for `PUT /api/v1/autopilot` (per-identity Autopilot preferences, `#513`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateAutopilotPreferencesRequest {
+    pub ignore_green_notifications: bool,
 }
 
 /// Signed request body for `POST /api/v1/autopilot` (`#296`).

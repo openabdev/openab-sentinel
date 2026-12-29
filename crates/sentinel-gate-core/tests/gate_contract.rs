@@ -1667,6 +1667,7 @@ async fn autopilot_status_and_signed_toggle_contract() {
                     paths: vec!["/api/v10/channels/*/messages".into()],
                     tiers: vec!["green".into()],
                 }],
+                ignore_green_notifications: false,
             })
         }
 
@@ -2283,4 +2284,140 @@ async fn whois_tagged_machine_principal_rejected_even_when_node_name_collides_wi
     let (st_get, body_get) = send_json(&app, "GET", "/api/v1/tier-overrides", None).await;
     assert_eq!(st_get, axum::http::StatusCode::FORBIDDEN);
     assert_eq!(body_get["error"]["code"], "owner_authorization_required");
+}
+
+#[tokio::test]
+async fn autopilot_ignore_green_preferences_put_get_and_per_identity_isolation() {
+    use sentinel_gate_core::{AutopilotControl, AutopilotMode, AutopilotStatusResponse, GateError};
+    use std::sync::{Arc, Mutex};
+
+    struct ToggleAutopilot {
+        mode: Mutex<AutopilotMode>,
+    }
+
+    impl AutopilotControl for ToggleAutopilot {
+        fn status(&self) -> Result<AutopilotStatusResponse, GateError> {
+            let mode = *self.mode.lock().unwrap();
+            Ok(AutopilotStatusResponse {
+                mode,
+                disk_mode: AutopilotMode::Off,
+                overridden: mode != AutopilotMode::Off,
+                pending_window_secs: 15,
+                policy_generation: 1,
+                orange_locked: true,
+                active_scope: vec![],
+                ignore_green_notifications: false,
+            })
+        }
+
+        fn set_mode(
+            &self,
+            mode: AutopilotMode,
+            _actor_tailnet_identity: &str,
+            _device_id: &str,
+            _change_id: &str,
+            _signed_at: &str,
+            _owner_presence_verified: bool,
+        ) -> Result<AutopilotStatusResponse, GateError> {
+            *self.mode.lock().unwrap() = mode;
+            self.status()
+        }
+    }
+
+    // Serde backward compatibility: legacy JSON omitting `ignore_green_notifications` defaults to false.
+    let legacy_json = json!({
+        "mode": "green",
+        "disk_mode": "off",
+        "overridden": true,
+        "pending_window_secs": 15,
+        "policy_generation": 1,
+        "orange_locked": true,
+        "active_scope": []
+    });
+    let decoded: AutopilotStatusResponse =
+        serde_json::from_value(legacy_json).expect("legacy autopilot status decodes");
+    assert!(!decoded.ignore_green_notifications);
+
+    let store =
+        GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, BOB]));
+    store.set_autopilot_control(Arc::new(ToggleAutopilot {
+        mode: Mutex::new(AutopilotMode::Green),
+    }));
+
+    let key_alice = TestKey::generate();
+    let key_bob = TestKey::generate();
+    let alice_app = make_app(
+        store.clone(),
+        Some(PeerIdentity::new_verified_user(ALICE, None)),
+    );
+    let bob_app = make_app(
+        store.clone(),
+        Some(PeerIdentity::new_verified_user(BOB, None)),
+    );
+    let untrusted_app = make_app(store.clone(), None);
+
+    // Unenrolled / untrusted peers are rejected on PUT /api/v1/autopilot.
+    let (st, _) = send_json(
+        &untrusted_app,
+        "PUT",
+        "/api/v1/autopilot",
+        Some(json!({ "ignore_green_notifications": true })),
+    )
+    .await;
+    assert_eq!(st, axum::http::StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &alice_app,
+        "PUT",
+        "/api/v1/autopilot",
+        Some(json!({ "ignore_green_notifications": true })),
+    )
+    .await;
+    assert_eq!(st, axum::http::StatusCode::FORBIDDEN);
+
+    // Enroll Alice and Bob.
+    let now = OffsetDateTime::now_utc();
+    let req_alice = build_pairing_req(&store, &key_alice, ALICE, "dev_alice_513", "key_alice_513");
+    store
+        .enroll_device(&req_alice, ALICE, now)
+        .expect("enroll alice");
+    let req_bob = build_pairing_req(&store, &key_bob, BOB, "dev_bob_513", "key_bob_513");
+    store.enroll_device(&req_bob, BOB, now).expect("enroll bob");
+
+    // Default is false for both identities.
+    let (st, body) = send_json(&alice_app, "GET", "/api/v1/autopilot", None).await;
+    assert_eq!(st, axum::http::StatusCode::OK);
+    assert_eq!(body["ignore_green_notifications"], false);
+
+    // Alice enables ignore_green_notifications via PUT /api/v1/autopilot.
+    let (st, body) = send_json(
+        &alice_app,
+        "PUT",
+        "/api/v1/autopilot",
+        Some(json!({ "ignore_green_notifications": true })),
+    )
+    .await;
+    assert_eq!(st, axum::http::StatusCode::OK);
+    assert_eq!(body["ignore_green_notifications"], true);
+    assert_eq!(body["mode"], "green");
+
+    // GET reflects true for Alice, still false for Bob (strict per-identity isolation).
+    let (st, body) = send_json(&alice_app, "GET", "/api/v1/autopilot", None).await;
+    assert_eq!(st, axum::http::StatusCode::OK);
+    assert_eq!(body["ignore_green_notifications"], true);
+
+    let (st, body) = send_json(&bob_app, "GET", "/api/v1/autopilot", None).await;
+    assert_eq!(st, axum::http::StatusCode::OK);
+    assert_eq!(body["ignore_green_notifications"], false);
+
+    // Alice disables ignore_green_notifications back to false.
+    let (st, body) = send_json(
+        &alice_app,
+        "PUT",
+        "/api/v1/autopilot",
+        Some(json!({ "ignore_green_notifications": false })),
+    )
+    .await;
+    assert_eq!(st, axum::http::StatusCode::OK);
+    assert_eq!(body["ignore_green_notifications"], false);
 }
