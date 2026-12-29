@@ -2017,4 +2017,180 @@ mod tests {
             d.scan_categories
         );
     }
+
+    #[test]
+    fn secret_patterns_cross_pr_521_infra_and_523_secrets_joint_corpus() {
+        // B2 AC4 F1/F3: cross-PR verification on the combined #521 + #523 tree.
+        let overrides = TierOverrides::seeded_defaults();
+        let comment_path = "/repos/openabdev/openab-sentinel/issues/515/comments";
+
+        // Part A: #521 infra-only samples must hit Orange infra_* categories and NEVER trigger
+        // any #523 credential_* false positive (both directly and end-to-end).
+        let infra_only_cases: &[(&str, &str, &[&str])] = &[
+            ("tailnet_ip", "ping 100.64.0.42", &["infra_tailnet_ip"]),
+            ("private_ip", "lan 192.168.50.10", &["infra_private_ip"]),
+            (
+                "tailnet_host",
+                "node demo.tail00000.ts.net",
+                &["infra_tailnet_host"],
+            ),
+            (
+                "host_port_fqdn",
+                "endpoint host.example.net:8444",
+                &["infra_host_port"],
+            ),
+            (
+                "host_port_userinfo",
+                "fetch https://user@example.com:443/path",
+                &["infra_host_port"],
+            ),
+            (
+                "device_udid_digits",
+                "udid 00001111-0011223344556677",
+                &["infra_device_udid"],
+            ),
+            (
+                "device_udid_hex",
+                "udid 00008110-001238301486801E",
+                &["infra_device_udid"],
+            ),
+            (
+                "device_key_hex",
+                "device ios_b32e3b0ff0b3",
+                &["infra_device_key"],
+            ),
+            (
+                "local_path_unix",
+                "workspace /Users/example/work/app",
+                &["infra_local_path"],
+            ),
+            (
+                "local_path_file_uri",
+                "link file://localhost/home/example/app",
+                &["infra_local_path"],
+            ),
+        ];
+
+        for &(label, text, expected_infra) in infra_only_cases {
+            let (direct_tier, direct_cats) = scan_direct(text);
+            assert_eq!(
+                direct_tier,
+                RiskLevel::None,
+                "{label}: #521 infra sample falsely triggered secret_patterns: {direct_cats:?}"
+            );
+            assert!(direct_cats.is_empty(), "{label}: {direct_cats:?}");
+
+            let body = comment_json(text);
+            let d = classify_tier_decision(&overrides, "POST", comment_path, Some(&body));
+            assert_eq!(
+                d.pattern_tier,
+                RiskLevel::Orange,
+                "{label}: expected Orange, got {d:?}"
+            );
+            assert_eq!(d.final_tier, RiskLevel::Orange, "{label}: {d:?}");
+            for &cat in expected_infra {
+                assert!(
+                    d.scan_categories.iter().any(|c| c == cat),
+                    "{label}: missing expected infra category {cat:?} in {:?}",
+                    d.scan_categories
+                );
+            }
+            assert!(
+                !d.scan_categories
+                    .iter()
+                    .any(|c| c.starts_with("credential_")),
+                "{label}: unexpected credential_* hit on infra-only sample: {:?}",
+                d.scan_categories
+            );
+        }
+
+        // Part B: Combined #521 infra + #523 secret payloads must emit BOTH category sets cleanly
+        // without suppressing each other, with final_tier == Red.
+        let combined_cases: Vec<(&str, String, &[&str])> = vec![
+            (
+                "provider_and_tailnet_host_port",
+                synth(&[
+                    "deployed on demo.tail00000.ts.net:8444 with ",
+                    "AIza",
+                    "SyD9fK2mP8qR4vX7wZ1nB5cL3jH6dG0tY8u",
+                ]),
+                &[
+                    "infra_tailnet_host",
+                    "infra_host_port",
+                    "credential_google_api_key",
+                ],
+            ),
+            (
+                "generic_and_udid_and_local_path",
+                synth(&[
+                    "device 00001111-0011223344556677 at /Users/example/work using ",
+                    "acme_live_",
+                    "9fK2mP8qR4vX7wZ1nB5cL3jH6dG0tY8u",
+                ]),
+                &[
+                    "infra_device_udid",
+                    "infra_local_path",
+                    "credential_generic_prefixed_token",
+                ],
+            ),
+            (
+                "conn_str_and_private_ip_port",
+                synth(&[
+                    "postgres://",
+                    "svcuser:",
+                    "S3cr3tP4ss99",
+                    "@192.168.50.10:5432/app",
+                ]),
+                &[
+                    "infra_private_ip",
+                    "infra_host_port",
+                    "credential_connection_password",
+                ],
+            ),
+            (
+                "jwt_and_device_key",
+                synth(&[
+                    "ios_b32e3b0ff0b3 bearer ",
+                    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+                    ".",
+                    "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkRlbW8ifQ",
+                    ".",
+                    "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+                ]),
+                &["infra_device_key", "credential_jwt"],
+            ),
+            (
+                "pem_and_tailnet_ip_port",
+                synth(&[
+                    "100.64.0.42:5555 key -----BEGIN ",
+                    "RSA PRIVATE KEY-----",
+                    "
+MIIE...",
+                ]),
+                &[
+                    "infra_tailnet_ip",
+                    "infra_host_port",
+                    "credential_private_key",
+                ],
+            ),
+        ];
+
+        for (label, text, expected_cats) in &combined_cases {
+            let body = comment_json(text);
+            let d = classify_tier_decision(&overrides, "POST", comment_path, Some(&body));
+            assert_eq!(
+                d.pattern_tier,
+                RiskLevel::Red,
+                "{label}: expected Red, got {d:?}"
+            );
+            assert_eq!(d.final_tier, RiskLevel::Red, "{label}: {d:?}");
+            for &cat in *expected_cats {
+                assert!(
+                    d.scan_categories.iter().any(|c| c == cat),
+                    "{label}: missing expected category {cat:?} in {:?}",
+                    d.scan_categories
+                );
+            }
+        }
+    }
 }
