@@ -160,6 +160,7 @@ fn is_github_route(route: &Route) -> bool {
     route.name == "github"
         || route.host.eq_ignore_ascii_case("api.github.com")
         || route.enrichment_token_file.is_some()
+        || route.upstream_auth == ap_core::config::UpstreamAuth::GithubApp
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -226,9 +227,14 @@ fn announce(
         };
         let risk = req.risk;
         let initial_github_login = if github_route {
-            outbound_auth
-                .as_deref()
-                .and_then(|auth| super::github_enrich::cached_github_login(route, auth))
+            if route.upstream_auth == ap_core::config::UpstreamAuth::GithubApp {
+                app.current_github_app_provider()
+                    .and_then(|provider| provider.cached_bot_login())
+            } else {
+                outbound_auth
+                    .as_deref()
+                    .and_then(|auth| super::github_enrich::cached_github_login(route, auth))
+            }
         } else {
             None
         };
@@ -287,15 +293,24 @@ fn announce(
                 Some(id.as_str()),
             );
             let login_fut = async {
-                if app.apns.is_none() {
-                    return None;
-                }
-                match outbound_auth.as_deref() {
-                    Some(auth) => {
-                        super::github_enrich::resolve_github_login(&app.client, &route_clone, auth)
-                            .await
+                app.apns.as_ref()?;
+                if route_clone.upstream_auth == ap_core::config::UpstreamAuth::GithubApp {
+                    match app.current_github_app_provider() {
+                        Some(provider) => provider.resolve_bot_login().await,
+                        None => None,
                     }
-                    None => None,
+                } else {
+                    match outbound_auth.as_deref() {
+                        Some(auth) => {
+                            super::github_enrich::resolve_github_login(
+                                &app.client,
+                                &route_clone,
+                                auth,
+                            )
+                            .await
+                        }
+                        None => None,
+                    }
                 }
             };
             let (mut card, github_login) = tokio::join!(enrich_fut, login_fut);

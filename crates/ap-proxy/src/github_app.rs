@@ -52,6 +52,12 @@ const INSTALLATION_CACHE_MISS_TTL: Duration = Duration::from_secs(60);
 /// so a slow discovery/mint can never hold an enrichment semaphore permit for tens of seconds
 /// (`#498` R3). Vend and proxy paths keep full `mint_timeout_secs`.
 const ENRICH_MINT_DEADLINE: Duration = Duration::from_secs(2);
+/// In-memory TTL for remembering that a repo's GitHub App installation rejected CI enrichment
+/// scopes (`checks`/`statuses`) with HTTP 422 (`#534`), avoiding repeated 422 round-trips while
+/// still automatically upgrading if permissions are later granted.
+const ENRICH_CI_UNSUPPORTED_TTL: Duration = Duration::from_secs(300);
+/// In-memory TTL for the resolved GitHub App bot login (`<slug>[bot]`) via `GET /app` (`#534`).
+const APP_BOT_LOGIN_CACHE_TTL: Duration = Duration::from_secs(3600);
 
 /// Purpose of a minted installation token.
 ///
@@ -305,6 +311,15 @@ pub struct MintedToken {
 pub struct MintOutcome {
     pub minted: MintedToken,
     pub from_cache: bool,
+}
+
+/// Result of an enrichment token lookup/mint (`TokenPurpose::Enrich`), including whether
+/// CI permissions (`statuses:read`, `checks:read`) were granted or degraded to PR-only (`#534`).
+#[derive(Clone, Debug)]
+pub struct EnrichMintOutcome {
+    pub minted: MintedToken,
+    pub from_cache: bool,
+    pub ci_granted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -783,6 +798,74 @@ impl Drop for InstallationFlightLeaderGuard<'_> {
 
 type InstallationCacheMap = HashMap<String, (std::time::Instant, Option<u64>)>;
 
+struct AppBotLoginInFlight {
+    notify: Notify,
+    result: Mutex<Option<Option<String>>>,
+}
+
+impl AppBotLoginInFlight {
+    fn new() -> Self {
+        Self {
+            notify: Notify::new(),
+            result: Mutex::new(None),
+        }
+    }
+
+    fn complete(&self, res: Option<String>) {
+        let mut slot = self.result.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(res);
+            drop(slot);
+            self.notify.notify_waiters();
+        }
+    }
+
+    async fn wait(&self) -> Option<String> {
+        loop {
+            let notified = self.notify.notified();
+            if let Some(res) = self
+                .result
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                return res;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct AppBotLoginFlightGuard<'a> {
+    slot: &'a Mutex<Option<Arc<AppBotLoginInFlight>>>,
+    flight: Arc<AppBotLoginInFlight>,
+    finished: bool,
+}
+
+impl AppBotLoginFlightGuard<'_> {
+    fn finish(mut self, res: Option<String>) -> Option<String> {
+        self.finished = true;
+        let mut guard = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        self.flight.complete(res.clone());
+        if guard.as_ref().is_some_and(|f| Arc::ptr_eq(f, &self.flight)) {
+            *guard = None;
+        }
+        res
+    }
+}
+
+impl Drop for AppBotLoginFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut guard = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+            self.flight.complete(None);
+            if guard.as_ref().is_some_and(|f| Arc::ptr_eq(f, &self.flight)) {
+                *guard = None;
+            }
+        }
+    }
+}
+
 /// GitHub App token minter with scope-isolated caching and true singleflight coalescing.
 pub struct AppTokenProvider {
     cfg: GitHubApp,
@@ -793,6 +876,9 @@ pub struct AppTokenProvider {
     flights: Mutex<HashMap<CacheKey, Arc<InFlight>>>,
     installation_cache: Mutex<InstallationCacheMap>,
     installation_flights: Mutex<HashMap<String, Arc<InstallationInFlight>>>,
+    enrich_ci_unsupported: Mutex<HashMap<String, std::time::Instant>>,
+    app_bot_login_cache: Mutex<Option<(std::time::Instant, String)>>,
+    app_bot_login_flight: Mutex<Option<Arc<AppBotLoginInFlight>>>,
 }
 
 impl fmt::Debug for AppTokenProvider {
@@ -854,6 +940,9 @@ impl AppTokenProvider {
             flights: Mutex::new(HashMap::new()),
             installation_cache: Mutex::new(HashMap::new()),
             installation_flights: Mutex::new(HashMap::new()),
+            enrich_ci_unsupported: Mutex::new(HashMap::new()),
+            app_bot_login_cache: Mutex::new(None),
+            app_bot_login_flight: Mutex::new(None),
         })
     }
 
@@ -1166,6 +1255,141 @@ impl AppTokenProvider {
         Ok(parsed.id)
     }
 
+    fn is_enrich_ci_unsupported(&self, repo_key: &str, now: std::time::Instant) -> bool {
+        let mut map = self
+            .enrich_ci_unsupported
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(&ts) = map.get(repo_key) else {
+            return false;
+        };
+        if now.saturating_duration_since(ts) < ENRICH_CI_UNSUPPORTED_TTL {
+            true
+        } else {
+            map.remove(repo_key);
+            false
+        }
+    }
+
+    fn mark_enrich_ci_unsupported(&self, repo_key: String, now: std::time::Instant) {
+        let mut map = self
+            .enrich_ci_unsupported
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if map.len() >= MAX_CACHE_ENTRIES && !map.contains_key(&repo_key) {
+            map.retain(|_, ts| now.saturating_duration_since(*ts) < ENRICH_CI_UNSUPPORTED_TTL);
+            if map.len() >= MAX_CACHE_ENTRIES {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                }
+            }
+        }
+        map.insert(repo_key, now);
+    }
+
+    /// Return the cached GitHub App bot login (`<slug>[bot]`) without network I/O (`#534`).
+    pub fn cached_bot_login(&self) -> Option<String> {
+        let now = std::time::Instant::now();
+        let mut guard = self
+            .app_bot_login_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some((ts, ref login)) = *guard {
+            if now.saturating_duration_since(ts) < APP_BOT_LOGIN_CACHE_TTL {
+                return Some(login.clone());
+            }
+            *guard = None;
+        }
+        None
+    }
+
+    /// Resolve and cache the GitHub App's bot login (`<slug>[bot]`) via `GET /app` authenticated
+    /// with an RS256 App JWT (`#534`). Singleflight-coalesced; transient errors are never
+    /// negatively cached.
+    pub async fn resolve_bot_login(&self) -> Option<String> {
+        if let Some(cached) = self.cached_bot_login() {
+            return Some(cached);
+        }
+
+        enum Role {
+            Cached(String),
+            Waiter(Arc<AppBotLoginInFlight>),
+            Leader(Arc<AppBotLoginInFlight>),
+        }
+        let role = {
+            let mut slot = self
+                .app_bot_login_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = slot.as_ref() {
+                Role::Waiter(Arc::clone(existing))
+            } else if let Some(cached) = self.cached_bot_login() {
+                Role::Cached(cached)
+            } else {
+                let flight = Arc::new(AppBotLoginInFlight::new());
+                *slot = Some(Arc::clone(&flight));
+                Role::Leader(flight)
+            }
+        };
+
+        match role {
+            Role::Cached(login) => Some(login),
+            Role::Waiter(flight) => flight.wait().await,
+            Role::Leader(flight) => {
+                let leader = AppBotLoginFlightGuard {
+                    slot: &self.app_bot_login_flight,
+                    flight,
+                    finished: false,
+                };
+                let res = self.fetch_app_bot_login_upstream().await;
+                if let Some(ref login) = res {
+                    let mut cache = self
+                        .app_bot_login_cache
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    *cache = Some((std::time::Instant::now(), login.clone()));
+                }
+                leader.finish(res)
+            }
+        }
+    }
+
+    async fn fetch_app_bot_login_upstream(&self) -> Option<String> {
+        let budget = Duration::from_secs(self.cfg.mint_timeout_secs).min(ENRICH_MINT_DEADLINE);
+        let deadline = tokio::time::Instant::now() + budget;
+        let now_secs = unix_now_secs();
+        let jwt = self.sign_jwt(now_secs).ok()?;
+        let auth_header = jwt.to_bearer_header().ok()?;
+        let base = self.cfg.api_base_url.trim_end_matches('/');
+        let url = format!("{base}/app");
+        let timeout = self.effective_timeout(Some(deadline)).ok()?;
+        let req = self
+            .client
+            .get(url)
+            .header(http::header::AUTHORIZATION, auth_header)
+            .header(http::header::ACCEPT, "application/vnd.github+json")
+            .header("x-github-api-version", "2022-11-28")
+            .header(http::header::USER_AGENT, "oab-sentinel");
+        let resp = tokio::time::timeout(timeout, req.send()).await.ok()?.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body_timeout = self.effective_timeout(Some(deadline)).ok()?;
+        let (owned_resp, _) = read_mint_response_frames(resp, body_timeout).await.ok()?;
+        #[derive(Deserialize)]
+        struct AppResp {
+            slug: Option<String>,
+        }
+        let parsed: AppResp = serde_json::from_slice(owned_resp.as_slice()).ok()?;
+        let slug = parsed.slug?;
+        let raw_login = format!("{slug}[bot]");
+        crate::card_display::sanitize_github_login(&raw_login)
+    }
+
     /// Mint (or return cached) single-repo, strictly read-only installation token for card title
     /// enrichment (`TokenPurpose::Enrich`, `#498`).
     ///
@@ -1173,6 +1397,8 @@ impl AppTokenProvider {
     /// - Issue routes (`is_issue = true`): `{"issues": "read"}`
     /// - Merge PR routes (`is_issue = false, include_ci = true`):
     ///   `{"pull_requests": "read", "statuses": "read", "checks": "read"}`
+    ///   (automatically degrades to `{"pull_requests": "read"}` if GitHub returns HTTP 422 because
+    ///   the installation lacks `checks`/`statuses` read permissions, `#534`)
     /// - Non-merge PR routes (`is_issue = false, include_ci = false`):
     ///   `{"pull_requests": "read"}`
     pub async fn mint_for_enrich(
@@ -1182,30 +1408,53 @@ impl AppTokenProvider {
         is_issue: bool,
         include_ci: bool,
     ) -> Result<MintOutcome, AppTokenError> {
+        let outcome = self
+            .mint_for_enrich_with_meta(org, repo, is_issue, include_ci)
+            .await?;
+        Ok(MintOutcome {
+            minted: outcome.minted,
+            from_cache: outcome.from_cache,
+        })
+    }
+
+    /// Same as [`Self::mint_for_enrich`], returning [`EnrichMintOutcome`] with `ci_granted` so the
+    /// enrichment caller can skip CI sub-calls when `include_ci` was downgraded on HTTP 422 (`#534`).
+    pub async fn mint_for_enrich_with_meta(
+        &self,
+        org: &str,
+        repo: &str,
+        is_issue: bool,
+        include_ci: bool,
+    ) -> Result<EnrichMintOutcome, AppTokenError> {
         validate_repo_segment(org).map_err(|e| AppTokenError::MintResponse(e.to_string()))?;
         validate_repo_segment(repo).map_err(|e| AppTokenError::MintResponse(e.to_string()))?;
+        let repo_key = format!("{org}/{repo}").to_ascii_lowercase();
+        let effective_include_ci = !is_issue
+            && include_ci
+            && !self.is_enrich_ci_unsupported(&repo_key, std::time::Instant::now());
         let mut perms = BTreeMap::new();
         if is_issue {
             perms.insert("issues", "read");
         } else {
             perms.insert("pull_requests", "read");
-            if include_ci {
+            if effective_include_ci {
                 perms.insert("statuses", "read");
                 perms.insert("checks", "read");
             }
         }
         let key = CacheKey {
             purpose: TokenPurpose::Enrich,
-            org_repo: format!("{org}/{repo}").to_ascii_lowercase(),
+            org_repo: repo_key.clone(),
             scope: canonical_scope_key(&perms),
         };
         // Check token cache BEFORE calling installation discovery (`#498` R3 Blocker 2):
         // a valid cached token (55m lifetime) must never pay an extra discovery round-trip
         // or fail when the 5m installation cache expires and discovery is transiently down.
         if let Some(hit) = self.lookup_fresh(&key, unix_now_secs()) {
-            return Ok(MintOutcome {
+            return Ok(EnrichMintOutcome {
                 minted: hit,
                 from_cache: true,
+                ci_granted: effective_include_ci,
             });
         }
         // Enforce a short overall deadline (<= 2s) across discovery + mint so a slow upstream
@@ -1216,8 +1465,44 @@ impl AppTokenProvider {
             let installation_id = self
                 .resolve_installation_for_enrich_inner(org, repo, Some(deadline))
                 .await?;
-            self.get_or_mint_with_installation(key, installation_id, repo, &perms, Some(deadline))
+            match self
+                .get_or_mint_with_installation(key, installation_id, repo, &perms, Some(deadline))
                 .await
+            {
+                Ok(outcome) => Ok(EnrichMintOutcome {
+                    minted: outcome.minted,
+                    from_cache: outcome.from_cache,
+                    ci_granted: effective_include_ci,
+                }),
+                Err(AppTokenError::MintStatus(422)) if !is_issue && effective_include_ci => {
+                    // Installation lacks `checks`/`statuses` read permissions; degrade cleanly
+                    // to `pull_requests: read` only so private-repo merge cards still resolve
+                    // PR title, author, head_sha, diff_stat, and visibility (#534).
+                    self.mark_enrich_ci_unsupported(repo_key.clone(), std::time::Instant::now());
+                    let mut fallback_perms = BTreeMap::new();
+                    fallback_perms.insert("pull_requests", "read");
+                    let fallback_key = CacheKey {
+                        purpose: TokenPurpose::Enrich,
+                        org_repo: repo_key,
+                        scope: canonical_scope_key(&fallback_perms),
+                    };
+                    let outcome = self
+                        .get_or_mint_with_installation(
+                            fallback_key,
+                            installation_id,
+                            repo,
+                            &fallback_perms,
+                            Some(deadline),
+                        )
+                        .await?;
+                    Ok(EnrichMintOutcome {
+                        minted: outcome.minted,
+                        from_cache: outcome.from_cache,
+                        ci_granted: false,
+                    })
+                }
+                Err(err) => Err(err),
+            }
         })
         .await
         {
@@ -3149,5 +3434,149 @@ mod tests {
             "fresh cached enrich token must NEVER trigger installation discovery"
         );
         assert_eq!(mint_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn mint_for_enrich_422_fallback_to_pr_only_and_caches_degraded_scope_534() {
+        let mint_ci_hits = Arc::new(AtomicUsize::new(0));
+        let mint_pr_hits = Arc::new(AtomicUsize::new(0));
+        let mci = Arc::clone(&mint_ci_hits);
+        let mpr = Arc::clone(&mint_pr_hits);
+
+        let app = Router::new()
+            .route(
+                "/repos/priv-org/priv-repo/installation",
+                axum::routing::get(|| async {
+                    (StatusCode::OK, axum::Json(serde_json::json!({ "id": 53411 })))
+                }),
+            )
+            .route(
+                "/app/installations/53411/access_tokens",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let mci = Arc::clone(&mci);
+                    let mpr = Arc::clone(&mpr);
+                    async move {
+                        let perms = body["permissions"].as_object().unwrap();
+                        if perms.contains_key("checks") || perms.contains_key("statuses") {
+                            mci.fetch_add(1, Ordering::SeqCst);
+                            return (
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                axum::Json(serde_json::json!({
+                                    "message": "The permissions requested are not granted to this installation."
+                                })),
+                            );
+                        }
+                        mpr.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(perms.len(), 1);
+                        assert_eq!(perms.get("pull_requests").and_then(|v| v.as_str()), Some("read"));
+                        let exp = format_rfc3339_utc(unix_now_secs() + 3600);
+                        (
+                            StatusCode::CREATED,
+                            axum::Json(serde_json::json!({
+                                "token": "ghs_pr_only_fallback_534",
+                                "expires_at": exp,
+                                "repository_selection": "selected",
+                                "repositories": [{ "name": "priv-repo" }],
+                                "permissions": { "pull_requests": "read", "metadata": "read" }
+                            })),
+                        )
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let pem = test_helpers::generate_test_rsa_pem();
+        let provider = AppTokenProvider::from_pem_bytes(
+            test_cfg(format!("http://{addr}")),
+            &pem,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        // 1. Cold call with include_ci=true hits 422 once, then retries with pull_requests:read only.
+        let out1 = provider
+            .mint_for_enrich_with_meta("priv-org", "priv-repo", false, true)
+            .await
+            .unwrap();
+        assert!(!out1.from_cache);
+        assert!(!out1.ci_granted);
+        assert_eq!(out1.minted.token.as_str(), "ghs_pr_only_fallback_534");
+        assert_eq!(mint_ci_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(mint_pr_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Subsequent call with include_ci=true sees cached degraded scope and hits token cache
+        //    directly with ZERO additional 422 or mint round-trips.
+        let out2 = provider
+            .mint_for_enrich_with_meta("priv-org", "priv-repo", false, true)
+            .await
+            .unwrap();
+        assert!(out2.from_cache);
+        assert!(!out2.ci_granted);
+        assert_eq!(out2.minted.token.as_str(), "ghs_pr_only_fallback_534");
+        assert_eq!(mint_ci_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(mint_pr_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_bot_login_fetches_app_slug_caches_and_sanitizes_534() {
+        let app_hits = Arc::new(AtomicUsize::new(0));
+        let ah = Arc::clone(&app_hits);
+
+        let app = Router::new().route(
+            "/app",
+            axum::routing::get(move |headers: http::HeaderMap| {
+                let ah = Arc::clone(&ah);
+                async move {
+                    ah.fetch_add(1, Ordering::SeqCst);
+                    let auth = headers
+                        .get(http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    assert!(
+                        auth.starts_with("Bearer "),
+                        "GET /app must authenticate with App JWT"
+                    );
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "id": 999476,
+                            "slug": "oab-sentinel-gate",
+                            "name": "OAB Sentinel Gate"
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let pem = test_helpers::generate_test_rsa_pem();
+        let provider = AppTokenProvider::from_pem_bytes(
+            test_cfg(format!("http://{addr}")),
+            &pem,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        assert_eq!(provider.cached_bot_login(), None);
+        let login1 = provider.resolve_bot_login().await;
+        assert_eq!(login1.as_deref(), Some("oab-sentinel-gate[bot]"));
+        assert_eq!(app_hits.load(Ordering::SeqCst), 1);
+
+        // Warm cache lookup requires zero network I/O.
+        assert_eq!(
+            provider.cached_bot_login().as_deref(),
+            Some("oab-sentinel-gate[bot]")
+        );
+        let login2 = provider.resolve_bot_login().await;
+        assert_eq!(login2.as_deref(), Some("oab-sentinel-gate[bot]"));
+        assert_eq!(app_hits.load(Ordering::SeqCst), 1);
     }
 }
