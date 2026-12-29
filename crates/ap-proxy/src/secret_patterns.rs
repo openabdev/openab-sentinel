@@ -8,10 +8,10 @@
 //! - **Escalate-only**: all secret detections escalate to `RiskLevel::Red` and emit only
 //!   deterministic category names (`credential_*`), NEVER raw matched values.
 //! - **JWT (`eyJ...` 3-part base64url)**: **INCLUDED** as `credential_jwt` (`Red`) when header
-//!   and payload both begin with `eyJ` (base64url JSON object `{"`) and the 3rd signature segment
-//!   is a non-empty base64url token (no artificial minimum signature length floor). Non-JWT dotted
-//!   strings (`1.2.3`, `alpha.beta.gamma`) and unsigned 2-part/empty-signature tokens do not
-//!   escalate.
+//!   and payload both begin with `eyJ` (base64url JSON object `{"`, `>= 4` chars each) and the
+//!   3rd signature segment is `>= 16` base64url chars. Non-JWT dotted strings (`1.2.3`,
+//!   `alpha.beta.gamma`), unsigned 2-part/empty-signature tokens, and truncated-signature tokens
+//!   (`< 16` chars) do not escalate.
 //! - **Stripe publishable keys (`pk_live_*`, `pk_test_*`)**: **EXCLUDED** (publishable,
 //!   non-secret; pinned as negative controls).
 //! - **Shared placeholder list**: a single consolidated `PLACEHOLDER_WORDS` list governs doc
@@ -636,8 +636,7 @@ fn contains_plaintext_password_assignment(text: &str) -> bool {
 /// JWT detector (explicitly INCLUDED per `#515` comment 8174568247).
 ///
 /// Matches 3-part base64url JWTs where both header and payload begin with `eyJ` (base64url
-/// `{"`) and the 3rd signature segment is a non-empty base64url token (no artificial signature
-/// length floor).
+/// `{"`, `>= 4` chars each) and the 3rd signature segment is `>= 16` base64url chars.
 fn contains_jwt_token(text: &str) -> bool {
     let bytes = text.as_bytes();
     let is_b64url = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
@@ -665,7 +664,7 @@ fn contains_jwt_token(text: &str) -> bool {
                         }
                         let after_ok = p3_end == bytes.len()
                             || !(is_b64url(bytes[p3_end]) || bytes[p3_end] == b'.');
-                        if after_ok && p3_end > p3_start {
+                        if after_ok && p3_end - p3_start >= 16 {
                             return true;
                         }
                     }
@@ -997,13 +996,13 @@ mod tests {
                 "credential_connection_password",
             ),
             (
-                "jwt_short_sig_no_floor",
+                "jwt_valid_direct",
                 synth(&[
                     "eyJhbGciOiJIUzI1NiJ9",
                     ".",
                     "eyJzdWIiOiIxIn0",
                     ".",
-                    "abc123",
+                    "SflKxwRJSMeKKF2QT4fwpMeJf36POk6y",
                 ]),
                 "credential_jwt",
             ),
@@ -1489,11 +1488,6 @@ mod tests {
                 ]),
                 "credential_jwt",
             ),
-            (
-                "jwt_short_sig_3",
-                synth(&["eyJhbGciOiJIUzI1NiJ9", ".", "eyJzdWIiOiIxIn0", ".", "sig1"]),
-                "credential_jwt",
-            ),
             // 11. Generic prefixed high-entropy shapes (`xxx_...` and `xxx-...`)
             (
                 "generic_underscore_1",
@@ -1668,6 +1662,11 @@ mod tests {
             (
                 "non_jwt_unsigned_or_two_part_2",
                 "unsigned eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0. and two-part eyJhbGci.eyJzdWIi".into(),
+            ),
+            (
+                "non_jwt_truncated_signature_3",
+                "truncated eyJshort.eyJshort.sig and eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig1234567890"
+                    .into(),
             ),
             // Semver, dates, Git short/full SHAs (2+ samples)
             (
