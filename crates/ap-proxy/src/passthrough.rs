@@ -370,6 +370,11 @@ impl PtApp {
             .github_app
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Re-check generation AFTER acquiring the write lock so a slower failing init can NEVER
+        // clobber a provider that was already pinned by a concurrent successful init (B4 F1).
+        if self.github_app_generation.load(Ordering::Acquire) >= loaded.generation {
+            return;
+        }
         *guard = next;
         if pin_generation {
             self.github_app_generation
@@ -1623,11 +1628,13 @@ pub(crate) async fn handle_inner(
         let Some(provider) = app.github_app_provider(&policy) else {
             return Ok(refuse_unread(&app, &trail, Code::BrokerUnavailable, body, &drain).await);
         };
-        let perms = crate::github_app::derive_proxy_permissions(
+        let Ok(perms) = crate::github_app::derive_proxy_permissions(
             parts.method.as_str(),
             &rel,
             prebuffered_body.as_deref(),
-        );
+        ) else {
+            return Ok(refuse_unread(&app, &trail, Code::NoGrant, body, &drain).await);
+        };
         let outcome = match provider.mint_for_proxy(&org, &repo_name, &perms).await {
             Ok(m) => m,
             Err(e) => {

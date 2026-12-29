@@ -279,7 +279,8 @@ async fn drive(d: Drive) {
                         &req.method,
                         &req.path,
                         Some(&bytes),
-                    );
+                    )
+                    .map_err(|_| "permission_scope_denied")?;
                     let outcome = provider
                         .mint_for_proxy(&org, &repo_name, &perms)
                         .await

@@ -2,15 +2,17 @@
 //!
 //! Mints short-lived (<=1h), repo-scoped GitHub App installation tokens via RS256 JWTs signed
 //! with the proxy-held RSA private key. Supports:
-//! - Minimal explicit `permissions` on EVERY proxy and vend mint (never omits `permissions`).
-//! - Strict response verification: `repository_selection == "selected"`, single matching repo,
-//!   granted `permissions` is a subset of requested permissions (no privilege escalation), and
-//!   `expires_at` is within `(now, now + 90m]`.
+//! - Strict explicit permission allowlist mapping for every proxied REST/GraphQL operation
+//!   (unknown REST writes, unknown GraphQL mutations, and unknown GraphQL queries fail closed).
+//! - Strict response verification: `repository_selection == "selected"`, required single
+//!   matching repository object, exact requested permissions present with no privilege escalation
+//!   (allowing only GitHub's implicit `metadata: read` baseline), and `expires_at` within
+//!   `(now, now + 90m]`.
 //! - Strict cache isolation keyed by `(purpose, org/repo, canonical_permissions_scope)`.
-//! - True per-key singleflight coalescing for BOTH success and error outcomes so concurrent
-//!   callers share a single upstream mint call even on upstream 5xx failures.
-//! - Zero-leak secret handling (`SecretToken`, `ZeroizeBytes`, `ZeroizeString` redact `Debug`
-//!   and zeroize memory on `Drop`).
+//! - True per-key singleflight coalescing with atomic publish-before-remove under the flights
+//!   lock so concurrent callers share BOTH success and error outcomes with zero race window.
+//! - Zero-copy RAII zeroization of the actual mint HTTP response allocation via
+//!   `Bytes::try_into_mut()` (failing closed if unique ownership cannot be guaranteed).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -21,6 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ap_core::config::GitHubApp;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
+use bytes::BytesMut;
 use http::HeaderValue;
 use ring::rand::SystemRandom;
 use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
@@ -100,6 +103,21 @@ impl ZeroizeBytes {
 impl Drop for ZeroizeBytes {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.0);
+    }
+}
+
+/// Uniquely-owned `BytesMut` allocation zeroized in place on `Drop` (no extra copy).
+struct ZeroizeBytesMut(BytesMut);
+
+impl ZeroizeBytesMut {
+    fn as_slice(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+}
+
+impl Drop for ZeroizeBytesMut {
+    fn drop(&mut self) {
+        zeroize_bytes(self.0.as_mut());
     }
 }
 
@@ -266,14 +284,16 @@ fn canonical_scope_key(perms: &BTreeMap<&'static str, &'static str>) -> String {
     out
 }
 
-/// Derive the minimal explicit GitHub App `permissions` map required for a proxied REST or
-/// GraphQL request. NEVER returns an empty map (always specifies explicit least-privilege
-/// permissions).
+/// Derive the minimal explicit GitHub App `permissions` map for a proxied REST or GraphQL
+/// request using an explicit allowlist table.
+///
+/// Fails closed (`Err(AppTokenError::MintScopeMismatch)`) on any unknown REST endpoint/write,
+/// unknown GraphQL mutation, unknown GraphQL query field, or unparseable GraphQL body.
 pub fn derive_proxy_permissions(
     method: &str,
     path: &str,
     body: Option<&[u8]>,
-) -> BTreeMap<&'static str, &'static str> {
+) -> Result<BTreeMap<&'static str, &'static str>, AppTokenError> {
     let mut perms = BTreeMap::new();
     let method_upper = method.trim().to_ascii_uppercase();
     let is_read = matches!(method_upper.as_str(), "GET" | "HEAD");
@@ -282,9 +302,17 @@ pub fn derive_proxy_permissions(
     let raw_path = path.split(['?', '#']).next().unwrap_or("");
     let segs: Vec<&str> = raw_path.split('/').skip(1).collect();
 
-    // REST: /repos/<org>/<repo>/...
+    // 1. Explicit REST allowlist: /repos/<org>/<repo>[/<resource>...]
     if segs.len() >= 3 && segs[0] == "repos" {
         match segs.get(3).copied() {
+            None if is_read => {
+                perms.insert("metadata", "read");
+            }
+            None => {
+                return Err(AppTokenError::MintScopeMismatch(format!(
+                    "unsupported REST write on repository root: {method_upper} {raw_path}"
+                )));
+            }
             Some("issues" | "labels" | "milestones") => {
                 perms.insert("issues", level);
             }
@@ -311,83 +339,113 @@ pub fn derive_proxy_permissions(
             ) => {
                 perms.insert("contents", level);
             }
-            None => {
-                perms.insert("metadata", "read");
-                if !is_read {
-                    perms.insert("contents", "write");
-                }
-            }
-            Some(_) => {
-                if is_read {
-                    perms.insert("metadata", "read");
-                    perms.insert("contents", "read");
-                } else {
-                    perms.insert("contents", "write");
-                }
+            Some(other) => {
+                return Err(AppTokenError::MintScopeMismatch(format!(
+                    "unmapped REST resource {other:?} for {method_upper} {raw_path}"
+                )));
             }
         }
-        return perms;
+        return Ok(perms);
     }
 
-    // GraphQL: POST /graphql
-    if raw_path.eq_ignore_ascii_case("/graphql") {
-        if let Some(bytes) = body {
-            if let Some(fields) = ap_core::github::extract_graphql_mutation_fields(bytes) {
-                if !fields.is_empty() {
-                    for f in &fields {
-                        match f.as_str() {
-                            "mergePullRequest" => {
-                                perms.insert("pull_requests", "write");
-                                perms.insert("contents", "write");
-                            }
-                            "addComment"
-                            | "updateIssue"
-                            | "createIssue"
-                            | "closeIssue"
-                            | "reopenIssue"
-                            | "addLabelsToLabelable"
-                            | "removeLabelsFromLabelable" => {
-                                perms.insert("issues", "write");
-                                perms.insert("pull_requests", "write");
-                            }
-                            "createPullRequest"
-                            | "updatePullRequest"
-                            | "closePullRequest"
-                            | "reopenPullRequest"
-                            | "addPullRequestReview"
-                            | "submitPullRequestReview" => {
-                                perms.insert("pull_requests", "write");
-                            }
-                            _ => {
-                                perms.insert("contents", "write");
-                                perms.insert("issues", "write");
-                                perms.insert("pull_requests", "write");
-                            }
-                        }
+    // 2. Explicit GraphQL allowlist: POST /graphql
+    if method_upper == "POST" && raw_path.eq_ignore_ascii_case("/graphql") {
+        let Some(bytes) = body else {
+            return Err(AppTokenError::MintScopeMismatch(
+                "GraphQL request missing body for permission derivation".into(),
+            ));
+        };
+
+        // (a) GraphQL mutations: every mutation field MUST be in the explicit allowlist.
+        if let Some(fields) = ap_core::github::extract_graphql_mutation_fields(bytes) {
+            if fields.is_empty() {
+                return Err(AppTokenError::MintScopeMismatch(
+                    "empty GraphQL mutation selection".into(),
+                ));
+            }
+            for f in &fields {
+                match f.as_str() {
+                    "mergePullRequest" => {
+                        perms.insert("pull_requests", "write");
+                        perms.insert("contents", "write");
                     }
-                    return perms;
+                    "addComment"
+                    | "updateIssue"
+                    | "createIssue"
+                    | "closeIssue"
+                    | "reopenIssue"
+                    | "addLabelsToLabelable"
+                    | "removeLabelsFromLabelable" => {
+                        perms.insert("issues", "write");
+                        perms.insert("pull_requests", "write");
+                    }
+                    "createPullRequest"
+                    | "updatePullRequest"
+                    | "closePullRequest"
+                    | "reopenPullRequest"
+                    | "addPullRequestReview"
+                    | "submitPullRequestReview" => {
+                        perms.insert("pull_requests", "write");
+                    }
+                    unknown => {
+                        return Err(AppTokenError::MintScopeMismatch(format!(
+                            "unmapped GraphQL mutation {unknown:?}"
+                        )));
+                    }
                 }
             }
+            return Ok(perms);
         }
-        // GraphQL read query
-        perms.insert("metadata", "read");
-        perms.insert("contents", "read");
-        perms.insert("issues", "read");
-        perms.insert("pull_requests", "read");
-        return perms;
+
+        // (b) GraphQL queries: every expanded query field MUST be in the explicit read allowlist.
+        if let Some(fields) = ap_core::github::extract_graphql_query_fields(bytes) {
+            for f in &fields {
+                match f.as_str() {
+                    "repository.id"
+                    | "repository.name"
+                    | "repository.nameWithOwner"
+                    | "repository.url"
+                    | "repository.isPrivate"
+                    | "repository.owner" => {
+                        perms.insert("metadata", "read");
+                    }
+                    "repository.issue" | "repository.issues" | "repository.label"
+                    | "repository.labels" => {
+                        perms.insert("issues", "read");
+                    }
+                    "repository.pullRequest" | "repository.pullRequests" => {
+                        perms.insert("pull_requests", "read");
+                    }
+                    "repository.object"
+                    | "repository.defaultBranchRef"
+                    | "repository.ref"
+                    | "repository.refs"
+                    | "repository.releases" => {
+                        perms.insert("contents", "read");
+                    }
+                    unknown => {
+                        return Err(AppTokenError::MintScopeMismatch(format!(
+                            "unmapped GraphQL query field {unknown:?}"
+                        )));
+                    }
+                }
+            }
+            if perms.is_empty() {
+                return Err(AppTokenError::MintScopeMismatch(
+                    "GraphQL query derived no permissions".into(),
+                ));
+            }
+            return Ok(perms);
+        }
+
+        return Err(AppTokenError::MintScopeMismatch(
+            "unparseable or unsupported GraphQL operation".into(),
+        ));
     }
 
-    // Conservative fallback
-    perms.insert("metadata", "read");
-    perms
-}
-
-fn permission_rank(level: &str) -> Option<u8> {
-    match level {
-        "read" => Some(1),
-        "write" => Some(2),
-        _ => None,
-    }
+    Err(AppTokenError::MintScopeMismatch(format!(
+        "unmapped proxy path for permission derivation: {method_upper} {raw_path}"
+    )))
 }
 
 /// Shared singleflight state for one in-flight upstream mint.
@@ -430,8 +488,8 @@ impl InFlight {
     }
 }
 
-/// Ensures an in-flight entry is always removed and waiters woken even if the leader future is
-/// dropped/cancelled before completion.
+/// Ensures an in-flight entry is always published BEFORE removal under the `flights` lock,
+/// even if the leader future is dropped/cancelled before completion (B11 F1).
 struct FlightLeaderGuard<'a> {
     flights: &'a Mutex<HashMap<CacheKey, Arc<InFlight>>>,
     key: CacheKey,
@@ -445,16 +503,17 @@ impl<'a> FlightLeaderGuard<'a> {
         res: Result<MintedToken, AppTokenError>,
     ) -> Result<MintedToken, AppTokenError> {
         self.finished = true;
-        {
-            let mut map = self.flights.lock().unwrap_or_else(|p| p.into_inner());
-            if map
-                .get(&self.key)
-                .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
-            {
-                map.remove(&self.key);
-            }
-        }
+        // Hold `flights` mutex across BOTH `complete` and `remove` so no caller can enter
+        // between removal and publication to spawn a second leader or observe an incomplete flight.
+        let mut map = self.flights.lock().unwrap_or_else(|p| p.into_inner());
         self.flight.complete(res.clone());
+        if map
+            .get(&self.key)
+            .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
+        {
+            map.remove(&self.key);
+        }
+        drop(map);
         res
     }
 }
@@ -462,17 +521,15 @@ impl<'a> FlightLeaderGuard<'a> {
 impl Drop for FlightLeaderGuard<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            {
-                let mut map = self.flights.lock().unwrap_or_else(|p| p.into_inner());
-                if map
-                    .get(&self.key)
-                    .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
-                {
-                    map.remove(&self.key);
-                }
-            }
+            let mut map = self.flights.lock().unwrap_or_else(|p| p.into_inner());
             self.flight
                 .complete(Err(AppTokenError::MintHttp("mint leader cancelled".into())));
+            if map
+                .get(&self.key)
+                .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
+            {
+                map.remove(&self.key);
+            }
         }
     }
 }
@@ -637,8 +694,6 @@ impl AppTokenProvider {
             });
         }
 
-        // True singleflight: either join an already in-flight request (sharing both Ok and Err
-        // outcomes) or become the single leader for this key.
         enum FlightRole {
             Cached(MintedToken),
             Waiter(Arc<InFlight>),
@@ -742,6 +797,7 @@ impl AppTokenProvider {
             .header("x-github-api-version", "2022-11-28")
             .header(http::header::USER_AGENT, "oab-sentinel")
             .header(http::header::CONTENT_TYPE, "application/json")
+            .header(http::header::CONNECTION, "close")
             .body(body_bytes);
 
         let resp = tokio::time::timeout(timeout, req.send())
@@ -758,8 +814,18 @@ impl AppTokenProvider {
             .await
             .map_err(|_| AppTokenError::MintTimeout)?
             .map_err(|e| AppTokenError::MintHttp(e.to_string()))?;
-        let owned_resp = ZeroizeBytes(resp_bytes.to_vec());
-        drop(resp_bytes);
+        // Convert the ORIGINAL `Bytes` allocation directly into a uniquely-owned `BytesMut`
+        // wrapped in `ZeroizeBytesMut` (NO copy!). Fail closed if unique ownership cannot be
+        // guaranteed so no unzeroized copy of the response body remains in memory (B11 F2).
+        let owned_resp = match resp_bytes.try_into_mut() {
+            Ok(mut_buf) => ZeroizeBytesMut(mut_buf),
+            Err(_) => {
+                return Err(AppTokenError::MintResponse(
+                    "mint response buffer is not uniquely owned; refusing to retain unzeroized secret"
+                        .into(),
+                ));
+            }
+        };
 
         #[derive(Deserialize)]
         struct MintRepo {
@@ -791,23 +857,42 @@ impl AppTokenProvider {
             )));
         }
 
-        // 2. If repositories array is returned, it MUST contain ONLY the exact requested repo.
-        if let Some(ref repos) = parsed.repositories {
-            if repos.len() != 1 || !repos[0].name.eq_ignore_ascii_case(expected_repo) {
-                return Err(AppTokenError::MintScopeMismatch(format!(
-                    "expected single repository {expected_repo:?}, got {} entries",
-                    repos.len()
-                )));
-            }
+        // 2. Require `repositories` to be present and contain ONLY the exact requested repo (B11 F3).
+        let Some(ref repos) = parsed.repositories else {
+            return Err(AppTokenError::MintScopeMismatch(
+                "missing repositories list in repo-scoped access_tokens response".into(),
+            ));
+        };
+        if repos.len() != 1 || !repos[0].name.eq_ignore_ascii_case(expected_repo) {
+            return Err(AppTokenError::MintScopeMismatch(format!(
+                "expected single repository {expected_repo:?}, got {} entries",
+                repos.len()
+            )));
         }
 
-        // 3. Verify granted permissions are present and are a subset of requested permissions
-        //    (allowing GitHub's implicit baseline `metadata: read`).
+        // 3. Verify granted permissions strictly match requested permissions in BOTH directions:
+        //    - Every requested permission MUST be present with the exact requested level.
+        //    - No extra permissions are allowed except GitHub's implicit `metadata: read` baseline.
         let Some(ref granted_perms) = parsed.permissions else {
             return Err(AppTokenError::MintScopeMismatch(
                 "missing permissions in GitHub access_tokens response".into(),
             ));
         };
+        for (&req_name, &req_level) in requested_perms {
+            match granted_perms.get(req_name) {
+                Some(granted_level) if granted_level == req_level => {}
+                Some(granted_level) => {
+                    return Err(AppTokenError::MintScopeMismatch(format!(
+                        "permission mismatch for {req_name}: requested {req_level}, got {granted_level}"
+                    )));
+                }
+                None => {
+                    return Err(AppTokenError::MintScopeMismatch(format!(
+                        "missing requested permission {req_name}:{req_level} in response"
+                    )));
+                }
+            }
+        }
         for (perm_name, granted_level) in granted_perms {
             if perm_name == "metadata" && granted_level == "read" {
                 continue;
@@ -817,19 +902,9 @@ impl AppTokenProvider {
                     "unexpected granted permission {perm_name}:{granted_level}"
                 )));
             };
-            let Some(granted_rank) = permission_rank(granted_level) else {
+            if granted_level != req_level {
                 return Err(AppTokenError::MintScopeMismatch(format!(
-                    "unsupported granted permission level {perm_name}:{granted_level}"
-                )));
-            };
-            let Some(req_rank) = permission_rank(req_level) else {
-                return Err(AppTokenError::MintScopeMismatch(format!(
-                    "unsupported requested permission level {perm_name}:{req_level}"
-                )));
-            };
-            if granted_rank > req_rank {
-                return Err(AppTokenError::MintScopeMismatch(format!(
-                    "permission escalation {perm_name}: requested {req_level}, got {granted_level}"
+                    "permission mismatch for {perm_name}: requested {req_level}, got {granted_level}"
                 )));
             }
         }
@@ -1147,23 +1222,70 @@ mod tests {
     }
 
     #[test]
-    fn derive_proxy_permissions_returns_minimal_explicit_scopes() {
-        let p_issues_read = derive_proxy_permissions("GET", "/repos/o/r/issues", None);
+    fn derive_proxy_permissions_enforces_explicit_allowlist_and_fails_closed_on_unknowns() {
+        let p_issues_read = derive_proxy_permissions("GET", "/repos/o/r/issues", None).unwrap();
         assert_eq!(p_issues_read.get("issues"), Some(&"read"));
         assert_eq!(p_issues_read.len(), 1);
 
-        let p_issues_write = derive_proxy_permissions("POST", "/repos/o/r/issues", None);
+        let p_issues_write = derive_proxy_permissions("POST", "/repos/o/r/issues", None).unwrap();
         assert_eq!(p_issues_write.get("issues"), Some(&"write"));
         assert_eq!(p_issues_write.len(), 1);
 
-        let p_merge = derive_proxy_permissions("PUT", "/repos/o/r/pulls/42/merge", None);
+        let p_merge = derive_proxy_permissions("PUT", "/repos/o/r/pulls/42/merge", None).unwrap();
         assert_eq!(p_merge.get("pull_requests"), Some(&"write"));
         assert_eq!(p_merge.get("contents"), Some(&"write"));
         assert_eq!(p_merge.len(), 2);
 
-        let p_status = derive_proxy_permissions("POST", "/repos/o/r/statuses/abc", None);
+        let p_status = derive_proxy_permissions("POST", "/repos/o/r/statuses/abc", None).unwrap();
         assert_eq!(p_status.get("statuses"), Some(&"write"));
         assert_eq!(p_status.len(), 1);
+
+        // Allowed GraphQL query and mutation derive minimal scopes.
+        let gql_q = br#"{"query":"query { repository(owner:\"o\", name:\"r\") { pullRequest(number: 1) { title } } }"}"#;
+        let p_gql_q = derive_proxy_permissions("POST", "/graphql", Some(gql_q)).unwrap();
+        assert_eq!(p_gql_q.get("pull_requests"), Some(&"read"));
+        assert_eq!(p_gql_q.len(), 1);
+
+        let gql_m = br#"{"query":"mutation { mergePullRequest(input:{pullRequestId:\"1\"}) { clientMutationId } }"}"#;
+        let p_gql_m = derive_proxy_permissions("POST", "/graphql", Some(gql_m)).unwrap();
+        assert_eq!(p_gql_m.get("pull_requests"), Some(&"write"));
+        assert_eq!(p_gql_m.get("contents"), Some(&"write"));
+
+        // Unknown REST writes and unknown REST resources MUST fail closed.
+        for (m, p) in [
+            ("PATCH", "/repos/o/r"),
+            ("DELETE", "/repos/o/r"),
+            ("POST", "/repos/o/r/hooks"),
+            ("DELETE", "/repos/o/r/keys/1"),
+            ("GET", "/repos/o/r/unknown_resource"),
+            ("GET", "/orgs/o/repos"),
+        ] {
+            assert!(
+                matches!(
+                    derive_proxy_permissions(m, p, None),
+                    Err(AppTokenError::MintScopeMismatch(_))
+                ),
+                "expected {m} {p} to fail closed"
+            );
+        }
+
+        // Unknown GraphQL mutations and unknown GraphQL queries MUST fail closed.
+        for bad_gql in [
+            br#"{"query":"mutation { deleteRepository(input:{repositoryId:\"1\"}) { clientMutationId } }"}"#.as_slice(),
+            br#"{"query":"mutation { createDeployment(input:{}) { clientMutationId } }"}"#.as_slice(),
+            br#"{"query":"query { viewer { login } }"}"#.as_slice(),
+            br#"{"query":"query { repository(owner:\"o\", name:\"r\") { deployKeys { totalCount } } }"}"#.as_slice(),
+            br#"not json"#.as_slice(),
+        ] {
+            assert!(
+                matches!(
+                    derive_proxy_permissions("POST", "/graphql", Some(bad_gql)),
+                    Err(AppTokenError::MintScopeMismatch(_))
+                ),
+                "expected GraphQL {:?} to fail closed",
+                std::str::from_utf8(bad_gql)
+            );
+        }
     }
 
     #[test]
@@ -1269,10 +1391,16 @@ mod tests {
                 async move {
                     tokio::time::sleep(Duration::from_millis(40)).await;
                     let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
-                    let perms = body
+                    let mut perms = body
                         .get("permissions")
                         .cloned()
                         .expect("permissions MUST always be sent");
+                    // Also include GitHub's implicit metadata:read baseline to verify it is allowed.
+                    perms
+                        .as_object_mut()
+                        .unwrap()
+                        .entry("metadata".to_string())
+                        .or_insert_with(|| serde_json::json!("read"));
                     let repo = body["repositories"][0].as_str().unwrap().to_string();
                     Json(serde_json::json!({
                         "token": format!("ghs_scoped_{n}"),
@@ -1301,11 +1429,12 @@ mod tests {
         );
 
         let issues_read =
-            derive_proxy_permissions("GET", "/repos/openabdev/openab-sentinel/issues", None);
+            derive_proxy_permissions("GET", "/repos/openabdev/openab-sentinel/issues", None)
+                .unwrap();
         let issues_write =
-            derive_proxy_permissions("POST", "/repos/openabdev/openab-sentinel/issues", None);
+            derive_proxy_permissions("POST", "/repos/openabdev/openab-sentinel/issues", None)
+                .unwrap();
 
-        // 4 concurrent proxy requests for the SAME repo+scope coalesce into 1 upstream mint.
         let (r1, r2, r3, r4) = tokio::join!(
             provider.mint_for_proxy("openabdev", "openab-sentinel", &issues_read),
             provider.mint_for_proxy("openabdev", "openab-sentinel", &issues_read),
@@ -1318,7 +1447,6 @@ mod tests {
         assert_eq!(t1, r4.unwrap().minted.token.as_str());
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // Different scope (issues:write) on the SAME repo MUST NOT reuse issues:read cache entry.
         let w1 = provider
             .mint_for_proxy("openabdev", "openab-sentinel", &issues_write)
             .await
@@ -1327,7 +1455,6 @@ mod tests {
         assert_ne!(w1.minted.token.as_str(), t1);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
-        // Vend request for the SAME repo MUST NOT reuse any proxy cache entry.
         let v1 = provider
             .mint_for_vend("openabdev", "openab-sentinel", GitPermission::Write)
             .await
@@ -1336,7 +1463,6 @@ mod tests {
         assert_ne!(v1.minted.token.as_str(), t1);
         assert_eq!(hits.load(Ordering::SeqCst), 3);
 
-        // Second vend request for the SAME repo+perm hits cache (`from_cache == true`).
         let v2 = provider
             .mint_for_vend("openabdev", "openab-sentinel", GitPermission::Write)
             .await
@@ -1360,6 +1486,25 @@ mod tests {
                 }),
             ),
             (
+                "missing repositories field",
+                serde_json::json!({
+                    "token": "ghs_bad_missing_repos",
+                    "expires_at": valid_expires_at(),
+                    "repository_selection": "selected",
+                    "permissions": {"contents": "read"}
+                }),
+            ),
+            (
+                "empty repositories array",
+                serde_json::json!({
+                    "token": "ghs_bad_empty_repos",
+                    "expires_at": valid_expires_at(),
+                    "repository_selection": "selected",
+                    "repositories": [],
+                    "permissions": {"contents": "read"}
+                }),
+            ),
+            (
                 "wrong repository returned",
                 serde_json::json!({
                     "token": "ghs_bad_2",
@@ -1367,6 +1512,16 @@ mod tests {
                     "repository_selection": "selected",
                     "repositories": [{"name": "other-repo"}],
                     "permissions": {"contents": "read"}
+                }),
+            ),
+            (
+                "missing requested permission contents:read",
+                serde_json::json!({
+                    "token": "ghs_bad_missing_perm",
+                    "expires_at": valid_expires_at(),
+                    "repository_selection": "selected",
+                    "repositories": [{"name": "openab-sentinel"}],
+                    "permissions": {"metadata": "read"}
                 }),
             ),
             (
@@ -1463,7 +1618,8 @@ mod tests {
             .unwrap(),
         );
         let perms =
-            derive_proxy_permissions("GET", "/repos/openabdev/openab-sentinel/issues", None);
+            derive_proxy_permissions("GET", "/repos/openabdev/openab-sentinel/issues", None)
+                .unwrap();
 
         let (r1, r2, r3, r4) = tokio::join!(
             provider.mint_for_proxy("openabdev", "openab-sentinel", &perms),

@@ -950,7 +950,8 @@ pub(super) async fn run(r: Request<'_>) -> Result<Response<Body>, ConnAbort> {
                         parts.method.as_str(),
                         rel,
                         Some(&bytes),
-                    );
+                    )
+                    .map_err(|_| "permission_scope_denied")?;
                     let outcome = provider
                         .mint_for_proxy(&org, &repo_name, &perms)
                         .await
