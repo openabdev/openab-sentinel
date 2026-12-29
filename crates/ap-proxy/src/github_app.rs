@@ -419,7 +419,15 @@ pub fn derive_proxy_permissions(
                     "unsupported REST write on repository root: {method_upper} {raw_path}"
                 )));
             }
-            Some("issues" | "labels" | "milestones") => {
+            Some("issues") => {
+                // GitHub REST API shares `/repos/{o}/{r}/issues/{n}/*` (comments, labels,
+                // assignees, PATCH /issues/{n}) for both Issues and Pull Requests; when `{n}` is
+                // a PR, GitHub requires `pull_requests` permission or returns 403.
+                perms.insert("issues", level);
+                perms.insert("pull_requests", level);
+            }
+            Some("labels" | "milestones") => {
+                // Repo-level `/repos/{o}/{r}/labels` and `/milestones` only require `issues`.
                 perms.insert("issues", level);
             }
             Some("pulls") => {
@@ -1734,11 +1742,57 @@ mod tests {
     fn derive_proxy_permissions_enforces_explicit_allowlist_and_fails_closed_on_unknowns() {
         let p_issues_read = derive_proxy_permissions("GET", "/repos/o/r/issues", None).unwrap();
         assert_eq!(p_issues_read.get("issues"), Some(&"read"));
-        assert_eq!(p_issues_read.len(), 1);
+        assert_eq!(p_issues_read.get("pull_requests"), Some(&"read"));
+        assert_eq!(p_issues_read.len(), 2);
 
         let p_issues_write = derive_proxy_permissions("POST", "/repos/o/r/issues", None).unwrap();
         assert_eq!(p_issues_write.get("issues"), Some(&"write"));
-        assert_eq!(p_issues_write.len(), 1);
+        assert_eq!(p_issues_write.get("pull_requests"), Some(&"write"));
+        assert_eq!(p_issues_write.len(), 2);
+
+        // PR comments/labels on shared REST /issues/{n}/* endpoints require both issues + pull_requests.
+        let p_pr_comment_w = derive_proxy_permissions(
+            "POST",
+            "/repos/openabdev/openab-sentinel/issues/521/comments",
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_pr_comment_w.get("issues"), Some(&"write"));
+        assert_eq!(p_pr_comment_w.get("pull_requests"), Some(&"write"));
+        assert_eq!(p_pr_comment_w.len(), 2);
+
+        let p_pr_comment_r = derive_proxy_permissions(
+            "GET",
+            "/repos/openabdev/openab-sentinel/issues/521/comments",
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_pr_comment_r.get("issues"), Some(&"read"));
+        assert_eq!(p_pr_comment_r.get("pull_requests"), Some(&"read"));
+        assert_eq!(p_pr_comment_r.len(), 2);
+
+        let p_pr_labels_w = derive_proxy_permissions(
+            "POST",
+            "/repos/openabdev/openab-sentinel/issues/521/labels",
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_pr_labels_w.get("issues"), Some(&"write"));
+        assert_eq!(p_pr_labels_w.get("pull_requests"), Some(&"write"));
+        assert_eq!(p_pr_labels_w.len(), 2);
+
+        // Repo-level /labels and /milestones remain least-privilege (`issues` only).
+        let p_repo_labels =
+            derive_proxy_permissions("POST", "/repos/openabdev/openab-sentinel/labels", None)
+                .unwrap();
+        assert_eq!(p_repo_labels.get("issues"), Some(&"write"));
+        assert_eq!(p_repo_labels.len(), 1);
+
+        let p_repo_milestones =
+            derive_proxy_permissions("POST", "/repos/openabdev/openab-sentinel/milestones", None)
+                .unwrap();
+        assert_eq!(p_repo_milestones.get("issues"), Some(&"write"));
+        assert_eq!(p_repo_milestones.len(), 1);
 
         let p_merge = derive_proxy_permissions("PUT", "/repos/o/r/pulls/42/merge", None).unwrap();
         assert_eq!(p_merge.get("pull_requests"), Some(&"write"));
