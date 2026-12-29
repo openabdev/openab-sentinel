@@ -990,29 +990,9 @@ fn parse_ipv4_quad(candidate: &str) -> Option<[u8; 4]> {
     ])
 }
 
-/// Explicit internal/infrastructure TLDs safe to match on 2+ label bare `host:port` tokens.
-fn is_internal_infra_tld(tld_lower: &str) -> bool {
-    matches!(
-        tld_lower,
-        "local"
-            | "internal"
-            | "lan"
-            | "corp"
-            | "arpa"
-            | "localdomain"
-            | "private"
-            | "priv"
-            | "tailnet"
-            | "svc"
-            | "mesh"
-            | "vpn"
-            | "intranet"
-    )
-}
-
-/// Core public DNS TLDs matched on unschemed `>= 3`-label FQDNs (`host.example.net:8444`)
-/// so 2-label `word.word:num` code/file/object expressions never false-positive.
-fn is_core_fqdn_tld(tld_lower: &str) -> bool {
+/// Unambiguous 2-label bare `host:port` suffixes: classic non-word RFC/IANA gTLDs plus
+/// internal infrastructure suffixes (none overlap with common code properties or file extensions).
+fn is_unambiguous_two_label_suffix(tld_lower: &str) -> bool {
     matches!(
         tld_lower,
         "com"
@@ -1021,33 +1001,88 @@ fn is_core_fqdn_tld(tld_lower: &str) -> bool {
             | "edu"
             | "gov"
             | "mil"
-            | "int"
-            | "cloud"
-            | "uk"
-            | "de"
-            | "jp"
-            | "tw"
-            | "sg"
-            | "au"
-            | "ca"
-            | "fr"
-            | "nl"
-            | "eu"
-            | "us"
-            | "ch"
-            | "se"
-            | "kr"
-            | "br"
+            | "arpa"
+            | "local"
+            | "internal"
+            | "lan"
+            | "corp"
+            | "localdomain"
+            | "private"
+            | "tailnet"
+            | "svc"
+            | "intranet"
     )
 }
 
-/// Returns `true` if `text[..start]` ends with an explicit network URL scheme (`scheme://`).
+/// Multi-dot source/build/artifact file extensions excluded from bare 3+ label `host:port`
+/// shape matching (e.g. `build.gradle.kts:15`, `app.min.js:42`).
+fn is_multidot_file_extension(ext_lower: &str) -> bool {
+    matches!(
+        ext_lower,
+        "kts"
+            | "kt"
+            | "gradle"
+            | "js"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "css"
+            | "scss"
+            | "map"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "xml"
+            | "html"
+            | "md"
+            | "txt"
+            | "rs"
+            | "py"
+            | "go"
+            | "java"
+            | "swift"
+            | "rb"
+            | "php"
+            | "sh"
+            | "sql"
+            | "lock"
+            | "log"
+            | "csv"
+            | "gz"
+            | "tar"
+            | "zip"
+            | "wasm"
+            | "plist"
+            | "strings"
+            | "pbxproj"
+            | "xcconfig"
+    )
+}
+
+/// Returns `true` if `text[..start]` ends with an explicit network URL scheme (`scheme://`),
+/// optionally followed by `userinfo@` (e.g. `https://user@host:443`, `postgres://user:pass@host:5432`).
 fn has_network_url_scheme_before(text: &str, start: usize) -> bool {
-    if start < 4 || !text.as_bytes()[..start].ends_with(b"://") {
+    let bytes = text.as_bytes();
+    let mut scheme_after = start;
+    if scheme_after > 0 && bytes[scheme_after - 1] == b'@' {
+        let mut u = scheme_after - 1;
+        while u > 0
+            && (bytes[u - 1].is_ascii_alphanumeric()
+                || matches!(bytes[u - 1], b'.' | b'_' | b'%' | b'+' | b'~' | b'-' | b':'))
+        {
+            u -= 1;
+        }
+        if u < scheme_after - 1 {
+            scheme_after = u;
+        }
+    }
+    if scheme_after < 4 || !bytes[..scheme_after].ends_with(b"://") {
         return false;
     }
-    let scheme_end = start - 3;
-    let bytes = text.as_bytes();
+    let scheme_end = scheme_after - 3;
     let mut s = scheme_end;
     while s > 0 && (bytes[s - 1].is_ascii_alphanumeric() || matches!(bytes[s - 1], b'+' | b'-')) {
         s -= 1;
@@ -1135,7 +1170,7 @@ fn contains_host_port(text: &str) -> bool {
             if prev == b'_' || prev == b':' {
                 continue;
             }
-            // Reject relative file paths like `src/foo.rs:42` while allowing `scheme://host:port`.
+            // Reject relative file paths like `src/foo.rs:42` while allowing `scheme://[user@]host:port`.
             if prev == b'/' && !has_url_scheme {
                 continue;
             }
@@ -1187,6 +1222,7 @@ fn contains_host_port(text: &str) -> bool {
         if host_lower == "localhost.localdomain" {
             continue;
         }
+        // Port 80/443 exemption applies ONLY to GitHub itself.
         if (port == 80 || port == 443)
             && (host_lower == "github.com"
                 || host_lower.ends_with(".github.com")
@@ -1195,18 +1231,20 @@ fn contains_host_port(text: &str) -> bool {
             continue;
         }
 
-        // Branch 2: Explicit URL-scheme-prefixed `scheme://host:port` (e.g. `https://host:8444`).
+        // Branch 2: Explicit URL-scheme-prefixed `scheme://[userinfo@]host:port`.
         if has_url_scheme {
             return true;
         }
 
-        // Branch 3: Bare `host:port` — match ONLY explicit internal/infra TLDs (2+ labels),
-        // `*.ts.net`, OR `>= 3`-label FQDNs with a core DNS TLD (rejecting `foo.bar:8080`,
-        // `app.config:80`, `main.rs:42`, `obj.prop:3000`, `build.gradle:50`, etc.).
+        // Branch 3: Shape-based bare `host:port` (no public TLD allowlist):
+        // - `>= 3` labels: any valid uniform-case DNS FQDN whose final label is not a multi-dot
+        //   file extension (catches `api.example.io:8443`, `runner.example.dev:2222`,
+        //   `vpn.acme.network:8443`, `host.example.net:8444`, `*.ts.net:8444`, etc.).
+        // - `2` labels: unambiguous RFC/infra suffixes (`example.com:443`, `box.local:22`,
+        //   `api.internal:8080`) while blocking `foo.bar:8080`, `std.io:80`, `main.rs:42`, etc.
         let tld_lower = tld.to_ascii_lowercase();
-        if is_internal_infra_tld(&tld_lower)
-            || host_lower.ends_with(".ts.net")
-            || (labels.len() >= 3 && is_core_fqdn_tld(&tld_lower))
+        if (labels.len() >= 3 && !is_multidot_file_extension(&tld_lower))
+            || (labels.len() == 2 && is_unambiguous_two_label_suffix(&tld_lower))
         {
             return true;
         }
@@ -1298,6 +1336,18 @@ fn contains_hex_device_key(text: &str) -> bool {
 /// Detects local Unix/macOS filesystem paths (`/Users/...`, `/home/...`, `/etc/...`, etc.)
 /// while ignoring GitHub URLs (`.../blob/main/etc/...`), lowercase `/users/` API paths,
 /// and relative repo paths (`./etc/...`, `crates/foo/etc/...`).
+fn has_file_uri_prefix_before(bytes: &[u8], i: usize) -> bool {
+    let check_scheme = |prefix_len: usize, expected: &[u8]| -> bool {
+        if i < prefix_len {
+            return false;
+        }
+        let start = i - prefix_len;
+        let boundary_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        boundary_ok && bytes[start..i].eq_ignore_ascii_case(expected)
+    };
+    check_scheme(7, b"file://") || check_scheme(16, b"file://localhost")
+}
+
 fn contains_local_fs_path(text: &str) -> bool {
     const PREFIXES: &[&[u8]] = &[
         b"/Users/",
@@ -1316,8 +1366,9 @@ fn contains_local_fs_path(text: &str) -> bool {
         let mut i = 0;
         while i + plen < bytes.len() {
             if &bytes[i..i + plen] == prefix {
+                let has_file_uri = has_file_uri_prefix_before(bytes, i);
                 let before_ok = i == 0
-                    || (i >= 7 && &bytes[i - 7..i] == b"file://")
+                    || has_file_uri
                     || !(bytes[i - 1].is_ascii_alphanumeric()
                         || matches!(bytes[i - 1], b'.' | b'-' | b'_' | b'/'));
                 let next = bytes[i + plen];
@@ -4471,6 +4522,36 @@ MIIE..."}"#;
                 &["infra_host_port"],
             ),
             (
+                "hostname_with_port_non_github_443_control",
+                r#"{"body":"upstream example.com:443"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port_scheme_userinfo_https",
+                r#"{"body":"fetch https://user@example.com:443/path"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port_scheme_userinfo_postgres",
+                r#"{"body":"db postgres://user@example.com:5432/db"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port_fqdn_io",
+                r#"{"body":"gateway api.example.io:8443"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port_fqdn_dev",
+                r#"{"body":"agent runner.example.dev:2222"}"#,
+                &["infra_host_port"],
+            ),
+            (
+                "hostname_with_port_fqdn_network",
+                r#"{"body":"peer vpn.acme.network:8443"}"#,
+                &["infra_host_port"],
+            ),
+            (
                 "tailnet_host_bare",
                 r#"{"body":"node demo.tail00000.ts.net"}"#,
                 &["infra_tailnet_host"],
@@ -4533,6 +4614,16 @@ MIIE..."}"#;
             (
                 "local_path_file_uri",
                 r#"{"body":"link file:///Users/example/work/notes.md"}"#,
+                &["infra_local_path"],
+            ),
+            (
+                "local_path_file_uri_uppercase_scheme",
+                r#"{"body":"link FILE:///Users/example/work/notes.md"}"#,
+                &["infra_local_path"],
+            ),
+            (
+                "local_path_file_uri_localhost_authority",
+                r#"{"body":"link file://localhost/Users/example/work and FILE://LOCALHOST/home/example/app"}"#,
                 &["infra_local_path"],
             ),
             (
