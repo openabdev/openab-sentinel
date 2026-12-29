@@ -1,0 +1,132 @@
+name: docker-release
+
+on:
+  release:
+    types: [published]
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional semver git tag to build and publish (e.g. v0.2.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: openabdev/openab-sentinel
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Resolve target ref and release tags
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+          REF_NAME: ${{ github.ref_name }}
+          FULL_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          tag=""
+          checkout_ref="$FULL_REF"
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ -n "$INPUT_TAG" ]]; then
+              if [[ ! "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+                echo "::error::Invalid tag input '$INPUT_TAG'; expected semver tag like v0.2.0"
+                exit 1
+              fi
+              tag="$INPUT_TAG"
+              checkout_ref="$INPUT_TAG"
+            fi
+          elif [[ "$EVENT_NAME" == "release" ]]; then
+            tag="$RELEASE_TAG"
+            checkout_ref="$RELEASE_TAG"
+          elif [[ "$EVENT_NAME" == "push" && "$FULL_REF" == refs/tags/* ]]; then
+            tag="$REF_NAME"
+            checkout_ref="$FULL_REF"
+          fi
+
+          has_semver="false"
+          is_stable="false"
+          is_latest="false"
+
+          if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            has_semver="true"
+            if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$RELEASE_PRERELEASE" != "true" ]]; then
+              is_stable="true"
+              is_latest="true"
+            fi
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "checkout_ref=$checkout_ref"
+            echo "has_semver=$has_semver"
+            echo "is_stable=$is_stable"
+            echo "is_latest=$is_latest"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout target ref
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.resolve.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Ensure Dockerfile is present for historical tag backfills
+        if: ${{ github.event_name == 'workflow_dispatch' && steps.resolve.outputs.tag != '' }}
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f Dockerfile ]]; then
+            echo "Dockerfile not present at target tag; fetching Dockerfile and .dockerignore from workflow ref ($WORKFLOW_SHA)"
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+            git checkout "$WORKFLOW_SHA" -- Dockerfile .dockerignore
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata (tags and labels)
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ steps.resolve.outputs.tag }},enable=${{ steps.resolve.outputs.has_semver }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.resolve.outputs.tag }},enable=${{ steps.resolve.outputs.is_stable }}
+            type=raw,value=latest,enable=${{ steps.resolve.outputs.is_latest }}
+            type=sha,prefix=sha-
+
+      - name: Build and push container image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

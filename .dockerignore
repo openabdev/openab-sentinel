@@ -1,3 +1,11 @@
 .git
+.github
+.agents
 target
 **/target
+apps
+docs
+examples
+fuzz
+spike
+tests
