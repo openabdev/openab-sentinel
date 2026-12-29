@@ -1829,6 +1829,141 @@ class Round2ReviewRegressionTests(unittest.TestCase):
                 self.assertIsNotNone(leak, f"expected fail-closed privacy error for {label}")
                 self.assertIn("malformed notification extras", leak)
 
+    def test_505_multiline_nested_bracket_and_paren_closings_accepted_and_scanned(self) -> None:
+        event_id = "ev-505-nested"
+        tag = pe.expected_android_notification_tag(event_id)
+
+        # 1. Benign multi-line nested closings (`}]`, `})`, content-before-`}`, double nested) must pass
+        benign_cases = [
+            (
+                "bundle_bracket_closing_line",
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            k=Bundle[{\n"
+                "              a=1\n"
+                "            }]\n"
+                "            custom.after=ok",
+            ),
+            (
+                "content_before_closing_brace_bracket",
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            k=Bundle[{\n"
+                "              a=1}]\n"
+                "            custom.after=ok",
+            ),
+            (
+                "paren_closing_line_and_inline",
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            k1=Parcelable({\n"
+                "              a=1\n"
+                "            })\n"
+                "            k2=Parcelable({\n"
+                "              b=2})\n"
+                "            custom.after=ok",
+            ),
+            (
+                "double_nested_bracket_closing",
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            k=Outer[{\n"
+                "              inner=Inner[{\n"
+                "                a=1}]}]\n"
+                "            custom.after=ok",
+            ),
+        ]
+        for label, priv_extras in benign_cases:
+            with self.subTest(benign=label):
+                dump = self._aosp_dump(tag=tag, private_extras=priv_extras)
+                entries = pe._extract_extras_block_entries(dump)
+                self.assertTrue(any(k == "custom.after" and v == "ok" for k, v in entries))
+                recs = pe.parse_android_notifications(dump, pe.DEFAULT_ANDROID_PKG)
+                self.assertEqual(len(recs), 1)
+                self.assertIsNone(recs[0].extras_parse_error)
+                self.assertIsNone(pe.check_notification_privacy(recs[0], event_id))
+
+        # 2. Leaks inside content-before-`}` or after `}]` are parsed cleanly and caught by privacy scan
+        leak_cases = [
+            (
+                "leak_on_content_before_closing_brace_line",
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            k=Bundle[{\n"
+                "              custom.secret=Approve ev-505-nested}]",
+            ),
+            (
+                "leak_after_bracket_closing_line",
+                "            android.title=String (Sentinel)\n"
+                "            android.text=String (New approval request)\n"
+                "            k=Bundle[{\n"
+                "              a=1\n"
+                "            }]\n"
+                "            custom.after=Merge acme/private-repo",
+            ),
+        ]
+        for label, priv_extras in leak_cases:
+            with self.subTest(leak=label):
+                dump = self._aosp_dump(tag=tag, private_extras=priv_extras)
+                recs = pe.parse_android_notifications(dump, pe.DEFAULT_ANDROID_PKG)
+                self.assertEqual(len(recs), 1)
+                self.assertIsNone(recs[0].extras_parse_error)
+                leak = pe.check_notification_privacy(recs[0], event_id)
+                self.assertIsNotNone(leak, f"expected privacy violation for {label}")
+                self.assertNotIn("malformed notification extras", leak)
+
+        # 3. Malformed over-closing / outer-closing / unclosed boundaries still fail closed
+        malformed_cases = [
+            (
+                "over_closing_double_brace_in_bracket_suffix",
+                self._aosp_dump(
+                    tag=tag,
+                    private_extras=(
+                        "            android.title=String (Sentinel)\n"
+                        "            android.text=String (New approval request)\n"
+                        "            k=Bundle[{\n"
+                        "              a=1\n"
+                        "            }}]"
+                    ),
+                ),
+            ),
+            (
+                "top_level_value_closing_outer_extras_with_paren",
+                self._aosp_dump(
+                    tag=tag,
+                    private_extras=(
+                        "            android.title=String (Sentinel)\n"
+                        "            android.text=String (New approval request)\n"
+                        "            custom.note=String (a })"
+                    ),
+                ),
+            ),
+            (
+                "nested_bracket_closed_but_outer_extras_unclosed",
+                (
+                    f"NotificationRecord(0x505e pkg=com.ttmuse.sentinel id=22401 tag={tag} "
+                    f"key=0|com.ttmuse.sentinel|22401|{tag}|1000)\n"
+                    f"  effectiveNotificationChannel=NotificationChannel{{mId='sentinel_approval_requests', mImportance=4}}\n"
+                    f"  extras={{\n"
+                    f"    android.title=String (Sentinel)\n"
+                    f"    android.text=String (New approval request)\n"
+                    f"    k=Bundle[{{\n"
+                    f"      a=1\n"
+                    f"    }}]\n"
+                ),
+            ),
+        ]
+        for label, dump in malformed_cases:
+            with self.subTest(malformed=label):
+                with self.assertRaises(pe.ExtrasParseError):
+                    pe._extract_extras_block_entries(dump)
+                recs = pe.parse_android_notifications(dump, pe.DEFAULT_ANDROID_PKG)
+                self.assertEqual(len(recs), 1)
+                self.assertIsNotNone(recs[0].extras_parse_error)
+                leak = pe.check_notification_privacy(recs[0], event_id)
+                self.assertIsNotNone(leak, f"expected fail-closed privacy error for {label}")
+                self.assertIn("malformed notification extras", leak)
+
 
 class CLITests(unittest.TestCase):
     def test_cli_self_test_and_dry_run(self) -> None:
