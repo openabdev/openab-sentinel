@@ -441,6 +441,12 @@ pub fn derive_proxy_permissions(
                 if !is_read && segs.get(5).copied() == Some("merge") {
                     perms.insert("pull_requests", "write");
                     perms.insert("contents", "write");
+                } else if method_upper == "POST" && segs.get(4).is_none() {
+                    // Creating a PR on a private repo (`POST /repos/{o}/{r}/pulls`) requires
+                    // `contents: read` alongside `pull_requests: write` so GitHub can read
+                    // head/base refs; otherwise GitHub returns `422 not all refs are readable` (#528).
+                    perms.insert("pull_requests", "write");
+                    perms.insert("contents", "read");
                 } else {
                     perms.insert("pull_requests", level);
                 }
@@ -1818,6 +1824,28 @@ mod tests {
         assert_eq!(p_merge.get("pull_requests"), Some(&"write"));
         assert_eq!(p_merge.get("contents"), Some(&"write"));
         assert_eq!(p_merge.len(), 2);
+
+        // Exact `POST /repos/{o}/{r}/pulls` requires `pull_requests: write` + `contents: read` (#528).
+        let p_pr_create = derive_proxy_permissions("POST", "/repos/o/r/pulls", None).unwrap();
+        assert_eq!(p_pr_create.get("pull_requests"), Some(&"write"));
+        assert_eq!(p_pr_create.get("contents"), Some(&"read"));
+        assert_eq!(p_pr_create.len(), 2);
+
+        // Other `/pulls` endpoints remain strictly `pull_requests`-only (no `contents`).
+        for (method, path, expected) in [
+            ("GET", "/repos/o/r/pulls", "read"),
+            ("GET", "/repos/o/r/pulls/123", "read"),
+            ("PATCH", "/repos/o/r/pulls/123", "write"),
+            ("POST", "/repos/o/r/pulls/123/reviews", "write"),
+        ] {
+            let p = derive_proxy_permissions(method, path, None).unwrap();
+            assert_eq!(p.get("pull_requests"), Some(&expected), "{method} {path}");
+            assert_eq!(
+                p.len(),
+                1,
+                "{method} {path} must not receive extra permissions"
+            );
+        }
 
         let p_status = derive_proxy_permissions("POST", "/repos/o/r/statuses/abc", None).unwrap();
         assert_eq!(p_status.get("statuses"), Some(&"write"));
