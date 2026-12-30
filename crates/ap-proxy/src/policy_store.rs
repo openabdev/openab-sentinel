@@ -17,10 +17,23 @@ use ap_core::policy::Snapshot;
 
 static TIER_OVERRIDE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Optional environment variable overriding the persisted tier-override sidecar file path.
+///
+/// Mirrors `SENTINEL_DEVICE_STORE_PATH` so deployments with a read-only policy directory
+/// (e.g. systemd `ProtectSystem=strict`) can store tier overrides inside a writable state directory.
+pub const TIER_OVERRIDES_PATH_ENV: &str = "SENTINEL_TIER_OVERRIDES_PATH";
+
 fn tier_overrides_sidecar_path(policy_path: &Path) -> PathBuf {
     let mut os = policy_path.as_os_str().to_os_string();
     os.push(".tier_overrides.json");
     PathBuf::from(os)
+}
+
+fn resolve_tier_overrides_path(policy_path: &Path, env_val: Option<&str>) -> PathBuf {
+    match env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(override_path) => PathBuf::from(override_path),
+        None => tier_overrides_sidecar_path(policy_path),
+    }
 }
 
 /// Loads and strictly validates the persisted tier-override sidecar file (`#460` B5-F7 / B10-T2).
@@ -124,7 +137,17 @@ impl PolicyStore {
     /// that file at startup. The snapshot's source is `text`, not a fresh read of the file, so
     /// the policy in force always matches the bytes it came from.
     pub(crate) fn new(path: PathBuf, cfg: Config, text: &str) -> PolicyStore {
-        let tier_overrides_path = tier_overrides_sidecar_path(&path);
+        let env_path = std::env::var(TIER_OVERRIDES_PATH_ENV).ok();
+        let tier_overrides_path = resolve_tier_overrides_path(&path, env_path.as_deref());
+        Self::new_with_tier_overrides_path(path, tier_overrides_path, cfg, text)
+    }
+
+    pub(crate) fn new_with_tier_overrides_path(
+        path: PathBuf,
+        tier_overrides_path: PathBuf,
+        cfg: Config,
+        text: &str,
+    ) -> PolicyStore {
         let (persisted, loaded) = match load_persisted_tier_overrides(&tier_overrides_path) {
             Ok(persisted) => {
                 let mut snap = Snapshot::from_config(&cfg);
@@ -578,5 +601,105 @@ mod tests {
             recs[0].signed_at
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn resolve_tier_overrides_path_honors_env_override_and_falls_back() {
+        let policy = Path::new("/etc/example-sentinel/policy.toml");
+        let expected_sidecar =
+            PathBuf::from("/etc/example-sentinel/policy.toml.tier_overrides.json");
+
+        assert_eq!(resolve_tier_overrides_path(policy, None), expected_sidecar);
+        assert_eq!(
+            resolve_tier_overrides_path(policy, Some("")),
+            expected_sidecar
+        );
+        assert_eq!(
+            resolve_tier_overrides_path(policy, Some("   \t\n ")),
+            expected_sidecar
+        );
+        assert_eq!(
+            resolve_tier_overrides_path(
+                policy,
+                Some("/var/lib/example-sentinel/tier_overrides.json")
+            ),
+            PathBuf::from("/var/lib/example-sentinel/tier_overrides.json")
+        );
+        assert_eq!(
+            resolve_tier_overrides_path(
+                policy,
+                Some("  /var/lib/example-sentinel/tier_overrides.json  ")
+            ),
+            PathBuf::from("/var/lib/example-sentinel/tier_overrides.json")
+        );
+    }
+
+    #[test]
+    fn policy_store_persists_and_reloads_from_explicit_tier_overrides_path() {
+        let policy_text = policy("/api/v10/channels/");
+        let cfg = load(&policy_text).expect("valid policy");
+        let base_dir = std::env::temp_dir().join(format!(
+            "ap-policy-store-override-path-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let policy_dir = base_dir.join("ro-policy");
+        let state_dir = base_dir.join("rw-state");
+        std::fs::create_dir_all(&policy_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let policy_path = policy_dir.join("policy.toml");
+        std::fs::write(&policy_path, &policy_text).unwrap();
+        let explicit_sidecar = state_dir.join("tier_overrides.json");
+        let default_sidecar = tier_overrides_sidecar_path(&policy_path);
+
+        let store1 = PolicyStore::new_with_tier_overrides_path(
+            policy_path.clone(),
+            explicit_sidecar.clone(),
+            cfg.clone(),
+            &policy_text,
+        );
+        let (old_tier, bio_verified, _) = store1
+            .apply_tier_override_atomic(
+                "merge",
+                TierLevel::Green,
+                false,
+                |_old, _new| Ok(true),
+                |_old, _new, _bio, _gen| Ok(()),
+                |msg| msg,
+            )
+            .expect("apply tier override to explicit path");
+        assert_eq!(old_tier, TierLevel::Orange);
+        assert!(bio_verified);
+        assert!(
+            explicit_sidecar.exists(),
+            "override must be written to explicit path"
+        );
+        assert!(
+            !default_sidecar.exists(),
+            "default sidecar next to policy.toml must not be written"
+        );
+
+        // Reload in a fresh PolicyStore pointing at the same explicit path.
+        let store2 = PolicyStore::new_with_tier_overrides_path(
+            policy_path,
+            explicit_sidecar,
+            cfg,
+            &policy_text,
+        );
+        let loaded = store2.current().expect("reloaded store");
+        assert_eq!(
+            loaded
+                .snap
+                .tier_overrides()
+                .effective_map()
+                .get("merge")
+                .copied(),
+            Some(TierLevel::Green)
+        );
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }
