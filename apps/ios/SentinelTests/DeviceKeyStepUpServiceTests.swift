@@ -1,4 +1,6 @@
 import CryptoKit
+import LocalAuthentication
+import Security
 import XCTest
 @testable import Sentinel
 
@@ -647,5 +649,239 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
         XCTAssertNil(decoded.passkeyAssertion)
         XCTAssertEqual(decoded.deviceKeyStepUp?.challenge, "chal-appstate-1")
         XCTAssertNotNil(decoded.deviceKeyStepUp?.signatureDerB64)
+    }
+
+    func testDeterministicErrorMappingNeverUsesSubstringOrRotatesOnUnknownCodes() {
+        let laDomain = LAError.errorDomain
+        let osDomain = NSOSStatusErrorDomain
+
+        // User cancel / auth failure -> ownerPresenceDenied (never rotate)
+        for code in [
+            LAError.Code.userCancel.rawValue,
+            LAError.Code.systemCancel.rawValue,
+            LAError.Code.appCancel.rawValue,
+            LAError.Code.userFallback.rawValue,
+            LAError.Code.authenticationFailed.rawValue
+        ] {
+            let mapped = SecureEnclaveStepUpKeyStore.mapSigningError(
+                domain: laDomain,
+                code: code,
+                description: "ACL biometry invalidated"
+            )
+            XCTAssertTrue(mapped is SigningError, "Expected SigningError for LAError code \(code)")
+            XCTAssertFalse(DeviceKeyStepUpProvider.isKeyInvalidated(mapped), "LAError \(code) must never rotate")
+        }
+
+        // biometryLockout -> biometricsUnavailable (never rotate)
+        let lockout = SecureEnclaveStepUpKeyStore.mapSigningError(
+            domain: laDomain,
+            code: LAError.Code.biometryLockout.rawValue,
+            description: "Biometry locked out"
+        )
+        if case SigningError.biometricsUnavailable = lockout {
+            XCTAssertFalse(DeviceKeyStepUpProvider.isKeyInvalidated(lockout))
+        } else {
+            XCTFail("Expected biometricsUnavailable for biometryLockout, got \(lockout)")
+        }
+
+        // biometryNotEnrolled / notAvailable / passcodeNotSet / notInteractive -> biometricsUnavailable (never rotate)
+        for code in [
+            LAError.Code.biometryNotEnrolled.rawValue,
+            LAError.Code.biometryNotAvailable.rawValue,
+            LAError.Code.passcodeNotSet.rawValue,
+            LAError.Code.notInteractive.rawValue
+        ] {
+            let mapped = SecureEnclaveStepUpKeyStore.mapSigningError(domain: laDomain, code: code, description: "unavailable")
+            if case SigningError.biometricsUnavailable = mapped {
+                XCTAssertFalse(DeviceKeyStepUpProvider.isKeyInvalidated(mapped))
+            } else {
+                XCTFail("Expected biometricsUnavailable for LAError \(code), got \(mapped)")
+            }
+        }
+
+        // invalidContext -> signingFailed (never rotate)
+        let invalidCtx = SecureEnclaveStepUpKeyStore.mapSigningError(
+            domain: laDomain,
+            code: LAError.Code.invalidContext.rawValue,
+            description: "context invalidated"
+        )
+        if case SigningError.signingFailed = invalidCtx {
+            XCTAssertFalse(DeviceKeyStepUpProvider.isKeyInvalidated(invalidCtx))
+        } else {
+            XCTFail("Expected signingFailed for invalidContext, got \(invalidCtx)")
+        }
+
+        // errSecAuthFailed & errSecUserCanceled -> ownerPresenceDenied (never rotate)
+        for code in [errSecUserCanceled, errSecAuthFailed] {
+            let mapped = SecureEnclaveStepUpKeyStore.mapSigningError(
+                domain: osDomain,
+                code: Int(code),
+                description: "biometry ACL invalidated"
+            )
+            if case SigningError.ownerPresenceDenied = mapped {
+                XCTAssertFalse(DeviceKeyStepUpProvider.isKeyInvalidated(mapped))
+            } else {
+                XCTFail("Expected ownerPresenceDenied for OSStatus \(code), got \(mapped)")
+            }
+        }
+
+        // errSecInteractionNotAllowed (-25308) -> biometricsUnavailable (never rotate)
+        let notAllowed = SecureEnclaveStepUpKeyStore.mapSigningError(
+            domain: osDomain,
+            code: Int(errSecInteractionNotAllowed),
+            description: "interaction not allowed"
+        )
+        if case SigningError.biometricsUnavailable = notAllowed {
+            XCTAssertFalse(DeviceKeyStepUpProvider.isKeyInvalidated(notAllowed))
+        } else {
+            XCTFail("Expected biometricsUnavailable for -25308, got \(notAllowed)")
+        }
+
+        // errSecItemNotFound (-25300) -> keyInvalidated (only code allowed to rotate)
+        let notFound = SecureEnclaveStepUpKeyStore.mapSigningError(
+            domain: osDomain,
+            code: Int(errSecItemNotFound),
+            description: "item not found"
+        )
+        XCTAssertTrue(DeviceKeyStepUpProvider.isKeyInvalidated(notFound))
+
+        // Unknown OSStatus with misleading substring -> signingFailed (never rotate)
+        let unknownOS = SecureEnclaveStepUpKeyStore.mapSigningError(
+            domain: osDomain,
+            code: -99999,
+            description: "ACL biometry invalidated"
+        )
+        if case SigningError.signingFailed = unknownOS {
+            XCTAssertFalse(DeviceKeyStepUpProvider.isKeyInvalidated(unknownOS))
+        } else {
+            XCTFail("Expected signingFailed for unknown OSStatus, got \(unknownOS)")
+        }
+    }
+
+    func testRejectsActionBindingMismatchBeforeBiometricPrompt() async throws {
+        let legacyStore = SoftwareDeviceKeyStore()
+        _ = try legacyStore.enrollNewKey()
+        let stepUpKey = P256.Signing.PrivateKey()
+        let stepUpStore = SoftwareStepUpKeyStore(privateKey: stepUpKey)
+        let info = SoftwareStepUpKeyStore.keyInfo(for: stepUpKey)
+        let client = MockStepUpClient()
+        let provider = DeviceKeyStepUpProvider(
+            client: client,
+            legacyKeyStore: legacyStore,
+            stepUpKeyStore: stepUpStore,
+            nowProvider: { self.fixedDate }
+        )
+
+        client.challengeHandler = { req, _, _ in
+            TierOverrideStepUpChallengeResponse(
+                rpId: "gate.example.test",
+                deviceId: req.deviceId,
+                stepUpKeyId: info.keyID,
+                challenge: "chal-swapped",
+                actionBinding: TierOverrideActionBinding(
+                    changeId: req.actionBinding.changeId,
+                    category: "delete",
+                    target: "green"
+                ),
+                expiresAt: "2026-12-30T09:05:00Z"
+            )
+        }
+        do {
+            _ = try await provider.obtainStepUpProof(
+                endpointRaw: "https://gate.example.test",
+                rpId: "gate.example.test",
+                deviceId: "dev-ios-1",
+                changeId: "chg-swap",
+                category: "merge",
+                target: "green"
+            )
+            XCTFail("Expected actionBindingMismatch")
+        } catch let error as StepUpKeyError {
+            XCTAssertEqual(
+                error,
+                .actionBindingMismatch(
+                    expected: TierOverrideActionBinding(changeId: "chg-swap", category: "merge", target: "green"),
+                    actual: TierOverrideActionBinding(changeId: "chg-swap", category: "delete", target: "green")
+                )
+            )
+        }
+        XCTAssertEqual(stepUpStore.signCallCount, 0, "Must fail closed before prompting for biometrics")
+    }
+
+    func testUsesRecordRPIdConsistentlyForRegistrationAndChallenge() async throws {
+        let legacyStore = SoftwareDeviceKeyStore()
+        _ = try legacyStore.enrollNewKey()
+        let stepUpStore = SoftwareStepUpKeyStore()
+        let client = MockStepUpClient()
+
+        client.challengeHandler = { req, _, _ in
+            let info = try XCTUnwrap(stepUpStore.peekExistingKeyInfo())
+            return TierOverrideStepUpChallengeResponse(
+                rpId: "sentinel.custom-rp.example",
+                deviceId: req.deviceId,
+                stepUpKeyId: info.keyID,
+                challenge: "chal-rp-consistent",
+                actionBinding: req.actionBinding,
+                expiresAt: "2026-12-30T09:05:00Z"
+            )
+        }
+        let provider = DeviceKeyStepUpProvider(
+            client: client,
+            legacyKeyStore: legacyStore,
+            stepUpKeyStore: stepUpStore,
+            nowProvider: { self.fixedDate }
+        )
+
+        let proof = try await provider.obtainStepUpProof(
+            endpointRaw: "https://proxy-host.example.test",
+            rpId: "sentinel.custom-rp.example",
+            deviceId: "dev-ios-1",
+            changeId: "chg-rp-1",
+            category: "merge",
+            target: "green"
+        )
+        XCTAssertEqual(client.registerRequests.first?.rpId, "sentinel.custom-rp.example")
+        if case .deviceKeyStepUp(let stepUpProof) = proof {
+            XCTAssertEqual(stepUpProof.challenge, "chal-rp-consistent")
+        } else {
+            XCTFail("Expected deviceKeyStepUp proof")
+        }
+    }
+
+    @MainActor
+    func testUnpairWithoutPairedDeviceIdCleansUpStepUpKeyAndSurfacesFailure() async {
+        final class FailingDeleteStepUpKeyStore: StepUpKeyStoring {
+            var deleteCallCount = 0
+            func peekExistingKeyInfo() -> DeviceKeyInfo? {
+                DeviceKeyInfo(keyID: "pk_stepup_orphan", publicKeyX963Base64: "BAAA", keySource: .secureEnclave)
+            }
+            func loadExistingKeyInfo() throws -> DeviceKeyInfo {
+                DeviceKeyInfo(keyID: "pk_stepup_orphan", publicKeyX963Base64: "BAAA", keySource: .secureEnclave)
+            }
+            func enrollNewKey() throws -> DeviceKeyInfo { throw SigningError.keyGenerationFailed("unused") }
+            func sign(preimage: Data, localizedReason: String) async throws -> Data { throw SigningError.signingFailed("unused") }
+            func deleteKey() throws {
+                deleteCallCount += 1
+                throw SigningError.signingFailed("Keychain delete failed")
+            }
+        }
+
+        let failingStore = FailingDeleteStepUpKeyStore()
+        let suiteName = "StepUpCleanup-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(
+            stepUpKeyStore: failingStore,
+            keyStore: SoftwareDeviceKeyStore(),
+            userDefaults: defaults
+        )
+        await state.unpairDevice()
+        XCTAssertEqual(failingStore.deleteCallCount, 1)
+        if case .pendingLocalCleanup(let keyId, _) = state.pairingState {
+            XCTAssertEqual(keyId, "pk_stepup_orphan")
+        } else {
+            XCTFail("Expected pendingLocalCleanup when step-up key delete fails, got \(state.pairingState)")
+        }
     }
 }

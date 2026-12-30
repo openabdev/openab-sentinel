@@ -195,6 +195,7 @@ enum StepUpKeyError: LocalizedError, Equatable {
     case rpIdMismatch(expected: String, actual: String)
     case deviceIdMismatch(expected: String, actual: String)
     case stepUpKeyIdMismatch(expected: String, actual: String)
+    case actionBindingMismatch(expected: TierOverrideActionBinding, actual: TierOverrideActionBinding)
     case invalidResponse(String)
 
     var errorDescription: String? {
@@ -209,6 +210,8 @@ enum StepUpKeyError: LocalizedError, Equatable {
             return "Step-up device_id 不符（預期 \(expected)，實際 \(actual)）。"
         case .stepUpKeyIdMismatch(let expected, let actual):
             return "Step-up key_id 不符（預期 \(expected)，實際 \(actual)）。"
+        case .actionBindingMismatch(let expected, let actual):
+            return "Step-up action_binding 不符（預期 \(expected.category)/\(expected.target)，實際 \(actual.category)/\(actual.target)）。"
         case .invalidResponse(let msg):
             return "Step-up 伺服器回應無效：\(msg)"
         }
@@ -380,8 +383,10 @@ final class SecureEnclaveStepUpKeyStore: StepUpKeyStoring {
             throw SigningError.keyNotEnrolled
         case errSecUserCanceled, errSecAuthFailed:
             throw SigningError.ownerPresenceDenied("Biometric authentication cancelled or failed (OSStatus \(status)).")
+        case errSecInteractionNotAllowed:
+            throw SigningError.biometricsUnavailable("Biometric interaction is not allowed right now (OSStatus \(status)).")
         default:
-            throw StepUpKeyError.keyInvalidated("OSStatus \(status)")
+            throw SigningError.signingFailed("Failed to load step-up signing key (OSStatus \(status)).")
         }
     }
 
@@ -409,36 +414,45 @@ final class SecureEnclaveStepUpKeyStore: StepUpKeyStoring {
             return SigningError.signingFailed("Secure Enclave step-up signing failed")
         }
         let nsError = cfError as Error as NSError
-        if nsError.domain == LAError.errorDomain {
-            switch LAError.Code(rawValue: nsError.code) {
+        return mapSigningError(
+            domain: nsError.domain,
+            code: nsError.code,
+            description: nsError.localizedDescription
+        )
+    }
+
+    /// Deterministic `(domain, code)` classification for Secure Enclave / LocalAuthentication errors.
+    /// Never branches on localized error text. Only genuine missing/invalidated key codes trigger rotation;
+    /// unknown `OSStatus`, `errSecAuthFailed`, `errSecInteractionNotAllowed`, and `biometryLockout` fail closed
+    /// without rotating the key.
+    static func mapSigningError(domain: String, code: Int, description: String) -> Error {
+        if domain == LAError.errorDomain {
+            switch LAError.Code(rawValue: code) {
             case .userCancel, .systemCancel, .appCancel, .userFallback, .authenticationFailed:
-                return SigningError.ownerPresenceDenied(nsError.localizedDescription)
-            case .biometryNotEnrolled, .biometryNotAvailable, .passcodeNotSet:
-                return SigningError.biometricsUnavailable(nsError.localizedDescription)
+                return SigningError.ownerPresenceDenied(description)
+            case .biometryLockout:
+                return SigningError.biometricsUnavailable("Biometry is locked out: \(description)")
+            case .biometryNotEnrolled, .biometryNotAvailable, .passcodeNotSet, .notInteractive:
+                return SigningError.biometricsUnavailable(description)
             case .invalidContext:
-                return StepUpKeyError.keyInvalidated(nsError.localizedDescription)
+                return SigningError.signingFailed("LAContext invalid: \(description)")
             default:
-                break
+                return SigningError.signingFailed("LAError \(code): \(description)")
             }
         }
-        if nsError.domain == NSOSStatusErrorDomain {
-            let code = OSStatus(nsError.code)
-            if code == errSecUserCanceled || code == errSecAuthFailed {
-                return SigningError.ownerPresenceDenied(nsError.localizedDescription)
-            }
-            if code == errSecItemNotFound {
-                return StepUpKeyError.keyInvalidated(nsError.localizedDescription)
+        if domain == NSOSStatusErrorDomain {
+            switch OSStatus(code) {
+            case errSecUserCanceled, errSecAuthFailed:
+                return SigningError.ownerPresenceDenied(description)
+            case errSecInteractionNotAllowed:
+                return SigningError.biometricsUnavailable("Biometric interaction is not allowed (OSStatus \(code)): \(description)")
+            case errSecItemNotFound:
+                return StepUpKeyError.keyInvalidated(description)
+            default:
+                return SigningError.signingFailed("OSStatus \(code): \(description)")
             }
         }
-        // Check for common Secure Enclave biometryCurrentSet invalidation error description.
-        let desc = nsError.localizedDescription
-        if desc.localizedCaseInsensitiveContains("ACL")
-            || desc.localizedCaseInsensitiveContains("biometry")
-            || desc.localizedCaseInsensitiveContains("invalidated")
-        {
-            return StepUpKeyError.keyInvalidated(desc)
-        }
-        return SigningError.signingFailed(desc)
+        return SigningError.signingFailed("[\(domain):\(code)] \(description)")
     }
 
     private func loadCachedKeyInfo() -> DeviceKeyInfo? {
@@ -691,15 +705,18 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
 
     func obtainStepUpProof(
         endpointRaw: String,
+        rpId: String?,
         deviceId: String,
         changeId: String,
         category: String,
         target: String
     ) async throws -> TierOverrideStepUpProof {
         let baseURL = try SentinelTransport.validateBaseURL(endpointRaw)
-        guard let expectedHost = baseURL.host?.lowercased(), !expectedHost.isEmpty else {
+        guard let endpointHost = baseURL.host?.lowercased(), !endpointHost.isEmpty else {
             throw StepUpKeyError.invalidResponse("Missing endpoint host")
         }
+        let trimmedRpId = rpId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let expectedRpId = trimmedRpId.isEmpty ? endpointHost : trimmedRpId
         let bearerToken = bearerTokenProvider()
 
         // 1. Ensure a local dedicated step-up key exists and is registered (first-time upgrade).
@@ -707,7 +724,7 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
         if localKeyInfo == nil {
             localKeyInfo = try await enrollAndRegisterStepUpKey(
                 endpointRaw: endpointRaw,
-                rpId: expectedHost,
+                rpId: expectedRpId,
                 deviceId: deviceId,
                 bearerToken: bearerToken
             )
@@ -734,7 +751,7 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
         } catch let error where Self.isStepUpKeyNotRegistered(error) {
             localKeyInfo = try await registerOrEnrollStepUpKey(
                 endpointRaw: endpointRaw,
-                rpId: expectedHost,
+                rpId: expectedRpId,
                 deviceId: deviceId,
                 existingKeyInfo: localKeyInfo,
                 bearerToken: bearerToken
@@ -746,7 +763,12 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
             )
         }
 
-        try validateChallengeResponse(challengeResp, expectedHost: expectedHost, expectedDeviceId: deviceId)
+        try validateChallengeResponse(
+            challengeResp,
+            expectedRpId: expectedRpId,
+            expectedDeviceId: deviceId,
+            expectedActionBinding: binding
+        )
 
         var activeKeyInfo = try requireMatchingKeyInfo(
             localKeyInfo: localKeyInfo,
@@ -777,7 +799,7 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
             // Biometry enrollment changed and invalidated the Secure Enclave key: rotate once.
             activeKeyInfo = try await enrollAndRegisterStepUpKey(
                 endpointRaw: endpointRaw,
-                rpId: challengeResp.rpId,
+                rpId: expectedRpId,
                 deviceId: deviceId,
                 bearerToken: bearerToken
             )
@@ -786,7 +808,12 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
                 endpointRaw: endpointRaw,
                 bearerToken: bearerToken
             )
-            try validateChallengeResponse(rotatedChallenge, expectedHost: expectedHost, expectedDeviceId: deviceId)
+            try validateChallengeResponse(
+                rotatedChallenge,
+                expectedRpId: expectedRpId,
+                expectedDeviceId: deviceId,
+                expectedActionBinding: binding
+            )
             guard rotatedChallenge.stepUpKeyId == activeKeyInfo.keyID else {
                 throw StepUpKeyError.stepUpKeyIdMismatch(
                     expected: activeKeyInfo.keyID,
@@ -929,14 +956,21 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
 
     private func validateChallengeResponse(
         _ resp: TierOverrideStepUpChallengeResponse,
-        expectedHost: String,
-        expectedDeviceId: String
+        expectedRpId: String,
+        expectedDeviceId: String,
+        expectedActionBinding: TierOverrideActionBinding
     ) throws {
         guard resp.deviceId == expectedDeviceId else {
             throw StepUpKeyError.deviceIdMismatch(expected: expectedDeviceId, actual: resp.deviceId)
         }
-        guard !resp.rpId.isEmpty, resp.rpId.caseInsensitiveCompare(expectedHost) == .orderedSame else {
-            throw StepUpKeyError.rpIdMismatch(expected: expectedHost, actual: resp.rpId)
+        guard !resp.rpId.isEmpty, resp.rpId.caseInsensitiveCompare(expectedRpId) == .orderedSame else {
+            throw StepUpKeyError.rpIdMismatch(expected: expectedRpId, actual: resp.rpId)
+        }
+        guard resp.actionBinding == expectedActionBinding else {
+            throw StepUpKeyError.actionBindingMismatch(
+                expected: expectedActionBinding,
+                actual: resp.actionBinding
+            )
         }
     }
 

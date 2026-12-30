@@ -671,6 +671,7 @@ final class AppState: ObservableObject {
                 }
                 let proof = try await stepUp.obtainStepUpProof(
                     endpointRaw: trimmed,
+                    rpId: record.rpId,
                     deviceId: record.deviceId,
                     changeId: changeId,
                     category: category,
@@ -827,7 +828,20 @@ final class AppState: ObservableObject {
         let resolvedSigning = signingService ?? LocalAuthSigningService(keyStore: resolvedKeyStore)
         self.signingService = resolvedSigning
         self.realPairingClient = pairingClient ?? PairingClient(keyStore: resolvedKeyStore)
-        let resolvedStepUpKeyStore = stepUpKeyStore ?? DeviceKeyStepUpStore.defaultStore()
+        let resolvedStepUpKeyStore: StepUpKeyStoring
+        if let stepUpKeyStore {
+            resolvedStepUpKeyStore = stepUpKeyStore
+        } else {
+            #if DEBUG && targetEnvironment(simulator)
+            if !(resolvedKeyStore is SecureEnclaveDeviceKeyStore) {
+                resolvedStepUpKeyStore = SoftwareStepUpKeyStore()
+            } else {
+                resolvedStepUpKeyStore = DeviceKeyStepUpStore.defaultStore()
+            }
+            #else
+            resolvedStepUpKeyStore = DeviceKeyStepUpStore.defaultStore()
+            #endif
+        }
         self.stepUpKeyStore = resolvedStepUpKeyStore
         let resolvedPasskeyStore = passkeySessionStore ?? KeychainPasskeySessionStore()
         self.passkeySessionStore = resolvedPasskeyStore
@@ -1253,12 +1267,13 @@ final class AppState: ObservableObject {
         }
         activePairingMutationCount += 1
         defer { activePairingMutationCount -= 1 }
-        let fallbackKeyId = pendingCleanupKeyId ?? keyStore.peekExistingKeyInfo()?.keyID ?? "unknown"
-        do {
-            try keyStore.deleteKey()
-            try? stepUpKeyStore.deleteKey()
-        } catch {
-            let message = "本機金鑰清除失敗：\(error.localizedDescription)"
+        let fallbackKeyId = pendingCleanupKeyId
+            ?? keyStore.peekExistingKeyInfo()?.keyID
+            ?? stepUpKeyStore.peekExistingKeyInfo()?.keyID
+            ?? "unknown"
+        let keyDeleteErrors = deleteLocalDeviceAndStepUpKeys()
+        if !keyDeleteErrors.isEmpty {
+            let message = "本機金鑰清除失敗：\(keyDeleteErrors.joined(separator: "；"))"
             pairingState = .pendingLocalCleanup(keyId: fallbackKeyId, reason: message)
             setStatusBanner(message, isError: true)
             return
@@ -1291,10 +1306,23 @@ final class AppState: ObservableObject {
         activePairingMutationCount += 1
         defer { activePairingMutationCount -= 1 }
         guard let existingDeviceId = activePairedDeviceId else {
+            var stepUpDeleteError: Error?
+            do {
+                try stepUpKeyStore.deleteKey()
+            } catch {
+                stepUpDeleteError = error
+            }
             clearPairingRecord()
-            pairingState = .unpaired
             identityStatus.deviceLayerEnrolledKey = false
             identityStatus.deviceLayerTailnetConnected = false
+            if let stepUpDeleteError {
+                let remainingKeyId = stepUpKeyStore.peekExistingKeyInfo()?.keyID ?? "step-up-key"
+                let message = "本機 step-up 金鑰清除失敗：\(stepUpDeleteError.localizedDescription)。請重試清除本機金鑰。"
+                pairingState = .pendingLocalCleanup(keyId: remainingKeyId, reason: message)
+                setStatusBanner(message, isError: true)
+            } else {
+                pairingState = .unpaired
+            }
             return
         }
 
@@ -1307,14 +1335,9 @@ final class AppState: ObservableObject {
         )
         let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Always lock signing and delete local key material immediately.
-        var keyDeleteError: Error?
-        do {
-            try keyStore.deleteKey()
-            try? stepUpKeyStore.deleteKey()
-        } catch {
-            keyDeleteError = error
-        }
+        // Always lock signing and delete local key material immediately (legacy + step-up tracked separately).
+        let keyDeleteErrors = deleteLocalDeviceAndStepUpKeys()
+        let keyDeleteErrorSummary = keyDeleteErrors.isEmpty ? nil : keyDeleteErrors.joined(separator: "；")
 
         if let localSigning = signingService as? LocalAuthSigningService {
             signingService = localSigning.withPairing(
@@ -1329,8 +1352,8 @@ final class AppState: ObservableObject {
         // R2-F2: Never claim remote revocation happened when endpoint is empty.
         if trimmedEndpoint.isEmpty {
             var details = ["未執行遠端撤銷：endpoint 為空"]
-            if let keyDeleteError {
-                details.append("本機金鑰清除失敗：\(keyDeleteError.localizedDescription)")
+            if let keyDeleteErrorSummary {
+                details.append("本機金鑰清除失敗：\(keyDeleteErrorSummary)")
             }
             let message = details.joined(separator: "；")
             persistPendingRevoke(retainedRecord, reason: message)
@@ -1356,8 +1379,8 @@ final class AppState: ObservableObject {
         } catch {
             guard profileGeneration == capturedGeneration else { return }
             var details = ["遠端撤銷失敗：\(error.localizedDescription)"]
-            if let keyDeleteError {
-                details.append("本機金鑰清除失敗：\(keyDeleteError.localizedDescription)")
+            if let keyDeleteErrorSummary {
+                details.append("本機金鑰清除失敗：\(keyDeleteErrorSummary)")
             }
             let message = "已鎖定本機簽章並保留撤銷紀錄，但" + details.joined(separator: "；")
             persistPendingRevoke(retainedRecord, reason: message)
@@ -1369,16 +1392,34 @@ final class AppState: ObservableObject {
         guard profileGeneration == capturedGeneration else { return }
         clearPairingRecord()
 
-        if let keyDeleteError {
+        if let keyDeleteErrorSummary {
             // R3-F2: Remote revoke succeeded, but local key deletion failed — enter recoverable cleanup state.
-            let remainingKeyId = keyStore.peekExistingKeyInfo()?.keyID ?? retainedRecord.keyId ?? existingDeviceId
-            let message = "遠端已撤銷，但本機金鑰清除失敗：\(keyDeleteError.localizedDescription)。請重試清除本機金鑰。"
+            let remainingKeyId = keyStore.peekExistingKeyInfo()?.keyID
+                ?? stepUpKeyStore.peekExistingKeyInfo()?.keyID
+                ?? retainedRecord.keyId
+                ?? existingDeviceId
+            let message = "遠端已撤銷，但本機金鑰清除失敗：\(keyDeleteErrorSummary)。請重試清除本機金鑰。"
             pairingState = .pendingLocalCleanup(keyId: remainingKeyId, reason: message)
             setStatusBanner(message, isError: true)
         } else {
             pairingState = .unpaired
             setStatusBanner(L10n.t("banner_unpaired", appLanguage), isError: false)
         }
+    }
+
+    private func deleteLocalDeviceAndStepUpKeys() -> [String] {
+        var errors: [String] = []
+        do {
+            try keyStore.deleteKey()
+        } catch {
+            errors.append("裝置金鑰：\(error.localizedDescription)")
+        }
+        do {
+            try stepUpKeyStore.deleteKey()
+        } catch {
+            errors.append("step-up 金鑰：\(error.localizedDescription)")
+        }
+        return errors
     }
 
     private func persistPairingRecord(_ record: PairingRecord) {

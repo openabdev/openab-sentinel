@@ -140,6 +140,7 @@ protocol TierOverrideStepUpProviding {
 
     func obtainStepUpProof(
         endpointRaw: String,
+        rpId: String?,
         deviceId: String,
         changeId: String,
         category: String,
@@ -150,6 +151,24 @@ protocol TierOverrideStepUpProviding {
 extension TierOverrideStepUpProviding {
     func obtainStepUpProof(
         endpointRaw: String,
+        deviceId: String,
+        changeId: String,
+        category: String,
+        target: String
+    ) async throws -> TierOverrideStepUpProof {
+        try await obtainStepUpProof(
+            endpointRaw: endpointRaw,
+            rpId: nil,
+            deviceId: deviceId,
+            changeId: changeId,
+            category: category,
+            target: target
+        )
+    }
+
+    func obtainStepUpProof(
+        endpointRaw: String,
+        rpId: String?,
         deviceId: String,
         changeId: String,
         category: String,
