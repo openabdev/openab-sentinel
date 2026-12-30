@@ -122,13 +122,7 @@ struct PasskeyAuthOptionsRequest: Codable, Equatable {
     }
 }
 
-/// Mutually exclusive step-up proof accepted by `PUT /api/v1/tier-overrides` on downgrades (`#460` / `#547`).
-enum TierOverrideStepUpProof: Equatable {
-    case passkey(TierOverridePasskeyAssertion)
-    case deviceKeyStepUp(TierOverrideDeviceKeyStepUp)
-}
-
-/// Provides a fresh, single-use, action-bound step-up proof for tier downgrades (`#460` / `#547`).
+/// Provides a fresh, single-use, action-bound WebAuthn passkey assertion for tier downgrades (`#460` AC1/AC5).
 protocol TierOverrideStepUpProviding {
     func obtainActionBoundAssertion(
         endpointRaw: String,
@@ -137,52 +131,6 @@ protocol TierOverrideStepUpProviding {
         category: String,
         target: String
     ) async throws -> TierOverridePasskeyAssertion
-
-    func obtainStepUpProof(
-        endpointRaw: String,
-        rpId: String?,
-        deviceId: String,
-        changeId: String,
-        category: String,
-        target: String
-    ) async throws -> TierOverrideStepUpProof
-}
-
-extension TierOverrideStepUpProviding {
-    func obtainStepUpProof(
-        endpointRaw: String,
-        deviceId: String,
-        changeId: String,
-        category: String,
-        target: String
-    ) async throws -> TierOverrideStepUpProof {
-        try await obtainStepUpProof(
-            endpointRaw: endpointRaw,
-            rpId: nil,
-            deviceId: deviceId,
-            changeId: changeId,
-            category: category,
-            target: target
-        )
-    }
-
-    func obtainStepUpProof(
-        endpointRaw: String,
-        rpId: String?,
-        deviceId: String,
-        changeId: String,
-        category: String,
-        target: String
-    ) async throws -> TierOverrideStepUpProof {
-        let assertion = try await obtainActionBoundAssertion(
-            endpointRaw: endpointRaw,
-            deviceId: deviceId,
-            changeId: changeId,
-            category: category,
-            target: target
-        )
-        return .passkey(assertion)
-    }
 }
 
 struct PasskeyAuthOptionsResponse: Codable, Equatable {
