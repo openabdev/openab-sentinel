@@ -3604,6 +3604,17 @@ impl GateStore {
         let rotation_reason = match (&existing_device.step_up_key, req.rotation_reason) {
             (None, None) | (None, Some(StepUpKeyRotationReason::Initial)) => {
                 if req.previous_step_up_signature_der_b64.is_some() {
+                    Self::push_audit(
+                        &mut guard,
+                        now,
+                        "tier_override_step_up_key_register",
+                        Some(&norm_id),
+                        Some(&req.device_id),
+                        None,
+                        None,
+                        "rejected",
+                        Some("previous_step_up_signature_unexpected"),
+                    );
                     return Err(GateError::invalid_request(
                         "previous_step_up_signature_der_b64 must be omitted on initial registration",
                     ));
@@ -3611,6 +3622,17 @@ impl GateStore {
                 StepUpKeyRotationReason::Initial
             }
             (None, Some(_)) => {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "tier_override_step_up_key_register",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    None,
+                    "rejected",
+                    Some("invalid_rotation_reason"),
+                );
                 return Err(GateError::invalid_request(
                     "rotation_reason must be 'initial' (or omitted) when no step-up key is registered",
                 ));
@@ -4305,7 +4327,7 @@ impl GateStore {
                 (None, Some(step_up)) => self
                     .verify_inline_device_key_step_up(
                         step_up,
-                        &device,
+                        &req.device_id,
                         &norm_id,
                         &expected_binding,
                         now,
@@ -4448,19 +4470,33 @@ impl GateStore {
     fn verify_inline_device_key_step_up(
         &self,
         step_up: &TierOverrideDeviceKeyStepUp,
-        device: &DeviceProfile,
+        device_id: &str,
         norm_id: &str,
         expected_binding: &TierOverrideActionBinding,
         now: OffsetDateTime,
     ) -> Result<String, GateError> {
-        let Some(ref step_up_key) = device.step_up_key else {
-            return Err(GateError::step_up_key_not_registered(
-                "no dedicated biometric step-up key registered for this device",
-            ));
-        };
-
-        let pending = {
+        // Re-read the device's CURRENT step-up key inside the same write-lock critical section
+        // where the challenge is consumed (eliminates snapshot race if rotation commits mid-request).
+        let (pending, current_step_up_key) = {
             let mut guard = self.inner.write().expect("store lock poisoned");
+            let Some(current_device) = guard.devices.get(device_id) else {
+                return Err(GateError::unenrolled_device(format!(
+                    "device '{device_id}' is not enrolled"
+                )));
+            };
+            if current_device.tailnet_identity != norm_id {
+                return Err(GateError::device_identity_mismatch(
+                    "authenticated peer does not own the signing device",
+                ));
+            }
+            if current_device.revoked {
+                return Err(GateError::device_revoked("signing device has been revoked"));
+            }
+            let Some(current_step_up_key) = current_device.step_up_key.clone() else {
+                return Err(GateError::step_up_key_not_registered(
+                    "no dedicated biometric step-up key registered for this device",
+                ));
+            };
             let Some(pending) = guard.passkey_challenges.remove(&step_up.challenge) else {
                 return Err(GateError::biometric_step_up_required(
                     "tier-override step-up challenge missing or already used",
@@ -4469,11 +4505,11 @@ impl GateStore {
             guard
                 .passkey_challenge_order
                 .retain(|k| k != &step_up.challenge);
-            pending
+            (pending, current_step_up_key)
         };
 
         if pending.purpose != PasskeyChallengePurpose::TierOverrideStepUp
-            || pending.device_id != device.device_id
+            || pending.device_id != device_id
             || pending.tailnet_identity != norm_id
             || now > pending.expires_at
         {
@@ -4488,7 +4524,7 @@ impl GateStore {
             ));
         }
 
-        if pending.step_up_key_id.as_deref() != Some(step_up_key.key_id.as_str()) {
+        if pending.step_up_key_id.as_deref() != Some(current_step_up_key.key_id.as_str()) {
             return Err(GateError::biometric_step_up_required(
                 "tier-override step-up challenge is not bound to the current step-up key",
             ));
@@ -4496,16 +4532,16 @@ impl GateStore {
 
         let preimage = canonical_tier_override_step_up_preimage(
             &self.config.rp_id,
-            &device.device_id,
-            &step_up_key.key_id,
+            device_id,
+            &current_step_up_key.key_id,
             &expected_binding.change_id,
             &expected_binding.category,
             &expected_binding.target,
             &step_up.challenge,
         )?;
-        // Strictly verify against the registered dedicated step-up key (never the legacy device key).
+        // Strictly verify against the current registered dedicated step-up key (never the legacy device key).
         verify_decision_signature(
-            &step_up_key.public_key_x963_b64,
+            &current_step_up_key.public_key_x963_b64,
             preimage.as_bytes(),
             &step_up.signature_der_b64,
         )
@@ -4514,7 +4550,7 @@ impl GateStore {
                 "tier-override step-up signature verification failed",
             )
         })?;
-        Ok(step_up_key.key_id.clone())
+        Ok(current_step_up_key.key_id)
     }
 
     fn verify_inline_passkey_assertion(

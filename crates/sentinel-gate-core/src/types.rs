@@ -841,8 +841,9 @@ pub struct TierOverrideStepUpChallengeResponse {
     pub expires_at: String,
 }
 
-/// Inline single-use, challenge-bound enrolled device-key signature step-up proof
-/// for tier downgrades (`#547`).
+/// Inline single-use, challenge-bound signature proof from the registered dedicated
+/// biometric-bound step-up P-256 key (never the enrolled legacy device key) for tier
+/// downgrades (`#547`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TierOverrideDeviceKeyStepUp {

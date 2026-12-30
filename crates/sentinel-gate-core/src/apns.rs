@@ -397,33 +397,48 @@ pub struct ApsAlertContent {
 
 impl ApnsTierDowngradePayload {
     pub fn from_notification(alert: &TierOverridePushNotification) -> Self {
+        let is_step_up_key = alert.category.starts_with("step_up_key_");
         let is_downgrade = alert.direction == TierOverrideDirection::Downgrade;
-        let title = if is_downgrade {
+        let title = if is_step_up_key || is_downgrade {
             "Sentinel Security Alert"
         } else {
             "Sentinel Policy Update"
         };
-        let verb = if is_downgrade {
-            "downgraded"
+        let (kind, body) = if is_step_up_key {
+            (
+                alert.category.as_str(),
+                format!(
+                    "Step-up key event ({}) on {}",
+                    alert.category, alert.acting_device_label
+                ),
+            )
         } else {
-            "updated"
-        };
-        let kind = if is_downgrade {
-            "tier_downgrade"
-        } else {
-            "tier_override_changed"
+            let verb = if is_downgrade {
+                "downgraded"
+            } else {
+                "updated"
+            };
+            let kind = if is_downgrade {
+                "tier_downgrade"
+            } else {
+                "tier_override_changed"
+            };
+            (
+                kind,
+                format!(
+                    "Action tier {verb}: {} ({} -> {}) by {}",
+                    alert.category,
+                    alert.old_tier.as_str(),
+                    alert.new_tier.as_str(),
+                    alert.acting_device_label
+                ),
+            )
         };
         Self {
             aps: ApsTierAlertBody {
                 alert: ApsAlertContent {
                     title: title.to_string(),
-                    body: format!(
-                        "Action tier {verb}: {} ({} -> {}) by {}",
-                        alert.category,
-                        alert.old_tier.as_str(),
-                        alert.new_tier.as_str(),
-                        alert.acting_device_label
-                    ),
+                    body,
                 },
                 sound: "default".to_string(),
             },

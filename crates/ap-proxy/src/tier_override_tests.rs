@@ -2174,5 +2174,245 @@ async fn tier_override_device_key_step_up_downgrade_and_rejections() {
         Some("step_up_key_rotated_recovery")
     );
 
+    // 17. B4(a): Wrong-device downgrade (challenge issued for dev-step-up, used by dev-b) -> rejected.
+    let (dev_b_kp, dev_b_pub_b64) = gen_p256_key();
+    let (dev_b_su_kp, dev_b_su_pub_b64) = gen_p256_key();
+    enroll_device(
+        &store,
+        "owner@example.com",
+        "dev-b",
+        "key-b",
+        &dev_b_kp,
+        &dev_b_pub_b64,
+        now,
+    );
+    let dev_b_reg_ch = store
+        .issue_step_up_key_challenge(
+            &StepUpKeyChallengeRequest {
+                device_id: "dev-b".to_string(),
+            },
+            &owner_peer,
+            now,
+        )
+        .unwrap();
+    let dev_b_signed_at = format_rfc3339(now);
+    let dev_b_pre = canonical_step_up_key_register_device_preimage(
+        "gate.example.test",
+        "dev-b",
+        "key-b",
+        "su-key-b",
+        &dev_b_su_pub_b64,
+        &dev_b_reg_ch.challenge,
+        "initial",
+        &dev_b_signed_at,
+    )
+    .unwrap();
+    let dev_b_pop = canonical_step_up_key_pop_preimage(
+        "gate.example.test",
+        "dev-b",
+        "su-key-b",
+        &dev_b_su_pub_b64,
+        &dev_b_reg_ch.challenge,
+        &dev_b_signed_at,
+    )
+    .unwrap();
+    store
+        .register_step_up_key(
+            &RegisterStepUpKeyRequest {
+                rp_id: "gate.example.test".to_string(),
+                device_id: "dev-b".to_string(),
+                key_id: "key-b".to_string(),
+                step_up_key_id: "su-key-b".to_string(),
+                step_up_public_key_x963_b64: dev_b_su_pub_b64.clone(),
+                challenge: dev_b_reg_ch.challenge,
+                rotation_reason: Some(StepUpKeyRotationReason::Initial),
+                signed_at: dev_b_signed_at,
+                device_signature_der_b64: STANDARD
+                    .encode(dev_b_kp.sign(&rng, dev_b_pre.as_bytes()).unwrap().as_ref()),
+                step_up_pop_signature_der_b64: STANDARD.encode(
+                    dev_b_su_kp
+                        .sign(&rng, dev_b_pop.as_bytes())
+                        .unwrap()
+                        .as_ref(),
+                ),
+                previous_step_up_signature_der_b64: None,
+            },
+            &owner_peer,
+            now,
+        )
+        .unwrap();
+
+    let ch_for_a = issue_challenge("chg-wrong-dev", "merge", "green", now);
+    let mut req_as_b = build_signed_override_req(
+        "gate.example.test",
+        "dev-b",
+        "key-b",
+        &dev_b_kp,
+        "chg-wrong-dev",
+        "merge",
+        Some(TierOverrideLevel::Green),
+        false,
+        now,
+        None,
+    );
+    let bad_dev_pre = canonical_tier_override_step_up_preimage(
+        "gate.example.test",
+        "dev-b",
+        "su-key-b",
+        "chg-wrong-dev",
+        "merge",
+        "green",
+        &ch_for_a.challenge,
+    )
+    .unwrap();
+    req_as_b.device_key_step_up = Some(TierOverrideDeviceKeyStepUp {
+        challenge: ch_for_a.challenge,
+        signature_der_b64: STANDARD.encode(
+            dev_b_su_kp
+                .sign(&rng, bad_dev_pre.as_bytes())
+                .unwrap()
+                .as_ref(),
+        ),
+    });
+    let err = store
+        .update_tier_override(&req_as_b, &owner_peer, now)
+        .unwrap_err();
+    assert_eq!(err.code, "biometric_step_up_required");
+
+    // 18. B4(b): Cross-purpose matrix with Passkey Auth challenge.
+    let (pk_kp, pk_pub_b64) = gen_p256_key();
+    let pk_cred_id = "cred-b4-cross".to_string();
+    store.insert_passkey_credential_for_test(PasskeyCredentialRecord {
+        credential_id: pk_cred_id.clone(),
+        device_id: "dev-b".to_string(),
+        tailnet_identity: "owner@example.com".to_string(),
+        public_key_x963_b64: pk_pub_b64,
+        sign_count: 0,
+        registered_at: format_rfc3339(now),
+    });
+
+    // (i) Passkey Auth challenge used as device_key_step_up -> rejected!
+    let auth_opts = store
+        .issue_passkey_auth_options_with_binding(
+            "dev-b",
+            "owner@example.com",
+            Some(TierOverrideActionBinding {
+                change_id: "chg-auth-as-su".to_string(),
+                category: "merge".to_string(),
+                target: "green".to_string(),
+            }),
+            now,
+        )
+        .unwrap();
+    let mut req_auth_as_su = build_signed_override_req(
+        "gate.example.test",
+        "dev-b",
+        "key-b",
+        &dev_b_kp,
+        "chg-auth-as-su",
+        "merge",
+        Some(TierOverrideLevel::Green),
+        false,
+        now,
+        None,
+    );
+    let auth_as_su_pre = canonical_tier_override_step_up_preimage(
+        "gate.example.test",
+        "dev-b",
+        "su-key-b",
+        "chg-auth-as-su",
+        "merge",
+        "green",
+        &auth_opts.challenge,
+    )
+    .unwrap();
+    req_auth_as_su.device_key_step_up = Some(TierOverrideDeviceKeyStepUp {
+        challenge: auth_opts.challenge,
+        signature_der_b64: STANDARD.encode(
+            dev_b_su_kp
+                .sign(&rng, auth_as_su_pre.as_bytes())
+                .unwrap()
+                .as_ref(),
+        ),
+    });
+    let err = store
+        .update_tier_override(&req_auth_as_su, &owner_peer, now)
+        .unwrap_err();
+    assert_eq!(err.code, "biometric_step_up_required");
+
+    // (ii) TierOverrideStepUp challenge used as passkey_assertion -> rejected!
+    let su_ch_for_pk = store
+        .issue_tier_override_step_up_challenge(
+            &TierOverrideStepUpChallengeRequest {
+                device_id: "dev-b".to_string(),
+                action_binding: TierOverrideActionBinding {
+                    change_id: "chg-su-as-pk".to_string(),
+                    category: "merge".to_string(),
+                    target: "green".to_string(),
+                },
+            },
+            &owner_peer,
+            now + time::Duration::seconds(65),
+        )
+        .unwrap();
+    let pk_assertion = build_valid_webauthn_assertion(
+        "gate.example.test",
+        "https://gate.example.test",
+        &su_ch_for_pk.challenge,
+        &pk_cred_id,
+        &pk_kp,
+        0x05,
+        1,
+    );
+    let req_su_as_pk = build_signed_override_req(
+        "gate.example.test",
+        "dev-b",
+        "key-b",
+        &dev_b_kp,
+        "chg-su-as-pk",
+        "merge",
+        Some(TierOverrideLevel::Green),
+        false,
+        now,
+        Some(pk_assertion),
+    );
+    let err = store
+        .update_tier_override(&req_su_as_pk, &owner_peer, now)
+        .unwrap_err();
+    assert_eq!(err.code, "biometric_step_up_required");
+
+    // 19. Verify APNs/FCM payloads render step_up_key_* accurately (not "downgraded orange -> orange").
+    let key_notif = sentinel_gate_core::TierOverridePushNotification {
+        change_id: "step-up-key:su-key-3".to_string(),
+        category: "step_up_key_rotated_recovery".to_string(),
+        old_tier: TierOverrideLevel::Orange,
+        new_tier: TierOverrideLevel::Orange,
+        direction: sentinel_gate_core::TierOverrideDirection::Noop,
+        acting_device_id: "dev-step-up".to_string(),
+        acting_device_label: "dev-step-up".to_string(),
+    };
+    let apns_payload = sentinel_gate_core::ApnsTierDowngradePayload::from_notification(&key_notif);
+    assert_eq!(apns_payload.kind, "step_up_key_rotated_recovery");
+    assert_eq!(apns_payload.aps.alert.title, "Sentinel Security Alert");
+    assert!(apns_payload.aps.alert.body.contains("Step-up key event"));
+    assert!(!apns_payload.aps.alert.body.contains("downgraded"));
+
+    let fcm_payload =
+        sentinel_gate_core::FcmTierDowngradePayload::from_notification("tok", &key_notif);
+    assert_eq!(
+        fcm_payload.message.data.kind,
+        "step_up_key_rotated_recovery"
+    );
+    assert_eq!(
+        fcm_payload.message.notification.title,
+        "Sentinel Security Alert"
+    );
+    assert!(fcm_payload
+        .message
+        .notification
+        .body
+        .contains("Step-up key event"));
+    assert!(!fcm_payload.message.notification.body.contains("downgraded"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

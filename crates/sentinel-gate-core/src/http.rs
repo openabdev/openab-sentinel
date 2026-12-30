@@ -1457,7 +1457,7 @@ async fn register_tier_override_step_up_key(
         category: category.to_string(),
         old_tier: TierOverrideLevel::Orange,
         new_tier: TierOverrideLevel::Orange,
-        direction: TierOverrideDirection::Downgrade,
+        direction: TierOverrideDirection::Noop,
         acting_device_id: resp.device_id.clone(),
         acting_device_label: resp.device_id.clone(),
     };
