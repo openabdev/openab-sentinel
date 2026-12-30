@@ -728,6 +728,35 @@ pub struct TierOverridePasskeyAssertion {
     pub signature_b64: String,
 }
 
+/// Request for `POST /api/v1/tier-overrides/step-up/challenge` (`#547`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TierOverrideStepUpChallengeRequest {
+    pub device_id: String,
+    pub action_binding: TierOverrideActionBinding,
+}
+
+/// Response for `POST /api/v1/tier-overrides/step-up/challenge` (`#547`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierOverrideStepUpChallengeResponse {
+    pub rp_id: String,
+    pub device_id: String,
+    pub challenge: String,
+    pub action_binding: TierOverrideActionBinding,
+    pub expires_at: String,
+}
+
+/// Inline single-use, challenge-bound enrolled device-key signature step-up proof
+/// for tier downgrades (`#547`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TierOverrideDeviceKeyStepUp {
+    pub challenge: String,
+    /// Base64-encoded ECDSA-P256-SHA256 ASN.1 DER signature over
+    /// `canonical_tier_override_step_up_preimage`.
+    pub signature_der_b64: String,
+}
+
 /// Signed request body for `PUT /api/v1/tier-overrides` (`#460`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -747,9 +776,12 @@ pub struct UpdateTierOverrideRequest {
     pub signed_at: String,
     /// Base64-encoded ECDSA-P256-SHA256 ASN.1 DER signature over `canonical_tier_override_preimage`.
     pub signature_der_b64: String,
-    /// Single-use, action-bound WebAuthn assertion (REQUIRED on downgrades; verified server-side).
+    /// Single-use, action-bound WebAuthn assertion (optional alternative to `device_key_step_up` on downgrades).
     #[serde(default)]
     pub passkey_assertion: Option<TierOverridePasskeyAssertion>,
+    /// Single-use, challenge-bound enrolled device-key signature step-up proof (`#547`).
+    #[serde(default)]
+    pub device_key_step_up: Option<TierOverrideDeviceKeyStepUp>,
 }
 
 /// Zero-secret push notification broadcast to all active registered owner devices on EVERY
@@ -778,6 +810,9 @@ pub struct TierOverrideAuditInput {
     pub new_tier: TierOverrideLevel,
     pub direction: TierOverrideDirection,
     pub biometric_verified: bool,
+    /// Step-up verification method used for a downgrade (e.g. `"device_key_step_up"` or `"passkey"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_method: Option<String>,
     pub broadcast: BroadcastResult,
     pub policy_generation: u64,
     pub outcome: String,

@@ -158,6 +158,7 @@ fn build_signed_override_req(
         signed_at,
         signature_der_b64: STANDARD.encode(sig.as_ref()),
         passkey_assertion,
+        device_key_step_up: None,
     }
 }
 
@@ -948,6 +949,7 @@ async fn tier_override_r2_end_to_end_ac1_ac2_ac3_ac4_and_integrity() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
 #[test]
 fn aggregate_broadcast_result_enforces_per_device_accounting_invariant() {
     use sentinel_gate_core::{ApnsSendOutcome, FcmSendOutcome};
@@ -1335,6 +1337,375 @@ async fn durable_sink_fsync_fault_injection_and_broadcast_audit_recovery_on_repl
             && seg_after.contains(r#""event":"tier_override_broadcast""#),
         "recovered broadcast receipt must be persisted durably on disk"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn tier_override_device_key_step_up_downgrade_and_rejections() {
+    use sentinel_gate_core::{
+        canonical_tier_override_step_up_preimage, TierOverrideDeviceKeyStepUp,
+        TierOverrideStepUpChallengeRequest, TierOverrideStepUpChallengeResponse,
+        TIER_OVERRIDE_STEP_UP_TTL_SECS,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "sentinel-tier-override-step-up-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let policy_path = dir.join("policy.toml");
+    let toml_text = minimal_policy_toml("");
+    std::fs::write(&policy_path, &toml_text).unwrap();
+    let cfg = ap_core::config::load(&toml_text).unwrap();
+    let mut app = PtApp::new(
+        policy_path.clone(),
+        cfg,
+        &toml_text,
+        crate::audit_sink::AuditSink::new(Box::new(std::io::sink())),
+        reqwest::Client::new(),
+    );
+    let store = GateStore::new(
+        GateConfig::new("gate.example.test", "Sentinel Test")
+            .with_expected_origin("https://gate.example.test")
+            .with_owner_identities(["owner@example.com"]),
+    );
+    let state = ApnsDaemonState::wire_from_env(&mut app, store.clone()).unwrap();
+    store.set_owner_identities(vec!["owner@example.com".to_string()]);
+    let owner_peer =
+        PeerIdentity::new_verified_user("owner@example.com", Some("node-1".to_string()));
+    let now = OffsetDateTime::now_utc();
+    let (kp, pub_b64) = gen_p256_key();
+    let (wrong_kp, wrong_pub_b64) = gen_p256_key();
+    enroll_device(
+        &store,
+        "owner@example.com",
+        "dev-step-up",
+        "key-step-up",
+        &kp,
+        &pub_b64,
+        now,
+    );
+    enroll_device(
+        &store,
+        "owner@example.com",
+        "dev-other",
+        "key-other",
+        &wrong_kp,
+        &wrong_pub_b64,
+        now,
+    );
+    let rng = SystemRandom::new();
+
+    let sign_step_up = |signing_kp: &EcdsaKeyPair,
+                        device_id: &str,
+                        key_id: &str,
+                        change_id: &str,
+                        category: &str,
+                        target: &str,
+                        challenge: &str| {
+        let preimage = canonical_tier_override_step_up_preimage(
+            "gate.example.test",
+            device_id,
+            key_id,
+            change_id,
+            category,
+            target,
+            challenge,
+        )
+        .unwrap();
+        let sig = signing_kp.sign(&rng, preimage.as_bytes()).unwrap();
+        TierOverrideDeviceKeyStepUp {
+            challenge: challenge.to_string(),
+            signature_der_b64: STANDARD.encode(sig.as_ref()),
+        }
+    };
+
+    let issue_challenge = |change_id: &str, category: &str, target: &str, at: OffsetDateTime| {
+        store
+            .issue_tier_override_step_up_challenge(
+                &TierOverrideStepUpChallengeRequest {
+                    device_id: "dev-step-up".to_string(),
+                    action_binding: TierOverrideActionBinding {
+                        change_id: change_id.to_string(),
+                        category: category.to_string(),
+                        target: target.to_string(),
+                    },
+                },
+                &owner_peer,
+                at,
+            )
+            .unwrap()
+    };
+
+    // 1. Missing both proofs -> fails closed.
+    let req_missing = build_signed_override_req(
+        "gate.example.test",
+        "dev-step-up",
+        "key-step-up",
+        &kp,
+        "chg-su-missing",
+        "merge",
+        Some(TierOverrideLevel::Green),
+        false,
+        now,
+        None,
+    );
+    let err = store
+        .update_tier_override(&req_missing, &owner_peer, now)
+        .unwrap_err();
+    assert_eq!(err.code, "biometric_step_up_required");
+
+    // 2. Expired challenge -> rejected.
+    let expired_ch = issue_challenge(
+        "chg-su-expired",
+        "merge",
+        "green",
+        now - time::Duration::seconds(TIER_OVERRIDE_STEP_UP_TTL_SECS + 5),
+    );
+    let mut req_expired = build_signed_override_req(
+        "gate.example.test",
+        "dev-step-up",
+        "key-step-up",
+        &kp,
+        "chg-su-expired",
+        "merge",
+        Some(TierOverrideLevel::Green),
+        false,
+        now,
+        None,
+    );
+    req_expired.device_key_step_up = Some(sign_step_up(
+        &kp,
+        "dev-step-up",
+        "key-step-up",
+        "chg-su-expired",
+        "merge",
+        "green",
+        &expired_ch.challenge,
+    ));
+    let err = store
+        .update_tier_override(&req_expired, &owner_peer, now)
+        .unwrap_err();
+    assert_eq!(err.code, "biometric_step_up_required");
+
+    // 3. Wrong target/category/change_id binding -> rejected.
+    let bound_ch = issue_challenge("chg-su-bind", "merge", "green", now);
+    let mut req_wrong_target = build_signed_override_req(
+        "gate.example.test",
+        "dev-step-up",
+        "key-step-up",
+        &kp,
+        "chg-su-bind-other",
+        "merge",
+        Some(TierOverrideLevel::Green),
+        false,
+        now,
+        None,
+    );
+    req_wrong_target.device_key_step_up = Some(sign_step_up(
+        &kp,
+        "dev-step-up",
+        "key-step-up",
+        "chg-su-bind-other",
+        "merge",
+        "green",
+        &bound_ch.challenge,
+    ));
+    let err = store
+        .update_tier_override(&req_wrong_target, &owner_peer, now)
+        .unwrap_err();
+    assert_eq!(err.code, "biometric_step_up_required");
+
+    // 4. Replaying the same challenge after failed attempt -> rejected (single-use consumed).
+    let mut req_replay_consumed = build_signed_override_req(
+        "gate.example.test",
+        "dev-step-up",
+        "key-step-up",
+        &kp,
+        "chg-su-bind",
+        "merge",
+        Some(TierOverrideLevel::Green),
+        false,
+        now,
+        None,
+    );
+    req_replay_consumed.device_key_step_up = Some(sign_step_up(
+        &kp,
+        "dev-step-up",
+        "key-step-up",
+        "chg-su-bind",
+        "merge",
+        "green",
+        &bound_ch.challenge,
+    ));
+    let err = store
+        .update_tier_override(&req_replay_consumed, &owner_peer, now)
+        .unwrap_err();
+    assert_eq!(err.code, "biometric_step_up_required");
+
+    // 5. Wrong device key signature -> rejected.
+    let sig_ch = issue_challenge("chg-su-bad-sig", "merge", "green", now);
+    let mut req_bad_sig = build_signed_override_req(
+        "gate.example.test",
+        "dev-step-up",
+        "key-step-up",
+        &kp,
+        "chg-su-bad-sig",
+        "merge",
+        Some(TierOverrideLevel::Green),
+        false,
+        now,
+        None,
+    );
+    req_bad_sig.device_key_step_up = Some(sign_step_up(
+        &wrong_kp,
+        "dev-step-up",
+        "key-step-up",
+        "chg-su-bad-sig",
+        "merge",
+        "green",
+        &sig_ch.challenge,
+    ));
+    let err = store
+        .update_tier_override(&req_bad_sig, &owner_peer, now)
+        .unwrap_err();
+    assert_eq!(err.code, "biometric_step_up_required");
+
+    // 6. Both passkey_assertion and device_key_step_up provided -> rejected.
+    let mut req_both = build_signed_override_req(
+        "gate.example.test",
+        "dev-step-up",
+        "key-step-up",
+        &kp,
+        "chg-su-both",
+        "merge",
+        Some(TierOverrideLevel::Green),
+        false,
+        now,
+        Some(TierOverridePasskeyAssertion {
+            challenge: "c".to_string(),
+            credential_id: "cred".to_string(),
+            client_data_json_b64: "cd".to_string(),
+            authenticator_data_b64: "ad".to_string(),
+            signature_b64: "sig".to_string(),
+        }),
+    );
+    req_both.device_key_step_up = Some(TierOverrideDeviceKeyStepUp {
+        challenge: "c2".to_string(),
+        signature_der_b64: "sig2".to_string(),
+    });
+    let err = store
+        .update_tier_override(&req_both, &owner_peer, now)
+        .unwrap_err();
+    assert_eq!(err.code, "invalid_request");
+
+    // 7. Valid HTTP challenge issuance + valid downgrade (Orange -> Green).
+    let ch_resp = state
+        .router()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/tier-overrides/step-up/challenge")
+                .header("content-type", "application/json")
+                .extension(owner_peer.clone())
+                .body(Body::from(
+                    serde_json::to_vec(&TierOverrideStepUpChallengeRequest {
+                        device_id: "dev-step-up".to_string(),
+                        action_binding: TierOverrideActionBinding {
+                            change_id: "chg-su-ok".to_string(),
+                            category: "merge".to_string(),
+                            target: "green".to_string(),
+                        },
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ch_resp.status(), StatusCode::OK);
+    let ch_json: TierOverrideStepUpChallengeResponse =
+        serde_json::from_slice(&axum::body::to_bytes(ch_resp.into_body(), 65536).await.unwrap())
+            .unwrap();
+
+    let mut req_ok = build_signed_override_req(
+        "gate.example.test",
+        "dev-step-up",
+        "key-step-up",
+        &kp,
+        "chg-su-ok",
+        "merge",
+        Some(TierOverrideLevel::Green),
+        false,
+        now,
+        None,
+    );
+    req_ok.device_key_step_up = Some(sign_step_up(
+        &kp,
+        "dev-step-up",
+        "key-step-up",
+        "chg-su-ok",
+        "merge",
+        "green",
+        &ch_json.challenge,
+    ));
+    let applied = store
+        .update_tier_override(&req_ok, &owner_peer, now)
+        .unwrap();
+    assert_eq!(applied.response.effective["merge"], TierOverrideLevel::Green);
+    assert!(applied.audit.biometric_verified);
+    assert_eq!(
+        applied.audit.step_up_method.as_deref(),
+        Some("device_key_step_up")
+    );
+
+    // 8. Reset merge back to Orange (upgrade needs no step-up), then reusing the
+    // already-applied challenge on a new downgrade change_id -> rejected.
+    let req_upgrade = build_signed_override_req(
+        "gate.example.test",
+        "dev-step-up",
+        "key-step-up",
+        &kp,
+        "chg-su-upgrade-back",
+        "merge",
+        Some(TierOverrideLevel::Orange),
+        false,
+        now,
+        None,
+    );
+    store
+        .update_tier_override(&req_upgrade, &owner_peer, now)
+        .unwrap();
+
+    let mut req_reuse_ok = build_signed_override_req(
+        "gate.example.test",
+        "dev-step-up",
+        "key-step-up",
+        &kp,
+        "chg-su-reuse",
+        "merge",
+        Some(TierOverrideLevel::Green),
+        false,
+        now,
+        None,
+    );
+    req_reuse_ok.device_key_step_up = Some(sign_step_up(
+        &kp,
+        "dev-step-up",
+        "key-step-up",
+        "chg-su-reuse",
+        "merge",
+        "green",
+        &ch_json.challenge,
+    ));
+    let err = store
+        .update_tier_override(&req_reuse_ok, &owner_peer, now)
+        .unwrap_err();
+    assert_eq!(err.code, "biometric_step_up_required");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

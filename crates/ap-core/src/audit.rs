@@ -288,6 +288,9 @@ pub struct TierOverrideChangeRec {
     /// `"upgrade"`, `"downgrade"`, or `"noop"`.
     pub direction: &'static str,
     pub biometric_verified: bool,
+    /// Step-up verification method used for a downgrade (`"device_key_step_up"` or `"passkey"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_method: Option<String>,
     pub broadcast_attempted_devices: usize,
     pub broadcast_sent_devices: usize,
     pub broadcast_skipped: usize,

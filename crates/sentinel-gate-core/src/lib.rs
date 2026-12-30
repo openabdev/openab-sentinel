@@ -31,9 +31,10 @@ pub use auth::{require_verified_user_peer, verify_whois_enforce, PeerIdentity, P
 pub use crypto::{
     canonical_autopilot_preimage, canonical_decision_preimage, canonical_pairing_preimage,
     canonical_passkey_register_preimage, canonical_tier_override_preimage,
-    decode_x963_p256_public_key, format_rfc3339, parse_rfc3339, validate_signed_at,
-    verify_decision_signature, CANONICAL_AUTOPILOT_DOMAIN, CANONICAL_PAIRING_DOMAIN,
-    CANONICAL_PASSKEY_REGISTER_DOMAIN, CANONICAL_PREIMAGE_DOMAIN, CANONICAL_TIER_OVERRIDE_DOMAIN,
+    canonical_tier_override_step_up_preimage, decode_x963_p256_public_key, format_rfc3339,
+    parse_rfc3339, validate_signed_at, verify_decision_signature, CANONICAL_AUTOPILOT_DOMAIN,
+    CANONICAL_PAIRING_DOMAIN, CANONICAL_PASSKEY_REGISTER_DOMAIN, CANONICAL_PREIMAGE_DOMAIN,
+    CANONICAL_TIER_OVERRIDE_DOMAIN, CANONICAL_TIER_OVERRIDE_STEP_UP_DOMAIN,
     MAX_CLOCK_SKEW_FUTURE_SECS, MAX_CLOCK_SKEW_PAST_SECS,
 };
 pub use error::GateError;
@@ -58,7 +59,7 @@ pub use store::{
     MAX_DEVICES_PER_IDENTITY, MAX_EVENTS, MAX_PASSKEY_CHALLENGES_PER_DEVICE,
     MAX_PASSKEY_CREDENTIALS, MAX_PASSKEY_SESSIONS, MAX_PENDING_CHALLENGES,
     MAX_TIER_OVERRIDE_CHANGES, PAIRING_CHALLENGE_TTL_SECS, PASSKEY_CHALLENGE_RATE_WINDOW_SECS,
-    PASSKEY_SESSION_TTL_SECS, PASSKEY_STEP_UP_MAX_AGE_SECS,
+    PASSKEY_SESSION_TTL_SECS, PASSKEY_STEP_UP_MAX_AGE_SECS, TIER_OVERRIDE_STEP_UP_TTL_SECS,
 };
 pub use sync::{
     normalize_sync_identity, serialize_bounded_sync_message,
@@ -79,8 +80,10 @@ pub use types::{
     PasskeyRegisterOptionsResponse, PasskeySessionResponse, PayloadField, PublishEventInput,
     RevokeDeviceResponse, RiskLevel, ScanSummary, SignedAutopilotToggleRequest,
     SignedDecisionRequest, TierOverrideActionBinding, TierOverrideAuditInput,
-    TierOverrideDirection, TierOverrideEntry, TierOverrideLevel, TierOverridePasskeyAssertion,
-    TierOverridePushNotification, TierOverridesResponse, UpdateApnsRequest,
+    TierOverrideDeviceKeyStepUp, TierOverrideDirection, TierOverrideEntry, TierOverrideLevel,
+    TierOverridePasskeyAssertion, TierOverridePushNotification,
+    TierOverrideStepUpChallengeRequest, TierOverrideStepUpChallengeResponse,
+    TierOverridesResponse, UpdateApnsRequest,
     UpdateAutopilotPreferencesRequest, UpdateFcmRequest, UpdateLocaleRequest,
     UpdateTierOverrideRequest, WellKnownConfig, ALLOWED_DISPLAY_LOCALES, CANONICAL_TIER_CATEGORIES,
     DEFAULT_DISPLAY_LOCALE, MISSING_REASON_EN, MISSING_REASON_ZH_HANT,

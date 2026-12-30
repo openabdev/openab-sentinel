@@ -26,6 +26,9 @@ pub const CANONICAL_AUTOPILOT_DOMAIN: &str = "sentinel-gate-autopilot-v1";
 /// Domain separation prefix for signed tier override mutations (`#460`).
 pub const CANONICAL_TIER_OVERRIDE_DOMAIN: &str = "sentinel-gate-tier-override-v1";
 
+/// Domain separation prefix for challenge-bound device-key step-up proofs on tier downgrades (`#547`).
+pub const CANONICAL_TIER_OVERRIDE_STEP_UP_DOMAIN: &str = "sentinel-gate-tier-override-step-up-v1";
+
 /// Maximum allowed clock skew into the future for `signed_at` (seconds).
 pub const MAX_CLOCK_SKEW_FUTURE_SECS: i64 = 60;
 
@@ -144,6 +147,42 @@ pub fn canonical_tier_override_preimage(
 
     Ok(format!(
         "{CANONICAL_TIER_OVERRIDE_DOMAIN}\n{rp_id}\n{device_id}\n{key_id}\n{change_id}\n{category}\n{target}\n{signed_at}\n"
+    ))
+}
+
+/// Builds the domain-separated UTF-8 canonical preimage for a challenge-bound device-key
+/// step-up signature authorizing a tier downgrade (`#547`):
+///
+/// ```text
+/// sentinel-gate-tier-override-step-up-v1\n
+/// {rp_id}\n
+/// {device_id}\n
+/// {key_id}\n
+/// {change_id}\n
+/// {category}\n
+/// {target}\n
+/// {challenge}\n
+/// ```
+/// where `{target}` is `"green"`, `"orange"`, `"red"`, or `"default"` when resetting to default.
+pub fn canonical_tier_override_step_up_preimage(
+    rp_id: &str,
+    device_id: &str,
+    key_id: &str,
+    change_id: &str,
+    category: &str,
+    target: &str,
+    challenge: &str,
+) -> Result<String, GateError> {
+    validate_preimage_field("rp_id", rp_id)?;
+    validate_preimage_field("device_id", device_id)?;
+    validate_preimage_field("key_id", key_id)?;
+    validate_preimage_field("change_id", change_id)?;
+    validate_preimage_field("category", category)?;
+    validate_preimage_field("target", target)?;
+    validate_preimage_field("challenge", challenge)?;
+
+    Ok(format!(
+        "{CANONICAL_TIER_OVERRIDE_STEP_UP_DOMAIN}\n{rp_id}\n{device_id}\n{key_id}\n{change_id}\n{category}\n{target}\n{challenge}\n"
     ))
 }
 

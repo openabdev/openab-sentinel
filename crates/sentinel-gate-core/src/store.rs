@@ -17,8 +17,8 @@ use crate::apns::{validate_apns_environment, validate_apns_token};
 use crate::crypto::{
     canonical_autopilot_preimage, canonical_decision_preimage, canonical_pairing_preimage,
     canonical_passkey_register_preimage, canonical_tier_override_preimage,
-    decode_x963_p256_public_key, format_rfc3339, parse_rfc3339, validate_signed_at,
-    verify_decision_signature,
+    canonical_tier_override_step_up_preimage, decode_x963_p256_public_key, format_rfc3339,
+    parse_rfc3339, validate_signed_at, verify_decision_signature,
 };
 use crate::error::GateError;
 use crate::fcm::validate_fcm_token;
@@ -33,8 +33,10 @@ use crate::types::{
     PasskeyCredentialRecord, PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsResponse,
     PasskeySessionResponse, PublishEventInput, RiskLevel, SignedAutopilotToggleRequest,
     SignedDecisionRequest, TierOverrideActionBinding, TierOverrideAuditInput,
-    TierOverrideDirection, TierOverrideLevel, TierOverridePasskeyAssertion,
-    TierOverridePushNotification, TierOverridesResponse, UpdateAutopilotPreferencesRequest,
+    TierOverrideDeviceKeyStepUp, TierOverrideDirection, TierOverrideLevel,
+    TierOverridePasskeyAssertion, TierOverridePushNotification,
+    TierOverrideStepUpChallengeRequest, TierOverrideStepUpChallengeResponse,
+    TierOverridesResponse, UpdateAutopilotPreferencesRequest,
     UpdateTierOverrideRequest, WellKnownConfig, CANONICAL_TIER_CATEGORIES,
 };
 use crate::webauthn::{
@@ -57,6 +59,9 @@ pub const MAX_TIER_OVERRIDE_CHANGES: usize = 1024;
 /// Maximum age (seconds) of a server-issued WebAuthn Passkey session token accepted as
 /// cryptographic step-up proof for a tier downgrade (`#460`).
 pub const PASSKEY_STEP_UP_MAX_AGE_SECS: i64 = 60;
+
+/// Short TTL (seconds) for single-use tier-override device-key step-up challenges (`#547`).
+pub const TIER_OVERRIDE_STEP_UP_TTL_SECS: i64 = 120;
 
 /// Bridge allowing `sentinel-gate-core` HTTP handlers to read and mutate the live in-memory
 /// Autopilot policy mode owned by `ap-proxy` (`#296`).
@@ -852,6 +857,7 @@ struct PendingChallenge {
 enum PasskeyChallengePurpose {
     Register,
     Auth,
+    TierOverrideStepUp,
 }
 
 #[derive(Clone, Debug)]
@@ -3299,6 +3305,128 @@ impl GateStore {
         }
     }
 
+    /// Issues a single-use, short-TTL challenge bound to a specific tier-override action for
+    /// enrolled device-key signature step-up (`POST /api/v1/tier-overrides/step-up/challenge`, `#547`).
+    pub fn issue_tier_override_step_up_challenge(
+        &self,
+        req: &TierOverrideStepUpChallengeRequest,
+        peer: &crate::auth::PeerIdentity,
+        now: OffsetDateTime,
+    ) -> Result<TierOverrideStepUpChallengeResponse, GateError> {
+        let norm_id = normalize_sync_identity(&peer.tailnet_identity);
+        if !peer.is_verified_user() {
+            self.record_audit(
+                now,
+                "tier_override_step_up_challenge",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                Some(&req.action_binding.change_id),
+                "rejected",
+                Some("owner_authorization_required"),
+            );
+            return Err(GateError::owner_authorization_required(
+                "verified tailnet user principal is required to request tier-override step-up challenge",
+            ));
+        }
+
+        if !CANONICAL_TIER_CATEGORIES.contains(&req.action_binding.category.as_str()) {
+            return Err(GateError::invalid_request(format!(
+                "unknown tier override category '{}'",
+                req.action_binding.category
+            )));
+        }
+        if req.action_binding.change_id.trim().is_empty()
+            || req.action_binding.change_id.contains('\n')
+            || req.action_binding.change_id.contains('\r')
+        {
+            return Err(GateError::invalid_request(
+                "action_binding.change_id must be non-empty and single-line",
+            ));
+        }
+        if !matches!(
+            req.action_binding.target.as_str(),
+            "green" | "orange" | "red" | "default"
+        ) {
+            return Err(GateError::invalid_request(format!(
+                "invalid tier override target '{}'",
+                req.action_binding.target
+            )));
+        }
+
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        if let Err(err) = Self::require_strict_owner(&guard, &norm_id) {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "tier_override_step_up_challenge",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                Some(&req.action_binding.change_id),
+                "rejected",
+                Some(err.code),
+            );
+            return Err(err);
+        }
+        Self::require_owned_active_device(&guard, &req.device_id, &norm_id)?;
+
+        if let Err(err) = Self::check_and_record_challenge_rate(&mut guard, &req.device_id, now) {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "tier_override_step_up_challenge",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                Some(&req.action_binding.change_id),
+                "rejected",
+                Some(err.code),
+            );
+            return Err(err);
+        }
+
+        let mut buf = [0u8; 32];
+        guard
+            .rng
+            .fill(&mut buf)
+            .map_err(|_| GateError::internal_error("CSPRNG failure issuing step-up challenge"))?;
+        let challenge = URL_SAFE_NO_PAD.encode(buf);
+        let expires_at = now + Duration::seconds(TIER_OVERRIDE_STEP_UP_TTL_SECS);
+
+        Self::insert_passkey_challenge(
+            &mut guard,
+            challenge.clone(),
+            PendingPasskeyChallenge {
+                purpose: PasskeyChallengePurpose::TierOverrideStepUp,
+                device_id: req.device_id.clone(),
+                tailnet_identity: norm_id.clone(),
+                action_binding: Some(req.action_binding.clone()),
+                expires_at,
+            },
+            now,
+        );
+        Self::push_audit(
+            &mut guard,
+            now,
+            "tier_override_step_up_challenge",
+            Some(&norm_id),
+            Some(&req.device_id),
+            None,
+            Some(&req.action_binding.change_id),
+            "issued",
+            None,
+        );
+
+        Ok(TierOverrideStepUpChallengeResponse {
+            rp_id: self.config.rp_id.clone(),
+            device_id: req.device_id.clone(),
+            challenge,
+            action_binding: req.action_binding.clone(),
+            expires_at: format_rfc3339(expires_at),
+        })
+    }
+
     /// Returns current effective overrides, seeded defaults, and canonical categories (`GET /api/v1/tier-overrides`).
     pub fn get_tier_overrides(&self) -> Result<TierOverridesResponse, GateError> {
         let ctrl = {
@@ -3553,6 +3681,7 @@ impl GateStore {
                         new_tier: cur_tier,
                         direction: TierOverrideDirection::Noop,
                         biometric_verified: false,
+                        step_up_method: None,
                         broadcast: resp.broadcast.clone(),
                         policy_generation: resp.policy_generation,
                         outcome: "replayed".to_string(),
@@ -3594,53 +3723,76 @@ impl GateStore {
             target: target_str.to_string(),
         };
         let ts = format_rfc3339(now);
+        let step_up_method_cell: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
 
         let mut authorize_downgrade = |old_tier: TierOverrideLevel, new_tier: TierOverrideLevel| {
-            let verify_res = if let Some(ref assertion) = req.passkey_assertion {
-                self.verify_inline_passkey_assertion(
-                    assertion,
-                    &req.device_id,
-                    &norm_id,
-                    &expected_binding,
-                    now,
-                )
-            } else {
-                Err(GateError::biometric_step_up_required(
-                    "tier downgrade requires a single-use, action-bound WebAuthn passkey assertion",
-                ))
+            let verify_res: Result<&'static str, GateError> = match (
+                req.passkey_assertion.as_ref(),
+                req.device_key_step_up.as_ref(),
+            ) {
+                (Some(_), Some(_)) => Err(GateError::invalid_request(
+                    "provide either passkey_assertion or device_key_step_up, not both",
+                )),
+                (Some(assertion), None) => self
+                    .verify_inline_passkey_assertion(
+                        assertion,
+                        &req.device_id,
+                        &norm_id,
+                        &expected_binding,
+                        now,
+                    )
+                    .map(|()| "passkey"),
+                (None, Some(step_up)) => self
+                    .verify_inline_device_key_step_up(
+                        step_up,
+                        &device,
+                        &norm_id,
+                        &expected_binding,
+                        now,
+                    )
+                    .map(|()| "device_key_step_up"),
+                (None, None) => Err(GateError::biometric_step_up_required(
+                    "tier downgrade requires a single-use, action-bound step-up proof (device_key_step_up or passkey_assertion)",
+                )),
             };
-            if let Err(err) = verify_res {
-                self.record_audit(
-                    now,
-                    "tier_override_update",
-                    Some(&norm_id),
-                    Some(&req.device_id),
-                    None,
-                    Some(&req.change_id),
-                    "rejected",
-                    Some(err.code),
-                );
-                let rejected_audit = TierOverrideAuditInput {
-                    event: "tier_override_rejected".to_string(),
-                    tailnet_identity: norm_id.clone(),
-                    device_id: req.device_id.clone(),
-                    change_id: req.change_id.clone(),
-                    category: req.category.clone(),
-                    old_tier,
-                    new_tier,
-                    direction: TierOverrideDirection::Downgrade,
-                    biometric_verified: false,
-                    broadcast: BroadcastResult::default(),
-                    policy_generation: 0,
-                    outcome: "rejected".to_string(),
-                    reason: Some(err.code.to_string()),
-                    timestamp: ts.clone(),
-                };
-                // AC3: Never silently swallow rejection audit failures — fail closed!
-                ctrl.record_override_audit(&rejected_audit)?;
-                return Err(err);
+            match verify_res {
+                Ok(method) => {
+                    step_up_method_cell.set(Some(method));
+                    Ok(true)
+                }
+                Err(err) => {
+                    self.record_audit(
+                        now,
+                        "tier_override_update",
+                        Some(&norm_id),
+                        Some(&req.device_id),
+                        None,
+                        Some(&req.change_id),
+                        "rejected",
+                        Some(err.code),
+                    );
+                    let rejected_audit = TierOverrideAuditInput {
+                        event: "tier_override_rejected".to_string(),
+                        tailnet_identity: norm_id.clone(),
+                        device_id: req.device_id.clone(),
+                        change_id: req.change_id.clone(),
+                        category: req.category.clone(),
+                        old_tier,
+                        new_tier,
+                        direction: TierOverrideDirection::Downgrade,
+                        biometric_verified: false,
+                        step_up_method: None,
+                        broadcast: BroadcastResult::default(),
+                        policy_generation: 0,
+                        outcome: "rejected".to_string(),
+                        reason: Some(err.code.to_string()),
+                        timestamp: ts.clone(),
+                    };
+                    // AC3: Never silently swallow rejection audit failures — fail closed!
+                    ctrl.record_override_audit(&rejected_audit)?;
+                    Err(err)
+                }
             }
-            Ok(true)
         };
 
         let build_audit =
@@ -3658,6 +3810,7 @@ impl GateStore {
                 new_tier,
                 direction,
                 biometric_verified,
+                step_up_method: step_up_method_cell.get().map(str::to_string),
                 broadcast: BroadcastResult::default(),
                 policy_generation,
                 outcome: "applied".to_string(),
@@ -3726,6 +3879,64 @@ impl GateStore {
             audit: applied.audit,
             push_notification,
             replayed: false,
+        })
+    }
+
+    fn verify_inline_device_key_step_up(
+        &self,
+        step_up: &TierOverrideDeviceKeyStepUp,
+        device: &DeviceProfile,
+        norm_id: &str,
+        expected_binding: &TierOverrideActionBinding,
+        now: OffsetDateTime,
+    ) -> Result<(), GateError> {
+        let pending = {
+            let mut guard = self.inner.write().expect("store lock poisoned");
+            let Some(pending) = guard.passkey_challenges.remove(&step_up.challenge) else {
+                return Err(GateError::biometric_step_up_required(
+                    "tier-override step-up challenge missing or already used",
+                ));
+            };
+            guard
+                .passkey_challenge_order
+                .retain(|k| k != &step_up.challenge);
+            pending
+        };
+
+        if pending.purpose != PasskeyChallengePurpose::TierOverrideStepUp
+            || pending.device_id != device.device_id
+            || pending.tailnet_identity != norm_id
+            || now > pending.expires_at
+        {
+            return Err(GateError::biometric_step_up_required(
+                "tier-override step-up challenge expired or mismatched",
+            ));
+        }
+
+        if pending.action_binding.as_ref() != Some(expected_binding) {
+            return Err(GateError::biometric_step_up_required(
+                "tier-override step-up challenge is not bound to this action",
+            ));
+        }
+
+        let preimage = canonical_tier_override_step_up_preimage(
+            &self.config.rp_id,
+            &device.device_id,
+            &device.key_id,
+            &expected_binding.change_id,
+            &expected_binding.category,
+            &expected_binding.target,
+            &step_up.challenge,
+        )?;
+        verify_decision_signature(
+            &device.public_key_x963_b64,
+            preimage.as_bytes(),
+            &step_up.signature_der_b64,
+        )
+        .map_err(|_| {
+            GateError::biometric_step_up_required(
+                "tier-override step-up device-key signature verification failed",
+            )
         })
     }
 
