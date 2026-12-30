@@ -425,6 +425,7 @@ final class AppState: ObservableObject {
     @Published var tierOverridesUpdatingCategory: String?
     @Published var tierOverridesErrorMessage: String?
     private let tierOverrideStepUpProvider: TierOverrideStepUpProviding?
+    private let stepUpKeyStore: StepUpKeyStoring
     @Published var identityStatus: IdentityLayerStatus = IdentityLayerStatus(
         deviceLayerTailnetConnected: false,
         deviceLayerEnrolledKey: false,
@@ -663,17 +664,24 @@ final class AppState: ObservableObject {
             let signedAt = DecisionCanonicalPayload.formatRFC3339UTCSeconds(nowProvider())
             let targetStr = resetToDefault ? "default" : targetTier.rawValue
             var assertion: TierOverridePasskeyAssertion? = nil
+            var deviceKeyStepUp: TierOverrideDeviceKeyStepUp? = nil
             if currentTier.isDowngrade(to: targetTier) {
                 guard let stepUp = tierOverrideStepUpProvider else {
-                    throw SigningError.ownerPresenceDenied("需要 Passkey 生物辨識驗證以調低層級。")
+                    throw SigningError.ownerPresenceDenied("需要生物辨識驗證以調低層級。")
                 }
-                assertion = try await stepUp.obtainActionBoundAssertion(
+                let proof = try await stepUp.obtainStepUpProof(
                     endpointRaw: trimmed,
                     deviceId: record.deviceId,
                     changeId: changeId,
                     category: category,
                     target: targetStr
                 )
+                switch proof {
+                case .passkey(let passkeyProof):
+                    assertion = passkeyProof
+                case .deviceKeyStepUp(let stepUpProof):
+                    deviceKeyStepUp = stepUpProof
+                }
             }
             let preimage = try TierOverrideCanonicalPayload.buildPreimage(
                 rpId: record.rpId,
@@ -695,7 +703,8 @@ final class AppState: ObservableObject {
                 resetToDefault: resetToDefault,
                 signedAt: signedAt,
                 signatureDerB64: sigData.base64EncodedString(),
-                passkeyAssertion: assertion
+                passkeyAssertion: assertion,
+                deviceKeyStepUp: deviceKeyStepUp
             )
             let updated = try await gateClient.updateTierOverride(
                 req,
@@ -797,6 +806,7 @@ final class AppState: ObservableObject {
         passkeyClient: PasskeyClientProtocol? = nil,
         passkeySessionStore: PasskeySessionStoring? = nil,
         tierOverrideStepUpProvider: TierOverrideStepUpProviding? = nil,
+        stepUpKeyStore: StepUpKeyStoring? = nil,
         keyStore: DeviceKeyStoring? = nil,
         gateClient: GateDiscoveryAndDecisionClientProtocol = GateDiscoveryAndDecisionClient(),
         apnsService: APNsServiceProtocol? = nil,
@@ -817,13 +827,22 @@ final class AppState: ObservableObject {
         let resolvedSigning = signingService ?? LocalAuthSigningService(keyStore: resolvedKeyStore)
         self.signingService = resolvedSigning
         self.realPairingClient = pairingClient ?? PairingClient(keyStore: resolvedKeyStore)
-        self.tierOverrideStepUpProvider = tierOverrideStepUpProvider ?? (passkeyClient as? TierOverrideStepUpProviding)
+        let resolvedStepUpKeyStore = stepUpKeyStore ?? DeviceKeyStepUpStore.defaultStore()
+        self.stepUpKeyStore = resolvedStepUpKeyStore
         let resolvedPasskeyStore = passkeySessionStore ?? KeychainPasskeySessionStore()
         self.passkeySessionStore = resolvedPasskeyStore
-        self.passkeyClient = passkeyClient ?? PasskeyClient(
+        let resolvedPasskeyClient = passkeyClient ?? PasskeyClient(
             authorizer: ASAuthorizationPasskeyAuthorizer(),
             sessionStore: resolvedPasskeyStore,
             keyStore: resolvedKeyStore
+        )
+        self.passkeyClient = resolvedPasskeyClient
+        self.tierOverrideStepUpProvider = tierOverrideStepUpProvider ?? DeviceKeyStepUpProvider(
+            legacyKeyStore: resolvedKeyStore,
+            stepUpKeyStore: resolvedStepUpKeyStore,
+            bearerTokenProvider: {
+                resolvedPasskeyStore.loadSession()?.sessionToken
+            }
         )
         self.gateClient = gateClient
         self.apnsService = apnsService ?? APNsService(
@@ -1237,6 +1256,7 @@ final class AppState: ObservableObject {
         let fallbackKeyId = pendingCleanupKeyId ?? keyStore.peekExistingKeyInfo()?.keyID ?? "unknown"
         do {
             try keyStore.deleteKey()
+            try? stepUpKeyStore.deleteKey()
         } catch {
             let message = "本機金鑰清除失敗：\(error.localizedDescription)"
             pairingState = .pendingLocalCleanup(keyId: fallbackKeyId, reason: message)
@@ -1291,6 +1311,7 @@ final class AppState: ObservableObject {
         var keyDeleteError: Error?
         do {
             try keyStore.deleteKey()
+            try? stepUpKeyStore.deleteKey()
         } catch {
             keyDeleteError = error
         }

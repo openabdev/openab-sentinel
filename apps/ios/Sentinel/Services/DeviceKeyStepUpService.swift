@@ -1,0 +1,975 @@
+import CryptoKit
+import Foundation
+import LocalAuthentication
+import Security
+
+/// Wire model for `device_key_step_up` on `PUT /api/v1/tier-overrides` (`#547`).
+/// Mutually exclusive with `passkey_assertion`.
+struct TierOverrideDeviceKeyStepUp: Codable, Equatable {
+    let challenge: String
+    /// Base64-encoded ECDSA-P256-SHA256 ASN.1 DER signature over
+    /// `TierOverrideStepUpCanonicalPayload`.
+    let signatureDerB64: String
+
+    enum CodingKeys: String, CodingKey {
+        case challenge
+        case signatureDerB64 = "signature_der_b64"
+    }
+}
+
+/// Request payload for `POST /api/v1/tier-overrides/step-up/key` (`#547`).
+/// Field names match server `#[serde(deny_unknown_fields)]` contract strictly.
+struct RegisterStepUpKeyRequest: Codable, Equatable {
+    let rpId: String
+    let deviceId: String
+    let keyId: String
+    let stepUpKeyId: String
+    let stepUpPublicKeyX963B64: String
+    /// RFC 3339 UTC timestamp with seconds precision (trailing `Z`).
+    let signedAt: String
+    /// Base64-encoded ECDSA-P256-SHA256 ASN.1 DER signature by the enrolled legacy device key.
+    let deviceSignatureDerB64: String
+    /// Base64-encoded ECDSA-P256-SHA256 ASN.1 DER PoP signature by the new step-up key.
+    let stepUpPopSignatureDerB64: String
+
+    enum CodingKeys: String, CodingKey {
+        case rpId = "rp_id"
+        case deviceId = "device_id"
+        case keyId = "key_id"
+        case stepUpKeyId = "step_up_key_id"
+        case stepUpPublicKeyX963B64 = "step_up_public_key_x963_b64"
+        case signedAt = "signed_at"
+        case deviceSignatureDerB64 = "device_signature_der_b64"
+        case stepUpPopSignatureDerB64 = "step_up_pop_signature_der_b64"
+    }
+}
+
+/// Response payload for `POST /api/v1/tier-overrides/step-up/key` (`#547`).
+struct RegisterStepUpKeyResponse: Codable, Equatable {
+    let rpId: String
+    let deviceId: String
+    let stepUpKeyId: String
+    let registeredAt: String
+    let rotated: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case rpId = "rp_id"
+        case deviceId = "device_id"
+        case stepUpKeyId = "step_up_key_id"
+        case registeredAt = "registered_at"
+        case rotated
+    }
+}
+
+/// Request payload for `POST /api/v1/tier-overrides/step-up/challenge` (`#547`).
+/// Field names match server `#[serde(deny_unknown_fields)]` contract strictly.
+struct TierOverrideStepUpChallengeRequest: Codable, Equatable {
+    let deviceId: String
+    let actionBinding: TierOverrideActionBinding
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId = "device_id"
+        case actionBinding = "action_binding"
+    }
+}
+
+/// Response payload for `POST /api/v1/tier-overrides/step-up/challenge` (`#547`).
+struct TierOverrideStepUpChallengeResponse: Codable, Equatable {
+    let rpId: String
+    let deviceId: String
+    let stepUpKeyId: String
+    let challenge: String
+    let actionBinding: TierOverrideActionBinding
+    let expiresAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case rpId = "rp_id"
+        case deviceId = "device_id"
+        case stepUpKeyId = "step_up_key_id"
+        case challenge
+        case actionBinding = "action_binding"
+        case expiresAt = "expires_at"
+    }
+}
+
+/// Canonical preimage 1 (`sentinel-gate-step-up-key-register-v1`, signed by enrolled legacy device key).
+enum StepUpKeyRegisterCanonicalPayload {
+    static let domainSeparator = "sentinel-gate-step-up-key-register-v1"
+
+    static func buildPreimage(
+        rpId: String,
+        deviceId: String,
+        keyId: String,
+        stepUpKeyId: String,
+        stepUpPublicKeyX963B64: String,
+        signedAt: String
+    ) throws -> Data {
+        try buildLineSeparatedPreimage(
+            domain: domainSeparator,
+            fields: [
+                ("rp_id", rpId),
+                ("device_id", deviceId),
+                ("key_id", keyId),
+                ("step_up_key_id", stepUpKeyId),
+                ("step_up_public_key_x963_b64", stepUpPublicKeyX963B64),
+                ("signed_at", signedAt)
+            ]
+        )
+    }
+}
+
+/// Canonical preimage 2 (`sentinel-gate-step-up-key-pop-v1`, PoP signed by new step-up key).
+enum StepUpKeyPopCanonicalPayload {
+    static let domainSeparator = "sentinel-gate-step-up-key-pop-v1"
+
+    static func buildPreimage(
+        rpId: String,
+        deviceId: String,
+        stepUpKeyId: String,
+        stepUpPublicKeyX963B64: String,
+        signedAt: String
+    ) throws -> Data {
+        try buildLineSeparatedPreimage(
+            domain: domainSeparator,
+            fields: [
+                ("rp_id", rpId),
+                ("device_id", deviceId),
+                ("step_up_key_id", stepUpKeyId),
+                ("step_up_public_key_x963_b64", stepUpPublicKeyX963B64),
+                ("signed_at", signedAt)
+            ]
+        )
+    }
+}
+
+/// Canonical preimage 3 (`sentinel-gate-tier-override-step-up-v1`, signed by dedicated step-up key).
+enum TierOverrideStepUpCanonicalPayload {
+    static let domainSeparator = "sentinel-gate-tier-override-step-up-v1"
+
+    static func buildPreimage(
+        rpId: String,
+        deviceId: String,
+        stepUpKeyId: String,
+        changeId: String,
+        category: String,
+        target: String,
+        challenge: String
+    ) throws -> Data {
+        try buildLineSeparatedPreimage(
+            domain: domainSeparator,
+            fields: [
+                ("rp_id", rpId),
+                ("device_id", deviceId),
+                ("step_up_key_id", stepUpKeyId),
+                ("change_id", changeId),
+                ("category", category),
+                ("target", target),
+                ("challenge", challenge)
+            ]
+        )
+    }
+}
+
+private func buildLineSeparatedPreimage(
+    domain: String,
+    fields: [(String, String)]
+) throws -> Data {
+    for (name, value) in fields {
+        if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || value.utf8.contains(0x0A)
+            || value.utf8.contains(0x0D)
+        {
+            throw SigningError.invalidPreimageField(name)
+        }
+    }
+    let lines = [domain] + fields.map(\.1)
+    return Data((lines.joined(separator: "\n") + "\n").utf8)
+}
+
+/// Errors specific to dedicated biometric-bound step-up key operations.
+enum StepUpKeyError: LocalizedError, Equatable {
+    /// Existing step-up key was invalidated (e.g., biometry enrollment changed) and must be rotated.
+    case keyInvalidated(String)
+    /// Server reported `403 step_up_key_not_registered`.
+    case keyNotRegisteredOnServer
+    case rpIdMismatch(expected: String, actual: String)
+    case deviceIdMismatch(expected: String, actual: String)
+    case stepUpKeyIdMismatch(expected: String, actual: String)
+    case invalidResponse(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .keyInvalidated(let reason):
+            return "生物辨識金鑰已失效，需重新註冊：\(reason)"
+        case .keyNotRegisteredOnServer:
+            return "伺服器尚未註冊專屬生物辨識 step-up 金鑰。"
+        case .rpIdMismatch(let expected, let actual):
+            return "Step-up rp_id 不符（預期 \(expected)，實際 \(actual)）。"
+        case .deviceIdMismatch(let expected, let actual):
+            return "Step-up device_id 不符（預期 \(expected)，實際 \(actual)）。"
+        case .stepUpKeyIdMismatch(let expected, let actual):
+            return "Step-up key_id 不符（預期 \(expected)，實際 \(actual)）。"
+        case .invalidResponse(let msg):
+            return "Step-up 伺服器回應無效：\(msg)"
+        }
+    }
+}
+
+/// Dedicated biometric-bound step-up key storage interface.
+/// Unlike `DeviceKeyStoring`, `sign(preimage:localizedReason:)` binds an `LAContext` directly
+/// to the Secure Enclave signing operation so hardware enforces biometry on every signature.
+protocol StepUpKeyStoring {
+    /// Non-mutating existence check. Must never prompt for biometrics or generate a key.
+    func peekExistingKeyInfo() -> DeviceKeyInfo?
+    /// Loads existing public key metadata without prompting for biometrics.
+    func loadExistingKeyInfo() throws -> DeviceKeyInfo
+    /// Creates a new dedicated biometric-bound P-256 key (replacing any prior key with the same tag).
+    @discardableResult
+    func enrollNewKey() throws -> DeviceKeyInfo
+    /// Produces an ECDSA-P256-SHA256 ASN.1 DER signature using a bound `LAContext`.
+    func sign(preimage: Data, localizedReason: String) async throws -> Data
+    /// Explicitly deletes the dedicated step-up key material (used on unpair or rotation).
+    func deleteKey() throws
+}
+
+/// Hardware Secure Enclave P-256 step-up key store persisted under a separate Keychain tag
+/// from the legacy device signing key.
+///
+/// Enforces `[.privateKeyUsage, .biometryCurrentSet]` in `SecAccessControl` and passes
+/// `kSecUseAuthenticationContext: laContext` on retrieval so `SecKeyCreateSignature` triggers
+/// and verifies biometrics inside the Secure Enclave (never a detached UI-only check).
+final class SecureEnclaveStepUpKeyStore: StepUpKeyStoring {
+    static let defaultKeyTag = "com.ttmuse.sentinel.step-up-signing-key.v1"
+    private static let metadataService = "com.ttmuse.sentinel.step-up-key-meta"
+    private static let metadataAccount = "public_key_info_v1"
+
+    private let keyTag: Data
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+
+    init(keyTag: String = SecureEnclaveStepUpKeyStore.defaultKeyTag) {
+        self.keyTag = Data(keyTag.utf8)
+    }
+
+    func peekExistingKeyInfo() -> DeviceKeyInfo? {
+        if let cached = loadCachedKeyInfo() {
+            return cached
+        }
+        guard let privateKey = try? copyExistingPrivateKey(context: makeNonInteractiveContext()) else {
+            return nil
+        }
+        guard let info = try? buildKeyInfo(from: privateKey) else {
+            return nil
+        }
+        saveCachedKeyInfo(info)
+        return info
+    }
+
+    func loadExistingKeyInfo() throws -> DeviceKeyInfo {
+        if let cached = loadCachedKeyInfo() {
+            return cached
+        }
+        let privateKey = try copyExistingPrivateKey(context: makeNonInteractiveContext())
+        let info = try buildKeyInfo(from: privateKey)
+        saveCachedKeyInfo(info)
+        return info
+    }
+
+    @discardableResult
+    func enrollNewKey() throws -> DeviceKeyInfo {
+        try deleteKey()
+
+        var accessError: Unmanaged<CFError>?
+        guard let accessControl = SecAccessControlCreateWithFlags(
+            kCFAllocatorDefault,
+            kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            [.privateKeyUsage, .biometryCurrentSet],
+            &accessError
+        ) else {
+            let reason = accessError?.takeRetainedValue().localizedDescription ?? "Failed to create step-up access control"
+            throw SigningError.keyGenerationFailed(reason)
+        }
+
+        let attributes: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeySizeInBits as String: 256,
+            kSecAttrTokenID as String: kSecAttrTokenIDSecureEnclave,
+            kSecPrivateKeyAttrs as String: [
+                kSecAttrIsPermanent as String: true,
+                kSecAttrApplicationTag as String: keyTag,
+                kSecAttrAccessControl as String: accessControl
+            ]
+        ]
+
+        var keyError: Unmanaged<CFError>?
+        guard let privateKey = SecKeyCreateRandomKey(attributes as CFDictionary, &keyError) else {
+            let reason = keyError?.takeRetainedValue().localizedDescription ?? "Secure Enclave step-up key generation failed"
+            throw SigningError.keyGenerationFailed(reason)
+        }
+        let info = try buildKeyInfo(from: privateKey)
+        saveCachedKeyInfo(info)
+        return info
+    }
+
+    func sign(preimage: Data, localizedReason: String) async throws -> Data {
+        let context = LAContext()
+        context.localizedReason = localizedReason
+        context.localizedCancelTitle = "Cancel"
+        defer { context.invalidate() }
+
+        let privateKey: SecKey
+        do {
+            privateKey = try copyExistingPrivateKey(context: context)
+        } catch {
+            throw error
+        }
+
+        return try await Task.detached(priority: .userInitiated) {
+            var error: Unmanaged<CFError>?
+            guard let signature = SecKeyCreateSignature(
+                privateKey,
+                .ecdsaSignatureMessageX962SHA256,
+                preimage as CFData,
+                &error
+            ) else {
+                let cfError = error?.takeRetainedValue()
+                throw Self.mapSigningError(cfError)
+            }
+            return signature as Data
+        }.value
+    }
+
+    func deleteKey() throws {
+        clearCachedKeyInfo()
+        let deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassKey,
+            kSecAttrApplicationTag as String: keyTag,
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+            kSecAttrTokenID as String: kSecAttrTokenIDSecureEnclave
+        ]
+        let status = SecItemDelete(deleteQuery as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw SigningError.signingFailed("Failed to delete step-up signing key (OSStatus \(status))")
+        }
+    }
+
+    private func makeNonInteractiveContext() -> LAContext {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        return context
+    }
+
+    private func copyExistingPrivateKey(context: LAContext) throws -> SecKey {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassKey,
+            kSecAttrApplicationTag as String: keyTag,
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+            kSecAttrTokenID as String: kSecAttrTokenIDSecureEnclave,
+            kSecUseAuthenticationContext as String: context,
+            kSecReturnRef as String: true
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        switch status {
+        case errSecSuccess:
+            guard let item else { throw SigningError.keyNotEnrolled }
+            return (item as! SecKey)
+        case errSecItemNotFound:
+            throw SigningError.keyNotEnrolled
+        case errSecUserCanceled, errSecAuthFailed:
+            throw SigningError.ownerPresenceDenied("Biometric authentication cancelled or failed (OSStatus \(status)).")
+        default:
+            throw StepUpKeyError.keyInvalidated("OSStatus \(status)")
+        }
+    }
+
+    private func buildKeyInfo(from privateKey: SecKey) throws -> DeviceKeyInfo {
+        guard let publicKey = SecKeyCopyPublicKey(privateKey) else {
+            throw SigningError.invalidPublicKey("Unable to derive public key from Secure Enclave step-up key")
+        }
+        var error: Unmanaged<CFError>?
+        guard let external = SecKeyCopyExternalRepresentation(publicKey, &error) as Data? else {
+            let reason = error?.takeRetainedValue().localizedDescription ?? "Failed to export step-up public key"
+            throw SigningError.invalidPublicKey(reason)
+        }
+        guard external.count == 65, external.first == 0x04 else {
+            throw SigningError.invalidPublicKey("Expected 65-byte uncompressed X9.63 P-256 public key")
+        }
+        return DeviceKeyInfo(
+            keyID: DecisionCanonicalPayload.deriveKeyID(fromX963: external),
+            publicKeyX963Base64: external.base64EncodedString(),
+            keySource: .secureEnclave
+        )
+    }
+
+    static func mapSigningError(_ cfError: CFError?) -> Error {
+        guard let cfError else {
+            return SigningError.signingFailed("Secure Enclave step-up signing failed")
+        }
+        let nsError = cfError as Error as NSError
+        if nsError.domain == LAError.errorDomain {
+            switch LAError.Code(rawValue: nsError.code) {
+            case .userCancel, .systemCancel, .appCancel, .userFallback, .authenticationFailed:
+                return SigningError.ownerPresenceDenied(nsError.localizedDescription)
+            case .biometryNotEnrolled, .biometryNotAvailable, .passcodeNotSet:
+                return SigningError.biometricsUnavailable(nsError.localizedDescription)
+            case .invalidContext:
+                return StepUpKeyError.keyInvalidated(nsError.localizedDescription)
+            default:
+                break
+            }
+        }
+        if nsError.domain == NSOSStatusErrorDomain {
+            let code = OSStatus(nsError.code)
+            if code == errSecUserCanceled || code == errSecAuthFailed {
+                return SigningError.ownerPresenceDenied(nsError.localizedDescription)
+            }
+            if code == errSecItemNotFound {
+                return StepUpKeyError.keyInvalidated(nsError.localizedDescription)
+            }
+        }
+        // Check for common Secure Enclave biometryCurrentSet invalidation error description.
+        let desc = nsError.localizedDescription
+        if desc.localizedCaseInsensitiveContains("ACL")
+            || desc.localizedCaseInsensitiveContains("biometry")
+            || desc.localizedCaseInsensitiveContains("invalidated")
+        {
+            return StepUpKeyError.keyInvalidated(desc)
+        }
+        return SigningError.signingFailed(desc)
+    }
+
+    private func loadCachedKeyInfo() -> DeviceKeyInfo? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.metadataService,
+            kSecAttrAccount as String: Self.metadataAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else {
+            return nil
+        }
+        return try? decoder.decode(DeviceKeyInfo.self, from: data)
+    }
+
+    private func saveCachedKeyInfo(_ info: DeviceKeyInfo) {
+        guard let data = try? encoder.encode(info) else { return }
+        let matchQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.metadataService,
+            kSecAttrAccount as String: Self.metadataAccount
+        ]
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        let updateStatus = SecItemUpdate(matchQuery as CFDictionary, attributes as CFDictionary)
+        if updateStatus == errSecItemNotFound {
+            var addQuery = matchQuery
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            SecItemAdd(addQuery as CFDictionary, nil)
+        }
+    }
+
+    private func clearCachedKeyInfo() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.metadataService,
+            kSecAttrAccount as String: Self.metadataAccount
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+#if DEBUG && targetEnvironment(simulator)
+/// Explicit DEBUG+simulator-only software P-256 step-up key store for deterministic tests.
+final class SoftwareStepUpKeyStore: StepUpKeyStoring {
+    private var privateKey: P256.Signing.PrivateKey?
+    var signError: Error?
+    private(set) var enrollCallCount: Int = 0
+    private(set) var signCallCount: Int = 0
+    private(set) var deleteCallCount: Int = 0
+    private(set) var lastLocalizedReason: String?
+
+    init(privateKey: P256.Signing.PrivateKey? = nil) {
+        self.privateKey = privateKey
+    }
+
+    func peekExistingKeyInfo() -> DeviceKeyInfo? {
+        guard let privateKey else { return nil }
+        return Self.keyInfo(for: privateKey)
+    }
+
+    func loadExistingKeyInfo() throws -> DeviceKeyInfo {
+        guard let privateKey else { throw SigningError.keyNotEnrolled }
+        return Self.keyInfo(for: privateKey)
+    }
+
+    @discardableResult
+    func enrollNewKey() throws -> DeviceKeyInfo {
+        enrollCallCount += 1
+        let key = P256.Signing.PrivateKey()
+        self.privateKey = key
+        self.signError = nil
+        return Self.keyInfo(for: key)
+    }
+
+    func sign(preimage: Data, localizedReason: String) async throws -> Data {
+        signCallCount += 1
+        lastLocalizedReason = localizedReason
+        if let signError {
+            throw signError
+        }
+        guard let privateKey else { throw SigningError.keyNotEnrolled }
+        do {
+            return try privateKey.signature(for: preimage).derRepresentation
+        } catch {
+            throw SigningError.signingFailed(error.localizedDescription)
+        }
+    }
+
+    func deleteKey() throws {
+        deleteCallCount += 1
+        self.privateKey = nil
+    }
+
+    static func keyInfo(for key: P256.Signing.PrivateKey) -> DeviceKeyInfo {
+        let x963 = key.publicKey.x963Representation
+        return DeviceKeyInfo(
+            keyID: DecisionCanonicalPayload.deriveKeyID(fromX963: x963),
+            publicKeyX963Base64: x963.base64EncodedString(),
+            keySource: .simulatorSoftwareKey
+        )
+    }
+}
+#endif
+
+/// Factory selecting the platform step-up key store without ever silently downgrading real devices.
+enum DeviceKeyStepUpStore {
+    static func defaultStore(
+        arguments: [String] = ProcessInfo.processInfo.arguments
+    ) -> StepUpKeyStoring {
+        #if DEBUG && targetEnvironment(simulator)
+        if arguments.contains(DeviceKeyStore.simulatorSoftwareKeyLaunchArgument) {
+            return SoftwareStepUpKeyStore()
+        }
+        return SecureEnclaveStepUpKeyStore()
+        #else
+        return SecureEnclaveStepUpKeyStore()
+        #endif
+    }
+}
+
+/// HTTP client for dedicated step-up key registration and challenge issuance (`#547`).
+protocol DeviceKeyStepUpClientProtocol {
+    func registerStepUpKey(
+        _ request: RegisterStepUpKeyRequest,
+        endpointRaw: String,
+        bearerToken: String?
+    ) async throws -> RegisterStepUpKeyResponse
+
+    func requestChallenge(
+        _ request: TierOverrideStepUpChallengeRequest,
+        endpointRaw: String,
+        bearerToken: String?
+    ) async throws -> TierOverrideStepUpChallengeResponse
+}
+
+final class DeviceKeyStepUpClient: DeviceKeyStepUpClientProtocol {
+    private let session: URLSession
+    private let redirectDelegate = RejectRedirectsDelegate()
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+
+    init(session: URLSession = SentinelTransport.makeEphemeralSession()) {
+        self.session = session
+    }
+
+    func registerStepUpKey(
+        _ request: RegisterStepUpKeyRequest,
+        endpointRaw: String,
+        bearerToken: String? = nil
+    ) async throws -> RegisterStepUpKeyResponse {
+        let baseURL = try SentinelTransport.validateBaseURL(endpointRaw)
+        let url = baseURL.appendingPathComponent("api/v1/tier-overrides/step-up/key")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let bearerToken, !bearerToken.isEmpty {
+            req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
+        req.httpBody = try encoder.encode(request)
+        let (data, _) = try await SentinelTransport.performRequestWithResponse(
+            req,
+            session: session,
+            delegate: redirectDelegate,
+            expectedStatusCodes: 200...201,
+            decoder: decoder
+        )
+        do {
+            return try decoder.decode(RegisterStepUpKeyResponse.self, from: data)
+        } catch {
+            throw StepUpKeyError.invalidResponse(error.localizedDescription)
+        }
+    }
+
+    func requestChallenge(
+        _ request: TierOverrideStepUpChallengeRequest,
+        endpointRaw: String,
+        bearerToken: String? = nil
+    ) async throws -> TierOverrideStepUpChallengeResponse {
+        let baseURL = try SentinelTransport.validateBaseURL(endpointRaw)
+        let url = baseURL.appendingPathComponent("api/v1/tier-overrides/step-up/challenge")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let bearerToken, !bearerToken.isEmpty {
+            req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
+        req.httpBody = try encoder.encode(request)
+        let (data, _) = try await SentinelTransport.performRequestWithResponse(
+            req,
+            session: session,
+            delegate: redirectDelegate,
+            expectedStatusCodes: 200...200,
+            decoder: decoder
+        )
+        do {
+            return try decoder.decode(TierOverrideStepUpChallengeResponse.self, from: data)
+        } catch {
+            throw StepUpKeyError.invalidResponse(error.localizedDescription)
+        }
+    }
+}
+
+/// Option 2 tier-override step-up provider backed by a dedicated biometric-bound
+/// Secure Enclave P-256 key (`#547`).
+///
+/// Supports:
+/// - One-time registration for existing paired devices lacking a step-up key locally or on server.
+/// - Clean single-shot re-registration/rotation when `403 step_up_key_not_registered` or biometric
+///   enrollment invalidates the Secure Enclave key.
+/// - Fail-closed cancellation (never retries or regenerates keys when the user cancels Face ID).
+final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
+    private let client: DeviceKeyStepUpClientProtocol
+    private let legacyKeyStore: DeviceKeyStoring
+    private let stepUpKeyStore: StepUpKeyStoring
+    private let nowProvider: () -> Date
+    private let bearerTokenProvider: () -> String?
+
+    init(
+        client: DeviceKeyStepUpClientProtocol = DeviceKeyStepUpClient(),
+        legacyKeyStore: DeviceKeyStoring,
+        stepUpKeyStore: StepUpKeyStoring,
+        nowProvider: @escaping () -> Date = Date.init,
+        bearerTokenProvider: @escaping () -> String? = { nil }
+    ) {
+        self.client = client
+        self.legacyKeyStore = legacyKeyStore
+        self.stepUpKeyStore = stepUpKeyStore
+        self.nowProvider = nowProvider
+        self.bearerTokenProvider = bearerTokenProvider
+    }
+
+    func obtainActionBoundAssertion(
+        endpointRaw: String,
+        deviceId: String,
+        changeId: String,
+        category: String,
+        target: String
+    ) async throws -> TierOverridePasskeyAssertion {
+        throw SigningError.ownerPresenceDenied("Device-key step-up provider does not issue WebAuthn passkey assertions.")
+    }
+
+    func obtainStepUpProof(
+        endpointRaw: String,
+        deviceId: String,
+        changeId: String,
+        category: String,
+        target: String
+    ) async throws -> TierOverrideStepUpProof {
+        let baseURL = try SentinelTransport.validateBaseURL(endpointRaw)
+        guard let expectedHost = baseURL.host?.lowercased(), !expectedHost.isEmpty else {
+            throw StepUpKeyError.invalidResponse("Missing endpoint host")
+        }
+        let bearerToken = bearerTokenProvider()
+
+        // 1. Ensure a local dedicated step-up key exists and is registered (first-time upgrade).
+        var localKeyInfo = stepUpKeyStore.peekExistingKeyInfo()
+        if localKeyInfo == nil {
+            localKeyInfo = try await enrollAndRegisterStepUpKey(
+                endpointRaw: endpointRaw,
+                rpId: expectedHost,
+                deviceId: deviceId,
+                bearerToken: bearerToken
+            )
+        }
+
+        let binding = TierOverrideActionBinding(
+            changeId: changeId,
+            category: category,
+            target: target
+        )
+        let challengeReq = TierOverrideStepUpChallengeRequest(
+            deviceId: deviceId,
+            actionBinding: binding
+        )
+
+        // 2. Request a single-use action-bound challenge; handle `403 step_up_key_not_registered` once.
+        let challengeResp: TierOverrideStepUpChallengeResponse
+        do {
+            challengeResp = try await client.requestChallenge(
+                challengeReq,
+                endpointRaw: endpointRaw,
+                bearerToken: bearerToken
+            )
+        } catch let error where Self.isStepUpKeyNotRegistered(error) {
+            localKeyInfo = try await registerOrEnrollStepUpKey(
+                endpointRaw: endpointRaw,
+                rpId: expectedHost,
+                deviceId: deviceId,
+                existingKeyInfo: localKeyInfo,
+                bearerToken: bearerToken
+            )
+            challengeResp = try await client.requestChallenge(
+                challengeReq,
+                endpointRaw: endpointRaw,
+                bearerToken: bearerToken
+            )
+        }
+
+        try validateChallengeResponse(challengeResp, expectedHost: expectedHost, expectedDeviceId: deviceId)
+
+        var activeKeyInfo = try requireMatchingKeyInfo(
+            localKeyInfo: localKeyInfo,
+            serverStepUpKeyId: challengeResp.stepUpKeyId
+        )
+
+        // 3. Sign canonical preimage 3 with bound `LAContext`.
+        let reason = "確認生物辨識以調低「\(category)」層級至 \(target)"
+        let preimage = try TierOverrideStepUpCanonicalPayload.buildPreimage(
+            rpId: challengeResp.rpId,
+            deviceId: deviceId,
+            stepUpKeyId: activeKeyInfo.keyID,
+            changeId: changeId,
+            category: category,
+            target: target,
+            challenge: challengeResp.challenge
+        )
+
+        do {
+            let sig = try await stepUpKeyStore.sign(preimage: preimage, localizedReason: reason)
+            return .deviceKeyStepUp(
+                TierOverrideDeviceKeyStepUp(
+                    challenge: challengeResp.challenge,
+                    signatureDerB64: sig.base64EncodedString()
+                )
+            )
+        } catch let error where Self.isKeyInvalidated(error) {
+            // Biometry enrollment changed and invalidated the Secure Enclave key: rotate once.
+            activeKeyInfo = try await enrollAndRegisterStepUpKey(
+                endpointRaw: endpointRaw,
+                rpId: challengeResp.rpId,
+                deviceId: deviceId,
+                bearerToken: bearerToken
+            )
+            let rotatedChallenge = try await client.requestChallenge(
+                challengeReq,
+                endpointRaw: endpointRaw,
+                bearerToken: bearerToken
+            )
+            try validateChallengeResponse(rotatedChallenge, expectedHost: expectedHost, expectedDeviceId: deviceId)
+            guard rotatedChallenge.stepUpKeyId == activeKeyInfo.keyID else {
+                throw StepUpKeyError.stepUpKeyIdMismatch(
+                    expected: activeKeyInfo.keyID,
+                    actual: rotatedChallenge.stepUpKeyId
+                )
+            }
+            let rotatedPreimage = try TierOverrideStepUpCanonicalPayload.buildPreimage(
+                rpId: rotatedChallenge.rpId,
+                deviceId: deviceId,
+                stepUpKeyId: activeKeyInfo.keyID,
+                changeId: changeId,
+                category: category,
+                target: target,
+                challenge: rotatedChallenge.challenge
+            )
+            let sig = try await stepUpKeyStore.sign(preimage: rotatedPreimage, localizedReason: reason)
+            return .deviceKeyStepUp(
+                TierOverrideDeviceKeyStepUp(
+                    challenge: rotatedChallenge.challenge,
+                    signatureDerB64: sig.base64EncodedString()
+                )
+            )
+        }
+    }
+
+    private func registerOrEnrollStepUpKey(
+        endpointRaw: String,
+        rpId: String,
+        deviceId: String,
+        existingKeyInfo: DeviceKeyInfo?,
+        bearerToken: String?
+    ) async throws -> DeviceKeyInfo {
+        if let existingKeyInfo {
+            do {
+                try await registerExistingStepUpKey(
+                    stepUpKeyInfo: existingKeyInfo,
+                    endpointRaw: endpointRaw,
+                    rpId: rpId,
+                    deviceId: deviceId,
+                    bearerToken: bearerToken
+                )
+                return existingKeyInfo
+            } catch let error where Self.isKeyInvalidated(error) {
+                return try await enrollAndRegisterStepUpKey(
+                    endpointRaw: endpointRaw,
+                    rpId: rpId,
+                    deviceId: deviceId,
+                    bearerToken: bearerToken
+                )
+            }
+        }
+        return try await enrollAndRegisterStepUpKey(
+            endpointRaw: endpointRaw,
+            rpId: rpId,
+            deviceId: deviceId,
+            bearerToken: bearerToken
+        )
+    }
+
+    private func enrollAndRegisterStepUpKey(
+        endpointRaw: String,
+        rpId: String,
+        deviceId: String,
+        bearerToken: String?
+    ) async throws -> DeviceKeyInfo {
+        let newKeyInfo = try stepUpKeyStore.enrollNewKey()
+        do {
+            try await registerExistingStepUpKey(
+                stepUpKeyInfo: newKeyInfo,
+                endpointRaw: endpointRaw,
+                rpId: rpId,
+                deviceId: deviceId,
+                bearerToken: bearerToken
+            )
+            return newKeyInfo
+        } catch {
+            // Do not leave an unregistered orphan key behind on failure.
+            try? stepUpKeyStore.deleteKey()
+            throw error
+        }
+    }
+
+    private func registerExistingStepUpKey(
+        stepUpKeyInfo: DeviceKeyInfo,
+        endpointRaw: String,
+        rpId: String,
+        deviceId: String,
+        bearerToken: String?
+    ) async throws {
+        let legacyKeyInfo = try legacyKeyStore.loadExistingKeyInfo()
+        let signedAt = DecisionCanonicalPayload.formatRFC3339UTCSeconds(nowProvider())
+
+        let devicePreimage = try StepUpKeyRegisterCanonicalPayload.buildPreimage(
+            rpId: rpId,
+            deviceId: deviceId,
+            keyId: legacyKeyInfo.keyID,
+            stepUpKeyId: stepUpKeyInfo.keyID,
+            stepUpPublicKeyX963B64: stepUpKeyInfo.publicKeyX963Base64,
+            signedAt: signedAt
+        )
+        let deviceSig = try legacyKeyStore.sign(preimage: devicePreimage)
+
+        let popPreimage = try StepUpKeyPopCanonicalPayload.buildPreimage(
+            rpId: rpId,
+            deviceId: deviceId,
+            stepUpKeyId: stepUpKeyInfo.keyID,
+            stepUpPublicKeyX963B64: stepUpKeyInfo.publicKeyX963Base64,
+            signedAt: signedAt
+        )
+        let popSig = try await stepUpKeyStore.sign(
+            preimage: popPreimage,
+            localizedReason: "註冊專屬生物辨識安全金鑰以保護層級調降"
+        )
+
+        let req = RegisterStepUpKeyRequest(
+            rpId: rpId,
+            deviceId: deviceId,
+            keyId: legacyKeyInfo.keyID,
+            stepUpKeyId: stepUpKeyInfo.keyID,
+            stepUpPublicKeyX963B64: stepUpKeyInfo.publicKeyX963Base64,
+            signedAt: signedAt,
+            deviceSignatureDerB64: deviceSig.base64EncodedString(),
+            stepUpPopSignatureDerB64: popSig.base64EncodedString()
+        )
+        let resp = try await client.registerStepUpKey(
+            req,
+            endpointRaw: endpointRaw,
+            bearerToken: bearerToken
+        )
+        guard resp.deviceId == deviceId else {
+            throw StepUpKeyError.deviceIdMismatch(expected: deviceId, actual: resp.deviceId)
+        }
+        guard resp.rpId.caseInsensitiveCompare(rpId) == .orderedSame else {
+            throw StepUpKeyError.rpIdMismatch(expected: rpId, actual: resp.rpId)
+        }
+        guard resp.stepUpKeyId == stepUpKeyInfo.keyID else {
+            throw StepUpKeyError.stepUpKeyIdMismatch(expected: stepUpKeyInfo.keyID, actual: resp.stepUpKeyId)
+        }
+    }
+
+    private func validateChallengeResponse(
+        _ resp: TierOverrideStepUpChallengeResponse,
+        expectedHost: String,
+        expectedDeviceId: String
+    ) throws {
+        guard resp.deviceId == expectedDeviceId else {
+            throw StepUpKeyError.deviceIdMismatch(expected: expectedDeviceId, actual: resp.deviceId)
+        }
+        guard !resp.rpId.isEmpty, resp.rpId.caseInsensitiveCompare(expectedHost) == .orderedSame else {
+            throw StepUpKeyError.rpIdMismatch(expected: expectedHost, actual: resp.rpId)
+        }
+    }
+
+    private func requireMatchingKeyInfo(
+        localKeyInfo: DeviceKeyInfo?,
+        serverStepUpKeyId: String
+    ) throws -> DeviceKeyInfo {
+        guard let localKeyInfo else {
+            throw SigningError.keyNotEnrolled
+        }
+        guard localKeyInfo.keyID == serverStepUpKeyId else {
+            throw StepUpKeyError.stepUpKeyIdMismatch(expected: serverStepUpKeyId, actual: localKeyInfo.keyID)
+        }
+        return localKeyInfo
+    }
+
+    static func isStepUpKeyNotRegistered(_ error: Error) -> Bool {
+        if case PairingError.httpError(let status, let code, _) = error {
+            return status == 403 && code == "step_up_key_not_registered"
+        }
+        if case StepUpKeyError.keyNotRegisteredOnServer = error {
+            return true
+        }
+        return false
+    }
+
+    static func isKeyInvalidated(_ error: Error) -> Bool {
+        if case StepUpKeyError.keyInvalidated = error {
+            return true
+        }
+        if case SigningError.keyNotEnrolled = error {
+            return true
+        }
+        return false
+    }
+}

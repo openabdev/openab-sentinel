@@ -314,6 +314,33 @@ struct UpdateTierOverrideRequest: Codable, Equatable {
     let signedAt: String
     let signatureDerB64: String
     let passkeyAssertion: TierOverridePasskeyAssertion?
+    let deviceKeyStepUp: TierOverrideDeviceKeyStepUp?
+
+    init(
+        rpId: String,
+        deviceId: String,
+        keyId: String,
+        changeId: String,
+        category: String,
+        tier: TierOverrideLevel?,
+        resetToDefault: Bool,
+        signedAt: String,
+        signatureDerB64: String,
+        passkeyAssertion: TierOverridePasskeyAssertion? = nil,
+        deviceKeyStepUp: TierOverrideDeviceKeyStepUp? = nil
+    ) {
+        self.rpId = rpId
+        self.deviceId = deviceId
+        self.keyId = keyId
+        self.changeId = changeId
+        self.category = category
+        self.tier = tier
+        self.resetToDefault = resetToDefault
+        self.signedAt = signedAt
+        self.signatureDerB64 = signatureDerB64
+        self.passkeyAssertion = passkeyAssertion
+        self.deviceKeyStepUp = deviceKeyStepUp
+    }
 
     enum CodingKeys: String, CodingKey {
         case rpId = "rp_id"
@@ -326,6 +353,7 @@ struct UpdateTierOverrideRequest: Codable, Equatable {
         case signedAt = "signed_at"
         case signatureDerB64 = "signature_der_b64"
         case passkeyAssertion = "passkey_assertion"
+        case deviceKeyStepUp = "device_key_step_up"
     }
 }
 
