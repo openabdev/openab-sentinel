@@ -214,6 +214,14 @@ pub struct PublishEventInput {
     pub tier_source: Option<String>,
 }
 
+/// Dedicated biometric-bound step-up P-256 key registered for tier-override downgrades (`#547`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceStepUpKey {
+    pub key_id: String,
+    pub public_key_x963_b64: String,
+    pub registered_at: String,
+}
+
 /// Enrolled device profile keyed by `device_id` and bound to a `tailnet_identity`.
 ///
 /// `apns_token` and `fcm_token` are never serialized in HTTP responses and are redacted in
@@ -232,6 +240,8 @@ pub struct DeviceProfile {
     pub fcm_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_key: Option<DeviceStepUpKey>,
     pub enrolled_at: String,
     pub revoked: bool,
 }
@@ -251,6 +261,7 @@ impl std::fmt::Debug for DeviceProfile {
             .field("apns_environment", &self.apns_environment)
             .field("fcm_token", &self.fcm_token.as_ref().map(|_| "<redacted>"))
             .field("locale", &self.locale)
+            .field("step_up_key", &self.step_up_key)
             .field("enrolled_at", &self.enrolled_at)
             .field("revoked", &self.revoked)
             .finish()
@@ -728,6 +739,39 @@ pub struct TierOverridePasskeyAssertion {
     pub signature_b64: String,
 }
 
+/// Request for `POST /api/v1/tier-overrides/step-up/key` (`#547`).
+///
+/// Registers or rotates a dedicated biometric-bound step-up P-256 public key for an enrolled
+/// device. Authenticated by the existing enrolled device key AND proven via proof-of-possession
+/// signature from the new step-up key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterStepUpKeyRequest {
+    pub rp_id: String,
+    pub device_id: String,
+    pub key_id: String,
+    pub step_up_key_id: String,
+    pub step_up_public_key_x963_b64: String,
+    /// RFC 3339 UTC timestamp with seconds precision (trailing `Z`).
+    pub signed_at: String,
+    /// Base64-encoded ECDSA-P256-SHA256 ASN.1 DER signature from the enrolled device key over
+    /// `canonical_step_up_key_register_device_preimage`.
+    pub device_signature_der_b64: String,
+    /// Base64-encoded ECDSA-P256-SHA256 ASN.1 DER proof-of-possession signature from the NEW
+    /// step-up key over `canonical_step_up_key_pop_preimage`.
+    pub step_up_pop_signature_der_b64: String,
+}
+
+/// Response for `POST /api/v1/tier-overrides/step-up/key` (`#547`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterStepUpKeyResponse {
+    pub rp_id: String,
+    pub device_id: String,
+    pub step_up_key_id: String,
+    pub registered_at: String,
+    pub rotated: bool,
+}
+
 /// Request for `POST /api/v1/tier-overrides/step-up/challenge` (`#547`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -741,6 +785,7 @@ pub struct TierOverrideStepUpChallengeRequest {
 pub struct TierOverrideStepUpChallengeResponse {
     pub rp_id: String,
     pub device_id: String,
+    pub step_up_key_id: String,
     pub challenge: String,
     pub action_binding: TierOverrideActionBinding,
     pub expires_at: String,
@@ -813,6 +858,9 @@ pub struct TierOverrideAuditInput {
     /// Step-up verification method used for a downgrade (e.g. `"device_key_step_up"` or `"passkey"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_up_method: Option<String>,
+    /// Registered dedicated step-up key ID used when `step_up_method == "device_key_step_up"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_key_id: Option<String>,
     pub broadcast: BroadcastResult,
     pub policy_generation: u64,
     pub outcome: String,

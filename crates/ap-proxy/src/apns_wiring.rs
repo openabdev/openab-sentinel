@@ -567,6 +567,7 @@ fn to_core_audit_rec(
         direction: rec.direction.as_str(),
         biometric_verified: rec.biometric_verified,
         step_up_method: rec.step_up_method.clone(),
+        step_up_key_id: rec.step_up_key_id.clone(),
         broadcast_attempted_devices: rec.broadcast.attempted_devices,
         broadcast_sent_devices: rec.broadcast.sent_devices,
         broadcast_skipped: rec.broadcast.skipped,

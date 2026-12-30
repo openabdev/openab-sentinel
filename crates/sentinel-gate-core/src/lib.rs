@@ -30,10 +30,12 @@ pub use apns::{
 pub use auth::{require_verified_user_peer, verify_whois_enforce, PeerIdentity, PeerPrincipalKind};
 pub use crypto::{
     canonical_autopilot_preimage, canonical_decision_preimage, canonical_pairing_preimage,
-    canonical_passkey_register_preimage, canonical_tier_override_preimage,
+    canonical_passkey_register_preimage, canonical_step_up_key_pop_preimage,
+    canonical_step_up_key_register_device_preimage, canonical_tier_override_preimage,
     canonical_tier_override_step_up_preimage, decode_x963_p256_public_key, format_rfc3339,
     parse_rfc3339, validate_signed_at, verify_decision_signature, CANONICAL_AUTOPILOT_DOMAIN,
     CANONICAL_PAIRING_DOMAIN, CANONICAL_PASSKEY_REGISTER_DOMAIN, CANONICAL_PREIMAGE_DOMAIN,
+    CANONICAL_STEP_UP_KEY_POP_DOMAIN, CANONICAL_STEP_UP_KEY_REGISTER_DOMAIN,
     CANONICAL_TIER_OVERRIDE_DOMAIN, CANONICAL_TIER_OVERRIDE_STEP_UP_DOMAIN,
     MAX_CLOCK_SKEW_FUTURE_SECS, MAX_CLOCK_SKEW_PAST_SECS,
 };
@@ -73,12 +75,13 @@ pub use sync::{
 };
 pub use types::{
     AuditRecord, AutopilotGrantScope, AutopilotMode, AutopilotStatusResponse, BroadcastResult,
-    DecisionKind, DecisionOutcome, DecodedPayload, DeviceProfile, DisplayLocale, EventStatus,
-    GateEvent, PairingCompleteRequest, PairingOptionsRequest, PairingOptionsResponse,
+    DecisionKind, DecisionOutcome, DecodedPayload, DeviceProfile, DeviceStepUpKey, DisplayLocale,
+    EventStatus, GateEvent, PairingCompleteRequest, PairingOptionsRequest, PairingOptionsResponse,
     PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest, PasskeyAuthOptionsResponse,
     PasskeyCredentialRecord, PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsRequest,
     PasskeyRegisterOptionsResponse, PasskeySessionResponse, PayloadField, PublishEventInput,
-    RevokeDeviceResponse, RiskLevel, ScanSummary, SignedAutopilotToggleRequest,
+    RegisterStepUpKeyRequest, RegisterStepUpKeyResponse, RevokeDeviceResponse, RiskLevel,
+    ScanSummary, SignedAutopilotToggleRequest,
     SignedDecisionRequest, TierOverrideActionBinding, TierOverrideAuditInput,
     TierOverrideDeviceKeyStepUp, TierOverrideDirection, TierOverrideEntry, TierOverrideLevel,
     TierOverridePasskeyAssertion, TierOverridePushNotification,

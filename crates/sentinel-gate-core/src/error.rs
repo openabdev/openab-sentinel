@@ -163,6 +163,10 @@ impl GateError {
         Self::new(StatusCode::FORBIDDEN, "passkey_not_registered", message)
     }
 
+    pub fn step_up_key_not_registered(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "step_up_key_not_registered", message)
+    }
+
     pub fn credential_already_registered(message: impl Into<String>) -> Self {
         Self::new(
             StatusCode::CONFLICT,

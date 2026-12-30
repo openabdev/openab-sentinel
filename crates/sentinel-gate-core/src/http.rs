@@ -23,9 +23,9 @@ use crate::sync::{
 use crate::types::{
     DisplayLocale, EventStatus, PairingCompleteRequest, PairingOptionsRequest,
     PairingOptionsResponse, PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest,
-    PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsRequest, RevokeDeviceResponse,
-    SignedAutopilotToggleRequest, SignedDecisionRequest, TierOverrideStepUpChallengeRequest,
-    UpdateApnsRequest, UpdateAutopilotPreferencesRequest, UpdateFcmRequest, UpdateLocaleRequest,
+    PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsRequest, RegisterStepUpKeyRequest,
+    RevokeDeviceResponse, SignedAutopilotToggleRequest, SignedDecisionRequest,
+    TierOverrideStepUpChallengeRequest, UpdateApnsRequest, UpdateAutopilotPreferencesRequest, UpdateFcmRequest, UpdateLocaleRequest,
     UpdateTierOverrideRequest,
 };
 
@@ -100,6 +100,7 @@ pub enum GateRoute {
     SetAutopilotMode,
     UpdateAutopilotPreferences,
     GetTierOverrides,
+    RegisterTierOverrideStepUpKey,
     TierOverrideStepUpChallenge,
     UpdateTierOverride,
 }
@@ -139,6 +140,7 @@ impl GateRoute {
         Self::SetAutopilotMode,
         Self::UpdateAutopilotPreferences,
         Self::GetTierOverrides,
+        Self::RegisterTierOverrideStepUpKey,
         Self::TierOverrideStepUpChallenge,
         Self::UpdateTierOverride,
     ];
@@ -162,6 +164,7 @@ impl GateRoute {
             | Self::PasskeyAuthComplete
             | Self::SubmitDecision
             | Self::SetAutopilotMode
+            | Self::RegisterTierOverrideStepUpKey
             | Self::TierOverrideStepUpChallenge => Method::POST,
             Self::UpdateAutopilotPreferences | Self::UpdateTierOverride => Method::PUT,
             Self::UpdateApns | Self::UpdateFcm | Self::UpdateLocale => Method::PATCH,
@@ -193,6 +196,7 @@ impl GateRoute {
             | Self::SetAutopilotMode
             | Self::UpdateAutopilotPreferences => "/api/v1/autopilot",
             Self::GetTierOverrides | Self::UpdateTierOverride => "/api/v1/tier-overrides",
+            Self::RegisterTierOverrideStepUpKey => "/api/v1/tier-overrides/step-up/key",
             Self::TierOverrideStepUpChallenge => "/api/v1/tier-overrides/step-up/challenge",
         }
     }
@@ -230,6 +234,7 @@ pub fn build_router(store: GateStore) -> Router {
             GateRoute::SetAutopilotMode => post(set_autopilot_mode),
             GateRoute::UpdateAutopilotPreferences => put(update_autopilot_preferences),
             GateRoute::GetTierOverrides => get(get_tier_overrides),
+            GateRoute::RegisterTierOverrideStepUpKey => post(register_tier_override_step_up_key),
             GateRoute::TierOverrideStepUpChallenge => post(tier_override_step_up_challenge),
             GateRoute::UpdateTierOverride => put(update_tier_override),
         };
@@ -1407,6 +1412,18 @@ async fn get_tier_overrides(
         now,
     )?;
     let resp = store.get_tier_overrides()?;
+    Ok((StatusCode::OK, Json(resp)))
+}
+
+async fn register_tier_override_step_up_key(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    body: Body,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
+    let req: RegisterStepUpKeyRequest =
+        read_json_body_no_dup_keys(body, DEFAULT_JSON_MAX_BYTES).await?;
+    let resp = store.register_step_up_key(&req, peer, OffsetDateTime::now_utc())?;
     Ok((StatusCode::OK, Json(resp)))
 }
 
