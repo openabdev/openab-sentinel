@@ -4475,10 +4475,32 @@ impl GateStore {
         expected_binding: &TierOverrideActionBinding,
         now: OffsetDateTime,
     ) -> Result<String, GateError> {
-        // Re-read the device's CURRENT step-up key inside the same write-lock critical section
-        // where the challenge is consumed (eliminates snapshot race if rotation commits mid-request).
+        // Look up first so wrong-device / wrong-purpose callers cannot burn another device's or
+        // another purpose's challenge; then IMMEDIATELY consume the challenge BEFORE checking
+        // current-device state (missing/revoked/identity-mismatch/missing step_up_key) so a
+        // matching-device failure always guarantees strict single-use consumption.
         let (pending, current_step_up_key) = {
             let mut guard = self.inner.write().expect("store lock poisoned");
+            let Some(pending_ref) = guard.passkey_challenges.get(&step_up.challenge) else {
+                return Err(GateError::biometric_step_up_required(
+                    "tier-override step-up challenge missing or already used",
+                ));
+            };
+            if pending_ref.purpose != PasskeyChallengePurpose::TierOverrideStepUp
+                || pending_ref.device_id != device_id
+            {
+                return Err(GateError::biometric_step_up_required(
+                    "tier-override step-up challenge expired or mismatched",
+                ));
+            }
+            let pending = guard
+                .passkey_challenges
+                .remove(&step_up.challenge)
+                .expect("checked present above");
+            guard
+                .passkey_challenge_order
+                .retain(|k| k != &step_up.challenge);
+
             let Some(current_device) = guard.devices.get(device_id) else {
                 return Err(GateError::unenrolled_device(format!(
                     "device '{device_id}' is not enrolled"
@@ -4497,22 +4519,10 @@ impl GateStore {
                     "no dedicated biometric step-up key registered for this device",
                 ));
             };
-            let Some(pending) = guard.passkey_challenges.remove(&step_up.challenge) else {
-                return Err(GateError::biometric_step_up_required(
-                    "tier-override step-up challenge missing or already used",
-                ));
-            };
-            guard
-                .passkey_challenge_order
-                .retain(|k| k != &step_up.challenge);
             (pending, current_step_up_key)
         };
 
-        if pending.purpose != PasskeyChallengePurpose::TierOverrideStepUp
-            || pending.device_id != device_id
-            || pending.tailnet_identity != norm_id
-            || now > pending.expires_at
-        {
+        if pending.tailnet_identity != norm_id || now > pending.expires_at {
             return Err(GateError::biometric_step_up_required(
                 "tier-override step-up challenge expired or mismatched",
             ));
@@ -6665,5 +6675,143 @@ mod tests {
             json.get("payload").is_none(),
             "autopilot-approved event must omit payload on wire: {json}"
         );
+    }
+
+    #[test]
+    fn step_up_challenge_consumed_before_current_device_checks_and_not_burned_by_wrong_device() {
+        let store = GateStore::new(
+            GateConfig::new("gate.example.test", "Sentinel Test")
+                .with_owner_identities(["owner@example.com"]),
+        );
+        let now = OffsetDateTime::now_utc();
+        let binding = TierOverrideActionBinding {
+            change_id: "chg-consume-order".to_string(),
+            category: "merge".to_string(),
+            target: "green".to_string(),
+        };
+
+        let insert_dev_and_ch =
+            |dev_id: &str, ch: &str, revoked: bool, step_up_key: Option<DeviceStepUpKey>| {
+                let mut guard = store.inner.write().expect("store lock poisoned");
+                guard.devices.insert(
+                    dev_id.to_string(),
+                    DeviceProfile {
+                        device_id: dev_id.to_string(),
+                        tailnet_identity: "owner@example.com".to_string(),
+                        key_id: "legacy-k".to_string(),
+                        public_key_x963_b64: "AAAA".to_string(),
+                        passkey_credential_id: None,
+                        apns_token: None,
+                        apns_environment: None,
+                        fcm_token: None,
+                        locale: None,
+                        step_up_key,
+                        enrolled_at: format_rfc3339(now),
+                        revoked,
+                    },
+                );
+                drop(guard);
+                let mut guard = store.inner.write().expect("store lock poisoned");
+                GateStore::insert_passkey_challenge(
+                    &mut guard,
+                    ch.to_string(),
+                    PendingPasskeyChallenge {
+                        purpose: PasskeyChallengePurpose::TierOverrideStepUp,
+                        device_id: dev_id.to_string(),
+                        tailnet_identity: "owner@example.com".to_string(),
+                        action_binding: Some(binding.clone()),
+                        step_up_key_id: Some("su-k1".to_string()),
+                        expires_at: now + Duration::seconds(120),
+                    },
+                    now,
+                );
+            };
+
+        // 1. Missing step_up_key: wrong device must NOT burn the challenge; matching device MUST consume it.
+        insert_dev_and_ch("dev-missing-su", "ch-missing-su", false, None);
+        let proof_missing = TierOverrideDeviceKeyStepUp {
+            challenge: "ch-missing-su".to_string(),
+            signature_der_b64: "AAAA".to_string(),
+        };
+        let err_wrong_dev = store
+            .verify_inline_device_key_step_up(
+                &proof_missing,
+                "dev-other",
+                "owner@example.com",
+                &binding,
+                now,
+            )
+            .unwrap_err();
+        assert_eq!(err_wrong_dev.code, "biometric_step_up_required");
+        assert!(store
+            .inner
+            .read()
+            .unwrap()
+            .passkey_challenges
+            .contains_key("ch-missing-su"));
+
+        let err1 = store
+            .verify_inline_device_key_step_up(
+                &proof_missing,
+                "dev-missing-su",
+                "owner@example.com",
+                &binding,
+                now,
+            )
+            .unwrap_err();
+        assert_eq!(err1.code, "step_up_key_not_registered");
+        assert!(!store
+            .inner
+            .read()
+            .unwrap()
+            .passkey_challenges
+            .contains_key("ch-missing-su"));
+
+        let err2 = store
+            .verify_inline_device_key_step_up(
+                &proof_missing,
+                "dev-missing-su",
+                "owner@example.com",
+                &binding,
+                now,
+            )
+            .unwrap_err();
+        assert_eq!(err2.code, "biometric_step_up_required");
+        assert!(err2.message.contains("missing or already used"));
+
+        // 2. Revoked device: fails closed with device_revoked AND consumes the challenge.
+        insert_dev_and_ch("dev-revoked-su", "ch-revoked-su", true, None);
+        let proof_revoked = TierOverrideDeviceKeyStepUp {
+            challenge: "ch-revoked-su".to_string(),
+            signature_der_b64: "AAAA".to_string(),
+        };
+        let err1 = store
+            .verify_inline_device_key_step_up(
+                &proof_revoked,
+                "dev-revoked-su",
+                "owner@example.com",
+                &binding,
+                now,
+            )
+            .unwrap_err();
+        assert_eq!(err1.code, "device_revoked");
+        assert!(!store
+            .inner
+            .read()
+            .unwrap()
+            .passkey_challenges
+            .contains_key("ch-revoked-su"));
+
+        let err2 = store
+            .verify_inline_device_key_step_up(
+                &proof_revoked,
+                "dev-revoked-su",
+                "owner@example.com",
+                &binding,
+                now,
+            )
+            .unwrap_err();
+        assert_eq!(err2.code, "biometric_step_up_required");
+        assert!(err2.message.contains("missing or already used"));
     }
 }

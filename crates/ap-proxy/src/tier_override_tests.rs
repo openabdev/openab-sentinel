@@ -1598,7 +1598,9 @@ async fn tier_override_device_key_step_up_downgrade_and_rejections() {
     let err = store
         .update_tier_override(&req_unreg, &owner_peer, now)
         .unwrap_err();
-    assert_eq!(err.code, "step_up_key_not_registered");
+    // Unissued ("dummy") challenge fails closed with biometric_step_up_required before
+    // checking device step_up_key state (does not leak registration status).
+    assert_eq!(err.code, "biometric_step_up_required");
 
     // 2. Wrong rp_id and wrong device rejected on registration.
     let bad_rp_ch = issue_reg_challenge(now);
