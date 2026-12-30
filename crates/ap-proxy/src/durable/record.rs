@@ -309,6 +309,10 @@ impl Record {
             new_tier: &'static str,
             direction: &'static str,
             biometric_verified: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            step_up_method: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            step_up_key_id: Option<&'a str>,
             broadcast_attempted_devices: usize,
             broadcast_sent_devices: usize,
             broadcast_skipped: usize,
@@ -332,6 +336,8 @@ impl Record {
                 new_tier: rec.new_tier,
                 direction: rec.direction,
                 biometric_verified: rec.biometric_verified,
+                step_up_method: rec.step_up_method.as_deref(),
+                step_up_key_id: rec.step_up_key_id.as_deref(),
                 broadcast_attempted_devices: rec.broadcast_attempted_devices,
                 broadcast_sent_devices: rec.broadcast_sent_devices,
                 broadcast_skipped: rec.broadcast_skipped,
