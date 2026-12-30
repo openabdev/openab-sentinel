@@ -5,9 +5,13 @@ import com.ttmuse.sentinel.auth.BiometricGateResult
 import com.ttmuse.sentinel.auth.BiometricPolicyGate
 import com.ttmuse.sentinel.auth.DeviceKeyTierOverrideStepUpProvider
 import com.ttmuse.sentinel.auth.TierOverrideMutationCoordinator
+import com.ttmuse.sentinel.auth.TierOverrideStepUpProof
+import com.ttmuse.sentinel.crypto.AndroidStepUpKeyStore
 import com.ttmuse.sentinel.crypto.BiometricCryptoSigner
 import com.ttmuse.sentinel.crypto.CanonicalPayloads
+import com.ttmuse.sentinel.crypto.DeviceKeySource
 import com.ttmuse.sentinel.crypto.KeyAliasPolicy
+import com.ttmuse.sentinel.crypto.StagingStepUpKey
 import com.ttmuse.sentinel.crypto.StepUpKeyError
 import com.ttmuse.sentinel.crypto.StepUpKeyMetadata
 import com.ttmuse.sentinel.crypto.StepUpKeyStoring
@@ -75,28 +79,72 @@ class DeviceKeyTierOverrideStepUpTest {
         override fun delete(url: String, headers: Map<String, String>): HttpResponse = error("unused")
     }
 
-    private class FakeStepUpKeyStore : StepUpKeyStoring {
-        var keyPair: KeyPair? = null
-        var metadata: StepUpKeyMetadata? = null
+    private class FakeStepUpKeyStore(
+        private val baseAlias: String = "com.ttmuse.sentinel.step-up-signing-key.v1.test"
+    ) : StepUpKeyStoring {
+        var activeAlias: String = baseAlias
+        private val keys = linkedMapOf<String, Pair<KeyPair, StepUpKeyMetadata>>()
         var invalidateNextPrepare = false
         var generateCount = 0
+        var promoteCount = 0
+        var discardCount = 0
         var deleteCount = 0
+        var throwOnDiscard: Throwable? = null
 
-        override fun peekKeyMetadata(): StepUpKeyMetadata? = metadata
+        val activeKeyPair: KeyPair?
+            get() = keys[activeAlias]?.first
 
-        override fun generateKey(): StepUpKeyMetadata {
-            generateCount += 1
+        fun seedActiveKey(): StepUpKeyMetadata {
+            val (kp, meta) = createKeyPairAndMetadata()
+            keys[activeAlias] = kp to meta
+            return meta
+        }
+
+        private fun createKeyPairAndMetadata(): Pair<KeyPair, StepUpKeyMetadata> {
             val kpg = KeyPairGenerator.getInstance("EC")
             kpg.initialize(ECGenParameterSpec("secp256r1"))
             val kp = kpg.generateKeyPair()
-            keyPair = kp
             val x963 = CanonicalPayloads.encodeX963P256PublicKey(kp.public as ECPublicKey)
             val meta = StepUpKeyMetadata(
                 keyId = CanonicalPayloads.deriveKeyId(x963),
-                publicKeyX963B64 = Base64.getEncoder().encodeToString(x963)
+                publicKeyX963B64 = Base64.getEncoder().encodeToString(x963),
+                keySource = DeviceKeySource.TEE,
+                insideSecureHardware = true,
+                securityLevelLabel = "TEE"
             )
-            metadata = meta
-            return meta
+            return kp to meta
+        }
+
+        override fun peekKeyMetadata(): StepUpKeyMetadata? = keys[activeAlias]?.second
+
+        override fun generateStagingKey(nonce: String): StagingStepUpKey {
+            generateCount += 1
+            val stagingAlias = AndroidStepUpKeyStore.stagingAliasFor(baseAlias, nonce)
+            val (kp, meta) = createKeyPairAndMetadata()
+            keys[stagingAlias] = kp to meta
+
+            return object : StagingStepUpKey {
+                override val alias: String = stagingAlias
+                override val metadata: StepUpKeyMetadata = meta
+
+                override fun prepareSignature(): Signature =
+                    Signature.getInstance("SHA256withECDSA").apply { initSign(kp.private) }
+
+                override fun promote() {
+                    promoteCount += 1
+                    val previous = activeAlias
+                    activeAlias = stagingAlias
+                    if (previous != stagingAlias) {
+                        keys.remove(previous)
+                    }
+                }
+
+                override fun discard() {
+                    discardCount += 1
+                    keys.remove(stagingAlias)
+                    throwOnDiscard?.let { throw it }
+                }
+            }
         }
 
         override fun prepareSignature(): Signature {
@@ -104,7 +152,7 @@ class DeviceKeyTierOverrideStepUpTest {
                 invalidateNextPrepare = false
                 throw StepUpKeyError.KeyInvalidated()
             }
-            val kp = keyPair ?: throw StepUpKeyError.KeyNotFound()
+            val kp = keys[activeAlias]?.first ?: throw StepUpKeyError.KeyNotFound()
             return Signature.getInstance("SHA256withECDSA").apply {
                 initSign(kp.private)
             }
@@ -112,14 +160,13 @@ class DeviceKeyTierOverrideStepUpTest {
 
         override fun deleteKey() {
             deleteCount += 1
-            keyPair = null
-            metadata = null
+            keys.remove(activeAlias)
         }
     }
 
     private class FakeBiometricCryptoSigner(
         private val available: Boolean = true,
-        private val errorToThrow: Throwable? = null
+        private val errorQueue: MutableList<Throwable?> = mutableListOf()
     ) : BiometricCryptoSigner {
         val signedPreimages = mutableListOf<ByteArray>()
         val titles = mutableListOf<String>()
@@ -133,7 +180,10 @@ class DeviceKeyTierOverrideStepUpTest {
             title: String,
             subtitle: String
         ): ByteArray {
-            errorToThrow?.let { throw it }
+            if (errorQueue.isNotEmpty()) {
+                val err = errorQueue.removeAt(0)
+                if (err != null) throw err
+            }
             titles.add(title)
             signedPreimages.add(preimage)
             signature.update(preimage)
@@ -221,6 +271,30 @@ class DeviceKeyTierOverrideStepUpTest {
             "sentinel-gate-tier-override-step-up-v1\ngate.example.test\ndev-1\npk_stepup\nchg-1\nmerge\ngreen\nchal-99\n",
             stepUpPreimage
         )
+    }
+
+    @Test
+    fun hardwareBackingCheckAcceptsSecureHardwareAndRejectsSoftwareOrUnknown() {
+        listOf(
+            StepUpKeyMetadata("pk_1", "BPub==", DeviceKeySource.STRONGBOX, true, "StrongBox"),
+            StepUpKeyMetadata("pk_2", "BPub==", DeviceKeySource.TEE, true, "TEE"),
+            StepUpKeyMetadata("pk_3", "BPub==", DeviceKeySource.HARDWARE_UNSPECIFIED, true, "Hardware (API<31)")
+        ).forEach { meta ->
+            AndroidStepUpKeyStore.requireHardwareBacked(meta)
+        }
+
+        listOf(
+            StepUpKeyMetadata("pk_sw", "BPub==", DeviceKeySource.SOFTWARE_TEST, false, "Software"),
+            StepUpKeyMetadata("pk_unk", "BPub==", DeviceKeySource.UNKNOWN, false, "Unavailable"),
+            StepUpKeyMetadata("pk_spoof", "BPub==", DeviceKeySource.TEE, false, "TEE")
+        ).forEach { meta ->
+            try {
+                AndroidStepUpKeyStore.requireHardwareBacked(meta)
+                fail("Expected HardwareKeyRequired for ${meta.keySource} (hw=${meta.insideSecureHardware})")
+            } catch (_: StepUpKeyError.HardwareKeyRequired) {
+                // expected fail-closed
+            }
+        }
     }
 
     @Test
@@ -359,14 +433,12 @@ class DeviceKeyTierOverrideStepUpTest {
         )
 
         assertEquals(12L, resp.policyGeneration)
-        // Must NOT trigger a separate UI-only BiometricPolicyGate prompt.
         assertEquals(0, neverCalledAuth.calls)
-        // First time: 1 register + 1 challenge.
         assertEquals(2, transport.postCalls.size)
         assertEquals(1, keyStore.generateCount)
+        assertEquals(1, keyStore.promoteCount)
         assertEquals(1, transport.putCalls.size)
 
-        // Verify both registration signatures cryptographically.
         val reg = registeredRequestJson!!
         val regDevPreimage = CanonicalPayloads.buildStepUpKeyRegisterDevicePreimage(
             rpId = "gate.example.test",
@@ -392,13 +464,12 @@ class DeviceKeyTierOverrideStepUpTest {
         )
         assertTrue(
             verifyWith(
-                keyStore.keyPair!!,
+                keyStore.activeKeyPair!!,
                 regPopPreimage,
                 Base64.getDecoder().decode(reg.getString("step_up_pop_signature_der_b64"))
             )
         )
 
-        // Verify PUT carries device_key_step_up and NOT passkey_assertion.
         val putBody = JSONObject(transport.putCalls.first().second)
         assertFalse(putBody.has("passkey_assertion"))
         val stepUpObj = putBody.getJSONObject("device_key_step_up")
@@ -414,7 +485,7 @@ class DeviceKeyTierOverrideStepUpTest {
         )
         assertTrue(
             verifyWith(
-                keyStore.keyPair!!,
+                keyStore.activeKeyPair!!,
                 stepUpPreimage,
                 Base64.getDecoder().decode(stepUpObj.getString("signature_der_b64"))
             )
@@ -425,7 +496,7 @@ class DeviceKeyTierOverrideStepUpTest {
     fun stepUpKeyNotRegistered403TriggersOneTimeRegistrationAndRetriesChallenge() = runBlocking {
         val deviceKp = generateDeviceKeyPair()
         val keyStore = FakeStepUpKeyStore()
-        val existing = keyStore.generateKey()
+        val existing = keyStore.seedActiveKey()
         val signer = FakeBiometricCryptoSigner()
         var challengeAttempts = 0
         var registeredKeyId: String? = null
@@ -475,8 +546,7 @@ class DeviceKeyTierOverrideStepUpTest {
                     }
                     else -> error("unexpected POST $url")
                 }
-            },
-            putHandler = { _, _ -> HttpResponse(200, sampleResponseJson) }
+            }
         )
 
         val client = GateClient(transport)
@@ -497,7 +567,7 @@ class DeviceKeyTierOverrideStepUpTest {
             changeId = "chg-2",
             category = "merge",
             target = "green"
-        ) as com.ttmuse.sentinel.auth.TierOverrideStepUpProof.DeviceKey
+        ) as TierOverrideStepUpProof.DeviceKey
 
         assertEquals(2, challengeAttempts)
         assertNotNull(registeredKeyId)
@@ -506,14 +576,17 @@ class DeviceKeyTierOverrideStepUpTest {
     }
 
     @Test
-    fun keyPermanentlyInvalidatedDeletesReRegistersAndRetriesChallenge() = runBlocking {
+    fun keyInvalidatedDuringPostBiometricSignReRegistersOnceAndSucceeds() = runBlocking {
         val deviceKp = generateDeviceKeyPair()
         val keyStore = FakeStepUpKeyStore()
-        val oldKey = keyStore.generateKey()
-        keyStore.invalidateNextPrepare = true
-        val signer = FakeBiometricCryptoSigner()
+        val oldKey = keyStore.seedActiveKey()
+        // First sign() throws KeyInvalidated; PoP sign() and retry sign() succeed.
+        val signer = FakeBiometricCryptoSigner(
+            errorQueue = mutableListOf(StepUpKeyError.KeyInvalidated(), null, null)
+        )
         var currentServerKeyId = oldKey.keyId
         var challengeCount = 0
+        var registerCount = 0
 
         val transport = FakeTransport(
             postHandler = { url, body ->
@@ -526,11 +599,11 @@ class DeviceKeyTierOverrideStepUpTest {
                                 .put("rp_id", "gate.example.test")
                                 .put("device_id", "dev-1")
                                 .put("step_up_key_id", currentServerKeyId)
-                                .put("challenge", "chal-$challengeCount")
+                                .put("challenge", "chal-sign-retry-$challengeCount")
                                 .put(
                                     "action_binding",
                                     JSONObject()
-                                        .put("change_id", "chg-3")
+                                        .put("change_id", "chg-sign-inv")
                                         .put("category", "delete")
                                         .put("target", "orange")
                                 )
@@ -539,6 +612,7 @@ class DeviceKeyTierOverrideStepUpTest {
                         )
                     }
                     url.endsWith("/api/v1/tier-overrides/step-up/key") -> {
+                        registerCount += 1
                         currentServerKeyId = JSONObject(body).getString("step_up_key_id")
                         HttpResponse(
                             200,
@@ -571,23 +645,150 @@ class DeviceKeyTierOverrideStepUpTest {
         val proof = provider.obtainActionBoundStepUp(
             endpointRaw = "https://gate.example.test:8443",
             deviceId = "dev-1",
-            changeId = "chg-3",
+            changeId = "chg-sign-inv",
             category = "delete",
             target = "orange"
-        ) as com.ttmuse.sentinel.auth.TierOverrideStepUpProof.DeviceKey
+        ) as TierOverrideStepUpProof.DeviceKey
 
-        assertTrue(currentServerKeyId != oldKey.keyId)
+        assertEquals(1, registerCount)
         assertEquals(2, challengeCount)
-        assertEquals("chal-2", proof.proof.challenge)
-        assertTrue(keyStore.deleteCount >= 1)
+        assertTrue(currentServerKeyId != oldKey.keyId)
+        assertEquals("chal-sign-retry-2", proof.proof.challenge)
     }
 
     @Test
-    fun userCancelDuringRegistrationCleansUpKeyAndFailsClosed() = runBlocking {
+    fun singleRegistrationAttemptEnforcedWhenDriftPersistsAfterRetry() = runBlocking {
+        val deviceKp = generateDeviceKeyPair()
+        val keyStore = FakeStepUpKeyStore()
+        keyStore.seedActiveKey()
+        val signer = FakeBiometricCryptoSigner()
+        var registerCount = 0
+
+        val transport = FakeTransport(
+            postHandler = { url, body ->
+                when {
+                    url.endsWith("/api/v1/tier-overrides/step-up/challenge") -> {
+                        // Server always returns a mismatched step_up_key_id.
+                        HttpResponse(
+                            200,
+                            JSONObject()
+                                .put("rp_id", "gate.example.test")
+                                .put("device_id", "dev-1")
+                                .put("step_up_key_id", "pk_server_mismatch")
+                                .put("challenge", "chal-drift")
+                                .put(
+                                    "action_binding",
+                                    JSONObject()
+                                        .put("change_id", "chg-drift")
+                                        .put("category", "merge")
+                                        .put("target", "green")
+                                )
+                                .put("expires_at", "2026-12-30T09:05:00Z")
+                                .toString()
+                        )
+                    }
+                    url.endsWith("/api/v1/tier-overrides/step-up/key") -> {
+                        registerCount += 1
+                        val id = JSONObject(body).getString("step_up_key_id")
+                        HttpResponse(
+                            200,
+                            JSONObject()
+                                .put("rp_id", "gate.example.test")
+                                .put("device_id", "dev-1")
+                                .put("step_up_key_id", id)
+                                .put("registered_at", "2026-12-30T09:00:00Z")
+                                .put("rotated", true)
+                                .toString()
+                        )
+                    }
+                    else -> error("unexpected POST $url")
+                }
+            }
+        )
+
+        val client = GateClient(transport)
+        val provider = DeviceKeyTierOverrideStepUpProvider(
+            gateClientProvider = { client },
+            stepUpKeyStore = keyStore,
+            biometricSigner = signer,
+            enrolledKeyIdProvider = { "pk_device_1" },
+            rpIdProvider = { "gate.example.test" },
+            signWithEnrolledDeviceKey = { signWith(deviceKp, it) },
+            nowRfc3339 = { "2026-12-30T09:00:00Z" },
+            ioDispatcher = Dispatchers.Unconfined
+        )
+
+        try {
+            provider.obtainActionBoundStepUp(
+                endpointRaw = "https://gate.example.test:8443",
+                deviceId = "dev-1",
+                changeId = "chg-drift",
+                category = "merge",
+                target = "green"
+            )
+            fail("Expected KeyIdMismatch after single registration retry")
+        } catch (_: StepUpKeyError.KeyIdMismatch) {
+            assertEquals(1, registerCount)
+        }
+    }
+
+    @Test
+    fun cancelledRotationPreservesExistingActiveKeyAndDiscardFailureDoesNotMaskCancel() = runBlocking {
+        val deviceKp = generateDeviceKeyPair()
+        val keyStore = FakeStepUpKeyStore()
+        val existingKey = keyStore.seedActiveKey()
+        keyStore.throwOnDiscard = RuntimeException("Keystore delete I/O failure")
+        val signer = FakeBiometricCryptoSigner(
+            errorQueue = mutableListOf(StepUpKeyError.UserCancelled("Cancelled by user"))
+        )
+        val transport = FakeTransport(
+            postHandler = { url, _ ->
+                if (url.endsWith("/api/v1/tier-overrides/step-up/challenge")) {
+                    HttpResponse(
+                        403,
+                        """{"error":{"code":"step_up_key_not_registered","message":"missing"}}"""
+                    )
+                } else {
+                    error("should not upload cancelled rotation")
+                }
+            }
+        )
+        val client = GateClient(transport)
+        val provider = DeviceKeyTierOverrideStepUpProvider(
+            gateClientProvider = { client },
+            stepUpKeyStore = keyStore,
+            biometricSigner = signer,
+            enrolledKeyIdProvider = { "pk_device_1" },
+            rpIdProvider = { "gate.example.test" },
+            signWithEnrolledDeviceKey = { signWith(deviceKp, it) },
+            nowRfc3339 = { "2026-12-30T09:00:00Z" },
+            ioDispatcher = Dispatchers.Unconfined
+        )
+
+        try {
+            provider.obtainActionBoundStepUp(
+                endpointRaw = "https://gate.example.test:8443",
+                deviceId = "dev-1",
+                changeId = "chg-cancel-rot",
+                category = "merge",
+                target = "green"
+            )
+            fail("Expected UserCancelled (must not be masked by discard failure)")
+        } catch (_: StepUpKeyError.UserCancelled) {
+            // Original working local key MUST still be active and untouched.
+            assertEquals(existingKey.keyId, keyStore.peekKeyMetadata()?.keyId)
+            assertEquals(0, keyStore.promoteCount)
+            assertEquals(1, keyStore.discardCount)
+            assertEquals(0, transport.putCalls.size)
+        }
+    }
+
+    @Test
+    fun userCancelDuringFirstRegistrationLeavesNoKeyAndFailsClosed() = runBlocking {
         val deviceKp = generateDeviceKeyPair()
         val keyStore = FakeStepUpKeyStore()
         val signer = FakeBiometricCryptoSigner(
-            errorToThrow = StepUpKeyError.UserCancelled("Cancelled by user")
+            errorQueue = mutableListOf(StepUpKeyError.UserCancelled("Cancelled by user"))
         )
         val transport = FakeTransport(
             postHandler = { _, _ -> error("should not hit network when PoP biometric is cancelled") }
@@ -615,6 +816,7 @@ class DeviceKeyTierOverrideStepUpTest {
             fail("Expected UserCancelled")
         } catch (_: StepUpKeyError.UserCancelled) {
             assertNull(keyStore.peekKeyMetadata())
+            assertEquals(1, keyStore.discardCount)
             assertEquals(0, transport.postCalls.size)
             assertEquals(0, transport.putCalls.size)
         }

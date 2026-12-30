@@ -2233,8 +2233,13 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             prev.copy(updatingCategory = category, errorMessage = null)
         )
         scope.launch {
+            val stepUpBaseAlias = KeyAliasPolicy.stepUpAliasForEndpoint(profile.endpoint)
             val stepUpKeyStore = com.ttmuse.sentinel.crypto.AndroidStepUpKeyStore(
-                alias = KeyAliasPolicy.stepUpAliasForEndpoint(profile.endpoint)
+                baseAlias = stepUpBaseAlias,
+                aliasStore = com.ttmuse.sentinel.crypto.SharedPreferencesStepUpAliasStore(
+                    context = this@MainActivity,
+                    baseAlias = stepUpBaseAlias
+                )
             )
             val coordinator = com.ttmuse.sentinel.auth.TierOverrideMutationCoordinator(
                 biometricGate = biometricGate,

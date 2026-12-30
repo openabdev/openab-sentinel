@@ -15,22 +15,21 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Base64
+import java.util.UUID
 
 /**
  * Production [TierOverrideStepUpProvider] backed by a dedicated biometric-bound Android Keystore
  * P-256 key (`#547` Option 2):
  *
- * 1. Ensures a dedicated step-up key exists locally and is registered on the server via
- *    `POST /api/v1/tier-overrides/step-up/key` (authenticated by the enrolled legacy device key
- *    plus a real `BiometricPrompt.CryptoObject` proof-of-possession signature from the new key).
+ * 1. Ensures a dedicated hardware-backed step-up key exists locally and is registered on the
+ *    server via `POST /api/v1/tier-overrides/step-up/key` (authenticated by the enrolled legacy
+ *    device key plus a real `BiometricPrompt.CryptoObject` proof-of-possession signature from
+ *    a staging-alias key).
  * 2. Requests a single-use, action-bound challenge via `POST /api/v1/tier-overrides/step-up/challenge`.
- *    - If the server returns `403 step_up_key_not_registered`, registers/rotates once and retries.
- * 3. Initializes a `SHA256withECDSA` `Signature` from the dedicated step-up key.
- *    - If Android reports `KeyPermanentlyInvalidatedException` ([StepUpKeyError.KeyInvalidated]),
- *      deletes the invalidated key, re-registers a fresh key once, re-requests a challenge, and
- *      re-initializes the signature.
- * 4. Signs the canonical step-up preimage using `BiometricPrompt.CryptoObject(signature)`
- *    (hardware-bound owner presence, never a UI-only gate).
+ * 3. Allows at most **one** registration/rotation attempt across all recovery triggers
+ *    (missing key, `403 step_up_key_not_registered`, local/server key drift, or
+ *    `KeyPermanentlyInvalidatedException` during `prepareSignature()` or post-biometric `sign()`).
+ * 4. Fails closed on repeated mismatch, repeated invalidation, hardware-backing failure, or cancel.
  */
 class DeviceKeyTierOverrideStepUpProvider(
     private val gateClientProvider: () -> GateClient,
@@ -41,7 +40,8 @@ class DeviceKeyTierOverrideStepUpProvider(
     private val signWithEnrolledDeviceKey: (ByteArray) -> ByteArray,
     private val nowRfc3339: () -> String = { CanonicalPayloads.formatRfc3339UtcSeconds() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val bearerTokenProvider: () -> String? = { null }
+    private val bearerTokenProvider: () -> String? = { null },
+    private val nonceProvider: () -> String = { UUID.randomUUID().toString().replace("-", "").take(16) }
 ) : TierOverrideStepUpProvider {
 
     override val requiresSeparateBiometricPrompt: Boolean = false
@@ -66,16 +66,27 @@ class DeviceKeyTierOverrideStepUpProvider(
             target = target
         )
 
-        val localKey = stepUpKeyStore.peekKeyMetadata()
-        var challengeResp: TierOverrideStepUpChallengeResponse = if (localKey == null) {
-            registerStepUpKey(endpointRaw, deviceId, reasonSubtitle = "Register hardware-bound step-up key for $category")
+        var registrationAttempted = false
+
+        suspend fun registerOnce(subtitle: String) {
+            if (registrationAttempted) {
+                throw StepUpKeyError.SigningFailed(
+                    "Step-up key registration retry limit reached; please try again."
+                )
+            }
+            registrationAttempted = true
+            registerStepUpKey(endpointRaw, deviceId, reasonSubtitle = subtitle)
+        }
+
+        var challengeResp: TierOverrideStepUpChallengeResponse = if (stepUpKeyStore.peekKeyMetadata() == null) {
+            registerOnce("Register hardware-bound step-up key for $category")
             requestChallenge(endpointRaw, deviceId, binding)
         } else {
             try {
                 requestChallenge(endpointRaw, deviceId, binding)
             } catch (err: GateHttpException) {
-                if (err.isStepUpKeyNotRegisteredError) {
-                    registerStepUpKey(endpointRaw, deviceId, reasonSubtitle = "Register hardware-bound step-up key for $category")
+                if (err.isStepUpKeyNotRegisteredError && !registrationAttempted) {
+                    registerOnce("Register hardware-bound step-up key for $category")
                     requestChallenge(endpointRaw, deviceId, binding)
                 } else {
                     throw err
@@ -83,50 +94,75 @@ class DeviceKeyTierOverrideStepUpProvider(
             }
         }
 
-        // Guard against local/server step-up key drift or biometric enrollment invalidation.
-        var signature = try {
-            val currentLocal = stepUpKeyStore.peekKeyMetadata()
-            if (currentLocal == null || currentLocal.keyId != challengeResp.stepUpKeyId) {
-                registerStepUpKey(endpointRaw, deviceId, reasonSubtitle = "Rotate hardware-bound step-up key for $category")
+        // Single recovery loop covering drift + prepareSignature()/sign()-stage KeyInvalidated.
+        while (true) {
+            val localKey = stepUpKeyStore.peekKeyMetadata()
+            if (localKey == null || localKey.keyId != challengeResp.stepUpKeyId) {
+                if (registrationAttempted) {
+                    throw StepUpKeyError.KeyIdMismatch(
+                        expected = challengeResp.stepUpKeyId,
+                        actual = localKey?.keyId
+                    )
+                }
+                registerOnce("Rotate hardware-bound step-up key for $category")
                 challengeResp = requestChallenge(endpointRaw, deviceId, binding)
+                val updatedLocal = stepUpKeyStore.peekKeyMetadata()
+                if (updatedLocal == null || updatedLocal.keyId != challengeResp.stepUpKeyId) {
+                    throw StepUpKeyError.KeyIdMismatch(
+                        expected = challengeResp.stepUpKeyId,
+                        actual = updatedLocal?.keyId
+                    )
+                }
             }
-            stepUpKeyStore.prepareSignature()
-        } catch (_: StepUpKeyError.KeyInvalidated) {
-            stepUpKeyStore.deleteKey()
-            registerStepUpKey(endpointRaw, deviceId, reasonSubtitle = "Re-register step-up key after biometric change")
-            challengeResp = requestChallenge(endpointRaw, deviceId, binding)
-            stepUpKeyStore.prepareSignature()
+
+            try {
+                val signature = stepUpKeyStore.prepareSignature()
+                val preimage = CanonicalPayloads.buildTierOverrideStepUpPreimage(
+                    rpId = challengeResp.rpId,
+                    deviceId = challengeResp.deviceId,
+                    stepUpKeyId = challengeResp.stepUpKeyId,
+                    changeId = changeId,
+                    category = category,
+                    target = target,
+                    challenge = challengeResp.challenge
+                )
+                val sigBytes = biometricSigner.signWithBiometric(
+                    signature = signature,
+                    preimage = preimage,
+                    title = "Confirm Tier Downgrade",
+                    subtitle = "Lower $category to $target; notifies all devices"
+                )
+                return TierOverrideStepUpProof.DeviceKey(
+                    TierOverrideDeviceKeyStepUp(
+                        challenge = challengeResp.challenge,
+                        signatureDerB64 = Base64.getEncoder().encodeToString(sigBytes)
+                    )
+                )
+            } catch (err: StepUpKeyError.KeyInvalidated) {
+                if (registrationAttempted) {
+                    throw err
+                }
+                registerOnce("Re-register step-up key after biometric change")
+                challengeResp = requestChallenge(endpointRaw, deviceId, binding)
+                val updatedLocal = stepUpKeyStore.peekKeyMetadata()
+                if (updatedLocal == null || updatedLocal.keyId != challengeResp.stepUpKeyId) {
+                    throw StepUpKeyError.KeyIdMismatch(
+                        expected = challengeResp.stepUpKeyId,
+                        actual = updatedLocal?.keyId
+                    )
+                }
+            }
         }
-
-        val preimage = CanonicalPayloads.buildTierOverrideStepUpPreimage(
-            rpId = challengeResp.rpId,
-            deviceId = challengeResp.deviceId,
-            stepUpKeyId = challengeResp.stepUpKeyId,
-            changeId = changeId,
-            category = category,
-            target = target,
-            challenge = challengeResp.challenge
-        )
-
-        val sigBytes = biometricSigner.signWithBiometric(
-            signature = signature,
-            preimage = preimage,
-            title = "Confirm Tier Downgrade",
-            subtitle = "Lower $category to $target; notifies all devices"
-        )
-
-        return TierOverrideStepUpProof.DeviceKey(
-            TierOverrideDeviceKeyStepUp(
-                challenge = challengeResp.challenge,
-                signatureDerB64 = Base64.getEncoder().encodeToString(sigBytes)
-            )
-        )
     }
 
     /**
-     * Generates a fresh biometric-bound step-up key, proves possession via
-     * `BiometricPrompt.CryptoObject`, signs the registration authorization with the enrolled
-     * legacy device key, and uploads it to `POST /api/v1/tier-overrides/step-up/key`.
+     * Generates a fresh hardware-verified biometric-bound step-up key under a staging alias,
+     * proves possession via `BiometricPrompt.CryptoObject`, signs the registration authorization
+     * with the enrolled legacy device key, and uploads it to `POST /api/v1/tier-overrides/step-up/key`.
+     *
+     * Only promotes the staging alias to active after the server accepts registration; on any
+     * failure or cancel, discards the staging alias (best-effort) so the existing active key
+     * remains intact and the original exception is never masked.
      */
     suspend fun registerStepUpKey(
         endpointRaw: String,
@@ -137,9 +173,10 @@ class DeviceKeyTierOverrideStepUpProvider(
         val enrolledKeyId = enrolledKeyIdProvider()
         val signedAt = nowRfc3339()
 
-        val metadata = stepUpKeyStore.generateKey()
+        val staging = stepUpKeyStore.generateStagingKey(nonceProvider())
         try {
-            val popSignature = stepUpKeyStore.prepareSignature()
+            val metadata = staging.metadata
+            val popSignature = staging.prepareSignature()
             val popPreimage = CanonicalPayloads.buildStepUpKeyPopPreimage(
                 rpId = rpId,
                 deviceId = deviceId,
@@ -184,10 +221,10 @@ class DeviceKeyTierOverrideStepUpProvider(
                     bearerToken = bearerTokenProvider()
                 )
             }
+            staging.promote()
             return metadata
         } catch (err: Exception) {
-            // Do not leave an unregistered/abandoned step-up key behind on failure or cancel.
-            stepUpKeyStore.deleteKey()
+            runCatching { staging.discard() }
             throw err
         }
     }
