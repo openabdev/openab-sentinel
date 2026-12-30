@@ -65,12 +65,20 @@ sealed class KeyStoreError(message: String, cause: Throwable? = null) : Exceptio
  */
 object KeyAliasPolicy {
     private const val PREFIX = "com.ttmuse.sentinel.device-signing-key.v2."
+    private const val STEP_UP_PREFIX = "com.ttmuse.sentinel.step-up-signing-key.v1."
 
     fun aliasForEndpoint(normalizedEndpoint: String): String {
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(normalizedEndpoint.trim().lowercase().toByteArray(Charsets.UTF_8))
         val hex = digest.take(16).joinToString("") { "%02x".format(it) }
         return "$PREFIX$hex"
+    }
+
+    fun stepUpAliasForEndpoint(normalizedEndpoint: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(normalizedEndpoint.trim().lowercase().toByteArray(Charsets.UTF_8))
+        val hex = digest.take(16).joinToString("") { "%02x".format(it) }
+        return "$STEP_UP_PREFIX$hex"
     }
 
     fun candidateAliasForEndpoint(normalizedEndpoint: String, nonce: String): String {

@@ -69,13 +69,13 @@ class CredentialManagerTierOverrideStepUpProvider(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : TierOverrideStepUpProvider {
 
-    override suspend fun obtainActionBoundAssertion(
+    override suspend fun obtainActionBoundStepUp(
         endpointRaw: String,
         deviceId: String,
         changeId: String,
         category: String,
         target: String
-    ): TierOverridePasskeyAssertion {
+    ): TierOverrideStepUpProof {
         val binding = TierOverrideActionBinding(
             changeId = changeId,
             category = category,
@@ -90,10 +90,11 @@ class CredentialManagerTierOverrideStepUpProvider(
         }
         val requestJson = buildWebAuthnRequestJson(options)
         val responseJson = executor.getPublicKeyAssertionJson(requestJson)
-        return parseWebAuthnAssertionResponse(
+        val assertion = parseWebAuthnAssertionResponse(
             challenge = options.challenge,
             responseJson = responseJson
         )
+        return TierOverrideStepUpProof.Passkey(assertion)
     }
 
     companion object {

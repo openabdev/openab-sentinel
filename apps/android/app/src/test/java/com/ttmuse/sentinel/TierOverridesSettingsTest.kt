@@ -6,6 +6,7 @@ import com.ttmuse.sentinel.auth.BiometricPolicyGate
 import com.ttmuse.sentinel.auth.TierOverrideMutationCoordinator
 import com.ttmuse.sentinel.auth.CredentialManagerTierOverrideStepUpProvider
 import com.ttmuse.sentinel.auth.PasskeyAssertionExecutor
+import com.ttmuse.sentinel.auth.TierOverrideStepUpProof
 import com.ttmuse.sentinel.auth.TierOverrideStepUpProvider
 import com.ttmuse.sentinel.model.PasskeyAuthOptionsResponse
 import kotlinx.coroutines.Dispatchers
@@ -164,24 +165,26 @@ class TierOverridesSettingsTest {
         val auth = FakeAuthenticator()
         val gate = BiometricPolicyGate(auth)
         val stepUpProvider = object : TierOverrideStepUpProvider {
-            override suspend fun obtainActionBoundAssertion(
+            override suspend fun obtainActionBoundStepUp(
                 endpointRaw: String,
                 deviceId: String,
                 changeId: String,
                 category: String,
                 target: String
-            ): TierOverridePasskeyAssertion {
+            ): TierOverrideStepUpProof {
                 val opts = client.requestPasskeyAuthOptions(
                     endpointRaw = endpointRaw,
                     deviceId = deviceId,
                     actionBinding = TierOverrideActionBinding(changeId, category, target)
                 )
-                return TierOverridePasskeyAssertion(
-                    challenge = opts.challenge,
-                    credentialId = opts.allowCredentials.first(),
-                    clientDataJsonB64 = "Y2xpZW50RGF0YQ",
-                    authenticatorDataB64 = "YXV0aERhdGE",
-                    signatureB64 = "c2lnbmF0dXJl"
+                return TierOverrideStepUpProof.Passkey(
+                    TierOverridePasskeyAssertion(
+                        challenge = opts.challenge,
+                        credentialId = opts.allowCredentials.first(),
+                        clientDataJsonB64 = "Y2xpZW50RGF0YQ",
+                        authenticatorDataB64 = "YXV0aERhdGE",
+                        signatureB64 = "c2lnbmF0dXJl"
+                    )
                 )
             }
         }

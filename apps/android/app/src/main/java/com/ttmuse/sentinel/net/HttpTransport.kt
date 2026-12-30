@@ -55,6 +55,13 @@ class GateHttpException(val statusCode: Int, val errorCode: String?, message: St
      */
     val isEventNotFoundError: Boolean
         get() = statusCode == 404 && errorCode == "event_not_found"
+
+    /**
+     * Returns true when the server rejected a tier-override step-up challenge because no
+     * dedicated biometric-bound step-up key is registered for the device (`#547`).
+     */
+    val isStepUpKeyNotRegisteredError: Boolean
+        get() = statusCode == 403 && errorCode == "step_up_key_not_registered"
 }
 
 /**

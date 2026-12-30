@@ -7,7 +7,10 @@ import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.SignedAutopilotToggleRequest
 import com.ttmuse.sentinel.model.SignedDecisionRequest
 import com.ttmuse.sentinel.model.PasskeyAuthOptionsResponse
+import com.ttmuse.sentinel.model.RegisterStepUpKeyRequest
+import com.ttmuse.sentinel.model.RegisterStepUpKeyResponse
 import com.ttmuse.sentinel.model.TierOverrideActionBinding
+import com.ttmuse.sentinel.model.TierOverrideStepUpChallengeResponse
 import com.ttmuse.sentinel.model.TierOverridesResponse
 import com.ttmuse.sentinel.model.UpdateAutopilotPreferencesRequest
 import com.ttmuse.sentinel.model.UpdateTierOverrideRequest
@@ -237,5 +240,55 @@ class GateClient(
             throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
         }
         return PasskeyAuthOptionsResponse.fromJson(JSONObject(resp.body))
+    }
+
+    /**
+     * Registers or rotates a dedicated biometric-bound step-up P-256 public key for tier
+     * downgrades (`POST /api/v1/tier-overrides/step-up/key`, `#547`).
+     */
+    fun registerStepUpKey(
+        endpointRaw: String,
+        request: RegisterStepUpKeyRequest,
+        bearerToken: String? = null
+    ): RegisterStepUpKeyResponse {
+        val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
+        val url = UrlNormalizer.buildUrl(baseUrl, "/api/v1/tier-overrides/step-up/key")
+        val headers = if (!bearerToken.isNullOrBlank()) {
+            mapOf("Authorization" to "Bearer $bearerToken")
+        } else {
+            emptyMap()
+        }
+        val resp = transport.postJson(url, request.toJson().toString(), headers)
+        if (resp.code != 200) {
+            throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
+        }
+        return RegisterStepUpKeyResponse.fromJson(JSONObject(resp.body))
+    }
+
+    /**
+     * Requests a single-use, action-bound step-up challenge for a tier downgrade
+     * (`POST /api/v1/tier-overrides/step-up/challenge`, `#547`).
+     */
+    fun requestTierOverrideStepUpChallenge(
+        endpointRaw: String,
+        deviceId: String,
+        actionBinding: TierOverrideActionBinding,
+        bearerToken: String? = null
+    ): TierOverrideStepUpChallengeResponse {
+        val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
+        val url = UrlNormalizer.buildUrl(baseUrl, "/api/v1/tier-overrides/step-up/challenge")
+        val headers = if (!bearerToken.isNullOrBlank()) {
+            mapOf("Authorization" to "Bearer $bearerToken")
+        } else {
+            emptyMap()
+        }
+        val body = JSONObject()
+            .put("device_id", deviceId)
+            .put("action_binding", actionBinding.toJson())
+        val resp = transport.postJson(url, body.toString(), headers)
+        if (resp.code != 200) {
+            throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
+        }
+        return TierOverrideStepUpChallengeResponse.fromJson(JSONObject(resp.body))
     }
 }

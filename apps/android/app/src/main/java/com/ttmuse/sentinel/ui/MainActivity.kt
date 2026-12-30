@@ -2233,11 +2233,20 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             prev.copy(updatingCategory = category, errorMessage = null)
         )
         scope.launch {
+            val stepUpKeyStore = com.ttmuse.sentinel.crypto.AndroidStepUpKeyStore(
+                alias = KeyAliasPolicy.stepUpAliasForEndpoint(profile.endpoint)
+            )
             val coordinator = com.ttmuse.sentinel.auth.TierOverrideMutationCoordinator(
                 biometricGate = biometricGate,
-                stepUpProvider = com.ttmuse.sentinel.auth.CredentialManagerTierOverrideStepUpProvider(
+                stepUpProvider = com.ttmuse.sentinel.auth.DeviceKeyTierOverrideStepUpProvider(
                     gateClientProvider = { sessionRouter.activeGateClient() },
-                    executor = com.ttmuse.sentinel.auth.AndroidCredentialManagerPasskeyExecutor(this@MainActivity)
+                    stepUpKeyStore = stepUpKeyStore,
+                    biometricSigner = com.ttmuse.sentinel.crypto.AndroidBiometricCryptoSigner(this@MainActivity),
+                    enrolledKeyIdProvider = { profile.keyId },
+                    rpIdProvider = { profile.rpId },
+                    signWithEnrolledDeviceKey = { preimage ->
+                        keyStoreForProfile(profile).sign(preimage)
+                    }
                 )
             )
             val result = runCatching {

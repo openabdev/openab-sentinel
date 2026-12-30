@@ -901,6 +901,81 @@ data class TierOverridePasskeyAssertion(
         .put("signature_b64", signatureB64)
 }
 
+data class RegisterStepUpKeyRequest(
+    val rpId: String,
+    val deviceId: String,
+    val keyId: String,
+    val stepUpKeyId: String,
+    val stepUpPublicKeyX963B64: String,
+    val signedAt: String,
+    val deviceSignatureDerB64: String,
+    val stepUpPopSignatureDerB64: String
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("rp_id", rpId)
+        .put("device_id", deviceId)
+        .put("key_id", keyId)
+        .put("step_up_key_id", stepUpKeyId)
+        .put("step_up_public_key_x963_b64", stepUpPublicKeyX963B64)
+        .put("signed_at", signedAt)
+        .put("device_signature_der_b64", deviceSignatureDerB64)
+        .put("step_up_pop_signature_der_b64", stepUpPopSignatureDerB64)
+}
+
+data class RegisterStepUpKeyResponse(
+    val rpId: String,
+    val deviceId: String,
+    val stepUpKeyId: String,
+    val registeredAt: String,
+    val rotated: Boolean
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): RegisterStepUpKeyResponse = RegisterStepUpKeyResponse(
+            rpId = obj.getString("rp_id"),
+            deviceId = obj.getString("device_id"),
+            stepUpKeyId = obj.getString("step_up_key_id"),
+            registeredAt = obj.getString("registered_at"),
+            rotated = obj.optBoolean("rotated", false)
+        )
+    }
+}
+
+data class TierOverrideStepUpChallengeResponse(
+    val rpId: String,
+    val deviceId: String,
+    val stepUpKeyId: String,
+    val challenge: String,
+    val actionBinding: TierOverrideActionBinding,
+    val expiresAt: String
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): TierOverrideStepUpChallengeResponse {
+            val bindingObj = obj.getJSONObject("action_binding")
+            return TierOverrideStepUpChallengeResponse(
+                rpId = obj.getString("rp_id"),
+                deviceId = obj.getString("device_id"),
+                stepUpKeyId = obj.getString("step_up_key_id"),
+                challenge = obj.getString("challenge"),
+                actionBinding = TierOverrideActionBinding(
+                    changeId = bindingObj.getString("change_id"),
+                    category = bindingObj.getString("category"),
+                    target = bindingObj.getString("target")
+                ),
+                expiresAt = obj.getString("expires_at")
+            )
+        }
+    }
+}
+
+data class TierOverrideDeviceKeyStepUp(
+    val challenge: String,
+    val signatureDerB64: String
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("challenge", challenge)
+        .put("signature_der_b64", signatureDerB64)
+}
+
 data class UpdateTierOverrideRequest(
     val rpId: String,
     val deviceId: String,
@@ -911,8 +986,15 @@ data class UpdateTierOverrideRequest(
     val resetToDefault: Boolean = false,
     val signedAt: String,
     val signatureDerB64: String,
-    val passkeyAssertion: TierOverridePasskeyAssertion? = null
+    val passkeyAssertion: TierOverridePasskeyAssertion? = null,
+    val deviceKeyStepUp: TierOverrideDeviceKeyStepUp? = null
 ) {
+    init {
+        require(passkeyAssertion == null || deviceKeyStepUp == null) {
+            "passkey_assertion and device_key_step_up are mutually exclusive"
+        }
+    }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("rp_id", rpId)
         put("device_id", deviceId)
@@ -927,6 +1009,9 @@ data class UpdateTierOverrideRequest(
         put("signature_der_b64", signatureDerB64)
         if (passkeyAssertion != null) {
             put("passkey_assertion", passkeyAssertion.toJson())
+        }
+        if (deviceKeyStepUp != null) {
+            put("device_key_step_up", deviceKeyStepUp.toJson())
         }
     }
 }
