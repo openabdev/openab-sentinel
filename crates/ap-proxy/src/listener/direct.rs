@@ -788,6 +788,7 @@ const fn gate_route_policy(route: GateRoute) -> GateRoutePolicy {
         | GateRoute::SetAutopilotMode
         | GateRoute::UpdateAutopilotPreferences
         | GateRoute::GetTierOverrides
+        | GateRoute::TierOverrideStepUpKeyChallenge
         | GateRoute::RegisterTierOverrideStepUpKey
         | GateRoute::TierOverrideStepUpChallenge
         | GateRoute::UpdateTierOverride => GateRoutePolicy::Allow,
@@ -2058,6 +2059,7 @@ decision = "hold"
             (Method::GET, "/api/v1/autopilot"),
             (Method::POST, "/api/v1/autopilot"),
             (Method::GET, "/api/v1/tier-overrides"),
+            (Method::POST, "/api/v1/tier-overrides/step-up/key/challenge"),
             (Method::POST, "/api/v1/tier-overrides/step-up/key"),
             (Method::POST, "/api/v1/tier-overrides/step-up/challenge"),
             (Method::PUT, "/api/v1/tier-overrides"),

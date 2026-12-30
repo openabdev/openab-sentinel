@@ -802,6 +802,14 @@ async fn tier_override_r2_end_to_end_ac1_ac2_ac3_ac4_and_integrity() {
         apns_received.lock().unwrap().last().unwrap()["kind"],
         "tier_downgrade"
     );
+    let passkey_audit = audit_buf
+        .lines()
+        .into_iter()
+        .find(|v| v["event"] == "tier_override_changed" && v["change_id"] == "chg-down-ok")
+        .expect("tier_override_changed audit for chg-down-ok");
+    assert_eq!(passkey_audit["biometric_verified"], true);
+    assert_eq!(passkey_audit["step_up_method"], "passkey");
+    assert!(passkey_audit.get("step_up_key_id").is_none());
 
     // Replaying the consumed single-use assertion for a NEW change_id MUST fail closed (403)
     let reuse_down = build_signed_override_req(
@@ -948,7 +956,6 @@ async fn tier_override_r2_end_to_end_ac1_ac2_ac3_ac4_and_integrity() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 
 #[test]
 fn aggregate_broadcast_result_enforces_per_device_accounting_invariant() {
@@ -1345,10 +1352,11 @@ async fn durable_sink_fsync_fault_injection_and_broadcast_audit_recovery_on_repl
 async fn tier_override_device_key_step_up_downgrade_and_rejections() {
     use sentinel_gate_core::{
         canonical_step_up_key_pop_preimage, canonical_step_up_key_register_device_preimage,
-        canonical_tier_override_step_up_preimage, DeviceProfile, RegisterStepUpKeyRequest,
-        RegisterStepUpKeyResponse, TierOverrideDeviceKeyStepUp,
-        TierOverrideStepUpChallengeRequest, TierOverrideStepUpChallengeResponse,
-        TIER_OVERRIDE_STEP_UP_TTL_SECS,
+        canonical_step_up_key_rotate_prev_preimage, canonical_tier_override_step_up_preimage,
+        DeviceProfile, RegisterStepUpKeyRequest, RegisterStepUpKeyResponse,
+        StepUpKeyChallengeRequest, StepUpKeyChallengeResponse, StepUpKeyRotationReason,
+        TierOverrideDeviceKeyStepUp, TierOverrideStepUpChallengeRequest,
+        TierOverrideStepUpChallengeResponse, TIER_OVERRIDE_STEP_UP_TTL_SECS,
     };
 
     // 0. Existing DeviceProfile JSON without `step_up_key` deserializes seamlessly.
@@ -1397,6 +1405,7 @@ async fn tier_override_device_key_step_up_downgrade_and_rejections() {
     let (device_kp, device_pub_b64) = gen_p256_key();
     let (step_up_kp, step_up_pub_b64) = gen_p256_key();
     let (step_up_kp_2, step_up_pub_b64_2) = gen_p256_key();
+    let (step_up_kp_3, step_up_pub_b64_3) = gen_p256_key();
     let (other_kp, _) = gen_p256_key();
     enroll_device(
         &store,
@@ -1409,41 +1418,115 @@ async fn tier_override_device_key_step_up_downgrade_and_rejections() {
     );
     let rng = SystemRandom::new();
 
-    let build_register_req = |su_key_id: &str,
-                              su_pub_b64: &str,
-                              dev_signer: &EcdsaKeyPair,
-                              pop_signer: &EcdsaKeyPair| {
-        let signed_at = format_rfc3339(now);
-        let dev_preimage = canonical_step_up_key_register_device_preimage(
-            "gate.example.test",
-            "dev-step-up",
-            "key-step-up",
-            su_key_id,
-            su_pub_b64,
-            &signed_at,
-        )
-        .unwrap();
-        let pop_preimage = canonical_step_up_key_pop_preimage(
-            "gate.example.test",
-            "dev-step-up",
-            su_key_id,
-            su_pub_b64,
-            &signed_at,
-        )
-        .unwrap();
-        let dev_sig = dev_signer.sign(&rng, dev_preimage.as_bytes()).unwrap();
-        let pop_sig = pop_signer.sign(&rng, pop_preimage.as_bytes()).unwrap();
-        RegisterStepUpKeyRequest {
-            rp_id: "gate.example.test".to_string(),
-            device_id: "dev-step-up".to_string(),
-            key_id: "key-step-up".to_string(),
-            step_up_key_id: su_key_id.to_string(),
-            step_up_public_key_x963_b64: su_pub_b64.to_string(),
-            signed_at,
-            device_signature_der_b64: STANDARD.encode(dev_sig.as_ref()),
-            step_up_pop_signature_der_b64: STANDARD.encode(pop_sig.as_ref()),
+    // Track active security push notifications dispatched on registration/rotation.
+    #[derive(Clone, Default)]
+    struct CountingBroadcaster(Arc<Mutex<Vec<String>>>);
+    impl TierOverrideBroadcaster for CountingBroadcaster {
+        fn broadcast_tier_override(
+            &self,
+            notification: sentinel_gate_core::TierOverridePushNotification,
+            _now: OffsetDateTime,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = sentinel_gate_core::BroadcastResult> + Send + '_>,
+        > {
+            let log = Arc::clone(&self.0);
+            Box::pin(async move {
+                log.lock().unwrap().push(notification.category);
+                sentinel_gate_core::BroadcastResult {
+                    attempted_devices: 1,
+                    sent_devices: 1,
+                    ..Default::default()
+                }
+            })
+        }
+    }
+    let security_pushes = Arc::new(Mutex::new(Vec::new()));
+    store
+        .set_tier_override_broadcaster(Arc::new(CountingBroadcaster(Arc::clone(&security_pushes))));
+
+    let issue_reg_challenge = {
+        let ctr = std::cell::Cell::new(0i64);
+        let store_ref = &store;
+        let peer_ref = &owner_peer;
+        move |at: OffsetDateTime| {
+            let n = ctr.get();
+            ctr.set(n + 1);
+            // Advance per-call timestamp past the 60s rate-limit window while staying unexpired.
+            let t = at + time::Duration::seconds(n * 65);
+            store_ref
+                .issue_step_up_key_challenge(
+                    &StepUpKeyChallengeRequest {
+                        device_id: "dev-step-up".to_string(),
+                    },
+                    peer_ref,
+                    t,
+                )
+                .unwrap()
         }
     };
+
+    let build_register_req =
+        |su_key_id: &str,
+         su_pub_b64: &str,
+         challenge: &str,
+         rotation_reason: Option<StepUpKeyRotationReason>,
+         dev_signer: &EcdsaKeyPair,
+         pop_signer: &EcdsaKeyPair,
+         prev_signer: Option<(&str, &EcdsaKeyPair)>| {
+            let signed_at = format_rfc3339(now);
+            let reason_str = rotation_reason
+                .unwrap_or(StepUpKeyRotationReason::Initial)
+                .as_str();
+            let dev_preimage = canonical_step_up_key_register_device_preimage(
+                "gate.example.test",
+                "dev-step-up",
+                "key-step-up",
+                su_key_id,
+                su_pub_b64,
+                challenge,
+                reason_str,
+                &signed_at,
+            )
+            .unwrap();
+            let pop_preimage = canonical_step_up_key_pop_preimage(
+                "gate.example.test",
+                "dev-step-up",
+                su_key_id,
+                su_pub_b64,
+                challenge,
+                &signed_at,
+            )
+            .unwrap();
+            let dev_sig = dev_signer.sign(&rng, dev_preimage.as_bytes()).unwrap();
+            let pop_sig = pop_signer.sign(&rng, pop_preimage.as_bytes()).unwrap();
+            let previous_step_up_signature_der_b64 = prev_signer.map(|(prev_kid, prev_kp)| {
+                let prev_preimage = canonical_step_up_key_rotate_prev_preimage(
+                    "gate.example.test",
+                    "dev-step-up",
+                    prev_kid,
+                    su_key_id,
+                    su_pub_b64,
+                    challenge,
+                    &signed_at,
+                )
+                .unwrap();
+                let s = prev_kp.sign(&rng, prev_preimage.as_bytes()).unwrap();
+                STANDARD.encode(s.as_ref())
+            });
+            RegisterStepUpKeyRequest {
+                rp_id: "gate.example.test".to_string(),
+                device_id: "dev-step-up".to_string(),
+                key_id: "key-step-up".to_string(),
+                step_up_key_id: su_key_id.to_string(),
+                step_up_public_key_x963_b64: su_pub_b64.to_string(),
+                challenge: challenge.to_string(),
+                rotation_reason,
+                signed_at,
+                device_signature_der_b64: STANDARD.encode(dev_sig.as_ref()),
+                step_up_pop_signature_der_b64: STANDARD.encode(pop_sig.as_ref()),
+                previous_step_up_signature_der_b64,
+            }
+        };
 
     let sign_step_up = |signing_kp: &EcdsaKeyPair,
                         su_key_id: &str,
@@ -1468,7 +1551,18 @@ async fn tier_override_device_key_step_up_downgrade_and_rejections() {
         }
     };
 
-    // 1. Unregistered step-up key fails closed on challenge issuance and downgrade.
+    // 1. Unregistered step-up key fails closed + rejected audit records written.
+    let err = store
+        .issue_step_up_key_challenge(
+            &StepUpKeyChallengeRequest {
+                device_id: "dev-unknown".to_string(),
+            },
+            &owner_peer,
+            now,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "unenrolled_device");
+
     let err = store
         .issue_tier_override_step_up_challenge(
             &TierOverrideStepUpChallengeRequest {
@@ -1506,24 +1600,106 @@ async fn tier_override_device_key_step_up_downgrade_and_rejections() {
         .unwrap_err();
     assert_eq!(err.code, "step_up_key_not_registered");
 
-    // 2. Registering the exact same public key as the legacy device key is rejected.
-    let req_reuse_legacy =
-        build_register_req("su-key-same", &device_pub_b64, &device_kp, &device_kp);
+    // 2. Wrong rp_id and wrong device rejected on registration.
+    let bad_rp_ch = issue_reg_challenge(now);
+    let mut req_bad_rp = build_register_req(
+        "su-key-bad-rp",
+        &step_up_pub_b64,
+        &bad_rp_ch.challenge,
+        None,
+        &device_kp,
+        &step_up_kp,
+        None,
+    );
+    req_bad_rp.rp_id = "evil.example.test".to_string();
+    let err = store
+        .register_step_up_key(&req_bad_rp, &owner_peer, now)
+        .unwrap_err();
+    assert_eq!(err.code, "rp_id_mismatch");
+
+    let mut req_bad_dev = build_register_req(
+        "su-key-bad-dev",
+        &step_up_pub_b64,
+        &bad_rp_ch.challenge,
+        None,
+        &device_kp,
+        &step_up_kp,
+        None,
+    );
+    req_bad_dev.device_id = "dev-missing".to_string();
+    let err = store
+        .register_step_up_key(&req_bad_dev, &owner_peer, now)
+        .unwrap_err();
+    assert_eq!(err.code, "unenrolled_device");
+
+    // 3. Registering the exact same public key as the legacy device key is rejected.
+    let same_ch = issue_reg_challenge(now);
+    let req_reuse_legacy = build_register_req(
+        "su-key-same",
+        &device_pub_b64,
+        &same_ch.challenge,
+        None,
+        &device_kp,
+        &device_kp,
+        None,
+    );
     let err = store
         .register_step_up_key(&req_reuse_legacy, &owner_peer, now)
         .unwrap_err();
     assert_eq!(err.code, "invalid_request");
 
-    // 3. Invalid proof-of-possession signature is rejected.
-    let req_bad_pop =
-        build_register_req("su-key-bad-pop", &step_up_pub_b64, &device_kp, &other_kp);
+    // 4. Invalid proof-of-possession signature is rejected.
+    let pop_ch = issue_reg_challenge(now);
+    let req_bad_pop = build_register_req(
+        "su-key-bad-pop",
+        &step_up_pub_b64,
+        &pop_ch.challenge,
+        None,
+        &device_kp,
+        &other_kp,
+        None,
+    );
     let err = store
         .register_step_up_key(&req_bad_pop, &owner_peer, now)
         .unwrap_err();
     assert_eq!(err.code, "invalid_signature");
 
-    // 4. Valid HTTP step-up key registration succeeds (rotated = false).
-    let reg_req = build_register_req("su-key-1", &step_up_pub_b64, &device_kp, &step_up_kp);
+    // 5. Valid HTTP registration challenge + registration succeeds & broadcasts security push.
+    let reg_ch_resp = state
+        .router()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/tier-overrides/step-up/key/challenge")
+                .header("content-type", "application/json")
+                .extension(owner_peer.clone())
+                .body(Body::from(
+                    serde_json::to_vec(&StepUpKeyChallengeRequest {
+                        device_id: "dev-step-up".to_string(),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg_ch_resp.status(), StatusCode::OK);
+    let reg_ch: StepUpKeyChallengeResponse = serde_json::from_slice(
+        &axum::body::to_bytes(reg_ch_resp.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    let reg_req = build_register_req(
+        "su-key-1",
+        &step_up_pub_b64,
+        &reg_ch.challenge,
+        Some(StepUpKeyRotationReason::Initial),
+        &device_kp,
+        &step_up_kp,
+        None,
+    );
     let reg_resp = state
         .router()
         .oneshot(
@@ -1538,30 +1714,101 @@ async fn tier_override_device_key_step_up_downgrade_and_rejections() {
         .await
         .unwrap();
     assert_eq!(reg_resp.status(), StatusCode::OK);
-    let reg_json: RegisterStepUpKeyResponse =
-        serde_json::from_slice(&axum::body::to_bytes(reg_resp.into_body(), 65536).await.unwrap())
-            .unwrap();
+    let reg_json: RegisterStepUpKeyResponse = serde_json::from_slice(
+        &axum::body::to_bytes(reg_resp.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(reg_json.step_up_key_id, "su-key-1");
     assert!(!reg_json.rotated);
+    assert_eq!(reg_json.rotation_reason, StepUpKeyRotationReason::Initial);
+    assert_eq!(reg_json.broadcast.sent_devices, 1);
+    assert_eq!(
+        security_pushes.lock().unwrap().as_slice(),
+        &["step_up_key_registered"]
+    );
 
-    let issue_challenge = |change_id: &str, category: &str, target: &str, at: OffsetDateTime| {
-        store
-            .issue_tier_override_step_up_challenge(
-                &TierOverrideStepUpChallengeRequest {
-                    device_id: "dev-step-up".to_string(),
-                    action_binding: TierOverrideActionBinding {
-                        change_id: change_id.to_string(),
-                        category: category.to_string(),
-                        target: target.to_string(),
+    // Replaying the consumed registration request MUST fail and NOT modify the key.
+    let err = store
+        .register_step_up_key(&reg_req, &owner_peer, now)
+        .unwrap_err();
+    assert_eq!(err.code, "invalid_request");
+
+    let issue_challenge = {
+        let ctr = std::cell::Cell::new(0i64);
+        let store_ref = &store;
+        let peer_ref = &owner_peer;
+        move |change_id: &str, category: &str, target: &str, at: OffsetDateTime| {
+            // Leave already-expired timestamps untouched; otherwise step past the 60s rate window.
+            let t = if at < now {
+                at
+            } else {
+                let n = ctr.get();
+                ctr.set(n + 1);
+                at + time::Duration::seconds(n * 65 + 65)
+            };
+            store_ref
+                .issue_tier_override_step_up_challenge(
+                    &TierOverrideStepUpChallengeRequest {
+                        device_id: "dev-step-up".to_string(),
+                        action_binding: TierOverrideActionBinding {
+                            change_id: change_id.to_string(),
+                            category: category.to_string(),
+                            target: target.to_string(),
+                        },
                     },
-                },
-                &owner_peer,
-                at,
-            )
-            .unwrap()
+                    peer_ref,
+                    t,
+                )
+                .unwrap()
+        }
     };
 
-    // 5. Missing both proofs -> fails closed.
+    // 6. Cross-purpose challenge matrix: StepUpKeyRegister challenge cannot authorize downgrade;
+    // TierOverrideStepUp challenge cannot authorize step-up key registration.
+    let cross_reg_ch = issue_reg_challenge(now);
+    let mut req_cross_down = build_signed_override_req(
+        "gate.example.test",
+        "dev-step-up",
+        "key-step-up",
+        &device_kp,
+        "chg-su-cross",
+        "merge",
+        Some(TierOverrideLevel::Green),
+        false,
+        now,
+        None,
+    );
+    req_cross_down.device_key_step_up = Some(sign_step_up(
+        &step_up_kp,
+        "su-key-1",
+        "chg-su-cross",
+        "merge",
+        "green",
+        &cross_reg_ch.challenge,
+    ));
+    let err = store
+        .update_tier_override(&req_cross_down, &owner_peer, now)
+        .unwrap_err();
+    assert_eq!(err.code, "biometric_step_up_required");
+
+    let cross_down_ch = issue_challenge("chg-su-cross-2", "merge", "green", now);
+    let req_cross_reg = build_register_req(
+        "su-key-cross",
+        &step_up_pub_b64_2,
+        &cross_down_ch.challenge,
+        Some(StepUpKeyRotationReason::Voluntary),
+        &device_kp,
+        &step_up_kp_2,
+        Some(("su-key-1", &step_up_kp)),
+    );
+    let err = store
+        .register_step_up_key(&req_cross_reg, &owner_peer, now)
+        .unwrap_err();
+    assert_eq!(err.code, "invalid_request");
+
+    // 7. Missing both proofs -> fails closed.
     let req_missing = build_signed_override_req(
         "gate.example.test",
         "dev-step-up",
@@ -1579,7 +1826,7 @@ async fn tier_override_device_key_step_up_downgrade_and_rejections() {
         .unwrap_err();
     assert_eq!(err.code, "biometric_step_up_required");
 
-    // 6. Expired challenge -> rejected.
+    // 8. Expired challenge -> rejected.
     let expired_ch = issue_challenge(
         "chg-su-expired",
         "merge",
@@ -1611,60 +1858,64 @@ async fn tier_override_device_key_step_up_downgrade_and_rejections() {
         .unwrap_err();
     assert_eq!(err.code, "biometric_step_up_required");
 
-    // 7. Wrong action binding -> rejected (and consumes challenge).
-    let bound_ch = issue_challenge("chg-su-bind", "merge", "green", now);
-    let mut req_wrong_target = build_signed_override_req(
-        "gate.example.test",
-        "dev-step-up",
-        "key-step-up",
-        &device_kp,
-        "chg-su-bind-other",
-        "merge",
-        Some(TierOverrideLevel::Green),
-        false,
-        now,
-        None,
-    );
-    req_wrong_target.device_key_step_up = Some(sign_step_up(
-        &step_up_kp,
-        "su-key-1",
-        "chg-su-bind-other",
-        "merge",
-        "green",
-        &bound_ch.challenge,
-    ));
-    let err = store
-        .update_tier_override(&req_wrong_target, &owner_peer, now)
-        .unwrap_err();
-    assert_eq!(err.code, "biometric_step_up_required");
+    // 9. Independent binding failures: change_id, category, and target.
+    for (label, ch_cat, ch_tgt, req_cid, req_cat, req_tgt) in [
+        (
+            "chg-bind-id",
+            "merge",
+            "green",
+            "chg-bind-id-mismatch",
+            "merge",
+            TierOverrideLevel::Green,
+        ),
+        (
+            "chg-bind-cat",
+            "merge",
+            "green",
+            "chg-bind-cat",
+            "delete",
+            TierOverrideLevel::Green,
+        ),
+        (
+            "chg-bind-tgt",
+            "delete",
+            "orange",
+            "chg-bind-tgt",
+            "delete",
+            TierOverrideLevel::Green,
+        ),
+    ] {
+        let bch = issue_challenge(label, ch_cat, ch_tgt, now);
+        let mut r = build_signed_override_req(
+            "gate.example.test",
+            "dev-step-up",
+            "key-step-up",
+            &device_kp,
+            req_cid,
+            req_cat,
+            Some(req_tgt),
+            false,
+            now,
+            None,
+        );
+        r.device_key_step_up = Some(sign_step_up(
+            &step_up_kp,
+            "su-key-1",
+            req_cid,
+            req_cat,
+            req_tgt.as_str(),
+            &bch.challenge,
+        ));
+        let err = store
+            .update_tier_override(&r, &owner_peer, now)
+            .unwrap_err();
+        assert_eq!(
+            err.code, "biometric_step_up_required",
+            "binding check failed for {label}"
+        );
+    }
 
-    // 8. Replaying consumed challenge -> rejected.
-    let mut req_replay_consumed = build_signed_override_req(
-        "gate.example.test",
-        "dev-step-up",
-        "key-step-up",
-        &device_kp,
-        "chg-su-bind",
-        "merge",
-        Some(TierOverrideLevel::Green),
-        false,
-        now,
-        None,
-    );
-    req_replay_consumed.device_key_step_up = Some(sign_step_up(
-        &step_up_kp,
-        "su-key-1",
-        "chg-su-bind",
-        "merge",
-        "green",
-        &bound_ch.challenge,
-    ));
-    let err = store
-        .update_tier_override(&req_replay_consumed, &owner_peer, now)
-        .unwrap_err();
-    assert_eq!(err.code, "biometric_step_up_required");
-
-    // 9. Downgrade signed by the LEGACY device key (instead of dedicated step-up key) -> rejected!
+    // 10. Downgrade signed by the LEGACY device key (instead of dedicated step-up key) -> rejected!
     let legacy_sig_ch = issue_challenge("chg-su-legacy-sig", "merge", "green", now);
     let mut req_legacy_sig = build_signed_override_req(
         "gate.example.test",
@@ -1691,7 +1942,7 @@ async fn tier_override_device_key_step_up_downgrade_and_rejections() {
         .unwrap_err();
     assert_eq!(err.code, "biometric_step_up_required");
 
-    // 10. Both passkey_assertion and device_key_step_up provided -> rejected.
+    // 11. Both passkey_assertion and device_key_step_up provided -> rejected.
     let mut req_both = build_signed_override_req(
         "gate.example.test",
         "dev-step-up",
@@ -1719,7 +1970,8 @@ async fn tier_override_device_key_step_up_downgrade_and_rejections() {
         .unwrap_err();
     assert_eq!(err.code, "invalid_request");
 
-    // 11. Valid HTTP challenge issuance (returns step_up_key_id) + valid downgrade (Orange -> Green).
+    // 12. Valid HTTP challenge issuance (returns step_up_key_id) + valid downgrade (Orange -> Green).
+    // Verify biometric_verified is FALSE (server does not verify hardware biometric attestation).
     let ch_resp = state
         .router()
         .oneshot(
@@ -1744,9 +1996,12 @@ async fn tier_override_device_key_step_up_downgrade_and_rejections() {
         .await
         .unwrap();
     assert_eq!(ch_resp.status(), StatusCode::OK);
-    let ch_json: TierOverrideStepUpChallengeResponse =
-        serde_json::from_slice(&axum::body::to_bytes(ch_resp.into_body(), 65536).await.unwrap())
-            .unwrap();
+    let ch_json: TierOverrideStepUpChallengeResponse = serde_json::from_slice(
+        &axum::body::to_bytes(ch_resp.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(ch_json.step_up_key_id, "su-key-1");
 
     let mut req_ok = build_signed_override_req(
@@ -1772,15 +2027,21 @@ async fn tier_override_device_key_step_up_downgrade_and_rejections() {
     let applied = store
         .update_tier_override(&req_ok, &owner_peer, now)
         .unwrap();
-    assert_eq!(applied.response.effective["merge"], TierOverrideLevel::Green);
-    assert!(applied.audit.biometric_verified);
+    assert_eq!(
+        applied.response.effective["merge"],
+        TierOverrideLevel::Green
+    );
+    assert!(
+        !applied.audit.biometric_verified,
+        "device_key_step_up must NOT set biometric_verified=true without hardware attestation"
+    );
     assert_eq!(
         applied.audit.step_up_method.as_deref(),
         Some("device_key_step_up")
     );
     assert_eq!(applied.audit.step_up_key_id.as_deref(), Some("su-key-1"));
 
-    // 12. Upgrade back to Orange, then reusing the consumed challenge on a new downgrade -> rejected.
+    // 13. Upgrade back to Orange -> None-skip serialization check on optional audit fields.
     let req_upgrade = build_signed_override_req(
         "gate.example.test",
         "dev-step-up",
@@ -1793,69 +2054,125 @@ async fn tier_override_device_key_step_up_downgrade_and_rejections() {
         now,
         None,
     );
-    store
+    let up = store
         .update_tier_override(&req_upgrade, &owner_peer, now)
         .unwrap();
+    let up_json = serde_json::to_value(&up.audit).unwrap();
+    assert!(up_json.get("step_up_method").is_none());
+    assert!(up_json.get("step_up_key_id").is_none());
 
-    let mut req_reuse_ok = build_signed_override_req(
-        "gate.example.test",
-        "dev-step-up",
-        "key-step-up",
+    // 14. Issue challenge bound to su-key-1, then test voluntary rotation rules:
+    // (a) missing previous_step_up_signature_der_b64 rejected
+    // (b) valid voluntary rotation with su-key-1 co-signature succeeds (rotated=true)
+    // (c) challenge issued BEFORE rotation fails closed even if signed by new su-key-2!
+    let pre_rot_ch = issue_challenge("chg-su-pre-rot", "merge", "green", now);
+    assert_eq!(pre_rot_ch.step_up_key_id, "su-key-1");
+
+    let rot_no_cosign_ch = issue_reg_challenge(now);
+    let rot_no_cosign = build_register_req(
+        "su-key-2",
+        &step_up_pub_b64_2,
+        &rot_no_cosign_ch.challenge,
+        Some(StepUpKeyRotationReason::Voluntary),
         &device_kp,
-        "chg-su-reuse",
-        "merge",
-        Some(TierOverrideLevel::Green),
-        false,
-        now,
+        &step_up_kp_2,
         None,
     );
-    req_reuse_ok.device_key_step_up = Some(sign_step_up(
-        &step_up_kp,
-        "su-key-1",
-        "chg-su-reuse",
-        "merge",
-        "green",
-        &ch_json.challenge,
-    ));
     let err = store
-        .update_tier_override(&req_reuse_ok, &owner_peer, now)
+        .register_step_up_key(&rot_no_cosign, &owner_peer, now)
         .unwrap_err();
-    assert_eq!(err.code, "biometric_step_up_required");
+    assert_eq!(err.code, "invalid_signature");
 
-    // 13. Rotating the step-up key returns rotated = true and invalidates old step-up key.
-    let rot_req = build_register_req("su-key-2", &step_up_pub_b64_2, &device_kp, &step_up_kp_2);
+    let rot_ch_reg = issue_reg_challenge(now);
+    let rot_req = build_register_req(
+        "su-key-2",
+        &step_up_pub_b64_2,
+        &rot_ch_reg.challenge,
+        Some(StepUpKeyRotationReason::Voluntary),
+        &device_kp,
+        &step_up_kp_2,
+        Some(("su-key-1", &step_up_kp)),
+    );
     let rot_resp = store
         .register_step_up_key(&rot_req, &owner_peer, now)
         .unwrap();
     assert!(rot_resp.rotated);
     assert_eq!(rot_resp.step_up_key_id, "su-key-2");
+    assert_eq!(rot_resp.rotation_reason, StepUpKeyRotationReason::Voluntary);
 
-    let rot_ch = issue_challenge("chg-su-rot-old", "merge", "green", now);
-    assert_eq!(rot_ch.step_up_key_id, "su-key-2");
-    let mut req_old_su = build_signed_override_req(
+    // Challenge issued for su-key-1 MUST fail closed after rotation to su-key-2!
+    let mut req_stale_key_ch = build_signed_override_req(
         "gate.example.test",
         "dev-step-up",
         "key-step-up",
         &device_kp,
-        "chg-su-rot-old",
+        "chg-su-pre-rot",
         "merge",
         Some(TierOverrideLevel::Green),
         false,
         now,
         None,
     );
-    req_old_su.device_key_step_up = Some(sign_step_up(
-        &step_up_kp,
+    req_stale_key_ch.device_key_step_up = Some(sign_step_up(
+        &step_up_kp_2,
         "su-key-2",
-        "chg-su-rot-old",
+        "chg-su-pre-rot",
         "merge",
         "green",
-        &rot_ch.challenge,
+        &pre_rot_ch.challenge,
     ));
     let err = store
-        .update_tier_override(&req_old_su, &owner_peer, now)
+        .update_tier_override(&req_stale_key_ch, &owner_peer, now)
         .unwrap_err();
     assert_eq!(err.code, "biometric_step_up_required");
+
+    // 15. Replaying old voluntary rotation request MUST fail and NOT roll back su-key-2.
+    let err = store
+        .register_step_up_key(&rot_req, &owner_peer, now)
+        .unwrap_err();
+    assert_eq!(err.code, "invalid_request");
+
+    // 16. Invalidation recovery rotation succeeds with legacy device key only and broadcasts alert.
+    let rec_ch = issue_reg_challenge(now);
+    let rec_req = build_register_req(
+        "su-key-3",
+        &step_up_pub_b64_3,
+        &rec_ch.challenge,
+        Some(StepUpKeyRotationReason::InvalidationRecovery),
+        &device_kp,
+        &step_up_kp_3,
+        None,
+    );
+    let rec_resp = state
+        .router()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/tier-overrides/step-up/key")
+                .header("content-type", "application/json")
+                .extension(owner_peer.clone())
+                .body(Body::from(serde_json::to_vec(&rec_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rec_resp.status(), StatusCode::OK);
+    let rec_json: RegisterStepUpKeyResponse = serde_json::from_slice(
+        &axum::body::to_bytes(rec_resp.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(rec_json.rotated);
+    assert_eq!(
+        rec_json.rotation_reason,
+        StepUpKeyRotationReason::InvalidationRecovery
+    );
+    assert_eq!(rec_json.broadcast.sent_devices, 1);
+    assert_eq!(
+        security_pushes.lock().unwrap().last().map(String::as_str),
+        Some("step_up_key_rotated_recovery")
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

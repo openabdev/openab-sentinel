@@ -394,8 +394,48 @@ On the APNs tailnet listener (`SENTINEL_APNS_LISTEN`), peer allowlist resolution
   {signed_at}
   ```
   where `{target}` is `"green"`, `"orange"`, `"red"`, or `"default"` when `reset_to_default == true` (`tier` must be omitted).
-- **Direction & step-up (AC1):** Evaluated atomically under the `PolicyStore` write lock. Downgrades (`new_tier < old_tier`) REQUIRE a single-use, action-bound WebAuthn `passkey_assertion` obtained from `POST /api/v1/passkey/auth/options` with `action_binding: { change_id, category, target }`. Reusable session bearers are rejected (`403 biometric_step_up_required`).
+- **Direction & step-up (AC1):** Evaluated atomically under the `PolicyStore` write lock. Downgrades (`new_tier < old_tier`) REQUIRE either:
+  1. A single-use, action-bound WebAuthn `passkey_assertion` obtained from `POST /api/v1/passkey/auth/options` with `action_binding: { change_id, category, target }`, OR
+  2. A single-use, action-bound `device_key_step_up` proof (`{ challenge, signature_der_b64 }`) signed by the device's registered **dedicated** step-up P-256 key (`#547`, see §§10.3–10.5 below). Never falls back to the legacy enrolled device key.
+  The two fields are mutually exclusive (`400 invalid_request` if both are supplied). Reusable session bearers are rejected (`403 biometric_step_up_required`).
 - **Broadcast (AC2):** Every applied change (upgrade or downgrade) broadcasts a zero-secret APNs + FCM notification to all active registered owner devices. If persisting the post-push `tier_override_broadcast` audit receipt fails after the mutation and push already completed, the server returns `200 OK` with `broadcast.audit_failed = true` and retains the pending receipt in the replay cache so idempotent replay retries durable persistence without losing the receipt.
 - **Audit (AC3):** `tier_override_changed` is written durably through `DurableSink` (`FsBackend` with `sync_data` fsync when `audit.mode = "fail_closed"`) BEFORE committing the sidecar file or live snapshot; failed audit writes abort (`503 service_unavailable`) leaving live policy and sidecar unchanged. Replays emit `tier_override_replayed`; rejections emit `tier_override_rejected` (audit failures propagate fail-closed).
+  - `step_up_method` (optional, omitted when `None`): `"passkey"` or `"device_key_step_up"`.
+  - `step_up_key_id` (optional, omitted when `None`): populated when `step_up_method == "device_key_step_up"`.
+  - `biometric_verified`: `true` **only** when WebAuthn UV flag was cryptographically verified server-side (`passkey`). For `device_key_step_up`, `biometric_verified` is **`false`** because the server verifies possession of the registered step-up key rather than hardware attestation of biometric presence.
 - **Sidecar integrity:** Corrupt `<policy_path>.tier_overrides.json` fails closed (`503 service_unavailable`).
-- **Error codes:** `400 invalid_request`, `400 rp_id_mismatch`, `400 clock_skew`, `401 key_id_mismatch`, `401 invalid_signature`, `401 counter_regression`, `403 untrusted_peer`, `403 owner_authorization_required`, `403 unenrolled_device`, `403 device_identity_mismatch`, `403 device_revoked`, `403 biometric_step_up_required`, `409 replay_conflict`, `503 service_unavailable`.
+- **Error codes:** `400 invalid_request`, `400 rp_id_mismatch`, `400 clock_skew`, `401 key_id_mismatch`, `401 invalid_signature`, `401 counter_regression`, `403 untrusted_peer`, `403 owner_authorization_required`, `403 unenrolled_device`, `403 device_identity_mismatch`, `403 device_revoked`, `403 step_up_key_not_registered`, `403 biometric_step_up_required`, `409 replay_conflict`, `503 service_unavailable`.
+
+### 10.3 `POST /api/v1/tier-overrides/step-up/key/challenge` (`#547`)
+- Issues a single-use, short-TTL (`120s`) challenge for registering or rotating a dedicated step-up key (`PasskeyChallengePurpose::StepUpKeyRegister`).
+- Auth: verified human-user peer (`owner_authorization_required`) + active owned device (`require_owned_active_device`, writes rejected audit on failure) + per-device challenge rate limit.
+- Request: `{ "device_id": "<device_id>" }`.
+- Response: `{ "rp_id", "device_id", "challenge", "expires_at" }`.
+
+### 10.4 `POST /api/v1/tier-overrides/step-up/key` (`#547`)
+- Registers or rotates a dedicated P-256 step-up public key (`DeviceStepUpKey`) stored on the device record (`#[serde(default, skip_serializing_if = "Option::is_none")]`, backwards-compatible with existing `devices.json`).
+- Request (`deny_unknown_fields`): `{ rp_id, device_id, key_id, step_up_key_id, step_up_public_key_x963_b64, challenge, rotation_reason?, signed_at, device_signature_der_b64, step_up_pop_signature_der_b64, previous_step_up_signature_der_b64? }`.
+- Canonical preimages (UTF-8, trailing `\n`):
+  - Device authorization: `sentinel-gate-step-up-key-register-v1\n{rp_id}\n{device_id}\n{key_id}\n{step_up_key_id}\n{step_up_public_key_x963_b64}\n{challenge}\n{rotation_reason}\n{signed_at}\n`
+  - New step-up key PoP: `sentinel-gate-step-up-key-pop-v1\n{rp_id}\n{device_id}\n{step_up_key_id}\n{step_up_public_key_x963_b64}\n{challenge}\n{signed_at}\n`
+  - Previous step-up key co-signature (voluntary rotation only): `sentinel-gate-step-up-key-rotate-prev-v1\n{rp_id}\n{device_id}\n{prev_step_up_key_id}\n{step_up_key_id}\n{step_up_public_key_x963_b64}\n{challenge}\n{signed_at}\n`
+- **Replay protection:** Consumes the server-issued `challenge` atomically even on failure so replaying an old registration request can never roll back the step-up key.
+- **Rotation model:**
+  - `initial`: when no step-up key is registered yet (default if omitted; `previous_step_up_signature_der_b64` must be omitted).
+  - `voluntary`: when rotating an active step-up key; **requires** `previous_step_up_signature_der_b64` verified under the current step-up key.
+  - `invalidation_recovery`: when biometric enrollment changes invalidated the old key; authorized by the enrolled legacy device key + new key PoP, explicitly audited with reason `"invalidation_recovery"`.
+- **Distinctness:** Rejects registering the exact same P-256 public key bytes as the enrolled legacy device key (`400 invalid_request`).
+- **Active security notification:** Every applied registration or rotation broadcasts a best-effort zero-secret security push notification to all active owner devices (`category`: `"step_up_key_registered"`, `"step_up_key_rotated_voluntary"`, or `"step_up_key_rotated_recovery"`) and returns the `broadcast` telemetry in `RegisterStepUpKeyResponse`.
+
+### 10.5 `POST /api/v1/tier-overrides/step-up/challenge` (`#547`)
+- Issues a single-use, short-TTL (`120s`) action-bound challenge (`PasskeyChallengePurpose::TierOverrideStepUp`) bound to `(device_id, tailnet_identity, step_up_key_id, change_id, category, target)`.
+- Fails closed with `403 step_up_key_not_registered` if the device has no registered dedicated step-up key.
+- Request: `{ "device_id", "action_binding": { "change_id", "category", "target" } }`.
+- Response: `{ "rp_id", "device_id", "step_up_key_id", "challenge", "action_binding", "expires_at" }`.
+- Canonical step-up signature preimage:
+  `sentinel-gate-tier-override-step-up-v1\n{rp_id}\n{device_id}\n{step_up_key_id}\n{change_id}\n{category}\n{target}\n{challenge}\n`
+- If the device rotates its step-up key after challenge issuance, the challenge fails closed on consumption because `pending.step_up_key_id` no longer matches the device's current `step_up_key.key_id`.
+
+### 10.6 Residual Risks (`#547` Dedicated Step-Up Key)
+- **Recovery root of trust:** During `invalidation_recovery` rotation (when biometric enrollment invalidates the previous hardware key), authorization relies on the enrolled legacy device key (which is not hardware biometric-gated). An active security push notification is broadcast to all owner devices to ensure visibility.
+- **No hardware attestation:** The server verifies cryptographic possession of the registered P-256 key pair (via PoP and challenge signatures), not Android Key Attestation or iOS App Attest certificates proving StrongBox / Secure Enclave `setUserAuthenticationRequired` / `.biometryCurrentSet` generation flags. Accordingly, audit records set `biometric_verified: false` for `device_key_step_up`.

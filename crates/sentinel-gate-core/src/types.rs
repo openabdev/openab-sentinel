@@ -739,11 +739,48 @@ pub struct TierOverridePasskeyAssertion {
     pub signature_b64: String,
 }
 
+/// Explicit reason for registering or rotating a dedicated biometric-bound step-up key (`#547`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepUpKeyRotationReason {
+    Initial,
+    Voluntary,
+    InvalidationRecovery,
+}
+
+impl StepUpKeyRotationReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Initial => "initial",
+            Self::Voluntary => "voluntary",
+            Self::InvalidationRecovery => "invalidation_recovery",
+        }
+    }
+}
+
+/// Request for `POST /api/v1/tier-overrides/step-up/key/challenge` (`#547`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepUpKeyChallengeRequest {
+    pub device_id: String,
+}
+
+/// Response for `POST /api/v1/tier-overrides/step-up/key/challenge` (`#547`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepUpKeyChallengeResponse {
+    pub rp_id: String,
+    pub device_id: String,
+    pub challenge: String,
+    pub expires_at: String,
+}
+
 /// Request for `POST /api/v1/tier-overrides/step-up/key` (`#547`).
 ///
 /// Registers or rotates a dedicated biometric-bound step-up P-256 public key for an enrolled
-/// device. Authenticated by the existing enrolled device key AND proven via proof-of-possession
-/// signature from the new step-up key.
+/// device. Requires a single-use server-issued `challenge`, authorization signature from the
+/// existing enrolled device key, and proof-of-possession signature from the new step-up key.
+/// Voluntary rotation additionally requires `previous_step_up_signature_der_b64` from the
+/// currently registered step-up key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegisterStepUpKeyRequest {
@@ -752,6 +789,12 @@ pub struct RegisterStepUpKeyRequest {
     pub key_id: String,
     pub step_up_key_id: String,
     pub step_up_public_key_x963_b64: String,
+    /// Single-use challenge from `POST /api/v1/tier-overrides/step-up/key/challenge`.
+    pub challenge: String,
+    /// Explicit registration/rotation mode. Defaults to `initial` when no key is registered;
+    /// MUST be `voluntary` or `invalidation_recovery` when rotating an existing key.
+    #[serde(default)]
+    pub rotation_reason: Option<StepUpKeyRotationReason>,
     /// RFC 3339 UTC timestamp with seconds precision (trailing `Z`).
     pub signed_at: String,
     /// Base64-encoded ECDSA-P256-SHA256 ASN.1 DER signature from the enrolled device key over
@@ -760,6 +803,10 @@ pub struct RegisterStepUpKeyRequest {
     /// Base64-encoded ECDSA-P256-SHA256 ASN.1 DER proof-of-possession signature from the NEW
     /// step-up key over `canonical_step_up_key_pop_preimage`.
     pub step_up_pop_signature_der_b64: String,
+    /// Base64-encoded ECDSA-P256-SHA256 ASN.1 DER co-signature from the PREVIOUS step-up key
+    /// over `canonical_step_up_key_rotate_prev_preimage` (REQUIRED when `rotation_reason == "voluntary"`).
+    #[serde(default)]
+    pub previous_step_up_signature_der_b64: Option<String>,
 }
 
 /// Response for `POST /api/v1/tier-overrides/step-up/key` (`#547`).
@@ -770,6 +817,9 @@ pub struct RegisterStepUpKeyResponse {
     pub step_up_key_id: String,
     pub registered_at: String,
     pub rotated: bool,
+    pub rotation_reason: StepUpKeyRotationReason,
+    #[serde(default)]
+    pub broadcast: BroadcastResult,
 }
 
 /// Request for `POST /api/v1/tier-overrides/step-up/challenge` (`#547`).

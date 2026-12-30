@@ -17,9 +17,10 @@ use crate::apns::{validate_apns_environment, validate_apns_token};
 use crate::crypto::{
     canonical_autopilot_preimage, canonical_decision_preimage, canonical_pairing_preimage,
     canonical_passkey_register_preimage, canonical_step_up_key_pop_preimage,
-    canonical_step_up_key_register_device_preimage, canonical_tier_override_preimage,
-    canonical_tier_override_step_up_preimage, decode_x963_p256_public_key, format_rfc3339,
-    parse_rfc3339, validate_signed_at, verify_decision_signature,
+    canonical_step_up_key_register_device_preimage, canonical_step_up_key_rotate_prev_preimage,
+    canonical_tier_override_preimage, canonical_tier_override_step_up_preimage,
+    decode_x963_p256_public_key, format_rfc3339, parse_rfc3339, validate_signed_at,
+    verify_decision_signature,
 };
 use crate::error::GateError;
 use crate::fcm::validate_fcm_token;
@@ -34,11 +35,11 @@ use crate::types::{
     PasskeyAuthOptionsResponse, PasskeyCredentialRecord, PasskeyRegisterCompleteRequest,
     PasskeyRegisterOptionsResponse, PasskeySessionResponse, PublishEventInput,
     RegisterStepUpKeyRequest, RegisterStepUpKeyResponse, RiskLevel, SignedAutopilotToggleRequest,
-    SignedDecisionRequest, TierOverrideActionBinding, TierOverrideAuditInput,
+    SignedDecisionRequest, StepUpKeyChallengeRequest, StepUpKeyChallengeResponse,
+    StepUpKeyRotationReason, TierOverrideActionBinding, TierOverrideAuditInput,
     TierOverrideDeviceKeyStepUp, TierOverrideDirection, TierOverrideLevel,
-    TierOverridePasskeyAssertion, TierOverridePushNotification,
-    TierOverrideStepUpChallengeRequest, TierOverrideStepUpChallengeResponse,
-    TierOverridesResponse, UpdateAutopilotPreferencesRequest,
+    TierOverridePasskeyAssertion, TierOverridePushNotification, TierOverrideStepUpChallengeRequest,
+    TierOverrideStepUpChallengeResponse, TierOverridesResponse, UpdateAutopilotPreferencesRequest,
     UpdateTierOverrideRequest, WellKnownConfig, CANONICAL_TIER_CATEGORIES,
 };
 use crate::webauthn::{
@@ -864,6 +865,7 @@ struct PendingChallenge {
 enum PasskeyChallengePurpose {
     Register,
     Auth,
+    StepUpKeyRegister,
     TierOverrideStepUp,
 }
 
@@ -873,6 +875,8 @@ struct PendingPasskeyChallenge {
     device_id: String,
     tailnet_identity: String,
     action_binding: Option<TierOverrideActionBinding>,
+    /// Bound step-up key ID for `TierOverrideStepUp` challenges (`#547`).
+    step_up_key_id: Option<String>,
     expires_at: OffsetDateTime,
 }
 
@@ -3313,12 +3317,123 @@ impl GateStore {
         }
     }
 
+    /// Issues a single-use, short-TTL challenge for registering or rotating a dedicated
+    /// biometric-bound step-up key (`POST /api/v1/tier-overrides/step-up/key/challenge`, `#547`).
+    pub fn issue_step_up_key_challenge(
+        &self,
+        req: &StepUpKeyChallengeRequest,
+        peer: &crate::auth::PeerIdentity,
+        now: OffsetDateTime,
+    ) -> Result<StepUpKeyChallengeResponse, GateError> {
+        let norm_id = normalize_sync_identity(&peer.tailnet_identity);
+        if !peer.is_verified_user() {
+            self.record_audit(
+                now,
+                "tier_override_step_up_key_challenge",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("owner_authorization_required"),
+            );
+            return Err(GateError::owner_authorization_required(
+                "verified tailnet user principal is required to request step-up key registration challenge",
+            ));
+        }
+
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        if let Err(err) = Self::require_strict_owner(&guard, &norm_id) {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "tier_override_step_up_key_challenge",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some(err.code),
+            );
+            return Err(err);
+        }
+        if let Err(err) = Self::require_owned_active_device(&guard, &req.device_id, &norm_id) {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "tier_override_step_up_key_challenge",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some(err.code),
+            );
+            return Err(err);
+        }
+        if let Err(err) = Self::check_and_record_challenge_rate(&mut guard, &req.device_id, now) {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "tier_override_step_up_key_challenge",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some(err.code),
+            );
+            return Err(err);
+        }
+
+        let mut buf = [0u8; 32];
+        guard.rng.fill(&mut buf).map_err(|_| {
+            GateError::internal_error("CSPRNG failure issuing step-up key challenge")
+        })?;
+        let challenge = URL_SAFE_NO_PAD.encode(buf);
+        let expires_at = now + Duration::seconds(TIER_OVERRIDE_STEP_UP_TTL_SECS);
+
+        Self::insert_passkey_challenge(
+            &mut guard,
+            challenge.clone(),
+            PendingPasskeyChallenge {
+                purpose: PasskeyChallengePurpose::StepUpKeyRegister,
+                device_id: req.device_id.clone(),
+                tailnet_identity: norm_id.clone(),
+                action_binding: None,
+                step_up_key_id: None,
+                expires_at,
+            },
+            now,
+        );
+        Self::push_audit(
+            &mut guard,
+            now,
+            "tier_override_step_up_key_challenge",
+            Some(&norm_id),
+            Some(&req.device_id),
+            None,
+            None,
+            "issued",
+            None,
+        );
+
+        Ok(StepUpKeyChallengeResponse {
+            rp_id: self.config.rp_id.clone(),
+            device_id: req.device_id.clone(),
+            challenge,
+            expires_at: format_rfc3339(expires_at),
+        })
+    }
+
     /// Registers or rotates a dedicated biometric-bound step-up P-256 key for an enrolled device
     /// (`POST /api/v1/tier-overrides/step-up/key`, `#547`).
     ///
-    /// Authenticated by the existing enrolled device key AND proven via proof-of-possession
-    /// signature from the new step-up key. Rejects reusing the exact same public key as the
-    /// legacy non-biometric device key.
+    /// Requires a single-use server-issued challenge from `/step-up/key/challenge` (prevents
+    /// rollback replay), authorization signature from the existing enrolled device key, and
+    /// proof-of-possession signature from the new step-up key. Voluntary rotation additionally
+    /// requires co-signature from the previous active step-up key. Rejects reusing the exact
+    /// same public key as the legacy non-biometric device key.
     pub fn register_step_up_key(
         &self,
         req: &RegisterStepUpKeyRequest,
@@ -3343,6 +3458,16 @@ impl GateStore {
         }
 
         if req.rp_id != self.config.rp_id {
+            self.record_audit(
+                now,
+                "tier_override_step_up_key_register",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("rp_id_mismatch"),
+            );
             return Err(GateError::rp_id_mismatch(format!(
                 "expected rp_id '{}', got '{}'",
                 self.config.rp_id, req.rp_id
@@ -3352,22 +3477,6 @@ impl GateStore {
         validate_signed_at(&req.signed_at, now)?;
 
         let new_pub_bytes = decode_x963_p256_public_key(&req.step_up_public_key_x963_b64)?;
-
-        let device_preimage = canonical_step_up_key_register_device_preimage(
-            &req.rp_id,
-            &req.device_id,
-            &req.key_id,
-            &req.step_up_key_id,
-            &req.step_up_public_key_x963_b64,
-            &req.signed_at,
-        )?;
-        let pop_preimage = canonical_step_up_key_pop_preimage(
-            &req.rp_id,
-            &req.device_id,
-            &req.step_up_key_id,
-            &req.step_up_public_key_x963_b64,
-            &req.signed_at,
-        )?;
 
         let mut guard = self.inner.write().expect("store lock poisoned");
         if let Err(err) = Self::require_strict_owner(&guard, &norm_id) {
@@ -3386,24 +3495,149 @@ impl GateStore {
         }
 
         let Some(existing_device) = guard.devices.get(&req.device_id).cloned() else {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "tier_override_step_up_key_register",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("unenrolled_device"),
+            );
             return Err(GateError::unenrolled_device(format!(
                 "device '{}' is not enrolled",
                 req.device_id
             )));
         };
         if existing_device.tailnet_identity != norm_id {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "tier_override_step_up_key_register",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("device_identity_mismatch"),
+            );
             return Err(GateError::device_identity_mismatch(
                 "authenticated peer does not own the signing device",
             ));
         }
         if existing_device.revoked {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "tier_override_step_up_key_register",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("device_revoked"),
+            );
             return Err(GateError::device_revoked("signing device has been revoked"));
         }
         if existing_device.key_id != req.key_id {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "tier_override_step_up_key_register",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("key_id_mismatch"),
+            );
             return Err(GateError::key_id_mismatch(
                 "key_id does not match enrolled device key",
             ));
         }
+
+        // Consume single-use registration challenge atomically (even if later checks fail)
+        // so replaying an old registration request can never roll back the step-up key.
+        let Some(pending) = guard.passkey_challenges.remove(&req.challenge) else {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "tier_override_step_up_key_register",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("challenge_invalid"),
+            );
+            return Err(GateError::invalid_request(
+                "step-up key registration challenge missing or already used",
+            ));
+        };
+        guard
+            .passkey_challenge_order
+            .retain(|k| k != &req.challenge);
+        if pending.purpose != PasskeyChallengePurpose::StepUpKeyRegister
+            || pending.device_id != req.device_id
+            || pending.tailnet_identity != norm_id
+            || now > pending.expires_at
+        {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "tier_override_step_up_key_register",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                None,
+                "rejected",
+                Some("challenge_expired_or_mismatched"),
+            );
+            return Err(GateError::invalid_request(
+                "step-up key registration challenge expired or mismatched",
+            ));
+        }
+
+        // Resolve & validate rotation_reason explicitly against current key state.
+        let rotation_reason = match (&existing_device.step_up_key, req.rotation_reason) {
+            (None, None) | (None, Some(StepUpKeyRotationReason::Initial)) => {
+                if req.previous_step_up_signature_der_b64.is_some() {
+                    return Err(GateError::invalid_request(
+                        "previous_step_up_signature_der_b64 must be omitted on initial registration",
+                    ));
+                }
+                StepUpKeyRotationReason::Initial
+            }
+            (None, Some(_)) => {
+                return Err(GateError::invalid_request(
+                    "rotation_reason must be 'initial' (or omitted) when no step-up key is registered",
+                ));
+            }
+            (Some(_), Some(StepUpKeyRotationReason::Voluntary)) => {
+                StepUpKeyRotationReason::Voluntary
+            }
+            (Some(_), Some(StepUpKeyRotationReason::InvalidationRecovery)) => {
+                StepUpKeyRotationReason::InvalidationRecovery
+            }
+            (Some(_), None) | (Some(_), Some(StepUpKeyRotationReason::Initial)) => {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "tier_override_step_up_key_register",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    None,
+                    "rejected",
+                    Some("rotation_reason_required"),
+                );
+                return Err(GateError::invalid_request(
+                    "rotation_reason ('voluntary' or 'invalidation_recovery') is required when rotating an existing step-up key",
+                ));
+            }
+        };
 
         // Prevent accidentally reusing the legacy non-biometric device key as the step-up key.
         let device_pub_bytes = decode_x963_p256_public_key(&existing_device.public_key_x963_b64)?;
@@ -3423,6 +3657,25 @@ impl GateStore {
                 "step-up key must be distinct from the enrolled device key",
             ));
         }
+
+        let device_preimage = canonical_step_up_key_register_device_preimage(
+            &req.rp_id,
+            &req.device_id,
+            &req.key_id,
+            &req.step_up_key_id,
+            &req.step_up_public_key_x963_b64,
+            &req.challenge,
+            rotation_reason.as_str(),
+            &req.signed_at,
+        )?;
+        let pop_preimage = canonical_step_up_key_pop_preimage(
+            &req.rp_id,
+            &req.device_id,
+            &req.step_up_key_id,
+            &req.step_up_public_key_x963_b64,
+            &req.challenge,
+            &req.signed_at,
+        )?;
 
         // Verify authorization signature from the existing enrolled device key.
         if let Err(err) = verify_decision_signature(
@@ -3468,6 +3721,61 @@ impl GateStore {
             ));
         }
 
+        // On voluntary rotation, require co-signature from the PREVIOUS active step-up key.
+        if rotation_reason == StepUpKeyRotationReason::Voluntary {
+            let prev_key = existing_device
+                .step_up_key
+                .as_ref()
+                .expect("checked Some above");
+            let Some(ref prev_sig) = req.previous_step_up_signature_der_b64 else {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "tier_override_step_up_key_register",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    None,
+                    "rejected",
+                    Some("previous_step_up_signature_required"),
+                );
+                return Err(GateError::invalid_signature(
+                    "voluntary step-up key rotation requires previous_step_up_signature_der_b64 from the current step-up key",
+                ));
+            };
+            let prev_preimage = canonical_step_up_key_rotate_prev_preimage(
+                &req.rp_id,
+                &req.device_id,
+                &prev_key.key_id,
+                &req.step_up_key_id,
+                &req.step_up_public_key_x963_b64,
+                &req.challenge,
+                &req.signed_at,
+            )?;
+            if verify_decision_signature(
+                &prev_key.public_key_x963_b64,
+                prev_preimage.as_bytes(),
+                prev_sig,
+            )
+            .is_err()
+            {
+                Self::push_audit(
+                    &mut guard,
+                    now,
+                    "tier_override_step_up_key_register",
+                    Some(&norm_id),
+                    Some(&req.device_id),
+                    None,
+                    None,
+                    "rejected",
+                    Some("invalid_previous_step_up_signature"),
+                );
+                return Err(GateError::invalid_signature(
+                    "previous step-up key co-signature verification failed",
+                ));
+            }
+        }
+
         let rotated = existing_device.step_up_key.is_some();
         let registered_at = format_rfc3339(now);
         let mut updated = existing_device;
@@ -3498,9 +3806,9 @@ impl GateStore {
             Some(&norm_id),
             Some(&req.device_id),
             None,
-            None,
+            Some(&req.step_up_key_id),
             if rotated { "rotated" } else { "applied" },
-            None,
+            Some(rotation_reason.as_str()),
         );
 
         Ok(RegisterStepUpKeyResponse {
@@ -3509,6 +3817,8 @@ impl GateStore {
             step_up_key_id: req.step_up_key_id.clone(),
             registered_at,
             rotated,
+            rotation_reason,
+            broadcast: BroadcastResult::default(),
         })
     }
 
@@ -3576,7 +3886,20 @@ impl GateStore {
             );
             return Err(err);
         }
-        Self::require_owned_active_device(&guard, &req.device_id, &norm_id)?;
+        if let Err(err) = Self::require_owned_active_device(&guard, &req.device_id, &norm_id) {
+            Self::push_audit(
+                &mut guard,
+                now,
+                "tier_override_step_up_challenge",
+                Some(&norm_id),
+                Some(&req.device_id),
+                None,
+                Some(&req.action_binding.change_id),
+                "rejected",
+                Some(err.code),
+            );
+            return Err(err);
+        }
 
         let step_up_key_id = {
             let Some(dev) = guard.devices.get(&req.device_id) else {
@@ -3635,6 +3958,7 @@ impl GateStore {
                 device_id: req.device_id.clone(),
                 tailnet_identity: norm_id.clone(),
                 action_binding: Some(req.action_binding.clone()),
+                step_up_key_id: Some(step_up_key_id.clone()),
                 expires_at,
             },
             now,
@@ -3959,11 +4283,10 @@ impl GateStore {
         };
         let ts = format_rfc3339(now);
         let step_up_method_cell: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
-        let step_up_key_id_cell: std::cell::RefCell<Option<String>> =
-            std::cell::RefCell::new(None);
+        let step_up_key_id_cell: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
 
         let mut authorize_downgrade = |old_tier: TierOverrideLevel, new_tier: TierOverrideLevel| {
-            let verify_res: Result<(&'static str, Option<String>), GateError> = match (
+            let verify_res: Result<(&'static str, bool, Option<String>), GateError> = match (
                 req.passkey_assertion.as_ref(),
                 req.device_key_step_up.as_ref(),
             ) {
@@ -3978,7 +4301,7 @@ impl GateStore {
                         &expected_binding,
                         now,
                     )
-                    .map(|()| ("passkey", None)),
+                    .map(|()| ("passkey", true, None)),
                 (None, Some(step_up)) => self
                     .verify_inline_device_key_step_up(
                         step_up,
@@ -3987,16 +4310,16 @@ impl GateStore {
                         &expected_binding,
                         now,
                     )
-                    .map(|kid| ("device_key_step_up", Some(kid))),
+                    .map(|kid| ("device_key_step_up", false, Some(kid))),
                 (None, None) => Err(GateError::biometric_step_up_required(
                     "tier downgrade requires a single-use, action-bound step-up proof (device_key_step_up or passkey_assertion)",
                 )),
             };
             match verify_res {
-                Ok((method, kid)) => {
+                Ok((method, bio_verified, kid)) => {
                     step_up_method_cell.set(Some(method));
                     *step_up_key_id_cell.borrow_mut() = kid;
-                    Ok(true)
+                    Ok(bio_verified)
                 }
                 Err(err) => {
                     self.record_audit(
@@ -4162,6 +4485,12 @@ impl GateStore {
         if pending.action_binding.as_ref() != Some(expected_binding) {
             return Err(GateError::biometric_step_up_required(
                 "tier-override step-up challenge is not bound to this action",
+            ));
+        }
+
+        if pending.step_up_key_id.as_deref() != Some(step_up_key.key_id.as_str()) {
+            return Err(GateError::biometric_step_up_required(
+                "tier-override step-up challenge is not bound to the current step-up key",
             ));
         }
 
@@ -4721,6 +5050,7 @@ impl GateStore {
                 device_id: device_id.to_string(),
                 tailnet_identity: norm_id.clone(),
                 action_binding: None,
+                step_up_key_id: None,
                 expires_at,
             },
             now,
@@ -5087,6 +5417,7 @@ impl GateStore {
                 device_id: device_id.to_string(),
                 tailnet_identity: norm_id.clone(),
                 action_binding,
+                step_up_key_id: None,
                 expires_at,
             },
             now,
