@@ -1,6 +1,8 @@
 package com.ttmuse.sentinel.ui
 
 import com.ttmuse.sentinel.model.DecisionKind
+import com.ttmuse.sentinel.model.DecodedPayload
+import com.ttmuse.sentinel.model.PayloadField
 import com.ttmuse.sentinel.model.RiskLevel
 import kotlin.math.abs
 import kotlin.math.max
@@ -125,4 +127,70 @@ object InlineExpandedCardPolicy {
 
     fun initialExpiredState(eventIsExpired: Boolean, forceExpired: Boolean): Boolean =
         forceExpired || eventIsExpired
+}
+
+
+/**
+ * Pure, JVM-unit-testable payload text chunking helper (`#545`).
+ *
+ * Splits large payloads (including huge single-line unbroken Base64 blobs from `POST /git/blobs`)
+ * into ~4 KB chunks so Android never feeds tens of kilobytes of unbroken text into a single
+ * `DynamicLayout` / `minikin::breakLineOptimal` pass on the main thread, while preserving
+ * 100% lossless untruncated round-trip fidelity (`chunks.joinToString("") == raw`).
+ */
+object PayloadTextChunker {
+    const val ASYNC_PREP_THRESHOLD_CHARS = 8_192
+    const val DEFAULT_CHUNK_MAX_CHARS = 4_096
+
+    fun needsAsyncPrep(fields: List<PayloadField>): Boolean =
+        fields.sumOf { it.value.length } > ASYNC_PREP_THRESHOLD_CHARS
+
+    fun chunkRawText(raw: String, maxChunkChars: Int = DEFAULT_CHUNK_MAX_CHARS): List<String> {
+        require(maxChunkChars > 1) { "maxChunkChars must be > 1" }
+        if (raw.length <= maxChunkChars) return listOf(raw)
+
+        val chunks = mutableListOf<String>()
+        var start = 0
+        val total = raw.length
+        while (start < total) {
+            val remaining = total - start
+            if (remaining <= maxChunkChars) {
+                chunks.add(raw.substring(start, total))
+                break
+            }
+            var end = start + maxChunkChars
+            // Prefer breaking right after a newline in the latter half of the window so
+            // multiline payloads stay aligned on line boundaries without tiny fragments.
+            val searchFloor = start + (maxChunkChars / 2)
+            val nlIdx = raw.lastIndexOf('\n', end - 1)
+            if (nlIdx >= searchFloor) {
+                end = nlIdx + 1
+            } else if (end < total && Character.isHighSurrogate(raw[end - 1]) && Character.isLowSurrogate(raw[end])) {
+                // Never split a UTF-16 surrogate pair across chunks.
+                end -= 1
+            }
+            chunks.add(raw.substring(start, end))
+            start = end
+        }
+        return chunks
+    }
+
+    /**
+     * Produces quoted display chunks for sequential `TextView` rows without inserting extra
+     * blank `│ ` lines at newline split boundaries.
+     */
+    fun chunkQuotedForDisplay(raw: String, maxChunkChars: Int = DEFAULT_CHUNK_MAX_CHARS): List<String> {
+        val rawChunks = chunkRawText(raw, maxChunkChars)
+        if (rawChunks.size == 1) {
+            return listOf(DecodedPayload.quoteLinesForDisplay(rawChunks[0]))
+        }
+        return rawChunks.mapIndexed { idx, chunk ->
+            val displayChunk = if (idx < rawChunks.lastIndex && chunk.endsWith("\n")) {
+                chunk.substring(0, chunk.length - 1)
+            } else {
+                chunk
+            }
+            DecodedPayload.quoteLinesForDisplay(displayChunk)
+        }
+    }
 }

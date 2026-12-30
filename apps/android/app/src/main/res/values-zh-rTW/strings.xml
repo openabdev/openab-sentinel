@@ -135,6 +135,10 @@
     <string name="detail_payload_mode_rendered">渲染</string>
     <string name="detail_payload_mode_raw">原始</string>
     <string name="detail_payload_toggle_a11y">切換渲染或原始 Markdown</string>
+    <string name="detail_payload_copy">複製</string>
+    <string name="detail_payload_copied">已複製</string>
+    <string name="detail_payload_copy_a11y">複製完整 payload 內容</string>
+    <string name="detail_payload_loading">載入 payload 中…</string>
 
     <!-- Toasts / errors -->
     <string name="toast_red_card_locked">紅色高風險卡片已鎖定 — 請開啟詳情頁核准。</string>
