@@ -135,6 +135,10 @@
     <string name="detail_payload_mode_rendered">Rendered</string>
     <string name="detail_payload_mode_raw">Raw</string>
     <string name="detail_payload_toggle_a11y">Toggle rendered or raw Markdown</string>
+    <string name="detail_payload_copy">Copy</string>
+    <string name="detail_payload_copied">Copied</string>
+    <string name="detail_payload_copy_a11y">Copy full payload text</string>
+    <string name="detail_payload_loading">Loading payload…</string>
 
     <!-- Toasts / errors -->
     <string name="toast_red_card_locked">Red card locked — open detail view to approve.</string>
