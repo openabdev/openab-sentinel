@@ -17,6 +17,38 @@ struct TierOverrideDeviceKeyStepUp: Codable, Equatable {
     }
 }
 
+/// Explicit reason for registering or rotating a dedicated biometric-bound step-up key (`#547`).
+enum StepUpKeyRotationReason: String, Codable, Equatable {
+    case initial
+    case voluntary
+    case invalidationRecovery = "invalidation_recovery"
+}
+
+/// Request payload for `POST /api/v1/tier-overrides/step-up/key/challenge` (`#547`).
+/// Field names match server `#[serde(deny_unknown_fields)]` contract strictly.
+struct StepUpKeyChallengeRequest: Codable, Equatable {
+    let deviceId: String
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId = "device_id"
+    }
+}
+
+/// Response payload for `POST /api/v1/tier-overrides/step-up/key/challenge` (`#547`).
+struct StepUpKeyChallengeResponse: Codable, Equatable {
+    let rpId: String
+    let deviceId: String
+    let challenge: String
+    let expiresAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case rpId = "rp_id"
+        case deviceId = "device_id"
+        case challenge
+        case expiresAt = "expires_at"
+    }
+}
+
 /// Request payload for `POST /api/v1/tier-overrides/step-up/key` (`#547`).
 /// Field names match server `#[serde(deny_unknown_fields)]` contract strictly.
 struct RegisterStepUpKeyRequest: Codable, Equatable {
@@ -25,12 +57,45 @@ struct RegisterStepUpKeyRequest: Codable, Equatable {
     let keyId: String
     let stepUpKeyId: String
     let stepUpPublicKeyX963B64: String
+    /// Single-use challenge from `POST /api/v1/tier-overrides/step-up/key/challenge`.
+    let challenge: String
+    /// Explicit registration/rotation mode.
+    let rotationReason: StepUpKeyRotationReason?
     /// RFC 3339 UTC timestamp with seconds precision (trailing `Z`).
     let signedAt: String
     /// Base64-encoded ECDSA-P256-SHA256 ASN.1 DER signature by the enrolled legacy device key.
     let deviceSignatureDerB64: String
     /// Base64-encoded ECDSA-P256-SHA256 ASN.1 DER PoP signature by the new step-up key.
     let stepUpPopSignatureDerB64: String
+    /// Base64-encoded ECDSA-P256-SHA256 ASN.1 DER co-signature by the previous step-up key
+    /// (REQUIRED when `rotationReason == .voluntary`).
+    let previousStepUpSignatureDerB64: String?
+
+    init(
+        rpId: String,
+        deviceId: String,
+        keyId: String,
+        stepUpKeyId: String,
+        stepUpPublicKeyX963B64: String,
+        challenge: String,
+        rotationReason: StepUpKeyRotationReason? = nil,
+        signedAt: String,
+        deviceSignatureDerB64: String,
+        stepUpPopSignatureDerB64: String,
+        previousStepUpSignatureDerB64: String? = nil
+    ) {
+        self.rpId = rpId
+        self.deviceId = deviceId
+        self.keyId = keyId
+        self.stepUpKeyId = stepUpKeyId
+        self.stepUpPublicKeyX963B64 = stepUpPublicKeyX963B64
+        self.challenge = challenge
+        self.rotationReason = rotationReason
+        self.signedAt = signedAt
+        self.deviceSignatureDerB64 = deviceSignatureDerB64
+        self.stepUpPopSignatureDerB64 = stepUpPopSignatureDerB64
+        self.previousStepUpSignatureDerB64 = previousStepUpSignatureDerB64
+    }
 
     enum CodingKeys: String, CodingKey {
         case rpId = "rp_id"
@@ -38,9 +103,12 @@ struct RegisterStepUpKeyRequest: Codable, Equatable {
         case keyId = "key_id"
         case stepUpKeyId = "step_up_key_id"
         case stepUpPublicKeyX963B64 = "step_up_public_key_x963_b64"
+        case challenge
+        case rotationReason = "rotation_reason"
         case signedAt = "signed_at"
         case deviceSignatureDerB64 = "device_signature_der_b64"
         case stepUpPopSignatureDerB64 = "step_up_pop_signature_der_b64"
+        case previousStepUpSignatureDerB64 = "previous_step_up_signature_der_b64"
     }
 }
 
@@ -51,6 +119,37 @@ struct RegisterStepUpKeyResponse: Codable, Equatable {
     let stepUpKeyId: String
     let registeredAt: String
     let rotated: Bool
+    let rotationReason: StepUpKeyRotationReason
+    let broadcast: BroadcastResult
+
+    init(
+        rpId: String,
+        deviceId: String,
+        stepUpKeyId: String,
+        registeredAt: String,
+        rotated: Bool,
+        rotationReason: StepUpKeyRotationReason = .initial,
+        broadcast: BroadcastResult = BroadcastResult()
+    ) {
+        self.rpId = rpId
+        self.deviceId = deviceId
+        self.stepUpKeyId = stepUpKeyId
+        self.registeredAt = registeredAt
+        self.rotated = rotated
+        self.rotationReason = rotationReason
+        self.broadcast = broadcast
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.rpId = try c.decode(String.self, forKey: .rpId)
+        self.deviceId = try c.decode(String.self, forKey: .deviceId)
+        self.stepUpKeyId = try c.decode(String.self, forKey: .stepUpKeyId)
+        self.registeredAt = try c.decode(String.self, forKey: .registeredAt)
+        self.rotated = try c.decode(Bool.self, forKey: .rotated)
+        self.rotationReason = try c.decode(StepUpKeyRotationReason.self, forKey: .rotationReason)
+        self.broadcast = try c.decodeIfPresent(BroadcastResult.self, forKey: .broadcast) ?? BroadcastResult()
+    }
 
     enum CodingKeys: String, CodingKey {
         case rpId = "rp_id"
@@ -58,6 +157,8 @@ struct RegisterStepUpKeyResponse: Codable, Equatable {
         case stepUpKeyId = "step_up_key_id"
         case registeredAt = "registered_at"
         case rotated
+        case rotationReason = "rotation_reason"
+        case broadcast
     }
 }
 
@@ -102,6 +203,8 @@ enum StepUpKeyRegisterCanonicalPayload {
         keyId: String,
         stepUpKeyId: String,
         stepUpPublicKeyX963B64: String,
+        challenge: String,
+        rotationReason: StepUpKeyRotationReason,
         signedAt: String
     ) throws -> Data {
         try buildLineSeparatedPreimage(
@@ -112,6 +215,8 @@ enum StepUpKeyRegisterCanonicalPayload {
                 ("key_id", keyId),
                 ("step_up_key_id", stepUpKeyId),
                 ("step_up_public_key_x963_b64", stepUpPublicKeyX963B64),
+                ("challenge", challenge),
+                ("rotation_reason", rotationReason.rawValue),
                 ("signed_at", signedAt)
             ]
         )
@@ -127,6 +232,7 @@ enum StepUpKeyPopCanonicalPayload {
         deviceId: String,
         stepUpKeyId: String,
         stepUpPublicKeyX963B64: String,
+        challenge: String,
         signedAt: String
     ) throws -> Data {
         try buildLineSeparatedPreimage(
@@ -136,13 +242,42 @@ enum StepUpKeyPopCanonicalPayload {
                 ("device_id", deviceId),
                 ("step_up_key_id", stepUpKeyId),
                 ("step_up_public_key_x963_b64", stepUpPublicKeyX963B64),
+                ("challenge", challenge),
                 ("signed_at", signedAt)
             ]
         )
     }
 }
 
-/// Canonical preimage 3 (`sentinel-gate-tier-override-step-up-v1`, signed by dedicated step-up key).
+/// Canonical preimage 3 (`sentinel-gate-step-up-key-rotate-prev-v1`, co-signed by old step-up key on voluntary rotation).
+enum StepUpKeyRotatePrevCanonicalPayload {
+    static let domainSeparator = "sentinel-gate-step-up-key-rotate-prev-v1"
+
+    static func buildPreimage(
+        rpId: String,
+        deviceId: String,
+        prevStepUpKeyId: String,
+        stepUpKeyId: String,
+        stepUpPublicKeyX963B64: String,
+        challenge: String,
+        signedAt: String
+    ) throws -> Data {
+        try buildLineSeparatedPreimage(
+            domain: domainSeparator,
+            fields: [
+                ("rp_id", rpId),
+                ("device_id", deviceId),
+                ("prev_step_up_key_id", prevStepUpKeyId),
+                ("step_up_key_id", stepUpKeyId),
+                ("step_up_public_key_x963_b64", stepUpPublicKeyX963B64),
+                ("challenge", challenge),
+                ("signed_at", signedAt)
+            ]
+        )
+    }
+}
+
+/// Canonical preimage 4 (`sentinel-gate-tier-override-step-up-v1`, signed by dedicated step-up key).
 enum TierOverrideStepUpCanonicalPayload {
     static let domainSeparator = "sentinel-gate-tier-override-step-up-v1"
 
@@ -582,6 +717,12 @@ enum DeviceKeyStepUpStore {
 
 /// HTTP client for dedicated step-up key registration and challenge issuance (`#547`).
 protocol DeviceKeyStepUpClientProtocol {
+    func requestKeyChallenge(
+        _ request: StepUpKeyChallengeRequest,
+        endpointRaw: String,
+        bearerToken: String?
+    ) async throws -> StepUpKeyChallengeResponse
+
     func registerStepUpKey(
         _ request: RegisterStepUpKeyRequest,
         endpointRaw: String,
@@ -603,6 +744,35 @@ final class DeviceKeyStepUpClient: DeviceKeyStepUpClientProtocol {
 
     init(session: URLSession = SentinelTransport.makeEphemeralSession()) {
         self.session = session
+    }
+
+    func requestKeyChallenge(
+        _ request: StepUpKeyChallengeRequest,
+        endpointRaw: String,
+        bearerToken: String? = nil
+    ) async throws -> StepUpKeyChallengeResponse {
+        let baseURL = try SentinelTransport.validateBaseURL(endpointRaw)
+        let url = baseURL.appendingPathComponent("api/v1/tier-overrides/step-up/key/challenge")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let bearerToken, !bearerToken.isEmpty {
+            req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
+        req.httpBody = try encoder.encode(request)
+        let (data, _) = try await SentinelTransport.performRequestWithResponse(
+            req,
+            session: session,
+            delegate: redirectDelegate,
+            expectedStatusCodes: 200...200,
+            decoder: decoder
+        )
+        do {
+            return try decoder.decode(StepUpKeyChallengeResponse.self, from: data)
+        } catch {
+            throw StepUpKeyError.invalidResponse(error.localizedDescription)
+        }
     }
 
     func registerStepUpKey(
@@ -726,6 +896,7 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
                 endpointRaw: endpointRaw,
                 rpId: expectedRpId,
                 deviceId: deviceId,
+                rotationReason: .initial,
                 bearerToken: bearerToken
             )
         }
@@ -801,6 +972,7 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
                 endpointRaw: endpointRaw,
                 rpId: expectedRpId,
                 deviceId: deviceId,
+                rotationReason: .invalidationRecovery,
                 bearerToken: bearerToken
             )
             let rotatedChallenge = try await client.requestChallenge(
@@ -853,6 +1025,9 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
                     endpointRaw: endpointRaw,
                     rpId: rpId,
                     deviceId: deviceId,
+                    rotationReason: .initial,
+                    previousStepUpKeyInfo: nil,
+                    previousStepUpSigner: nil,
                     bearerToken: bearerToken
                 )
                 return existingKeyInfo
@@ -861,6 +1036,7 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
                     endpointRaw: endpointRaw,
                     rpId: rpId,
                     deviceId: deviceId,
+                    rotationReason: .invalidationRecovery,
                     bearerToken: bearerToken
                 )
             }
@@ -869,14 +1045,48 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
             endpointRaw: endpointRaw,
             rpId: rpId,
             deviceId: deviceId,
+            rotationReason: .initial,
             bearerToken: bearerToken
         )
+    }
+
+    /// Voluntarily rotates an active step-up key to `newKeyStore`, requiring a co-signature from
+    /// the currently active `stepUpKeyStore` over `sentinel-gate-step-up-key-rotate-prev-v1`.
+    @discardableResult
+    func rotateStepUpKeyVoluntarily(
+        endpointRaw: String,
+        rpId: String,
+        deviceId: String,
+        newKeyStore: StepUpKeyStoring,
+        bearerToken: String? = nil
+    ) async throws -> RegisterStepUpKeyResponse {
+        let prevKeyInfo = try stepUpKeyStore.loadExistingKeyInfo()
+        let newKeyInfo = try newKeyStore.enrollNewKey()
+        do {
+            return try await registerExistingStepUpKey(
+                stepUpKeyInfo: newKeyInfo,
+                signingStore: newKeyStore,
+                endpointRaw: endpointRaw,
+                rpId: rpId,
+                deviceId: deviceId,
+                rotationReason: .voluntary,
+                previousStepUpKeyInfo: prevKeyInfo,
+                previousStepUpSigner: { preimage, reason in
+                    try await self.stepUpKeyStore.sign(preimage: preimage, localizedReason: reason)
+                },
+                bearerToken: bearerToken ?? bearerTokenProvider()
+            )
+        } catch {
+            try? newKeyStore.deleteKey()
+            throw error
+        }
     }
 
     private func enrollAndRegisterStepUpKey(
         endpointRaw: String,
         rpId: String,
         deviceId: String,
+        rotationReason: StepUpKeyRotationReason,
         bearerToken: String?
     ) async throws -> DeviceKeyInfo {
         let newKeyInfo = try stepUpKeyStore.enrollNewKey()
@@ -886,6 +1096,9 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
                 endpointRaw: endpointRaw,
                 rpId: rpId,
                 deviceId: deviceId,
+                rotationReason: rotationReason,
+                previousStepUpKeyInfo: nil,
+                previousStepUpSigner: nil,
                 bearerToken: bearerToken
             )
             return newKeyInfo
@@ -896,14 +1109,34 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
         }
     }
 
+    @discardableResult
     private func registerExistingStepUpKey(
         stepUpKeyInfo: DeviceKeyInfo,
+        signingStore: StepUpKeyStoring? = nil,
         endpointRaw: String,
         rpId: String,
         deviceId: String,
+        rotationReason: StepUpKeyRotationReason,
+        previousStepUpKeyInfo: DeviceKeyInfo?,
+        previousStepUpSigner: ((Data, String) async throws -> Data)?,
         bearerToken: String?
-    ) async throws {
+    ) async throws -> RegisterStepUpKeyResponse {
+        let activeSigningStore = signingStore ?? stepUpKeyStore
         let legacyKeyInfo = try legacyKeyStore.loadExistingKeyInfo()
+        let keyChallengeResp = try await client.requestKeyChallenge(
+            StepUpKeyChallengeRequest(deviceId: deviceId),
+            endpointRaw: endpointRaw,
+            bearerToken: bearerToken
+        )
+        guard keyChallengeResp.deviceId == deviceId else {
+            throw StepUpKeyError.deviceIdMismatch(expected: deviceId, actual: keyChallengeResp.deviceId)
+        }
+        guard !keyChallengeResp.rpId.isEmpty,
+              keyChallengeResp.rpId.caseInsensitiveCompare(rpId) == .orderedSame else {
+            throw StepUpKeyError.rpIdMismatch(expected: rpId, actual: keyChallengeResp.rpId)
+        }
+
+        let challenge = keyChallengeResp.challenge
         let signedAt = DecisionCanonicalPayload.formatRFC3339UTCSeconds(nowProvider())
 
         let devicePreimage = try StepUpKeyRegisterCanonicalPayload.buildPreimage(
@@ -912,6 +1145,8 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
             keyId: legacyKeyInfo.keyID,
             stepUpKeyId: stepUpKeyInfo.keyID,
             stepUpPublicKeyX963B64: stepUpKeyInfo.publicKeyX963Base64,
+            challenge: challenge,
+            rotationReason: rotationReason,
             signedAt: signedAt
         )
         let deviceSig = try legacyKeyStore.sign(preimage: devicePreimage)
@@ -921,12 +1156,34 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
             deviceId: deviceId,
             stepUpKeyId: stepUpKeyInfo.keyID,
             stepUpPublicKeyX963B64: stepUpKeyInfo.publicKeyX963Base64,
+            challenge: challenge,
             signedAt: signedAt
         )
-        let popSig = try await stepUpKeyStore.sign(
+        let popSig = try await activeSigningStore.sign(
             preimage: popPreimage,
             localizedReason: "註冊專屬生物辨識安全金鑰以保護層級調降"
         )
+
+        var previousStepUpSigB64: String? = nil
+        if rotationReason == .voluntary {
+            guard let prevInfo = previousStepUpKeyInfo, let prevSigner = previousStepUpSigner else {
+                throw StepUpKeyError.invalidResponse("Voluntary rotation requires previous step-up key signature")
+            }
+            let prevPreimage = try StepUpKeyRotatePrevCanonicalPayload.buildPreimage(
+                rpId: rpId,
+                deviceId: deviceId,
+                prevStepUpKeyId: prevInfo.keyID,
+                stepUpKeyId: stepUpKeyInfo.keyID,
+                stepUpPublicKeyX963B64: stepUpKeyInfo.publicKeyX963Base64,
+                challenge: challenge,
+                signedAt: signedAt
+            )
+            let prevSig = try await prevSigner(
+                prevPreimage,
+                "確認生物辨識以授權輪替專屬安全金鑰"
+            )
+            previousStepUpSigB64 = prevSig.base64EncodedString()
+        }
 
         let req = RegisterStepUpKeyRequest(
             rpId: rpId,
@@ -934,9 +1191,12 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
             keyId: legacyKeyInfo.keyID,
             stepUpKeyId: stepUpKeyInfo.keyID,
             stepUpPublicKeyX963B64: stepUpKeyInfo.publicKeyX963Base64,
+            challenge: challenge,
+            rotationReason: rotationReason,
             signedAt: signedAt,
             deviceSignatureDerB64: deviceSig.base64EncodedString(),
-            stepUpPopSignatureDerB64: popSig.base64EncodedString()
+            stepUpPopSignatureDerB64: popSig.base64EncodedString(),
+            previousStepUpSignatureDerB64: previousStepUpSigB64
         )
         let resp = try await client.registerStepUpKey(
             req,
@@ -952,6 +1212,7 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
         guard resp.stepUpKeyId == stepUpKeyInfo.keyID else {
             throw StepUpKeyError.stepUpKeyIdMismatch(expected: stepUpKeyInfo.keyID, actual: resp.stepUpKeyId)
         }
+        return resp
     }
 
     private func validateChallengeResponse(

@@ -5,11 +5,31 @@ import XCTest
 @testable import Sentinel
 
 private final class MockStepUpClient: DeviceKeyStepUpClientProtocol {
+    var keyChallengeHandler: ((StepUpKeyChallengeRequest, String, String?) throws -> StepUpKeyChallengeResponse)?
     var registerHandler: ((RegisterStepUpKeyRequest, String, String?) throws -> RegisterStepUpKeyResponse)?
     var challengeHandler: ((TierOverrideStepUpChallengeRequest, String, String?) throws -> TierOverrideStepUpChallengeResponse)?
 
+    private(set) var keyChallengeRequests: [StepUpKeyChallengeRequest] = []
     private(set) var registerRequests: [RegisterStepUpKeyRequest] = []
     private(set) var challengeRequests: [TierOverrideStepUpChallengeRequest] = []
+
+    func requestKeyChallenge(
+        _ request: StepUpKeyChallengeRequest,
+        endpointRaw: String,
+        bearerToken: String?
+    ) async throws -> StepUpKeyChallengeResponse {
+        keyChallengeRequests.append(request)
+        if let keyChallengeHandler {
+            return try keyChallengeHandler(request, endpointRaw, bearerToken)
+        }
+        let host = URLComponents(string: endpointRaw)?.host ?? "gate.example.test"
+        return StepUpKeyChallengeResponse(
+            rpId: host,
+            deviceId: request.deviceId,
+            challenge: "key-chal-\(keyChallengeRequests.count)",
+            expiresAt: "2026-12-30T09:02:00Z"
+        )
+    }
 
     func registerStepUpKey(
         _ request: RegisterStepUpKeyRequest,
@@ -18,12 +38,15 @@ private final class MockStepUpClient: DeviceKeyStepUpClientProtocol {
     ) async throws -> RegisterStepUpKeyResponse {
         registerRequests.append(request)
         guard let registerHandler else {
+            let reason = request.rotationReason ?? .initial
             return RegisterStepUpKeyResponse(
                 rpId: request.rpId,
                 deviceId: request.deviceId,
                 stepUpKeyId: request.stepUpKeyId,
                 registeredAt: "2026-12-30T09:00:00Z",
-                rotated: registerRequests.count > 1
+                rotated: reason != .initial,
+                rotationReason: reason,
+                broadcast: BroadcastResult()
             )
         }
         return try registerHandler(request, endpointRaw, bearerToken)
@@ -96,6 +119,8 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
             keyId: "pk_legacy",
             stepUpKeyId: "pk_stepup",
             stepUpPublicKeyX963B64: "BAAA",
+            challenge: "key-chal-1",
+            rotationReason: .initial,
             signedAt: "2026-12-30T09:00:00Z"
         )
         let expected = [
@@ -105,6 +130,8 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
             "pk_legacy",
             "pk_stepup",
             "BAAA",
+            "key-chal-1",
+            "initial",
             "2026-12-30T09:00:00Z"
         ].joined(separator: "\n") + "\n"
         XCTAssertEqual(String(data: data, encoding: .utf8), expected)
@@ -116,6 +143,8 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
                 keyId: "pk_legacy",
                 stepUpKeyId: "pk_stepup",
                 stepUpPublicKeyX963B64: "BAAA",
+                challenge: "key-chal-1",
+                rotationReason: .initial,
                 signedAt: "2026-12-30T09:00:00Z"
             )
         )
@@ -126,6 +155,8 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
                 keyId: "pk_legacy",
                 stepUpKeyId: "pk_stepup",
                 stepUpPublicKeyX963B64: "BAAA",
+                challenge: "key-chal-1",
+                rotationReason: .invalidationRecovery,
                 signedAt: "2026-12-30T09:00:00Z"
             )
         )
@@ -137,6 +168,7 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
             deviceId: "dev-1",
             stepUpKeyId: "pk_stepup",
             stepUpPublicKeyX963B64: "BAAA",
+            challenge: "key-chal-1",
             signedAt: "2026-12-30T09:00:00Z"
         )
         let expected = [
@@ -145,6 +177,7 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
             "dev-1",
             "pk_stepup",
             "BAAA",
+            "key-chal-1",
             "2026-12-30T09:00:00Z"
         ].joined(separator: "\n") + "\n"
         XCTAssertEqual(String(data: data, encoding: .utf8), expected)
@@ -155,6 +188,42 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
                 deviceId: "dev-1",
                 stepUpKeyId: "pk_stepup\r",
                 stepUpPublicKeyX963B64: "BAAA",
+                challenge: "key-chal-1",
+                signedAt: "2026-12-30T09:00:00Z"
+            )
+        )
+    }
+
+    func testRotatePrevCanonicalPreimageExactBytesAndValidation() throws {
+        let data = try StepUpKeyRotatePrevCanonicalPayload.buildPreimage(
+            rpId: "gate.example.test",
+            deviceId: "dev-1",
+            prevStepUpKeyId: "pk_old",
+            stepUpKeyId: "pk_new",
+            stepUpPublicKeyX963B64: "BAAA",
+            challenge: "key-chal-9",
+            signedAt: "2026-12-30T09:00:00Z"
+        )
+        let expected = [
+            "sentinel-gate-step-up-key-rotate-prev-v1",
+            "gate.example.test",
+            "dev-1",
+            "pk_old",
+            "pk_new",
+            "BAAA",
+            "key-chal-9",
+            "2026-12-30T09:00:00Z"
+        ].joined(separator: "\n") + "\n"
+        XCTAssertEqual(String(data: data, encoding: .utf8), expected)
+
+        XCTAssertThrowsError(
+            try StepUpKeyRotatePrevCanonicalPayload.buildPreimage(
+                rpId: "gate.example.test",
+                deviceId: "dev-1",
+                prevStepUpKeyId: "",
+                stepUpKeyId: "pk_new",
+                stepUpPublicKeyX963B64: "BAAA",
+                challenge: "key-chal-9",
                 signedAt: "2026-12-30T09:00:00Z"
             )
         )
@@ -196,15 +265,24 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
     }
 
     func testWireSerializationExactKeysAndMutualExclusion() throws {
+        let keyChalReq = StepUpKeyChallengeRequest(deviceId: "dev-1")
+        let keyChalObj = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(keyChalReq)) as? [String: Any]
+        )
+        XCTAssertEqual(Set(keyChalObj.keys), ["device_id"])
+
         let regReq = RegisterStepUpKeyRequest(
             rpId: "gate.example.test",
             deviceId: "dev-1",
             keyId: "pk_legacy",
             stepUpKeyId: "pk_stepup",
             stepUpPublicKeyX963B64: "BAAA",
+            challenge: "key-chal-1",
+            rotationReason: .initial,
             signedAt: "2026-12-30T09:00:00Z",
             deviceSignatureDerB64: "ZGV2",
-            stepUpPopSignatureDerB64: "cG9w"
+            stepUpPopSignatureDerB64: "cG9w",
+            previousStepUpSignatureDerB64: nil
         )
         let regObj = try XCTUnwrap(
             JSONSerialization.jsonObject(with: JSONEncoder().encode(regReq)) as? [String: Any]
@@ -217,11 +295,34 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
                 "key_id",
                 "step_up_key_id",
                 "step_up_public_key_x963_b64",
+                "challenge",
+                "rotation_reason",
                 "signed_at",
                 "device_signature_der_b64",
                 "step_up_pop_signature_der_b64"
             ]
         )
+        XCTAssertEqual(regObj["rotation_reason"] as? String, "initial")
+        XCTAssertNil(regObj["previous_step_up_signature_der_b64"])
+
+        let volReq = RegisterStepUpKeyRequest(
+            rpId: "gate.example.test",
+            deviceId: "dev-1",
+            keyId: "pk_legacy",
+            stepUpKeyId: "pk_stepup_2",
+            stepUpPublicKeyX963B64: "BAAA",
+            challenge: "key-chal-2",
+            rotationReason: .voluntary,
+            signedAt: "2026-12-30T09:00:00Z",
+            deviceSignatureDerB64: "ZGV2",
+            stepUpPopSignatureDerB64: "cG9w",
+            previousStepUpSignatureDerB64: "cHJldg=="
+        )
+        let volObj = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(volReq)) as? [String: Any]
+        )
+        XCTAssertEqual(volObj["rotation_reason"] as? String, "voluntary")
+        XCTAssertEqual(volObj["previous_step_up_signature_der_b64"] as? String, "cHJldg==")
 
         let chalReq = TierOverrideStepUpChallengeRequest(
             deviceId: "dev-1",
@@ -289,6 +390,7 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
         )
 
         XCTAssertEqual(stepUpStore.enrollCallCount, 1)
+        XCTAssertEqual(client.keyChallengeRequests.count, 1)
         XCTAssertEqual(client.registerRequests.count, 1)
         XCTAssertEqual(client.challengeRequests.count, 1)
         // Two step-up signatures: PoP during registration + challenge proof for downgrade
@@ -297,6 +399,9 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
         let reg = try XCTUnwrap(client.registerRequests.first)
         XCTAssertEqual(reg.keyId, legacyInfo.keyID)
         XCTAssertNotEqual(reg.stepUpKeyId, legacyInfo.keyID)
+        XCTAssertEqual(reg.challenge, "key-chal-1")
+        XCTAssertEqual(reg.rotationReason, .initial)
+        XCTAssertNil(reg.previousStepUpSignatureDerB64)
         let stepUpX963 = try XCTUnwrap(Data(base64Encoded: reg.stepUpPublicKeyX963B64))
         let stepUpPub = try P256.Signing.PublicKey(x963Representation: stepUpX963)
 
@@ -307,6 +412,8 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
             keyId: reg.keyId,
             stepUpKeyId: reg.stepUpKeyId,
             stepUpPublicKeyX963B64: reg.stepUpPublicKeyX963B64,
+            challenge: reg.challenge,
+            rotationReason: try XCTUnwrap(reg.rotationReason),
             signedAt: reg.signedAt
         )
         let devSigDER = try XCTUnwrap(Data(base64Encoded: reg.deviceSignatureDerB64))
@@ -319,6 +426,7 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
             deviceId: reg.deviceId,
             stepUpKeyId: reg.stepUpKeyId,
             stepUpPublicKeyX963B64: reg.stepUpPublicKeyX963B64,
+            challenge: reg.challenge,
             signedAt: reg.signedAt
         )
         let popSigDER = try XCTUnwrap(Data(base64Encoded: reg.stepUpPopSignatureDerB64))
@@ -438,7 +546,11 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
             target: "green"
         )
         XCTAssertEqual(stepUpStore.enrollCallCount, 1)
+        XCTAssertEqual(client.keyChallengeRequests.count, 1)
         XCTAssertEqual(client.registerRequests.count, 1)
+        XCTAssertEqual(client.registerRequests.first?.rotationReason, .invalidationRecovery)
+        XCTAssertEqual(client.registerRequests.first?.challenge, "key-chal-1")
+        XCTAssertNil(client.registerRequests.first?.previousStepUpSignatureDerB64)
         XCTAssertNotEqual(client.registerRequests.first?.stepUpKeyId, initialKeyId)
         XCTAssertEqual(client.challengeRequests.count, 2)
         if case .deviceKeyStepUp(let stepUpProof) = proof {
@@ -813,6 +925,14 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
         _ = try legacyStore.enrollNewKey()
         let stepUpStore = SoftwareStepUpKeyStore()
         let client = MockStepUpClient()
+        client.keyChallengeHandler = { req, _, _ in
+            StepUpKeyChallengeResponse(
+                rpId: "sentinel.custom-rp.example",
+                deviceId: req.deviceId,
+                challenge: "key-chal-custom-rp",
+                expiresAt: "2026-12-30T09:02:00Z"
+            )
+        }
 
         client.challengeHandler = { req, _, _ in
             let info = try XCTUnwrap(stepUpStore.peekExistingKeyInfo())
@@ -883,5 +1003,47 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
         } else {
             XCTFail("Expected pendingLocalCleanup when step-up key delete fails, got \(state.pairingState)")
         }
+    }
+
+    func testVoluntaryRotationIncludesPreviousStepUpKeyCoSignature() async throws {
+        let legacyStore = SoftwareDeviceKeyStore()
+        _ = try legacyStore.enrollNewKey()
+        let oldKey = P256.Signing.PrivateKey()
+        let oldStore = SoftwareStepUpKeyStore(privateKey: oldKey)
+        let oldInfo = SoftwareStepUpKeyStore.keyInfo(for: oldKey)
+        let newStore = SoftwareStepUpKeyStore()
+        let client = MockStepUpClient()
+        let provider = DeviceKeyStepUpProvider(
+            client: client,
+            legacyKeyStore: legacyStore,
+            stepUpKeyStore: oldStore,
+            nowProvider: { self.fixedDate }
+        )
+
+        let resp = try await provider.rotateStepUpKeyVoluntarily(
+            endpointRaw: "https://gate.example.test",
+            rpId: "gate.example.test",
+            deviceId: "dev-ios-1",
+            newKeyStore: newStore
+        )
+        XCTAssertTrue(resp.rotated)
+        XCTAssertEqual(resp.rotationReason, .voluntary)
+        XCTAssertEqual(client.keyChallengeRequests.count, 1)
+        let reg = try XCTUnwrap(client.registerRequests.first)
+        XCTAssertEqual(reg.rotationReason, .voluntary)
+        XCTAssertEqual(reg.challenge, "key-chal-1")
+        let prevSigB64 = try XCTUnwrap(reg.previousStepUpSignatureDerB64)
+        let prevSigDER = try XCTUnwrap(Data(base64Encoded: prevSigB64))
+        let prevSig = try P256.Signing.ECDSASignature(derRepresentation: prevSigDER)
+        let prevPreimage = try StepUpKeyRotatePrevCanonicalPayload.buildPreimage(
+            rpId: reg.rpId,
+            deviceId: reg.deviceId,
+            prevStepUpKeyId: oldInfo.keyID,
+            stepUpKeyId: reg.stepUpKeyId,
+            stepUpPublicKeyX963B64: reg.stepUpPublicKeyX963B64,
+            challenge: reg.challenge,
+            signedAt: reg.signedAt
+        )
+        XCTAssertTrue(oldKey.publicKey.isValidSignature(prevSig, for: prevPreimage))
     }
 }
