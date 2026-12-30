@@ -992,6 +992,7 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
             }
             func enrollNewKey() throws -> DeviceKeyInfo { throw SigningError.keyGenerationFailed("unused") }
             func sign(preimage: Data, localizedReason: String) async throws -> Data { throw SigningError.signingFailed("unused") }
+            func promote(from stagedStore: StepUpKeyStoring) throws {}
             func deleteKey() throws {
                 deleteCallCount += 1
                 throw SigningError.signingFailed("Keychain delete failed")
@@ -1168,5 +1169,150 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
             signedAt: reg.signedAt
         )
         XCTAssertTrue(oldKey.publicKey.isValidSignature(prevSig, for: prevPreimage))
+    }
+
+    func testVoluntaryRotationPromotesNewKeyAndScopesMetadataCache() async throws {
+        // 1. Metadata cache accounts are strictly scoped by keyTag (zero cross-tag pollution).
+        let accV1 = SecureEnclaveStepUpKeyStore.metadataAccount(for: SecureEnclaveStepUpKeyStore.defaultKeyTag)
+        let accV2 = SecureEnclaveStepUpKeyStore.metadataAccount(for: SecureEnclaveStepUpKeyStore.alternateKeyTag)
+        XCTAssertNotEqual(accV1, accV2)
+
+        // 2. End-to-end promotion: after voluntary rotation succeeds, subsequent obtainStepUpProof
+        //    must use the NEW key and fail verification against the OLD public key.
+        let legacyStore = SoftwareDeviceKeyStore()
+        _ = try legacyStore.enrollNewKey()
+        let oldKey = P256.Signing.PrivateKey()
+        let activeStore = SoftwareStepUpKeyStore(privateKey: oldKey)
+        let oldInfo = SoftwareStepUpKeyStore.keyInfo(for: oldKey)
+        let stagingStore = SoftwareStepUpKeyStore()
+        let client = MockStepUpClient()
+
+        let provider = DeviceKeyStepUpProvider(
+            client: client,
+            legacyKeyStore: legacyStore,
+            stepUpKeyStore: activeStore,
+            stagingKeyStoreFactory: { stagingStore },
+            nowProvider: { self.fixedDate }
+        )
+
+        let rotResp = try await provider.rotateStepUpKeyVoluntarily(
+            endpointRaw: "https://gate.example.test",
+            rpId: "gate.example.test",
+            deviceId: "dev-ios-1"
+        )
+        let newKeyId = rotResp.stepUpKeyId
+        XCTAssertNotEqual(newKeyId, oldInfo.keyID)
+        XCTAssertEqual(try activeStore.peekExistingKeyInfo()?.keyID, newKeyId)
+        XCTAssertNil(try stagingStore.peekExistingKeyInfo(), "Staging store should be emptied on promotion")
+
+        let newPubX963 = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(client.registerRequests.first?.stepUpPublicKeyX963B64)))
+        let newPubKey = try P256.Signing.PublicKey(x963Representation: newPubX963)
+
+        client.challengeHandler = { req, _, _ in
+            let currentKeyId = try XCTUnwrap(try activeStore.peekExistingKeyInfo()?.keyID)
+            XCTAssertEqual(currentKeyId, newKeyId)
+            return TierOverrideStepUpChallengeResponse(
+                rpId: "gate.example.test",
+                deviceId: req.deviceId,
+                stepUpKeyId: currentKeyId,
+                challenge: "chal-after-promote",
+                actionBinding: req.actionBinding,
+                expiresAt: "2026-12-30T09:05:00Z"
+            )
+        }
+
+        let proof = try await provider.obtainStepUpProof(
+            endpointRaw: "https://gate.example.test",
+            rpId: "gate.example.test",
+            deviceId: "dev-ios-1",
+            changeId: "chg-post-rot",
+            category: "merge",
+            target: "green"
+        )
+        guard case .deviceKeyStepUp(let stepUpProof) = proof else {
+            return XCTFail("Expected deviceKeyStepUp proof")
+        }
+        let preimage = try TierOverrideStepUpCanonicalPayload.buildPreimage(
+            rpId: "gate.example.test",
+            deviceId: "dev-ios-1",
+            stepUpKeyId: newKeyId,
+            changeId: "chg-post-rot",
+            category: "merge",
+            target: "green",
+            challenge: "chal-after-promote"
+        )
+        let sigDER = try XCTUnwrap(Data(base64Encoded: stepUpProof.signatureDerB64))
+        let sig = try P256.Signing.ECDSASignature(derRepresentation: sigDER)
+        XCTAssertTrue(newPubKey.isValidSignature(sig, for: preimage), "Post-rotation proof must verify against NEW key")
+        XCTAssertFalse(oldKey.publicKey.isValidSignature(sig, for: preimage), "Post-rotation proof must NOT verify against OLD key")
+    }
+
+    func testFailedVoluntaryRotationKeepsOldActiveKeyAndDiscardsStaging() async throws {
+        let legacyStore = SoftwareDeviceKeyStore()
+        _ = try legacyStore.enrollNewKey()
+        let oldKey = P256.Signing.PrivateKey()
+        let activeStore = SoftwareStepUpKeyStore(privateKey: oldKey)
+        let oldInfo = SoftwareStepUpKeyStore.keyInfo(for: oldKey)
+        let stagingStore = SoftwareStepUpKeyStore()
+        let client = MockStepUpClient()
+        client.registerHandler = { _, _, _ in
+            throw PairingError.httpError(statusCode: 500, code: "server_error", message: "Simulated rejection")
+        }
+
+        let provider = DeviceKeyStepUpProvider(
+            client: client,
+            legacyKeyStore: legacyStore,
+            stepUpKeyStore: activeStore,
+            stagingKeyStoreFactory: { stagingStore },
+            nowProvider: { self.fixedDate }
+        )
+
+        do {
+            _ = try await provider.rotateStepUpKeyVoluntarily(
+                endpointRaw: "https://gate.example.test",
+                rpId: "gate.example.test",
+                deviceId: "dev-ios-1"
+            )
+            XCTFail("Expected voluntary rotation failure")
+        } catch {
+            // expected
+        }
+
+        XCTAssertEqual(stagingStore.deleteCallCount, 1, "Staging key must be discarded on failure")
+        XCTAssertEqual(try activeStore.peekExistingKeyInfo()?.keyID, oldInfo.keyID, "Active key metadata must remain OLD key")
+
+        client.challengeHandler = { req, _, _ in
+            TierOverrideStepUpChallengeResponse(
+                rpId: "gate.example.test",
+                deviceId: req.deviceId,
+                stepUpKeyId: oldInfo.keyID,
+                challenge: "chal-old-intact",
+                actionBinding: req.actionBinding,
+                expiresAt: "2026-12-30T09:05:00Z"
+            )
+        }
+        let proof = try await provider.obtainStepUpProof(
+            endpointRaw: "https://gate.example.test",
+            rpId: "gate.example.test",
+            deviceId: "dev-ios-1",
+            changeId: "chg-after-fail",
+            category: "merge",
+            target: "green"
+        )
+        guard case .deviceKeyStepUp(let stepUpProof) = proof else {
+            return XCTFail("Expected deviceKeyStepUp proof")
+        }
+        let preimage = try TierOverrideStepUpCanonicalPayload.buildPreimage(
+            rpId: "gate.example.test",
+            deviceId: "dev-ios-1",
+            stepUpKeyId: oldInfo.keyID,
+            changeId: "chg-after-fail",
+            category: "merge",
+            target: "green",
+            challenge: "chal-old-intact"
+        )
+        let sigDER = try XCTUnwrap(Data(base64Encoded: stepUpProof.signatureDerB64))
+        let sig = try P256.Signing.ECDSASignature(derRepresentation: sigDER)
+        XCTAssertTrue(oldKey.publicKey.isValidSignature(sig, for: preimage), "Old key must remain active and usable after failed rotation")
     }
 }

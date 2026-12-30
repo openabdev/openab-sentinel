@@ -367,6 +367,8 @@ protocol StepUpKeyStoring {
     func enrollNewKey() throws -> DeviceKeyInfo
     /// Produces an ECDSA-P256-SHA256 ASN.1 DER signature using a bound `LAContext`.
     func sign(preimage: Data, localizedReason: String) async throws -> Data
+    /// Promotes a staged key store to become the active signing key after server acceptance.
+    func promote(from stagedStore: StepUpKeyStoring) throws
     /// Explicitly deletes the dedicated step-up key material (used on unpair or rotation).
     func deleteKey() throws
 }
@@ -379,16 +381,62 @@ protocol StepUpKeyStoring {
 /// and verifies biometrics inside the Secure Enclave (never a detached UI-only check).
 final class SecureEnclaveStepUpKeyStore: StepUpKeyStoring {
     static let defaultKeyTag = "com.ttmuse.sentinel.step-up-signing-key.v1"
-    static let stagingKeyTag = "com.ttmuse.sentinel.step-up-signing-key.staging.v1"
+    static let alternateKeyTag = "com.ttmuse.sentinel.step-up-signing-key.v2"
+    static let activeKeyTagDefaultsKey = "com.ttmuse.sentinel.step-up-active-key-tag"
     private static let metadataService = "com.ttmuse.sentinel.step-up-key-meta"
-    private static let metadataAccount = "public_key_info_v1"
 
-    private let keyTag: Data
+    private let userDefaults: UserDefaults
+    private let persistsActiveTag: Bool
+    private(set) var activeKeyTagString: String
+    private var keyTag: Data
+    private var metadataAccount: String
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    init(keyTag: String = SecureEnclaveStepUpKeyStore.defaultKeyTag) {
-        self.keyTag = Data(keyTag.utf8)
+    init(
+        keyTag: String? = nil,
+        userDefaults: UserDefaults = .standard
+    ) {
+        self.userDefaults = userDefaults
+        if let keyTag {
+            self.persistsActiveTag = false
+            self.activeKeyTagString = keyTag
+        } else {
+            self.persistsActiveTag = true
+            let saved = userDefaults.string(forKey: Self.activeKeyTagDefaultsKey)
+            self.activeKeyTagString = (saved?.isEmpty == false) ? saved! : Self.defaultKeyTag
+        }
+        self.keyTag = Data(self.activeKeyTagString.utf8)
+        self.metadataAccount = Self.metadataAccount(for: self.activeKeyTagString)
+    }
+
+    static func metadataAccount(for keyTag: String) -> String {
+        let digest = SHA256.hash(data: Data(keyTag.utf8))
+        let hex = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+        return "public_key_info_v1.\(hex)"
+    }
+
+    func nextStagingKeyTag() -> String {
+        activeKeyTagString == Self.defaultKeyTag ? Self.alternateKeyTag : Self.defaultKeyTag
+    }
+
+    func promote(from stagedStore: StepUpKeyStoring) throws {
+        guard let staged = stagedStore as? SecureEnclaveStepUpKeyStore else {
+            throw StepUpKeyError.invalidResponse("Incompatible step-up key store type during promotion")
+        }
+        let newTag = staged.activeKeyTagString
+        guard newTag != activeKeyTagString else {
+            return
+        }
+        let oldTag = activeKeyTagString
+        if persistsActiveTag {
+            userDefaults.set(newTag, forKey: Self.activeKeyTagDefaultsKey)
+        }
+        self.activeKeyTagString = newTag
+        self.keyTag = Data(newTag.utf8)
+        self.metadataAccount = Self.metadataAccount(for: newTag)
+        // Best-effort retire previous slot after active pointer swap.
+        Self.deleteKeyMaterialAndMetadata(for: oldTag)
     }
 
     static func peekKeyInfo(lookup: () throws -> DeviceKeyInfo) throws -> DeviceKeyInfo? {
@@ -487,17 +535,35 @@ final class SecureEnclaveStepUpKeyStore: StepUpKeyStoring {
 
     func deleteKey() throws {
         clearCachedKeyInfo()
+        let status = Self.deleteKeyMaterial(for: activeKeyTagString)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw SigningError.signingFailed("Failed to delete step-up signing key (OSStatus \(status))")
+        }
+        if persistsActiveTag {
+            // Also clean up any leftover alternate slot on unpair.
+            Self.deleteKeyMaterialAndMetadata(for: nextStagingKeyTag())
+        }
+    }
+
+    private static func deleteKeyMaterial(for tag: String) -> OSStatus {
         let deleteQuery: [String: Any] = [
             kSecClass as String: kSecClassKey,
-            kSecAttrApplicationTag as String: keyTag,
+            kSecAttrApplicationTag as String: Data(tag.utf8),
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
             kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
             kSecAttrTokenID as String: kSecAttrTokenIDSecureEnclave
         ]
-        let status = SecItemDelete(deleteQuery as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw SigningError.signingFailed("Failed to delete step-up signing key (OSStatus \(status))")
-        }
+        return SecItemDelete(deleteQuery as CFDictionary)
+    }
+
+    private static func deleteKeyMaterialAndMetadata(for tag: String) {
+        _ = deleteKeyMaterial(for: tag)
+        let metaQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: metadataService,
+            kSecAttrAccount as String: metadataAccount(for: tag)
+        ]
+        SecItemDelete(metaQuery as CFDictionary)
     }
 
     private func makeNonInteractiveContext() -> LAContext {
@@ -602,7 +668,7 @@ final class SecureEnclaveStepUpKeyStore: StepUpKeyStoring {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.metadataService,
-            kSecAttrAccount as String: Self.metadataAccount,
+            kSecAttrAccount as String: metadataAccount,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
@@ -619,7 +685,7 @@ final class SecureEnclaveStepUpKeyStore: StepUpKeyStoring {
         let matchQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.metadataService,
-            kSecAttrAccount as String: Self.metadataAccount
+            kSecAttrAccount as String: metadataAccount
         ]
         let attributes: [String: Any] = [
             kSecValueData as String: data,
@@ -638,7 +704,7 @@ final class SecureEnclaveStepUpKeyStore: StepUpKeyStoring {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.metadataService,
-            kSecAttrAccount as String: Self.metadataAccount
+            kSecAttrAccount as String: metadataAccount
         ]
         SecItemDelete(query as CFDictionary)
     }
@@ -693,6 +759,17 @@ final class SoftwareStepUpKeyStore: StepUpKeyStoring {
         } catch {
             throw SigningError.signingFailed(error.localizedDescription)
         }
+    }
+
+    func promote(from stagedStore: StepUpKeyStoring) throws {
+        guard let staged = stagedStore as? SoftwareStepUpKeyStore,
+              let newKey = staged.privateKey else {
+            throw StepUpKeyError.invalidResponse("Incompatible or empty staged software step-up key store")
+        }
+        self.privateKey = newKey
+        self.signError = nil
+        self.peekError = nil
+        staged.privateKey = nil
     }
 
     func deleteKey() throws {
@@ -893,12 +970,14 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding, TierOverrideSt
         self.legacyKeyStore = legacyKeyStore
         self.stepUpKeyStore = stepUpKeyStore
         self.stagingKeyStoreFactory = stagingKeyStoreFactory ?? {
-            #if DEBUG && targetEnvironment(simulator)
-            if !(stepUpKeyStore is SecureEnclaveStepUpKeyStore) {
-                return SoftwareStepUpKeyStore()
+            if let seStore = stepUpKeyStore as? SecureEnclaveStepUpKeyStore {
+                return SecureEnclaveStepUpKeyStore(keyTag: seStore.nextStagingKeyTag())
             }
+            #if DEBUG && targetEnvironment(simulator)
+            return SoftwareStepUpKeyStore()
+            #else
+            return SecureEnclaveStepUpKeyStore(keyTag: SecureEnclaveStepUpKeyStore.alternateKeyTag)
             #endif
-            return SecureEnclaveStepUpKeyStore(keyTag: SecureEnclaveStepUpKeyStore.stagingKeyTag)
         }
         self.nowProvider = nowProvider
         self.bearerTokenProvider = bearerTokenProvider
@@ -1150,7 +1229,7 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding, TierOverrideSt
         let prevKeyInfo = try stepUpKeyStore.loadExistingKeyInfo()
         let newKeyInfo = try newKeyStore.enrollNewKey()
         do {
-            return try await registerExistingStepUpKey(
+            let resp = try await registerExistingStepUpKey(
                 stepUpKeyInfo: newKeyInfo,
                 signingStore: newKeyStore,
                 endpointRaw: endpointRaw,
@@ -1163,6 +1242,8 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding, TierOverrideSt
                 },
                 bearerToken: bearerToken ?? bearerTokenProvider()
             )
+            try stepUpKeyStore.promote(from: newKeyStore)
+            return resp
         } catch {
             try? newKeyStore.deleteKey()
             throw error
