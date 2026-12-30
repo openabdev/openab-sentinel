@@ -901,25 +901,63 @@ data class TierOverridePasskeyAssertion(
         .put("signature_b64", signatureB64)
 }
 
+enum class StepUpKeyRotationReason(val wireValue: String) {
+    INITIAL("initial"),
+    VOLUNTARY("voluntary"),
+    INVALIDATION_RECOVERY("invalidation_recovery");
+
+    companion object {
+        fun fromWire(value: String): StepUpKeyRotationReason? =
+            entries.firstOrNull { it.wireValue == value }
+    }
+}
+
+data class StepUpKeyChallengeResponse(
+    val rpId: String,
+    val deviceId: String,
+    val challenge: String,
+    val expiresAt: String
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): StepUpKeyChallengeResponse = StepUpKeyChallengeResponse(
+            rpId = obj.getString("rp_id"),
+            deviceId = obj.getString("device_id"),
+            challenge = obj.getString("challenge"),
+            expiresAt = obj.getString("expires_at")
+        )
+    }
+}
+
 data class RegisterStepUpKeyRequest(
     val rpId: String,
     val deviceId: String,
     val keyId: String,
     val stepUpKeyId: String,
     val stepUpPublicKeyX963B64: String,
+    val challenge: String,
+    val rotationReason: StepUpKeyRotationReason? = null,
     val signedAt: String,
     val deviceSignatureDerB64: String,
-    val stepUpPopSignatureDerB64: String
+    val stepUpPopSignatureDerB64: String,
+    val previousStepUpSignatureDerB64: String? = null
 ) {
-    fun toJson(): JSONObject = JSONObject()
-        .put("rp_id", rpId)
-        .put("device_id", deviceId)
-        .put("key_id", keyId)
-        .put("step_up_key_id", stepUpKeyId)
-        .put("step_up_public_key_x963_b64", stepUpPublicKeyX963B64)
-        .put("signed_at", signedAt)
-        .put("device_signature_der_b64", deviceSignatureDerB64)
-        .put("step_up_pop_signature_der_b64", stepUpPopSignatureDerB64)
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("rp_id", rpId)
+        put("device_id", deviceId)
+        put("key_id", keyId)
+        put("step_up_key_id", stepUpKeyId)
+        put("step_up_public_key_x963_b64", stepUpPublicKeyX963B64)
+        put("challenge", challenge)
+        if (rotationReason != null) {
+            put("rotation_reason", rotationReason.wireValue)
+        }
+        put("signed_at", signedAt)
+        put("device_signature_der_b64", deviceSignatureDerB64)
+        put("step_up_pop_signature_der_b64", stepUpPopSignatureDerB64)
+        if (previousStepUpSignatureDerB64 != null) {
+            put("previous_step_up_signature_der_b64", previousStepUpSignatureDerB64)
+        }
+    }
 }
 
 data class RegisterStepUpKeyResponse(
@@ -927,16 +965,25 @@ data class RegisterStepUpKeyResponse(
     val deviceId: String,
     val stepUpKeyId: String,
     val registeredAt: String,
-    val rotated: Boolean
+    val rotated: Boolean,
+    val rotationReason: StepUpKeyRotationReason,
+    val broadcast: BroadcastResult = BroadcastResult()
 ) {
     companion object {
-        fun fromJson(obj: JSONObject): RegisterStepUpKeyResponse = RegisterStepUpKeyResponse(
-            rpId = obj.getString("rp_id"),
-            deviceId = obj.getString("device_id"),
-            stepUpKeyId = obj.getString("step_up_key_id"),
-            registeredAt = obj.getString("registered_at"),
-            rotated = obj.optBoolean("rotated", false)
-        )
+        fun fromJson(obj: JSONObject): RegisterStepUpKeyResponse {
+            val rawReason = obj.optString("rotation_reason", "")
+            val reason = StepUpKeyRotationReason.fromWire(rawReason)
+                ?: throw IllegalArgumentException("Invalid step-up rotation_reason: '$rawReason'")
+            return RegisterStepUpKeyResponse(
+                rpId = obj.getString("rp_id"),
+                deviceId = obj.getString("device_id"),
+                stepUpKeyId = obj.getString("step_up_key_id"),
+                registeredAt = obj.getString("registered_at"),
+                rotated = obj.optBoolean("rotated", false),
+                rotationReason = reason,
+                broadcast = BroadcastResult.fromJson(obj.optJSONObject("broadcast"))
+            )
+        }
     }
 }
 

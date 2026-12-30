@@ -9,6 +9,7 @@ import com.ttmuse.sentinel.model.SignedDecisionRequest
 import com.ttmuse.sentinel.model.PasskeyAuthOptionsResponse
 import com.ttmuse.sentinel.model.RegisterStepUpKeyRequest
 import com.ttmuse.sentinel.model.RegisterStepUpKeyResponse
+import com.ttmuse.sentinel.model.StepUpKeyChallengeResponse
 import com.ttmuse.sentinel.model.TierOverrideActionBinding
 import com.ttmuse.sentinel.model.TierOverrideStepUpChallengeResponse
 import com.ttmuse.sentinel.model.TierOverridesResponse
@@ -240,6 +241,30 @@ class GateClient(
             throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
         }
         return PasskeyAuthOptionsResponse.fromJson(JSONObject(resp.body))
+    }
+
+    /**
+     * Requests a single-use challenge before registering or rotating a dedicated biometric-bound
+     * step-up key (`POST /api/v1/tier-overrides/step-up/key/challenge`, `#547`).
+     */
+    fun requestStepUpKeyChallenge(
+        endpointRaw: String,
+        deviceId: String,
+        bearerToken: String? = null
+    ): StepUpKeyChallengeResponse {
+        val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
+        val url = UrlNormalizer.buildUrl(baseUrl, "/api/v1/tier-overrides/step-up/key/challenge")
+        val headers = if (!bearerToken.isNullOrBlank()) {
+            mapOf("Authorization" to "Bearer $bearerToken")
+        } else {
+            emptyMap()
+        }
+        val body = JSONObject().put("device_id", deviceId)
+        val resp = transport.postJson(url, body.toString(), headers)
+        if (resp.code != 200) {
+            throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
+        }
+        return StepUpKeyChallengeResponse.fromJson(JSONObject(resp.body))
     }
 
     /**

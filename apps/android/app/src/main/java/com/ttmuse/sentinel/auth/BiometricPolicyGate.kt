@@ -14,6 +14,7 @@ import com.ttmuse.sentinel.model.TierOverridePasskeyAssertion
 import com.ttmuse.sentinel.model.TierOverridesResponse
 import com.ttmuse.sentinel.model.UpdateTierOverrideRequest
 import com.ttmuse.sentinel.crypto.CanonicalPayloads
+import com.ttmuse.sentinel.crypto.StepUpKeyError
 import com.ttmuse.sentinel.net.GateClient
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
@@ -233,7 +234,8 @@ interface TierOverrideStepUpProvider {
  */
 class TierOverrideMutationCoordinator(
     private val biometricGate: BiometricPolicyGate,
-    private val stepUpProvider: TierOverrideStepUpProvider?
+    private val stepUpProvider: TierOverrideStepUpProvider?,
+    private val fallbackStepUpProvider: TierOverrideStepUpProvider? = null
 ) {
     suspend fun submit(
         gateClient: GateClient,
@@ -254,21 +256,35 @@ class TierOverrideMutationCoordinator(
         val proof: TierOverrideStepUpProof? = if (currentTier.isDowngradeTo(targetTier)) {
             val provider = stepUpProvider
                 ?: throw SecurityException("Step-up provider is not configured on this device.")
-            if (provider.requiresSeparateBiometricPrompt) {
-                val auth = biometricGate.authorizeTierChange(category, currentTier, targetTier)
-                if (auth !is BiometricGateResult.Allowed || !auth.verified) {
-                    val reason = (auth as? BiometricGateResult.Denied)?.reason
-                        ?: "Biometric verification required to lower action tier."
-                    throw SecurityException(reason)
+            suspend fun runProvider(active: TierOverrideStepUpProvider): TierOverrideStepUpProof {
+                if (active.requiresSeparateBiometricPrompt) {
+                    val auth = biometricGate.authorizeTierChange(category, currentTier, targetTier)
+                    if (auth !is BiometricGateResult.Allowed || !auth.verified) {
+                        val reason = (auth as? BiometricGateResult.Denied)?.reason
+                            ?: "Biometric verification required to lower action tier."
+                        throw SecurityException(reason)
+                    }
+                }
+                return active.obtainActionBoundStepUp(
+                    endpointRaw = endpointRaw,
+                    deviceId = deviceId,
+                    changeId = changeId,
+                    category = category,
+                    target = targetStr
+                )
+            }
+            try {
+                runProvider(provider)
+            } catch (err: Exception) {
+                val fallback = fallbackStepUpProvider
+                val canFallback = fallback != null &&
+                    (err is StepUpKeyError.BiometricUnavailable || err is StepUpKeyError.HardwareKeyRequired)
+                if (canFallback) {
+                    runProvider(fallback!!)
+                } else {
+                    throw err
                 }
             }
-            provider.obtainActionBoundStepUp(
-                endpointRaw = endpointRaw,
-                deviceId = deviceId,
-                changeId = changeId,
-                category = category,
-                target = targetStr
-            )
         } else {
             null
         }

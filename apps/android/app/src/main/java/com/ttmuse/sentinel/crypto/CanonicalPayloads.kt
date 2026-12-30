@@ -20,6 +20,7 @@ object CanonicalPayloads {
     const val TIER_OVERRIDE_STEP_UP_DOMAIN = "sentinel-gate-tier-override-step-up-v1"
     const val STEP_UP_KEY_REGISTER_DOMAIN = "sentinel-gate-step-up-key-register-v1"
     const val STEP_UP_KEY_POP_DOMAIN = "sentinel-gate-step-up-key-pop-v1"
+    const val STEP_UP_KEY_ROTATE_PREV_DOMAIN = "sentinel-gate-step-up-key-rotate-prev-v1"
 
     private val RFC3339_SECONDS: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'").withZone(ZoneOffset.UTC)
@@ -245,6 +246,8 @@ object CanonicalPayloads {
      * {key_id}\n
      * {step_up_key_id}\n
      * {step_up_public_key_x963_b64}\n
+     * {challenge}\n
+     * {rotation_reason}\n
      * {signed_at}\n
      * ```
      */
@@ -254,6 +257,8 @@ object CanonicalPayloads {
         keyId: String,
         stepUpKeyId: String,
         stepUpPublicKeyX963B64: String,
+        challenge: String,
+        rotationReason: String,
         signedAt: String
     ): ByteArray {
         validatePreimageField("rp_id", rpId)
@@ -261,6 +266,8 @@ object CanonicalPayloads {
         validatePreimageField("key_id", keyId)
         validatePreimageField("step_up_key_id", stepUpKeyId)
         validatePreimageField("step_up_public_key_x963_b64", stepUpPublicKeyX963B64)
+        validatePreimageField("challenge", challenge)
+        validatePreimageField("rotation_reason", rotationReason)
         validatePreimageField("signed_at", signedAt)
 
         val text = buildString {
@@ -270,6 +277,8 @@ object CanonicalPayloads {
             append(keyId).append('\n')
             append(stepUpKeyId).append('\n')
             append(stepUpPublicKeyX963B64).append('\n')
+            append(challenge).append('\n')
+            append(rotationReason).append('\n')
             append(signedAt).append('\n')
         }
         return text.toByteArray(Charsets.UTF_8)
@@ -284,6 +293,7 @@ object CanonicalPayloads {
      * {device_id}\n
      * {step_up_key_id}\n
      * {step_up_public_key_x963_b64}\n
+     * {challenge}\n
      * {signed_at}\n
      * ```
      */
@@ -292,12 +302,14 @@ object CanonicalPayloads {
         deviceId: String,
         stepUpKeyId: String,
         stepUpPublicKeyX963B64: String,
+        challenge: String,
         signedAt: String
     ): ByteArray {
         validatePreimageField("rp_id", rpId)
         validatePreimageField("device_id", deviceId)
         validatePreimageField("step_up_key_id", stepUpKeyId)
         validatePreimageField("step_up_public_key_x963_b64", stepUpPublicKeyX963B64)
+        validatePreimageField("challenge", challenge)
         validatePreimageField("signed_at", signedAt)
 
         val text = buildString {
@@ -306,6 +318,51 @@ object CanonicalPayloads {
             append(deviceId).append('\n')
             append(stepUpKeyId).append('\n')
             append(stepUpPublicKeyX963B64).append('\n')
+            append(challenge).append('\n')
+            append(signedAt).append('\n')
+        }
+        return text.toByteArray(Charsets.UTF_8)
+    }
+
+    /**
+     * Canonical co-signature preimage signed by the PREVIOUS dedicated step-up key during a
+     * voluntary rotation (`#547`):
+     * ```
+     * sentinel-gate-step-up-key-rotate-prev-v1\n
+     * {rp_id}\n
+     * {device_id}\n
+     * {prev_step_up_key_id}\n
+     * {step_up_key_id}\n
+     * {step_up_public_key_x963_b64}\n
+     * {challenge}\n
+     * {signed_at}\n
+     * ```
+     */
+    fun buildStepUpKeyRotatePrevPreimage(
+        rpId: String,
+        deviceId: String,
+        prevStepUpKeyId: String,
+        stepUpKeyId: String,
+        stepUpPublicKeyX963B64: String,
+        challenge: String,
+        signedAt: String
+    ): ByteArray {
+        validatePreimageField("rp_id", rpId)
+        validatePreimageField("device_id", deviceId)
+        validatePreimageField("prev_step_up_key_id", prevStepUpKeyId)
+        validatePreimageField("step_up_key_id", stepUpKeyId)
+        validatePreimageField("step_up_public_key_x963_b64", stepUpPublicKeyX963B64)
+        validatePreimageField("challenge", challenge)
+        validatePreimageField("signed_at", signedAt)
+
+        val text = buildString {
+            append(STEP_UP_KEY_ROTATE_PREV_DOMAIN).append('\n')
+            append(rpId).append('\n')
+            append(deviceId).append('\n')
+            append(prevStepUpKeyId).append('\n')
+            append(stepUpKeyId).append('\n')
+            append(stepUpPublicKeyX963B64).append('\n')
+            append(challenge).append('\n')
             append(signedAt).append('\n')
         }
         return text.toByteArray(Charsets.UTF_8)

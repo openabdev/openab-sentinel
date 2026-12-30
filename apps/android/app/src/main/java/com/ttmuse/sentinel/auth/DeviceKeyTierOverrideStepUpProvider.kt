@@ -6,6 +6,7 @@ import com.ttmuse.sentinel.crypto.StepUpKeyError
 import com.ttmuse.sentinel.crypto.StepUpKeyMetadata
 import com.ttmuse.sentinel.crypto.StepUpKeyStoring
 import com.ttmuse.sentinel.model.RegisterStepUpKeyRequest
+import com.ttmuse.sentinel.model.StepUpKeyRotationReason
 import com.ttmuse.sentinel.model.TierOverrideActionBinding
 import com.ttmuse.sentinel.model.TierOverrideDeviceKeyStepUp
 import com.ttmuse.sentinel.model.TierOverrideStepUpChallengeResponse
@@ -19,17 +20,19 @@ import java.util.UUID
 
 /**
  * Production [TierOverrideStepUpProvider] backed by a dedicated biometric-bound Android Keystore
- * P-256 key (`#547` Option 2):
+ * P-256 key (`#547` Option 2, aligned to frozen `#548 @ 04b6507` wire contract):
  *
- * 1. Ensures a dedicated hardware-backed step-up key exists locally and is registered on the
- *    server via `POST /api/v1/tier-overrides/step-up/key` (authenticated by the enrolled legacy
- *    device key plus a real `BiometricPrompt.CryptoObject` proof-of-possession signature from
- *    a staging-alias key).
- * 2. Requests a single-use, action-bound challenge via `POST /api/v1/tier-overrides/step-up/challenge`.
- * 3. Allows at most **one** registration/rotation attempt across all recovery triggers
+ * 1. Requests a single-use challenge via `POST /api/v1/tier-overrides/step-up/key/challenge`
+ *    before registering or rotating a step-up key.
+ * 2. Registers or rotates via `POST /api/v1/tier-overrides/step-up/key` using a staging alias
+ *    with explicit `rotation_reason` (`initial` | `voluntary` | `invalidation_recovery`).
+ *    - Voluntary rotation co-signs `sentinel-gate-step-up-key-rotate-prev-v1` with the previous
+ *      active step-up key via `BiometricPrompt.CryptoObject`.
+ * 3. Requests a single-use, action-bound downgrade challenge via
+ *    `POST /api/v1/tier-overrides/step-up/challenge`.
+ * 4. Allows at most **one** registration/rotation attempt across all recovery triggers
  *    (missing key, `403 step_up_key_not_registered`, local/server key drift, or
  *    `KeyPermanentlyInvalidatedException` during `prepareSignature()` or post-biometric `sign()`).
- * 4. Fails closed on repeated mismatch, repeated invalidation, hardware-backing failure, or cancel.
  */
 class DeviceKeyTierOverrideStepUpProvider(
     private val gateClientProvider: () -> GateClient,
@@ -68,25 +71,39 @@ class DeviceKeyTierOverrideStepUpProvider(
 
         var registrationAttempted = false
 
-        suspend fun registerOnce(subtitle: String) {
+        suspend fun registerOnce(
+            rotationReason: StepUpKeyRotationReason,
+            subtitle: String
+        ) {
             if (registrationAttempted) {
                 throw StepUpKeyError.SigningFailed(
                     "Step-up key registration retry limit reached; please try again."
                 )
             }
             registrationAttempted = true
-            registerStepUpKey(endpointRaw, deviceId, reasonSubtitle = subtitle)
+            registerStepUpKey(
+                endpointRaw = endpointRaw,
+                deviceId = deviceId,
+                rotationReason = rotationReason,
+                reasonSubtitle = subtitle
+            )
         }
 
         var challengeResp: TierOverrideStepUpChallengeResponse = if (stepUpKeyStore.peekKeyMetadata() == null) {
-            registerOnce("Register hardware-bound step-up key for $category")
+            registerOnce(
+                rotationReason = StepUpKeyRotationReason.INITIAL,
+                subtitle = "Register hardware-bound step-up key for $category"
+            )
             requestChallenge(endpointRaw, deviceId, binding)
         } else {
             try {
                 requestChallenge(endpointRaw, deviceId, binding)
             } catch (err: GateHttpException) {
                 if (err.isStepUpKeyNotRegisteredError && !registrationAttempted) {
-                    registerOnce("Register hardware-bound step-up key for $category")
+                    registerOnce(
+                        rotationReason = StepUpKeyRotationReason.INITIAL,
+                        subtitle = "Register hardware-bound step-up key for $category"
+                    )
                     requestChallenge(endpointRaw, deviceId, binding)
                 } else {
                     throw err
@@ -104,7 +121,10 @@ class DeviceKeyTierOverrideStepUpProvider(
                         actual = localKey?.keyId
                     )
                 }
-                registerOnce("Rotate hardware-bound step-up key for $category")
+                registerOnce(
+                    rotationReason = StepUpKeyRotationReason.INVALIDATION_RECOVERY,
+                    subtitle = "Rotate hardware-bound step-up key for $category"
+                )
                 challengeResp = requestChallenge(endpointRaw, deviceId, binding)
                 val updatedLocal = stepUpKeyStore.peekKeyMetadata()
                 if (updatedLocal == null || updatedLocal.keyId != challengeResp.stepUpKeyId) {
@@ -142,7 +162,10 @@ class DeviceKeyTierOverrideStepUpProvider(
                 if (registrationAttempted) {
                     throw err
                 }
-                registerOnce("Re-register step-up key after biometric change")
+                registerOnce(
+                    rotationReason = StepUpKeyRotationReason.INVALIDATION_RECOVERY,
+                    subtitle = "Re-register step-up key after biometric change"
+                )
                 challengeResp = requestChallenge(endpointRaw, deviceId, binding)
                 val updatedLocal = stepUpKeyStore.peekKeyMetadata()
                 if (updatedLocal == null || updatedLocal.keyId != challengeResp.stepUpKeyId) {
@@ -156,9 +179,11 @@ class DeviceKeyTierOverrideStepUpProvider(
     }
 
     /**
-     * Generates a fresh hardware-verified biometric-bound step-up key under a staging alias,
-     * proves possession via `BiometricPrompt.CryptoObject`, signs the registration authorization
-     * with the enrolled legacy device key, and uploads it to `POST /api/v1/tier-overrides/step-up/key`.
+     * Requests a single-use key-registration challenge, generates a fresh hardware-verified
+     * biometric-bound step-up key under a staging alias, proves possession via
+     * `BiometricPrompt.CryptoObject`, signs the registration authorization with the enrolled
+     * legacy device key, and (for [StepUpKeyRotationReason.VOLUNTARY]) co-signs with the
+     * previous active step-up key.
      *
      * Only promotes the staging alias to active after the server accepts registration; on any
      * failure or cancel, discards the staging alias (best-effort) so the existing active key
@@ -167,11 +192,28 @@ class DeviceKeyTierOverrideStepUpProvider(
     suspend fun registerStepUpKey(
         endpointRaw: String,
         deviceId: String,
+        rotationReason: StepUpKeyRotationReason = StepUpKeyRotationReason.INITIAL,
         reasonSubtitle: String = "Bind this device's biometrics to authorize tier downgrades"
     ): StepUpKeyMetadata {
         val rpId = rpIdProvider()
         val enrolledKeyId = enrolledKeyIdProvider()
         val signedAt = nowRfc3339()
+
+        val previousKey = if (rotationReason == StepUpKeyRotationReason.VOLUNTARY) {
+            stepUpKeyStore.peekKeyMetadata()
+                ?: throw StepUpKeyError.KeyNotFound("No active step-up key found for voluntary rotation.")
+        } else {
+            null
+        }
+
+        val challengeResp = withContext(ioDispatcher) {
+            gateClientProvider().requestStepUpKeyChallenge(
+                endpointRaw = endpointRaw,
+                deviceId = deviceId,
+                bearerToken = bearerTokenProvider()
+            )
+        }
+        val challenge = challengeResp.challenge
 
         val staging = stepUpKeyStore.generateStagingKey(nonceProvider())
         try {
@@ -182,6 +224,7 @@ class DeviceKeyTierOverrideStepUpProvider(
                 deviceId = deviceId,
                 stepUpKeyId = metadata.keyId,
                 stepUpPublicKeyX963B64 = metadata.publicKeyX963B64,
+                challenge = challenge,
                 signedAt = signedAt
             )
             val popSigBytes = biometricSigner.signWithBiometric(
@@ -191,12 +234,36 @@ class DeviceKeyTierOverrideStepUpProvider(
                 subtitle = reasonSubtitle
             )
 
+            val prevSigDerB64 = if (previousKey != null) {
+                val prevSignature = stepUpKeyStore.prepareSignature()
+                val prevPreimage = CanonicalPayloads.buildStepUpKeyRotatePrevPreimage(
+                    rpId = rpId,
+                    deviceId = deviceId,
+                    prevStepUpKeyId = previousKey.keyId,
+                    stepUpKeyId = metadata.keyId,
+                    stepUpPublicKeyX963B64 = metadata.publicKeyX963B64,
+                    challenge = challenge,
+                    signedAt = signedAt
+                )
+                val prevSigBytes = biometricSigner.signWithBiometric(
+                    signature = prevSignature,
+                    preimage = prevPreimage,
+                    title = "Confirm Key Rotation",
+                    subtitle = "Authorize rotating from your previous step-up key"
+                )
+                Base64.getEncoder().encodeToString(prevSigBytes)
+            } else {
+                null
+            }
+
             val devicePreimage = CanonicalPayloads.buildStepUpKeyRegisterDevicePreimage(
                 rpId = rpId,
                 deviceId = deviceId,
                 keyId = enrolledKeyId,
                 stepUpKeyId = metadata.keyId,
                 stepUpPublicKeyX963B64 = metadata.publicKeyX963B64,
+                challenge = challenge,
+                rotationReason = rotationReason.wireValue,
                 signedAt = signedAt
             )
             val deviceSigBytes = withContext(ioDispatcher) {
@@ -209,9 +276,12 @@ class DeviceKeyTierOverrideStepUpProvider(
                 keyId = enrolledKeyId,
                 stepUpKeyId = metadata.keyId,
                 stepUpPublicKeyX963B64 = metadata.publicKeyX963B64,
+                challenge = challenge,
+                rotationReason = rotationReason,
                 signedAt = signedAt,
                 deviceSignatureDerB64 = Base64.getEncoder().encodeToString(deviceSigBytes),
-                stepUpPopSignatureDerB64 = Base64.getEncoder().encodeToString(popSigBytes)
+                stepUpPopSignatureDerB64 = Base64.getEncoder().encodeToString(popSigBytes),
+                previousStepUpSignatureDerB64 = prevSigDerB64
             )
 
             withContext(ioDispatcher) {

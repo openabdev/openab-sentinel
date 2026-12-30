@@ -2252,6 +2252,10 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                     signWithEnrolledDeviceKey = { preimage ->
                         keyStoreForProfile(profile).sign(preimage)
                     }
+                ),
+                fallbackStepUpProvider = com.ttmuse.sentinel.auth.CredentialManagerTierOverrideStepUpProvider(
+                    gateClientProvider = { sessionRouter.activeGateClient() },
+                    executor = com.ttmuse.sentinel.auth.AndroidCredentialManagerPasskeyExecutor(this@MainActivity)
                 )
             )
             val result = runCatching {
