@@ -7,14 +7,10 @@ import androidx.fragment.app.FragmentActivity
 import com.ttmuse.sentinel.model.BiometricPolicy
 import com.ttmuse.sentinel.model.DecisionKind
 import com.ttmuse.sentinel.model.RiskLevel
-import com.ttmuse.sentinel.model.TierOverrideActionBinding
-import com.ttmuse.sentinel.model.TierOverrideDeviceKeyStepUp
 import com.ttmuse.sentinel.model.TierOverrideLevel
-import com.ttmuse.sentinel.model.TierOverridePasskeyAssertion
 import com.ttmuse.sentinel.model.TierOverridesResponse
 import com.ttmuse.sentinel.model.UpdateTierOverrideRequest
 import com.ttmuse.sentinel.crypto.CanonicalPayloads
-import com.ttmuse.sentinel.crypto.StepUpKeyError
 import com.ttmuse.sentinel.net.GateClient
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
@@ -194,48 +190,14 @@ class AndroidBiometricAuthenticator(
 
 
 /**
- * Step-up proof attached to a tier-override downgrade request (`#460`, `#547`).
- * [DeviceKey] and [Passkey] are mutually exclusive on the wire.
- */
-sealed class TierOverrideStepUpProof {
-    data class DeviceKey(val proof: TierOverrideDeviceKeyStepUp) : TierOverrideStepUpProof()
-    data class Passkey(val assertion: TierOverridePasskeyAssertion) : TierOverrideStepUpProof()
-}
-
-/**
- * Provides a fresh, single-use, action-bound step-up proof for tier downgrades (`#460`, `#547`).
- */
-interface TierOverrideStepUpProvider {
-    /**
-     * True when the provider does NOT perform its own hardware-bound biometric prompt and
-     * therefore requires [BiometricPolicyGate.authorizeTierChange] beforehand.
-     *
-     * Dedicated Android Keystore step-up keys (`#547` Option 2) override this to `false`
-     * because signing is directly gated by `BiometricPrompt.CryptoObject`.
-     */
-    val requiresSeparateBiometricPrompt: Boolean
-        get() = true
-
-    suspend fun obtainActionBoundStepUp(
-        endpointRaw: String,
-        deviceId: String,
-        changeId: String,
-        category: String,
-        target: String
-    ): TierOverrideStepUpProof
-}
-
-/**
- * Coordinates signed `PUT /api/v1/tier-overrides` mutations on Android (`#460` AC1/AC5, `#547`).
- * - Upgrades/no-ops sign and submit directly (no step-up prompt).
- * - Downgrades obtain a fresh single-use, action-bound proof via [TierOverrideStepUpProvider]
- *   (and enforce [BiometricPolicyGate.authorizeTierChange] when the provider requires a separate
- *   prompt).
+ * Coordinates signed `PUT /api/v1/tier-overrides` mutations on Android (aligned with server PR #552).
+ * - Upgrades/no-ops sign and submit directly with the enrolled device key (no biometric prompt).
+ * - Downgrades enforce [BiometricPolicyGate.authorizeTierChange] locally and then sign and submit
+ *   `PUT /api/v1/tier-overrides` directly with the enrolled device key — never calling deprecated
+ *   step-up or `passkey/auth/options` endpoints.
  */
 class TierOverrideMutationCoordinator(
-    private val biometricGate: BiometricPolicyGate,
-    private val stepUpProvider: TierOverrideStepUpProvider?,
-    private val fallbackStepUpProvider: TierOverrideStepUpProvider? = null
+    private val biometricGate: BiometricPolicyGate
 ) {
     suspend fun submit(
         gateClient: GateClient,
@@ -253,40 +215,13 @@ class TierOverrideMutationCoordinator(
         bearerToken: String? = null
     ): TierOverridesResponse {
         val targetStr = if (resetToDefault) "default" else targetTier.wireValue
-        val proof: TierOverrideStepUpProof? = if (currentTier.isDowngradeTo(targetTier)) {
-            val provider = stepUpProvider
-                ?: throw SecurityException("Step-up provider is not configured on this device.")
-            suspend fun runProvider(active: TierOverrideStepUpProvider): TierOverrideStepUpProof {
-                if (active.requiresSeparateBiometricPrompt) {
-                    val auth = biometricGate.authorizeTierChange(category, currentTier, targetTier)
-                    if (auth !is BiometricGateResult.Allowed || !auth.verified) {
-                        val reason = (auth as? BiometricGateResult.Denied)?.reason
-                            ?: "Biometric verification required to lower action tier."
-                        throw SecurityException(reason)
-                    }
-                }
-                return active.obtainActionBoundStepUp(
-                    endpointRaw = endpointRaw,
-                    deviceId = deviceId,
-                    changeId = changeId,
-                    category = category,
-                    target = targetStr
-                )
+        if (currentTier.isDowngradeTo(targetTier)) {
+            val auth = biometricGate.authorizeTierChange(category, currentTier, targetTier)
+            if (auth !is BiometricGateResult.Allowed || !auth.verified) {
+                val reason = (auth as? BiometricGateResult.Denied)?.reason
+                    ?: "Biometric verification required to lower action tier."
+                throw SecurityException(reason)
             }
-            try {
-                runProvider(provider)
-            } catch (err: Exception) {
-                val fallback = fallbackStepUpProvider
-                val canFallback = fallback != null &&
-                    (err is StepUpKeyError.BiometricUnavailable || err is StepUpKeyError.HardwareKeyRequired)
-                if (canFallback) {
-                    runProvider(fallback!!)
-                } else {
-                    throw err
-                }
-            }
-        } else {
-            null
         }
         val preimage = CanonicalPayloads.buildTierOverridePreimage(
             rpId = rpId,
@@ -307,9 +242,7 @@ class TierOverrideMutationCoordinator(
             tier = if (resetToDefault) null else targetTier,
             resetToDefault = resetToDefault,
             signedAt = signedAt,
-            signatureDerB64 = sigB64,
-            passkeyAssertion = (proof as? TierOverrideStepUpProof.Passkey)?.assertion,
-            deviceKeyStepUp = (proof as? TierOverrideStepUpProof.DeviceKey)?.proof
+            signatureDerB64 = sigB64
         )
         return gateClient.updateTierOverride(endpointRaw, req, bearerToken = bearerToken)
     }
