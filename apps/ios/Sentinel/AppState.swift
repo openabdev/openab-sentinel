@@ -424,10 +424,6 @@ final class AppState: ObservableObject {
     @Published var tierOverridesIsLoading: Bool = false
     @Published var tierOverridesUpdatingCategory: String?
     @Published var tierOverridesErrorMessage: String?
-    @Published var tierOverridesStepUpStatusMessage: String?
-    @Published var tierOverridesIsRotatingStepUpKey: Bool = false
-    private let tierOverrideStepUpProvider: TierOverrideStepUpProviding?
-    private let stepUpKeyStore: StepUpKeyStoring
     @Published var identityStatus: IdentityLayerStatus = IdentityLayerStatus(
         deviceLayerTailnetConnected: false,
         deviceLayerEnrolledKey: false,
@@ -655,9 +651,6 @@ final class AppState: ObservableObject {
             return
         }
         guard tierOverridesUpdatingCategory == nil else { return }
-        let currentTier = tierOverridesResponse?.categories.first(where: { $0.category == category })?.effectiveTier
-            ?? tierOverridesResponse?.effective[category]
-            ?? targetTier
         tierOverridesUpdatingCategory = category
         tierOverridesErrorMessage = nil
         defer { tierOverridesUpdatingCategory = nil }
@@ -665,27 +658,6 @@ final class AppState: ObservableObject {
             let changeId = UUID().uuidString.lowercased()
             let signedAt = DecisionCanonicalPayload.formatRFC3339UTCSeconds(nowProvider())
             let targetStr = resetToDefault ? "default" : targetTier.rawValue
-            var assertion: TierOverridePasskeyAssertion? = nil
-            var deviceKeyStepUp: TierOverrideDeviceKeyStepUp? = nil
-            if currentTier.isDowngrade(to: targetTier) {
-                guard let stepUp = tierOverrideStepUpProvider else {
-                    throw SigningError.ownerPresenceDenied("需要生物辨識驗證以調低層級。")
-                }
-                let proof = try await stepUp.obtainStepUpProof(
-                    endpointRaw: trimmed,
-                    rpId: record.rpId,
-                    deviceId: record.deviceId,
-                    changeId: changeId,
-                    category: category,
-                    target: targetStr
-                )
-                switch proof {
-                case .passkey(let passkeyProof):
-                    assertion = passkeyProof
-                case .deviceKeyStepUp(let stepUpProof):
-                    deviceKeyStepUp = stepUpProof
-                }
-            }
             let preimage = try TierOverrideCanonicalPayload.buildPreimage(
                 rpId: record.rpId,
                 deviceId: record.deviceId,
@@ -706,8 +678,7 @@ final class AppState: ObservableObject {
                 resetToDefault: resetToDefault,
                 signedAt: signedAt,
                 signatureDerB64: sigData.base64EncodedString(),
-                passkeyAssertion: assertion,
-                deviceKeyStepUp: deviceKeyStepUp
+                passkeyAssertion: nil
             )
             let updated = try await gateClient.updateTierOverride(
                 req,
@@ -717,68 +688,6 @@ final class AppState: ObservableObject {
             tierOverridesResponse = updated
         } catch {
             tierOverridesErrorMessage = "更新層級覆寫失敗：\(error.localizedDescription)"
-        }
-    }
-
-    /// User-initiated voluntary rotation of the dedicated biometric-bound step-up key (`#547`).
-    /// Requires the current active step-up key to co-sign `sentinel-gate-step-up-key-rotate-prev-v1`.
-    func rotateStepUpKeyVoluntarily() async {
-        guard !isDemoMode else { return }
-        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let record = activeEnrollmentRecord else {
-            tierOverridesErrorMessage = "請先配對裝置後再輪替生物辨識金鑰。"
-            return
-        }
-        guard !tierOverridesIsRotatingStepUpKey else { return }
-        guard let manager = tierOverrideStepUpProvider as? TierOverrideStepUpKeyManaging else {
-            tierOverridesErrorMessage = "目前環境不支援生物辨識金鑰輪替。"
-            return
-        }
-        tierOverridesIsRotatingStepUpKey = true
-        tierOverridesErrorMessage = nil
-        tierOverridesStepUpStatusMessage = nil
-        defer { tierOverridesIsRotatingStepUpKey = false }
-        do {
-            let resp = try await manager.rotateStepUpKeyVoluntarily(
-                endpointRaw: trimmed,
-                rpId: record.rpId,
-                deviceId: record.deviceId,
-                bearerToken: passkeySession?.sessionToken
-            )
-            tierOverridesStepUpStatusMessage = "已完成生物辨識金鑰輪替（\(resp.stepUpKeyId)）。"
-        } catch {
-            tierOverridesErrorMessage = "輪替生物辨識金鑰失敗：\(error.localizedDescription)"
-        }
-    }
-
-    /// User-initiated recovery for an invalidated biometric-bound step-up key (`#547`).
-    /// Uses `rotation_reason: invalidation_recovery` authorized by the enrolled legacy device key.
-    func recoverStepUpKey() async {
-        guard !isDemoMode else { return }
-        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let record = activeEnrollmentRecord else {
-            tierOverridesErrorMessage = "請先配對裝置後再重設生物辨識金鑰。"
-            return
-        }
-        guard !tierOverridesIsRotatingStepUpKey else { return }
-        guard let manager = tierOverrideStepUpProvider as? TierOverrideStepUpKeyManaging else {
-            tierOverridesErrorMessage = "目前環境不支援生物辨識金鑰重設。"
-            return
-        }
-        tierOverridesIsRotatingStepUpKey = true
-        tierOverridesErrorMessage = nil
-        tierOverridesStepUpStatusMessage = nil
-        defer { tierOverridesIsRotatingStepUpKey = false }
-        do {
-            let resp = try await manager.recoverStepUpKey(
-                endpointRaw: trimmed,
-                rpId: record.rpId,
-                deviceId: record.deviceId,
-                bearerToken: passkeySession?.sessionToken
-            )
-            tierOverridesStepUpStatusMessage = "已重設並註冊新的生物辨識金鑰（\(resp.stepUpKeyId)）。"
-        } catch {
-            tierOverridesErrorMessage = "重設生物辨識金鑰失敗：\(error.localizedDescription)"
         }
     }
     private(set) var eventSocket: EventFeedSocket?
@@ -870,8 +779,6 @@ final class AppState: ObservableObject {
         pairingClient: PairingClientProtocol? = nil,
         passkeyClient: PasskeyClientProtocol? = nil,
         passkeySessionStore: PasskeySessionStoring? = nil,
-        tierOverrideStepUpProvider: TierOverrideStepUpProviding? = nil,
-        stepUpKeyStore: StepUpKeyStoring? = nil,
         keyStore: DeviceKeyStoring? = nil,
         gateClient: GateDiscoveryAndDecisionClientProtocol = GateDiscoveryAndDecisionClient(),
         apnsService: APNsServiceProtocol? = nil,
@@ -892,35 +799,12 @@ final class AppState: ObservableObject {
         let resolvedSigning = signingService ?? LocalAuthSigningService(keyStore: resolvedKeyStore)
         self.signingService = resolvedSigning
         self.realPairingClient = pairingClient ?? PairingClient(keyStore: resolvedKeyStore)
-        let resolvedStepUpKeyStore: StepUpKeyStoring
-        if let stepUpKeyStore {
-            resolvedStepUpKeyStore = stepUpKeyStore
-        } else {
-            #if DEBUG && targetEnvironment(simulator)
-            if !(resolvedKeyStore is SecureEnclaveDeviceKeyStore) {
-                resolvedStepUpKeyStore = SoftwareStepUpKeyStore()
-            } else {
-                resolvedStepUpKeyStore = DeviceKeyStepUpStore.defaultStore()
-            }
-            #else
-            resolvedStepUpKeyStore = DeviceKeyStepUpStore.defaultStore()
-            #endif
-        }
-        self.stepUpKeyStore = resolvedStepUpKeyStore
         let resolvedPasskeyStore = passkeySessionStore ?? KeychainPasskeySessionStore()
         self.passkeySessionStore = resolvedPasskeyStore
-        let resolvedPasskeyClient = passkeyClient ?? PasskeyClient(
+        self.passkeyClient = passkeyClient ?? PasskeyClient(
             authorizer: ASAuthorizationPasskeyAuthorizer(),
             sessionStore: resolvedPasskeyStore,
             keyStore: resolvedKeyStore
-        )
-        self.passkeyClient = resolvedPasskeyClient
-        self.tierOverrideStepUpProvider = tierOverrideStepUpProvider ?? DeviceKeyStepUpProvider(
-            legacyKeyStore: resolvedKeyStore,
-            stepUpKeyStore: resolvedStepUpKeyStore,
-            bearerTokenProvider: {
-                resolvedPasskeyStore.loadSession()?.sessionToken
-            }
         )
         self.gateClient = gateClient
         self.apnsService = apnsService ?? APNsService(
@@ -1331,13 +1215,11 @@ final class AppState: ObservableObject {
         }
         activePairingMutationCount += 1
         defer { activePairingMutationCount -= 1 }
-        let fallbackKeyId = pendingCleanupKeyId
-            ?? keyStore.peekExistingKeyInfo()?.keyID
-            ?? (try? stepUpKeyStore.peekExistingKeyInfo())?.keyID
-            ?? "unknown"
-        let keyDeleteErrors = deleteLocalDeviceAndStepUpKeys()
-        if !keyDeleteErrors.isEmpty {
-            let message = "本機金鑰清除失敗：\(keyDeleteErrors.joined(separator: "；"))"
+        let fallbackKeyId = pendingCleanupKeyId ?? keyStore.peekExistingKeyInfo()?.keyID ?? "unknown"
+        do {
+            try keyStore.deleteKey()
+        } catch {
+            let message = "本機金鑰清除失敗：\(error.localizedDescription)"
             pairingState = .pendingLocalCleanup(keyId: fallbackKeyId, reason: message)
             setStatusBanner(message, isError: true)
             return
@@ -1370,16 +1252,18 @@ final class AppState: ObservableObject {
         activePairingMutationCount += 1
         defer { activePairingMutationCount -= 1 }
         guard let existingDeviceId = activePairedDeviceId else {
-            let fallbackKeyId = pendingCleanupKeyId
-                ?? keyStore.peekExistingKeyInfo()?.keyID
-                ?? (try? stepUpKeyStore.peekExistingKeyInfo())?.keyID
-                ?? "unknown"
-            let keyDeleteErrors = deleteLocalDeviceAndStepUpKeys()
+            let fallbackKeyId = pendingCleanupKeyId ?? keyStore.peekExistingKeyInfo()?.keyID ?? "unknown"
+            var legacyDeleteError: Error?
+            do {
+                try keyStore.deleteKey()
+            } catch {
+                legacyDeleteError = error
+            }
             clearPairingRecord()
             identityStatus.deviceLayerEnrolledKey = false
             identityStatus.deviceLayerTailnetConnected = false
-            if !keyDeleteErrors.isEmpty {
-                let message = "本機金鑰清除失敗：\(keyDeleteErrors.joined(separator: "；"))"
+            if let legacyDeleteError {
+                let message = "本機金鑰清除失敗：\(legacyDeleteError.localizedDescription)"
                 pairingState = .pendingLocalCleanup(keyId: fallbackKeyId, reason: message)
                 setStatusBanner(message, isError: true)
             } else {
@@ -1397,9 +1281,14 @@ final class AppState: ObservableObject {
         )
         let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Always lock signing and delete local key material immediately (legacy + step-up tracked separately).
-        let keyDeleteErrors = deleteLocalDeviceAndStepUpKeys()
-        let keyDeleteErrorSummary = keyDeleteErrors.isEmpty ? nil : keyDeleteErrors.joined(separator: "；")
+        // Always lock signing and delete local key material immediately.
+        var keyDeleteError: Error?
+        do {
+            try keyStore.deleteKey()
+        } catch {
+            keyDeleteError = error
+        }
+        let keyDeleteErrorSummary = keyDeleteError?.localizedDescription
 
         if let localSigning = signingService as? LocalAuthSigningService {
             signingService = localSigning.withPairing(
@@ -1456,10 +1345,7 @@ final class AppState: ObservableObject {
 
         if let keyDeleteErrorSummary {
             // R3-F2: Remote revoke succeeded, but local key deletion failed — enter recoverable cleanup state.
-            let remainingKeyId = keyStore.peekExistingKeyInfo()?.keyID
-                ?? (try? stepUpKeyStore.peekExistingKeyInfo())?.keyID
-                ?? retainedRecord.keyId
-                ?? existingDeviceId
+            let remainingKeyId = keyStore.peekExistingKeyInfo()?.keyID ?? retainedRecord.keyId ?? existingDeviceId
             let message = "遠端已撤銷，但本機金鑰清除失敗：\(keyDeleteErrorSummary)。請重試清除本機金鑰。"
             pairingState = .pendingLocalCleanup(keyId: remainingKeyId, reason: message)
             setStatusBanner(message, isError: true)
@@ -1467,21 +1353,6 @@ final class AppState: ObservableObject {
             pairingState = .unpaired
             setStatusBanner(L10n.t("banner_unpaired", appLanguage), isError: false)
         }
-    }
-
-    private func deleteLocalDeviceAndStepUpKeys() -> [String] {
-        var errors: [String] = []
-        do {
-            try keyStore.deleteKey()
-        } catch {
-            errors.append("裝置金鑰：\(error.localizedDescription)")
-        }
-        do {
-            try stepUpKeyStore.deleteKey()
-        } catch {
-            errors.append("step-up 金鑰：\(error.localizedDescription)")
-        }
-        return errors
     }
 
     private func persistPairingRecord(_ record: PairingRecord) {

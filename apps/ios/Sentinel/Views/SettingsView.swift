@@ -764,38 +764,6 @@ struct SettingsView: View {
             .disabled(appState.isDemoMode || appState.tierOverridesIsLoading || appState.tierOverridesUpdatingCategory != nil)
             .accessibilityIdentifier("tierOverridesRefreshButton")
 
-            Button {
-                Task {
-                    await appState.rotateStepUpKeyVoluntarily()
-                }
-            } label: {
-                Label(
-                    appState.appLanguage == .en ? "Rotate Biometric Step-Up Key" : "輪替生物辨識金鑰",
-                    systemImage: "key.horizontal"
-                )
-            }
-            .disabled(appState.isDemoMode || appState.activeEnrollmentRecord == nil || appState.tierOverridesIsRotatingStepUpKey)
-            .accessibilityIdentifier("stepUpKeyVoluntaryRotateButton")
-
-            Button(role: .destructive) {
-                Task {
-                    await appState.recoverStepUpKey()
-                }
-            } label: {
-                Label(
-                    appState.appLanguage == .en ? "Recover Invalidated Step-Up Key" : "重設失效的生物辨識金鑰",
-                    systemImage: "exclamationmark.shield"
-                )
-            }
-            .disabled(appState.isDemoMode || appState.activeEnrollmentRecord == nil || appState.tierOverridesIsRotatingStepUpKey)
-            .accessibilityIdentifier("stepUpKeyInvalidationRecoveryButton")
-
-            if let status = appState.tierOverridesStepUpStatusMessage {
-                Text(status)
-                    .font(.caption)
-                    .foregroundStyle(palette.textSecondary)
-            }
-
             if let err = appState.tierOverridesErrorMessage {
                 Text(err)
                     .font(.caption)

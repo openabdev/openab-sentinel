@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import Sentinel
 
@@ -6,6 +7,7 @@ private final class TierOverridesMockURLProtocol: URLProtocol {
     static var lastRequest: URLRequest?
     static var lastRequestBody: Data?
     static var requestCount: Int = 0
+    static var recordedPaths: [String] = []
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -13,6 +15,9 @@ private final class TierOverridesMockURLProtocol: URLProtocol {
     override func startLoading() {
         Self.requestCount += 1
         Self.lastRequest = request
+        if let path = request.url?.path {
+            Self.recordedPaths.append(path)
+        }
         if let body = request.httpBody {
             Self.lastRequestBody = body
         } else if let stream = request.httpBodyStream {
@@ -43,31 +48,6 @@ private final class TierOverridesMockURLProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
-private final class FakeStepUpProvider: TierOverrideStepUpProviding {
-    var shouldFail: Bool = false
-    var capturedBindings: [(String, String, String)] = []
-
-    func obtainActionBoundAssertion(
-        endpointRaw: String,
-        deviceId: String,
-        changeId: String,
-        category: String,
-        target: String
-    ) async throws -> TierOverridePasskeyAssertion {
-        capturedBindings.append((changeId, category, target))
-        if shouldFail {
-            throw SigningError.ownerPresenceDenied("Cancelled in test")
-        }
-        return TierOverridePasskeyAssertion(
-            challenge: "chal-ios-bound-1",
-            credentialId: "cred-ios-1",
-            clientDataJsonB64: "Y2xpZW50RGF0YQ",
-            authenticatorDataB64: "YXV0aERhdGE",
-            signatureB64: "c2lnbmF0dXJl"
-        )
-    }
-}
-
 final class TierOverridesSettingsTests: XCTestCase {
     private let sampleJSON = """
     {
@@ -95,6 +75,7 @@ final class TierOverridesSettingsTests: XCTestCase {
         TierOverridesMockURLProtocol.lastRequest = nil
         TierOverridesMockURLProtocol.lastRequestBody = nil
         TierOverridesMockURLProtocol.requestCount = 0
+        TierOverridesMockURLProtocol.recordedPaths = []
         super.tearDown()
     }
 
@@ -142,22 +123,21 @@ final class TierOverridesSettingsTests: XCTestCase {
     }
 
     @MainActor
-    func testAppStateRealDowngradeSendsActionBoundAssertionAndAdvancesGeneration() async throws {
+    func testAppStateDirectDowngradeSignsWithDeviceKeyWithoutCallingStepUpEndpoints() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [TierOverridesMockURLProtocol.self]
         let session = URLSession(configuration: config)
         let client = GateDiscoveryAndDecisionClient(session: session)
 
-        let keyStore = SoftwareDeviceKeyStore()
-        let keyInfo = try keyStore.enrollNewKey()
-        let stepUp = FakeStepUpProvider()
+        let privateKey = P256.Signing.PrivateKey()
+        let keyStore = SoftwareDeviceKeyStore(privateKey: privateKey)
+        let keyInfo = try keyStore.loadExistingKeyInfo()
 
         let suiteName = "TierOverridesTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let state = AppState(
-            tierOverrideStepUpProvider: stepUp,
             keyStore: keyStore,
             gateClient: client,
             userDefaults: defaults
@@ -176,15 +156,6 @@ final class TierOverridesSettingsTests: XCTestCase {
         let initial = try JSONDecoder().decode(TierOverridesResponse.self, from: Data(sampleJSON.utf8))
         state.tierOverridesResponse = initial
 
-        // 1. Cancelled step-up fails closed with 0 PUT requests and state unchanged
-        stepUp.shouldFail = true
-        await state.updateTierOverride(category: "merge", targetTier: .green, resetToDefault: false)
-        XCTAssertEqual(TierOverridesMockURLProtocol.requestCount, 0)
-        XCTAssertEqual(state.tierOverridesResponse, initial)
-        XCTAssertNotNil(state.tierOverridesErrorMessage)
-
-        // 2. Successful action-bound step-up sends PUT carrying passkey_assertion and advances policy_generation
-        stepUp.shouldFail = false
         let downgradedJSON = """
         {
           "schema_version": "tier_overrides_v1",
@@ -214,16 +185,43 @@ final class TierOverridesSettingsTests: XCTestCase {
             )!
             return (resp, Data(downgradedJSON.utf8))
         }
+
         await state.updateTierOverride(category: "merge", targetTier: .green, resetToDefault: false)
+
+        // Exactly one direct PUT request — zero calls to any deprecated step-up endpoint.
         XCTAssertEqual(TierOverridesMockURLProtocol.requestCount, 1)
+        XCTAssertEqual(TierOverridesMockURLProtocol.recordedPaths, ["/api/v1/tier-overrides"])
+        XCTAssertFalse(TierOverridesMockURLProtocol.recordedPaths.contains(where: { $0.contains("step-up") }))
+        XCTAssertEqual(TierOverridesMockURLProtocol.lastRequest?.httpMethod, "PUT")
         XCTAssertEqual(state.tierOverridesResponse?.policyGeneration, 6)
         XCTAssertEqual(state.tierOverridesResponse?.effective["merge"], TierOverrideLevel.green)
         XCTAssertEqual(state.tierOverridesResponse?.broadcast.sentDevices, 2)
         XCTAssertNil(state.tierOverridesErrorMessage)
 
         let bodyData = try XCTUnwrap(TierOverridesMockURLProtocol.lastRequestBody)
+        let rawObj = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        XCTAssertNil(rawObj["passkey_assertion"])
+        XCTAssertNil(rawObj["device_key_step_up"])
+
         let decodedReq = try JSONDecoder().decode(UpdateTierOverrideRequest.self, from: bodyData)
-        XCTAssertEqual(decodedReq.passkeyAssertion?.challenge, "chal-ios-bound-1")
-        XCTAssertEqual(decodedReq.passkeyAssertion?.credentialId, "cred-ios-1")
+        XCTAssertEqual(decodedReq.keyId, keyInfo.keyID)
+        XCTAssertEqual(decodedReq.category, "merge")
+        XCTAssertEqual(decodedReq.tier, .green)
+        XCTAssertFalse(decodedReq.resetToDefault)
+        XCTAssertNil(decodedReq.passkeyAssertion)
+
+        // Verify the enrolled device key signature over the canonical preimage.
+        let preimage = try TierOverrideCanonicalPayload.buildPreimage(
+            rpId: decodedReq.rpId,
+            deviceId: decodedReq.deviceId,
+            keyId: decodedReq.keyId,
+            changeId: decodedReq.changeId,
+            category: decodedReq.category,
+            target: "green",
+            signedAt: decodedReq.signedAt
+        )
+        let sigDER = try XCTUnwrap(Data(base64Encoded: decodedReq.signatureDerB64))
+        let sig = try P256.Signing.ECDSASignature(derRepresentation: sigDER)
+        XCTAssertTrue(privateKey.publicKey.isValidSignature(sig, for: preimage))
     }
 }
