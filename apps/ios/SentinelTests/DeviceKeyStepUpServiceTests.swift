@@ -363,7 +363,7 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
         let client = MockStepUpClient()
 
         client.challengeHandler = { req, _, _ in
-            let stepUpInfo = try XCTUnwrap(stepUpStore.peekExistingKeyInfo())
+            let stepUpInfo = try XCTUnwrap(try stepUpStore.peekExistingKeyInfo())
             return TierOverrideStepUpChallengeResponse(
                 rpId: "gate.example.test",
                 deviceId: req.deviceId,
@@ -520,7 +520,7 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
             } else {
                 stepUpStore.signError = nil
             }
-            let activeKey = try XCTUnwrap(stepUpStore.peekExistingKeyInfo())
+            let activeKey = try XCTUnwrap(try stepUpStore.peekExistingKeyInfo())
             return TierOverrideStepUpChallengeResponse(
                 rpId: "gate.example.test",
                 deviceId: req.deviceId,
@@ -680,7 +680,7 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
         let stepUpStore = SoftwareStepUpKeyStore()
         let stepUpClient = MockStepUpClient()
         stepUpClient.challengeHandler = { req, _, _ in
-            let info = try XCTUnwrap(stepUpStore.peekExistingKeyInfo())
+            let info = try XCTUnwrap(try stepUpStore.peekExistingKeyInfo())
             return TierOverrideStepUpChallengeResponse(
                 rpId: "gate.example.test",
                 deviceId: req.deviceId,
@@ -935,7 +935,7 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
         }
 
         client.challengeHandler = { req, _, _ in
-            let info = try XCTUnwrap(stepUpStore.peekExistingKeyInfo())
+            let info = try XCTUnwrap(try stepUpStore.peekExistingKeyInfo())
             return TierOverrideStepUpChallengeResponse(
                 rpId: "sentinel.custom-rp.example",
                 deviceId: req.deviceId,
@@ -970,9 +970,21 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
 
     @MainActor
     func testUnpairWithoutPairedDeviceIdCleansUpStepUpKeyAndSurfacesFailure() async {
-        final class FailingDeleteStepUpKeyStore: StepUpKeyStoring {
+        final class SpyLegacyKeyStore: DeviceKeyStoring {
             var deleteCallCount = 0
             func peekExistingKeyInfo() -> DeviceKeyInfo? {
+                DeviceKeyInfo(keyID: "pk_legacy_orphan", publicKeyX963Base64: "BAAA", keySource: .secureEnclave)
+            }
+            func loadExistingKeyInfo() throws -> DeviceKeyInfo {
+                DeviceKeyInfo(keyID: "pk_legacy_orphan", publicKeyX963Base64: "BAAA", keySource: .secureEnclave)
+            }
+            func enrollNewKey() throws -> DeviceKeyInfo { throw SigningError.keyGenerationFailed("unused") }
+            func sign(preimage: Data) throws -> Data { throw SigningError.signingFailed("unused") }
+            func deleteKey() throws { deleteCallCount += 1 }
+        }
+        final class FailingDeleteStepUpKeyStore: StepUpKeyStoring {
+            var deleteCallCount = 0
+            func peekExistingKeyInfo() throws -> DeviceKeyInfo? {
                 DeviceKeyInfo(keyID: "pk_stepup_orphan", publicKeyX963Base64: "BAAA", keySource: .secureEnclave)
             }
             func loadExistingKeyInfo() throws -> DeviceKeyInfo {
@@ -986,6 +998,7 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
             }
         }
 
+        let legacySpy = SpyLegacyKeyStore()
         let failingStore = FailingDeleteStepUpKeyStore()
         let suiteName = "StepUpCleanup-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -993,16 +1006,126 @@ final class DeviceKeyStepUpServiceTests: XCTestCase {
 
         let state = AppState(
             stepUpKeyStore: failingStore,
-            keyStore: SoftwareDeviceKeyStore(),
+            keyStore: legacySpy,
             userDefaults: defaults
         )
         await state.unpairDevice()
-        XCTAssertEqual(failingStore.deleteCallCount, 1)
+        XCTAssertEqual(legacySpy.deleteCallCount, 1, "Legacy device key must also be deleted when unpaired")
+        XCTAssertEqual(failingStore.deleteCallCount, 1, "Step-up key must be deleted when unpaired")
         if case .pendingLocalCleanup(let keyId, _) = state.pairingState {
-            XCTAssertEqual(keyId, "pk_stepup_orphan")
+            XCTAssertEqual(keyId, "pk_legacy_orphan")
         } else {
             XCTFail("Expected pendingLocalCleanup when step-up key delete fails, got \(state.pairingState)")
         }
+    }
+
+    func testPeekExistingKeyInfoReturnsNilOnlyOnKeyNotEnrolledAndPropagatesOtherErrors() async throws {
+        let missing = try SecureEnclaveStepUpKeyStore.peekKeyInfo {
+            throw SigningError.keyNotEnrolled
+        }
+        XCTAssertNil(missing)
+
+        XCTAssertThrowsError(
+            try SecureEnclaveStepUpKeyStore.peekKeyInfo {
+                throw SigningError.signingFailed("Keychain access error")
+            }
+        )
+
+        let legacyStore = SoftwareDeviceKeyStore()
+        _ = try legacyStore.enrollNewKey()
+        let stepUpStore = SoftwareStepUpKeyStore()
+        stepUpStore.peekError = SigningError.biometricsUnavailable("OSStatus -25308")
+        let client = MockStepUpClient()
+        let provider = DeviceKeyStepUpProvider(
+            client: client,
+            legacyKeyStore: legacyStore,
+            stepUpKeyStore: stepUpStore,
+            nowProvider: { self.fixedDate }
+        )
+
+        do {
+            _ = try await provider.obtainStepUpProof(
+                endpointRaw: "https://gate.example.test",
+                rpId: "gate.example.test",
+                deviceId: "dev-ios-1",
+                changeId: "chg-peek-err",
+                category: "merge",
+                target: "green"
+            )
+            XCTFail("Expected non-keyNotEnrolled peek error to propagate")
+        } catch let error as SigningError {
+            XCTAssertEqual(error, .biometricsUnavailable("OSStatus -25308"))
+        }
+        XCTAssertEqual(stepUpStore.enrollCallCount, 0, "Must never enroll when peek fails with non-keyNotEnrolled error")
+    }
+
+    @MainActor
+    func testAppStateProductionInvalidationRecoveryAndVoluntaryRotation() async throws {
+        let legacyStore = SoftwareDeviceKeyStore()
+        let legacyInfo = try legacyStore.enrollNewKey()
+        let oldKey = P256.Signing.PrivateKey()
+        let stepUpStore = SoftwareStepUpKeyStore(privateKey: oldKey)
+        let oldInfo = SoftwareStepUpKeyStore.keyInfo(for: oldKey)
+        let client = MockStepUpClient()
+        let provider = DeviceKeyStepUpProvider(
+            client: client,
+            legacyKeyStore: legacyStore,
+            stepUpKeyStore: stepUpStore,
+            stagingKeyStoreFactory: { SoftwareStepUpKeyStore() },
+            nowProvider: { self.fixedDate }
+        )
+
+        let suiteName = "StepUpProdActions-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(
+            tierOverrideStepUpProvider: provider,
+            stepUpKeyStore: stepUpStore,
+            keyStore: legacyStore,
+            userDefaults: defaults
+        )
+        state.endpoint = "https://gate.example.test"
+        state.setPairingStateForTesting(
+            .paired(
+                PairingRecord(
+                    deviceId: "dev-ios-1",
+                    rpId: "gate.example.test",
+                    keyId: legacyInfo.keyID,
+                    pairedAt: fixedDate
+                )
+            )
+        )
+
+        // 1. Production voluntary rotation action (co-signed by active old key)
+        await state.rotateStepUpKeyVoluntarily()
+        XCTAssertNil(state.tierOverridesErrorMessage)
+        XCTAssertNotNil(state.tierOverridesStepUpStatusMessage)
+        let volReg = try XCTUnwrap(client.registerRequests.first)
+        XCTAssertEqual(volReg.rotationReason, .voluntary)
+        XCTAssertNotNil(volReg.previousStepUpSignatureDerB64)
+        let prevSigDER = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(volReg.previousStepUpSignatureDerB64)))
+        let prevSig = try P256.Signing.ECDSASignature(derRepresentation: prevSigDER)
+        let prevPreimage = try StepUpKeyRotatePrevCanonicalPayload.buildPreimage(
+            rpId: volReg.rpId,
+            deviceId: volReg.deviceId,
+            prevStepUpKeyId: oldInfo.keyID,
+            stepUpKeyId: volReg.stepUpKeyId,
+            stepUpPublicKeyX963B64: volReg.stepUpPublicKeyX963B64,
+            challenge: volReg.challenge,
+            signedAt: volReg.signedAt
+        )
+        XCTAssertTrue(oldKey.publicKey.isValidSignature(prevSig, for: prevPreimage))
+
+        // 2. Production user-initiated invalidation recovery action (legacy device key + new PoP, no old co-sign)
+        await state.recoverStepUpKey()
+        XCTAssertNil(state.tierOverridesErrorMessage)
+        XCTAssertNotNil(state.tierOverridesStepUpStatusMessage)
+        XCTAssertEqual(client.registerRequests.count, 2)
+        let recReg = client.registerRequests[1]
+        XCTAssertEqual(recReg.rotationReason, .invalidationRecovery)
+        XCTAssertNil(recReg.previousStepUpSignatureDerB64)
+        XCTAssertNotEqual(recReg.stepUpKeyId, oldInfo.keyID)
     }
 
     func testVoluntaryRotationIncludesPreviousStepUpKeyCoSignature() async throws {

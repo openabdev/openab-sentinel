@@ -424,6 +424,8 @@ final class AppState: ObservableObject {
     @Published var tierOverridesIsLoading: Bool = false
     @Published var tierOverridesUpdatingCategory: String?
     @Published var tierOverridesErrorMessage: String?
+    @Published var tierOverridesStepUpStatusMessage: String?
+    @Published var tierOverridesIsRotatingStepUpKey: Bool = false
     private let tierOverrideStepUpProvider: TierOverrideStepUpProviding?
     private let stepUpKeyStore: StepUpKeyStoring
     @Published var identityStatus: IdentityLayerStatus = IdentityLayerStatus(
@@ -715,6 +717,68 @@ final class AppState: ObservableObject {
             tierOverridesResponse = updated
         } catch {
             tierOverridesErrorMessage = "更新層級覆寫失敗：\(error.localizedDescription)"
+        }
+    }
+
+    /// User-initiated voluntary rotation of the dedicated biometric-bound step-up key (`#547`).
+    /// Requires the current active step-up key to co-sign `sentinel-gate-step-up-key-rotate-prev-v1`.
+    func rotateStepUpKeyVoluntarily() async {
+        guard !isDemoMode else { return }
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let record = activeEnrollmentRecord else {
+            tierOverridesErrorMessage = "請先配對裝置後再輪替生物辨識金鑰。"
+            return
+        }
+        guard !tierOverridesIsRotatingStepUpKey else { return }
+        guard let manager = tierOverrideStepUpProvider as? TierOverrideStepUpKeyManaging else {
+            tierOverridesErrorMessage = "目前環境不支援生物辨識金鑰輪替。"
+            return
+        }
+        tierOverridesIsRotatingStepUpKey = true
+        tierOverridesErrorMessage = nil
+        tierOverridesStepUpStatusMessage = nil
+        defer { tierOverridesIsRotatingStepUpKey = false }
+        do {
+            let resp = try await manager.rotateStepUpKeyVoluntarily(
+                endpointRaw: trimmed,
+                rpId: record.rpId,
+                deviceId: record.deviceId,
+                bearerToken: passkeySession?.sessionToken
+            )
+            tierOverridesStepUpStatusMessage = "已完成生物辨識金鑰輪替（\(resp.stepUpKeyId)）。"
+        } catch {
+            tierOverridesErrorMessage = "輪替生物辨識金鑰失敗：\(error.localizedDescription)"
+        }
+    }
+
+    /// User-initiated recovery for an invalidated biometric-bound step-up key (`#547`).
+    /// Uses `rotation_reason: invalidation_recovery` authorized by the enrolled legacy device key.
+    func recoverStepUpKey() async {
+        guard !isDemoMode else { return }
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let record = activeEnrollmentRecord else {
+            tierOverridesErrorMessage = "請先配對裝置後再重設生物辨識金鑰。"
+            return
+        }
+        guard !tierOverridesIsRotatingStepUpKey else { return }
+        guard let manager = tierOverrideStepUpProvider as? TierOverrideStepUpKeyManaging else {
+            tierOverridesErrorMessage = "目前環境不支援生物辨識金鑰重設。"
+            return
+        }
+        tierOverridesIsRotatingStepUpKey = true
+        tierOverridesErrorMessage = nil
+        tierOverridesStepUpStatusMessage = nil
+        defer { tierOverridesIsRotatingStepUpKey = false }
+        do {
+            let resp = try await manager.recoverStepUpKey(
+                endpointRaw: trimmed,
+                rpId: record.rpId,
+                deviceId: record.deviceId,
+                bearerToken: passkeySession?.sessionToken
+            )
+            tierOverridesStepUpStatusMessage = "已重設並註冊新的生物辨識金鑰（\(resp.stepUpKeyId)）。"
+        } catch {
+            tierOverridesErrorMessage = "重設生物辨識金鑰失敗：\(error.localizedDescription)"
         }
     }
     private(set) var eventSocket: EventFeedSocket?
@@ -1269,7 +1333,7 @@ final class AppState: ObservableObject {
         defer { activePairingMutationCount -= 1 }
         let fallbackKeyId = pendingCleanupKeyId
             ?? keyStore.peekExistingKeyInfo()?.keyID
-            ?? stepUpKeyStore.peekExistingKeyInfo()?.keyID
+            ?? (try? stepUpKeyStore.peekExistingKeyInfo())?.keyID
             ?? "unknown"
         let keyDeleteErrors = deleteLocalDeviceAndStepUpKeys()
         if !keyDeleteErrors.isEmpty {
@@ -1306,19 +1370,17 @@ final class AppState: ObservableObject {
         activePairingMutationCount += 1
         defer { activePairingMutationCount -= 1 }
         guard let existingDeviceId = activePairedDeviceId else {
-            var stepUpDeleteError: Error?
-            do {
-                try stepUpKeyStore.deleteKey()
-            } catch {
-                stepUpDeleteError = error
-            }
+            let fallbackKeyId = pendingCleanupKeyId
+                ?? keyStore.peekExistingKeyInfo()?.keyID
+                ?? (try? stepUpKeyStore.peekExistingKeyInfo())?.keyID
+                ?? "unknown"
+            let keyDeleteErrors = deleteLocalDeviceAndStepUpKeys()
             clearPairingRecord()
             identityStatus.deviceLayerEnrolledKey = false
             identityStatus.deviceLayerTailnetConnected = false
-            if let stepUpDeleteError {
-                let remainingKeyId = stepUpKeyStore.peekExistingKeyInfo()?.keyID ?? "step-up-key"
-                let message = "本機 step-up 金鑰清除失敗：\(stepUpDeleteError.localizedDescription)。請重試清除本機金鑰。"
-                pairingState = .pendingLocalCleanup(keyId: remainingKeyId, reason: message)
+            if !keyDeleteErrors.isEmpty {
+                let message = "本機金鑰清除失敗：\(keyDeleteErrors.joined(separator: "；"))"
+                pairingState = .pendingLocalCleanup(keyId: fallbackKeyId, reason: message)
                 setStatusBanner(message, isError: true)
             } else {
                 pairingState = .unpaired
@@ -1395,7 +1457,7 @@ final class AppState: ObservableObject {
         if let keyDeleteErrorSummary {
             // R3-F2: Remote revoke succeeded, but local key deletion failed — enter recoverable cleanup state.
             let remainingKeyId = keyStore.peekExistingKeyInfo()?.keyID
-                ?? stepUpKeyStore.peekExistingKeyInfo()?.keyID
+                ?? (try? stepUpKeyStore.peekExistingKeyInfo())?.keyID
                 ?? retainedRecord.keyId
                 ?? existingDeviceId
             let message = "遠端已撤銷，但本機金鑰清除失敗：\(keyDeleteErrorSummary)。請重試清除本機金鑰。"

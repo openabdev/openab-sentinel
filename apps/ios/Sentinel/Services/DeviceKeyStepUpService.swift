@@ -358,7 +358,8 @@ enum StepUpKeyError: LocalizedError, Equatable {
 /// to the Secure Enclave signing operation so hardware enforces biometry on every signature.
 protocol StepUpKeyStoring {
     /// Non-mutating existence check. Must never prompt for biometrics or generate a key.
-    func peekExistingKeyInfo() -> DeviceKeyInfo?
+    /// Returns `nil` only when no key is enrolled (`SigningError.keyNotEnrolled`); propagates all other errors.
+    func peekExistingKeyInfo() throws -> DeviceKeyInfo?
     /// Loads existing public key metadata without prompting for biometrics.
     func loadExistingKeyInfo() throws -> DeviceKeyInfo
     /// Creates a new dedicated biometric-bound P-256 key (replacing any prior key with the same tag).
@@ -378,6 +379,7 @@ protocol StepUpKeyStoring {
 /// and verifies biometrics inside the Secure Enclave (never a detached UI-only check).
 final class SecureEnclaveStepUpKeyStore: StepUpKeyStoring {
     static let defaultKeyTag = "com.ttmuse.sentinel.step-up-signing-key.v1"
+    static let stagingKeyTag = "com.ttmuse.sentinel.step-up-signing-key.staging.v1"
     private static let metadataService = "com.ttmuse.sentinel.step-up-key-meta"
     private static let metadataAccount = "public_key_info_v1"
 
@@ -389,18 +391,24 @@ final class SecureEnclaveStepUpKeyStore: StepUpKeyStoring {
         self.keyTag = Data(keyTag.utf8)
     }
 
-    func peekExistingKeyInfo() -> DeviceKeyInfo? {
+    static func peekKeyInfo(lookup: () throws -> DeviceKeyInfo) throws -> DeviceKeyInfo? {
+        do {
+            return try lookup()
+        } catch SigningError.keyNotEnrolled {
+            return nil
+        }
+    }
+
+    func peekExistingKeyInfo() throws -> DeviceKeyInfo? {
         if let cached = loadCachedKeyInfo() {
             return cached
         }
-        guard let privateKey = try? copyExistingPrivateKey(context: makeNonInteractiveContext()) else {
-            return nil
+        return try Self.peekKeyInfo {
+            let privateKey = try copyExistingPrivateKey(context: makeNonInteractiveContext())
+            let info = try buildKeyInfo(from: privateKey)
+            saveCachedKeyInfo(info)
+            return info
         }
-        guard let info = try? buildKeyInfo(from: privateKey) else {
-            return nil
-        }
-        saveCachedKeyInfo(info)
-        return info
     }
 
     func loadExistingKeyInfo() throws -> DeviceKeyInfo {
@@ -640,6 +648,7 @@ final class SecureEnclaveStepUpKeyStore: StepUpKeyStoring {
 /// Explicit DEBUG+simulator-only software P-256 step-up key store for deterministic tests.
 final class SoftwareStepUpKeyStore: StepUpKeyStoring {
     private var privateKey: P256.Signing.PrivateKey?
+    var peekError: Error?
     var signError: Error?
     private(set) var enrollCallCount: Int = 0
     private(set) var signCallCount: Int = 0
@@ -650,7 +659,10 @@ final class SoftwareStepUpKeyStore: StepUpKeyStoring {
         self.privateKey = privateKey
     }
 
-    func peekExistingKeyInfo() -> DeviceKeyInfo? {
+    func peekExistingKeyInfo() throws -> DeviceKeyInfo? {
+        if let peekError {
+            throw peekError
+        }
         guard let privateKey else { return nil }
         return Self.keyInfo(for: privateKey)
     }
@@ -842,10 +854,30 @@ final class DeviceKeyStepUpClient: DeviceKeyStepUpClientProtocol {
 /// - Clean single-shot re-registration/rotation when `403 step_up_key_not_registered` or biometric
 ///   enrollment invalidates the Secure Enclave key.
 /// - Fail-closed cancellation (never retries or regenerates keys when the user cancels Face ID).
-final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
+/// Production management interface for user-initiated step-up key rotation and recovery (`#547`).
+protocol TierOverrideStepUpKeyManaging {
+    @discardableResult
+    func recoverStepUpKey(
+        endpointRaw: String,
+        rpId: String,
+        deviceId: String,
+        bearerToken: String?
+    ) async throws -> RegisterStepUpKeyResponse
+
+    @discardableResult
+    func rotateStepUpKeyVoluntarily(
+        endpointRaw: String,
+        rpId: String,
+        deviceId: String,
+        bearerToken: String?
+    ) async throws -> RegisterStepUpKeyResponse
+}
+
+final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding, TierOverrideStepUpKeyManaging {
     private let client: DeviceKeyStepUpClientProtocol
     private let legacyKeyStore: DeviceKeyStoring
     private let stepUpKeyStore: StepUpKeyStoring
+    private let stagingKeyStoreFactory: () -> StepUpKeyStoring
     private let nowProvider: () -> Date
     private let bearerTokenProvider: () -> String?
 
@@ -853,12 +885,21 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
         client: DeviceKeyStepUpClientProtocol = DeviceKeyStepUpClient(),
         legacyKeyStore: DeviceKeyStoring,
         stepUpKeyStore: StepUpKeyStoring,
+        stagingKeyStoreFactory: (() -> StepUpKeyStoring)? = nil,
         nowProvider: @escaping () -> Date = Date.init,
         bearerTokenProvider: @escaping () -> String? = { nil }
     ) {
         self.client = client
         self.legacyKeyStore = legacyKeyStore
         self.stepUpKeyStore = stepUpKeyStore
+        self.stagingKeyStoreFactory = stagingKeyStoreFactory ?? {
+            #if DEBUG && targetEnvironment(simulator)
+            if !(stepUpKeyStore is SecureEnclaveStepUpKeyStore) {
+                return SoftwareStepUpKeyStore()
+            }
+            #endif
+            return SecureEnclaveStepUpKeyStore(keyTag: SecureEnclaveStepUpKeyStore.stagingKeyTag)
+        }
         self.nowProvider = nowProvider
         self.bearerTokenProvider = bearerTokenProvider
     }
@@ -890,7 +931,7 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
         let bearerToken = bearerTokenProvider()
 
         // 1. Ensure a local dedicated step-up key exists and is registered (first-time upgrade).
-        var localKeyInfo = stepUpKeyStore.peekExistingKeyInfo()
+        var localKeyInfo = try stepUpKeyStore.peekExistingKeyInfo()
         if localKeyInfo == nil {
             localKeyInfo = try await enrollAndRegisterStepUpKey(
                 endpointRaw: endpointRaw,
@@ -1046,6 +1087,52 @@ final class DeviceKeyStepUpProvider: TierOverrideStepUpProviding {
             rpId: rpId,
             deviceId: deviceId,
             rotationReason: .initial,
+            bearerToken: bearerToken
+        )
+    }
+
+    /// User-initiated invalidation recovery (`rotation_reason == "invalidation_recovery"`).
+    /// Replaces a dead/invalidated step-up key using enrolled legacy device key authorization
+    /// and a new step-up key PoP signature; the server broadcasts a security alert.
+    @discardableResult
+    func recoverStepUpKey(
+        endpointRaw: String,
+        rpId: String,
+        deviceId: String,
+        bearerToken: String? = nil
+    ) async throws -> RegisterStepUpKeyResponse {
+        let newKeyInfo = try stepUpKeyStore.enrollNewKey()
+        do {
+            return try await registerExistingStepUpKey(
+                stepUpKeyInfo: newKeyInfo,
+                endpointRaw: endpointRaw,
+                rpId: rpId,
+                deviceId: deviceId,
+                rotationReason: .invalidationRecovery,
+                previousStepUpKeyInfo: nil,
+                previousStepUpSigner: nil,
+                bearerToken: bearerToken ?? bearerTokenProvider()
+            )
+        } catch {
+            try? stepUpKeyStore.deleteKey()
+            throw error
+        }
+    }
+
+    /// Production user-initiated voluntary rotation (`rotation_reason == "voluntary"`).
+    @discardableResult
+    func rotateStepUpKeyVoluntarily(
+        endpointRaw: String,
+        rpId: String,
+        deviceId: String,
+        bearerToken: String? = nil
+    ) async throws -> RegisterStepUpKeyResponse {
+        let stagingStore = stagingKeyStoreFactory()
+        return try await rotateStepUpKeyVoluntarily(
+            endpointRaw: endpointRaw,
+            rpId: rpId,
+            deviceId: deviceId,
+            newKeyStore: stagingStore,
             bearerToken: bearerToken
         )
     }
