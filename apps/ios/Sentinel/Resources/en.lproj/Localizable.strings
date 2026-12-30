@@ -261,7 +261,7 @@
 "notif_wakeup_body" = "New approval request";
 
 "settings_section_tier_overrides" = "Action Tier Overrides";
-"settings_tier_overrides_hint" = "Raising a tier takes effect immediately. Lowering a tier requires Face ID / biometric confirmation and notifies all registered devices.";
+"settings_tier_overrides_hint" = "Tier changes are authorized by your enrolled device identity, recorded in the audit log, and broadcast to all registered devices.";
 "settings_tier_overrides_unavailable" = "Connect to a paired endpoint to manage action tier overrides.";
 "settings_tier_overrides_refresh" = "Refresh Overrides";
 "settings_tier_overrides_reset" = "Reset";
