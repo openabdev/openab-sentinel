@@ -4,21 +4,11 @@ import com.ttmuse.sentinel.auth.BiometricAuthenticator
 import com.ttmuse.sentinel.auth.BiometricGateResult
 import com.ttmuse.sentinel.auth.BiometricPolicyGate
 import com.ttmuse.sentinel.auth.TierOverrideMutationCoordinator
-import com.ttmuse.sentinel.auth.CredentialManagerTierOverrideStepUpProvider
-import com.ttmuse.sentinel.auth.PasskeyAssertionExecutor
-import com.ttmuse.sentinel.auth.TierOverrideStepUpProof
-import com.ttmuse.sentinel.auth.TierOverrideStepUpProvider
-import com.ttmuse.sentinel.model.PasskeyAuthOptionsResponse
-import kotlinx.coroutines.Dispatchers
 import com.ttmuse.sentinel.crypto.CanonicalPayloads
-import com.ttmuse.sentinel.model.TierOverrideActionBinding
 import com.ttmuse.sentinel.model.TierOverrideEntry
 import com.ttmuse.sentinel.model.TierOverrideLevel
-import com.ttmuse.sentinel.model.TierOverridePasskeyAssertion
 import com.ttmuse.sentinel.model.TierOverridesResponse
-import com.ttmuse.sentinel.model.UpdateTierOverrideRequest
 import com.ttmuse.sentinel.net.GateClient
-import com.ttmuse.sentinel.net.GateHttpException
 import com.ttmuse.sentinel.net.HttpResponse
 import com.ttmuse.sentinel.net.HttpTransport
 import com.ttmuse.sentinel.ui.TierOverridesUiState
@@ -26,19 +16,20 @@ import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.File
 
 class TierOverridesSettingsTest {
     private class FakeTransport(
         private val getHandler: (String, Map<String, String>) -> HttpResponse,
-        private val postHandler: (String, String, Map<String, String>) -> HttpResponse = { _, _, _ -> error("unused") },
+        private val postHandler: (String, String, Map<String, String>) -> HttpResponse = { url, _, _ ->
+            error("unexpected POST to $url")
+        },
         private val putHandler: (String, String, Map<String, String>) -> HttpResponse
     ) : HttpTransport {
-        var lastPostUrl: String? = null
-        var lastPostBody: String? = null
+        val postUrls = mutableListOf<String>()
         var lastPutUrl: String? = null
         var lastPutBody: String? = null
         var lastPutHeaders: Map<String, String> = emptyMap()
@@ -46,8 +37,7 @@ class TierOverridesSettingsTest {
 
         override fun get(url: String, headers: Map<String, String>): HttpResponse = getHandler(url, headers)
         override fun postJson(url: String, jsonBody: String, headers: Map<String, String>): HttpResponse {
-            lastPostUrl = url
-            lastPostBody = jsonBody
+            postUrls.add(url)
             return postHandler(url, jsonBody, headers)
         }
         override fun putJson(url: String, jsonBody: String, headers: Map<String, String>): HttpResponse {
@@ -124,7 +114,7 @@ class TierOverridesSettingsTest {
     }
 
     @Test
-    fun endToEndDowngradeFlowCarriesActionBoundPasskeyAssertionAndAdvancesGeneration() = runBlocking {
+    fun directDowngradeSignsWithEnrolledDeviceKeyAndNeverCallsStepUpEndpoints() = runBlocking {
         val downgradedResponseJson = """
             {
               "schema_version": "tier_overrides_v1",
@@ -146,49 +136,18 @@ class TierOverridesSettingsTest {
 
         val transport = FakeTransport(
             getHandler = { _, _ -> HttpResponse(200, sampleResponseJson) },
-            postHandler = { url, body, _ ->
-                assertTrue(url.endsWith("/api/v1/passkey/auth/options"))
-                val reqObj = JSONObject(body)
-                assertEquals("dev-and-1", reqObj.getString("device_id"))
-                val binding = reqObj.getJSONObject("action_binding")
-                assertEquals("chg-down-and-1", binding.getString("change_id"))
-                assertEquals("merge", binding.getString("category"))
-                assertEquals("green", binding.getString("target"))
-                HttpResponse(
-                    200,
-                    """{"rp_id":"gate.example.test","device_id":"dev-and-1","challenge":"chal-xyz","allow_credentials":["cred-1"],"expires_at":"2026-12-28T19:00:00Z"}"""
-                )
+            postHandler = { url, _, _ ->
+                fail("Deprecated step-up/passkey POST endpoint must never be called: $url")
+                error("unreachable")
             },
             putHandler = { _, _, _ -> HttpResponse(200, downgradedResponseJson) }
         )
         val client = GateClient(transport, allowDebugLoopbackHttp = true)
         val auth = FakeAuthenticator()
         val gate = BiometricPolicyGate(auth)
-        val stepUpProvider = object : TierOverrideStepUpProvider {
-            override suspend fun obtainActionBoundStepUp(
-                endpointRaw: String,
-                deviceId: String,
-                changeId: String,
-                category: String,
-                target: String
-            ): TierOverrideStepUpProof {
-                val opts = client.requestPasskeyAuthOptions(
-                    endpointRaw = endpointRaw,
-                    deviceId = deviceId,
-                    actionBinding = TierOverrideActionBinding(changeId, category, target)
-                )
-                return TierOverrideStepUpProof.Passkey(
-                    TierOverridePasskeyAssertion(
-                        challenge = opts.challenge,
-                        credentialId = opts.allowCredentials.first(),
-                        clientDataJsonB64 = "Y2xpZW50RGF0YQ",
-                        authenticatorDataB64 = "YXV0aERhdGE",
-                        signatureB64 = "c2lnbmF0dXJl"
-                    )
-                )
-            }
-        }
-        val coordinator = TierOverrideMutationCoordinator(gate, stepUpProvider)
+        val coordinator = TierOverrideMutationCoordinator(gate)
+        var signedPreimage: String? = null
+
         val updated = coordinator.submit(
             gateClient = client,
             endpointRaw = "http://127.0.0.1:8443",
@@ -201,29 +160,74 @@ class TierOverridesSettingsTest {
             resetToDefault = false,
             changeId = "chg-down-and-1",
             signedAt = "2026-12-28T18:00:00Z",
-            signPreimage = { "REVSU0lH" }
+            signPreimage = {
+                signedPreimage = String(it, Charsets.UTF_8)
+                "REVSU0lH"
+            }
         )
+
         assertEquals(1, auth.promptCalls)
+        assertEquals(0, transport.postUrls.size)
         assertEquals(1, transport.putCount)
+        assertTrue(transport.lastPutUrl!!.endsWith("/api/v1/tier-overrides"))
         assertEquals(8L, updated.policyGeneration)
         assertEquals(TierOverrideLevel.GREEN, updated.effective["merge"])
         assertEquals(2, updated.broadcast.sentDevices)
+        assertEquals(
+            "sentinel-gate-tier-override-v1\ngate.example.test\ndev-and-1\npk_and1\nchg-down-and-1\nmerge\ngreen\n2026-12-28T18:00:00Z\n",
+            signedPreimage
+        )
+
         val sentPut = JSONObject(transport.lastPutBody!!)
-        val assertion = sentPut.optJSONObject("passkey_assertion")
-        assertNotNull("downgrade PUT must carry passkey_assertion", assertion)
-        assertEquals("chal-xyz", assertion!!.getString("challenge"))
-        assertEquals("cred-1", assertion.getString("credential_id"))
+        assertEquals("REVSU0lH", sentPut.getString("signature_der_b64"))
+        assertFalse("downgrade PUT must omit passkey_assertion", sentPut.has("passkey_assertion"))
+        assertFalse("downgrade PUT must omit device_key_step_up", sentPut.has("device_key_step_up"))
     }
 
     @Test
-    fun downgradeWithoutBiometricOrStepUpFailsClosedAndSendsZeroPutRequests() = runBlocking {
+    fun upgradeSignsAndSubmitsDirectlyWithoutBiometricPromptOrPostCalls() = runBlocking {
+        val transport = FakeTransport(
+            getHandler = { _, _ -> HttpResponse(200, sampleResponseJson) },
+            postHandler = { url, _, _ ->
+                fail("Unexpected POST during upgrade: $url")
+                error("unreachable")
+            },
+            putHandler = { _, _, _ -> HttpResponse(200, sampleResponseJson) }
+        )
+        val client = GateClient(transport, allowDebugLoopbackHttp = true)
+        val auth = FakeAuthenticator()
+        val coordinator = TierOverrideMutationCoordinator(BiometricPolicyGate(auth))
+
+        val resp = coordinator.submit(
+            gateClient = client,
+            endpointRaw = "http://127.0.0.1:8443",
+            rpId = "gate.example.test",
+            deviceId = "dev-and-1",
+            keyId = "pk_and1",
+            category = "merge",
+            currentTier = TierOverrideLevel.GREEN,
+            targetTier = TierOverrideLevel.RED,
+            resetToDefault = false,
+            changeId = "chg-up-1",
+            signedAt = "2026-12-28T18:00:00Z",
+            signPreimage = { "REVSU0lH" }
+        )
+
+        assertEquals(0, auth.promptCalls)
+        assertEquals(0, transport.postUrls.size)
+        assertEquals(1, transport.putCount)
+        assertEquals(7L, resp.policyGeneration)
+    }
+
+    @Test
+    fun downgradeWithoutBiometricFailsClosedAndSendsZeroPutRequests() = runBlocking {
         val transport = FakeTransport(
             getHandler = { _, _ -> HttpResponse(200, sampleResponseJson) },
             putHandler = { _, _, _ -> HttpResponse(200, sampleResponseJson) }
         )
         val client = GateClient(transport, allowDebugLoopbackHttp = true)
         val gate = BiometricPolicyGate(FakeAuthenticator(available = false))
-        val coordinator = TierOverrideMutationCoordinator(gate, stepUpProvider = null)
+        val coordinator = TierOverrideMutationCoordinator(gate)
         try {
             coordinator.submit(
                 gateClient = client,
@@ -242,6 +246,7 @@ class TierOverridesSettingsTest {
             fail("expected SecurityException")
         } catch (_: SecurityException) {
             assertEquals(0, transport.putCount)
+            assertEquals(0, transport.postUrls.size)
         }
     }
 
@@ -270,136 +275,14 @@ class TierOverridesSettingsTest {
     }
 
     @Test
-    fun credentialManagerStepUpProviderBuildsWebAuthnRequestAndParsesAssertion() = runBlocking {
-        val options = PasskeyAuthOptionsResponse(
-            rpId = "gate.example.test",
-            deviceId = "dev-1",
-            challenge = "chal-r3-123",
-            allowCredentials = listOf("cred-abc", "cred-def"),
-            expiresAt = "2026-12-28T18:05:00Z"
-        )
-        val reqJson = JSONObject(CredentialManagerTierOverrideStepUpProvider.buildWebAuthnRequestJson(options))
-        assertEquals("chal-r3-123", reqJson.getString("challenge"))
-        assertEquals("gate.example.test", reqJson.getString("rpId"))
-        assertEquals("required", reqJson.getString("userVerification"))
-        val creds = reqJson.getJSONArray("allowCredentials")
-        assertEquals(2, creds.length())
-        assertEquals("public-key", creds.getJSONObject(0).getString("type"))
-        assertEquals("cred-abc", creds.getJSONObject(0).getString("id"))
-
-        // Base64URL inputs with '-' and '_' must normalize cleanly to standard Base64.
-        val rawResponseJson = JSONObject()
-            .put("id", "cred-abc")
-            .put(
-                "response",
-                JSONObject()
-                    .put("clientDataJSON", "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0")
-                    .put("authenticatorData", "AQID-_8")
-                    .put("signature", "MEUCIQ-_AA")
-            )
-            .toString()
-
-        val parsed = CredentialManagerTierOverrideStepUpProvider.parseWebAuthnAssertionResponse(
-            challenge = "chal-r3-123",
-            responseJson = rawResponseJson
-        )
-        assertEquals("chal-r3-123", parsed.challenge)
-        assertEquals("cred-abc", parsed.credentialId)
-        assertFalse(parsed.authenticatorDataB64.contains('-'))
-        assertFalse(parsed.authenticatorDataB64.contains('_'))
-
-        // Missing signature must fail closed.
-        val missingSigJson = JSONObject()
-            .put("id", "cred-abc")
-            .put(
-                "response",
-                JSONObject()
-                    .put("clientDataJSON", "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0")
-                    .put("authenticatorData", "AQID")
-            )
-            .toString()
-        try {
-            CredentialManagerTierOverrideStepUpProvider.parseWebAuthnAssertionResponse(
-                challenge = "chal-r3-123",
-                responseJson = missingSigJson
-            )
-            fail("expected SecurityException on missing signature")
-        } catch (_: SecurityException) {
-            // expected fail-closed
+    fun settingsDialogDoesNotExposeStepUpKeyResetControls() {
+        var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
+        while (dir != null && !File(dir, "apps/android/app/src/main/java/com/ttmuse/sentinel/ui/SettingsDialog.kt").isFile) {
+            dir = dir.parentFile
         }
-    }
-
-    @Test
-    fun credentialManagerStepUpProviderEndToEndDowngradeFlow() = runBlocking {
-        val transport = FakeTransport(
-            getHandler = { _, _ -> HttpResponse(200, sampleResponseJson) },
-            postHandler = { url, body, _ ->
-                assertTrue(url.endsWith("/api/v1/passkey/auth/options"))
-                val req = JSONObject(body)
-                assertEquals("dev-1", req.getString("device_id"))
-                val binding = req.getJSONObject("action_binding")
-                assertEquals("chg-r3-down", binding.getString("change_id"))
-                assertEquals("delete", binding.getString("category"))
-                assertEquals("orange", binding.getString("target"))
-                HttpResponse(
-                    200,
-                    JSONObject()
-                        .put("rp_id", "gate.example.test")
-                        .put("device_id", "dev-1")
-                        .put("challenge", "chal-action-bound-1")
-                        .put("allow_credentials", org.json.JSONArray().put("cred-prod-1"))
-                        .put("expires_at", "2026-12-28T18:05:00Z")
-                        .toString()
-                )
-            },
-            putHandler = { _, _, _ -> HttpResponse(200, sampleResponseJson) }
-        )
-        val client = GateClient(transport)
-        var capturedRequestJson: String? = null
-        val executor = object : PasskeyAssertionExecutor {
-            override suspend fun getPublicKeyAssertionJson(requestJson: String): String {
-                capturedRequestJson = requestJson
-                return JSONObject()
-                    .put("id", "cred-prod-1")
-                    .put(
-                        "response",
-                        JSONObject()
-                            .put("clientDataJSON", "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0")
-                            .put("authenticatorData", "AQIDBA")
-                            .put("signature", "MEUCIQAA")
-                    )
-                    .toString()
-            }
-        }
-        val provider = CredentialManagerTierOverrideStepUpProvider(
-            gateClientProvider = { client },
-            executor = executor,
-            ioDispatcher = Dispatchers.Unconfined
-        )
-        val coordinator = TierOverrideMutationCoordinator(
-            biometricGate = BiometricPolicyGate(FakeAuthenticator(available = true)),
-            stepUpProvider = provider
-        )
-        val resp = coordinator.submit(
-            gateClient = client,
-            endpointRaw = "https://gate.example.test:8443",
-            rpId = "gate.example.test",
-            deviceId = "dev-1",
-            keyId = "pk_1",
-            category = "delete",
-            currentTier = TierOverrideLevel.RED,
-            targetTier = TierOverrideLevel.ORANGE,
-            resetToDefault = false,
-            changeId = "chg-r3-down",
-            signedAt = "2026-12-28T18:00:00Z",
-            signPreimage = { "AAAA" }
-        )
-        assertEquals(7L, resp.policyGeneration)
-        assertNotNull(capturedRequestJson)
-        assertEquals(1, transport.putCount)
-        val putJson = JSONObject(transport.lastPutBody!!)
-        val assertion = putJson.getJSONObject("passkey_assertion")
-        assertEquals("chal-action-bound-1", assertion.getString("challenge"))
-        assertEquals("cred-prod-1", assertion.getString("credential_id"))
+        val settingsFile = File(dir, "apps/android/app/src/main/java/com/ttmuse/sentinel/ui/SettingsDialog.kt")
+        assertTrue("SettingsDialog.kt must exist", settingsFile.isFile)
+        val content = settingsFile.readText(Charsets.UTF_8).lowercase()
+        assertFalse("Settings must not reference step-up", content.contains("step-up") || content.contains("step_up") || content.contains("stepup"))
     }
 }
