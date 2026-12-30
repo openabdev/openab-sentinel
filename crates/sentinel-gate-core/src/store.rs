@@ -876,6 +876,7 @@ struct PendingPasskeyChallenge {
     tailnet_identity: String,
     action_binding: Option<TierOverrideActionBinding>,
     /// Bound step-up key ID for `TierOverrideStepUp` challenges (`#547`).
+    #[allow(dead_code)]
     step_up_key_id: Option<String>,
     expires_at: OffsetDateTime,
 }
@@ -4298,86 +4299,13 @@ impl GateStore {
 
         validate_signed_at(&req.signed_at, now)?;
 
-        let expected_binding = TierOverrideActionBinding {
-            change_id: req.change_id.clone(),
-            category: req.category.clone(),
-            target: target_str.to_string(),
-        };
         let ts = format_rfc3339(now);
-        let step_up_method_cell: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
-        let step_up_key_id_cell: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
 
-        let mut authorize_downgrade = |old_tier: TierOverrideLevel, new_tier: TierOverrideLevel| {
-            let verify_res: Result<(&'static str, bool, Option<String>), GateError> = match (
-                req.passkey_assertion.as_ref(),
-                req.device_key_step_up.as_ref(),
-            ) {
-                (Some(_), Some(_)) => Err(GateError::invalid_request(
-                    "provide either passkey_assertion or device_key_step_up, not both",
-                )),
-                (Some(assertion), None) => self
-                    .verify_inline_passkey_assertion(
-                        assertion,
-                        &req.device_id,
-                        &norm_id,
-                        &expected_binding,
-                        now,
-                    )
-                    .map(|()| ("passkey", true, None)),
-                (None, Some(step_up)) => self
-                    .verify_inline_device_key_step_up(
-                        step_up,
-                        &req.device_id,
-                        &norm_id,
-                        &expected_binding,
-                        now,
-                    )
-                    .map(|kid| ("device_key_step_up", false, Some(kid))),
-                (None, None) => Err(GateError::biometric_step_up_required(
-                    "tier downgrade requires a single-use, action-bound step-up proof (device_key_step_up or passkey_assertion)",
-                )),
-            };
-            match verify_res {
-                Ok((method, bio_verified, kid)) => {
-                    step_up_method_cell.set(Some(method));
-                    *step_up_key_id_cell.borrow_mut() = kid;
-                    Ok(bio_verified)
-                }
-                Err(err) => {
-                    self.record_audit(
-                        now,
-                        "tier_override_update",
-                        Some(&norm_id),
-                        Some(&req.device_id),
-                        None,
-                        Some(&req.change_id),
-                        "rejected",
-                        Some(err.code),
-                    );
-                    let rejected_audit = TierOverrideAuditInput {
-                        event: "tier_override_rejected".to_string(),
-                        tailnet_identity: norm_id.clone(),
-                        device_id: req.device_id.clone(),
-                        change_id: req.change_id.clone(),
-                        category: req.category.clone(),
-                        old_tier,
-                        new_tier,
-                        direction: TierOverrideDirection::Downgrade,
-                        biometric_verified: false,
-                        step_up_method: None,
-                        step_up_key_id: None,
-                        broadcast: BroadcastResult::default(),
-                        policy_generation: 0,
-                        outcome: "rejected".to_string(),
-                        reason: Some(err.code.to_string()),
-                        timestamp: ts.clone(),
-                    };
-                    // AC3: Never silently swallow rejection audit failures — fail closed!
-                    ctrl.record_override_audit(&rejected_audit)?;
-                    Err(err)
-                }
-            }
-        };
+        // Tier override changes (including downgrades) are authorized directly by the
+        // enrolled device key signature verified above. Keep `biometric_verified: false`
+        // because no separate step-up biometric challenge is performed.
+        let mut authorize_downgrade =
+            |_old_tier: TierOverrideLevel, _new_tier: TierOverrideLevel| Ok(false);
 
         let build_audit =
             |old_tier: TierOverrideLevel,
@@ -4394,8 +4322,8 @@ impl GateStore {
                 new_tier,
                 direction,
                 biometric_verified,
-                step_up_method: step_up_method_cell.get().map(str::to_string),
-                step_up_key_id: step_up_key_id_cell.borrow().clone(),
+                step_up_method: None,
+                step_up_key_id: None,
                 broadcast: BroadcastResult::default(),
                 policy_generation,
                 outcome: "applied".to_string(),
@@ -4467,6 +4395,7 @@ impl GateStore {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn verify_inline_device_key_step_up(
         &self,
         step_up: &TierOverrideDeviceKeyStepUp,
@@ -4563,6 +4492,7 @@ impl GateStore {
         Ok(current_step_up_key.key_id)
     }
 
+    #[allow(dead_code)]
     fn verify_inline_passkey_assertion(
         &self,
         assertion: &TierOverridePasskeyAssertion,
@@ -6813,309 +6743,5 @@ mod tests {
             .unwrap_err();
         assert_eq!(err2.code, "biometric_step_up_required");
         assert!(err2.message.contains("missing or already used"));
-    }
-
-    #[test]
-    fn step_up_rotation_interleaved_after_entry_snapshot_rejects_downgrade() {
-        use base64::engine::general_purpose::STANDARD;
-        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
-
-        let rng = SystemRandom::new();
-        let gen_kp = || {
-            let pkcs8 =
-                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-            let kp =
-                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
-                    .unwrap();
-            let pub_b64 = STANDARD.encode(kp.public_key().as_ref());
-            (kp, pub_b64)
-        };
-
-        let store = GateStore::new(
-            GateConfig::new("gate.example.test", "Sentinel Test")
-                .with_owner_identities(["owner@example.com"]),
-        );
-        let owner_peer =
-            crate::auth::PeerIdentity::new_verified_user("owner@example.com", Some("n1".into()));
-        let now = OffsetDateTime::now_utc();
-        let signed_at = format_rfc3339(now);
-
-        let (device_kp, device_pub_b64) = gen_kp();
-        let (su1_kp, su1_pub_b64) = gen_kp();
-        let (su2_kp, su2_pub_b64) = gen_kp();
-
-        // Enroll device.
-        let pair_opts = store
-            .issue_pairing_challenge("owner@example.com", now)
-            .unwrap();
-        let pair_pre = canonical_pairing_preimage(
-            "gate.example.test",
-            "owner@example.com",
-            "dev-race",
-            "dev-k1",
-            &pair_opts.challenge,
-        )
-        .unwrap();
-        store
-            .enroll_device(
-                &PairingCompleteRequest {
-                    device_id: "dev-race".to_string(),
-                    key_id: "dev-k1".to_string(),
-                    public_key_x963_b64: device_pub_b64,
-                    challenge: pair_opts.challenge,
-                    challenge_signature_der_b64: STANDARD
-                        .encode(device_kp.sign(&rng, pair_pre.as_bytes()).unwrap().as_ref()),
-                    passkey_credential_id: None,
-                    apns_token: None,
-                    apns_environment: None,
-                    fcm_token: None,
-                    locale: None,
-                    simulated: false,
-                },
-                "owner@example.com",
-                now,
-            )
-            .unwrap();
-
-        // Register initial step-up key su-k1.
-        let reg1_ch = store
-            .issue_step_up_key_challenge(
-                &StepUpKeyChallengeRequest {
-                    device_id: "dev-race".to_string(),
-                },
-                &owner_peer,
-                now,
-            )
-            .unwrap();
-        let reg1_dev_pre = canonical_step_up_key_register_device_preimage(
-            "gate.example.test",
-            "dev-race",
-            "dev-k1",
-            "su-k1",
-            &su1_pub_b64,
-            &reg1_ch.challenge,
-            "initial",
-            &signed_at,
-        )
-        .unwrap();
-        let reg1_pop_pre = canonical_step_up_key_pop_preimage(
-            "gate.example.test",
-            "dev-race",
-            "su-k1",
-            &su1_pub_b64,
-            &reg1_ch.challenge,
-            &signed_at,
-        )
-        .unwrap();
-        store
-            .register_step_up_key(
-                &RegisterStepUpKeyRequest {
-                    rp_id: "gate.example.test".to_string(),
-                    device_id: "dev-race".to_string(),
-                    key_id: "dev-k1".to_string(),
-                    step_up_key_id: "su-k1".to_string(),
-                    step_up_public_key_x963_b64: su1_pub_b64,
-                    challenge: reg1_ch.challenge,
-                    rotation_reason: Some(StepUpKeyRotationReason::Initial),
-                    signed_at: signed_at.clone(),
-                    device_signature_der_b64: STANDARD.encode(
-                        device_kp
-                            .sign(&rng, reg1_dev_pre.as_bytes())
-                            .unwrap()
-                            .as_ref(),
-                    ),
-                    step_up_pop_signature_der_b64: STANDARD
-                        .encode(su1_kp.sign(&rng, reg1_pop_pre.as_bytes()).unwrap().as_ref()),
-                    previous_step_up_signature_der_b64: None,
-                },
-                &owner_peer,
-                now,
-            )
-            .unwrap();
-
-        // Issue downgrade challenge bound to su-k1.
-        let down_ch = store
-            .issue_tier_override_step_up_challenge(
-                &crate::types::TierOverrideStepUpChallengeRequest {
-                    device_id: "dev-race".to_string(),
-                    action_binding: TierOverrideActionBinding {
-                        change_id: "chg-race-1".to_string(),
-                        category: "merge".to_string(),
-                        target: "green".to_string(),
-                    },
-                },
-                &owner_peer,
-                now,
-            )
-            .unwrap();
-        assert_eq!(down_ch.step_up_key_id, "su-k1");
-
-        // Pre-build voluntary rotation request to su-k2 (to be committed mid-request).
-        let reg2_ch = store
-            .issue_step_up_key_challenge(
-                &StepUpKeyChallengeRequest {
-                    device_id: "dev-race".to_string(),
-                },
-                &owner_peer,
-                now,
-            )
-            .unwrap();
-        let reg2_dev_pre = canonical_step_up_key_register_device_preimage(
-            "gate.example.test",
-            "dev-race",
-            "dev-k1",
-            "su-k2",
-            &su2_pub_b64,
-            &reg2_ch.challenge,
-            "voluntary",
-            &signed_at,
-        )
-        .unwrap();
-        let reg2_pop_pre = canonical_step_up_key_pop_preimage(
-            "gate.example.test",
-            "dev-race",
-            "su-k2",
-            &su2_pub_b64,
-            &reg2_ch.challenge,
-            &signed_at,
-        )
-        .unwrap();
-        let reg2_prev_pre = canonical_step_up_key_rotate_prev_preimage(
-            "gate.example.test",
-            "dev-race",
-            "su-k1",
-            "su-k2",
-            &su2_pub_b64,
-            &reg2_ch.challenge,
-            &signed_at,
-        )
-        .unwrap();
-        let rotate_req = RegisterStepUpKeyRequest {
-            rp_id: "gate.example.test".to_string(),
-            device_id: "dev-race".to_string(),
-            key_id: "dev-k1".to_string(),
-            step_up_key_id: "su-k2".to_string(),
-            step_up_public_key_x963_b64: su2_pub_b64,
-            challenge: reg2_ch.challenge,
-            rotation_reason: Some(StepUpKeyRotationReason::Voluntary),
-            signed_at: signed_at.clone(),
-            device_signature_der_b64: STANDARD.encode(
-                device_kp
-                    .sign(&rng, reg2_dev_pre.as_bytes())
-                    .unwrap()
-                    .as_ref(),
-            ),
-            step_up_pop_signature_der_b64: STANDARD
-                .encode(su2_kp.sign(&rng, reg2_pop_pre.as_bytes()).unwrap().as_ref()),
-            previous_step_up_signature_der_b64: Some(
-                STANDARD.encode(
-                    su1_kp
-                        .sign(&rng, reg2_prev_pre.as_bytes())
-                        .unwrap()
-                        .as_ref(),
-                ),
-            ),
-        };
-
-        // Deterministic interleaving: TierOverrideControl rotates su-k1 -> su-k2 AFTER
-        // update_tier_override took its entry snapshot of `device` and RIGHT BEFORE calling
-        // authorize_downgrade (verify_inline_device_key_step_up).
-        struct InterleavingControl {
-            store: GateStore,
-            rotate_req: RegisterStepUpKeyRequest,
-            peer: crate::auth::PeerIdentity,
-            now: OffsetDateTime,
-            rotated_mid_flight: std::sync::atomic::AtomicBool,
-        }
-        impl TierOverrideControl for InterleavingControl {
-            fn status(&self) -> Result<TierOverridesResponse, GateError> {
-                unreachable!("unused in test")
-            }
-            fn apply_override_atomic(
-                &self,
-                _category: &str,
-                _target_tier: TierOverrideLevel,
-                _reset_to_default: bool,
-                authorize_downgrade: DowngradeAuthorizer<'_>,
-                _build_audit: TierOverrideAuditBuilder<'_>,
-            ) -> Result<AppliedTierOverride, GateError> {
-                let resp = self
-                    .store
-                    .register_step_up_key(&self.rotate_req, &self.peer, self.now)
-                    .expect("mid-flight rotation must succeed");
-                assert_eq!(resp.step_up_key_id, "su-k2");
-                self.rotated_mid_flight.store(true, Ordering::SeqCst);
-                authorize_downgrade(TierOverrideLevel::Orange, TierOverrideLevel::Green)?;
-                unreachable!("authorize_downgrade MUST reject stale su-k1 challenge after rotation")
-            }
-            fn record_override_audit(
-                &self,
-                _rec: &TierOverrideAuditInput,
-            ) -> Result<(), GateError> {
-                Ok(())
-            }
-        }
-
-        let ctrl = Arc::new(InterleavingControl {
-            store: store.clone(),
-            rotate_req,
-            peer: owner_peer.clone(),
-            now,
-            rotated_mid_flight: std::sync::atomic::AtomicBool::new(false),
-        });
-        store.set_tier_override_control(ctrl.clone());
-
-        // Build valid downgrade signed with su-k1 (matches entry snapshot!).
-        let outer_pre = canonical_tier_override_preimage(
-            "gate.example.test",
-            "dev-race",
-            "dev-k1",
-            "chg-race-1",
-            "merge",
-            "green",
-            &signed_at,
-        )
-        .unwrap();
-        let step_up_pre = canonical_tier_override_step_up_preimage(
-            "gate.example.test",
-            "dev-race",
-            "su-k1",
-            "chg-race-1",
-            "merge",
-            "green",
-            &down_ch.challenge,
-        )
-        .unwrap();
-        let req = UpdateTierOverrideRequest {
-            rp_id: "gate.example.test".to_string(),
-            device_id: "dev-race".to_string(),
-            key_id: "dev-k1".to_string(),
-            change_id: "chg-race-1".to_string(),
-            category: "merge".to_string(),
-            tier: Some(TierOverrideLevel::Green),
-            reset_to_default: false,
-            signed_at,
-            signature_der_b64: STANDARD
-                .encode(device_kp.sign(&rng, outer_pre.as_bytes()).unwrap().as_ref()),
-            passkey_assertion: None,
-            device_key_step_up: Some(TierOverrideDeviceKeyStepUp {
-                challenge: down_ch.challenge.clone(),
-                signature_der_b64: STANDARD
-                    .encode(su1_kp.sign(&rng, step_up_pre.as_bytes()).unwrap().as_ref()),
-            }),
-        };
-
-        let err = store
-            .update_tier_override(&req, &owner_peer, now)
-            .unwrap_err();
-        assert!(ctrl.rotated_mid_flight.load(Ordering::SeqCst));
-        assert_eq!(err.code, "biometric_step_up_required");
-        // Challenge must also have been consumed strictly single-use.
-        assert!(!store
-            .inner
-            .read()
-            .unwrap()
-            .passkey_challenges
-            .contains_key(&down_ch.challenge));
     }
 }

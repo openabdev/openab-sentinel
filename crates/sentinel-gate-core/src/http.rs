@@ -23,10 +23,8 @@ use crate::sync::{
 use crate::types::{
     DisplayLocale, EventStatus, PairingCompleteRequest, PairingOptionsRequest,
     PairingOptionsResponse, PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest,
-    PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsRequest, RegisterStepUpKeyRequest,
-    RevokeDeviceResponse, SignedAutopilotToggleRequest, SignedDecisionRequest,
-    StepUpKeyChallengeRequest, TierOverrideDirection, TierOverrideLevel,
-    TierOverridePushNotification, TierOverrideStepUpChallengeRequest, UpdateApnsRequest,
+    PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsRequest, RevokeDeviceResponse,
+    SignedAutopilotToggleRequest, SignedDecisionRequest, UpdateApnsRequest,
     UpdateAutopilotPreferencesRequest, UpdateFcmRequest, UpdateLocaleRequest,
     UpdateTierOverrideRequest,
 };
@@ -1422,67 +1420,34 @@ async fn get_tier_overrides(
     Ok((StatusCode::OK, Json(resp)))
 }
 
+const STEP_UP_DEPRECATED_MESSAGE: &str =
+    "dedicated step-up key verification is no longer required; sign PUT /api/v1/tier-overrides directly with the enrolled device key";
+
 async fn tier_override_step_up_key_challenge(
-    State(store): State<GateStore>,
+    State(_store): State<GateStore>,
     peer: Option<Extension<PeerIdentity>>,
-    body: Body,
-) -> Result<impl IntoResponse, GateError> {
-    let peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
-    let req: StepUpKeyChallengeRequest =
-        read_json_body_no_dup_keys(body, DEFAULT_JSON_MAX_BYTES).await?;
-    let resp = store.issue_step_up_key_challenge(&req, peer, OffsetDateTime::now_utc())?;
-    Ok((StatusCode::OK, Json(resp)))
+    _body: Body,
+) -> Result<Response, GateError> {
+    let _peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
+    Err(GateError::step_up_deprecated(STEP_UP_DEPRECATED_MESSAGE))
 }
 
 async fn register_tier_override_step_up_key(
-    State(store): State<GateStore>,
+    State(_store): State<GateStore>,
     peer: Option<Extension<PeerIdentity>>,
-    body: Body,
-) -> Result<impl IntoResponse, GateError> {
-    let peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
-    let req: RegisterStepUpKeyRequest =
-        read_json_body_no_dup_keys(body, DEFAULT_JSON_MAX_BYTES).await?;
-    let now = OffsetDateTime::now_utc();
-    let mut resp = store.register_step_up_key(&req, peer, now)?;
-    // Active security notification to ALL owner devices on every step-up key registration/rotation (#547).
-    let category = match resp.rotation_reason {
-        crate::types::StepUpKeyRotationReason::Initial => "step_up_key_registered",
-        crate::types::StepUpKeyRotationReason::Voluntary => "step_up_key_rotated_voluntary",
-        crate::types::StepUpKeyRotationReason::InvalidationRecovery => {
-            "step_up_key_rotated_recovery"
-        }
-    };
-    let notification = TierOverridePushNotification {
-        change_id: format!("step-up-key:{}", resp.step_up_key_id),
-        category: category.to_string(),
-        old_tier: TierOverrideLevel::Orange,
-        new_tier: TierOverrideLevel::Orange,
-        direction: TierOverrideDirection::Noop,
-        acting_device_id: resp.device_id.clone(),
-        acting_device_label: resp.device_id.clone(),
-    };
-    resp.broadcast = if let Some(broadcaster) = store.tier_override_broadcaster() {
-        broadcaster.broadcast_tier_override(notification, now).await
-    } else {
-        crate::types::BroadcastResult {
-            unconfigured: true,
-            ..Default::default()
-        }
-    };
-    Ok((StatusCode::OK, Json(resp)))
+    _body: Body,
+) -> Result<Response, GateError> {
+    let _peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
+    Err(GateError::step_up_deprecated(STEP_UP_DEPRECATED_MESSAGE))
 }
 
 async fn tier_override_step_up_challenge(
-    State(store): State<GateStore>,
+    State(_store): State<GateStore>,
     peer: Option<Extension<PeerIdentity>>,
-    body: Body,
-) -> Result<impl IntoResponse, GateError> {
-    let peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
-    let req: TierOverrideStepUpChallengeRequest =
-        read_json_body_no_dup_keys(body, DEFAULT_JSON_MAX_BYTES).await?;
-    let resp =
-        store.issue_tier_override_step_up_challenge(&req, peer, OffsetDateTime::now_utc())?;
-    Ok((StatusCode::OK, Json(resp)))
+    _body: Body,
+) -> Result<Response, GateError> {
+    let _peer = require_verified_user_peer(peer.as_ref().map(|e| &e.0))?;
+    Err(GateError::step_up_deprecated(STEP_UP_DEPRECATED_MESSAGE))
 }
 
 async fn update_tier_override(
