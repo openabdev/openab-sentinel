@@ -196,7 +196,7 @@ struct StatsTierRow: Identifiable, Equatable, Sendable {
 
 @MainActor
 final class StatsViewModel: ObservableObject {
-    typealias FetchHandler = @Sendable (StatsRange, Int) async throws -> StatsResponse
+    typealias FetchHandler = @MainActor (StatsRange, Int) async throws -> StatsResponse
 
     @Published var selectedRange: StatsRange
     @Published private(set) var stats: StatsResponse?
