@@ -9,7 +9,8 @@ import com.ttmuse.sentinel.store.LiveFeedState
  */
 enum class DrawerDestination(val accessibilityId: String) {
     CARDS("drawerItem_cards"),
-    HISTORY("drawerItem_history")
+    HISTORY("drawerItem_history"),
+    STATS("drawerItem_stats")
 }
 
 /**
@@ -23,6 +24,7 @@ enum class DrawerDestination(val accessibilityId: String) {
 enum class DrawerMenuEntry(val accessibilityId: String) {
     CARDS("drawerItem_cards"),
     HISTORY("drawerItem_history"),
+    STATS("drawerItem_stats"),
     SETTINGS("drawerItem_settings"),
     SIMULATE_EVENT("drawerItem_simulateEvent");
 
@@ -30,6 +32,7 @@ enum class DrawerMenuEntry(val accessibilityId: String) {
         val orderedEntries: List<DrawerMenuEntry> = listOf(
             CARDS,
             HISTORY,
+            STATS,
             SETTINGS,
             SIMULATE_EVENT
         )
@@ -42,6 +45,7 @@ enum class DrawerMenuEntry(val accessibilityId: String) {
 enum class DrawerAction {
     SHOW_CARDS,
     SHOW_HISTORY,
+    SHOW_STATS,
     OPEN_SETTINGS,
     SIMULATE_EVENT
 }
@@ -83,6 +87,10 @@ class DrawerNavigationState(
             DrawerMenuEntry.HISTORY -> {
                 selectedDestination = DrawerDestination.HISTORY
                 DrawerAction.SHOW_HISTORY
+            }
+            DrawerMenuEntry.STATS -> {
+                selectedDestination = DrawerDestination.STATS
+                DrawerAction.SHOW_STATS
             }
             DrawerMenuEntry.SETTINGS -> DrawerAction.OPEN_SETTINGS
             DrawerMenuEntry.SIMULATE_EVENT -> {

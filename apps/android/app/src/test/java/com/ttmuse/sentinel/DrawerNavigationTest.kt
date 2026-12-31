@@ -26,6 +26,7 @@ class DrawerNavigationTest {
             listOf(
                 DrawerMenuEntry.CARDS,
                 DrawerMenuEntry.HISTORY,
+                DrawerMenuEntry.STATS,
                 DrawerMenuEntry.SETTINGS,
                 DrawerMenuEntry.SIMULATE_EVENT
             ),
@@ -33,6 +34,7 @@ class DrawerNavigationTest {
         )
         assertEquals("drawerItem_cards", DrawerMenuEntry.CARDS.accessibilityId)
         assertEquals("drawerItem_history", DrawerMenuEntry.HISTORY.accessibilityId)
+        assertEquals("drawerItem_stats", DrawerMenuEntry.STATS.accessibilityId)
         assertEquals("drawerItem_settings", DrawerMenuEntry.SETTINGS.accessibilityId)
         assertEquals("drawerItem_simulateEvent", DrawerMenuEntry.SIMULATE_EVENT.accessibilityId)
     }
@@ -52,9 +54,15 @@ class DrawerNavigationTest {
         assertFalse(state.isDrawerOpen)
 
         state.openDrawer()
+        val statsAction = state.select(DrawerMenuEntry.STATS)
+        assertEquals(DrawerAction.SHOW_STATS, statsAction)
+        assertEquals(DrawerDestination.STATS, state.selectedDestination)
+        assertFalse(state.isDrawerOpen)
+
+        state.openDrawer()
         val settingsAction = state.select(DrawerMenuEntry.SETTINGS)
         assertEquals(DrawerAction.OPEN_SETTINGS, settingsAction)
-        assertEquals(DrawerDestination.HISTORY, state.selectedDestination)
+        assertEquals(DrawerDestination.STATS, state.selectedDestination)
         assertFalse(state.isDrawerOpen)
 
         state.openDrawer()
