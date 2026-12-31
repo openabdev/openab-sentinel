@@ -918,3 +918,133 @@ pub struct TierOverrideAuditInput {
     pub reason: Option<String>,
     pub timestamp: String,
 }
+
+/// Minimum allowed UTC offset in minutes for `GET /api/v1/stats` (`UTC-12:00`).
+pub const MIN_STATS_TZ_OFFSET_MINUTES: i16 = -720;
+
+/// Maximum allowed UTC offset in minutes for `GET /api/v1/stats` (`UTC+14:00`).
+pub const MAX_STATS_TZ_OFFSET_MINUTES: i16 = 840;
+
+/// Maximum number of calendar days returned in the `daily` series for `range=all` (`#557`).
+/// Caps response size and memory even if ancient historical events exist.
+pub const MAX_STATS_ALL_DAILY_DAYS: i64 = 366;
+
+/// Time range window selector for `GET /api/v1/stats` (`#557`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StatsRange {
+    Today,
+    #[default]
+    #[serde(rename = "7d")]
+    Days7,
+    #[serde(rename = "30d")]
+    Days30,
+    All,
+}
+
+impl StatsRange {
+    /// Strict exact-match parser for the `range` query parameter (rejects whitespace and case variants).
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw {
+            "today" => Some(Self::Today),
+            "7d" => Some(Self::Days7),
+            "30d" => Some(Self::Days30),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Today => "today",
+            Self::Days7 => "7d",
+            Self::Days30 => "30d",
+            Self::All => "all",
+        }
+    }
+}
+
+/// Counts of processed gate cards broken down by outcome (`#557`).
+///
+/// Invariant: `processed == approved + denied + expired + auto`.
+/// - `approved`: human approved on any device
+/// - `denied`: human denied on any device
+/// - `expired`: hold TTL elapsed without a decision (never merged into `denied`)
+/// - `auto`: released by Autopilot without a human decision (never merged into `approved`)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutcomeCounts {
+    pub processed: u64,
+    pub approved: u64,
+    pub denied: u64,
+    pub expired: u64,
+    pub auto: u64,
+}
+
+impl OutcomeCounts {
+    pub fn record_approved(&mut self) {
+        self.processed += 1;
+        self.approved += 1;
+    }
+
+    pub fn record_denied(&mut self) {
+        self.processed += 1;
+        self.denied += 1;
+    }
+
+    pub fn record_expired(&mut self) {
+        self.processed += 1;
+        self.expired += 1;
+    }
+
+    pub fn record_auto(&mut self) {
+        self.processed += 1;
+        self.auto += 1;
+    }
+
+    pub fn add_assign(&mut self, other: Self) {
+        self.processed += other.processed;
+        self.approved += other.approved;
+        self.denied += other.denied;
+        self.expired += other.expired;
+        self.auto += other.auto;
+    }
+}
+
+/// Per-tier outcome breakdown (`#557`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierBreakdown {
+    pub green: OutcomeCounts,
+    pub orange: OutcomeCounts,
+    pub red: OutcomeCounts,
+}
+
+/// Single day entry in the `daily` trend series (`#557`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyStatsPoint {
+    /// Local calendar date (`YYYY-MM-DD`) in the requested `tz_offset_minutes`.
+    pub date: String,
+    pub processed: u64,
+    pub approved: u64,
+    pub denied: u64,
+    pub expired: u64,
+    pub auto: u64,
+}
+
+/// Response payload for `GET /api/v1/stats` (`#557`).
+///
+/// Aggregates counts only — zero payload content, caller names, repo names, or secrets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatsResponse {
+    pub range: StatsRange,
+    pub tz_offset_minutes: i16,
+    /// Server generation timestamp (RFC 3339 UTC).
+    pub generated_at: String,
+    /// First calendar date (`YYYY-MM-DD`) included in the window, or `null` when `all` is empty.
+    pub window_start: Option<String>,
+    /// Last calendar date (`YYYY-MM-DD`) included in the window, or `null` when `all` is empty.
+    pub window_end: Option<String>,
+    pub totals: OutcomeCounts,
+    pub by_tier: TierBreakdown,
+    /// Contiguous ascending daily series for the trend chart.
+    pub daily: Vec<DailyStatsPoint>,
+}

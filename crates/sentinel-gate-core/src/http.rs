@@ -24,7 +24,7 @@ use crate::types::{
     DisplayLocale, EventStatus, PairingCompleteRequest, PairingOptionsRequest,
     PairingOptionsResponse, PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest,
     PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsRequest, RevokeDeviceResponse,
-    SignedAutopilotToggleRequest, SignedDecisionRequest, UpdateApnsRequest,
+    SignedAutopilotToggleRequest, SignedDecisionRequest, StatsRange, UpdateApnsRequest,
     UpdateAutopilotPreferencesRequest, UpdateFcmRequest, UpdateLocaleRequest,
     UpdateTierOverrideRequest,
 };
@@ -95,6 +95,7 @@ pub enum GateRoute {
     EventsStream,
     ListEvents,
     GetEvent,
+    GetStats,
     SubmitDecision,
     GetAutopilotStatus,
     SetAutopilotMode,
@@ -136,6 +137,7 @@ impl GateRoute {
         Self::EventsStream,
         Self::ListEvents,
         Self::GetEvent,
+        Self::GetStats,
         Self::SubmitDecision,
         Self::GetAutopilotStatus,
         Self::SetAutopilotMode,
@@ -156,6 +158,7 @@ impl GateRoute {
             | Self::EventsStream
             | Self::ListEvents
             | Self::GetEvent
+            | Self::GetStats
             | Self::GetAutopilotStatus
             | Self::GetTierOverrides => Method::GET,
             Self::PairingOptions
@@ -194,6 +197,7 @@ impl GateRoute {
             Self::EventsStream => "/api/v1/events/stream",
             Self::ListEvents => "/api/v1/events",
             Self::GetEvent => "/api/v1/events/{event_id}",
+            Self::GetStats => "/api/v1/stats",
             Self::SubmitDecision => "/api/v1/decisions",
             Self::GetAutopilotStatus
             | Self::SetAutopilotMode
@@ -233,6 +237,7 @@ pub fn build_router(store: GateStore) -> Router {
             GateRoute::EventsStream => get(events_stream),
             GateRoute::ListEvents => get(list_events),
             GateRoute::GetEvent => get(get_event),
+            GateRoute::GetStats => get(get_stats),
             GateRoute::SubmitDecision => post(submit_decision),
             GateRoute::GetAutopilotStatus => get(get_autopilot_status),
             GateRoute::SetAutopilotMode => post(set_autopilot_mode),
@@ -1351,6 +1356,40 @@ async fn submit_decision(
     let req: SignedDecisionRequest = read_json_body(body, DEFAULT_JSON_MAX_BYTES).await?;
     let outcome = store.submit_decision(&req, &peer.tailnet_identity, OffsetDateTime::now_utc())?;
     Ok((StatusCode::OK, Json(outcome)))
+}
+
+#[derive(Debug, Deserialize)]
+struct StatsQuery {
+    range: Option<String>,
+    tz_offset_minutes: Option<i16>,
+}
+
+async fn get_stats(
+    State(store): State<GateStore>,
+    peer: Option<Extension<PeerIdentity>>,
+    headers: HeaderMap,
+    query: Result<Query<StatsQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<impl IntoResponse, GateError> {
+    let peer = require_trusted_peer(peer.as_ref().map(|e| &e.0))?;
+    let Query(query) =
+        query.map_err(|err| GateError::invalid_request(format!("invalid query params: {err}")))?;
+    let bearer = extract_bearer_token(&headers);
+    let now = OffsetDateTime::now_utc();
+    let (_device_id, _session_hash) = store.check_peer_feed_access_with_session(
+        &peer.tailnet_identity,
+        bearer.as_deref(),
+        now,
+    )?;
+    let range = match query.range.as_deref() {
+        Some(raw) => StatsRange::parse_strict(raw).ok_or_else(|| {
+            GateError::invalid_request("invalid range: expected today, 7d, 30d, or all")
+        })?,
+        None => StatsRange::default(),
+    };
+    let tz_offset_minutes = query.tz_offset_minutes.unwrap_or(0);
+    let stats =
+        store.compute_stats_for_identity(&peer.tailnet_identity, range, tz_offset_minutes, now)?;
+    Ok((StatusCode::OK, Json(stats)))
 }
 
 async fn get_autopilot_status(

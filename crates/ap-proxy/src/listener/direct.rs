@@ -783,6 +783,7 @@ const fn gate_route_policy(route: GateRoute) -> GateRoutePolicy {
         | GateRoute::EventsStream
         | GateRoute::ListEvents
         | GateRoute::GetEvent
+        | GateRoute::GetStats
         | GateRoute::SubmitDecision
         | GateRoute::GetAutopilotStatus
         | GateRoute::SetAutopilotMode
@@ -2055,6 +2056,7 @@ decision = "hold"
             (Method::GET, "/api/v1/events/stream"),
             (Method::GET, "/api/v1/events"),
             (Method::GET, "/api/v1/events/evt-123"),
+            (Method::GET, "/api/v1/stats"),
             (Method::POST, "/api/v1/decisions"),
             (Method::GET, "/api/v1/autopilot"),
             (Method::POST, "/api/v1/autopilot"),
@@ -2079,6 +2081,7 @@ decision = "hold"
             (Method::POST, "/api/v1/pairing/options/"),
             (Method::GET, "/api/v1/pairing/options"),
             (Method::POST, "/api/v1/events"),
+            (Method::POST, "/api/v1/stats"),
             (Method::GET, "/api/v1/decisions"),
             (Method::DELETE, "/api/v1/autopilot"),
             (Method::GET, "/api/v1/pairing-evil"),
