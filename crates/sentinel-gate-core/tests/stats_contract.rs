@@ -369,7 +369,13 @@ async fn send_req(app: &Router, uri: &str) -> (StatusCode, Value) {
     (status, val)
 }
 
-async fn enroll_device(store: &GateStore, identity: &str, device_id: &str, key_id: &str, key: &TestKey) {
+async fn enroll_device(
+    store: &GateStore,
+    identity: &str,
+    device_id: &str,
+    key_id: &str,
+    key: &TestKey,
+) {
     let now = OffsetDateTime::now_utc();
     let opts = store
         .issue_pairing_challenge(identity, now)
@@ -438,7 +444,8 @@ fn sign_decision(
 
 #[tokio::test]
 async fn http_stats_endpoint_auth_validation_and_aggregation() {
-    let store = GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, BOB]));
+    let store =
+        GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE, BOB]));
     let key = TestKey::generate();
     enroll_device(&store, ALICE, DEVICE_ID, KEY_ID, &key).await;
 
@@ -467,31 +474,82 @@ async fn http_stats_endpoint_auth_validation_and_aggregation() {
     };
 
     // 1. Human approved (orange)
-    store.publish_event_atomic_for_identity(ALICE, mk_input("e_app", RiskLevel::Orange, future.clone()), now).unwrap();
-    let dec_app = sign_decision(&key, DEVICE_ID, KEY_ID, "e_app", DecisionKind::Approve, "d_app", &format_rfc3339(now));
+    store
+        .publish_event_atomic_for_identity(
+            ALICE,
+            mk_input("e_app", RiskLevel::Orange, future.clone()),
+            now,
+        )
+        .unwrap();
+    let dec_app = sign_decision(
+        &key,
+        DEVICE_ID,
+        KEY_ID,
+        "e_app",
+        DecisionKind::Approve,
+        "d_app",
+        &format_rfc3339(now),
+    );
     store.submit_decision(&dec_app, ALICE, now).unwrap();
 
     // 2. Human denied (red)
-    store.publish_event_atomic_for_identity(ALICE, mk_input("e_den", RiskLevel::Red, future.clone()), now).unwrap();
-    let dec_den = sign_decision(&key, DEVICE_ID, KEY_ID, "e_den", DecisionKind::Deny, "d_den", &format_rfc3339(now));
+    store
+        .publish_event_atomic_for_identity(
+            ALICE,
+            mk_input("e_den", RiskLevel::Red, future.clone()),
+            now,
+        )
+        .unwrap();
+    let dec_den = sign_decision(
+        &key,
+        DEVICE_ID,
+        KEY_ID,
+        "e_den",
+        DecisionKind::Deny,
+        "d_den",
+        &format_rfc3339(now),
+    );
     store.submit_decision(&dec_den, ALICE, now).unwrap();
 
     // 3. Autopilot release (green)
-    store.publish_event_atomic_for_identity(ALICE, mk_input("e_auto", RiskLevel::None, future.clone()), now).unwrap();
+    store
+        .publish_event_atomic_for_identity(
+            ALICE,
+            mk_input("e_auto", RiskLevel::None, future.clone()),
+            now,
+        )
+        .unwrap();
     assert!(store.resolve_autopilot_event("e_auto", "已由 autopilot 放行"));
 
     // 4. Expired (orange) — past expiry gets transitioned on stats read
-    store.publish_event_atomic_for_identity(ALICE, mk_input("e_exp", RiskLevel::Orange, past), now).unwrap();
+    store
+        .publish_event_atomic_for_identity(ALICE, mk_input("e_exp", RiskLevel::Orange, past), now)
+        .unwrap();
 
-    // 5. Bob's event must NOT leak into Alice's stats
-    store.publish_event_atomic_for_identity(BOB, mk_input("e_bob", RiskLevel::Red, future), now).unwrap();
+    // 5. Bob's TERMINAL event must NOT leak into Alice's stats (B5 S1)
+    let bob_key = TestKey::generate();
+    enroll_device(&store, BOB, "dev_bob_1", "key_bob_1", &bob_key).await;
+    store
+        .publish_event_atomic_for_identity(BOB, mk_input("e_bob", RiskLevel::Red, future), now)
+        .unwrap();
+    let bob_dec = sign_decision(
+        &bob_key,
+        "dev_bob_1",
+        "key_bob_1",
+        "e_bob",
+        DecisionKind::Approve,
+        "d_bob",
+        &format_rfc3339(now),
+    );
+    store.submit_decision(&bob_dec, BOB, now).unwrap();
 
     // Unauthenticated request fails closed (403)
     let unauth_app = build_router(store.clone());
     let (code, _) = send_req(&unauth_app, "/api/v1/stats?range=7d").await;
     assert_eq!(code, StatusCode::FORBIDDEN);
 
-    let alice_app = build_router(store.clone()).layer(Extension(PeerIdentity::new_verified_user(ALICE, None)));
+    let alice_app =
+        build_router(store.clone()).layer(Extension(PeerIdentity::new_verified_user(ALICE, None)));
 
     // Invalid range -> 400
     let (code, _) = send_req(&alice_app, "/api/v1/stats?range=90d").await;
@@ -525,4 +583,214 @@ async fn http_stats_endpoint_auth_validation_and_aggregation() {
     assert_eq!(parsed.by_tier.red.denied, 1);
     assert_eq!(parsed.daily.len(), 7);
     assert_counts_invariants(&parsed);
+}
+
+#[test]
+fn legacy_auto_without_resolved_at_does_not_bucket_on_expiry_day() {
+    // Now is 2026-12-31T01:00:00Z. A legacy Autopilot event has resolved_at = None
+    // and expiry = 2027-01-01T00:30:00Z (crossing midnight into the next day).
+    // It must NOT fall back to expiry and must NOT be mis-attributed to 2027-01-01 or 2026-12-31.
+    let now = utc_dt(2026, Month::December, 31, 1, 0, 0);
+    let expiry_next_day = utc_dt(2027, Month::January, 1, 0, 30, 0);
+    let events = vec![
+        seeded_event(
+            "legacy_auto_no_ts",
+            1,
+            RiskLevel::None,
+            EventStatus::Approved,
+            None,
+            None,
+            expiry_next_day,
+        ),
+        // Control: a new auto event with resolved_at set IS counted on today.
+        seeded_event(
+            "auto_with_ts",
+            2,
+            RiskLevel::None,
+            EventStatus::Approved,
+            None,
+            Some(now - Duration::minutes(10)),
+            expiry_next_day,
+        ),
+    ];
+
+    for range in [
+        StatsRange::Today,
+        StatsRange::Days7,
+        StatsRange::Days30,
+        StatsRange::All,
+    ] {
+        let resp = aggregate_stats_from_events(&events, range, 0, now).unwrap();
+        assert_eq!(resp.totals.processed, 1, "range={range:?}");
+        assert_eq!(resp.totals.auto, 1, "range={range:?}");
+        assert_eq!(resp.by_tier.green.auto, 1, "range={range:?}");
+        assert_eq!(resp.window_end.as_deref(), Some("2026-12-31"));
+        assert_counts_invariants(&resp);
+    }
+}
+
+#[test]
+fn range_all_excludes_future_events_and_caps_daily_series() {
+    use sentinel_gate_core::MAX_STATS_ALL_DAILY_DAYS;
+
+    let now = utc_dt(2026, Month::December, 31, 12, 0, 0);
+    let future_date = now + Duration::days(3);
+    let ancient_date = now - Duration::days(500);
+    let boundary_in = now - Duration::days(MAX_STATS_ALL_DAILY_DAYS - 1); // exactly day #366 back (inclusive)
+    let boundary_out = now - Duration::days(MAX_STATS_ALL_DAILY_DAYS); // 1 day older than cap
+
+    let events = vec![
+        // Future event (must be excluded even in range=all)
+        seeded_event(
+            "future_ev",
+            1,
+            RiskLevel::Red,
+            EventStatus::Denied,
+            Some(DecisionKind::Deny),
+            Some(future_date),
+            future_date + Duration::hours(1),
+        ),
+        // Ancient event (500d ago, outside 366d cap)
+        seeded_event(
+            "ancient_ev",
+            2,
+            RiskLevel::Orange,
+            EventStatus::Approved,
+            Some(DecisionKind::Approve),
+            Some(ancient_date),
+            ancient_date + Duration::hours(1),
+        ),
+        // Just outside cap (must be excluded)
+        seeded_event(
+            "boundary_out",
+            3,
+            RiskLevel::None,
+            EventStatus::Approved,
+            None,
+            Some(boundary_out),
+            boundary_out + Duration::hours(1),
+        ),
+        // Exactly at cap start (must be included)
+        seeded_event(
+            "boundary_in",
+            4,
+            RiskLevel::None,
+            EventStatus::Approved,
+            None,
+            Some(boundary_in),
+            boundary_in + Duration::hours(1),
+        ),
+        // Today (must be included)
+        seeded_event(
+            "today_ev",
+            5,
+            RiskLevel::Orange,
+            EventStatus::Expired,
+            None,
+            None,
+            now - Duration::hours(1),
+        ),
+    ];
+
+    let all = aggregate_stats_from_events(&events, StatsRange::All, 0, now).unwrap();
+    assert_eq!(all.daily.len() as i64, MAX_STATS_ALL_DAILY_DAYS);
+    assert_eq!(all.window_start.as_deref(), Some("2025-12-31"));
+    assert_eq!(all.window_end.as_deref(), Some("2026-12-31"));
+    assert_eq!(all.totals.processed, 2);
+    assert_eq!(all.totals.auto, 1);
+    assert_eq!(all.totals.expired, 1);
+    assert_eq!(all.totals.denied, 0);
+    assert_eq!(all.totals.approved, 0);
+    assert_counts_invariants(&all);
+
+    // Only a future event in range=all should yield an empty response (not a future window).
+    let future_only = vec![seeded_event(
+        "only_future",
+        1,
+        RiskLevel::Red,
+        EventStatus::Approved,
+        Some(DecisionKind::Approve),
+        Some(future_date),
+        future_date + Duration::hours(1),
+    )];
+    let empty_all = aggregate_stats_from_events(&future_only, StatsRange::All, 0, now).unwrap();
+    assert_eq!(empty_all.totals, OutcomeCounts::default());
+    assert_eq!(empty_all.window_start, None);
+    assert_eq!(empty_all.window_end, None);
+    assert!(empty_all.daily.is_empty());
+    assert_counts_invariants(&empty_all);
+}
+
+#[test]
+fn fail_closed_expired_with_unparseable_expiry_uses_resolved_at() {
+    let now = utc_dt(2026, Month::December, 31, 6, 0, 0);
+
+    // Fail-closed `Expired` event transitioned by `refresh_expiry` carries `resolved_at = now`
+    // and is deterministically counted on `today` even when `expiry` is unparseable.
+    let mut with_resolved = seeded_event(
+        "e_bad_exp_with_resolved",
+        1,
+        RiskLevel::Orange,
+        EventStatus::Expired,
+        None,
+        Some(now),
+        now,
+    );
+    with_resolved.expiry = "not-a-valid-rfc3339".into();
+
+    let resp = aggregate_stats_from_events(&[with_resolved], StatsRange::Today, 0, now).unwrap();
+    assert_eq!(resp.totals.processed, 1);
+    assert_eq!(resp.totals.expired, 1);
+    assert_eq!(resp.totals.denied, 0);
+    assert_eq!(resp.by_tier.orange.expired, 1);
+    assert_counts_invariants(&resp);
+
+    // Pure fallback: an Expired event with BOTH unparseable expiry and resolved_at == None
+    // is deterministically excluded (never panics or fabricates a date).
+    let mut bad = seeded_event(
+        "e_unparseable_no_resolved",
+        99,
+        RiskLevel::Red,
+        EventStatus::Expired,
+        None,
+        None,
+        now,
+    );
+    bad.expiry = "garbage".into();
+    let pure = aggregate_stats_from_events(&[bad], StatsRange::All, 0, now).unwrap();
+    assert_eq!(pure.totals, OutcomeCounts::default());
+    assert!(pure.daily.is_empty());
+    assert_counts_invariants(&pure);
+}
+
+#[tokio::test]
+async fn http_stats_rejects_invalid_bearer_and_revoked_device() {
+    let store =
+        GateStore::new(GateConfig::new(RP_ID, "Sentinel Gate").with_owner_identities([ALICE]));
+    let key = TestKey::generate();
+    enroll_device(&store, ALICE, DEVICE_ID, KEY_ID, &key).await;
+
+    let alice_app =
+        build_router(store.clone()).layer(Extension(PeerIdentity::new_verified_user(ALICE, None)));
+
+    // 1. Invalid bearer token while device is active -> 401
+    let req_bad_bearer = Request::builder()
+        .method("GET")
+        .uri("/api/v1/stats?range=7d")
+        .header("authorization", "Bearer definitely-invalid-session-token")
+        .body(Body::empty())
+        .unwrap();
+    let resp = alice_app.clone().oneshot(req_bad_bearer).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Leading/trailing whitespace in range is rejected strictly -> 400
+    let (code, _) = send_req(&alice_app, "/api/v1/stats?range=%207d%20").await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+
+    // 3. Revoked device (no active devices left for ALICE) -> 403
+    store
+        .revoke_device(DEVICE_ID, ALICE, OffsetDateTime::now_utc())
+        .unwrap();
+    let (code, _) = send_req(&alice_app, "/api/v1/stats?range=7d").await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
 }

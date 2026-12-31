@@ -925,6 +925,10 @@ pub const MIN_STATS_TZ_OFFSET_MINUTES: i16 = -720;
 /// Maximum allowed UTC offset in minutes for `GET /api/v1/stats` (`UTC+14:00`).
 pub const MAX_STATS_TZ_OFFSET_MINUTES: i16 = 840;
 
+/// Maximum number of calendar days returned in the `daily` series for `range=all` (`#557`).
+/// Caps response size and memory even if ancient historical events exist.
+pub const MAX_STATS_ALL_DAILY_DAYS: i64 = 366;
+
 /// Time range window selector for `GET /api/v1/stats` (`#557`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -939,9 +943,9 @@ pub enum StatsRange {
 }
 
 impl StatsRange {
-    /// Strict parser for the `range` query parameter.
+    /// Strict exact-match parser for the `range` query parameter (rejects whitespace and case variants).
     pub fn parse_strict(raw: &str) -> Option<Self> {
-        match raw.trim() {
+        match raw {
             "today" => Some(Self::Today),
             "7d" => Some(Self::Days7),
             "30d" => Some(Self::Days30),

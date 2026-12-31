@@ -29,20 +29,19 @@ use crate::sync::{
     SyncHandshake, SyncLog, SyncSnapshot, SyncStreamMeta, DEFAULT_SYNC_IDENTITY,
 };
 use crate::types::{
-    AuditRecord, AutopilotMode, AutopilotStatusResponse, BroadcastResult, DecisionKind,
-    DecisionOutcome, DeviceProfile, DeviceStepUpKey, EventStatus, GateEvent,
-    PairingCompleteRequest, PairingOptionsResponse, PasskeyAuthCompleteRequest,
+    AuditRecord, AutopilotMode, AutopilotStatusResponse, BroadcastResult, DailyStatsPoint,
+    DecisionKind, DecisionOutcome, DeviceProfile, DeviceStepUpKey, EventStatus, GateEvent,
+    OutcomeCounts, PairingCompleteRequest, PairingOptionsResponse, PasskeyAuthCompleteRequest,
     PasskeyAuthOptionsResponse, PasskeyCredentialRecord, PasskeyRegisterCompleteRequest,
     PasskeyRegisterOptionsResponse, PasskeySessionResponse, PublishEventInput,
     RegisterStepUpKeyRequest, RegisterStepUpKeyResponse, RiskLevel, SignedAutopilotToggleRequest,
-    SignedDecisionRequest, StepUpKeyChallengeRequest, StepUpKeyChallengeResponse,
-    StepUpKeyRotationReason, TierOverrideActionBinding, TierOverrideAuditInput,
-    TierOverrideDeviceKeyStepUp, TierOverrideDirection, TierOverrideLevel,
+    SignedDecisionRequest, StatsRange, StatsResponse, StepUpKeyChallengeRequest,
+    StepUpKeyChallengeResponse, StepUpKeyRotationReason, TierBreakdown, TierOverrideActionBinding,
+    TierOverrideAuditInput, TierOverrideDeviceKeyStepUp, TierOverrideDirection, TierOverrideLevel,
     TierOverridePasskeyAssertion, TierOverridePushNotification, TierOverrideStepUpChallengeRequest,
     TierOverrideStepUpChallengeResponse, TierOverridesResponse, UpdateAutopilotPreferencesRequest,
-    DailyStatsPoint, OutcomeCounts, StatsRange, StatsResponse, TierBreakdown,
     UpdateTierOverrideRequest, WellKnownConfig, CANONICAL_TIER_CATEGORIES,
-    MAX_STATS_TZ_OFFSET_MINUTES, MIN_STATS_TZ_OFFSET_MINUTES,
+    MAX_STATS_ALL_DAILY_DAYS, MAX_STATS_TZ_OFFSET_MINUTES, MIN_STATS_TZ_OFFSET_MINUTES,
 };
 use crate::webauthn::{
     decode_b64_flexible, parse_attestation_object, parse_authenticator_data, sha256_hex,
@@ -2696,7 +2695,6 @@ impl GateStore {
         (rx, out, max_cursor)
     }
 
-
     /// Computes server-side gate card statistics scoped to `identity` (`GET /api/v1/stats`, `#557`).
     ///
     /// Refreshes any newly expired pending events under the write lock before aggregating so
@@ -2723,14 +2721,11 @@ impl GateStore {
             }
         }
         Self::commit_expired_transitions(&mut guard, transitioned, now);
-        let events: Vec<GateEvent> = guard
+        let iter = guard
             .events
             .values()
-            .filter(|ev| Self::event_identity(&guard, &ev.id) == norm_id)
-            .cloned()
-            .collect();
-        drop(guard);
-        aggregate_stats_from_events(&events, range, tz_offset_minutes, now)
+            .filter(|ev| Self::event_identity(&guard, &ev.id) == norm_id);
+        aggregate_stats_iter(iter, range, tz_offset_minutes, now)
     }
 
     /// Lists events scoped to `identity` with `cursor > since` and optional `status` filter,
@@ -6179,6 +6174,9 @@ impl GateStore {
                 Ok(exp) if now <= exp => false,
                 Ok(_) | Err(_) => {
                     event.status = EventStatus::Expired;
+                    // Record authoritative expiry timestamp so fail-closed expiries with
+                    // unparseable `expiry` remain deterministically bucketed (#557).
+                    event.resolved_at = Some(format_rfc3339(now));
                     // Hold-only retention (#274): clear decoded payload immediately on expiry.
                     event.payload = None;
                     event.autopilot_deadline_at = None;
@@ -6315,7 +6313,6 @@ impl GateStore {
     }
 }
 
-
 fn validate_stats_tz_offset(tz_offset_minutes: i16) -> Result<time::UtcOffset, GateError> {
     if !(MIN_STATS_TZ_OFFSET_MINUTES..=MAX_STATS_TZ_OFFSET_MINUTES).contains(&tz_offset_minutes) {
         return Err(GateError::invalid_request(format!(
@@ -6341,7 +6338,17 @@ fn stats_event_timestamp(event: &GateEvent) -> Option<OffsetDateTime> {
             return Some(ts);
         }
     }
-    parse_rfc3339(&event.expiry).ok()
+    // Only `Expired` events may fall back to `expiry` (it is the actual expiry timestamp).
+    // - Human-decided and autopilot (`auto`) events without `resolved_at` are excluded rather
+    //   than mis-bucketed onto the future hold-deadline day.
+    // - Fail-closed `Expired` events transitioned via `refresh_expiry` carry `resolved_at`;
+    //   if a historical record has both `resolved_at == None` and unparseable `expiry`, it is
+    //   deterministically excluded rather than fabricated onto an arbitrary date.
+    if event.status == EventStatus::Expired {
+        parse_rfc3339(&event.expiry).ok()
+    } else {
+        None
+    }
 }
 
 /// Pure server-side aggregation helper for `GET /api/v1/stats` (`#557`).
@@ -6352,8 +6359,22 @@ fn stats_event_timestamp(event: &GateEvent) -> Option<OffsetDateTime> {
 /// - `Denied` => `denied`
 /// - `Expired` => `expired` (never merged into `denied`)
 /// - `Pending` => excluded (not yet processed)
+///
+/// Window rules:
+/// - Events with `event_date > today` (in `tz_offset_minutes`) are excluded for all ranges.
+/// - `range=all` is capped to the most recent [`MAX_STATS_ALL_DAILY_DAYS`] calendar days
+///   (inclusive of `today`) so `daily` stays bounded and `sum(daily) == totals == sum(by_tier)`.
 pub fn aggregate_stats_from_events(
     events: &[GateEvent],
+    range: StatsRange,
+    tz_offset_minutes: i16,
+    now: OffsetDateTime,
+) -> Result<StatsResponse, GateError> {
+    aggregate_stats_iter(events.iter(), range, tz_offset_minutes, now)
+}
+
+fn aggregate_stats_iter<'a>(
+    events: impl IntoIterator<Item = &'a GateEvent>,
     range: StatsRange,
     tz_offset_minutes: i16,
     now: OffsetDateTime,
@@ -6361,11 +6382,11 @@ pub fn aggregate_stats_from_events(
     let offset = validate_stats_tz_offset(tz_offset_minutes)?;
     let today = now.to_offset(offset).date();
 
-    let fixed_start = match range {
-        StatsRange::Today => Some(today),
-        StatsRange::Days7 => Some(today - time::Duration::days(6)),
-        StatsRange::Days30 => Some(today - time::Duration::days(29)),
-        StatsRange::All => None,
+    let min_start = match range {
+        StatsRange::Today => today,
+        StatsRange::Days7 => today - time::Duration::days(6),
+        StatsRange::Days30 => today - time::Duration::days(29),
+        StatsRange::All => today - time::Duration::days(MAX_STATS_ALL_DAILY_DAYS - 1),
     };
 
     let mut totals = OutcomeCounts::default();
@@ -6381,10 +6402,8 @@ pub fn aggregate_stats_from_events(
             continue;
         };
         let event_date = ts.to_offset(offset).date();
-        if let Some(start) = fixed_start {
-            if event_date < start || event_date > today {
-                continue;
-            }
+        if event_date < min_start || event_date > today {
+            continue;
         }
         earliest_date = Some(match earliest_date {
             Some(cur) if cur <= event_date => cur,
@@ -6425,19 +6444,10 @@ pub fn aggregate_stats_from_events(
     }
 
     let (window_start_date, window_end_date) = match range {
-        StatsRange::Today | StatsRange::Days7 | StatsRange::Days30 => (fixed_start, Some(today)),
-        StatsRange::All => match earliest_date {
-            Some(start) => {
-                let end = daily_map
-                    .keys()
-                    .next_back()
-                    .copied()
-                    .unwrap_or(today)
-                    .max(today);
-                (Some(start), Some(end))
-            }
-            None => (None, None),
-        },
+        StatsRange::Today | StatsRange::Days7 | StatsRange::Days30 => {
+            (Some(min_start), Some(today))
+        }
+        StatsRange::All => earliest_date.map_or((None, None), |start| (Some(start), Some(today))),
     };
 
     let mut daily = Vec::new();
@@ -6528,6 +6538,11 @@ mod tests {
                 event.status,
                 EventStatus::Expired,
                 "unparseable expiry {bad:?} must fail closed to Expired"
+            );
+            assert_eq!(
+                event.resolved_at.as_deref(),
+                Some(format_rfc3339(now).as_str()),
+                "fail-closed expiry {bad:?} must record resolved_at"
             );
         }
     }

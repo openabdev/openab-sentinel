@@ -21,10 +21,10 @@ use crate::sync::{
     normalize_sync_identity, ClientSyncMessage, ServerSyncMessage, SnapshotReason, SyncHandshake,
 };
 use crate::types::{
-    DisplayLocale, EventStatus, PairingCompleteRequest, PairingOptionsRequest, StatsRange,
+    DisplayLocale, EventStatus, PairingCompleteRequest, PairingOptionsRequest,
     PairingOptionsResponse, PasskeyAuthCompleteRequest, PasskeyAuthOptionsRequest,
     PasskeyRegisterCompleteRequest, PasskeyRegisterOptionsRequest, RevokeDeviceResponse,
-    SignedAutopilotToggleRequest, SignedDecisionRequest, UpdateApnsRequest,
+    SignedAutopilotToggleRequest, SignedDecisionRequest, StatsRange, UpdateApnsRequest,
     UpdateAutopilotPreferencesRequest, UpdateFcmRequest, UpdateLocaleRequest,
     UpdateTierOverrideRequest,
 };
@@ -1358,7 +1358,6 @@ async fn submit_decision(
     Ok((StatusCode::OK, Json(outcome)))
 }
 
-
 #[derive(Debug, Deserialize)]
 struct StatsQuery {
     range: Option<String>,
@@ -1388,12 +1387,8 @@ async fn get_stats(
         None => StatsRange::default(),
     };
     let tz_offset_minutes = query.tz_offset_minutes.unwrap_or(0);
-    let stats = store.compute_stats_for_identity(
-        &peer.tailnet_identity,
-        range,
-        tz_offset_minutes,
-        now,
-    )?;
+    let stats =
+        store.compute_stats_for_identity(&peer.tailnet_identity, range, tz_offset_minutes, now)?;
     Ok((StatusCode::OK, Json(stats)))
 }
 
