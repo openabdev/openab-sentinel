@@ -13,11 +13,14 @@
 /* Navigation & Drawer */
 "nav_cards" = "卡片";
 "nav_history" = "紀錄";
+"nav_stats" = "統計";
 "nav_settings" = "設定";
 "nav_title_cards" = "Gate 卡片";
 "nav_title_cards_demo" = "Demo · Gate 卡片";
 "nav_title_history" = "決定紀錄";
 "nav_title_history_demo" = "Demo · 決定紀錄";
+"nav_title_stats" = "統計";
+"nav_title_stats_demo" = "Demo · 統計";
 "nav_title_settings" = "設定";
 "nav_title_settings_demo" = "Demo · 設定";
 "nav_title_detail" = "事件詳情 [STUB]";
@@ -265,3 +268,37 @@
 "settings_tier_overrides_unavailable" = "請先配對端點以管理動作層級覆寫。";
 "settings_tier_overrides_refresh" = "重新整理覆寫";
 "settings_tier_overrides_reset" = "重設預設";
+
+/* Stats */
+"stats_range_label" = "統計區間";
+"stats_range_today" = "今天";
+"stats_range_7d" = "7天";
+"stats_range_30d" = "30天";
+"stats_range_all" = "全部";
+"stats_outcome_approved" = "核准";
+"stats_outcome_denied" = "拒絕";
+"stats_outcome_expired" = "逾時";
+"stats_outcome_auto" = "自動";
+"stats_tier_green" = "綠燈";
+"stats_tier_orange" = "橘燈";
+"stats_tier_red" = "紅燈";
+"stats_total_processed" = "已處理總數";
+"stats_section_outcome_share" = "結果分佈";
+"stats_section_by_tier" = "各等級明細";
+"stats_section_daily_trend" = "每日趨勢";
+"stats_chart_count" = "數量";
+"stats_chart_tier" = "等級";
+"stats_chart_date" = "日期";
+"stats_col_total" = "小計";
+"stats_no_daily_data" = "此區間沒有每日趨勢資料。";
+"stats_window_footer" = "統計區間：%@ – %@";
+"stats_refresh" = "重新整理統計";
+"stats_loading" = "正在載入統計資料…";
+"stats_error_title" = "無法載入統計資料";
+"stats_retry" = "重試";
+"stats_empty_title" = "尚無統計資料";
+"stats_empty_desc" = "此時間區間內尚無已處理的 Gate 事件。";
+"stats_unpaired_title" = "尚未配對裝置";
+"stats_unpaired_desc" = "請先至設定頁完成 Sentinel Endpoint 設定與裝置配對，以檢視統計資料。";
+"stats_demo_title" = "Demo 模式無統計資料";
+"stats_demo_desc" = "離線 Demo 模式不會連線至伺服器，離開 Demo 後即可檢視即時統計。";

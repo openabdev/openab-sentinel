@@ -95,6 +95,12 @@ protocol GateDiscoveryAndDecisionClientProtocol {
         endpointRaw: String,
         bearerToken: String?
     ) async throws -> TierOverridesResponse
+    func getStats(
+        endpointRaw: String,
+        bearerToken: String?,
+        range: StatsRange,
+        tzOffsetMinutes: Int
+    ) async throws -> StatsResponse
 }
 
 extension GateDiscoveryAndDecisionClientProtocol {
@@ -146,6 +152,15 @@ extension GateDiscoveryAndDecisionClientProtocol {
         bearerToken: String? = nil
     ) async throws -> TierOverridesResponse {
         throw PairingError.invalidResponse("tier overrides not implemented")
+    }
+
+    func getStats(
+        endpointRaw: String,
+        bearerToken: String? = nil,
+        range: StatsRange = .default,
+        tzOffsetMinutes: Int = StatsResponse.clampedTimezoneOffsetMinutes()
+    ) async throws -> StatsResponse {
+        throw PairingError.invalidResponse("stats not implemented")
     }
 }
 
@@ -811,6 +826,34 @@ final class GateDiscoveryAndDecisionClient: GateDiscoveryAndDecisionClientProtoc
             throw PairingError.invalidResponse("Unsupported tier_overrides schema_version: \(resp.schemaVersion)")
         }
         return resp
+    }
+
+    func getStats(
+        endpointRaw: String,
+        bearerToken: String? = nil,
+        range: StatsRange = .default,
+        tzOffsetMinutes: Int = StatsResponse.clampedTimezoneOffsetMinutes()
+    ) async throws -> StatsResponse {
+        let baseURL = try Self.validateBaseURL(endpointRaw)
+        let clampedOffset = StatsResponse.clampedTimezoneOffsetMinutes(rawMinutes: tzOffsetMinutes)
+        var components = URLComponents(
+            url: baseURL.appendingPathComponent("api/v1/stats"),
+            resolvingAgainstBaseURL: false
+        )
+        components?.queryItems = [
+            URLQueryItem(name: "range", value: range.rawValue),
+            URLQueryItem(name: "tz_offset_minutes", value: String(clampedOffset))
+        ]
+        guard let url = components?.url else {
+            throw PairingError.invalidEndpoint(endpointRaw)
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let bearerToken, !bearerToken.isEmpty {
+            req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
+        return try await perform(req, expectedStatusCodes: 200...200)
     }
 
     private func performWithResponse<T: Decodable>(
