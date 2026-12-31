@@ -4,6 +4,7 @@ import WebKit
 enum AppDestination: String, CaseIterable, Identifiable {
     case cards
     case history
+    case stats
     case settings
 
     var id: String { rawValue }
@@ -12,6 +13,7 @@ enum AppDestination: String, CaseIterable, Identifiable {
         switch self {
         case .cards: return L10n.t("nav_cards", language)
         case .history: return L10n.t("nav_history", language)
+        case .stats: return L10n.t("nav_stats", language)
         case .settings: return L10n.t("nav_settings", language)
         }
     }
@@ -24,6 +26,7 @@ enum AppDestination: String, CaseIterable, Identifiable {
         switch self {
         case .cards: return "rectangle.stack"
         case .history: return "clock.arrow.circlepath"
+        case .stats: return "chart.bar.xaxis"
         case .settings: return "gearshape"
         }
     }
@@ -221,6 +224,18 @@ struct RootView: View {
                 .opacity(selectedDestination == .history ? 1 : 0)
                 .allowsHitTesting(selectedDestination == .history)
                 .accessibilityHidden(selectedDestination != .history)
+
+                NavigationStack {
+                    StatsView(
+                        appState: appState,
+                        onOpenDrawer: openDrawer,
+                        isTopBarActive: selectedDestination == .stats,
+                        onShowConnectionDetail: { isConnectionDetailPresented = true }
+                    )
+                }
+                .opacity(selectedDestination == .stats ? 1 : 0)
+                .allowsHitTesting(selectedDestination == .stats)
+                .accessibilityHidden(selectedDestination != .stats)
 
                 NavigationStack {
                     SettingsView(

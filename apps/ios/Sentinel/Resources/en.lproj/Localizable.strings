@@ -13,11 +13,14 @@
 /* Navigation & Drawer */
 "nav_cards" = "Cards";
 "nav_history" = "History";
+"nav_stats" = "Stats";
 "nav_settings" = "Settings";
 "nav_title_cards" = "Gate Cards";
 "nav_title_cards_demo" = "Demo · Gate Cards";
 "nav_title_history" = "Decision History";
 "nav_title_history_demo" = "Demo · Decision History";
+"nav_title_stats" = "Stats";
+"nav_title_stats_demo" = "Demo · Stats";
 "nav_title_settings" = "Settings";
 "nav_title_settings_demo" = "Demo · Settings";
 "nav_title_detail" = "Event Detail [STUB]";
@@ -265,3 +268,37 @@
 "settings_tier_overrides_unavailable" = "Connect to a paired endpoint to manage action tier overrides.";
 "settings_tier_overrides_refresh" = "Refresh Overrides";
 "settings_tier_overrides_reset" = "Reset";
+
+/* Stats */
+"stats_range_label" = "Stats Range";
+"stats_range_today" = "Today";
+"stats_range_7d" = "7d";
+"stats_range_30d" = "30d";
+"stats_range_all" = "All";
+"stats_outcome_approved" = "Approved";
+"stats_outcome_denied" = "Denied";
+"stats_outcome_expired" = "Expired";
+"stats_outcome_auto" = "Auto";
+"stats_tier_green" = "Green";
+"stats_tier_orange" = "Orange";
+"stats_tier_red" = "Red";
+"stats_total_processed" = "Total Processed";
+"stats_section_outcome_share" = "Outcome Share";
+"stats_section_by_tier" = "Breakdown by Tier";
+"stats_section_daily_trend" = "Daily Trend";
+"stats_chart_count" = "Count";
+"stats_chart_tier" = "Tier";
+"stats_chart_date" = "Date";
+"stats_col_total" = "Total";
+"stats_no_daily_data" = "No daily trend data for this range.";
+"stats_window_footer" = "Window: %@ – %@";
+"stats_refresh" = "Refresh stats";
+"stats_loading" = "Loading stats…";
+"stats_error_title" = "Unable to load stats";
+"stats_retry" = "Retry";
+"stats_empty_title" = "No stats yet";
+"stats_empty_desc" = "No processed gate events in this time range.";
+"stats_unpaired_title" = "Device not paired";
+"stats_unpaired_desc" = "Configure your Sentinel endpoint and pair this device in Settings to view stats.";
+"stats_demo_title" = "Unavailable in Demo Mode";
+"stats_demo_desc" = "Offline Demo Mode does not connect to a server. Exit Demo to view live stats.";
