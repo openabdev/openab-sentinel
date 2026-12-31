@@ -783,6 +783,7 @@ const fn gate_route_policy(route: GateRoute) -> GateRoutePolicy {
         | GateRoute::EventsStream
         | GateRoute::ListEvents
         | GateRoute::GetEvent
+        | GateRoute::GetStats
         | GateRoute::SubmitDecision
         | GateRoute::GetAutopilotStatus
         | GateRoute::SetAutopilotMode

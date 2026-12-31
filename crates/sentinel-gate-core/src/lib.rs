@@ -55,7 +55,8 @@ pub use http::{
     WS_IDLE_TIMEOUT, WS_PING_INTERVAL,
 };
 pub use store::{
-    AppliedTierOverride, AutopilotControl, DowngradeAuthorizer, GateConfig, GateStore,
+    aggregate_stats_from_events, AppliedTierOverride, AutopilotControl, DowngradeAuthorizer,
+    GateConfig, GateStore,
     PublishedEvent, TierOverrideAuditBuilder, TierOverrideBroadcaster, TierOverrideControl,
     TierOverrideUpdateResult, WsPresenceGuard, BROADCAST_CAPACITY, DEFAULT_EXPIRY_SWEEP_INTERVAL,
     DEVICE_STORE_SCHEMA_VERSION, MAX_AUDIT_RECORDS, MAX_AUTOPILOT_CHANGES, MAX_DECISIONS,
@@ -87,8 +88,9 @@ pub use types::{
     TierOverrideAuditInput, TierOverrideDeviceKeyStepUp, TierOverrideDirection, TierOverrideEntry,
     TierOverrideLevel, TierOverridePasskeyAssertion, TierOverridePushNotification,
     TierOverrideStepUpChallengeRequest, TierOverrideStepUpChallengeResponse, TierOverridesResponse,
+    DailyStatsPoint, OutcomeCounts, StatsRange, StatsResponse, TierBreakdown,
     UpdateApnsRequest, UpdateAutopilotPreferencesRequest, UpdateFcmRequest, UpdateLocaleRequest,
     UpdateTierOverrideRequest, WellKnownConfig, ALLOWED_DISPLAY_LOCALES, CANONICAL_TIER_CATEGORIES,
-    DEFAULT_DISPLAY_LOCALE, MISSING_REASON_EN, MISSING_REASON_ZH_HANT,
-    TIER_OVERRIDES_SCHEMA_VERSION,
+    DEFAULT_DISPLAY_LOCALE, MAX_STATS_TZ_OFFSET_MINUTES, MIN_STATS_TZ_OFFSET_MINUTES,
+    MISSING_REASON_EN, MISSING_REASON_ZH_HANT, TIER_OVERRIDES_SCHEMA_VERSION,
 };
