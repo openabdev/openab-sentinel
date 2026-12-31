@@ -185,6 +185,35 @@ private final class APNsTestKeyStore: DeviceKeyStoring {
     func deleteKey() throws {}
 }
 
+private final class NoOpWebSocketHandle: EventFeedWebSocketHandle {
+    func resume() {}
+    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping (Error?) -> Void) {
+        completionHandler(nil)
+    }
+    func sendPing(pongReceiveHandler: @escaping (Error?) -> Void) {
+        pongReceiveHandler(nil)
+    }
+    func receive(completionHandler: @escaping (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {}
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {}
+}
+
+private final class NoOpEventFeedTransport: EventFeedTransport {
+    func openWebSocket(
+        request: URLRequest,
+        listener: EventFeedSocketListener
+    ) -> EventFeedWebSocketHandle {
+        NoOpWebSocketHandle()
+    }
+}
+
+private final class NoOpNetworkPathMonitor: NetworkPathMonitoring {
+    func start(
+        onPathSatisfied: @escaping () -> Void,
+        onPathUnsatisfied: @escaping () -> Void
+    ) {}
+    func cancel() {}
+}
+
 private func makeStubSession(stubID: String) -> URLSession {
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [APNsStubURLProtocol.self]
@@ -475,9 +504,13 @@ final class APNsServiceTests: XCTestCase {
         userDefaults.set("dev-rot-1", forKey: "sentinel.paired_device_id")
         let state = await MainActor.run {
             let s = AppState(
+                passkeySessionStore: StubPasskeySessionStore(),
                 keyStore: APNsTestKeyStore(),
+                gateClient: SpyGateClient(),
                 apnsService: service,
-                userDefaults: userDefaults
+                userDefaults: userDefaults,
+                wsTransportFactory: { NoOpEventFeedTransport() },
+                networkPathMonitor: NoOpNetworkPathMonitor()
             )
             s.endpoint = "https://sentinel.example.ts.net"
             return s
@@ -583,7 +616,9 @@ final class APNsServiceTests: XCTestCase {
                 gateClient: gateClient,
                 apnsService: service,
                 decisionQueue: isolatedQueue,
-                userDefaults: userDefaults
+                userDefaults: userDefaults,
+                wsTransportFactory: { NoOpEventFeedTransport() },
+                networkPathMonitor: NoOpNetworkPathMonitor()
             )
             s.endpoint = "https://sentinel.example.ts.net"
             return s
@@ -762,9 +797,13 @@ final class APNsServiceTests: XCTestCase {
         let freshState = await MainActor.run {
             let s = AppState(
                 pairingClient: StubPairingClient(),
+                passkeySessionStore: StubPasskeySessionStore(),
                 keyStore: APNsTestKeyStore(),
+                gateClient: SpyGateClient(),
                 apnsService: freshService,
-                userDefaults: freshDefaults
+                userDefaults: freshDefaults,
+                wsTransportFactory: { NoOpEventFeedTransport() },
+                networkPathMonitor: NoOpNetworkPathMonitor()
             )
             s.endpoint = "https://sentinel.example.ts.net"
             return s
@@ -804,9 +843,13 @@ final class APNsServiceTests: XCTestCase {
         userDefaults.set("dev-demo-1", forKey: "sentinel.paired_device_id")
         let state = await MainActor.run {
             let s = AppState(
+                passkeySessionStore: StubPasskeySessionStore(),
                 keyStore: APNsTestKeyStore(),
+                gateClient: SpyGateClient(),
                 apnsService: service,
-                userDefaults: userDefaults
+                userDefaults: userDefaults,
+                wsTransportFactory: { NoOpEventFeedTransport() },
+                networkPathMonitor: NoOpNetworkPathMonitor()
             )
             s.endpoint = "https://sentinel.example.ts.net"
             s.enterDemoMode()
@@ -930,10 +973,13 @@ final class APNsServiceTests: XCTestCase {
         let scheduler = SpyWakeupScheduler()
         let state = await MainActor.run {
             let s = AppState(
+                passkeySessionStore: StubPasskeySessionStore(),
                 keyStore: APNsTestKeyStore(),
                 gateClient: gateClient,
                 apnsService: service,
-                userDefaults: userDefaults
+                userDefaults: userDefaults,
+                wsTransportFactory: { NoOpEventFeedTransport() },
+                networkPathMonitor: NoOpNetworkPathMonitor()
             )
             s.endpoint = "https://sentinel.example.ts.net"
             s.wakeupNotificationScheduler = scheduler
@@ -1057,10 +1103,13 @@ final class APNsServiceTests: XCTestCase {
             let scheduler = SpyWakeupScheduler()
             let state = await MainActor.run {
                 let s = AppState(
+                    passkeySessionStore: StubPasskeySessionStore(),
                     keyStore: APNsTestKeyStore(),
                     gateClient: gateClient,
                     apnsService: service,
-                    userDefaults: userDefaults
+                    userDefaults: userDefaults,
+                    wsTransportFactory: { NoOpEventFeedTransport() },
+                    networkPathMonitor: NoOpNetworkPathMonitor()
                 )
                 s.endpoint = "https://sentinel.example.ts.net"
                 s.wakeupNotificationScheduler = scheduler
