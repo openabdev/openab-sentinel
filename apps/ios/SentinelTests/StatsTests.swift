@@ -282,4 +282,183 @@ final class StatsTests: XCTestCase {
             XCTAssertNotEqual(L10n.t(key, .en), key, "Missing en localization for \(key)")
         }
     }
+
+    // MARK: - B5 F2 Negative Decoding Tests
+
+    func testDecodeRejectsMissingTotals() {
+        let json = """
+        {
+          "range": "7d",
+          "tz_offset_minutes": 0,
+          "generated_at": "2026-12-31T04:15:00Z",
+          "window_start": "2026-12-25",
+          "window_end": "2026-12-31",
+          "by_tier": {
+            "green": { "processed": 0, "approved": 0, "denied": 0, "expired": 0, "auto": 0 },
+            "orange": { "processed": 0, "approved": 0, "denied": 0, "expired": 0, "auto": 0 },
+            "red": { "processed": 0, "approved": 0, "denied": 0, "expired": 0, "auto": 0 }
+          },
+          "daily": []
+        }
+        """
+        XCTAssertThrowsError(try JSONDecoder().decode(StatsResponse.self, from: Data(json.utf8)))
+    }
+
+    func testDecodeRejectsMissingOrangeTier() {
+        let json = """
+        {
+          "range": "7d",
+          "tz_offset_minutes": 0,
+          "generated_at": "2026-12-31T04:15:00Z",
+          "window_start": "2026-12-25",
+          "window_end": "2026-12-31",
+          "totals": { "processed": 0, "approved": 0, "denied": 0, "expired": 0, "auto": 0 },
+          "by_tier": {
+            "green": { "processed": 0, "approved": 0, "denied": 0, "expired": 0, "auto": 0 },
+            "red": { "processed": 0, "approved": 0, "denied": 0, "expired": 0, "auto": 0 }
+          },
+          "daily": []
+        }
+        """
+        XCTAssertThrowsError(try JSONDecoder().decode(StatsResponse.self, from: Data(json.utf8)))
+    }
+
+    func testDecodeRejectsMissingDailyExpired() {
+        let json = """
+        {
+          "range": "7d",
+          "tz_offset_minutes": 0,
+          "generated_at": "2026-12-31T04:15:00Z",
+          "window_start": "2026-12-25",
+          "window_end": "2026-12-31",
+          "totals": { "processed": 0, "approved": 0, "denied": 0, "expired": 0, "auto": 0 },
+          "by_tier": {
+            "green": { "processed": 0, "approved": 0, "denied": 0, "expired": 0, "auto": 0 },
+            "orange": { "processed": 0, "approved": 0, "denied": 0, "expired": 0, "auto": 0 },
+            "red": { "processed": 0, "approved": 0, "denied": 0, "expired": 0, "auto": 0 }
+          },
+          "daily": [
+            { "date": "2026-12-31", "processed": 0, "approved": 0, "denied": 0, "auto": 0 }
+          ]
+        }
+        """
+        XCTAssertThrowsError(try JSONDecoder().decode(StatsResponse.self, from: Data(json.utf8)))
+    }
+
+    func testDecodeRejectsWrongTypes() {
+        let json = """
+        {
+          "processed": "4",
+          "approved": 1,
+          "denied": 1,
+          "expired": 1,
+          "auto": 1
+        }
+        """
+        XCTAssertThrowsError(try JSONDecoder().decode(StatsCounts.self, from: Data(json.utf8)))
+    }
+
+    func testDecodeRejectsNegativeCounts() {
+        let totalsJSON = """
+        { "processed": 0, "approved": 1, "denied": -1, "expired": 0, "auto": 0 }
+        """
+        XCTAssertThrowsError(try JSONDecoder().decode(StatsCounts.self, from: Data(totalsJSON.utf8)))
+
+        let dailyJSON = """
+        { "date": "2026-12-31", "processed": 0, "approved": 0, "denied": 0, "expired": -1, "auto": 1 }
+        """
+        XCTAssertThrowsError(try JSONDecoder().decode(StatsDailyBucket.self, from: Data(dailyJSON.utf8)))
+    }
+
+    func testDecodeRejectsProcessedSumMismatch() {
+        let totalsJSON = """
+        { "processed": 5, "approved": 1, "denied": 1, "expired": 1, "auto": 1 }
+        """
+        XCTAssertThrowsError(try JSONDecoder().decode(StatsCounts.self, from: Data(totalsJSON.utf8)))
+
+        let dailyJSON = """
+        { "date": "2026-12-31", "processed": 2, "approved": 1, "denied": 1, "expired": 1, "auto": 0 }
+        """
+        XCTAssertThrowsError(try JSONDecoder().decode(StatsDailyBucket.self, from: Data(dailyJSON.utf8)))
+    }
+
+    // MARK: - B4 F1 / F3 Stale-Response Guard & Clear-on-Switch
+
+    @MainActor
+    func testViewModelDiscardsStaleResponseAndClearsStatsOnRangeSwitch() async throws {
+        var continuations: [StatsRange: CheckedContinuation<StatsResponse, Error>] = [:]
+        let vm = StatsViewModel(
+            initialRange: .today,
+            timezoneOffsetProvider: { 0 },
+            fetchHandler: { range, _ in
+                try await withCheckedThrowingContinuation { cont in
+                    continuations[range] = cont
+                }
+            }
+        )
+
+        let task1 = Task { await vm.selectRange(.sevenDays) }
+        while continuations[.sevenDays] == nil {
+            await Task.yield()
+        }
+        XCTAssertNil(vm.stats)
+        XCTAssertTrue(vm.isLoading)
+
+        let task2 = Task { await vm.selectRange(.thirtyDays) }
+        while continuations[.thirtyDays] == nil {
+            await Task.yield()
+        }
+        XCTAssertEqual(vm.selectedRange, .thirtyDays)
+        XCTAssertNil(vm.stats)
+
+        let thirtyDayResponse = StatsResponse(
+            range: .thirtyDays,
+            tzOffsetMinutes: 0,
+            generatedAt: "2026-12-31T04:15:00Z",
+            windowStart: "2026-12-02",
+            windowEnd: "2026-12-31",
+            totals: StatsCounts(processed: 30, approved: 10, denied: 5, expired: 5, auto: 10),
+            byTier: StatsByTier(green: .zero, orange: .zero, red: .zero),
+            daily: []
+        )
+        continuations[.thirtyDays]?.resume(returning: thirtyDayResponse)
+        await task2.value
+
+        XCTAssertEqual(vm.stats?.range, .thirtyDays)
+        XCTAssertEqual(vm.stats?.totals.processed, 30)
+        XCTAssertFalse(vm.isLoading)
+
+        // Slow/stale response from task1 resolves after task2 and must be discarded.
+        let staleSevenDayResponse = StatsResponse(
+            range: .sevenDays,
+            tzOffsetMinutes: 0,
+            generatedAt: "2026-12-31T04:15:00Z",
+            windowStart: "2026-12-25",
+            windowEnd: "2026-12-31",
+            totals: StatsCounts(processed: 7, approved: 1, denied: 2, expired: 2, auto: 2),
+            byTier: StatsByTier(green: .zero, orange: .zero, red: .zero),
+            daily: []
+        )
+        continuations[.sevenDays]?.resume(returning: staleSevenDayResponse)
+        await task1.value
+
+        XCTAssertEqual(vm.selectedRange, .thirtyDays)
+        XCTAssertEqual(vm.stats?.range, .thirtyDays)
+        XCTAssertEqual(vm.stats?.totals.processed, 30)
+
+        // Switching range again clears previous stats immediately while loading.
+        let task3 = Task { await vm.selectRange(.all) }
+        while continuations[.all] == nil {
+            await Task.yield()
+        }
+        XCTAssertNil(vm.stats)
+        XCTAssertTrue(vm.isLoading)
+
+        let emptyAll = try JSONDecoder().decode(StatsResponse.self, from: Data(self.sampleEmptyAllJSON.utf8))
+        continuations[.all]?.resume(returning: emptyAll)
+        await task3.value
+        XCTAssertTrue(vm.isEmpty)
+        XCTAssertFalse(vm.isLoading)
+    }
 }
+

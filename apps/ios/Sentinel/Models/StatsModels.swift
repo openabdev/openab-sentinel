@@ -76,6 +76,34 @@ enum StatsTier: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Shared decode-time validation for stats counters (`processed == sum`, all `>= 0`).
+private func validateStatsCounts<K: CodingKey>(
+    container: KeyedDecodingContainer<K>,
+    processedKey: K,
+    processed: Int,
+    approved: Int,
+    denied: Int,
+    expired: Int,
+    auto: Int
+) throws {
+    let values = [processed, approved, denied, expired, auto]
+    if values.contains(where: { $0 < 0 }) {
+        throw DecodingError.dataCorruptedError(
+            forKey: processedKey,
+            in: container,
+            debugDescription: "Stats counts must be non-negative (got processed=\(processed), approved=\(approved), denied=\(denied), expired=\(expired), auto=\(auto))"
+        )
+    }
+    let sum = approved + denied + expired + auto
+    if processed != sum {
+        throw DecodingError.dataCorruptedError(
+            forKey: processedKey,
+            in: container,
+            debugDescription: "Stats invariant violated: processed (\(processed)) != approved + denied + expired + auto (\(sum))"
+        )
+    }
+}
+
 /// Aggregate counters for a range, tier, or day.
 struct StatsCounts: Codable, Equatable, Sendable {
     let processed: Int
@@ -83,6 +111,41 @@ struct StatsCounts: Codable, Equatable, Sendable {
     let denied: Int
     let expired: Int
     let auto: Int
+
+    enum CodingKeys: String, CodingKey {
+        case processed
+        case approved
+        case denied
+        case expired
+        case auto
+    }
+
+    init(processed: Int, approved: Int, denied: Int, expired: Int, auto: Int) {
+        self.processed = processed
+        self.approved = approved
+        self.denied = denied
+        self.expired = expired
+        self.auto = auto
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let processed = try container.decode(Int.self, forKey: .processed)
+        let approved = try container.decode(Int.self, forKey: .approved)
+        let denied = try container.decode(Int.self, forKey: .denied)
+        let expired = try container.decode(Int.self, forKey: .expired)
+        let auto = try container.decode(Int.self, forKey: .auto)
+        try validateStatsCounts(
+            container: container,
+            processedKey: .processed,
+            processed: processed,
+            approved: approved,
+            denied: denied,
+            expired: expired,
+            auto: auto
+        )
+        self.init(processed: processed, approved: approved, denied: denied, expired: expired, auto: auto)
+    }
 
     static let zero = StatsCounts(processed: 0, approved: 0, denied: 0, expired: 0, auto: 0)
 
@@ -117,6 +180,44 @@ struct StatsDailyBucket: Codable, Equatable, Identifiable, Sendable {
     let denied: Int
     let expired: Int
     let auto: Int
+
+    enum CodingKeys: String, CodingKey {
+        case date
+        case processed
+        case approved
+        case denied
+        case expired
+        case auto
+    }
+
+    init(date: String, processed: Int, approved: Int, denied: Int, expired: Int, auto: Int) {
+        self.date = date
+        self.processed = processed
+        self.approved = approved
+        self.denied = denied
+        self.expired = expired
+        self.auto = auto
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let date = try container.decode(String.self, forKey: .date)
+        let processed = try container.decode(Int.self, forKey: .processed)
+        let approved = try container.decode(Int.self, forKey: .approved)
+        let denied = try container.decode(Int.self, forKey: .denied)
+        let expired = try container.decode(Int.self, forKey: .expired)
+        let auto = try container.decode(Int.self, forKey: .auto)
+        try validateStatsCounts(
+            container: container,
+            processedKey: .processed,
+            processed: processed,
+            approved: approved,
+            denied: denied,
+            expired: expired,
+            auto: auto
+        )
+        self.init(date: date, processed: processed, approved: approved, denied: denied, expired: expired, auto: auto)
+    }
 
     var id: String { date }
 
@@ -240,6 +341,8 @@ final class StatsViewModel: ObservableObject {
 
     func selectRange(_ range: StatsRange) async {
         selectedRange = range
+        stats = nil
+        errorMessage = nil
         await load()
     }
 

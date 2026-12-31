@@ -99,14 +99,15 @@ struct StatsView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         headerSection
-                        rangePicker
+
+                        if canLoadLiveStats {
+                            rangePicker
+                        }
 
                         if appState.isDemoMode {
                             demoUnavailableCard
                         } else if !canLoadLiveStats {
                             unpairedCard
-                        } else if viewModel.isLoading && viewModel.stats == nil {
-                            loadingCard
                         } else if let error = viewModel.errorMessage, viewModel.stats == nil {
                             errorCard(message: error)
                         } else if let stats = viewModel.stats {
@@ -123,7 +124,7 @@ struct StatsView: View {
                                 windowFooter(stats)
                             }
                         } else {
-                            emptyCard
+                            loadingCard
                         }
                     }
                     .padding(.horizontal, 16)
@@ -141,6 +142,14 @@ struct StatsView: View {
             if active && canLoadLiveStats && !hasLoadedOnce {
                 hasLoadedOnce = true
                 Task { await viewModel.load() }
+            }
+        }
+        .onChange(of: canLoadLiveStats) { wasReady, isReady in
+            if !wasReady && isReady && isTopBarActive {
+                hasLoadedOnce = true
+                Task { await viewModel.load() }
+            } else if !isReady {
+                hasLoadedOnce = false
             }
         }
         .task {
@@ -406,11 +415,16 @@ struct StatsView: View {
                 }
             }
             .chartXAxis {
-                AxisMarks(values: .automatic(desiredCount: 4)) { _ in
+                let tierMax = rows.map(\.counts.processed).max() ?? 0
+                AxisMarks(values: integerAxisTicks(maxCount: tierMax)) { value in
                     AxisGridLine()
                         .foregroundStyle(palette.divider)
-                    AxisValueLabel()
-                        .foregroundStyle(palette.textSecondary)
+                    if let intVal = value.as(Int.self) {
+                        AxisValueLabel {
+                            Text("\(intVal)")
+                                .foregroundStyle(palette.textSecondary)
+                        }
+                    }
                 }
             }
             .frame(height: 120)
@@ -505,11 +519,16 @@ struct StatsView: View {
                     }
                 }
                 .chartYAxis {
-                    AxisMarks(values: .automatic(desiredCount: 4)) { _ in
+                    let dailyMax = daily.map(\.processed).max() ?? 0
+                    AxisMarks(values: integerAxisTicks(maxCount: dailyMax)) { value in
                         AxisGridLine()
                             .foregroundStyle(palette.divider)
-                        AxisValueLabel()
-                            .foregroundStyle(palette.textSecondary)
+                        if let intVal = value.as(Int.self) {
+                            AxisValueLabel {
+                                Text("\(intVal)")
+                                    .foregroundStyle(palette.textSecondary)
+                            }
+                        }
                     }
                 }
                 .frame(height: 170)
@@ -554,19 +573,41 @@ struct StatsView: View {
             )
     }
 
+    private func integerAxisTicks(maxCount: Int) -> [Int] {
+        let clamped = max(maxCount, 1)
+        if clamped <= 4 {
+            return Array(0...clamped)
+        }
+        let step = Int(ceil(Double(clamped) / 4.0))
+        var ticks: [Int] = []
+        var value = 0
+        while value < clamped {
+            ticks.append(value)
+            value += step
+        }
+        ticks.append(value)
+        return ticks
+    }
+
     private func xAxisStrideDates(_ daily: [StatsDailyBucket]) -> [String] {
         guard daily.count > 7 else {
             return daily.map(\.date)
         }
-        let step = max(1, (daily.count - 1) / 5)
-        var picked: [String] = []
+        let lastIndex = daily.count - 1
+        let step = max(1, lastIndex / 5)
+        var pickedIndices: [Int] = []
         for idx in stride(from: 0, to: daily.count, by: step) {
-            picked.append(daily[idx].date)
+            pickedIndices.append(idx)
         }
-        if let last = daily.last?.date, picked.last != last {
-            picked.append(last)
+        if let prevIdx = pickedIndices.last, prevIdx != lastIndex {
+            let minGap = max(2, step / 2)
+            if lastIndex - prevIdx < minGap {
+                pickedIndices[pickedIndices.count - 1] = lastIndex
+            } else {
+                pickedIndices.append(lastIndex)
+            }
         }
-        return picked
+        return pickedIndices.map { daily[$0].date }
     }
 
     private func shortLabel(for isoDate: String) -> String {
