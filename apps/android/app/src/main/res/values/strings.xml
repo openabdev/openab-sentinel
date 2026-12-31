@@ -182,9 +182,12 @@
     <string name="action_clear">Clear</string>
     <string name="nav_cards">Cards</string>
     <string name="nav_history">History</string>
+    <string name="nav_stats">Stats</string>
     <string name="nav_settings">Settings</string>
     <string name="nav_title_history">Decision History</string>
     <string name="nav_title_history_demo">Demo · Decision History</string>
+    <string name="nav_title_stats">Stats</string>
+    <string name="nav_title_stats_demo">Demo · Stats</string>
     <string name="drawer_subtitle_live">Gate Client</string>
     <string name="drawer_subtitle_demo">Offline Demo Mode</string>
     <string name="drawer_simulate_event">Simulate Event</string>
@@ -221,4 +224,38 @@
     <string name="notif_wakeup_title_orange">🟠 Sentinel · Orange</string>
     <string name="notif_wakeup_title_red">🔴 Sentinel · Red</string>
     <string name="notif_wakeup_body">New approval request</string>
+
+    <!-- Stats page (#557) -->
+    <string name="stats_range_today">Today</string>
+    <string name="stats_range_7d">7d</string>
+    <string name="stats_range_30d">30d</string>
+    <string name="stats_range_all">All</string>
+    <string name="stats_window_label">Window: %1$s</string>
+    <string name="stats_window_all_empty">No events yet</string>
+    <string name="stats_refresh">Refresh</string>
+    <string name="stats_demo_notice">Offline Demo Mode — network stats requests are disabled.</string>
+    <string name="stats_label_processed">Processed</string>
+    <string name="stats_label_approved">Approved</string>
+    <string name="stats_label_denied">Denied</string>
+    <string name="stats_label_expired">Expired</string>
+    <string name="stats_label_auto">Auto</string>
+    <string name="stats_short_approved">Appr</string>
+    <string name="stats_short_denied">Deny</string>
+    <string name="stats_short_expired">Exp</string>
+    <string name="stats_short_auto">Auto</string>
+    <string name="stats_tier_green">Green</string>
+    <string name="stats_tier_orange">Orange</string>
+    <string name="stats_tier_red">Red</string>
+    <string name="stats_tier_total_format">Total: %1$d</string>
+    <string name="stats_section_outcome_share">Outcome Share</string>
+    <string name="stats_section_by_tier">Breakdown by Tier</string>
+    <string name="stats_section_daily_trend">Daily Trend</string>
+    <string name="stats_daily_empty">No daily buckets for this range.</string>
+    <string name="stats_loading">Loading statistics…</string>
+    <string name="stats_empty_title">No statistics yet</string>
+    <string name="stats_empty_desc">Processed approval events in this range will appear here.</string>
+    <string name="stats_error_title">Failed to load stats</string>
+    <string name="stats_retry">Retry</string>
+    <string name="stats_unpaired_title">Not paired</string>
+    <string name="stats_unpaired_desc">Pair an endpoint in Settings to view server statistics.</string>
 </resources>

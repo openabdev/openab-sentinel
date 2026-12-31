@@ -82,6 +82,9 @@ import com.ttmuse.sentinel.model.TierOverrideLevel
 import com.ttmuse.sentinel.model.UpdateAutopilotPreferencesRequest
 import com.ttmuse.sentinel.model.UpdateTierOverrideRequest
 import com.ttmuse.sentinel.model.SignedDecisionRequest
+import com.ttmuse.sentinel.model.StatsRange
+import com.ttmuse.sentinel.model.StatsResponse
+import com.ttmuse.sentinel.model.StatsViewState
 import com.ttmuse.sentinel.model.ThemeID
 import com.ttmuse.sentinel.net.EventFeedSocket
 import com.ttmuse.sentinel.net.ServerSyncMessage
@@ -177,6 +180,8 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     private lateinit var clearHistoryButton: Button
     private lateinit var webView: WebView
     private lateinit var historyContainer: ScrollView
+    private lateinit var statsView: StatsView
+    private val statsViewState = StatsViewState()
     private lateinit var historyList: LinearLayout
     private lateinit var expandedCardView: InlineExpandedCardView
     private lateinit var drawerBackdrop: View
@@ -361,6 +366,13 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
                 palette = palette,
                 isDark = isDark,
                 swapSwipeDirection = store.swapSwipeDirection
+            )
+        }
+        if (::statsView.isInitialized && drawerState.selectedDestination == DrawerDestination.STATS) {
+            statsView.refreshAppearance(
+                palette = palette,
+                isDark = isDark,
+                language = store.appLanguage
             )
         }
     }
@@ -823,6 +835,19 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         }
         contentContainer.addView(historyContainer)
 
+        statsView = StatsView(
+            context = this,
+            onSelectRange = { range -> loadStats(range) },
+            onRetry = { loadStats(statsViewState.selectedRange) }
+        ).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            visibility = View.GONE
+        }
+        contentContainer.addView(statsView)
+
         expandedCardView = InlineExpandedCardView(
             context = this,
             onDecision = { event, decision -> handleDecision(event, decision) },
@@ -925,6 +950,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         }
         navGroup.addView(buildDrawerRow(DrawerMenuEntry.CARDS, R.drawable.ic_drawer_cards, density))
         navGroup.addView(buildDrawerRow(DrawerMenuEntry.HISTORY, R.drawable.ic_drawer_history, density))
+        navGroup.addView(buildDrawerRow(DrawerMenuEntry.STATS, R.drawable.ic_drawer_stats, density))
         navGroup.addView(buildDrawerRow(DrawerMenuEntry.SETTINGS, R.drawable.ic_drawer_settings, density))
         panel.addView(navGroup)
 
@@ -1041,7 +1067,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         textCol.addView(label)
         row.addView(textCol)
 
-        if (entry == DrawerMenuEntry.CARDS || entry == DrawerMenuEntry.HISTORY) {
+        if (entry == DrawerMenuEntry.CARDS || entry == DrawerMenuEntry.HISTORY || entry == DrawerMenuEntry.STATS) {
             val indicator = View(this).apply {
                 val dot = (6 * density).toInt()
                 layoutParams = LinearLayout.LayoutParams(dot, dot)
@@ -1067,6 +1093,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         when (action) {
             DrawerAction.SHOW_CARDS -> applyDestinationUiState()
             DrawerAction.SHOW_HISTORY -> applyDestinationUiState()
+            DrawerAction.SHOW_STATS -> applyDestinationUiState()
             DrawerAction.OPEN_SETTINGS -> openSettings()
             DrawerAction.SIMULATE_EVENT -> {
                 applyDestinationUiState()
@@ -1130,6 +1157,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             val isSelected = when (entry) {
                 DrawerMenuEntry.CARDS -> drawerState.selectedDestination == DrawerDestination.CARDS
                 DrawerMenuEntry.HISTORY -> drawerState.selectedDestination == DrawerDestination.HISTORY
+                DrawerMenuEntry.STATS -> drawerState.selectedDestination == DrawerDestination.STATS
                 else -> false
             }
             drawerRowViews[entry]?.background = if (isSelected) {
@@ -1164,6 +1192,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
 
         drawerRowLabels[DrawerMenuEntry.CARDS]?.text = ctx.getString(R.string.nav_cards)
         drawerRowLabels[DrawerMenuEntry.HISTORY]?.text = ctx.getString(R.string.nav_history)
+        drawerRowLabels[DrawerMenuEntry.STATS]?.text = ctx.getString(R.string.nav_stats)
         drawerRowLabels[DrawerMenuEntry.SETTINGS]?.text = ctx.getString(R.string.nav_settings)
         drawerRowLabels[DrawerMenuEntry.SIMULATE_EVENT]?.text = ctx.getString(R.string.drawer_simulate_event)
 
@@ -1174,15 +1203,19 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         refreshDrawerSelectionStyles()
     }
 
-    private fun applyDestinationUiState() {
+    private fun applyDestinationUiState(reloadStatsIfNeeded: Boolean = true) {
         val ctx = lctx()
         val isHistory = drawerState.selectedDestination == DrawerDestination.HISTORY
-        webView.visibility = if (isHistory) View.GONE else View.VISIBLE
+        val isStats = drawerState.selectedDestination == DrawerDestination.STATS
+        webView.visibility = if (isHistory || isStats) View.GONE else View.VISIBLE
         historyContainer.visibility = if (isHistory) View.VISIBLE else View.GONE
-        topBarTitle.text = if (isHistory) {
-            ctx.getString(if (store.demoModeEnabled) R.string.nav_title_history_demo else R.string.nav_title_history)
-        } else {
-            ctx.getString(R.string.app_name)
+        if (::statsView.isInitialized) {
+            statsView.visibility = if (isStats) View.VISIBLE else View.GONE
+        }
+        topBarTitle.text = when {
+            isHistory -> ctx.getString(if (store.demoModeEnabled) R.string.nav_title_history_demo else R.string.nav_title_history)
+            isStats -> ctx.getString(if (store.demoModeEnabled) R.string.nav_title_stats_demo else R.string.nav_title_stats)
+            else -> ctx.getString(R.string.app_name)
         }
         if (isHistory) {
             if (::expandedCardView.isInitialized && expandedCardView.isShowingEvent()) {
@@ -1192,7 +1225,65 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         } else {
             clearHistoryButton.visibility = View.GONE
         }
+        if (isStats) {
+            if (::expandedCardView.isInitialized && expandedCardView.isShowingEvent()) {
+                expandedCardView.clearAndHide()
+            }
+            if (reloadStatsIfNeeded) {
+                loadStats(statsViewState.selectedRange)
+            } else {
+                renderStatsState()
+            }
+        }
         refreshDrawerSelectionStyles()
+    }
+
+    private fun renderStatsState() {
+        if (!::statsView.isInitialized) return
+        statsView.render(
+            state = statsViewState.uiState,
+            palette = currentPalette(),
+            isDark = currentIsDark(),
+            language = store.appLanguage
+        )
+    }
+
+    private fun loadStats(range: StatsRange) {
+        val tzOffset = StatsResponse.deviceTzOffsetMinutes()
+        if (store.demoModeEnabled) {
+            statsViewState.onDemoOffline(range = range, tzOffsetMinutes = tzOffset)
+            renderStatsState()
+            return
+        }
+        val profile = store.getActiveProfile()
+        if (profile == null) {
+            statsViewState.onUnpaired(range)
+            renderStatsState()
+            return
+        }
+        val epoch = statsViewState.beginLoading(range)
+        renderStatsState()
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    sessionRouter.activeGateClient().getStats(
+                        endpointRaw = profile.endpoint,
+                        range = range,
+                        tzOffsetMinutes = tzOffset
+                    )
+                }
+            }
+            result.onSuccess { response ->
+                if (statsViewState.onSuccess(epoch, range, response)) {
+                    renderStatsState()
+                }
+            }.onFailure { err ->
+                val message = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                if (statsViewState.onError(epoch, range, message)) {
+                    renderStatsState()
+                }
+            }
+        }
     }
 
     private fun currentHistoryItems(): List<SignedDecisionRequest> =
@@ -2587,7 +2678,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     override fun onLanguageChanged(language: AppLanguage) {
         val ctx = AppLocalizer.contextFor(this, language)
         refreshDrawerLabels()
-        applyDestinationUiState()
+        applyDestinationUiState(reloadStatsIfNeeded = false)
         demoBanner.text = ctx.getString(R.string.demo_banner)
         keyLostBanner.text = ctx.getString(R.string.key_lost_banner)
         if (store.demoModeEnabled) {

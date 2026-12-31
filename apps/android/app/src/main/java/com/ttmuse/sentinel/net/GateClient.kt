@@ -6,6 +6,8 @@ import com.ttmuse.sentinel.model.EventStatus
 import com.ttmuse.sentinel.model.GateEvent
 import com.ttmuse.sentinel.model.SignedAutopilotToggleRequest
 import com.ttmuse.sentinel.model.SignedDecisionRequest
+import com.ttmuse.sentinel.model.StatsRange
+import com.ttmuse.sentinel.model.StatsResponse
 import com.ttmuse.sentinel.model.PasskeyAuthOptionsResponse
 import com.ttmuse.sentinel.model.TierOverrideActionBinding
 import com.ttmuse.sentinel.model.TierOverridesResponse
@@ -130,6 +132,22 @@ class GateClient(
             throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
         }
         return DecisionOutcomeResponse.fromJson(JSONObject(resp.body))
+    }
+
+    fun getStats(
+        endpointRaw: String,
+        range: StatsRange = StatsRange.DEFAULT,
+        tzOffsetMinutes: Int = StatsResponse.deviceTzOffsetMinutes()
+    ): StatsResponse {
+        val baseUrl = UrlNormalizer.normalizeBaseUrl(endpointRaw, allowDebugLoopbackHttp)
+        val clampedOffset = StatsResponse.clampTzOffsetMinutes(tzOffsetMinutes)
+        val query = "range=${UrlNormalizer.encodeQueryValue(range.wireValue)}&tz_offset_minutes=$clampedOffset"
+        val url = UrlNormalizer.buildUrl(baseUrl, "/api/v1/stats", query)
+        val resp = transport.get(url)
+        if (resp.code != 200) {
+            throw OkHttpTransport.parseErrorEnvelope(resp.code, resp.body)
+        }
+        return StatsResponse.fromJson(JSONObject(resp.body))
     }
 
     fun getAutopilotStatus(endpointRaw: String): AutopilotStatusResponse {

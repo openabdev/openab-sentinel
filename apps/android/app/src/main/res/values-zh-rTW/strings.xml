@@ -182,9 +182,12 @@
     <string name="action_clear">清除</string>
     <string name="nav_cards">卡片</string>
     <string name="nav_history">紀錄</string>
+    <string name="nav_stats">統計</string>
     <string name="nav_settings">設定</string>
     <string name="nav_title_history">決定紀錄</string>
     <string name="nav_title_history_demo">Demo · 決定紀錄</string>
+    <string name="nav_title_stats">統計</string>
+    <string name="nav_title_stats_demo">Demo · 統計</string>
     <string name="drawer_subtitle_live">Gate 客戶端</string>
     <string name="drawer_subtitle_demo">離線 Demo 模式</string>
     <string name="drawer_simulate_event">模擬事件</string>
@@ -221,4 +224,38 @@
     <string name="notif_wakeup_title_orange">🟠 Sentinel · 橘卡</string>
     <string name="notif_wakeup_title_red">🔴 Sentinel · 紅卡</string>
     <string name="notif_wakeup_body">新的核准請求</string>
+
+    <!-- Stats page (#557) -->
+    <string name="stats_range_today">今天</string>
+    <string name="stats_range_7d">7天</string>
+    <string name="stats_range_30d">30天</string>
+    <string name="stats_range_all">全部</string>
+    <string name="stats_window_label">區間：%1$s</string>
+    <string name="stats_window_all_empty">尚無紀錄</string>
+    <string name="stats_refresh">重新整理</string>
+    <string name="stats_demo_notice">離線 Demo 模式 — 不會向伺服器請求統計資料。</string>
+    <string name="stats_label_processed">已處理</string>
+    <string name="stats_label_approved">已核准</string>
+    <string name="stats_label_denied">已駁回</string>
+    <string name="stats_label_expired">已過期</string>
+    <string name="stats_label_auto">自動核准</string>
+    <string name="stats_short_approved">准</string>
+    <string name="stats_short_denied">駁</string>
+    <string name="stats_short_expired">期</string>
+    <string name="stats_short_auto">自</string>
+    <string name="stats_tier_green">綠燈</string>
+    <string name="stats_tier_orange">橘燈</string>
+    <string name="stats_tier_red">紅燈</string>
+    <string name="stats_tier_total_format">合計：%1$d</string>
+    <string name="stats_section_outcome_share">結果佔比</string>
+    <string name="stats_section_by_tier">各層級統計</string>
+    <string name="stats_section_daily_trend">每日趨勢</string>
+    <string name="stats_daily_empty">此區間無每日資料。</string>
+    <string name="stats_loading">載入統計資料中…</string>
+    <string name="stats_empty_title">尚無統計資料</string>
+    <string name="stats_empty_desc">此區間內已處理的核准事件會顯示於此。</string>
+    <string name="stats_error_title">無法載入統計資料</string>
+    <string name="stats_retry">重試</string>
+    <string name="stats_unpaired_title">尚未配對</string>
+    <string name="stats_unpaired_desc">請先於設定中配對端點以檢視統計資料。</string>
 </resources>
