@@ -17,14 +17,29 @@ enum class StatsRange(val wireValue: String) {
 
         fun fromWire(value: String?): StatsRange =
             entries.firstOrNull { it.wireValue == value?.trim()?.lowercase() } ?: DEFAULT
+
+        fun fromWireStrict(value: String?): StatsRange {
+            val normalized = value?.trim()?.lowercase()
+                ?: throw IllegalArgumentException("Missing or null stats range")
+            return entries.firstOrNull { it.wireValue == normalized }
+                ?: throw IllegalArgumentException("Invalid stats range: $value")
+        }
     }
 }
 
+/**
+ * Canonical outcome order shared across outcome share bar, tier breakdown,
+ * daily trend stack, and legends.
+ */
 enum class StatsOutcome {
     APPROVED,
     DENIED,
     EXPIRED,
-    AUTO
+    AUTO;
+
+    companion object {
+        val canonicalOrder: List<StatsOutcome> = listOf(APPROVED, DENIED, EXPIRED, AUTO)
+    }
 }
 
 data class StatsOutcomeSegment(
@@ -40,35 +55,43 @@ data class StatsCounts(
     val expired: Int,
     val auto: Int
 ) {
+    init {
+        require(processed >= 0 && approved >= 0 && denied >= 0 && expired >= 0 && auto >= 0) {
+            "StatsCounts values must be non-negative: $this"
+        }
+        val sum = approved.toLong() + denied.toLong() + expired.toLong() + auto.toLong()
+        require(processed.toLong() == sum) {
+            "StatsCounts invariant violated: processed ($processed) != approved ($approved) + denied ($denied) + expired ($expired) + auto ($auto)"
+        }
+    }
+
     val isEmpty: Boolean get() = processed == 0
 
     /**
-     * Distinct outcome shares for charts. `expired` is distinct from `denied`,
-     * and `auto` is distinct from `approved`.
+     * Distinct outcome shares in [StatsOutcome.canonicalOrder].
+     * `expired` is distinct from `denied`, and `auto` is distinct from `approved`.
      */
     fun outcomeSegments(): List<StatsOutcomeSegment> {
-        val total = (approved + denied + expired + auto).coerceAtLeast(0)
-        val denom = total.toFloat()
-        fun share(count: Int): Float = if (total > 0) count.coerceAtLeast(0) / denom else 0f
+        val denom = processed.toFloat()
+        fun share(count: Int): Float = if (processed > 0) count / denom else 0f
         return listOf(
-            StatsOutcomeSegment(StatsOutcome.APPROVED, approved.coerceAtLeast(0), share(approved)),
-            StatsOutcomeSegment(StatsOutcome.DENIED, denied.coerceAtLeast(0), share(denied)),
-            StatsOutcomeSegment(StatsOutcome.EXPIRED, expired.coerceAtLeast(0), share(expired)),
-            StatsOutcomeSegment(StatsOutcome.AUTO, auto.coerceAtLeast(0), share(auto))
+            StatsOutcomeSegment(StatsOutcome.APPROVED, approved, share(approved)),
+            StatsOutcomeSegment(StatsOutcome.DENIED, denied, share(denied)),
+            StatsOutcomeSegment(StatsOutcome.EXPIRED, expired, share(expired)),
+            StatsOutcomeSegment(StatsOutcome.AUTO, auto, share(auto))
         )
     }
 
     companion object {
         val ZERO = StatsCounts(processed = 0, approved = 0, denied = 0, expired = 0, auto = 0)
 
-        fun fromJson(obj: JSONObject?): StatsCounts {
-            if (obj == null) return ZERO
+        fun fromJsonStrict(obj: JSONObject, context: String): StatsCounts {
             return StatsCounts(
-                processed = obj.optInt("processed", 0).coerceAtLeast(0),
-                approved = obj.optInt("approved", 0).coerceAtLeast(0),
-                denied = obj.optInt("denied", 0).coerceAtLeast(0),
-                expired = obj.optInt("expired", 0).coerceAtLeast(0),
-                auto = obj.optInt("auto", 0).coerceAtLeast(0)
+                processed = requireNonNegativeInt(obj, "processed", context),
+                approved = requireNonNegativeInt(obj, "approved", context),
+                denied = requireNonNegativeInt(obj, "denied", context),
+                expired = requireNonNegativeInt(obj, "expired", context),
+                auto = requireNonNegativeInt(obj, "auto", context)
             )
         }
     }
@@ -92,14 +115,11 @@ data class StatsTierBreakdown(
             red = StatsCounts.ZERO
         )
 
-        fun fromJson(obj: JSONObject?): StatsTierBreakdown {
-            if (obj == null) return ZERO
-            return StatsTierBreakdown(
-                green = StatsCounts.fromJson(obj.optJSONObject("green")),
-                orange = StatsCounts.fromJson(obj.optJSONObject("orange")),
-                red = StatsCounts.fromJson(obj.optJSONObject("red"))
-            )
-        }
+        fun fromJsonStrict(obj: JSONObject): StatsTierBreakdown = StatsTierBreakdown(
+            green = StatsCounts.fromJsonStrict(requireJsonObject(obj, "green", "by_tier"), "by_tier.green"),
+            orange = StatsCounts.fromJsonStrict(requireJsonObject(obj, "orange", "by_tier"), "by_tier.orange"),
+            red = StatsCounts.fromJsonStrict(requireJsonObject(obj, "red", "by_tier"), "by_tier.red")
+        )
     }
 }
 
@@ -111,6 +131,17 @@ data class StatsDailyBucket(
     val expired: Int,
     val auto: Int
 ) {
+    init {
+        require(date.isNotBlank()) { "StatsDailyBucket.date must not be blank" }
+        require(processed >= 0 && approved >= 0 && denied >= 0 && expired >= 0 && auto >= 0) {
+            "StatsDailyBucket values must be non-negative: $this"
+        }
+        val sum = approved.toLong() + denied.toLong() + expired.toLong() + auto.toLong()
+        require(processed.toLong() == sum) {
+            "StatsDailyBucket invariant violated for $date: processed ($processed) != approved ($approved) + denied ($denied) + expired ($expired) + auto ($auto)"
+        }
+    }
+
     val counts: StatsCounts
         get() = StatsCounts(
             processed = processed,
@@ -120,15 +151,26 @@ data class StatsDailyBucket(
             auto = auto
         )
 
+    fun countFor(outcome: StatsOutcome): Int = when (outcome) {
+        StatsOutcome.APPROVED -> approved
+        StatsOutcome.DENIED -> denied
+        StatsOutcome.EXPIRED -> expired
+        StatsOutcome.AUTO -> auto
+    }
+
     companion object {
-        fun fromJson(obj: JSONObject): StatsDailyBucket = StatsDailyBucket(
-            date = obj.optString("date", ""),
-            processed = obj.optInt("processed", 0).coerceAtLeast(0),
-            approved = obj.optInt("approved", 0).coerceAtLeast(0),
-            denied = obj.optInt("denied", 0).coerceAtLeast(0),
-            expired = obj.optInt("expired", 0).coerceAtLeast(0),
-            auto = obj.optInt("auto", 0).coerceAtLeast(0)
-        )
+        fun fromJsonStrict(obj: JSONObject, index: Int): StatsDailyBucket {
+            val ctx = "daily[$index]"
+            val date = requireNonBlankString(obj, "date", ctx)
+            return StatsDailyBucket(
+                date = date,
+                processed = requireNonNegativeInt(obj, "processed", ctx),
+                approved = requireNonNegativeInt(obj, "approved", ctx),
+                denied = requireNonNegativeInt(obj, "denied", ctx),
+                expired = requireNonNegativeInt(obj, "expired", ctx),
+                auto = requireNonNegativeInt(obj, "auto", ctx)
+            )
+        }
     }
 }
 
@@ -175,34 +217,112 @@ data class StatsResponse(
         )
 
         fun fromJson(obj: JSONObject): StatsResponse {
-            val dailyArr: JSONArray? = obj.optJSONArray("daily")
-            val dailyList = if (dailyArr != null) {
-                buildList(dailyArr.length()) {
-                    for (i in 0 until dailyArr.length()) {
-                        dailyArr.optJSONObject(i)?.let { add(StatsDailyBucket.fromJson(it)) }
-                    }
-                }
+            val rangeRaw = requireNonBlankString(obj, "range", "root")
+            val range = StatsRange.fromWireStrict(rangeRaw)
+            val tzOffset = obj.optInt("tz_offset_minutes", 0)
+            val generatedAt = if (obj.has("generated_at") && !obj.isNull("generated_at")) {
+                val raw = obj.get("generated_at")
+                raw as? String ?: throw IllegalArgumentException("Expected string for root.generated_at")
             } else {
-                emptyList()
+                ""
+            }
+            val totalsObj = requireJsonObject(obj, "totals", "root")
+            val byTierObj = requireJsonObject(obj, "by_tier", "root")
+            val dailyArr = requireJsonArray(obj, "daily", "root")
+            val dailyList = buildList(dailyArr.length()) {
+                for (i in 0 until dailyArr.length()) {
+                    val elem = dailyArr.get(i)
+                    if (elem !is JSONObject) {
+                        throw IllegalArgumentException("Expected object at daily[$i]")
+                    }
+                    add(StatsDailyBucket.fromJsonStrict(elem, i))
+                }
             }
             return StatsResponse(
-                range = StatsRange.fromWire(obj.optString("range", StatsRange.DEFAULT.wireValue)),
-                tzOffsetMinutes = clampTzOffsetMinutes(obj.optInt("tz_offset_minutes", 0)),
-                generatedAt = obj.optString("generated_at", ""),
-                windowStart = obj.optNullableString("window_start"),
-                windowEnd = obj.optNullableString("window_end"),
-                totals = StatsCounts.fromJson(obj.optJSONObject("totals")),
-                byTier = StatsTierBreakdown.fromJson(obj.optJSONObject("by_tier")),
+                range = range,
+                tzOffsetMinutes = clampTzOffsetMinutes(tzOffset),
+                generatedAt = generatedAt,
+                windowStart = optNullableString(obj, "window_start", "root"),
+                windowEnd = optNullableString(obj, "window_end", "root"),
+                totals = StatsCounts.fromJsonStrict(totalsObj, "totals"),
+                byTier = StatsTierBreakdown.fromJsonStrict(byTierObj),
                 daily = dailyList
             )
         }
-
-        private fun JSONObject.optNullableString(key: String): String? {
-            if (!has(key) || isNull(key)) return null
-            val raw = optString(key, "").trim()
-            return raw.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
-        }
     }
+}
+
+private fun requireJsonObject(obj: JSONObject, key: String, context: String): JSONObject {
+    if (!obj.has(key) || obj.isNull(key)) {
+        throw IllegalArgumentException("Missing or null object field: $context.$key")
+    }
+    val value = obj.get(key)
+    if (value !is JSONObject) {
+        throw IllegalArgumentException("Expected object for $context.$key")
+    }
+    return value
+}
+
+private fun requireJsonArray(obj: JSONObject, key: String, context: String): JSONArray {
+    if (!obj.has(key) || obj.isNull(key)) {
+        throw IllegalArgumentException("Missing or null array field: $context.$key")
+    }
+    val value = obj.get(key)
+    if (value !is JSONArray) {
+        throw IllegalArgumentException("Expected array for $context.$key")
+    }
+    return value
+}
+
+private fun requireNonBlankString(obj: JSONObject, key: String, context: String): String {
+    if (!obj.has(key) || obj.isNull(key)) {
+        throw IllegalArgumentException("Missing or null string field: $context.$key")
+    }
+    val value = obj.get(key)
+    if (value !is String || value.isBlank()) {
+        throw IllegalArgumentException("Expected non-blank string for $context.$key")
+    }
+    return value.trim()
+}
+
+private fun optNullableString(obj: JSONObject, key: String, context: String): String? {
+    if (!obj.has(key) || obj.isNull(key)) return null
+    val value = obj.get(key)
+    if (value !is String) {
+        throw IllegalArgumentException("Expected string or null for $context.$key")
+    }
+    val trimmed = value.trim()
+    return trimmed.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+}
+
+private fun requireNonNegativeInt(obj: JSONObject, key: String, context: String): Int {
+    if (!obj.has(key) || obj.isNull(key)) {
+        throw IllegalArgumentException("Missing or null integer field: $context.$key")
+    }
+    val value = obj.get(key)
+    val longVal: Long = when (value) {
+        is Int -> value.toLong()
+        is Long -> value
+        is Short -> value.toLong()
+        is Byte -> value.toLong()
+        is Double -> {
+            if (!value.isFinite() || value % 1.0 != 0.0) {
+                throw IllegalArgumentException("Expected integer for $context.$key, got $value")
+            }
+            value.toLong()
+        }
+        is Float -> {
+            if (!value.isFinite() || value % 1.0f != 0.0f) {
+                throw IllegalArgumentException("Expected integer for $context.$key, got $value")
+            }
+            value.toLong()
+        }
+        else -> throw IllegalArgumentException("Expected integer for $context.$key, got ${value::class.simpleName}")
+    }
+    if (longVal < 0L || longVal > Int.MAX_VALUE.toLong()) {
+        throw IllegalArgumentException("Out-of-range integer for $context.$key: $longVal")
+    }
+    return longVal.toInt()
 }
 
 /**
@@ -218,7 +338,7 @@ sealed class StatsUiState {
         val isEmpty: Boolean get() = data.isEmpty
     }
     data class Error(val range: StatsRange, val message: String) : StatsUiState()
-    data object Unpaired : StatsUiState()
+    data class Unpaired(val range: StatsRange = StatsRange.DEFAULT) : StatsUiState()
 }
 
 /**
@@ -268,8 +388,9 @@ class StatsViewState(
         return true
     }
 
-    fun onUnpaired() {
+    fun onUnpaired(range: StatsRange = selectedRange) {
+        selectedRange = range
         requestEpoch += 1L
-        uiState = StatsUiState.Unpaired
+        uiState = StatsUiState.Unpaired(range)
     }
 }

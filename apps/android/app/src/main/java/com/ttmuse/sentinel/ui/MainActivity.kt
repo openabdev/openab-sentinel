@@ -1203,7 +1203,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         refreshDrawerSelectionStyles()
     }
 
-    private fun applyDestinationUiState() {
+    private fun applyDestinationUiState(reloadStatsIfNeeded: Boolean = true) {
         val ctx = lctx()
         val isHistory = drawerState.selectedDestination == DrawerDestination.HISTORY
         val isStats = drawerState.selectedDestination == DrawerDestination.STATS
@@ -1229,7 +1229,11 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
             if (::expandedCardView.isInitialized && expandedCardView.isShowingEvent()) {
                 expandedCardView.clearAndHide()
             }
-            loadStats(statsViewState.selectedRange)
+            if (reloadStatsIfNeeded) {
+                loadStats(statsViewState.selectedRange)
+            } else {
+                renderStatsState()
+            }
         }
         refreshDrawerSelectionStyles()
     }
@@ -1253,7 +1257,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
         }
         val profile = store.getActiveProfile()
         if (profile == null) {
-            statsViewState.onUnpaired()
+            statsViewState.onUnpaired(range)
             renderStatsState()
             return
         }
@@ -2674,7 +2678,7 @@ class MainActivity : AppCompatActivity(), SentinelBridgeDelegate, SettingsDialog
     override fun onLanguageChanged(language: AppLanguage) {
         val ctx = AppLocalizer.contextFor(this, language)
         refreshDrawerLabels()
-        applyDestinationUiState()
+        applyDestinationUiState(reloadStatsIfNeeded = false)
         demoBanner.text = ctx.getString(R.string.demo_banner)
         keyLostBanner.text = ctx.getString(R.string.key_lost_banner)
         if (store.demoModeEnabled) {

@@ -74,7 +74,7 @@ class StatsView(
             is StatsUiState.Loading -> state.range
             is StatsUiState.Loaded -> state.range
             is StatsUiState.Error -> state.range
-            StatsUiState.Unpaired -> StatsRange.DEFAULT
+            is StatsUiState.Unpaired -> state.range
         }
 
         // 1. Range switcher pill bar
@@ -83,12 +83,13 @@ class StatsView(
         when (state) {
             is StatsUiState.Loading -> container.addView(buildLoadingView(ctx, palette))
             is StatsUiState.Error -> container.addView(buildErrorView(ctx, state.message, palette, isDark))
-            StatsUiState.Unpaired -> container.addView(buildUnpairedView(ctx, palette))
+            is StatsUiState.Unpaired -> container.addView(buildUnpairedView(ctx, palette))
             is StatsUiState.Loaded -> {
                 if (state.isDemoOffline) {
                     container.addView(buildDemoNotice(ctx, palette, isDark))
+                } else {
+                    container.addView(buildWindowHeader(ctx, state.data, palette))
                 }
-                container.addView(buildWindowHeader(ctx, state.data, palette))
                 if (state.isEmpty) {
                     container.addView(buildEmptyView(ctx, palette))
                 } else {
@@ -815,17 +816,20 @@ class StatsView(
             val chartH = (h - topPad - bottomPad).coerceAtLeast(10f)
             val chartW = (w - leftPad).coerceAtLeast(10f)
 
-            // Y-axis baseline & max gridline
+            // Y-axis baseline, max gridline, and exact midpoint only when maxTotal is even
             val baselineY = topPad + chartH
+            val hasExactMidpoint = maxTotal >= 2 && maxTotal % 2 == 0
             val midY = topPad + chartH / 2f
             canvas.drawLine(leftPad, topPad, w, topPad, gridPaint)
-            canvas.drawLine(leftPad, midY, w, midY, gridPaint)
+            if (hasExactMidpoint) {
+                canvas.drawLine(leftPad, midY, w, midY, gridPaint)
+            }
             canvas.drawLine(leftPad, baselineY, w, baselineY, gridPaint)
 
             labelPaint.textAlign = Paint.Align.RIGHT
             val labelOffset = 4f * density
             canvas.drawText(maxTotal.toString(), leftPad - labelOffset, topPad + 4f * density, labelPaint)
-            if (maxTotal >= 2) {
+            if (hasExactMidpoint) {
                 canvas.drawText((maxTotal / 2).toString(), leftPad - labelOffset, midY + 4f * density, labelPaint)
             }
             canvas.drawText("0", leftPad - labelOffset, baselineY + 4f * density, labelPaint)
@@ -833,24 +837,15 @@ class StatsView(
             val slotW = chartW / buckets.size.toFloat()
             val barW = (slotW * 0.66f).coerceIn(2f * density, 24f * density)
 
-            val approvedColor = outcomeColor(StatsOutcome.APPROVED, isDark)
-            val deniedColor = outcomeColor(StatsOutcome.DENIED, isDark)
-            val expiredColor = outcomeColor(StatsOutcome.EXPIRED, isDark)
-            val autoColor = outcomeColor(StatsOutcome.AUTO, isDark)
-
             for ((idx, bucket) in buckets.withIndex()) {
                 val centerX = leftPad + slotW * (idx + 0.5f)
                 val barLeft = centerX - barW / 2f
                 val barRight = centerX + barW / 2f
                 var currentBottom = baselineY
 
-                val stack = listOf(
-                    bucket.approved to approvedColor,
-                    bucket.auto to autoColor,
-                    bucket.expired to expiredColor,
-                    bucket.denied to deniedColor
-                )
-                for ((count, color) in stack) {
+                for (outcome in StatsOutcome.canonicalOrder) {
+                    val count = bucket.countFor(outcome)
+                    val color = outcomeColor(outcome, isDark)
                     if (count <= 0) continue
                     val segH = (count.toFloat() / maxTotal.toFloat()) * chartH
                     val segTop = (currentBottom - segH).coerceAtLeast(topPad)

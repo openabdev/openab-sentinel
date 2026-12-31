@@ -1,6 +1,8 @@
 package com.ttmuse.sentinel
 
 import com.ttmuse.sentinel.model.RiskLevel
+import com.ttmuse.sentinel.model.StatsCounts
+import com.ttmuse.sentinel.model.StatsDailyBucket
 import com.ttmuse.sentinel.model.StatsOutcome
 import com.ttmuse.sentinel.model.StatsRange
 import com.ttmuse.sentinel.model.StatsResponse
@@ -76,8 +78,9 @@ class StatsModelsAndStateTest {
         assertEquals(1, resp.totals.expired)
         assertEquals(1, resp.totals.auto)
 
-        val segments = resp.totals.outcomeSegments().associateBy { it.outcome }
-        assertEquals(4, segments.size)
+        val segmentList = resp.totals.outcomeSegments()
+        assertEquals(StatsOutcome.canonicalOrder, segmentList.map { it.outcome })
+        val segments = segmentList.associateBy { it.outcome }
         assertEquals(0.25f, segments[StatsOutcome.APPROVED]!!.fraction, 0.0001f)
         assertEquals(0.25f, segments[StatsOutcome.DENIED]!!.fraction, 0.0001f)
         assertEquals(0.25f, segments[StatsOutcome.EXPIRED]!!.fraction, 0.0001f)
@@ -131,6 +134,60 @@ class StatsModelsAndStateTest {
     }
 
     @Test
+    fun strictParsingRejectsMissingInvalidOrWrongTypedFields() {
+        val invalidPayloads = listOf(
+            // Missing range
+            sample7dJson().replace("\"range\": \"7d\",", ""),
+            // Invalid range
+            sample7dJson().replace("\"range\": \"7d\"", "\"range\": \"90d\""),
+            // Missing totals
+            JSONObject(sample7dJson()).apply { remove("totals") }.toString(),
+            // Missing by_tier
+            JSONObject(sample7dJson()).apply { remove("by_tier") }.toString(),
+            // Missing by_tier.red
+            JSONObject(sample7dJson()).apply { getJSONObject("by_tier").remove("red") }.toString(),
+            // Missing daily
+            JSONObject(sample7dJson()).apply { remove("daily") }.toString(),
+            // Non-object entry in daily
+            JSONObject(sample7dJson()).apply { getJSONArray("daily").put(0, "bad") }.toString(),
+            // Missing outcome field
+            JSONObject(sample7dJson()).apply { getJSONObject("totals").remove("expired") }.toString(),
+            // Null outcome field
+            JSONObject(sample7dJson()).apply { getJSONObject("totals").put("auto", JSONObject.NULL) }.toString(),
+            // Wrong-typed outcome field (string instead of int)
+            JSONObject(sample7dJson()).apply { getJSONObject("totals").put("approved", "1") }.toString(),
+            // Negative outcome field
+            JSONObject(sample7dJson()).apply { getJSONObject("totals").put("denied", -1) }.toString(),
+            // Fractional outcome field
+            JSONObject(sample7dJson()).apply { getJSONObject("totals").put("approved", 1.5) }.toString()
+        )
+
+        for ((idx, payload) in invalidPayloads.withIndex()) {
+            val failed = runCatching { StatsResponse.fromJson(JSONObject(payload)) }.isFailure
+            assertTrue("Expected strict parse failure for case #$idx", failed)
+        }
+    }
+
+    @Test
+    fun enforcesProcessedEqualsSumOfOutcomesInvariant() {
+        val badCounts = runCatching {
+            StatsCounts(processed = 5, approved = 1, denied = 1, expired = 1, auto = 1)
+        }.isFailure
+        assertTrue("Expected StatsCounts invariant violation to throw", badCounts)
+
+        val badDaily = runCatching {
+            StatsDailyBucket(date = "2026-12-31", processed = 2, approved = 1, denied = 1, expired = 1, auto = 0)
+        }.isFailure
+        assertTrue("Expected StatsDailyBucket invariant violation to throw", badDaily)
+
+        val mismatchedJson = JSONObject(sample7dJson()).apply {
+            getJSONObject("totals").put("processed", 99)
+        }.toString()
+        val parseFailed = runCatching { StatsResponse.fromJson(JSONObject(mismatchedJson)) }.isFailure
+        assertTrue("Expected JSON with mismatched processed total to throw", parseFailed)
+    }
+
+    @Test
     fun rangeWireValuesAndFallback() {
         assertEquals(StatsRange.TODAY, StatsRange.fromWire("today"))
         assertEquals(StatsRange.SEVEN_DAYS, StatsRange.fromWire("7d"))
@@ -138,6 +195,8 @@ class StatsModelsAndStateTest {
         assertEquals(StatsRange.ALL, StatsRange.fromWire("all"))
         assertEquals(StatsRange.DEFAULT, StatsRange.fromWire("invalid"))
         assertEquals(StatsRange.DEFAULT, StatsRange.fromWire(null))
+        assertTrue(runCatching { StatsRange.fromWireStrict("invalid") }.isFailure)
+        assertTrue(runCatching { StatsRange.fromWireStrict(null) }.isFailure)
     }
 
     @Test
@@ -168,7 +227,7 @@ class StatsModelsAndStateTest {
     }
 
     @Test
-    fun statsViewStateTransitionsAndRejectsStaleResponses() {
+    fun statsViewStateTransitionsPreservesUnpairedRangeAndRejectsStaleResponses() {
         val state = StatsViewState()
         assertEquals(StatsRange.SEVEN_DAYS, state.selectedRange)
         assertEquals(StatsUiState.Loading(StatsRange.SEVEN_DAYS), state.uiState)
@@ -206,8 +265,9 @@ class StatsModelsAndStateTest {
         assertTrue(demoLoaded.isDemoOffline)
         assertTrue(demoLoaded.isEmpty)
 
-        // Unpaired state.
-        state.onUnpaired()
-        assertEquals(StatsUiState.Unpaired, state.uiState)
+        // Unpaired state preserves selectedRange.
+        state.onUnpaired(StatsRange.THIRTY_DAYS)
+        assertEquals(StatsRange.THIRTY_DAYS, state.selectedRange)
+        assertEquals(StatsUiState.Unpaired(StatsRange.THIRTY_DAYS), state.uiState)
     }
 }
