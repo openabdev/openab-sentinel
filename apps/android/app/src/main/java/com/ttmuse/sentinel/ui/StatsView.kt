@@ -883,16 +883,16 @@ class StatsView(
          * `auto` (blue) is distinct from `approved` (green).
          */
         fun outcomeColor(outcome: StatsOutcome, isDark: Boolean): Int = when (outcome) {
-            StatsOutcome.APPROVED -> Color.parseColor(if (isDark) "#5FA37D" else "#4A8564")
-            StatsOutcome.DENIED -> Color.parseColor(if (isDark) "#C46B6B" else "#A85252")
+            StatsOutcome.APPROVED -> Color.parseColor(if (isDark) "#6E9B84" else "#5A826E")
+            StatsOutcome.DENIED -> Color.parseColor(if (isDark) "#B57A7A" else "#996464")
             StatsOutcome.EXPIRED -> Color.parseColor(if (isDark) "#8E949E" else "#6E7580")
-            StatsOutcome.AUTO -> Color.parseColor(if (isDark) "#6B93B5" else "#4F7594")
+            StatsOutcome.AUTO -> Color.parseColor(if (isDark) "#7994AB" else "#607B91")
         }
 
         fun tierColor(tier: RiskLevel, isDark: Boolean): Int = when (tier) {
-            RiskLevel.NONE -> Color.parseColor(if (isDark) "#5FA37D" else "#4A8564")
-            RiskLevel.ORANGE -> Color.parseColor(if (isDark) "#C99A5B" else "#A87B3F")
-            RiskLevel.RED -> Color.parseColor(if (isDark) "#C46B6B" else "#A85252")
+            RiskLevel.NONE -> Color.parseColor(if (isDark) "#6E9B84" else "#5A826E")
+            RiskLevel.ORANGE -> Color.parseColor(if (isDark) "#BD9B6F" else "#9E8059")
+            RiskLevel.RED -> Color.parseColor(if (isDark) "#B57A7A" else "#996464")
         }
     }
 }
