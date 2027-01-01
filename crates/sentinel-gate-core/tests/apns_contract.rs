@@ -542,7 +542,8 @@ async fn mock_apns_200_jwt_headers_and_wakeup_only_payload() {
                     "title-loc-key": "notif_wakeup_title_red",
                     "loc-key": "notif_wakeup_body"
                 },
-                "sound": "default"
+                "sound": "default",
+                "category": "sentinel_approval_wakeup_red"
             },
             "event_id": "evt_123",
             "final_tier": "red"
@@ -1122,6 +1123,7 @@ async fn apns_wakeup_carries_final_tier_and_generic_title_for_all_three_tiers_an
             "green",
             "🟢 Sentinel · Green",
             "notif_wakeup_title_green",
+            "sentinel_approval_wakeup_green",
         ),
         (
             "evt_tier_orange",
@@ -1130,6 +1132,7 @@ async fn apns_wakeup_carries_final_tier_and_generic_title_for_all_three_tiers_an
             "orange",
             "🟠 Sentinel · Orange",
             "notif_wakeup_title_orange",
+            "sentinel_approval_wakeup_orange",
         ),
         (
             "evt_tier_red",
@@ -1138,10 +1141,19 @@ async fn apns_wakeup_carries_final_tier_and_generic_title_for_all_three_tiers_an
             "red",
             "🔴 Sentinel · Red",
             "notif_wakeup_title_red",
+            "sentinel_approval_wakeup_red",
         ),
     ];
 
-    for (evt_id, risk, autopilot_deadline, expected_tier, expected_title, expected_loc_key) in cases
+    for (
+        evt_id,
+        risk,
+        autopilot_deadline,
+        expected_tier,
+        expected_title,
+        expected_loc_key,
+        expected_category,
+    ) in cases
     {
         let mut ev = sample_event(evt_id, now);
         ev.risk = risk;
@@ -1202,7 +1214,8 @@ async fn apns_wakeup_carries_final_tier_and_generic_title_for_all_three_tiers_an
                         "title-loc-key": expected_loc_key,
                         "loc-key": "notif_wakeup_body"
                     },
-                    "sound": "default"
+                    "sound": "default",
+                    "category": expected_category
                 },
                 "event_id": evt_id,
                 "final_tier": expected_tier
@@ -1223,7 +1236,8 @@ async fn apns_wakeup_carries_final_tier_and_generic_title_for_all_three_tiers_an
                     "title-loc-key": "notif_wakeup_title",
                     "loc-key": "notif_wakeup_body"
                 },
-                "sound": "default"
+                "sound": "default",
+                "category": "sentinel_approval_wakeup"
             },
             "event_id": "evt_neutral_tier"
         })

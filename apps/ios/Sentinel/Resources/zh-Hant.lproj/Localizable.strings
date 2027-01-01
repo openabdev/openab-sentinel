@@ -262,6 +262,9 @@
 "notif_wakeup_title_orange" = "🟠 Sentinel · 橘卡";
 "notif_wakeup_title_red" = "🔴 Sentinel · 紅卡";
 "notif_wakeup_body" = "新的核准請求";
+"notif_wakeup_placeholder_green" = "🟢 綠卡 — 新的核准請求";
+"notif_wakeup_placeholder_orange" = "🟠 橘卡 — 新的核准請求";
+"notif_wakeup_placeholder_red" = "🔴 紅卡 — 新的核准請求";
 
 "settings_section_tier_overrides" = "動作層級覆寫 (Action Tier Overrides)";
 "settings_tier_overrides_hint" = "調高或調低層級皆以已註冊裝置身分授權，每次變更會寫入稽核紀錄並推播通知所有已註冊裝置。";

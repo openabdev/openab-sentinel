@@ -293,6 +293,18 @@ pub const APNS_ALERT_BODY_LOC_KEY: &str = "notif_wakeup_body";
 /// Default APNs alert sound.
 pub const APNS_ALERT_SOUND: &str = "default";
 
+/// iOS `UNNotificationCategory` identifier for neutral wake-up notifications (`#281`).
+pub const APNS_CATEGORY: &str = "sentinel_approval_wakeup";
+
+/// iOS `UNNotificationCategory` identifier for Green tier wake-up notifications (`#281`).
+pub const APNS_CATEGORY_GREEN: &str = "sentinel_approval_wakeup_green";
+
+/// iOS `UNNotificationCategory` identifier for Orange tier wake-up notifications (`#281`).
+pub const APNS_CATEGORY_ORANGE: &str = "sentinel_approval_wakeup_orange";
+
+/// iOS `UNNotificationCategory` identifier for Red tier wake-up notifications (`#281`).
+pub const APNS_CATEGORY_RED: &str = "sentinel_approval_wakeup_red";
+
 /// Returns the static generic APNs alert title fallback for an optional risk tier (`#482`).
 /// Missing tier falls back cleanly to [`APNS_ALERT_TITLE`].
 pub fn apns_alert_title_for_tier(tier: Option<RiskLevel>) -> &'static str {
@@ -312,6 +324,18 @@ pub fn apns_alert_title_loc_key_for_tier(tier: Option<RiskLevel>) -> &'static st
         Some(RiskLevel::Orange) => APNS_ALERT_TITLE_LOC_KEY_ORANGE,
         Some(RiskLevel::Red) => APNS_ALERT_TITLE_LOC_KEY_RED,
         None => APNS_ALERT_TITLE_LOC_KEY,
+    }
+}
+
+/// Returns the iOS `UNNotificationCategory` identifier for an optional risk tier (`#281`).
+/// Matching this value in `aps.category` lets iOS apply `.hiddenPreviewsShowTitle` and the
+/// tier-labeled `hiddenPreviewsBodyPlaceholder` on the lock screen when previews are hidden.
+pub fn apns_category_for_tier(tier: Option<RiskLevel>) -> &'static str {
+    match tier {
+        Some(RiskLevel::None) => APNS_CATEGORY_GREEN,
+        Some(RiskLevel::Orange) => APNS_CATEGORY_ORANGE,
+        Some(RiskLevel::Red) => APNS_CATEGORY_RED,
+        None => APNS_CATEGORY,
     }
 }
 
@@ -341,6 +365,8 @@ pub struct ApsAlertBody {
 pub struct ApsWakeupBody {
     pub alert: ApsAlertBody,
     pub sound: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
 }
 
 impl ApnsWakeupPayload {
@@ -358,6 +384,7 @@ impl ApnsWakeupPayload {
                     loc_key: APNS_ALERT_BODY_LOC_KEY.to_string(),
                 },
                 sound: APNS_ALERT_SOUND.to_string(),
+                category: apns_category_for_tier(tier).to_string(),
             },
             event_id: event_id.into(),
             final_tier: tier.map(|t| t.final_tier().to_string()),

@@ -16,14 +16,15 @@ pub mod types;
 pub mod webauthn;
 
 pub use apns::{
-    apns_alert_title_for_tier, apns_alert_title_loc_key_for_tier, truncate_collapse_id,
-    validate_apns_environment, validate_apns_token, ApnsClient, ApnsConfig, ApnsDispatcher,
-    ApnsEnvironment, ApnsJwtSigner, ApnsSendOutcome, ApnsTierDowngradePayload, ApnsWakeupPayload,
-    ApsAlertBody, ApsAlertContent, ApsTierAlertBody, ApsWakeupBody, APNS_ALERT_BODY,
-    APNS_ALERT_BODY_LOC_KEY, APNS_ALERT_SOUND, APNS_ALERT_TITLE, APNS_ALERT_TITLE_GREEN,
-    APNS_ALERT_TITLE_LOC_KEY, APNS_ALERT_TITLE_LOC_KEY_GREEN, APNS_ALERT_TITLE_LOC_KEY_ORANGE,
-    APNS_ALERT_TITLE_LOC_KEY_RED, APNS_ALERT_TITLE_ORANGE, APNS_ALERT_TITLE_RED,
-    APNS_COLLAPSE_ID_MAX_BYTES, APNS_JWT_REFRESH_SECS, APNS_PRODUCTION_ENDPOINT,
+    apns_alert_title_for_tier, apns_alert_title_loc_key_for_tier, apns_category_for_tier,
+    truncate_collapse_id, validate_apns_environment, validate_apns_token, ApnsClient, ApnsConfig,
+    ApnsDispatcher, ApnsEnvironment, ApnsJwtSigner, ApnsSendOutcome, ApnsTierDowngradePayload,
+    ApnsWakeupPayload, ApsAlertBody, ApsAlertContent, ApsTierAlertBody, ApsWakeupBody,
+    APNS_ALERT_BODY, APNS_ALERT_BODY_LOC_KEY, APNS_ALERT_SOUND, APNS_ALERT_TITLE,
+    APNS_ALERT_TITLE_GREEN, APNS_ALERT_TITLE_LOC_KEY, APNS_ALERT_TITLE_LOC_KEY_GREEN,
+    APNS_ALERT_TITLE_LOC_KEY_ORANGE, APNS_ALERT_TITLE_LOC_KEY_RED, APNS_ALERT_TITLE_ORANGE,
+    APNS_ALERT_TITLE_RED, APNS_CATEGORY, APNS_CATEGORY_GREEN, APNS_CATEGORY_ORANGE,
+    APNS_CATEGORY_RED, APNS_COLLAPSE_ID_MAX_BYTES, APNS_JWT_REFRESH_SECS, APNS_PRODUCTION_ENDPOINT,
     APNS_SANDBOX_ENDPOINT, APNS_TOKEN_MAX_LEN, APNS_TOKEN_MIN_LEN, DEFAULT_BASE_BACKOFF,
     DEFAULT_MAX_RETRIES, DEFAULT_REQUEST_TIMEOUT, MAX_APNS_RETRIES,
 };
