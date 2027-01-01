@@ -43,10 +43,10 @@ enum StatsOutcome: String, CaseIterable, Identifiable, Sendable {
 
     func color(isDark: Bool) -> Color {
         switch self {
-        case .approved: return Color(hex: isDark ? 0x22C55E : 0x16A34A)
-        case .denied: return Color(hex: isDark ? 0xEF4444 : 0xDC2626)
-        case .expired: return Color(hex: isDark ? 0x94A3B8 : 0x64748B)
-        case .auto: return Color(hex: isDark ? 0x38BDF8 : 0x0284C7)
+        case .approved: return Color(hex: isDark ? 0x5FA37D : 0x4A8564)
+        case .denied: return Color(hex: isDark ? 0xC46B6B : 0xA85252)
+        case .expired: return Color(hex: isDark ? 0x8E949E : 0x6E7580)
+        case .auto: return Color(hex: isDark ? 0x6B93B5 : 0x4F7594)
         }
     }
 }
@@ -69,9 +69,9 @@ enum StatsTier: String, CaseIterable, Identifiable, Sendable {
 
     func color(isDark: Bool) -> Color {
         switch self {
-        case .green: return Color(hex: isDark ? 0x22C55E : 0x16A34A)
-        case .orange: return Color(hex: isDark ? 0xF59E0B : 0xD97706)
-        case .red: return Color(hex: isDark ? 0xEF4444 : 0xDC2626)
+        case .green: return Color(hex: isDark ? 0x5FA37D : 0x4A8564)
+        case .orange: return Color(hex: isDark ? 0xC99A5B : 0xA87B3F)
+        case .red: return Color(hex: isDark ? 0xC46B6B : 0xA85252)
         }
     }
 }
