@@ -497,7 +497,7 @@ final class NewCardHapticsTests: XCTestCase {
         )
         XCTAssertEqual(
             scheduler.scheduled[0].content.categoryIdentifier,
-            WakeupNotificationBuilder.categoryIdentifier
+            WakeupNotificationBuilder.categoryIdentifierRed
         )
         XCTAssertEqual(spy.playedRisks, [])
 
@@ -523,13 +523,39 @@ final class NewCardHapticsTests: XCTestCase {
         ]
 
         let merged = WakeupNotificationBuilder.mergingCategory(into: initial, language: .zhHant)
-        XCTAssertEqual(merged.count, 2)
+        XCTAssertEqual(merged.count, 5)
         XCTAssertTrue(merged.contains { $0.identifier == "unrelated_category" })
         let wakeup = merged.first { $0.identifier == WakeupNotificationBuilder.categoryIdentifier }
         XCTAssertEqual(
             wakeup?.hiddenPreviewsBodyPlaceholder,
             L10n.t("notif_wakeup_body", .zhHant)
         )
+        XCTAssertEqual(wakeup?.options, [.hiddenPreviewsShowTitle])
+
+        for (risk, expectedId, expectedPlaceholderKey) in [
+            (GateEvent.RiskLevel.none, "sentinel_approval_wakeup_green", "notif_wakeup_placeholder_green"),
+            (GateEvent.RiskLevel.orange, "sentinel_approval_wakeup_orange", "notif_wakeup_placeholder_orange"),
+            (GateEvent.RiskLevel.red, "sentinel_approval_wakeup_red", "notif_wakeup_placeholder_red"),
+        ] {
+            let category = merged.first { $0.identifier == expectedId }
+            XCTAssertNotNil(category, "missing category \(expectedId)")
+            XCTAssertEqual(category?.options, [.hiddenPreviewsShowTitle])
+            XCTAssertEqual(
+                category?.hiddenPreviewsBodyPlaceholder,
+                L10n.t(expectedPlaceholderKey, .zhHant)
+            )
+            let enPlaceholder = WakeupNotificationBuilder.hiddenPreviewsBodyPlaceholder(language: .en, risk: risk)
+            XCTAssertFalse(enPlaceholder.isEmpty)
+            XCTAssertFalse(enPlaceholder.contains("http"))
+            XCTAssertFalse(enPlaceholder.contains("DELETE"))
+
+            let content = WakeupNotificationBuilder.makeContent(
+                language: .en,
+                eventId: "evt-\(expectedId)",
+                risk: risk
+            )
+            XCTAssertEqual(content.categoryIdentifier, expectedId)
+        }
     }
 
     func testAPNsServiceRegistersCategoriesWithConfiguredAppLanguage() async {

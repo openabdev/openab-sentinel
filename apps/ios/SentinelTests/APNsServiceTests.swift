@@ -1133,7 +1133,8 @@ final class APNsServiceTests: XCTestCase {
                         "title-loc-key": c.titleLocKey,
                         "loc-key": "notif_wakeup_body"
                     ],
-                    "sound": "default"
+                    "sound": "default",
+                    "category": WakeupNotificationBuilder.categoryIdentifier(for: c.risk)
                 ],
                 "event_id": c.eventId,
                 "final_tier": c.tier

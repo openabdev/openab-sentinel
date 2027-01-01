@@ -204,8 +204,38 @@ struct GenericWakeupNotificationContent: Equatable {
 /// Per-event identifiers mirror Android #237 so rapid holds do not silently collapse into one slot.
 enum WakeupNotificationBuilder {
     static let categoryIdentifier = "sentinel_approval_wakeup"
+    static let categoryIdentifierGreen = "sentinel_approval_wakeup_green"
+    static let categoryIdentifierOrange = "sentinel_approval_wakeup_orange"
+    static let categoryIdentifierRed = "sentinel_approval_wakeup_red"
+    static let allCategoryIdentifiers: Set<String> = [
+        categoryIdentifier,
+        categoryIdentifierGreen,
+        categoryIdentifierOrange,
+        categoryIdentifierRed,
+    ]
     static let genericIdentifier = "sentinel_event_generic"
     static let eventIdentifierPrefix = "sentinel_event_"
+
+    static func categoryIdentifier(for risk: GateEvent.RiskLevel?) -> String {
+        guard let risk else { return categoryIdentifier }
+        switch risk {
+        case .none: return categoryIdentifierGreen
+        case .orange: return categoryIdentifierOrange
+        case .red: return categoryIdentifierRed
+        }
+    }
+
+    static func hiddenPreviewsBodyPlaceholder(
+        language: AppLanguage,
+        risk: GateEvent.RiskLevel? = nil
+    ) -> String {
+        guard let risk else { return L10n.t("notif_wakeup_body", language) }
+        switch risk {
+        case .none: return L10n.t("notif_wakeup_placeholder_green", language)
+        case .orange: return L10n.t("notif_wakeup_placeholder_orange", language)
+        case .red: return L10n.t("notif_wakeup_placeholder_red", language)
+        }
+    }
 
     static func notificationIdentifier(for eventId: String?) -> String {
         guard let trimmed = eventId?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -256,7 +286,7 @@ enum WakeupNotificationBuilder {
         content.title = generic.title
         content.body = generic.body
         content.sound = .default
-        content.categoryIdentifier = categoryIdentifier
+        content.categoryIdentifier = categoryIdentifier(for: risk)
         content.interruptionLevel = .active
         var info: [AnyHashable: Any] = [:]
         if let trimmed = eventId?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -272,10 +302,13 @@ enum WakeupNotificationBuilder {
         return content
     }
 
-    static func makeCategory(language: AppLanguage) -> UNNotificationCategory {
-        let placeholder = genericContent(language: language).body
+    static func makeCategory(
+        language: AppLanguage,
+        risk: GateEvent.RiskLevel? = nil
+    ) -> UNNotificationCategory {
+        let placeholder = hiddenPreviewsBodyPlaceholder(language: language, risk: risk)
         return UNNotificationCategory(
-            identifier: categoryIdentifier,
+            identifier: categoryIdentifier(for: risk),
             actions: [],
             intentIdentifiers: [],
             hiddenPreviewsBodyPlaceholder: placeholder,
@@ -283,14 +316,25 @@ enum WakeupNotificationBuilder {
         )
     }
 
-    /// Merges the generic wake-up category into `existing` without clobbering unrelated categories.
-    /// Replaces any prior registration for `categoryIdentifier` so locale changes take effect.
+    /// Builds all wake-up categories (neutral fallback + green/orange/red tiers) so iOS lock-screen
+    /// public previews display the risk tier when `Show Previews` is "When Unlocked" or "Never" (`#281`).
+    static func makeCategories(language: AppLanguage) -> Set<UNNotificationCategory> {
+        [
+            makeCategory(language: language, risk: nil),
+            makeCategory(language: language, risk: .some(.none)),
+            makeCategory(language: language, risk: .some(.orange)),
+            makeCategory(language: language, risk: .some(.red)),
+        ]
+    }
+
+    /// Merges all wake-up categories into `existing` without clobbering unrelated categories.
+    /// Replaces any prior registration for `allCategoryIdentifiers` so locale changes take effect.
     static func mergingCategory(
         into existing: Set<UNNotificationCategory>,
         language: AppLanguage
     ) -> Set<UNNotificationCategory> {
-        var merged = existing.filter { $0.identifier != categoryIdentifier }
-        merged.insert(makeCategory(language: language))
+        var merged = existing.filter { !allCategoryIdentifiers.contains($0.identifier) }
+        merged.formUnion(makeCategories(language: language))
         return merged
     }
 }

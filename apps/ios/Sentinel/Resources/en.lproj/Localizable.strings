@@ -262,6 +262,9 @@
 "notif_wakeup_title_orange" = "🟠 Sentinel · Orange";
 "notif_wakeup_title_red" = "🔴 Sentinel · Red";
 "notif_wakeup_body" = "New approval request";
+"notif_wakeup_placeholder_green" = "🟢 Green — New approval request";
+"notif_wakeup_placeholder_orange" = "🟠 Orange — New approval request";
+"notif_wakeup_placeholder_red" = "🔴 Red — New approval request";
 
 "settings_section_tier_overrides" = "Action Tier Overrides";
 "settings_tier_overrides_hint" = "Tier changes are authorized by your enrolled device identity, recorded in the audit log, and broadcast to all registered devices.";
