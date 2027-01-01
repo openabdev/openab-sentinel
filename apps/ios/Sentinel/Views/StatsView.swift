@@ -386,48 +386,18 @@ struct StatsView: View {
 
     private var tierBreakdownCard: some View {
         let rows = viewModel.tierBreakdownRows
-        let chartPoints = rows.flatMap { row in
-            StatsOutcome.allCases.map { outcome in
-                TierChartPoint(
-                    tier: row.tier,
-                    outcome: outcome,
-                    count: row.counts.count(for: outcome)
-                )
-            }
-        }
+        let tierMax = max(rows.map(\.counts.processed).max() ?? 0, 1)
 
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 14) {
             Text(L10n.t("stats_section_by_tier", language))
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(palette.titleText)
 
-            Chart(chartPoints) { point in
-                BarMark(
-                    x: .value(L10n.t("stats_chart_count", language), point.count),
-                    y: .value(L10n.t("stats_chart_tier", language), point.tier.localizedLabel(language))
-                )
-                .foregroundStyle(point.outcome.color(isDark: isDark))
-            }
-            .chartYAxis {
-                AxisMarks { _ in
-                    AxisValueLabel()
-                        .foregroundStyle(palette.textPrimary)
+            VStack(alignment: .leading, spacing: 14) {
+                ForEach(rows) { row in
+                    tierBarRow(row: row, maxCount: tierMax)
                 }
             }
-            .chartXAxis {
-                let tierMax = rows.map(\.counts.processed).max() ?? 0
-                AxisMarks(values: integerAxisTicks(maxCount: tierMax)) { value in
-                    AxisGridLine()
-                        .foregroundStyle(palette.divider)
-                    if let intVal = value.as(Int.self) {
-                        AxisValueLabel {
-                            Text("\(intVal)")
-                                .foregroundStyle(palette.textSecondary)
-                        }
-                    }
-                }
-            }
-            .frame(height: 120)
 
             VStack(spacing: 6) {
                 HStack {
@@ -475,6 +445,44 @@ struct StatsView: View {
         }
         .padding(16)
         .background(cardBackground)
+    }
+
+    private func tierBarRow(row: StatsTierRow, maxCount: Int) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(row.tier.color(isDark: isDark))
+                    .frame(width: 8, height: 8)
+                Text(row.tier.localizedLabel(language))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.textPrimary)
+                Spacer()
+                Text("\(row.counts.processed)")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(palette.textSecondary)
+            }
+
+            GeometryReader { proxy in
+                let totalWidth = proxy.size.width
+                let denominator = max(CGFloat(maxCount), 1)
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(palette.divider.opacity(0.6))
+                    HStack(spacing: 0) {
+                        ForEach(StatsOutcome.allCases) { outcome in
+                            let count = row.counts.count(for: outcome)
+                            if count > 0 {
+                                Rectangle()
+                                    .fill(outcome.color(isDark: isDark))
+                                    .frame(width: totalWidth * CGFloat(count) / denominator)
+                            }
+                        }
+                    }
+                    .clipShape(Capsule())
+                }
+            }
+            .frame(height: 10)
+        }
     }
 
     private func dailyTrendCard(_ daily: [StatsDailyBucket]) -> some View {
@@ -615,14 +623,6 @@ struct StatsView: View {
         guard parts.count == 3 else { return isoDate }
         return "\(parts[1])/\(parts[2])"
     }
-}
-
-private struct TierChartPoint: Identifiable {
-    let tier: StatsTier
-    let outcome: StatsOutcome
-    let count: Int
-
-    var id: String { "\(tier.rawValue)-\(outcome.rawValue)" }
 }
 
 private struct DailyChartPoint: Identifiable {
