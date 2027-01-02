@@ -1,0 +1,531 @@
+{
+  "schema_version": "1.0.0",
+  "title": "Sentinel Self-Hosting Checklist",
+  "guide_path": "docs/self-host-guide.md",
+  "placeholders_note": "Replace all <...> placeholders locally during execution. Never commit real tailnet hostnames, IPs, local paths, Team IDs, Key IDs, tokens, or private keys.",
+  "decisions": {
+    "platform": "<android|ios|both>",
+    "gate_host": "<linux-vm|macos-host>",
+    "exposure_mode": "<tailnet-private-https|public-https-proxy>",
+    "trust_boundary": "<require-users|require-tags>",
+    "version_pin": "<release-tag-or-commit-sha>"
+  },
+  "secret_handling_rules": [
+    "Never commit google-services.json, apps/ios/Local.xcconfig, AuthKey_<YOUR_KEY_ID>.p8, Firebase service account JSON, or device store files to Git.",
+    "Set chmod 600 on private key and service account files on the Gate host.",
+    "Never paste private keys, tokens, real tailnet hostnames, or IPs into chat, PRs, issues, or docs.",
+    "Use scp or a password manager to transfer credentials to the Gate host."
+  ],
+  "human_required_summary": [
+    {
+      "step_id": "arch.choose_route",
+      "action": "決定先走 Android、iOS，或雙平台並填寫前置決策表",
+      "location": "對話視窗",
+      "estimated_minutes": 1,
+      "cost_note": "免費",
+      "irreversible": false
+    },
+    {
+      "step_id": "pre.tailnet_account",
+      "action": "確認 Tailscale 帳號與 tailnet HTTPS 可用",
+      "location": "瀏覽器 / Tailscale Admin",
+      "estimated_minutes": 5,
+      "cost_note": "免費方案可用",
+      "irreversible": false
+    },
+    {
+      "step_id": "android.firebase_project",
+      "action": "建立 Firebase 專案、啟用 FCM 並下載 google-services.json",
+      "location": "瀏覽器（Firebase Console）",
+      "estimated_minutes": 10,
+      "cost_note": "免費（Spark 方案）",
+      "irreversible": false
+    },
+    {
+      "step_id": "android.service_account",
+      "action": "建立 Firebase Service Account JSON 並安全交付 Gate 主機",
+      "location": "瀏覽器（Firebase Console）",
+      "estimated_minutes": 5,
+      "cost_note": "免費",
+      "irreversible": false
+    },
+    {
+      "step_id": "android.install_apk",
+      "action": "在 Android 手機允許通知權限與背景執行",
+      "location": "Android 手機",
+      "estimated_minutes": 5,
+      "cost_note": "免費",
+      "irreversible": false
+    },
+    {
+      "step_id": "ios.apple_dev_enroll",
+      "action": "註冊或確認 Apple Developer Program 付費會員",
+      "location": "瀏覽器（Apple Developer）",
+      "estimated_minutes": 15,
+      "cost_note": "USD $99 / 年",
+      "irreversible": true
+    },
+    {
+      "step_id": "ios.app_id_create",
+      "action": "建立 Explicit App ID 並勾選 Push Notifications + Associated Domains",
+      "location": "瀏覽器（Apple Developer Portal）",
+      "estimated_minutes": 5,
+      "cost_note": "含於年費",
+      "irreversible": false
+    },
+    {
+      "step_id": "ios.apns_p8_create",
+      "action": "建立 APNs .p8 金鑰並立即備份保存（僅能下載一次）",
+      "location": "瀏覽器（Apple Developer Portal）",
+      "estimated_minutes": 5,
+      "cost_note": "含於年費",
+      "irreversible": true
+    },
+    {
+      "step_id": "ios.install_app",
+      "action": "在 iPhone 開啟開發者模式、信任安裝並允許通知與 Face ID",
+      "location": "Mac + iPhone",
+      "estimated_minutes": 10,
+      "cost_note": "免費",
+      "irreversible": false
+    },
+    {
+      "step_id": "pair.biometric_bind",
+      "action": "於手機 Sentinel App 輸入 Gate URL 並完成生物辨識綁定",
+      "location": "手機 Sentinel App",
+      "estimated_minutes": 3,
+      "cost_note": "免費",
+      "irreversible": false
+    },
+    {
+      "step_id": "smoke.lockscreen_e2e",
+      "action": "鎖屏實測：點擊推播通知卡片並以 Face ID / 指紋核准或拒絕",
+      "location": "手機 Sentinel App（鎖屏狀態）",
+      "estimated_minutes": 5,
+      "cost_note": "免費",
+      "irreversible": false
+    }
+  ],
+  "apns_alignment": [
+    {
+      "id": "apns_align.p8_identity",
+      "item": ".p8 金鑰身分（Team ID + Key ID）",
+      "source": "Apple Developer Portal -> Keys",
+      "expected_value": "Team ID = <YOUR_TEAM_ID>, Key ID = <YOUR_KEY_ID>"
+    },
+    {
+      "id": "apns_align.bundle_id",
+      "item": "App Bundle ID",
+      "source": "apps/ios/Local.xcconfig / Xcode Signing & Capabilities",
+      "expected_value": "<YOUR_BUNDLE_ID>"
+    },
+    {
+      "id": "apns_align.gate_env",
+      "item": "Gate APNs 與 AASA 環境變數",
+      "source": "Gate host environment config",
+      "expected_value": "SENTINEL_APNS_TEAM_ID=<YOUR_TEAM_ID>, SENTINEL_APNS_KEY_ID=<YOUR_KEY_ID>, SENTINEL_APNS_BUNDLE_ID=<YOUR_BUNDLE_ID>, SENTINEL_APNS_KEY_PATH=<path-to-AuthKey.p8>, SENTINEL_APPLE_APP_ID=<YOUR_TEAM_ID>.<YOUR_BUNDLE_ID>"
+    },
+    {
+      "id": "apns_align.environment",
+      "item": "APNs 環境配對（development vs production）",
+      "source": "Xcode Entitlements (aps-environment) vs Gate (SENTINEL_APNS_ENV)",
+      "expected_value": "Debug: development <-> sandbox; Release/TestFlight: production <-> production"
+    }
+  ],
+  "steps": [
+    {
+      "id": "arch.choose_route",
+      "phase": "0-architecture",
+      "platform": "shared",
+      "owner": "human",
+      "executor_label": "本人（對話視窗）",
+      "location": "對話視窗",
+      "required": true,
+      "estimated_minutes": 1,
+      "cost_note": "免費",
+      "irreversible": false,
+      "confirmation_gate": null,
+      "checkpoint_marker": "[CHECKPOINT: arch.overview]",
+      "gotchas": [
+        "若沒有 Mac 與付費 Apple Developer 帳號，建議先走 Android 路線。",
+        "所有前置決策（platform、gate_host、exposure_mode、trust_boundary、version_pin）必須在執行前決定。"
+      ],
+      "verify_cmd_hint": "Verify decisions object is populated in self-host-checklist.json."
+    },
+    {
+      "id": "pre.check_tools",
+      "phase": "1-preflight",
+      "platform": "shared",
+      "owner": "agent",
+      "executor_label": "Muse（gate 主機 / 建置主機）",
+      "location": "gate 主機與建置主機",
+      "required": true,
+      "estimated_minutes": 3,
+      "cost_note": "免費",
+      "irreversible": false,
+      "confirmation_gate": null,
+      "checkpoint_marker": "[CHECKPOINT: pre.check_tools]",
+      "gotchas": [
+        "確認前置 PR 範本檔 apps/ios/Local.xcconfig.example 與 apps/android/gradle.properties.example 存在。"
+      ],
+      "verify_cmd_hint": "git --version && tailscale status && python3 --version && curl --version"
+    },
+    {
+      "id": "pre.tailnet_account",
+      "phase": "1-preflight",
+      "platform": "shared",
+      "owner": "human",
+      "executor_label": "本人（瀏覽器 / Tailscale Admin）",
+      "location": "瀏覽器 / 手機 / 建置主機",
+      "required": true,
+      "estimated_minutes": 5,
+      "cost_note": "免費方案可用",
+      "irreversible": false,
+      "confirmation_gate": null,
+      "checkpoint_marker": "[CHECKPOINT: pre.tailnet_account]",
+      "gotchas": [
+        "Tailnet HTTPS 若未啟用，手機 App 將無法與 Gate 建立 TLS 連線。"
+      ],
+      "verify_cmd_hint": "tailscale status"
+    },
+    {
+      "id": "gate.configure_allowlist",
+      "phase": "2-gate",
+      "platform": "shared",
+      "owner": "agent",
+      "executor_label": "Muse（gate 主機）",
+      "location": "gate 主機",
+      "required": true,
+      "estimated_minutes": 5,
+      "cost_note": "免費",
+      "irreversible": false,
+      "confirmation_gate": null,
+      "checkpoint_marker": "[CHECKPOINT: gate.configure_allowlist]",
+      "gotchas": [
+        "SENTINEL_APNS_REQUIRE_USERS 與 SENTINEL_APNS_REQUIRE_TAGS 至少必須設定其一，否則 Gate 會 fail-closed 拒絕啟動。",
+        "靜態環境變數變更後必須重啟 Gate 才會生效。",
+        "APNs listener 不會自動繼承 [direct_bind].require_tag_nodes，必須顯式設定環境變數。"
+      ],
+      "verify_cmd_hint": "Check Gate startup logs do not fail with missing allowlist error."
+    },
+    {
+      "id": "gate.configure_https",
+      "phase": "2-gate",
+      "platform": "shared",
+      "owner": "agent",
+      "executor_label": "Muse（gate 主機）",
+      "location": "gate 主機",
+      "required": true,
+      "estimated_minutes": 3,
+      "cost_note": "免費",
+      "irreversible": false,
+      "confirmation_gate": null,
+      "checkpoint_marker": "[CHECKPOINT: gate.configure_https]",
+      "gotchas": [
+        "確認手機也連線至同一個 tailnet 才能解析 <your-gate-host>.<your-tailnet>.ts.net。"
+      ],
+      "verify_cmd_hint": "curl -fsS \"https://<your-gate-host>.<your-tailnet>.ts.net/.well-known/apple-app-site-association\""
+    },
+    {
+      "id": "android.firebase_project",
+      "phase": "3-android",
+      "platform": "android",
+      "owner": "human",
+      "executor_label": "本人（瀏覽器 / Firebase Console）",
+      "location": "瀏覽器（Firebase Console）",
+      "required": false,
+      "estimated_minutes": 10,
+      "cost_note": "免費（Spark 方案）",
+      "irreversible": false,
+      "confirmation_gate": null,
+      "checkpoint_marker": "[CHECKPOINT: android.firebase_project]",
+      "gotchas": [
+        "Firebase Android App 的套件名稱必須與 -Psentinel.applicationId 完全一致。",
+        "google-services.json 不得提交至 Git。"
+      ],
+      "verify_cmd_hint": "test -f apps/android/app/google-services.json"
+    },
+    {
+      "id": "android.service_account",
+      "phase": "3-android",
+      "platform": "android",
+      "owner": "human",
+      "executor_label": "本人（瀏覽器 / Firebase Console）→ Muse（gate 主機）",
+      "location": "瀏覽器 → gate 主機",
+      "required": false,
+      "estimated_minutes": 5,
+      "cost_note": "免費",
+      "irreversible": false,
+      "confirmation_gate": null,
+      "checkpoint_marker": "[CHECKPOINT: android.service_account]",
+      "gotchas": [
+        "若 SENTINEL_FCM_SERVICE_ACCOUNT_PATH 留空，Gate 會靜默停用 FCM dispatcher。",
+        "JSON 檔案權限需設為 600，切勿放入 Git repo。"
+      ],
+      "verify_cmd_hint": "test -r \"$SENTINEL_FCM_SERVICE_ACCOUNT_PATH\""
+    },
+    {
+      "id": "android.build_app",
+      "phase": "3-android",
+      "platform": "android",
+      "owner": "agent",
+      "executor_label": "Muse（建置主機）",
+      "location": "建置主機",
+      "required": false,
+      "estimated_minutes": 8,
+      "cost_note": "免費",
+      "irreversible": false,
+      "confirmation_gate": null,
+      "checkpoint_marker": "[CHECKPOINT: android.build_app]",
+      "gotchas": [
+        "參考 apps/android/gradle.properties.example 設定 sentinel.applicationId。",
+        "需使用 JDK 17 建置。"
+      ],
+      "verify_cmd_hint": "cd apps/android && ./gradlew assembleDebug -Psentinel.applicationId=<YOUR_ANDROID_APPLICATION_ID>"
+    },
+    {
+      "id": "android.install_apk",
+      "phase": "3-android",
+      "platform": "android",
+      "owner": "human",
+      "executor_label": "本人（Android 手機）",
+      "location": "Android 手機",
+      "required": false,
+      "estimated_minutes": 5,
+      "cost_note": "免費",
+      "irreversible": false,
+      "confirmation_gate": null,
+      "checkpoint_marker": "[CHECKPOINT: android.install_apk]",
+      "gotchas": [
+        "Android 13+ 必須手動允許 POST_NOTIFICATIONS 通知權限。",
+        "建議將 Sentinel 加入電池最佳化例外避免鎖屏延遲。"
+      ],
+      "verify_cmd_hint": "adb shell pm list packages | grep <YOUR_ANDROID_APPLICATION_ID>"
+    },
+    {
+      "id": "ios.apple_dev_enroll",
+      "phase": "4-ios",
+      "platform": "ios",
+      "owner": "human",
+      "executor_label": "本人（瀏覽器 / Apple Developer）",
+      "location": "瀏覽器（Apple Developer）",
+      "required": false,
+      "estimated_minutes": 15,
+      "cost_note": "USD $99 / 年",
+      "irreversible": true,
+      "confirmation_gate": "Confirm paid Apple Developer Program membership is active and note <YOUR_TEAM_ID>.",
+      "checkpoint_marker": "[CHECKPOINT: ios.apple_dev_enroll]",
+      "gotchas": [
+        "免費 Personal Team 不支援 APNs Push Notifications 與 Associated Domains。"
+      ],
+      "verify_cmd_hint": "Manual check in Apple Developer account membership page."
+    },
+    {
+      "id": "ios.app_id_create",
+      "phase": "4-ios",
+      "platform": "ios",
+      "owner": "human",
+      "executor_label": "本人（瀏覽器 / Apple Developer Portal）",
+      "location": "瀏覽器（Apple Developer Portal）",
+      "required": false,
+      "estimated_minutes": 5,
+      "cost_note": "含於年費",
+      "irreversible": false,
+      "confirmation_gate": null,
+      "checkpoint_marker": "[CHECKPOINT: ios.app_id_create]",
+      "gotchas": [
+        "必須同時勾選 Push Notifications 與 Associated Domains 兩項 capability。"
+      ],
+      "verify_cmd_hint": "Verify <YOUR_BUNDLE_ID> shows Push Notifications and Associated Domains enabled."
+    },
+    {
+      "id": "ios.apns_p8_create",
+      "phase": "4-ios",
+      "platform": "ios",
+      "owner": "human",
+      "executor_label": "本人（瀏覽器 / Apple Developer Portal）",
+      "location": "瀏覽器（Apple Developer Portal）",
+      "required": false,
+      "estimated_minutes": 5,
+      "cost_note": "含於年費",
+      "irreversible": true,
+      "confirmation_gate": "APNs .p8 key can ONLY be downloaded once. Confirm backup to password manager/offline storage and secure transfer to Gate host before continuing.",
+      "checkpoint_marker": "[CHECKPOINT: ios.apns_p8_create]",
+      "gotchas": [
+        "AuthKey_<YOUR_KEY_ID>.p8 僅能下載一次，遺失只能撤銷重建。",
+        "使用 scp 傳輸並設 chmod 600，切勿透過聊天視窗貼上私鑰內容。"
+      ],
+      "verify_cmd_hint": "head -n 1 \"$SENTINEL_APNS_KEY_PATH\" (expect BEGIN PRIVATE KEY)"
+    },
+    {
+      "id": "ios.configure_xcconfig",
+      "phase": "4-ios",
+      "platform": "ios",
+      "owner": "agent",
+      "executor_label": "Muse（macOS 建置主機）",
+      "location": "macOS 建置主機",
+      "required": false,
+      "estimated_minutes": 5,
+      "cost_note": "免費",
+      "irreversible": false,
+      "confirmation_gate": null,
+      "checkpoint_marker": "[CHECKPOINT: ios.configure_xcconfig]",
+      "gotchas": [
+        "複製 apps/ios/Local.xcconfig.example 為 apps/ios/Local.xcconfig 並填入 <YOUR_TEAM_ID> 與 <YOUR_BUNDLE_ID>。",
+        "Debug entitlements 為 development + ?mode=developer；Release 為 production。"
+      ],
+      "verify_cmd_hint": "cd apps/ios && xcodegen generate"
+    },
+    {
+      "id": "ios.configure_gate_apns",
+      "phase": "4-ios",
+      "platform": "ios",
+      "owner": "agent",
+      "executor_label": "Muse（gate 主機）",
+      "location": "gate 主機",
+      "required": false,
+      "estimated_minutes": 5,
+      "cost_note": "免費",
+      "irreversible": false,
+      "confirmation_gate": null,
+      "checkpoint_marker": "[CHECKPOINT: ios.configure_gate_apns]",
+      "gotchas": [
+        "必須通過 apns_alignment 四方對齊檢查，否則會出現 BadDeviceToken 或 DeviceTokenNotForTopic。",
+        "Debug 裝機必須設 SENTINEL_APNS_ENV=sandbox（Gate 預設為 production）。"
+      ],
+      "verify_cmd_hint": "curl -fsS \"https://<your-gate-host>.<your-tailnet>.ts.net/.well-known/apple-app-site-association\""
+    },
+    {
+      "id": "ios.install_app",
+      "phase": "4-ios",
+      "platform": "ios",
+      "owner": "human",
+      "executor_label": "本人（Mac + iPhone）",
+      "location": "macOS 建置主機 + iPhone",
+      "required": false,
+      "estimated_minutes": 10,
+      "cost_note": "免費",
+      "irreversible": false,
+      "confirmation_gate": null,
+      "checkpoint_marker": "[CHECKPOINT: ios.install_app]",
+      "gotchas": [
+        "iPhone 需開啟開發者模式；使用 ?mode=developer 時需開啟 Associated Domains Development。"
+      ],
+      "verify_cmd_hint": "Launch Sentinel on iPhone and verify Notifications + Face ID permissions are allowed."
+    },
+    {
+      "id": "pair.biometric_bind",
+      "phase": "5-pairing",
+      "platform": "shared",
+      "owner": "human",
+      "executor_label": "本人（手機 Sentinel App）+ Muse（gate 主機驗證）",
+      "location": "手機 Sentinel App + gate 主機",
+      "required": true,
+      "estimated_minutes": 3,
+      "cost_note": "免費",
+      "irreversible": false,
+      "confirmation_gate": null,
+      "checkpoint_marker": "[CHECKPOINT: pair.biometric_bind]",
+      "gotchas": [
+        "確認手機已連上同一 tailnet 再輸入 https://<your-gate-host>.<your-tailnet>.ts.net。"
+      ],
+      "verify_cmd_hint": "Verify device store (SENTINEL_DEVICE_STORE_PATH) records public key and push token."
+    },
+    {
+      "id": "smoke.lockscreen_e2e",
+      "phase": "6-smoke-test",
+      "platform": "shared",
+      "owner": "human",
+      "executor_label": "Muse（gate 主機觸發）+ 本人（手機鎖屏操作）",
+      "location": "gate 主機 + 手機（鎖屏狀態）",
+      "required": true,
+      "estimated_minutes": 5,
+      "cost_note": "免費",
+      "irreversible": false,
+      "confirmation_gate": null,
+      "checkpoint_marker": "[CHECKPOINT: smoke.lockscreen_e2e]",
+      "gotchas": [
+        "必須在手機鎖屏且 App 位於背景時實測，不可只測前景。",
+        "Android 檢查電池最佳化；iOS 檢查專注模式（Focus Mode）與 UIBackgroundModes remote-notification。"
+      ],
+      "verify_cmd_hint": "Confirm Gate logs show HTTP 200 signed decision received after lock-screen notification tap and biometric approval."
+    },
+    {
+      "id": "faq.reference",
+      "phase": "7-troubleshooting",
+      "platform": "shared",
+      "owner": "agent",
+      "executor_label": "Muse（gate 主機 / 建置主機）",
+      "location": "gate 主機 / 建置主機",
+      "required": false,
+      "estimated_minutes": 0,
+      "cost_note": "免費",
+      "irreversible": false,
+      "confirmation_gate": null,
+      "checkpoint_marker": "[CHECKPOINT: faq.reference]",
+      "gotchas": [
+        "BadDeviceToken: 檢查 aps-environment (development vs production) 與 SENTINEL_APNS_ENV (sandbox vs production)。",
+        "DeviceTokenNotForTopic: 檢查 SENTINEL_APNS_BUNDLE_ID 與 App Bundle ID 是否一致。",
+        "google-services.json mismatch: 確認 package_name 與 -Psentinel.applicationId 一致。",
+        "Passkey / AASA: 確認 ?mode=developer 與 SENTINEL_APPLE_APP_ID。"
+      ],
+      "verify_cmd_hint": "Re-run smoke.lockscreen_e2e after applying any fix."
+    },
+    {
+      "id": "maint.overview",
+      "phase": "8-maintenance",
+      "platform": "shared",
+      "owner": "agent",
+      "executor_label": "Muse（升級與檢查）+ 本人（續約/換機/撤銷憑證）",
+      "location": "gate 主機 / 瀏覽器 / 手機",
+      "required": false,
+      "estimated_minutes": 10,
+      "cost_note": "Apple 年費續約（若啟用 iOS）",
+      "irreversible": false,
+      "confirmation_gate": "When rotating .p8 or Firebase credentials, verify the new key passes smoke.lockscreen_e2e before revoking the old key.",
+      "checkpoint_marker": "[CHECKPOINT: maint.overview]",
+      "gotchas": [
+        "輪替 .p8 時切勿先撤銷舊金鑰再切換 Gate。"
+      ],
+      "verify_cmd_hint": "Re-run smoke.lockscreen_e2e after any credential rotation or upgrade."
+    }
+  ],
+  "maintenance_tasks": [
+    {
+      "id": "maint.apple_renewal",
+      "cadence": "yearly",
+      "owner": "human",
+      "summary": "Renew Apple Developer Program before expiration so Push Notifications and Associated Domains remain active."
+    },
+    {
+      "id": "maint.rotate_apns_p8",
+      "cadence": "on-compromise-or-policy",
+      "owner": "human",
+      "summary": "Create new .p8 key, update Gate SENTINEL_APNS_KEY_ID / SENTINEL_APNS_KEY_PATH, pass lock-screen E2E, then revoke old key."
+    },
+    {
+      "id": "maint.rotate_fcm_sa",
+      "cadence": "periodic-or-on-compromise",
+      "owner": "human",
+      "summary": "Generate new Firebase service account JSON, replace file on Gate host, restart Gate, pass lock-screen E2E, then delete old key."
+    },
+    {
+      "id": "maint.replace_device",
+      "cadence": "on-device-change",
+      "owner": "human",
+      "summary": "Unpair old device, remove old entry and push token from Gate device store, then run pairing and lock-screen E2E on new device."
+    },
+    {
+      "id": "maint.upgrade_pinned_version",
+      "cadence": "per-release",
+      "owner": "agent",
+      "summary": "Advance Gate and mobile apps to the target pinned tag/SHA, keep previous artifacts for rollback, and verify with lock-screen E2E."
+    },
+    {
+      "id": "maint.teardown",
+      "cadence": "on-decommission",
+      "owner": "human",
+      "summary": "Stop Gate, remove tailscale serve forwarding, delete local secrets/device store, revoke .p8 key or delete Firebase project if unused."
+    }
+  ]
+}
