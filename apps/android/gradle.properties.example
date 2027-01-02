@@ -1,0 +1,12 @@
+# Copy these properties into ~/.gradle/gradle.properties or apps/android/gradle.properties,
+# or pass them on the command line with -P<name>=<value>.
+# Do NOT commit secrets or google-services.json.
+
+# Optional: override the Android applicationId for self-hosted builds.
+# Keep namespace unchanged in app/build.gradle.kts so Kotlin packages and ProGuard rules stay intact.
+# Defaults to com.ttmuse.sentinel when unset or blank.
+# sentinel.applicationId=com.example.mysentinel
+
+# Optional: allow Release builds without apps/android/app/google-services.json (disables FCM push).
+# Defaults to false.
+# sentinel.allowMissingGoogleServices=false
