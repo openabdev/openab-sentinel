@@ -8,3 +8,6 @@ build/
 *.ipa
 *.dSYM.zip
 *.dSYM
+
+# Local self-hosting overrides (never commit)
+Local.xcconfig
