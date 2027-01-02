@@ -1,5 +1,6 @@
 package com.ttmuse.sentinel.model
 
+import com.ttmuse.sentinel.BuildConfig
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
@@ -412,8 +413,8 @@ enum class AppLanguage(val wireValue: String, val displayName: String) {
  * Dual launcher icon choice matching iOS #141.
  */
 enum class AppIconChoice(val wireValue: String, val aliasClassName: String) {
-    PUSHOU("pushou", "com.ttmuse.sentinel.LauncherPushou"),
-    SHAOBING("shaobing", "com.ttmuse.sentinel.LauncherShaobing");
+    PUSHOU("pushou", "${BuildConfig.APPLICATION_ID}.LauncherPushou"),
+    SHAOBING("shaobing", "${BuildConfig.APPLICATION_ID}.LauncherShaobing");
 
     companion object {
         val DEFAULT = PUSHOU

@@ -8,7 +8,12 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.ttmuse.sentinel"
+        applicationId = providers
+            .gradleProperty("sentinel.applicationId")
+            .orNull
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: "com.ttmuse.sentinel"
         minSdk = 26
         targetSdk = 36
         versionCode = 2

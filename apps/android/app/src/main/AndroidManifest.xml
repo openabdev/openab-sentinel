@@ -28,7 +28,7 @@
 
         <!-- Default launcher icon: 鋪首獸面 K (matches iOS #141) -->
         <activity-alias
-            android:name=".LauncherPushou"
+            android:name="${applicationId}.LauncherPushou"
             android:enabled="true"
             android:exported="true"
             android:icon="@mipmap/ic_launcher_pushou"
@@ -42,7 +42,7 @@
 
         <!-- Alternate launcher icon: 原版燒餅 (matches iOS #141) -->
         <activity-alias
-            android:name=".LauncherShaobing"
+            android:name="${applicationId}.LauncherShaobing"
             android:enabled="false"
             android:exported="true"
             android:icon="@mipmap/ic_launcher_shaobing"
