@@ -1,0 +1,11 @@
+// Base build configuration for Sentinel iOS.
+// Official defaults live here. Self-hosters should copy Local.xcconfig.example
+// to Local.xcconfig (gitignored) to override these values without editing tracked files.
+
+DEVELOPMENT_TEAM = 6LPQNY95AQ
+SENTINEL_BUNDLE_ID_PREFIX = com.ttmuse
+SENTINEL_BUNDLE_ID = com.ttmuse.sentinel
+SENTINEL_RP_HOST = sentinel.tailnet.ts.net
+
+// Optional local overrides (must remain last so Local.xcconfig wins).
+#include? "Local.xcconfig"

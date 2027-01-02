@@ -1,0 +1,18 @@
+// Copy this file to Local.xcconfig (gitignored) to override signing and Relying Party
+// settings for self-hosted builds without editing tracked project files.
+//
+// Local.xcconfig is optionally included from Sentinel.xcconfig via:
+//   #include? "Local.xcconfig"
+
+// Your Apple Developer Team ID (10-character alphanumeric identifier).
+// DEVELOPMENT_TEAM = YOURTEAMID
+
+// Reverse-DNS prefix used for test/UI-test bundle identifiers.
+// SENTINEL_BUNDLE_ID_PREFIX = com.example
+
+// Bundle identifier for the main Sentinel app target.
+// SENTINEL_BUNDLE_ID = com.example.sentinel
+
+// Relying Party host for Associated Domains (webcredentials).
+// Omit the scheme (e.g. sentinel.example.com, not https://sentinel.example.com).
+// SENTINEL_RP_HOST = sentinel.example.com
