@@ -780,6 +780,15 @@ pub struct GateConfig {
     pub owner_identities: Vec<String>,
 }
 
+const DEFAULT_APPLE_APP_ID: &str = "6LPQNY95AQ.com.ttmuse.sentinel";
+
+fn resolve_apple_app_id(raw: Option<&str>) -> String {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(value) => value.to_string(),
+        None => DEFAULT_APPLE_APP_ID.to_string(),
+    }
+}
+
 impl GateConfig {
     pub fn new(rp_id: impl Into<String>, rp_name: impl Into<String>) -> Self {
         let rp_id = rp_id.into();
@@ -788,7 +797,9 @@ impl GateConfig {
             rp_id,
             rp_name: rp_name.into(),
             expected_origin,
-            apple_app_id: "6LPQNY95AQ.com.ttmuse.sentinel".to_string(),
+            apple_app_id: resolve_apple_app_id(
+                std::env::var("SENTINEL_APPLE_APP_ID").ok().as_deref(),
+            ),
             server_public_key_b64: None,
             protocol_version: "2".to_string(),
             production_mode: true,
@@ -6956,5 +6967,52 @@ mod tests {
             .unwrap_err();
         assert_eq!(err2.code, "biometric_step_up_required");
         assert!(err2.message.contains("missing or already used"));
+    }
+
+    #[test]
+    fn gate_config_apple_app_id_env_and_builder() {
+        use std::sync::Mutex;
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        const VAR: &str = "SENTINEL_APPLE_APP_ID";
+
+        struct EnvGuard(Option<String>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var(VAR, prev),
+                    None => std::env::remove_var(VAR),
+                }
+            }
+        }
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard(std::env::var(VAR).ok());
+
+        // Unset falls back to the default Apple App ID.
+        std::env::remove_var(VAR);
+        let cfg = GateConfig::new("sentinel.example.ts.net", "Sentinel Test");
+        assert_eq!(cfg.apple_app_id, DEFAULT_APPLE_APP_ID);
+
+        // Blank and whitespace-only values also fall back to the default.
+        std::env::set_var(VAR, "");
+        assert_eq!(
+            GateConfig::new("sentinel.example.ts.net", "Sentinel Test").apple_app_id,
+            DEFAULT_APPLE_APP_ID
+        );
+        std::env::set_var(VAR, "   \t  ");
+        assert_eq!(
+            GateConfig::new("sentinel.example.ts.net", "Sentinel Test").apple_app_id,
+            DEFAULT_APPLE_APP_ID
+        );
+
+        // Non-empty value is trimmed and applied.
+        std::env::set_var(VAR, "  TEAM123456.com.example.sentinel  ");
+        let env_cfg = GateConfig::new("sentinel.example.ts.net", "Sentinel Test");
+        assert_eq!(env_cfg.apple_app_id, "TEAM123456.com.example.sentinel");
+
+        // Explicit builder overrides the env var.
+        let built_cfg = env_cfg.with_apple_app_id("CUSTOM1234.org.example.app");
+        assert_eq!(built_cfg.apple_app_id, "CUSTOM1234.org.example.app");
     }
 }
